@@ -61,6 +61,20 @@
 
 **Principle 8 is the architectural baseline:** *the server knows nothing by default; Adapters hold the secure connections; nothing is stored unless a storage Adapter is installed.* Where security or durability pulls against it, the principle is kept, the exact reconciliation is stated in §4.9 and §5.7, and the residual trade-off is listed candidly under §8.1 rather than smoothed away.
 
+### 1.2 `RULES.md` escalation order & settled `PRIMITIVES.md` decisions
+
+Every feature in this design follows the strict `RULES.md` placement ladder (stopping at the first "yes") and builds on the settled baseline in [research/PRIMITIVES.md](../PRIMITIVES.md):
+
+1. **Escalation order (`RULES.md`):** **Flow / config** (compose existing Adapters, Routes, Schemas) → **new Adapter** (protocols, accounts, storage, APIs, UIs, engines, agents) → **new Schema** (never a new type in core) → **Core ADR** (`docs/decisions/NNNN-title.md` proving the six primitives cannot express it).
+2. **Strict vocabulary (`RULES.md` Rule 10):** `Adapter`, `Flow`, `Thing`, `Event`, `Path`, `Schema`, `Route`, `Grant` throughout Totem's own model (never `plugin`, `integration`, `entity`, or `device` except when quoting external systems or mapping prior proposals).
+3. **Settled primitive decisions (`PRIMITIVES.md` Decisions 1–6):**
+   - **Stable IDs backing Paths:** immutable `UUIDv7`/`ULID` (`ThingId`) + generation counter; `Path` is a mutable mount; hardware swap mints a new ID unless explicitly migrated (§4.2).
+   - **Last values & storage:** in-memory `retained` schemas in bus memory (`Latest` map) close cold-start races without disk persistence; optional last-value cache, full history, and durable stores remain removable Adapters (`EventSink` / `CommitStore`, §3.1.2, §4.9).
+   - **Grant enforcement in core / policy as an Adapter:** the bus checks every Event against a compiled fail-closed grant cache; the policy Adapter writes Grants and can never self-elevate; off-bus sandbox/egress/hardware capabilities live in the manifest and Gate 2 capability-diff CI (§4.4; [security-model.md](./security-model.md) §4–§5, §7.3).
+   - **Request/response via Events:** commands are request Events with `correlation_id` and mandatory `deadline_ms`; the owning Adapter emits confirmation/settlement Events and the bus emits `request.rejected` (`no_route` | `denied` | `timeout`) (§3.3.4).
+   - **Schema evolution:** major version in the Schema name (`brightness@1`) plus translation (lens) Adapters between majors (§4.8.3).
+   - **Security refinements:** `ephemeral` Schema tag excluded from storage and LLM Adapters even under `/**`; bus-owned causality/`hop_count` + Thing-scoped actuation ledger alongside per-Grant rate limits; session control-flow taint + host-rendered `ask` approvals for LLM prompt injection; and breaking the Principle 8 credential exfiltration triangle via process-isolated `vault.sealed` / `auth.broker` ([security-model.md](./security-model.md) §1.3, §3–§6).
+
 ---
 
 ## 2. Strategic context: the Home Assistant freeze and Totem's differentiation
