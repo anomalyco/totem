@@ -1,0 +1,18 @@
+[package]
+name = "totem-adapter-clock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Removable Totem built-in Clock Adapter emitting clock.tick@1 events on intervals and manual triggers."
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+totem-core = { path = "../totem-core" }
+tracing.workspace = true
+uuid.workspace = true

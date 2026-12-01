@@ -1,0 +1,21 @@
+[package]
+name = "totem-adapter-flow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Removable data-driven Totem Flow Engine Adapter implementing totem-core::Adapter."
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+totem-core = { path = "../totem-core" }
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+totem-adapter-clock = { path = "../totem-adapter-clock" }

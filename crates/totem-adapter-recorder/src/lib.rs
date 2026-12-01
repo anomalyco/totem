@@ -1,0 +1,811 @@
+//! `totem-adapter-recorder`: Removable rolling-retention storage sink Adapter for Totem.
+//!
+//! Strictly implements `totem_core::Adapter` against the public `AdapterContext`
+//! API only (zero private core hooks).
+//!
+//! Security & architectural split (Principle 2, Invariant 11, M4):
+//! - [`RecorderAdapter`] declares `SubscriberClass::Storage` so `totem-core`
+//!   automatically blocks all `ephemeral` schemas even on `/**` AND forces its
+//!   capture route to `RouteRole::Observer` so it never masks `NoRoute`.
+//! - [`RecorderQueryAdapter`] shares the same [`RecorderStore`] with zero
+//!   `Receive /**` grants; it handles `recorder.query.request@1` on the
+//!   recorder's control path as `RouteRole::Handler`, enforces fail-closed
+//!   principal authorization & scope filtering, rejects malformed payloads,
+//!   and ORs returned events' provenance taint into `recorder.query.response@1`.
+//! - Removing [`RecorderAdapter`] cleanly tears down both capture and query
+//!   without affecting core or active Flows (Principle 8).
+
+pub mod store;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde_json::json;
+use tokio::sync::watch;
+use totem_core::{
+    Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, DeliveryClass, EgressRule,
+    Event, Grant, GrantEffect, GrantTarget, Origin, Path, PathGlob, PrincipalId, PrincipalKind,
+    RouteFilter, SafetyClass, SandboxCapability, Schema, SchemaName, SchemaPattern,
+    SubscriberClass, Supervisor,
+};
+
+pub use store::{
+    QueryOrder, QueryScope, RecorderQueryRequest, RecorderQueryResponse, RecorderStorage,
+    RecorderStore, RetentionPolicy, DEFAULT_QUERY_LIMIT, MAX_QUERY_LIMIT,
+};
+
+/// Canonical schema names owned by the Recorder adapters.
+pub const RECORDER_QUERY_REQUEST_SCHEMA: &str = "recorder.query.request@1";
+pub const RECORDER_QUERY_RESPONSE_SCHEMA: &str = "recorder.query.response@1";
+
+pub fn recorder_query_request_schema_name() -> SchemaName {
+    SchemaName::parse(RECORDER_QUERY_REQUEST_SCHEMA).expect("static schema valid")
+}
+
+pub fn recorder_query_response_schema_name() -> SchemaName {
+    SchemaName::parse(RECORDER_QUERY_RESPONSE_SCHEMA).expect("static schema valid")
+}
+
+/// Returns the [`Schema`] descriptors registered for recorder queries.
+pub fn recorder_schemas() -> Vec<Schema> {
+    vec![
+        Schema::new(
+            recorder_query_request_schema_name(),
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "thing_id": { "type": "object" },
+                    "path": { "type": "string" },
+                    "path_glob": { "type": "string" },
+                    "schema": { "type": "string" },
+                    "schema_pattern": { "type": "object" },
+                    "from": { "type": "string", "format": "date-time" },
+                    "to": { "type": "string", "format": "date-time" },
+                    "order": { "type": "string", "enum": ["asc", "desc"] },
+                    "limit": { "type": "integer", "minimum": 0 }
+                }
+            }),
+        )
+        .with_safety(SafetyClass::Standard)
+        .with_description("Query historical events persisted by the Recorder Adapter"),
+        Schema::new(
+            recorder_query_response_schema_name(),
+            json!({
+                "type": "object",
+                "required": ["ok", "events", "total_matched", "truncated"]
+            }),
+        )
+        .with_safety(SafetyClass::Standard)
+        .with_description("Ordered historical events matching a recorder.query.request@1"),
+    ]
+}
+
+/// Authorization policy permitting a principal to query persisted history within `scope`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecorderQueryPolicy {
+    pub principal: PrincipalId,
+    pub scope: QueryScope,
+}
+
+impl RecorderQueryPolicy {
+    /// Permits `principal` to query all persisted non-ephemeral history.
+    pub fn allow_all(principal: PrincipalId) -> Self {
+        Self {
+            principal,
+            scope: QueryScope::unrestricted(),
+        }
+    }
+
+    /// Permits `principal` to query only events matching `allowed_targets` and `allowed_schemas`.
+    pub fn scoped(
+        principal: PrincipalId,
+        allowed_targets: Vec<GrantTarget>,
+        allowed_schemas: Vec<SchemaPattern>,
+    ) -> Self {
+        Self {
+            principal,
+            scope: QueryScope {
+                allowed_targets,
+                allowed_schemas,
+            },
+        }
+    }
+}
+
+/// Configuration for [`RecorderAdapter`] and its companion [`RecorderQueryAdapter`].
+#[derive(Debug, Clone)]
+pub struct RecorderConfig {
+    /// Principal for the `SubscriberClass::Storage` capture sink.
+    pub principal: PrincipalId,
+    /// Principal for the least-privilege `SubscriberClass::Standard` query handler.
+    pub query_principal: PrincipalId,
+    /// Owned control prefix where `recorder.query.request@1` is mounted.
+    pub owned_prefix: Path,
+    pub storage: RecorderStorage,
+    pub retention: RetentionPolicy,
+    pub capture_target: GrantTarget,
+    pub capture_schema: SchemaPattern,
+    pub delivery: DeliveryClass,
+    /// When `true` (default), events under `owned_prefix` (such as recorder queries
+    /// and responses) are not recorded into history.
+    pub exclude_self: bool,
+    /// Principals (in addition to `PrincipalId::root()`) authorized to query recorded history.
+    pub query_policies: Vec<RecorderQueryPolicy>,
+}
+
+impl Default for RecorderConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RecorderConfig {
+    /// Creates a fail-closed, rolling-retention in-memory recorder configuration at `/adapters/recorder`.
+    pub fn new() -> Self {
+        Self {
+            principal: PrincipalId::new("/adapters/recorder")
+                .expect("static recorder principal valid"),
+            query_principal: PrincipalId::new("/adapters/recorder-query")
+                .expect("static recorder query principal valid"),
+            owned_prefix: Path::new("/adapters/recorder").expect("static recorder prefix valid"),
+            storage: RecorderStorage::InMemory,
+            retention: RetentionPolicy::default(),
+            capture_target: GrantTarget::PathGlob(PathGlob::any()),
+            capture_schema: SchemaPattern::Any,
+            delivery: DeliveryClass::Reliable { capacity: 4_096 },
+            exclude_self: true,
+            query_policies: Vec::new(),
+        }
+    }
+
+    pub fn with_prefix(mut self, principal: PrincipalId, owned_prefix: Path) -> Self {
+        self.principal = principal;
+        self.owned_prefix = owned_prefix;
+        self
+    }
+
+    pub fn with_query_principal(mut self, query_principal: PrincipalId) -> Self {
+        self.query_principal = query_principal;
+        self
+    }
+
+    pub fn with_storage(mut self, storage: RecorderStorage) -> Self {
+        self.storage = storage;
+        self
+    }
+
+    pub fn with_retention(mut self, retention: RetentionPolicy) -> Self {
+        self.retention = retention;
+        self
+    }
+
+    pub fn with_capture_filter(mut self, target: GrantTarget, schema: SchemaPattern) -> Self {
+        self.capture_target = target;
+        self.capture_schema = schema;
+        self
+    }
+
+    pub fn with_exclude_self(mut self, exclude_self: bool) -> Self {
+        self.exclude_self = exclude_self;
+        self
+    }
+
+    /// Authorizes `principal` to query recorded history without scope restriction.
+    pub fn with_query_principal_allowed(mut self, principal: PrincipalId) -> Self {
+        self.query_policies
+            .push(RecorderQueryPolicy::allow_all(principal));
+        self
+    }
+
+    /// Adds a scoped [`RecorderQueryPolicy`] for a querying principal.
+    pub fn with_query_policy(mut self, policy: RecorderQueryPolicy) -> Self {
+        self.query_policies.push(policy);
+        self
+    }
+}
+
+/// Atomic observability counters shared by [`RecorderAdapter`] and [`RecorderQueryAdapter`].
+#[derive(Debug, Default)]
+pub struct RecorderStats {
+    events_recorded: AtomicU64,
+    events_purged: AtomicU64,
+    queries_served: AtomicU64,
+    queries_rejected: AtomicU64,
+}
+
+/// Snapshot of [`RecorderStats`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecorderStatsSnapshot {
+    pub events_recorded: u64,
+    pub events_purged: u64,
+    pub queries_served: u64,
+    pub queries_rejected: u64,
+}
+
+impl RecorderStats {
+    pub fn snapshot(&self) -> RecorderStatsSnapshot {
+        RecorderStatsSnapshot {
+            events_recorded: self.events_recorded.load(Ordering::Relaxed),
+            events_purged: self.events_purged.load(Ordering::Relaxed),
+            queries_served: self.queries_served.load(Ordering::Relaxed),
+            queries_rejected: self.queries_rejected.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Removable rolling-retention storage sink Adapter (`SubscriberClass::Storage`).
+pub struct RecorderAdapter {
+    manifest: AdapterManifest,
+    config: RecorderConfig,
+    store: Arc<RecorderStore>,
+    stats: Arc<RecorderStats>,
+    ready_tx: watch::Sender<bool>,
+    ready_rx: watch::Receiver<bool>,
+    linked_stop_tx: watch::Sender<bool>,
+    linked_stop_rx: watch::Receiver<bool>,
+}
+
+impl RecorderAdapter {
+    /// Creates a new [`RecorderAdapter`] and initializes its SQLite store.
+    pub fn new(config: RecorderConfig) -> Result<Self, CoreError> {
+        let store = Arc::new(RecorderStore::open(&config.storage)?);
+        let manifest = Self::build_manifest(&config)?;
+        let (ready_tx, ready_rx) = watch::channel(false);
+        let (linked_stop_tx, linked_stop_rx) = watch::channel(false);
+        Ok(Self {
+            manifest,
+            config,
+            store,
+            stats: Arc::new(RecorderStats::default()),
+            ready_tx,
+            ready_rx,
+            linked_stop_tx,
+            linked_stop_rx,
+        })
+    }
+
+    /// Creates the paired least-privilege [`RecorderQueryAdapter`] sharing this recorder's
+    /// SQLite store, stats, and linked shutdown signal.
+    pub fn query_adapter(&self) -> Result<RecorderQueryAdapter, CoreError> {
+        RecorderQueryAdapter::from_shared(
+            self.config.clone(),
+            Arc::clone(&self.store),
+            Arc::clone(&self.stats),
+            self.linked_stop_rx.clone(),
+        )
+    }
+
+    /// Builds the declarative [`AdapterManifest`] with `SubscriberClass::Storage`.
+    pub fn build_manifest(config: &RecorderConfig) -> Result<AdapterManifest, CoreError> {
+        let own_glob = if config.owned_prefix.as_str() == "/" {
+            PathGlob::any()
+        } else {
+            PathGlob::new(format!("{}/**", config.owned_prefix.as_str()))?
+        };
+        let health = SchemaName::adapter_health();
+
+        Ok(AdapterManifest {
+            name: "totem-adapter-recorder".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            principal: config.principal.clone(),
+            principal_kind: PrincipalKind::Adapter,
+            // Critical invariant (Invariant 11 & M4): core NEVER delivers ephemeral schemas
+            // to Storage AND forces Storage routes to RouteRole::Observer.
+            subscriber_class: SubscriberClass::Storage,
+            owned_prefix: config.owned_prefix.clone(),
+            is_policy_adapter: false,
+            schemas_emitted: vec![health.clone()],
+            schemas_accepted: Vec::new(),
+            bus_grants: vec![
+                Grant::new(
+                    config.principal.clone(),
+                    BusAction::Receive,
+                    config.capture_target.clone(),
+                    config.capture_schema.clone(),
+                    GrantEffect::Allow,
+                    PrincipalId::root(),
+                ),
+                Grant::new(
+                    config.principal.clone(),
+                    BusAction::Emit,
+                    GrantTarget::PathGlob(own_glob),
+                    SchemaPattern::Exact(health),
+                    GrantEffect::Allow,
+                    PrincipalId::root(),
+                ),
+            ],
+            sandbox: vec![SandboxCapability::Egress(EgressRule::None)],
+        })
+    }
+
+    /// Waits until the capture sink subscription is attached.
+    pub async fn wait_ready(&self) -> Result<(), CoreError> {
+        let mut rx = self.ready_rx.clone();
+        loop {
+            if *rx.borrow() {
+                return Ok(());
+            }
+            if rx.changed().await.is_err() {
+                return Err(CoreError::Adapter(
+                    "recorder adapter shut down before becoming ready".to_string(),
+                ));
+            }
+        }
+    }
+
+    /// Returns a snapshot of observability counters.
+    pub fn stats(&self) -> RecorderStatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    /// Returns the number of events currently retained in storage.
+    pub fn recorded_count(&self) -> Result<usize, CoreError> {
+        self.store.count()
+    }
+
+    /// Triggers an immediate retention sweep evaluated at `now` against `recorded_at_ns`.
+    pub fn purge_at(&self, now: DateTime<Utc>) -> Result<usize, CoreError> {
+        let deleted = self.store.purge(&self.config.retention, now)?;
+        if deleted > 0 {
+            self.stats
+                .events_purged
+                .fetch_add(deleted as u64, Ordering::Relaxed);
+        }
+        Ok(deleted)
+    }
+
+    /// Exposes the underlying [`RecorderStore`] handle.
+    pub fn store(&self) -> &Arc<RecorderStore> {
+        &self.store
+    }
+}
+
+#[async_trait]
+impl Adapter for RecorderAdapter {
+    fn manifest(&self) -> &AdapterManifest {
+        &self.manifest
+    }
+
+    async fn run(
+        &self,
+        ctx: AdapterContext,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Result<(), CoreError> {
+        let capture_sub = ctx.subscribe_observer(
+            RouteFilter::new(
+                self.config.capture_target.clone(),
+                self.config.capture_schema.clone(),
+            )
+            .with_retained(false),
+            self.config.delivery,
+        );
+
+        let mut sweep_ticker = tokio::time::interval(self.config.retention.purge_interval());
+        sweep_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume immediate first tick.
+        sweep_ticker.tick().await;
+
+        let _ = self.ready_tx.send(true);
+
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = sweep_ticker.tick() => {
+                    let store = Arc::clone(&self.store);
+                    let policy = self.config.retention.clone();
+                    let sweep_res = tokio::task::spawn_blocking(move || {
+                        store.purge(&policy, Utc::now())
+                    })
+                    .await;
+                    match sweep_res {
+                        Ok(Ok(deleted)) if deleted > 0 => {
+                            self.stats.events_purged.fetch_add(deleted as u64, Ordering::Relaxed);
+                        }
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) => {
+                            tracing::warn!(error = %err, "recorder periodic retention sweep failed");
+                        }
+                        Err(join_err) => {
+                            tracing::warn!(error = %join_err, "recorder purge blocking task panicked");
+                        }
+                    }
+                }
+                maybe_capture = capture_sub.recv() => {
+                    let Some(delivery) = maybe_capture else {
+                        break;
+                    };
+                    let ev = delivery.event;
+                    let skip = self.config.exclude_self && ev.path.is_under(&self.config.owned_prefix);
+                    if !skip {
+                        let store = Arc::clone(&self.store);
+                        let policy = self.config.retention.clone();
+                        let ev_id = ev.id;
+                        let rec_res = tokio::task::spawn_blocking(move || {
+                            store.record(&ev, &policy, Utc::now())
+                        })
+                        .await;
+                        match rec_res {
+                            Ok(Ok(purged)) => {
+                                self.stats.events_recorded.fetch_add(1, Ordering::Relaxed);
+                                if purged > 0 {
+                                    self.stats.events_purged.fetch_add(purged as u64, Ordering::Relaxed);
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                tracing::warn!(
+                                    event_id = %ev_id,
+                                    error = %err,
+                                    "failed to record event"
+                                );
+                            }
+                            Err(join_err) => {
+                                tracing::warn!(
+                                    event_id = %ev_id,
+                                    error = %join_err,
+                                    "recorder write blocking task panicked"
+                                );
+                            }
+                        }
+                    }
+                    if let Some(ack) = delivery.ack {
+                        ack.ack();
+                    }
+                }
+            }
+        }
+
+        let _ = self.ready_tx.send(false);
+        let _ = self.linked_stop_tx.send(true);
+        Ok(())
+    }
+}
+
+/// Companion least-privilege Request Handler Adapter answering `recorder.query.request@1`.
+///
+/// Holds ZERO `Receive /**` grants; only handles `recorder.query.request@1` on `owned_prefix`.
+pub struct RecorderQueryAdapter {
+    manifest: AdapterManifest,
+    config: RecorderConfig,
+    store: Arc<RecorderStore>,
+    stats: Arc<RecorderStats>,
+    linked_stop_rx: watch::Receiver<bool>,
+    ready_tx: watch::Sender<bool>,
+    ready_rx: watch::Receiver<bool>,
+}
+
+impl RecorderQueryAdapter {
+    fn from_shared(
+        config: RecorderConfig,
+        store: Arc<RecorderStore>,
+        stats: Arc<RecorderStats>,
+        linked_stop_rx: watch::Receiver<bool>,
+    ) -> Result<Self, CoreError> {
+        let manifest = Self::build_manifest(&config)?;
+        let (ready_tx, ready_rx) = watch::channel(false);
+        Ok(Self {
+            manifest,
+            config,
+            store,
+            stats,
+            linked_stop_rx,
+            ready_tx,
+            ready_rx,
+        })
+    }
+
+    /// Builds the least-privilege [`AdapterManifest`] for the query handler (zero `Receive /**`).
+    pub fn build_manifest(config: &RecorderConfig) -> Result<AdapterManifest, CoreError> {
+        let own_glob = if config.owned_prefix.as_str() == "/" {
+            PathGlob::any()
+        } else {
+            PathGlob::new(format!("{}/**", config.owned_prefix.as_str()))?
+        };
+        let bus_path = Path::new("/system/bus").expect("static bus path valid");
+        let query_req = recorder_query_request_schema_name();
+        let query_resp = recorder_query_response_schema_name();
+        let health = SchemaName::adapter_health();
+
+        Ok(AdapterManifest {
+            name: "totem-adapter-recorder-query".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            principal: config.query_principal.clone(),
+            principal_kind: PrincipalKind::Adapter,
+            subscriber_class: SubscriberClass::Standard,
+            owned_prefix: config.owned_prefix.clone(),
+            is_policy_adapter: false,
+            schemas_emitted: vec![query_resp.clone(), health.clone()],
+            schemas_accepted: vec![query_req.clone()],
+            bus_grants: vec![
+                Grant::new(
+                    config.query_principal.clone(),
+                    BusAction::RegisterSchema,
+                    GrantTarget::ExactPath(bus_path.clone()),
+                    SchemaPattern::Exact(query_req.clone()),
+                    GrantEffect::Allow,
+                    PrincipalId::root(),
+                ),
+                Grant::new(
+                    config.query_principal.clone(),
+                    BusAction::RegisterSchema,
+                    GrantTarget::ExactPath(bus_path),
+                    SchemaPattern::Exact(query_resp.clone()),
+                    GrantEffect::Allow,
+                    PrincipalId::root(),
+                ),
+                Grant::new(
+                    config.query_principal.clone(),
+                    BusAction::Receive,
+                    GrantTarget::PathGlob(own_glob.clone()),
+                    SchemaPattern::Exact(query_req),
+                    GrantEffect::Allow,
+                    PrincipalId::root(),
+                ),
+                Grant::new(
+                    config.query_principal.clone(),
+                    BusAction::Emit,
+                    GrantTarget::PathGlob(own_glob.clone()),
+                    SchemaPattern::Exact(query_resp),
+                    GrantEffect::Allow,
+                    PrincipalId::root(),
+                ),
+                Grant::new(
+                    config.query_principal.clone(),
+                    BusAction::Emit,
+                    GrantTarget::PathGlob(own_glob),
+                    SchemaPattern::Exact(health),
+                    GrantEffect::Allow,
+                    PrincipalId::root(),
+                ),
+            ],
+            sandbox: vec![SandboxCapability::Egress(EgressRule::None)],
+        })
+    }
+
+    /// Waits until the query Thing and handler route are registered.
+    pub async fn wait_ready(&self) -> Result<(), CoreError> {
+        let mut rx = self.ready_rx.clone();
+        loop {
+            if *rx.borrow() {
+                return Ok(());
+            }
+            if rx.changed().await.is_err() {
+                return Err(CoreError::Adapter(
+                    "recorder query adapter shut down before becoming ready".to_string(),
+                ));
+            }
+        }
+    }
+
+    fn authorize_query(&self, requester: &PrincipalId) -> Result<QueryScope, String> {
+        if requester.is_root() {
+            return Ok(QueryScope::unrestricted());
+        }
+        if let Some(policy) = self
+            .config
+            .query_policies
+            .iter()
+            .find(|p| &p.principal == requester)
+        {
+            return Ok(policy.scope.clone());
+        }
+        Err(format!(
+            "unauthorized: principal '{requester}' is not permitted to query recorder history"
+        ))
+    }
+}
+
+#[async_trait]
+impl Adapter for RecorderQueryAdapter {
+    fn manifest(&self) -> &AdapterManifest {
+        &self.manifest
+    }
+
+    async fn run(
+        &self,
+        ctx: AdapterContext,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Result<(), CoreError> {
+        for schema in recorder_schemas() {
+            ctx.register_schema(schema)?;
+        }
+
+        let query_req_schema = recorder_query_request_schema_name();
+        let query_resp_schema = recorder_query_response_schema_name();
+
+        ctx.register_thing(
+            self.config.owned_prefix.clone(),
+            vec![query_resp_schema.clone()],
+            vec![query_req_schema.clone()],
+        )?;
+
+        let query_sub = ctx.subscribe(
+            RouteFilter::new(
+                GrantTarget::ExactPath(self.config.owned_prefix.clone()),
+                SchemaPattern::Exact(query_req_schema),
+            )
+            .with_retained(false),
+            DeliveryClass::Reliable { capacity: 128 },
+        );
+
+        let mut linked_stop = self.linked_stop_rx.clone();
+        let _ = self.ready_tx.send(true);
+
+        loop {
+            if *shutdown.borrow() || *linked_stop.borrow() {
+                break;
+            }
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                linked = linked_stop.changed() => {
+                    if linked.is_err() || *linked_stop.borrow() {
+                        break;
+                    }
+                }
+                maybe_query = query_sub.recv() => {
+                    let Some(delivery) = maybe_query else {
+                        break;
+                    };
+                    let req_ev = delivery.event;
+
+                    // 1. Fail-closed authorization check on requester principal.
+                    let (response_struct, extra_taint_events) = match self.authorize_query(&req_ev.emitter) {
+                        Err(msg) => {
+                            self.stats.queries_rejected.fetch_add(1, Ordering::Relaxed);
+                            (RecorderQueryResponse::error(msg), Vec::new())
+                        }
+                        Ok(scope) => {
+                            // 2. Strict deserialization: NEVER fall back to unfiltered defaults!
+                            match serde_json::from_value::<RecorderQueryRequest>(req_ev.payload.clone()) {
+                                Err(err) => {
+                                    self.stats.queries_rejected.fetch_add(1, Ordering::Relaxed);
+                                    (
+                                        RecorderQueryResponse::error(format!(
+                                            "invalid recorder.query.request@1 payload: {err}"
+                                        )),
+                                        Vec::new(),
+                                    )
+                                }
+                                Ok(query) => {
+                                    let store = Arc::clone(&self.store);
+                                    let q_res = tokio::task::spawn_blocking(move || {
+                                        store.query_scoped(&query, &scope)
+                                    })
+                                    .await;
+                                    match q_res {
+                                        Ok(Ok(resp)) => {
+                                            self.stats.queries_served.fetch_add(1, Ordering::Relaxed);
+                                            let provs: Vec<_> = resp
+                                                .events
+                                                .iter()
+                                                .map(|e| e.provenance)
+                                                .collect();
+                                            (resp, provs)
+                                        }
+                                        Ok(Err(err)) => {
+                                            self.stats.queries_rejected.fetch_add(1, Ordering::Relaxed);
+                                            (
+                                                RecorderQueryResponse::error(format!(
+                                                    "recorder query failed: {err}"
+                                                )),
+                                                Vec::new(),
+                                            )
+                                        }
+                                        Err(join_err) => {
+                                            self.stats.queries_rejected.fetch_add(1, Ordering::Relaxed);
+                                            (
+                                                RecorderQueryResponse::error(format!(
+                                                    "recorder query task failed: {join_err}"
+                                                )),
+                                                Vec::new(),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    };
+
+                    let mut resp_ev = Event::response_to(
+                        &req_ev,
+                        query_resp_schema.clone(),
+                        serde_json::to_value(&response_struct).unwrap_or_default(),
+                        ctx.principal().clone(),
+                        Origin::Adapter,
+                    );
+                    // OR the provenance taint of every returned event into the response event
+                    // so tainted historical data can NEVER be laundered through a query!
+                    for prov in &extra_taint_events {
+                        resp_ev.provenance = resp_ev.provenance.merge_parent(prov);
+                    }
+                    let _ = ctx.emit(resp_ev);
+
+                    if let Some(ack) = delivery.ack {
+                        ack.ack();
+                    }
+                }
+            }
+        }
+
+        let _ = self.ready_tx.send(false);
+        Ok(())
+    }
+}
+
+/// Handle managing both [`RecorderAdapter`] (Storage sink) and [`RecorderQueryAdapter`] (Handler).
+pub struct RecorderHandle {
+    recorder: Arc<RecorderAdapter>,
+    query: Arc<RecorderQueryAdapter>,
+}
+
+impl RecorderHandle {
+    pub fn recorder(&self) -> &Arc<RecorderAdapter> {
+        &self.recorder
+    }
+
+    pub fn query_adapter(&self) -> &Arc<RecorderQueryAdapter> {
+        &self.query
+    }
+
+    pub fn recorder_principal(&self) -> &PrincipalId {
+        &self.recorder.manifest().principal
+    }
+
+    pub fn query_principal(&self) -> &PrincipalId {
+        &self.query.manifest().principal
+    }
+
+    pub async fn wait_ready(&self) -> Result<(), CoreError> {
+        self.recorder.wait_ready().await?;
+        self.query.wait_ready().await?;
+        Ok(())
+    }
+
+    pub fn stats(&self) -> RecorderStatsSnapshot {
+        self.recorder.stats()
+    }
+
+    pub fn recorded_count(&self) -> Result<usize, CoreError> {
+        self.recorder.recorded_count()
+    }
+
+    pub fn purge_at(&self, now: DateTime<Utc>) -> Result<usize, CoreError> {
+        self.recorder.purge_at(now)
+    }
+
+    /// Stops both the capture sink and query handler under `supervisor`.
+    pub fn stop(&self, supervisor: &Supervisor) -> bool {
+        let a = supervisor.stop_adapter(self.recorder_principal());
+        let b = supervisor.stop_adapter(self.query_principal());
+        a || b
+    }
+}
+
+/// Convenience helper starting both [`RecorderAdapter`] (`SubscriberClass::Storage`) and
+/// [`RecorderQueryAdapter`] (`SubscriberClass::Standard`) under `supervisor`.
+pub fn start_recorder(
+    supervisor: &Arc<Supervisor>,
+    config: RecorderConfig,
+) -> Result<RecorderHandle, CoreError> {
+    let recorder = Arc::new(RecorderAdapter::new(config)?);
+    let query = Arc::new(recorder.query_adapter()?);
+    supervisor.start_root_adapter(Arc::clone(&recorder) as Arc<dyn Adapter>)?;
+    if let Err(err) = supervisor.start_root_adapter(Arc::clone(&query) as Arc<dyn Adapter>) {
+        supervisor.stop_adapter(&recorder.manifest().principal);
+        return Err(err);
+    }
+    Ok(RecorderHandle { recorder, query })
+}
