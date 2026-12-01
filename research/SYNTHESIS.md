@@ -564,3 +564,167 @@ none directly.
 [28]: topics/28-proactive-agent-jarvis.md
 [29]: topics/29-hardware-hub.md
 [30]: topics/30-connector-frameworks.md
+
+## 8. Round two addendum
+
+Written 2026-12-01, after round two (topics 31 to 42, which answer gaps G1 to G12 in
+section 6), the second code review and the swarm's parity roadmap. Sections 1 to 7 are
+unchanged. [PRIMITIVES.md](PRIMITIVES.md) revision 2 applies C1 to C5, applies C6 and C8 to
+C11 where round two backs them, and takes "flows are principals" from C7 while leaving its
+verb names open; every new or changed item there is marked "(rev 2)". Facts come from the
+repository files, which carry their own sources; judgement is marked as before.
+
+**[31] Bank feeds (G1).** The bank-feed app passes the six-app test with no special case.
+An account is a thing under `/money/<provider>/<connection>/<account>` with a retained
+balance, and pending, posted, corrected and removed transactions are four event schemas,
+because providers treat pending and posted as separate records. It confirms C1 (booking,
+value and provider times differ), C8 (a durable cursor plus an overlap window, not
+webhooks, is what makes delivery reliable) and C9, and puts transactions under C5's
+`private` label. Merchant text is attacker-chosen, so transactions are
+`external_untrusted`. Founder calls: not becoming a licensed account-information
+provider (never in the research phase, recommended), which providers ship first (OFX and
+SimpleFIN recommended), and keeping payment initiation out of scope.
+
+**[32] OpenCode patterns (G2).** Confirms that principle 11's machinery transfers: one schema
+definition generating the API and clients with a CI staleness check, two event surfaces
+(a live feed that may drop and says so, and a replay read with a cursor), a bounded queue
+per subscriber that fails only that subscriber, and `ask` as a request event with a
+deadline that denies when nobody can answer. What does not transfer: OpenCode plugins carry
+no capability manifest or sandbox, so invariant 7 has no model there. Its adapter-isolation
+question is the one already in 4.6.
+
+**[33] Performance (G3).** The first cost table: hundreds of nanoseconds in-process (a tokio
+mpsc handoff at 154 to 884 ns, a wasm component call at 670 ns), about 100 µs for a local
+gRPC call, 429 rows/s for one SQLite transaction per row on NVMe, and roughly 11 commits/s
+on a Pi SD card on a pessimistic reading, with batching moving both by orders of magnitude.
+None of it is a Totem number, and broadcast fan-out is unmeasured. PRIMITIVES gains
+invariant 14 (an in-process, indexed, batched hot path). New decisions: a published
+event-rate budget (5,000 events/s with p99 under 1 ms on a Pi 5-class board recommended),
+and the loss window `reliable` accepts on flash.
+
+**[34] Path grammar and grant language (G4).** Closes most of PRIMITIVES open question 1. One
+grammar serves routes and grants: lowercase ASCII segments, `*` for one segment and a
+trailing `**` for zero or more, the schema as a separate axis, deny wins, default deny, and
+patterns anchored to ids and re-resolved when mounts change. That is the only subset NATS,
+Zenoh and MQTT share, with one NATS pairing rule for `**`. It makes C6 concrete and backs
+C7's verbs. PRIMITIVES gains invariants 12 and 13 and a proposed decision 7. Still open:
+the verb set, ASCII slugs versus UTF-8 segments, and whether a subtree grant covers things
+mounted after it was issued, which the topic calls a product call. The wire layout
+`totem/<instance>/<schema>/<path…>` needs its own decision record.
+
+**[35] Ingress and remote access (G5).** Closes the reachability need behind the car and
+Zapier rows of 2.1. An ingress adapter is the only public listener; each public name maps
+to one grant; inbound events are `external_untrusted`; signatures are checked in the
+adapter, not the relay; OAuth prefers device flow, then loopback. Tesla telemetry needs a
+public mTLS endpoint, which a home box can only offer through a level-4 path or a cloud
+collector. PRIMITIVES adds this as a hard case and to invariant 7. Founder calls: whether
+Totem ever runs a relay or a hosted OAuth redirect (no for v1 recommended), and whether
+end-to-end encryption is required for the API and UI (yes recommended).
+
+**[36] Backup and restore (G6).** Radio and fabric keys cannot be rebuilt from events, so
+replay alone is not a backup; the Event row in PRIMITIVES now says so. A snapshot is an
+adapter: a barrier event, one sealed section per adapter exported through the request
+lifecycle (C2's long-job case), and a manifest keyed by id and generation that refuses
+mismatches. It adds weight to 4.2 and 4.3. Founder calls: what restoring grants means
+(exact restore with an epoch bump for disaster recovery, re-approval for a move to new
+hardware, is recommended) and where the installation key lives.
+
+**[37] Calendars, mail, messaging and weather (G7).** No seventh primitive, and push is a
+hint in every case. Two spec changes follow: adapters split trusted structure from
+untrusted text into separate schemas so provenance stays precise (PRIMITIVES invariant 9),
+and the quality marker gains `predicted` for forecasts (the Event row). It confirms C2 for
+sends (acceptance is not delivery) and C5 for one-time codes. Founder calls: no
+first-party Signal adapter, phone push through UnifiedPush or ntfy rather than a central
+relay, and refusing non-commercial weather endpoints in a commercial deployment.
+
+**[38] Cameras and media (G8).** Refines invariant 10: the event carries a handle id and a
+token is minted when a granted principal redeems it, so a stored event is not a live key;
+the proxy enforces the token for the whole session; and renderers that cannot authenticate
+get a URL bound to one player session. This follows from C5's rule that secrets stay off
+the bus. Camera schemas are `private` and detections `derived`. Founder calls: which
+cameras Totem claims to support privately, face and plate recognition off unless opted
+in, and no HomeKit Secure Video for now.
+
+**[39] Clients and presentation (G9).** Principle 6 can hold in the UI: a client renders any
+schema from its kind (C3) and a few standard annotations, an optional `presentation@1`
+from the adapter adds hints, and a dashboard is a record, not a primitive. Composite
+controls such as a thermostat are bindings over several schemas. Founder calls: an
+optional, removable vocabulary pack of domain words, whether code panels exist at all, and
+whether a client-side extension must be an adapter.
+
+**[40] Energy (G10).** Confirms C2 from its hardest side: a Modbus write acknowledgement or
+an OCPP message result says nothing about the physical outcome, so PRIMITIVES now defines
+`completed` as the owner having seen the result. Counters and samples need different
+delivery classes and a metric-kind annotation, tariffs are versioned schedules, and a
+setpoint needs one writer holding a lease. A local and a cloud adapter on one battery
+repeats the fusion question in 4.1. Founder call: who may curtail generation or change an
+export limit (human-only by default recommended).
+
+**[41] Households (G11).** Roles are grant bundles the policy adapter compiles, not core
+types. Four points are now in PRIMITIVES: grants carry a `not_after` the core checks, so a
+cached guest grant fails closed; the recorder filters queries by the caller's grants; a
+thing's actuation budget holds across grants; and `human` provenance means an
+authenticated person, not a shared tablet. Founder calls: a root group of at least two
+adults rather than a single root, an approver set for `ask` (who, how many, no
+self-approval), whether a child gets a principal, and a second admin's approval for any
+new admin.
+
+**[42] Legal (G12).** No court decision or FSF statement settles process or wasm boundaries
+for GPL code. The topic recommends licence and runtime tier as manifest fields, treating
+wasm as linking, running every strong-copyleft adapter out of process whether built in or
+not (so the privilege follows the licence, not the author, which keeps principle 1), and
+Matter rather than a commercial HomeKit bridge. Events a GPL adapter emits are data, not
+covered code. Founder calls, with counsel: the core licence (Apache-2.0 recommended, as in
+4.11), whether Totem ever distributes copyleft adapters, and whether to offer HAP at all.
+The swarm roadmap's HomeKit adapters should stay research-only until then, which its own
+licence caveat already says.
+
+**The second code review.** [The review of 31c62d3](reviews/2026-12-01-31c62d3.md) found 13 of
+the first review's 19 findings fixed, 6 partly fixed and two new High problems. Four lessons
+were gaps in the spec, not only in the code, and are now PRIMITIVES invariants: an event with
+no `caused_by` from a tainted session is not clean (finding C4, invariant 9); delegation
+carries the parent's constraints, not just its effect (finding H1, invariant 8); one slow
+subscriber never fails other emitters (finding N1, invariant 4); and principals are derived
+by the supervisor, never self-chosen (finding C2, invariant 8). The fix already made several of the first review's founder
+choices in practice (a human approver who is not the requester, combined constraints,
+subscriber class fixed per principal, and asking before an exact-path grant follows
+replaced hardware). Non-root tokens and the licence are still open, and the shipped binary
+currently has no usable credential.
+
+**The swarm's parity roadmap.** [ha-parity-roadmap.md](swarm/ha-parity-roadmap.md), which
+landed after section 1 was written, keeps the six primitives, asks to freeze them, and
+proposes a Phase 0 of the kernel, a read-only Home Assistant mirror and an MQTT discovery
+skeleton, with the public registry closed. It raises three phase-order disagreements with
+the swarm architecture for the founders; this addendum does not resolve them.
+
+### 8.1 New founder decisions from round two
+
+In addition to section 4 and the reviews' lists:
+
+1. **Approval and the root.** One root human or a root group of two adults; who may approve
+   an `ask`, how many approvals, no self-approval ([41]; both reviews).
+2. **Grant scope over time.** Whether a subtree grant covers things mounted after issue, and
+   what restoring grants from a backup means ([34], [36]).
+3. **Performance and durability targets.** A published event-rate budget and the loss
+   window for `reliable` on flash ([33]).
+4. **Remote access.** No relay or hosted OAuth redirect in v1; end-to-end encryption for the
+   API and UI ([35]).
+5. **Licence and copyleft.** Core licence, wasm treated as linking, copyleft out of process,
+   whether Totem distributes copyleft adapters, HAP versus Matter, all with counsel ([42]).
+6. **Privacy defaults.** Face and plate recognition, which cameras count as private, and
+   whether message bodies are recorded by default ([37] recommends opt-in; [38]).
+7. **Scope lines.** No account-information licence and no payment initiation ([31]); human-only
+   curtailment of generation ([40]); a vocabulary pack and the panel tiers ([39]).
+
+[31]: topics/31-bank-finance-feeds.md
+[32]: topics/32-opencode-patterns.md
+[33]: topics/33-performance-budgets.md
+[34]: topics/34-path-grammar-grant-language.md
+[35]: topics/35-ingress-remote-access.md
+[36]: topics/36-backup-restore.md
+[37]: topics/37-calendars-messaging-weather.md
+[38]: topics/38-cameras-media.md
+[39]: topics/39-clients-presentation.md
+[40]: topics/40-energy.md
+[41]: topics/41-households-multiuser.md
+[42]: topics/42-legal-gpl-wasm-hap.md
