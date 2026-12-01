@@ -10,7 +10,7 @@ Totem is an early design study, not working software yet. The idea:
 - It is agent-first: MCP, a CLI and Code Mode scripting are generated from the same schema as the core API, so clients and dashboards are built on top.
 - A bridge plugin brings in what Home Assistant already supports.
 
-Start with [PRINCIPLES.md](PRINCIPLES.md). Agents: read [AGENTS.md](AGENTS.md).
+Start with [PRINCIPLES.md](PRINCIPLES.md), then [RULES.md](RULES.md) for how anything gets added. Agents: read [AGENTS.md](AGENTS.md).
 
 ## Research
 

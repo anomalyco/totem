@@ -4,7 +4,8 @@ Totem is in a research phase. Several people's agents work here at once.
 
 ## Rules
 
-1. Read [PRINCIPLES.md](PRINCIPLES.md) first. Proposals are judged against it.
+1. Read [PRINCIPLES.md](PRINCIPLES.md) and [RULES.md](RULES.md) first. Every proposal, doc and
+   line of source is judged against them; RULES.md says where a new feature goes.
 2. This repo is **public**. Never commit secrets, tokens, local machine paths
    (`/Users/...`, `/home/...`), private Slack or meeting content, people's personal
    data, or anything from internal tools. Summarise ideas; don't paste conversations.
@@ -23,6 +24,8 @@ Totem is in a research phase. Several people's agents work here at once.
 | Path | What goes there |
 | --- | --- |
 | `PRINCIPLES.md` | Core principles from the founding call |
+| `RULES.md` | How any new feature is added: where it goes and the rules it must follow |
+| `research/PRIMITIVES.md` | Working draft of the core primitives |
 | `research/BRIEF.md` | The original architecture brief |
 | `research/opus/`, `research/neon/` | Two independent full architecture proposals |
 | `research/topics/` | One file per research topic, same section layout (see below) |
