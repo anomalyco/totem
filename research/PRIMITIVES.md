@@ -58,15 +58,55 @@ It stores nothing (principle 8).
 - **LLM:** an adapter that subscribes to events it is granted and emits request events,
   with every one logged, so "it drives things for you" is just another principal.
 
+## Invariants on the six (from the first break-test)
+
+A break-test across the six benchmark apps found no need for a seventh primitive, but
+six failure modes that the definitions above must close. These are now part of the draft.
+
+1. **Identity is not the path.** Every thing has an immutable id (ULID plus a generation
+   counter). Paths are mutable mounts on that id, and one thing can have several
+   (`/adapters/hue/...` and `/rooms/kitchen/...`). Grants, routes and history pin to the id,
+   so swapping a bulb or reusing a slot never silently hands old grants to a new device.
+2. **Events carry a causality envelope.** `trace_id`, `caused_by`, a hop count the bus
+   decrements and enforces, and the ids of buses already visited (for federation). This stops
+   multi-hop loops without the core storing anything.
+3. **Grants can rate-limit.** A grant can carry a cooldown or max rate (for example one request
+   per 5 minutes on `/home/hvac/**`), so an oscillating flow or agent can't wreck hardware.
+4. **Routes carry a delivery class.** `latest` (drop old, never block: sensors, robot IMUs) or
+   `reliable` (at least once with an idempotency key: bank transactions, audit). 
+5. **Retained schemas close the boot race.** A schema can be marked `retained`; the bus keeps
+   only the latest event per (id, schema) in memory and hands it to new subscribers. It is
+   never written to disk, so the core still stores nothing. This replaces the "last-value
+   cache adapter" decision below.
+6. **Requests have deadlines and the bus answers failures.** Request events carry a
+   `correlation_id` and `deadline_ms`; the bus itself emits `request.rejected` with
+   `no_route`, `denied` or `timeout`, so callers can tell "nobody owns this" from "it crashed"
+   from "still unlocking".
+7. **Grants cover the sandbox, not just the bus.** An adapter's grants also set its network
+   egress (domains, CIDRs), USB/BLE/mDNS handles and filesystem. A bulb adapter can't
+   port-scan the LAN.
+8. **Grants are allow, deny or ask.** `ask` suspends the request until a human principal
+   approves it. Delegation is monotonic: an adapter can only grant its children a subset of
+   its own grants.
+9. **Events carry provenance.** `human`, `adapter`, `external_untrusted` or `llm_derived`,
+   inherited along `caused_by`. Physical-safety grants (locks, garage, HVAC) can refuse
+   `llm_derived` requests whose causes include `external_untrusted` input. This is the main
+   defence against prompt injection through a calendar title or a BLE device name.
+10. **Stream handles are short-lived capabilities.** A video or audio handle in an event is a
+    token bound to the grant's epoch, checked by the stream proxy, so revoking a grant kills
+    a live stream.
+11. **Sensitive schemas are ephemeral.** A schema can be marked `ephemeral` (PIN codes,
+    auth handshakes, precise location if the user chooses). The bus never delivers ephemeral
+    events to storage or LLM adapters, even ones subscribed to `/**`.
+
 ## Decisions so far
 
 1. **Stable ids.** Every path is backed by a stable id. Paths are names for people and agents;
    ids are what events, routes, grants and history point at, so a rename or a move breaks
    nothing. (Decided with Ryan.)
-2. **Last-value cache is an adapter, installed by default.** It keeps "the server knows
-   nothing" true for anyone who removes it, and the bus can hand it events cheaply. Revisit
-   if benchmarks show the extra hop matters.
-3. **Grant checks live in the core; policy lives in an adapter.** The bus must check every
+2. **Last values: retained schemas in bus memory** (invariant 5). Full history and any
+   persistent cache stay removable adapters.
+3. **Grant enforcement and a small fail-closed grant cache live in the core; policy lives in an adapter.** The bus must check every
    event, so the check is core and fast. Who gets which grants (rules, asking the user,
    agent approval) is decided by a policy adapter that writes grants.
 4. **Request/response uses events.** A request is an event with a correlation id and the
@@ -81,3 +121,7 @@ It stores nothing (principle 8).
    128-bit ids, but needs checking against the federation research.)
 2. What is the smallest grant pattern language that is still enough? (Path globs plus schema
    names is the starting point.)
+3. Where do adapter credentials live? Options: an encrypted vault sealed per adapter, or a
+   supervisor egress proxy that injects short-lived scoped tokens so the adapter never sees
+   the raw secret. The second protects against a compromised adapter update; it costs a
+   proxy in every cloud call.
