@@ -1,0 +1,24 @@
+[package]
+name = "totem-adapter-http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room unified HTTP Push Webhook (HMAC) and clock-driven Pull Poller adapter proving Totem Principle 5"
+
+[dependencies]
+totem-core = { path = "../totem-core" }
+async-trait = { workspace = true }
+axum = { workspace = true }
+chrono = { workspace = true }
+hmac = { workspace = true }
+parking_lot = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subtle = "2"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }

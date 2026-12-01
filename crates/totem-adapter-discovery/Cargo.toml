@@ -1,0 +1,21 @@
+[package]
+name = "totem-adapter-discovery"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room passive LAN auto-discovery adapter (mDNS/DNS-SD + SSDP/UPnP) with declarative catalog matching for Totem"
+
+[dependencies]
+totem-core = { path = "../totem-core" }
+async-trait = { workspace = true }
+chrono = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+socket2 = "0.6"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }

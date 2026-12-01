@@ -1,0 +1,416 @@
+//! End-to-end integration tests for `totem-adapter-discovery`:
+//! real UDP mDNS + SSDP sockets, mock feeds, declarative built-in & third-party catalog
+//! matching, coalescing, goodbye/byebye/TTL expiry, and ExternalUntrusted provenance.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::net::UdpSocket;
+use totem_adapter_discovery::{
+    encode_mdns_response, schemas, CatalogRule, DiscoveryAdapter, DiscoveryAdapterConfig,
+    DiscoveryCatalog, DiscoveryFoundPayload, DiscoveryLostPayload, DiscoveryTransport, LostReason,
+    MdnsServiceRecord, MockDiscoveryListener, UdpMdnsListener, UdpSsdpListener,
+};
+use totem_core::{
+    Adapter, BusAction, DeliveryClass, Event, EventBus, Grant, GrantEffect, GrantTarget, Origin,
+    PathGlob, PrincipalId, Route, RouteFilter, SchemaPattern, SubscriberClass, Supervisor,
+};
+
+async fn recv_event(sub: &totem_core::Subscription, timeout: Duration) -> Event {
+    let delivery = tokio::time::timeout(timeout, sub.recv())
+        .await
+        .expect("timed out waiting for discovery event")
+        .expect("subscription closed");
+    if let Some(ack) = delivery.ack {
+        ack.ack();
+    }
+    delivery.event
+}
+
+#[tokio::test]
+async fn real_udp_mdns_and_ssdp_emit_found_and_lost_with_catalog_matches() {
+    let bus = EventBus::new("discovery-udp-test");
+    let sup = Supervisor::new(Arc::clone(&bus));
+
+    let mdns_listener = Arc::new(
+        UdpMdnsListener::bind_unicast("lan-mdns", SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap(),
+    );
+    let ssdp_listener = Arc::new(
+        UdpSsdpListener::bind_unicast("lan-ssdp", SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap(),
+    );
+
+    let mdns_addr = mdns_listener.local_addr();
+    let ssdp_addr = ssdp_listener.local_addr();
+
+    let adapter = Arc::new(DiscoveryAdapter::new(
+        DiscoveryAdapterConfig::default(),
+        vec![mdns_listener, ssdp_listener],
+    ));
+
+    let observer = PrincipalId::new("/principals/observer").unwrap();
+    bus.grants()
+        .add_grant(Grant::new(
+            observer.clone(),
+            BusAction::Receive,
+            GrantTarget::PathGlob(PathGlob::new("/adapters/discovery/**").unwrap()),
+            SchemaPattern::Any,
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ))
+        .unwrap();
+    bus.grants()
+        .add_grant(
+            Grant::new(
+                observer.clone(),
+                BusAction::Receive,
+                GrantTarget::ExactPath(totem_core::Path::new("/adapters/discovery").unwrap()),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            )
+            .with_follow_new(true),
+        )
+        .unwrap();
+
+    let sub = bus.subscribe(Route::observer(
+        observer.clone(),
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::ExactPath(totem_core::Path::new("/adapters/discovery").unwrap()),
+            SchemaPattern::Any,
+        ),
+        DeliveryClass::Reliable { capacity: 64 },
+    ));
+
+    sup.start_root_adapter(Arc::clone(&adapter) as Arc<dyn totem_core::Adapter>)
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        sup.status(&adapter.manifest().principal),
+        Some(totem_core::AdapterStatus::Running),
+        "discovery adapter must be running"
+    );
+
+    let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+    // 1. Send real RFC 6762/6763 binary mDNS announcements for _hap._tcp, _matter._tcp, _esphomelib._tcp, _hue._tcp.
+    let services = [
+        (
+            "_hap._tcp.local",
+            "Porch-Lock._hap._tcp.local",
+            "porch-lock.local",
+            51826,
+            "totem-adapter-homekit",
+        ),
+        (
+            "_matter._tcp.local",
+            "ABC123-00000001._matter._tcp.local",
+            "matter-node.local",
+            5540,
+            "totem-adapter-matter",
+        ),
+        (
+            "_esphomelib._tcp.local",
+            "garage-relay._esphomelib._tcp.local",
+            "garage-relay.local",
+            6053,
+            "totem-adapter-esphome",
+        ),
+        (
+            "_hue._tcp.local",
+            "Philips Hue Bridge._hue._tcp.local",
+            "hue-bridge.local",
+            443,
+            "totem-adapter-hue",
+        ),
+    ];
+
+    for (svc_type, instance, host, port, expected_adapter) in services {
+        let rec = MdnsServiceRecord {
+            service_type: svc_type.to_string(),
+            instance_name: instance.to_string(),
+            host: Some(host.to_string()),
+            port: Some(port),
+            addresses: vec!["192.168.1.99".to_string()],
+            txt: BTreeMap::from([("version".to_string(), "1".to_string())]),
+            ttl_secs: 120,
+        };
+        let wire = encode_mdns_response(&rec);
+        sender.send_to(&wire, mdns_addr).await.unwrap();
+
+        let ev = recv_event(&sub, Duration::from_secs(2)).await;
+        assert_eq!(ev.schema, schemas::discovery_found());
+        assert_eq!(ev.provenance.origin, Origin::ExternalUntrusted);
+        assert!(ev.provenance.tainted_by_external);
+        // Untrusted LAN instance names must NEVER be interpolated into Totem Paths!
+        assert_eq!(ev.path.as_str(), "/adapters/discovery");
+
+        let found: DiscoveryFoundPayload = serde_json::from_value(ev.payload).unwrap();
+        assert_eq!(found.transport, DiscoveryTransport::Mdns);
+        assert_eq!(found.port, Some(port));
+        assert!(
+            found
+                .matched_adapters
+                .iter()
+                .any(|m| m.adapter_id == expected_adapter),
+            "expected catalog match '{expected_adapter}', got {:?}",
+            found.matched_adapters
+        );
+    }
+
+    // 2. Send RFC 6762 goodbye packet (TTL = 0) for _hap._tcp -> discovery.lost@1!
+    let goodbye = encode_mdns_response(&MdnsServiceRecord {
+        service_type: "_hap._tcp.local".to_string(),
+        instance_name: "Porch-Lock._hap._tcp.local".to_string(),
+        host: Some("porch-lock.local".to_string()),
+        port: Some(51826),
+        addresses: vec!["192.168.1.99".to_string()],
+        txt: BTreeMap::new(),
+        ttl_secs: 0,
+    });
+    sender.send_to(&goodbye, mdns_addr).await.unwrap();
+
+    let lost_ev = recv_event(&sub, Duration::from_secs(2)).await;
+    assert_eq!(lost_ev.schema, schemas::discovery_lost());
+    let lost: DiscoveryLostPayload = serde_json::from_value(lost_ev.payload).unwrap();
+    assert_eq!(lost.reason, LostReason::Goodbye);
+    assert_eq!(lost.matched_adapters[0].adapter_id, "totem-adapter-homekit");
+
+    // 3. Send real SSDP NOTIFY ssdp:alive + ssdp:byebye over UDP!
+    let ssdp_alive = concat!(
+        "NOTIFY * HTTP/1.1\r\n",
+        "HOST: 239.255.255.250:1900\r\n",
+        "CACHE-CONTROL: max-age=180\r\n",
+        "LOCATION: http://192.168.1.80:80/description.xml\r\n",
+        "NT: upnp:rootdevice\r\n",
+        "NTS: ssdp:alive\r\n",
+        "SERVER: Linux/3.14.0 UPnP/1.0 IpBridge/1.26.0\r\n",
+        "USN: uuid:hue-bridge-001::upnp:rootdevice\r\n\r\n"
+    );
+    sender.send_to(ssdp_alive.as_bytes(), ssdp_addr).await.unwrap();
+
+    let ssdp_ev = recv_event(&sub, Duration::from_secs(2)).await;
+    assert_eq!(ssdp_ev.schema, schemas::discovery_found());
+    let ssdp_found: DiscoveryFoundPayload = serde_json::from_value(ssdp_ev.payload).unwrap();
+    assert_eq!(ssdp_found.transport, DiscoveryTransport::Ssdp);
+    assert_eq!(
+        ssdp_found.location.as_deref(),
+        Some("http://192.168.1.80:80/description.xml")
+    );
+    assert!(ssdp_found
+        .matched_adapters
+        .iter()
+        .any(|m| m.adapter_id == "totem-adapter-hue"));
+
+    let ssdp_bye = concat!(
+        "NOTIFY * HTTP/1.1\r\n",
+        "HOST: 239.255.255.250:1900\r\n",
+        "NT: upnp:rootdevice\r\n",
+        "NTS: ssdp:byebye\r\n",
+        "USN: uuid:hue-bridge-001::upnp:rootdevice\r\n\r\n"
+    );
+    sender.send_to(ssdp_bye.as_bytes(), ssdp_addr).await.unwrap();
+
+    let ssdp_lost_ev = recv_event(&sub, Duration::from_secs(2)).await;
+    assert_eq!(ssdp_lost_ev.schema, schemas::discovery_lost());
+    let ssdp_lost: DiscoveryLostPayload = serde_json::from_value(ssdp_lost_ev.payload).unwrap();
+    assert_eq!(ssdp_lost.reason, LostReason::Byebye);
+    assert_eq!(ssdp_lost.fingerprint, ssdp_found.fingerprint);
+
+    sup.shutdown_all();
+}
+
+#[tokio::test]
+async fn third_party_catalog_matching_coalescing_and_ttl_expiry() {
+    let bus = EventBus::new("discovery-mock-test");
+    let sup = Supervisor::new(Arc::clone(&bus));
+
+    let mock_listener = MockDiscoveryListener::new("eth0");
+
+    // Register a third-party adapter rule declaratively (solving HA Marketplace's #1 gap).
+    let mut catalog = DiscoveryCatalog::default_builtin();
+    catalog.add_rule(CatalogRule {
+        adapter_id: "community/totem-adapter-solar-inverter".to_string(),
+        rule_name: "mdns-solar-inverter".to_string(),
+        display_name: "Community Solar Inverter".to_string(),
+        third_party: true,
+        transport: DiscoveryTransport::Mdns,
+        service_type: Some("_solarinv._tcp".to_string()),
+        instance_prefix: Some("inverter-".to_string()),
+        properties_equals: BTreeMap::from([("api".to_string(), "v2".to_string())]),
+        properties_contains: BTreeMap::new(),
+    });
+
+    let cfg = DiscoveryAdapterConfig {
+        catalog,
+        expiry_sweep_interval: Duration::from_millis(50),
+        ..DiscoveryAdapterConfig::default()
+    };
+
+    let adapter = Arc::new(DiscoveryAdapter::new(cfg, vec![Arc::clone(&mock_listener) as Arc<dyn totem_adapter_discovery::DiscoveryListener>]));
+
+    let observer = PrincipalId::new("/principals/observer").unwrap();
+    bus.grants()
+        .add_grant(
+            Grant::new(
+                observer.clone(),
+                BusAction::Receive,
+                GrantTarget::ExactPath(totem_core::Path::new("/adapters/discovery").unwrap()),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            )
+            .with_follow_new(true),
+        )
+        .unwrap();
+
+    let sub = bus.subscribe(Route::observer(
+        observer,
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::ExactPath(totem_core::Path::new("/adapters/discovery").unwrap()),
+            SchemaPattern::Any,
+        ),
+        DeliveryClass::Reliable { capacity: 32 },
+    ));
+
+    sup.start_root_adapter(Arc::clone(&adapter) as Arc<dyn totem_core::Adapter>)
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let wire = encode_mdns_response(&MdnsServiceRecord {
+        service_type: "_solarinv._tcp.local".to_string(),
+        instance_name: "inverter-roof._solarinv._tcp.local".to_string(),
+        host: Some("inverter-roof.local".to_string()),
+        port: Some(8080),
+        addresses: vec!["192.168.1.200".to_string()],
+        txt: BTreeMap::from([("api".to_string(), "v2".to_string())]),
+        ttl_secs: 1,
+    });
+
+    // Push the exact same packet twice: second identical packet must be coalesced!
+    mock_listener.push_mdns_bytes(&wire).unwrap();
+    mock_listener.push_mdns_bytes(&wire).unwrap();
+
+    let ev1 = recv_event(&sub, Duration::from_secs(2)).await;
+    assert_eq!(ev1.schema, schemas::discovery_found());
+    let found: DiscoveryFoundPayload = serde_json::from_value(ev1.payload).unwrap();
+    assert_eq!(found.matched_adapters.len(), 1);
+    assert_eq!(
+        found.matched_adapters[0].adapter_id,
+        "community/totem-adapter-solar-inverter"
+    );
+    assert!(found.matched_adapters[0].third_party);
+
+    // Ensure no duplicate discovery.found@1 arrived from the identical re-announcement.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(sub.try_recv().is_none(), "duplicate announcement should be coalesced");
+
+    // Wait for 1-second TTL to expire -> discovery.lost@1 with reason TtlExpired!
+    let ev_lost = recv_event(&sub, Duration::from_secs(3)).await;
+    assert_eq!(ev_lost.schema, schemas::discovery_lost());
+    let lost: DiscoveryLostPayload = serde_json::from_value(ev_lost.payload).unwrap();
+    assert_eq!(lost.fingerprint, found.fingerprint);
+    assert_eq!(lost.reason, LostReason::TtlExpired);
+    assert!(adapter.active_candidates().is_empty());
+
+    sup.shutdown_all();
+}
+
+#[tokio::test]
+async fn enforces_global_and_per_source_ip_caps_and_clamps_ttl() {
+    let bus = EventBus::new("discovery-caps-test");
+    let sup = Supervisor::new(Arc::clone(&bus));
+    let mock_listener = MockDiscoveryListener::new("eth0");
+
+    let cfg = DiscoveryAdapterConfig {
+        max_active_candidates: 3,
+        max_candidates_per_source_ip: 2,
+        max_ttl_secs: 3600,
+        ..DiscoveryAdapterConfig::default()
+    };
+    let adapter = Arc::new(DiscoveryAdapter::new(
+        cfg,
+        vec![Arc::clone(&mock_listener) as Arc<dyn totem_adapter_discovery::DiscoveryListener>],
+    ));
+
+    let observer = PrincipalId::new("/principals/observer").unwrap();
+    bus.grants()
+        .add_grant(
+            Grant::new(
+                observer.clone(),
+                BusAction::Receive,
+                GrantTarget::ExactPath(totem_core::Path::new("/adapters/discovery").unwrap()),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            )
+            .with_follow_new(true),
+        )
+        .unwrap();
+
+    let sub = bus.subscribe(Route::observer(
+        observer,
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::ExactPath(totem_core::Path::new("/adapters/discovery").unwrap()),
+            SchemaPattern::Any,
+        ),
+        DeliveryClass::Reliable { capacity: 32 },
+    ));
+
+    sup.start_root_adapter(Arc::clone(&adapter) as Arc<dyn totem_core::Adapter>)
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Push 3 distinct candidates from the SAME source IP (192.168.1.10) with huge TTL=999999.
+    // Per-IP cap = 2, so the 3rd must be dropped and TTL must be clamped to 3600!
+    for i in 1..=3 {
+        let wire = encode_mdns_response(&MdnsServiceRecord {
+            service_type: "_hap._tcp.local".to_string(),
+            instance_name: format!("spam-{i}._hap._tcp.local"),
+            host: Some(format!("spam-{i}.local")),
+            port: Some(51826),
+            addresses: vec!["192.168.1.10".to_string()],
+            txt: BTreeMap::new(),
+            ttl_secs: 999_999,
+        });
+        mock_listener.push_mdns_bytes(&wire).unwrap();
+    }
+
+    let e1 = recv_event(&sub, Duration::from_secs(2)).await;
+    let p1: DiscoveryFoundPayload = serde_json::from_value(e1.payload).unwrap();
+    assert_eq!(p1.ttl_secs, 3600, "excessive TTL must be clamped to max_ttl_secs");
+
+    let _e2 = recv_event(&sub, Duration::from_secs(2)).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(adapter.active_candidates().len(), 2);
+
+    // Another host (192.168.1.20) can still register 1 entry up to the global cap (3),
+    // and its 2nd entry is rejected by the global cap!
+    for i in 1..=2 {
+        let wire = encode_mdns_response(&MdnsServiceRecord {
+            service_type: "_hue._tcp.local".to_string(),
+            instance_name: format!("bridge-{i}._hue._tcp.local"),
+            host: Some(format!("bridge-{i}.local")),
+            port: Some(443),
+            addresses: vec!["192.168.1.20".to_string()],
+            txt: BTreeMap::new(),
+            ttl_secs: 120,
+        });
+        mock_listener.push_mdns_bytes(&wire).unwrap();
+    }
+
+    let _e3 = recv_event(&sub, Duration::from_secs(2)).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(adapter.active_candidates().len(), 3);
+    assert!(sub.try_recv().is_none(), "4th candidate must be dropped by global cap");
+
+    sup.shutdown_all();
+}

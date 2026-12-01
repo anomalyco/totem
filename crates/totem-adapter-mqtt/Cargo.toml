@@ -1,0 +1,20 @@
+[package]
+name = "totem-adapter-mqtt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room MQTT and Home Assistant MQTT Discovery adapter for Totem"
+
+[dependencies]
+totem-core = { path = "../totem-core" }
+async-trait = { workspace = true }
+chrono = { workspace = true }
+parking_lot = { workspace = true }
+rumqttc = "0.25"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
