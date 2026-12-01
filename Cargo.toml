@@ -4,6 +4,7 @@ members = [
     "crates/totem-core",
     "crates/totem-protocol",
     "crates/totem-server",
+    "crates/totem-adapter-ha-bridge",
     "crates/totem-adapter-http",
     "crates/totem-adapter-discovery",
     "crates/totem-adapter-mqtt",

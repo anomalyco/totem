@@ -30,8 +30,9 @@ Walk these questions in order and stop at the first "yes".
 3. **Act through requests.** To change something, emit a request event; the owner answers
    with a confirmation event. Nothing writes another adapter's state directly.
 4. **Everything is observable, except what must not be kept.** If a feature does something, it
-   emits an event saying so. Secrets, PINs and private events use an `ephemeral` schema, which
-   storage and LLM adapters never receive, even when subscribed to everything.
+   emits an event saying so. Secrets never travel as events at all; they stay in the adapter
+   or the vault. `ephemeral` schemas are live-only and never reach storage; `private` schemas
+   never reach an LLM unless a grant names them. Both hold even for subscribers to everything.
 5. **Push or pull is hidden.** Flows and other adapters can never tell whether data was
    pushed or polled.
 6. **The core stores nothing.** Persistence, history and caches are adapters.

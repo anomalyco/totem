@@ -1,0 +1,21 @@
+[package]
+name = "totem-adapter-ha-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room Home Assistant WebSocket bridge implemented strictly as a Totem Adapter over totem-core."
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+totem-core = { path = "../totem-core" }
+tracing.workspace = true
+uuid.workspace = true
