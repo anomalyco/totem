@@ -12,7 +12,7 @@ are wrong.
 | Primitive | What it is | What it is not |
 | --- | --- | --- |
 | **Event** | An immutable fact: id, source path, type, time, payload, and the id of the event that caused it. | Not state. State is derived from events. |
-| **Path** | A name in one tree, e.g. `/home/hue/bridge-1/light-3`. Every thing, adapter, person and agent has one. | Not a fixed device type. |
+| **Path** | A name in one tree, e.g. `/home/hue/bridge-1/light-3`, backed by a stable id that never changes. Every thing, adapter, person and agent has one. | Not a fixed device type, and not the identity: renaming or moving a path keeps the id, so routes, grants and history survive. |
 | **Schema** | A named, versioned payload shape, e.g. `brightness@1`, `transaction@1`. Things advertise which schemas they emit and accept. | Not a class hierarchy. A thing is just the set of schemas it speaks. |
 | **Adapter** | Something with inputs (events it consumes) and outputs (events it emits). It can own a subtree of paths and start child adapters. | Not a special kind of code. Protocols, storage, the HTTP API, MCP, the flow engine and UIs are all adapters. |
 | **Route** | A standing subscription: "events matching this pattern go to that adapter". | Not a flow. Flows are built from routes. |
@@ -58,10 +58,26 @@ It stores nothing (principle 8).
 - **LLM:** an adapter that subscribes to events it is granted and emits request events,
   with every one logged, so "it drives things for you" is just another principal.
 
+## Decisions so far
+
+1. **Stable ids.** Every path is backed by a stable id. Paths are names for people and agents;
+   ids are what events, routes, grants and history point at, so a rename or a move breaks
+   nothing. (Decided with Ryan.)
+2. **Last-value cache is an adapter, installed by default.** It keeps "the server knows
+   nothing" true for anyone who removes it, and the bus can hand it events cheaply. Revisit
+   if benchmarks show the extra hop matters.
+3. **Grant checks live in the core; policy lives in an adapter.** The bus must check every
+   event, so the check is core and fast. Who gets which grants (rules, asking the user,
+   agent approval) is decided by a policy adapter that writes grants.
+4. **Request/response uses events.** A request is an event with a correlation id and the
+   answer is an event caused by it. No separate call primitive; timeouts are a property of
+   the request.
+5. **Schema evolution: both.** The major version is in the name (`brightness@1`), and
+   translation adapters map between majors so old flows keep working.
+
 ## Open questions
 
-1. Is Path enough identity, or does a thing need a stable id that survives renames?
-2. Should the last-value cache be in the core for speed, or stay an adapter?
-3. Do grants live in the core, or is the policy engine an adapter the core asks?
-4. Request/response: correlation ids on events, or a separate call primitive?
-5. Schema evolution: major version in the name, or translation adapters, or both?
+1. How are ids minted across federated Totems without collisions? (Probably random
+   128-bit ids, but needs checking against the federation research.)
+2. What is the smallest grant pattern language that is still enough? (Path globs plus schema
+   names is the starting point.)
