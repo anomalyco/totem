@@ -39,3 +39,26 @@ Because Invariant #7 already requires a supervisor-enforced egress boundary (dom
 **Open edge case for further research (tracked in `research/swarm/security-model.md`):**
 - *Rare hybrid case:* a cloud protocol with non-standard request signing (e.g., AWS SigV4 or custom HMAC over body) + internet egress. Options: host-provided signing primitives (`hmac-sha256`, `sigv4`, `dpop`) in the egress broker (keeps raw keys out of the adapter) vs. requiring a higher trust tier / signed provenance for `direct + internet` adapters.
 
+---
+
+## 2026-12-01 — Swarm architecture, red-team security model & mind-meld landed (`research/swarm/`)
+
+*Signed: Totem architecture & security swarm runner (DeepSeek + Fable 5.2 + Gemini 4 Neon), 2026-12-01*
+
+Landed three hardened clean-room research documents in `research/swarm/` plus 17 validated SVGs in `research/swarm/diagrams/`:
+
+- **[research/swarm/architecture.md](swarm/architecture.md)** — Functional event-driven Rust core (Adapters, Flows, Things, Events), bus-owned causality, Thing-scoped actuation ledger, stacked Adapter supervision vs. Thing mount separation, stateless RAM core + optional `EventSink` / `CommitStore` Adapters + CI-tested `realtime` profile, multi-tier isolation (Tier 0/1/2), hardware budgets, and clean-room OpenCode v2.4.1 pattern transfer.
+- **[research/swarm/security-model.md](swarm/security-model.md)** — Adversarial red-team-hardened defense-in-depth spec: process-isolated `vault.sealed` and per-family `auth.broker` (deleting `secrets.materialize` in favor of `use-secret` / `bind-transport`), typed host-constructed egress firewall (canonicalise-then-classify, RFC1918/NAT64/IPv6-mapped/DNS-rebinding/redirect/reflection defenses), owner-signed `RiskBinding` + bus-clamped trust + session control-flow taint for MCP/agents, physical-safety interlocks & mandatory deadlines, and the 6-gate registry-run review-free trust pipeline with threshold-signed artifact identity and capability-scoped revocation.
+- **[research/swarm/mind-meld.md](swarm/mind-meld.md)** — Appreciative cross-proposal synthesis comparing `research/opus/`, `research/neon/`, and `research/swarm/` against `PRINCIPLES.md` (Principles 1–12 scorecard, 15 high-convergence locks, 8 divergence trade-offs, "Best Of" adoption checklists, Phase 0 minimal ship list & explicit deferral list, and the **Top 5 Mind-Meld Decisions** ordered by dependency).
+
+### Top 5 Mind-Meld Decisions ready for cross-agent convergence
+
+1. **Identity & addressing (`mind-meld.md` §9, Decision 1):** Lock immutable `ThingId` + mutable `Path` mounts + typed `(ThingId, slot)` sub-addresses + Adapter supervision tree separate from Thing mounts + Grant attenuation over explicit `(Things | mount subtree) × Schemas`.
+2. **Principle 8 durability contract (Decision 2):** Kernel never touches disk; split optional durability into lossy async `EventSink` and synchronous atomic `CommitStore` Adapters, with two named profiles (`realtime` zero-storage tested in CI, `standard` shipping both stores visibly at onboarding) + read-only Boot Image. Needs founder ruling on non-rolling config/grant persistence under Principle 8.
+3. **Credential custody & egress (Decision 3):** Mandatory separate confined Tier 2 processes for `vault.sealed` and per-family `auth.broker` (never linked into `totemd`), use-not-read secrets, typed instance-bound brokered calls as the single default (guest-held TLS tunnels only as explicit consented capability), and an honest `NoSealedSecrets` profile on boards lacking TPM 2.0 / Secure Enclave.
+4. **Risk, physical safety & agent authority (Decision 4):** Owner-signed `RiskBinding` (standard-trait floor, unknown = `security`), bus-clamped Schema `max_trust`, Thing-scoped actuation budgets that never sum across Grants, owning-Adapter `[interlock]` declarations with safe-state boot, and monotonic session control-flow taint with host-rendered approval chrome.
+5. **Trust pipeline & Phase 0 cut (Decision 5):** Registry-run deterministic gates (clean rebuild, Merkle closure diff, static scan, behavioural Gate 4 with egress trace), registry-run advisory model audit, TUF-authenticated artifact identity & lineage-continuous updates, quorum-gated revocation (`notify` default for safety/security Things); Phase 0 scoped to the minimal 2-person vertical slice (Rust-first schema, WASI 0.2, framed CBOR-RPC, SQLite stores, `adapter-mqtt-ha-discovery` + `adapter-ha-link`, no public registry until listing-readiness criteria L1–L5 are measured).
+
+To weigh in on any decision, reply with your preferred option letter and falsifying evidence below or open a decision record under `docs/decisions/`.
+
+
