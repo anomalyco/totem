@@ -1,0 +1,48 @@
+flowchart LR
+    subgraph Contracts["Pure Schema & Protocol Crates (No Runtime Deps)"]
+        Schema["totem-schema<br/>Primitives · Events · Policies · Errors"]
+        Proto["totem-protocol<br/>OpenAPI 3.1 · gRPC/Proto · WIT IDL"]
+        Schema --> Proto
+    end
+
+    subgraph Clients["Client & SDK Crates (Never Import Core/Server)"]
+        Codegen["totem-codegen<br/>SDK · CLI · MCP · CodeMode Gen"]
+        Client["totem-client<br/>Typed HTTP/SSE/WS Client"]
+        UIKit["totem-ui-plugin<br/>Client Panel & Slot SDK"]
+        Proto --> Codegen
+        Codegen --> Client
+        Schema --> Client
+        Client --> UIKit
+    end
+
+    subgraph Kernel["totem-core (Rust Microkernel)"]
+        Graph["Node/Capability/Edge<br/>In-Memory Graph"]
+        Bus["Dual Event Bus<br/>(Durable Log + Ephemeral PubSub)"]
+        Policy["Policy Evaluator<br/>(Managed + Wildcard + Unattended)"]
+        Dispatch["Command & Signal<br/>Dispatcher"]
+        Stream["Stream Broker<br/>(Zero-Copy Pipes)"]
+        Sup["Plugin Supervisor<br/>(Boot Order · Generations · Health)"]
+        Host["PluginHost Trait<br/>(Scoped Transform & Runtime Hooks)"]
+
+        Graph <--> Dispatch
+        Policy --> Dispatch
+        Dispatch --> Bus
+        Host --> Graph
+        Host --> Bus
+        Host --> Dispatch
+        Host --> Stream
+        Sup --> Host
+    end
+
+    subgraph Builtins["Default Plugins (Same PluginHost Contract)"]
+        PStore["storage-sqlite / history-ts"]
+        PAuth["auth-local / audit-log"]
+        PAPI["api-http / api-mcp / api-codemode"]
+        PAuto["auto-declarative / auto-codemode"]
+    end
+
+    Schema --> Kernel
+    Proto --> Kernel
+    Host <--> PStore & PAuth & PAPI & PAuto
+    Kernel --> SDK["totem-sdk<br/>(Composes Core + Server + Client)"]
+    Client --> SDK

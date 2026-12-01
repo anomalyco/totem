@@ -1,0 +1,34 @@
+flowchart TB
+    Sup["Plugin Supervisor & Registry<br/>(Manifest Verification · Capability Grants · Hot-Reload Generations)"]
+    Host["Uniform PluginHost Contract<br/>(Transform Hooks · Runtime Hooks · Bus · Dispatch · Streams · Ports)"]
+    Sup --> Host
+
+    subgraph T3["Tier 3: Static-Linked Rust Crates (Distribution Built-ins)"]
+        direction LR
+        T3A["storage-sqlite"]
+        T3B["api-http & api-mcp"]
+        T3C["auth-local & std-traits"]
+        T3Note["Zero FFI overhead · Compiled in · Same trait boundary"]
+    end
+
+    subgraph T1["Tier 1 (Default): WASM Components (Wasmtime + WASI 0.2/0.3 + WIT)"]
+        direction LR
+        T1A["plugin-weather.wasm"]
+        T1B["plugin-bank-simplefin.wasm"]
+        T1C["plugin-smartcar.wasm"]
+        T1D["auto-codemode.wasm"]
+        T1Note["Memory-safe · Fuel/Epoch CPU caps · Capability-only WIT imports · Instant hot-reload"]
+    end
+
+    subgraph T2["Tier 2: Out-of-Process Sidecars (gRPC/Protobuf over UDS · stdio · mTLS TCP)"]
+        direction LR
+        T2A["driver-zigbee (Rust/USB)"]
+        T2B["driver-matter (rs-matter)"]
+        T2C["bridge-ha-python (Python uv venv)"]
+        T2D["edge-node-garage (Remote QUIC)"]
+        T2Note["OS sandbox (seccomp/cgroups) · Raw HW/USB/BLE · Any language · Independent crash restart"]
+    end
+
+    Host <-->|Direct Rust Trait| T3
+    Host <-->|WIT Component Bindings| T1
+    Host <-->|Totem Wire Protocol v1| T2

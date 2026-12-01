@@ -1,0 +1,24 @@
+flowchart TB
+    subgraph T1["Topology 1: Single Box (Pi 5 / Mini PC / Mac)"]
+        SB_Bin["totem-server binary<br/>(Core + Static Built-ins + Wasmtime)"]
+        SB_DB["Local SQLite + TS DB"]
+        SB_Side["Local Tier-2 Sidecars (UDS)<br/>Zigbee · Matter · HA Python Bridge"]
+        SB_Bin <--> SB_DB
+        SB_Bin <--> SB_Side
+    end
+
+    subgraph T2["Topology 2: Hub + Edge Mesh"]
+        Hub["Central Totem Hub<br/>(Core · Graph · Policy · History · UI)"]
+        Edge1["totem-edge (Garage Pi)<br/>OBD-II CAN · Garage Relay · Camera"]
+        Edge2["totem-edge (Workshop)<br/>3D Printer · Zigbee Radio · Local Fallback Rules"]
+        Hub <-->|mTLS gRPC / QUIC over LAN or WireGuard| Edge1
+        Hub <-->|mTLS gRPC / QUIC| Edge2
+    end
+
+    subgraph T3["Topology 3: Outbound Cloud Relay (Zero Open Ports)"]
+        HomeHub["Home Totem Hub<br/>(relay-tunnel plugin)"]
+        Relay["Stateless Cloud Relay<br/>(Opaque Encrypted Frames)"]
+        RemoteClient["Remote Mobile App /<br/>Cloud AI Agent (MCP)"]
+        HomeHub -->|Outbound QUIC / Noise Tunnel| Relay
+        RemoteClient <-->|E2E Encrypted API/MCP| Relay
+    end

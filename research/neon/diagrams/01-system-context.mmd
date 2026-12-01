@@ -1,0 +1,43 @@
+flowchart TB
+    subgraph Humans["Human & Third-Party Surfaces"]
+        Web["Web / Desktop App<br/>(Plugin-Extensible UI)"]
+        Mobile["Mobile Companion App"]
+        CLI["totem CLI"]
+    end
+
+    subgraph Agents["AI Agents & Automation"]
+        MCPClient["External AI Agents<br/>(Claude / OpenCode / Codex)"]
+        CodeMode["Code Mode Scripts<br/>(Confined JS Sandbox)"]
+    end
+
+    subgraph CoreHost["Totem Server (Rust Microkernel + Built-in Plugins)"]
+        API["API Front-End Plugins<br/>(HTTP/SSE · gRPC · MCP · Code Mode)"]
+        Kernel["Totem Microkernel<br/>(Graph · Event Bus · Dispatcher · Stream Broker · Policy · Supervisor)"]
+        Store["Persistence Plugins<br/>(State SQLite/PG · TimeSeries · Blob)"]
+        Auto["Automation Plugins<br/>(Declarative · CodeMode · WASM)"]
+    end
+
+    subgraph Plugins["Provider & Bridge Plugins (Tier 1 WASM · Tier 2 Sidecar)"]
+        WASM["WASM Plugins (Wasmtime/WIT)<br/>Calendar · Bank · Weather · Smartcar · LLM"]
+        Sidecar["Sidecar Drivers (gRPC/UDS)<br/>Zigbee · Matter · Z-Wave · OBD-II · 3D Printer · Robot"]
+        HABridge["HA Compatibility Bridge<br/>(Remote WS + Isolated Python Workers)"]
+    end
+
+    subgraph World["Physical & Digital World"]
+        LocalHW["Local Radios & Hardware<br/>Zigbee/Thread · BLE · CAN · Cameras"]
+        Cloud["Cloud APIs & Services<br/>Tesla · Plaid · Google · OpenAI"]
+        LegacyHA["Existing HA Instance /<br/>3,000+ Python Integrations"]
+    end
+
+    Web & Mobile & CLI -->|Versioned HTTP/SSE/WS| API
+    MCPClient -->|MCP Streamable HTTP/WS| API
+    CodeMode -->|Confined Tool Calls| API
+    API --> Kernel
+    Kernel <--> Store
+    Kernel <--> Auto
+    Kernel <-->|WIT Component ABI| WASM
+    Kernel <-->|Protobuf / UDS / mTLS| Sidecar
+    Kernel <-->|Protobuf / UDS| HABridge
+    WASM --> Cloud
+    Sidecar --> LocalHW
+    HABridge --> LegacyHA
