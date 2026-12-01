@@ -120,11 +120,23 @@ six failure modes that the definitions above must close. These are now part of t
 5. **Schema evolution: both.** The major version is in the name (`brightness@1`), and
    translation adapters map between majors so old flows keep working.
 
+6. **Credentials: break the exfiltration triangle** (proposed, pending the security
+   red-team). No untrusted adapter may hold raw secret material and have internet egress at
+   the same time.
+   - **Default, opaque handles:** the adapter only sees a handle such as
+     `secret://tesla_oauth`. The supervisor's egress boundary (which invariant 7 already
+     requires) injects short-lived tokens only for the manifest's allowed hosts, strips auth on
+     cross-host redirects, and redacts secrets from responses and errors. A compromised
+     update can't steal the refresh token.
+   - **Escape hatch, sealed secret:** local binary protocols (Zigbee or Matter keys, local AES or
+     HMAC framing) declare `secret_mode: direct`, which is flagged at install and in the
+     capability-diff gate, and must have no internet egress (LAN, local CIDR or radio only).
+   - **Cloud APIs that sign request bodies** (HMAC, SigV4, DPoP) use signing operations
+     offered by the egress broker, so the key still never enters the adapter.
+   - Sealing (OS keychain, TPM, age) and OAuth refresh live in a removable vault adapter. The
+     core never holds or routes a secret (principle 8).
+
 ## Open questions
 
 1. What is the smallest grant pattern language that is still enough? (Path globs plus schema
    names is the starting point.)
-2. Where do adapter credentials live? Options: an encrypted vault sealed per adapter, or a
-   supervisor egress proxy that injects short-lived scoped tokens so the adapter never sees
-   the raw secret. The second protects against a compromised adapter update; it costs a
-   proxy in every cloud call.
