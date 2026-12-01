@@ -1,0 +1,401 @@
+//! Clean-room Lutron Caseta LEAP (JSON-over-TLS TCP port 8081) wire types.
+//!
+//! Models the newline-delimited LEAP envelope (`CommuniqueType`, `Header`, `Body`)
+//! and resource/status payloads for areas, devices, zones, occupancy groups,
+//! zone command processors (`GoToLevel`), and keepalive pings.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use totem_adapter_sdk::{SdkError, SdkResult};
+
+/// Standard TCP port for Lutron Caseta LEAP over mutual TLS.
+pub const DEFAULT_LEAP_PORT: u16 = 8081;
+
+pub const AREA_URL: &str = "/area";
+pub const DEVICE_URL: &str = "/device";
+pub const ZONE_URL: &str = "/zone";
+pub const OCCUPANCY_GROUP_URL: &str = "/occupancygroup";
+pub const ZONE_STATUS_URL: &str = "/zone/status";
+pub const OCCUPANCY_GROUP_STATUS_URL: &str = "/occupancygroup/status";
+pub const PING_URL: &str = "/server/1/status/ping";
+
+/// LEAP envelope message discriminator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CommuniqueType {
+    ReadRequest,
+    CreateRequest,
+    SubscribeRequest,
+    UpdateRequest,
+    DeleteRequest,
+    ReadResponse,
+    CreateResponse,
+    SubscribeResponse,
+    UpdateResponse,
+    ExceptionResponse,
+}
+
+/// LEAP message header carrying target URL, correlation tag, and status metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeapHeader {
+    #[serde(rename = "Url")]
+    pub url: String,
+    #[serde(rename = "ClientTag", default, skip_serializing_if = "Option::is_none")]
+    pub client_tag: Option<String>,
+    #[serde(rename = "StatusCode", default, skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<String>,
+    #[serde(
+        rename = "MessageBodyType",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub message_body_type: Option<String>,
+}
+
+impl LeapHeader {
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            client_tag: None,
+            status_code: None,
+            message_body_type: None,
+        }
+    }
+
+    pub fn is_ok(&self) -> bool {
+        self.status_code
+            .as_deref()
+            .is_none_or(|code| code.starts_with('2'))
+    }
+}
+
+/// Complete newline-delimited LEAP JSON envelope.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LeapMessage {
+    #[serde(rename = "CommuniqueType")]
+    pub communique_type: CommuniqueType,
+    #[serde(rename = "Header")]
+    pub header: LeapHeader,
+    #[serde(rename = "Body", default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<Value>,
+}
+
+impl LeapMessage {
+    pub fn read_request(url: impl Into<String>) -> Self {
+        Self {
+            communique_type: CommuniqueType::ReadRequest,
+            header: LeapHeader::new(url),
+            body: None,
+        }
+    }
+
+    pub fn subscribe_request(url: impl Into<String>) -> Self {
+        Self {
+            communique_type: CommuniqueType::SubscribeRequest,
+            header: LeapHeader::new(url),
+            body: None,
+        }
+    }
+
+    pub fn create_request(url: impl Into<String>, body: Value) -> Self {
+        Self {
+            communique_type: CommuniqueType::CreateRequest,
+            header: LeapHeader::new(url),
+            body: Some(body),
+        }
+    }
+
+    /// Builds a `CreateRequest` targeting `/zone/<id>/commandprocessor` with `GoToLevel` (`0..=100`).
+    pub fn go_to_level(zone_id: &str, level: u8) -> Self {
+        let clamped = level.min(100);
+        Self::create_request(
+            format!("/zone/{zone_id}/commandprocessor"),
+            json!({
+                "Command": {
+                    "CommandType": "GoToLevel",
+                    "Parameter": [
+                        { "Type": "Level", "Value": clamped }
+                    ]
+                }
+            }),
+        )
+    }
+
+    /// Builds a keepalive `ReadRequest` targeting `/server/1/status/ping`.
+    pub fn ping_request() -> Self {
+        Self::read_request(PING_URL)
+    }
+
+    pub fn to_value(&self) -> SdkResult<Value> {
+        Ok(serde_json::to_value(self)?)
+    }
+
+    pub fn from_value(val: Value) -> SdkResult<Self> {
+        Ok(serde_json::from_value(val)?)
+    }
+
+    /// Validates that a LEAP response is not an exception or non-2xx status.
+    pub fn check_status(&self) -> SdkResult<()> {
+        if self.communique_type == CommuniqueType::ExceptionResponse || !self.header.is_ok() {
+            let status = self
+                .header
+                .status_code
+                .as_deref()
+                .unwrap_or("exception");
+            return Err(SdkError::handler(
+                "leap_error",
+                format!("LEAP request to '{}' failed: {status}", self.header.url),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn parse_body<T: for<'de> Deserialize<'de>>(&self) -> SdkResult<T> {
+        let body = self.body.clone().unwrap_or(Value::Object(Default::default()));
+        Ok(serde_json::from_value(body)?)
+    }
+}
+
+/// LEAP hypermedia reference object (`{ "href": "/zone/1" }`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Href {
+    pub href: String,
+}
+
+impl Href {
+    pub fn new(href: impl Into<String>) -> Self {
+        Self { href: href.into() }
+    }
+
+    /// Extracts the trailing non-empty segment from an href such as `"/zone/1"` -> `Some("1")`.
+    pub fn id(&self) -> Option<&str> {
+        self.href
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .filter(|seg| !seg.is_empty())
+    }
+}
+
+/// LEAP `/area` resource item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeapArea {
+    pub href: String,
+    #[serde(rename = "Name", default)]
+    pub name: String,
+    #[serde(rename = "AssociatedZones", default)]
+    pub associated_zones: Vec<Href>,
+    #[serde(rename = "AssociatedOccupancyGroups", default)]
+    pub associated_occupancy_groups: Vec<Href>,
+}
+
+/// LEAP `/device` resource item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeapDevice {
+    pub href: String,
+    #[serde(rename = "Name", default)]
+    pub name: String,
+    #[serde(rename = "DeviceType", default)]
+    pub device_type: Option<String>,
+    #[serde(rename = "LocalZones", default)]
+    pub local_zones: Vec<Href>,
+    #[serde(rename = "AssociatedArea", default)]
+    pub associated_area: Option<Href>,
+}
+
+/// LEAP `/zone` resource item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeapZone {
+    pub href: String,
+    #[serde(rename = "Name", default)]
+    pub name: String,
+    #[serde(rename = "ControlType", default)]
+    pub control_type: Option<String>,
+    #[serde(rename = "AssociatedArea", default)]
+    pub associated_area: Option<Href>,
+}
+
+/// LEAP `/occupancygroup` resource item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeapOccupancyGroup {
+    pub href: String,
+    #[serde(rename = "Name", default)]
+    pub name: Option<String>,
+    #[serde(rename = "AssociatedAreas", default)]
+    pub associated_areas: Vec<Href>,
+    #[serde(rename = "AssociatedSensors", default)]
+    pub associated_sensors: Vec<Href>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AreasBody {
+    #[serde(rename = "Areas", default)]
+    pub areas: Vec<LeapArea>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DevicesBody {
+    #[serde(rename = "Devices", default)]
+    pub devices: Vec<LeapDevice>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ZonesBody {
+    #[serde(rename = "Zones", default)]
+    pub zones: Vec<LeapZone>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct OccupancyGroupsBody {
+    #[serde(rename = "OccupancyGroups", default)]
+    pub occupancy_groups: Vec<LeapOccupancyGroup>,
+}
+
+/// Normalized capability classification for a mounted LEAP zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoneKind {
+    Dimmer,
+    Switch,
+}
+
+impl ZoneKind {
+    /// Classifies a zone from its `ControlType` and associated `DeviceType`.
+    pub fn classify(control_type: Option<&str>, device_type: Option<&str>) -> Self {
+        if let Some(ct) = control_type {
+            let lower = ct.to_ascii_lowercase();
+            if lower.contains("dim") {
+                return Self::Dimmer;
+            }
+            if lower.contains("switch") {
+                return Self::Switch;
+            }
+        }
+        if let Some(dt) = device_type {
+            let lower = dt.to_ascii_lowercase();
+            if lower.contains("dimmer") || lower.contains("fanspeed") {
+                return Self::Dimmer;
+            }
+            if lower.contains("switch") {
+                return Self::Switch;
+            }
+        }
+        Self::Switch
+    }
+}
+
+/// LEAP zone status object pushed on `/zone/status` or returned by command replies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoneStatus {
+    #[serde(rename = "Zone")]
+    pub zone: Href,
+    #[serde(rename = "Level", default)]
+    pub level: Option<u8>,
+    #[serde(rename = "SwitchedLevel", default)]
+    pub switched_level: Option<String>,
+}
+
+impl ZoneStatus {
+    /// Converts LEAP `0..=100` level (or `SwitchedLevel`) into normalized `0.0..=1.0`.
+    pub fn normalized_level(&self) -> Option<f64> {
+        if let Some(lvl) = self.level {
+            return Some(f64::from(lvl.min(100)) / 100.0);
+        }
+        self.switched_level.as_deref().and_then(|s| {
+            if s.eq_ignore_ascii_case("On") {
+                Some(1.0)
+            } else if s.eq_ignore_ascii_case("Off") {
+                Some(0.0)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Derives binary power state from `Level` or `SwitchedLevel`.
+    pub fn is_on(&self) -> Option<bool> {
+        if let Some(lvl) = self.level {
+            return Some(lvl > 0);
+        }
+        self.switched_level.as_deref().and_then(|s| {
+            if s.eq_ignore_ascii_case("On") {
+                Some(true)
+            } else if s.eq_ignore_ascii_case("Off") {
+                Some(false)
+            } else {
+                None
+            }
+        })
+    }
+}
+
+/// LEAP occupancy status enumeration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OccupancyStatus {
+    Occupied,
+    Unoccupied,
+    Unknown,
+    #[serde(other)]
+    Other,
+}
+
+/// LEAP occupancy group status object pushed on `/occupancygroup/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OccupancyGroupStatus {
+    #[serde(rename = "OccupancyGroup")]
+    pub occupancy_group: Href,
+    #[serde(rename = "OccupancyStatus")]
+    pub occupancy_status: OccupancyStatus,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ZoneStatusEnvelope {
+    #[serde(rename = "ZoneStatus", default)]
+    single: Option<ZoneStatus>,
+    #[serde(rename = "ZoneStatuses", default)]
+    many: Vec<ZoneStatus>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct OccupancyStatusEnvelope {
+    #[serde(rename = "OccupancyGroupStatus", default)]
+    single: Option<OccupancyGroupStatus>,
+    #[serde(rename = "OccupancyGroupStatuses", default)]
+    many: Vec<OccupancyGroupStatus>,
+}
+
+/// Extracts all `ZoneStatus` records from either singular or plural LEAP bodies.
+pub fn extract_zone_statuses(body: Option<&Value>) -> Vec<ZoneStatus> {
+    let Some(val) = body else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_value::<ZoneStatusEnvelope>(val.clone()) else {
+        return Vec::new();
+    };
+    let mut out = parsed.many;
+    if let Some(single) = parsed.single {
+        out.push(single);
+    }
+    out
+}
+
+/// Extracts all `OccupancyGroupStatus` records from either singular or plural LEAP bodies.
+pub fn extract_occupancy_statuses(body: Option<&Value>) -> Vec<OccupancyGroupStatus> {
+    let Some(val) = body else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_value::<OccupancyStatusEnvelope>(val.clone()) else {
+        return Vec::new();
+    };
+    let mut out = parsed.many;
+    if let Some(single) = parsed.single {
+        out.push(single);
+    }
+    out
+}
+
+/// Extracts a clean path-safe identifier from a LEAP resource `href`.
+pub fn href_id(href: &str) -> Option<&str> {
+    href.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|seg| !seg.is_empty())
+}

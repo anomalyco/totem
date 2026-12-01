@@ -17,6 +17,7 @@ members = [
     "crates/totem-adapter-clock",
     "crates/totem-wasm-host",
     "crates/totem-adapter-vault",
+    "crates/totem-adapter-lutron",
     "crates/totem-mcp",
     "crates/totem-cli",
 ]
