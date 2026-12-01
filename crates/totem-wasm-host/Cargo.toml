@@ -1,0 +1,36 @@
+[package]
+name = "totem-wasm-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Wasmtime Component Model (WIT) and core module sandbox host for Totem adapters"
+
+[dependencies]
+totem-core = { path = "../totem-core" }
+totem-adapter-vault = { path = "../totem-adapter-vault" }
+async-trait.workspace = true
+base64.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+wasmtime = { version = "51", default-features = false, features = [
+    "async",
+    "component-model",
+    "cranelift",
+    "parallel-compilation",
+    "runtime",
+    "std",
+    "wat",
+] }
+
+[dev-dependencies]
+axum.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+wat = "1"

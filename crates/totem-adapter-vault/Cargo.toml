@@ -1,0 +1,38 @@
+[package]
+name = "totem-adapter-vault"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Removable zero-core-knowledge secret vault, OAuth token broker, and Capability-Gated Egress Broker for Totem"
+
+[dependencies]
+totem-core = { path = "../totem-core" }
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
+async-trait.workspace = true
+base64.workspace = true
+bytes = "1"
+chacha20poly1305 = "0.10"
+chrono.workspace = true
+hmac.workspace = true
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+ipnet = "2"
+parking_lot.workspace = true
+rand_core = { version = "0.6", features = ["getrandom"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+url = "2"
+uuid.workspace = true
+webpki-roots = "1"
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+axum.workspace = true
