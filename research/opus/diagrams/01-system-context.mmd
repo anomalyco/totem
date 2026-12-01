@@ -1,0 +1,47 @@
+flowchart LR
+  subgraph People["People and agents"]
+    U["Residents<br/>web, desktop, mobile, TV, watch"]
+    AG["AI agents<br/>MCP clients, local LLMs"]
+    DEV["Developers, scripts, CLI"]
+  end
+  subgraph Front["API front-end plugins"]
+    HTTP["api.http<br/>REST + WebSocket/SSE"]
+    MCPP["api.mcp<br/>MCP server"]
+    CMJ["codemode.js<br/>sandboxed scripts"]
+  end
+  subgraph Core["totemd"]
+    K["Kernel<br/>supervisor, graph, bus,<br/>invoker + PEP, schema registry"]
+  end
+  subgraph Plugins["Plugins: in-box and installed"]
+    SYS["storage, auth, policy, vault,<br/>recorder, automation, discovery"]
+    ZB["zigbee, zwave, matter, thread"]
+    CAR["vehicle clouds, OBD-II"]
+    SVC["calendar, bank feed, weather"]
+    LLMP["llm providers"]
+    HAB["ha-link and ha-host"]
+  end
+  subgraph World["Outside world"]
+    RAD["Radios: Zigbee, Thread, Z-Wave, BLE"]
+    LAN["LAN: ESPHome, MQTT, IP devices"]
+    CLOUD["Cloud APIs"]
+    HA["Existing Home Assistant"]
+  end
+  U --> HTTP
+  AG --> MCPP
+  DEV --> HTTP
+  DEV --> CMJ
+  HTTP --> K
+  MCPP --> K
+  CMJ --> K
+  K <--> SYS
+  K <--> ZB
+  K <--> CAR
+  K <--> SVC
+  K <--> LLMP
+  K <--> HAB
+  ZB --> RAD
+  CAR --> CLOUD
+  SVC --> CLOUD
+  LLMP --> CLOUD
+  HAB --> HA
+  HAB --> LAN

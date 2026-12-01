@@ -1,0 +1,25 @@
+flowchart TB
+  subgraph A["A. Single box"]
+    A1["totemd, profile appliance<br/>kernel + in-box plugins"]
+    A2["Tier 2 workers<br/>ha-host, zwave-js, matter.js"]
+    A3["USB radios<br/>Zigbee, Thread, Z-Wave"]
+    A1 --- A2
+    A1 --- A3
+  end
+  subgraph B["B. Hub and edge nodes"]
+    B1["Hub: totemd, profile appliance<br/>graph, automations, history"]
+    B2["Edge node, basement<br/>profile node, zigbee plugin"]
+    B3["Edge node, garage<br/>BLE OBD-II, door sensors"]
+    B4["Edge node, office<br/>BLE scanner, presence"]
+    B1 <-->|"QUIC + mTLS"| B2
+    B1 <-->|"QUIC + mTLS"| B3
+    B1 <-->|"QUIC + mTLS"| B4
+  end
+  subgraph C["C. Cloud relay or cloud core"]
+    C1["Relay<br/>E2E tunnel and push, ciphertext only"]
+    C2["Cloud-hosted core<br/>profile cloud"]
+    C3["Remote clients and agents"]
+  end
+  C3 --> C1
+  C1 <-->|"outbound tunnel from home"| B1
+  C2 <-->|"federation"| B2

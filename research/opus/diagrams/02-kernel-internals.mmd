@@ -1,0 +1,30 @@
+flowchart TB
+  subgraph Kernel["totemd kernel (Rust, target under 15k LOC)"]
+    direction TB
+    BOOT["Boot loader<br/>reads boot.toml only"]
+    SUP["Supervisor + linker<br/>generations, DAG, restart, hot reload"]
+    REG["Schema registry<br/>Interfaces, relation kinds, events"]
+    GRAPH["Graph<br/>Things, Interfaces, Relations,<br/>last-value cache"]
+    BUS["Bus<br/>ordered fan-out, durable + ephemeral,<br/>exact or coalesced delivery"]
+    INV["Invoker<br/>routing, deadlines, jobs"]
+    PEP["PEP<br/>every read, write, invoke,<br/>subscribe and link is checked"]
+    HOOK["Hook chain<br/>typed interceptors"]
+    BOOT --> SUP
+    SUP --> REG
+    SUP --> GRAPH
+    INV --> PEP
+    PEP --> HOOK
+    GRAPH --> BUS
+    INV --> BUS
+  end
+  PDP["policy.rules plugin<br/>decides allow, ask, deny"]
+  STORE["storage.sqlite plugin<br/>log, kv, blob"]
+  RT["runtime.wasm and runtime.process plugins"]
+  FE["api.http, api.mcp plugins"]
+  DEVP["device and service plugins"]
+  PEP -- "decide" --> PDP
+  BUS -- "append durable events" --> STORE
+  SUP -- "instantiate guests" --> RT
+  FE -- "operations" --> INV
+  INV -- "invoke" --> DEVP
+  DEVP -- "report, emit, upsert" --> GRAPH

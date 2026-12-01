@@ -1,0 +1,21 @@
+stateDiagram-v2
+  [*] --> Resolved: manifest read, signature checked
+  Resolved --> AwaitingApproval: new or widened grants
+  AwaitingApproval --> Linking: user or policy approves
+  Resolved --> Linking: grants unchanged
+  Linking --> Activating: required services bound
+  Linking --> Waiting: a required service is missing
+  Waiting --> Linking: provider appears
+  Activating --> Active: activate ok
+  Activating --> Failed: activate error
+  Active --> Degraded: health check fails
+  Degraded --> Active: recovers
+  Active --> Restarting: trap, crash or watchdog
+  Degraded --> Restarting: unhealthy too long
+  Restarting --> Activating: backoff elapsed
+  Restarting --> Failed: circuit breaker opens
+  Active --> Activating: new revision, hot reload
+  Failed --> Activating: new revision or manual retry
+  Active --> Stopped: disabled or uninstalled
+  Failed --> Stopped: disabled or uninstalled
+  Stopped --> [*]

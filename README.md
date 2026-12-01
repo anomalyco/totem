@@ -15,6 +15,7 @@ Totem is an early design study, not working software yet. The idea:
 | Document | What it is |
 | --- | --- |
 | [research/BRIEF.md](research/BRIEF.md) | The prompt every researcher was given |
+| [research/opus/architecture.md](research/opus/architecture.md) | Architecture proposal from Claude Opus 5.5, with 10 diagrams in [research/opus/diagrams](research/opus/diagrams) |
 | [research/neon/architecture.md](research/neon/architecture.md) | Architecture proposal from Gemini 4 Neon, with 7 diagrams in [research/neon/diagrams](research/neon/diagrams) |
 
 The proposals were written independently from the same brief, so they disagree in places. Their working names have been changed to Totem.

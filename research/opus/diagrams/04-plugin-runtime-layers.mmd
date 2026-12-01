@@ -1,0 +1,30 @@
+flowchart TB
+  subgraph Contract["One contract"]
+    WIT["totem:kernel WIT world<br/>host imports + guest exports"]
+    IFACE["Interface schemas<br/>.iface.toml, types in WIT syntax"]
+  end
+  subgraph Bindings["Generated bindings"]
+    RS["Rust trait: Plugin + Host"]
+    WG["wit-bindgen guest bindings<br/>Rust, Go, JS, Python"]
+    PEER["totem-peer libraries<br/>wRPC over UDS, QUIC, WS"]
+  end
+  subgraph Tiers["Runtime tiers"]
+    T0["Tier 0: static in-box Rust<br/>storage, transports, api.http, runtimes"]
+    T1["Tier 1: WASM components in wasmtime<br/>integrations, automations, lenses"]
+    T2["Tier 2: processes, local or remote<br/>ha-host Python, zwave-js, matter.js, vendor SDKs"]
+    DY["Rust dylib: rejected"]
+  end
+  K["Kernel: one Host API, one PEP"]
+  WIT --> RS
+  WIT --> WG
+  WIT --> PEER
+  IFACE --> RS
+  IFACE --> WG
+  IFACE --> PEER
+  RS --> T0
+  WG --> T1
+  PEER --> T2
+  T0 --> K
+  T1 -- "runtime.wasm plugin" --> K
+  T2 -- "runtime.process plugin" --> K
+  DY -. "no stable ABI, no isolation" .-> K

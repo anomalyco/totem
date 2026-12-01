@@ -1,0 +1,29 @@
+sequenceDiagram
+  autonumber
+  actor A as Agent
+  participant M as api.mcp
+  participant K as Kernel + PEP
+  participant E as automation.flow engine
+  participant H as recorder, history replay
+  participant Ph as Alex phone
+  participant L as Audit log
+  A->>M: search car, calendar, weather, Alex presence
+  M->>K: things.query and interfaces.get
+  K-->>M: Things and member schemas
+  M-->>A: schemas with risk classes
+  A->>M: propose_automation with draft rule
+  M->>K: invoke automation.engine propose
+  K->>E: propose draft, cause agent on behalf of Alex
+  E->>E: parse and type-check against Interfaces
+  E->>E: derive required grants from touched members
+  E->>H: simulate over last 14 days
+  H-->>E: would have fired 6 times, 0 errors
+  E-->>K: Proposal Thing, pending review
+  K->>Ph: review request with summary, grants and simulation
+  K-->>M: proposal id, pending
+  M-->>A: pending human review
+  Ph->>K: approve, add condition weekdays only
+  K->>E: activate revision 1 with approved unattended grants
+  E->>K: subscribe trigger selectors
+  K->>L: authored by agent, approved by Alex, grants listed
+  K-->>M: resource updated, rule active
