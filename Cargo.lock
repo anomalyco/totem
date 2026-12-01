@@ -2803,6 +2803,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-adapter-insteon"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
+ "totem-adapter-sdk",
+ "totem-core",
+ "tracing",
+]
+
+[[package]]
 name = "totem-adapter-lutron"
 version = "0.1.0"
 dependencies = [

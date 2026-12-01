@@ -19,6 +19,7 @@ members = [
     "crates/totem-adapter-vault",
     "crates/totem-adapter-lutron",
     "crates/totem-adapter-hue",
+    "crates/totem-adapter-insteon",
     "crates/totem-mcp",
     "crates/totem-cli",
 ]

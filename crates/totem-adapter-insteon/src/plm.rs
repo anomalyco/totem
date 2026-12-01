@@ -1,0 +1,582 @@
+//! High-level half-duplex Insteon 2413S PLM session built on `totem-adapter-sdk`'s
+//! [`SerialFrameClient`].
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
+use totem_adapter_sdk::{
+    ByteTransport, SdkError, SdkResult, SerialFrameClient, SerialFrameConfig,
+};
+
+use crate::device::ModemInfo;
+use crate::protocol::{
+    AllLinkRecord, ExtendedMessage, InsteonAddress, InsteonPlmCodec, MessageFlags, MessageType,
+    PlmFrame, StandardMessage, CMD_ID_REQUEST, CMD_STATUS_REQUEST, CMD_THERMOSTAT_STATUS,
+};
+
+const MAX_ALDB_RECORDS: usize = 4096;
+
+/// Unsolicited Insteon message delivered from the PLM to the adapter event loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnsolicitedInsteonMessage {
+    Standard(StandardMessage),
+    Extended(ExtendedMessage),
+}
+
+/// Reply returned by a thermostat `cmd1 = 0x6A` status query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThermostatStatusReply {
+    Standard(StandardMessage),
+    Extended(ExtendedMessage),
+}
+
+/// Timing and retry tuning for [`InsteonPlmSession`].
+#[derive(Debug, Clone)]
+pub struct PlmSessionConfig {
+    pub serial: SerialFrameConfig,
+    pub nak_retries: usize,
+    pub nak_retry_delay: Duration,
+    pub device_ack_timeout: Duration,
+    pub aldb_record_timeout: Duration,
+}
+
+impl Default for PlmSessionConfig {
+    fn default() -> Self {
+        Self {
+            serial: SerialFrameConfig::default(),
+            nak_retries: 3,
+            nak_retry_delay: Duration::from_millis(40),
+            device_ack_timeout: Duration::from_secs(2),
+            aldb_record_timeout: Duration::from_secs(2),
+        }
+    }
+}
+
+struct WaiterRegistry {
+    direct: Mutex<HashMap<InsteonAddress, oneshot::Sender<StandardMessage>>>,
+    extended: Mutex<HashMap<InsteonAddress, oneshot::Sender<ExtendedMessage>>>,
+    id_broadcast: Mutex<HashMap<InsteonAddress, oneshot::Sender<StandardMessage>>>,
+}
+
+impl WaiterRegistry {
+    fn new() -> Self {
+        Self {
+            direct: Mutex::new(HashMap::new()),
+            extended: Mutex::new(HashMap::new()),
+            id_broadcast: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+struct DirectWaiterGuard {
+    addr: InsteonAddress,
+    registry: Arc<WaiterRegistry>,
+}
+
+impl Drop for DirectWaiterGuard {
+    fn drop(&mut self) {
+        self.registry.direct.lock().remove(&self.addr);
+    }
+}
+
+struct ExtendedWaiterGuard {
+    addr: InsteonAddress,
+    registry: Arc<WaiterRegistry>,
+}
+
+impl Drop for ExtendedWaiterGuard {
+    fn drop(&mut self) {
+        self.registry.extended.lock().remove(&self.addr);
+    }
+}
+
+struct IdWaiterGuard {
+    addr: InsteonAddress,
+    registry: Arc<WaiterRegistry>,
+}
+
+impl Drop for IdWaiterGuard {
+    fn drop(&mut self) {
+        self.registry.id_broadcast.lock().remove(&self.addr);
+    }
+}
+
+/// Serialized half-duplex Insteon 2413S PLM session built over [`SerialFrameClient`].
+#[derive(Clone)]
+pub struct InsteonPlmSession {
+    client: SerialFrameClient<PlmFrame>,
+    config: PlmSessionConfig,
+    command_lock: Arc<AsyncMutex<()>>,
+    aldb_rx: Arc<AsyncMutex<mpsc::Receiver<AllLinkRecord>>>,
+    waiters: Arc<WaiterRegistry>,
+}
+
+impl InsteonPlmSession {
+    /// Spawns the underlying [`SerialFrameClient`] and inbound frame router over `transport`.
+    pub fn spawn<T: ByteTransport>(
+        transport: T,
+        config: PlmSessionConfig,
+        shutdown: watch::Receiver<bool>,
+    ) -> (Self, mpsc::Receiver<UnsolicitedInsteonMessage>) {
+        let (client, mut inbound_rx) = SerialFrameClient::spawn(
+            transport,
+            InsteonPlmCodec::new(),
+            config.serial.clone(),
+            shutdown.clone(),
+        );
+        let (aldb_tx, aldb_rx) = mpsc::channel::<AllLinkRecord>(64);
+        let (unsolicited_tx, unsolicited_rx) = mpsc::channel::<UnsolicitedInsteonMessage>(128);
+        let waiters = Arc::new(WaiterRegistry::new());
+
+        let router_waiters = Arc::clone(&waiters);
+        let mut router_shutdown = shutdown;
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    changed = router_shutdown.changed() => {
+                        if changed.is_err() || *router_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    maybe_frame = inbound_rx.recv() => {
+                        let Some(frame) = maybe_frame else {
+                            break;
+                        };
+                        match frame {
+                            PlmFrame::AllLinkRecordResponse(rec) => {
+                                let _ = aldb_tx.send(rec).await;
+                            }
+                            PlmFrame::StandardMessageReceived(msg) => {
+                                match msg.flags.message_type() {
+                                    MessageType::DirectAck | MessageType::DirectNak => {
+                                        let waiter = router_waiters.direct.lock().remove(&msg.from);
+                                        if let Some(tx) = waiter {
+                                            let _ = tx.send(msg);
+                                        } else {
+                                            let _ = unsolicited_tx
+                                                .send(UnsolicitedInsteonMessage::Standard(msg))
+                                                .await;
+                                        }
+                                    }
+                                    MessageType::Broadcast => {
+                                        let waiter =
+                                            router_waiters.id_broadcast.lock().remove(&msg.from);
+                                        if let Some(tx) = waiter {
+                                            let _ = tx.send(msg);
+                                        } else {
+                                            let _ = unsolicited_tx
+                                                .send(UnsolicitedInsteonMessage::Standard(msg))
+                                                .await;
+                                        }
+                                    }
+                                    _ => {
+                                        let _ = unsolicited_tx
+                                            .send(UnsolicitedInsteonMessage::Standard(msg))
+                                            .await;
+                                    }
+                                }
+                            }
+                            PlmFrame::ExtendedMessageReceived(msg) => {
+                                let waiter = router_waiters.extended.lock().remove(&msg.from);
+                                if let Some(tx) = waiter {
+                                    let _ = tx.send(msg);
+                                } else {
+                                    let _ = unsolicited_tx
+                                        .send(UnsolicitedInsteonMessage::Extended(msg))
+                                        .await;
+                                }
+                            }
+                            PlmFrame::Other { cmd, .. } => {
+                                tracing::debug!(cmd = format!("0x{cmd:02X}"), "ignored auxiliary PLM frame");
+                            }
+                            other => {
+                                tracing::debug!(frame = ?other, "ignored unexpected inbound PLM frame");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let session = Self {
+            client,
+            config,
+            command_lock: Arc::new(AsyncMutex::new(())),
+            aldb_rx: Arc::new(AsyncMutex::new(aldb_rx)),
+            waiters,
+        };
+        (session, unsolicited_rx)
+    }
+
+    /// Executes `0x60` Get IM Info (with `0x15` NAK retry) to identify the 2413S PLM.
+    pub async fn get_im_info(&self) -> SdkResult<ModemInfo> {
+        let _guard = self.command_lock.lock().await;
+        for attempt in 0..=self.config.nak_retries {
+            let reply = self
+                .client
+                .exchange(PlmFrame::GetImInfoRequest, |f| {
+                    matches!(f, PlmFrame::GetImInfoResponse { .. })
+                })
+                .await?;
+            if let PlmFrame::GetImInfoResponse {
+                address,
+                devcat,
+                subcat,
+                firmware,
+                ack,
+            } = reply
+            {
+                if ack {
+                    return Ok(ModemInfo {
+                        address,
+                        devcat,
+                        subcat,
+                        firmware,
+                    });
+                }
+                if attempt < self.config.nak_retries && !self.config.nak_retry_delay.is_zero() {
+                    tokio::time::sleep(self.config.nak_retry_delay).await;
+                }
+            }
+        }
+        Err(SdkError::handler(
+            "plm_nak",
+            "PLM returned 0x15 NAK for 0x60 Get IM Info after retries",
+        ))
+    }
+
+    /// Walks the PLM's ALL-Link Database (`0x69` First + repeated `0x6A` Next -> `0x57` records).
+    pub async fn walk_aldb(&self) -> SdkResult<Vec<AllLinkRecord>> {
+        let _guard = self.command_lock.lock().await;
+        let mut aldb_rx = self.aldb_rx.lock().await;
+        while aldb_rx.try_recv().is_ok() {}
+
+        let mut records = Vec::new();
+        let first = self
+            .client
+            .exchange(PlmFrame::GetFirstAllLinkRecordRequest, |f| {
+                matches!(f, PlmFrame::GetFirstAllLinkRecordResponse { .. })
+            })
+            .await?;
+        let PlmFrame::GetFirstAllLinkRecordResponse { ack } = first else {
+            return Err(SdkError::Protocol(
+                "unexpected frame replying to 0x69 Get First ALL-Link Record".to_string(),
+            ));
+        };
+        if !ack {
+            return Ok(records);
+        }
+
+        loop {
+            let rec = tokio::time::timeout(self.config.aldb_record_timeout, aldb_rx.recv())
+                .await
+                .map_err(|_| {
+                    SdkError::Timeout("timed out waiting for 0x57 ALL-Link Record".to_string())
+                })?
+                .ok_or_else(|| SdkError::Disconnected("PLM inbound router closed".to_string()))?;
+            records.push(rec);
+
+            if records.len() >= MAX_ALDB_RECORDS {
+                tracing::warn!(limit = MAX_ALDB_RECORDS, "stopped ALDB walk at safety cap");
+                break;
+            }
+
+            let next = self
+                .client
+                .exchange(PlmFrame::GetNextAllLinkRecordRequest, |f| {
+                    matches!(f, PlmFrame::GetNextAllLinkRecordResponse { .. })
+                })
+                .await?;
+            let PlmFrame::GetNextAllLinkRecordResponse { ack } = next else {
+                return Err(SdkError::Protocol(
+                    "unexpected frame replying to 0x6A Get Next ALL-Link Record".to_string(),
+                ));
+            };
+            if !ack {
+                break;
+            }
+        }
+
+        Ok(records)
+    }
+
+    /// Sends a `0x62` Insteon Standard Direct Command, retries on `0x15` NAK, and awaits
+    /// the target device's `0x50` Direct ACK/NAK.
+    pub async fn send_direct_standard(
+        &self,
+        to: InsteonAddress,
+        cmd1: u8,
+        cmd2: u8,
+    ) -> SdkResult<StandardMessage> {
+        let _guard = self.command_lock.lock().await;
+        self.send_direct_standard_locked(to, cmd1, cmd2).await
+    }
+
+    async fn send_direct_standard_locked(
+        &self,
+        to: InsteonAddress,
+        cmd1: u8,
+        cmd2: u8,
+    ) -> SdkResult<StandardMessage> {
+        let (tx, rx) = oneshot::channel();
+        self.waiters.direct.lock().insert(to, tx);
+        let _waiter_guard = DirectWaiterGuard {
+            addr: to,
+            registry: Arc::clone(&self.waiters),
+        };
+
+        self.transmit_standard_with_nak_retry(to, MessageFlags::direct_standard(), cmd1, cmd2)
+            .await?;
+
+        let msg = tokio::time::timeout(self.config.device_ack_timeout, rx)
+            .await
+            .map_err(|_| {
+                SdkError::Timeout(format!(
+                    "timed out waiting for 0x50 Direct ACK from Insteon device {to} (cmd1=0x{cmd1:02X})"
+                ))
+            })?
+            .map_err(|_| SdkError::Disconnected("PLM direct-ACK waiter dropped".to_string()))?;
+
+        match msg.flags.message_type() {
+            MessageType::DirectAck => Ok(msg),
+            MessageType::DirectNak => Err(SdkError::handler(
+                "device_nak",
+                format!(
+                    "Insteon device {to} returned Direct NAK (cmd1=0x{:02X}, cmd2=0x{:02X})",
+                    msg.cmd1, msg.cmd2
+                ),
+            )),
+            other => Err(SdkError::Protocol(format!(
+                "unexpected message type {other:?} replying to direct command for {to}"
+            ))),
+        }
+    }
+
+    /// Sends a `0x62` Insteon Extended Direct Command, retries on `0x15` NAK, and awaits
+    /// the target device's `0x50` Direct ACK/NAK.
+    pub async fn send_direct_extended(
+        &self,
+        to: InsteonAddress,
+        cmd1: u8,
+        cmd2: u8,
+        user_data: [u8; 14],
+    ) -> SdkResult<StandardMessage> {
+        let _guard = self.command_lock.lock().await;
+        let (tx, rx) = oneshot::channel();
+        self.waiters.direct.lock().insert(to, tx);
+        let _waiter_guard = DirectWaiterGuard {
+            addr: to,
+            registry: Arc::clone(&self.waiters),
+        };
+
+        let mut plm_acked = false;
+        for attempt in 0..=self.config.nak_retries {
+            let reply = self
+                .client
+                .exchange(
+                    PlmFrame::SendExtendedMessage {
+                        to,
+                        flags: MessageFlags::direct_extended(),
+                        cmd1,
+                        cmd2,
+                        user_data,
+                    },
+                    move |f| {
+                        matches!(
+                            f,
+                            PlmFrame::SendExtendedMessageAck {
+                                to: r_to,
+                                cmd1: r_c1,
+                                cmd2: r_c2,
+                                ..
+                            } if *r_to == to && *r_c1 == cmd1 && *r_c2 == cmd2
+                        )
+                    },
+                )
+                .await?;
+            if let PlmFrame::SendExtendedMessageAck { ack, .. } = reply {
+                if ack {
+                    plm_acked = true;
+                    break;
+                }
+                if attempt < self.config.nak_retries && !self.config.nak_retry_delay.is_zero() {
+                    tokio::time::sleep(self.config.nak_retry_delay).await;
+                }
+            }
+        }
+        if !plm_acked {
+            return Err(SdkError::handler(
+                "plm_nak",
+                format!(
+                    "PLM returned 0x15 NAK for extended 0x62 command to {to} (cmd1=0x{cmd1:02X}) after retries"
+                ),
+            ));
+        }
+
+        let msg = tokio::time::timeout(self.config.device_ack_timeout, rx)
+            .await
+            .map_err(|_| {
+                SdkError::Timeout(format!(
+                    "timed out waiting for 0x50 Direct ACK from Insteon device {to} (ext cmd1=0x{cmd1:02X})"
+                ))
+            })?
+            .map_err(|_| SdkError::Disconnected("PLM direct-ACK waiter dropped".to_string()))?;
+
+        match msg.flags.message_type() {
+            MessageType::DirectAck => Ok(msg),
+            MessageType::DirectNak => Err(SdkError::handler(
+                "device_nak",
+                format!(
+                    "Insteon device {to} returned Direct NAK for extended cmd1=0x{:02X}",
+                    msg.cmd1
+                ),
+            )),
+            other => Err(SdkError::Protocol(format!(
+                "unexpected message type {other:?} replying to extended command for {to}"
+            ))),
+        }
+    }
+
+    /// Sends `cmd1 = 0x10` ID Request and extracts `(devcat, subcat, firmware)` from the
+    /// device's `0x50` Broadcast reply (`to = [devcat, subcat, firmware]`).
+    pub async fn request_device_id(&self, to: InsteonAddress) -> SdkResult<(u8, u8, u8)> {
+        let _guard = self.command_lock.lock().await;
+        let (id_tx, id_rx) = oneshot::channel();
+        self.waiters.id_broadcast.lock().insert(to, id_tx);
+        let _id_guard = IdWaiterGuard {
+            addr: to,
+            registry: Arc::clone(&self.waiters),
+        };
+
+        let _ack = self
+            .send_direct_standard_locked(to, CMD_ID_REQUEST, 0x00)
+            .await?;
+
+        let broadcast = tokio::time::timeout(self.config.device_ack_timeout, id_rx)
+            .await
+            .map_err(|_| {
+                SdkError::Timeout(format!(
+                    "timed out waiting for 0x50 ID Broadcast from Insteon device {to}"
+                ))
+            })?
+            .map_err(|_| SdkError::Disconnected("PLM ID waiter dropped".to_string()))?;
+
+        let [devcat, subcat, firmware] = *broadcast.to.as_bytes();
+        Ok((devcat, subcat, firmware))
+    }
+
+    /// Queries current dimmer/switch level using `cmd1 = 0x19, cmd2 = 0x00`.
+    pub async fn query_status(&self, to: InsteonAddress) -> SdkResult<StandardMessage> {
+        self.send_direct_standard(to, CMD_STATUS_REQUEST, 0x00)
+            .await
+    }
+
+    /// Queries thermostat status using `cmd1 = 0x6A, cmd2 = 0x00`, accepting either a
+    /// `0x51` Extended status report or a `0x50` Standard Direct ACK.
+    pub async fn query_thermostat_status(
+        &self,
+        to: InsteonAddress,
+    ) -> SdkResult<ThermostatStatusReply> {
+        let _guard = self.command_lock.lock().await;
+        let (direct_tx, direct_rx) = oneshot::channel();
+        let (ext_tx, ext_rx) = oneshot::channel();
+        self.waiters.direct.lock().insert(to, direct_tx);
+        self.waiters.extended.lock().insert(to, ext_tx);
+        let _d_guard = DirectWaiterGuard {
+            addr: to,
+            registry: Arc::clone(&self.waiters),
+        };
+        let _e_guard = ExtendedWaiterGuard {
+            addr: to,
+            registry: Arc::clone(&self.waiters),
+        };
+
+        self.transmit_standard_with_nak_retry(
+            to,
+            MessageFlags::direct_standard(),
+            CMD_THERMOSTAT_STATUS,
+            0x00,
+        )
+        .await?;
+
+        let wait_fut = async {
+            tokio::select! {
+                res = ext_rx => {
+                    let msg = res.map_err(|_| SdkError::Disconnected("extended waiter dropped".to_string()))?;
+                    Ok(ThermostatStatusReply::Extended(msg))
+                }
+                res = direct_rx => {
+                    let msg = res.map_err(|_| SdkError::Disconnected("direct waiter dropped".to_string()))?;
+                    match msg.flags.message_type() {
+                        MessageType::DirectAck => Ok(ThermostatStatusReply::Standard(msg)),
+                        MessageType::DirectNak => Err(SdkError::handler(
+                            "device_nak",
+                            format!("Insteon thermostat {to} returned Direct NAK for 0x6A status query"),
+                        )),
+                        other => Err(SdkError::Protocol(format!(
+                            "unexpected reply {other:?} to 0x6A status query from {to}"
+                        ))),
+                    }
+                }
+            }
+        };
+
+        tokio::time::timeout(self.config.device_ack_timeout, wait_fut)
+            .await
+            .map_err(|_| {
+                SdkError::Timeout(format!(
+                    "timed out waiting for 0x6A thermostat status reply from {to}"
+                ))
+            })?
+    }
+
+    async fn transmit_standard_with_nak_retry(
+        &self,
+        to: InsteonAddress,
+        flags: MessageFlags,
+        cmd1: u8,
+        cmd2: u8,
+    ) -> SdkResult<()> {
+        for attempt in 0..=self.config.nak_retries {
+            let reply = self
+                .client
+                .exchange(
+                    PlmFrame::SendStandardMessage {
+                        to,
+                        flags,
+                        cmd1,
+                        cmd2,
+                    },
+                    move |f| {
+                        matches!(
+                            f,
+                            PlmFrame::SendStandardMessageAck {
+                                to: r_to,
+                                cmd1: r_c1,
+                                cmd2: r_c2,
+                                ..
+                            } if *r_to == to && *r_c1 == cmd1 && *r_c2 == cmd2
+                        )
+                    },
+                )
+                .await?;
+            if let PlmFrame::SendStandardMessageAck { ack, .. } = reply {
+                if ack {
+                    return Ok(());
+                }
+                if attempt < self.config.nak_retries && !self.config.nak_retry_delay.is_zero() {
+                    tokio::time::sleep(self.config.nak_retry_delay).await;
+                }
+            }
+        }
+        Err(SdkError::handler(
+            "plm_nak",
+            format!(
+                "PLM returned 0x15 NAK for 0x62 command to {to} (cmd1=0x{cmd1:02X}, cmd2=0x{cmd2:02X}) after retries"
+            ),
+        ))
+    }
+}

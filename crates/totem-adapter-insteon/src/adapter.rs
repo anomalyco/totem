@@ -1,0 +1,700 @@
+//! Totem [`AdapterApp`] wrapper for the Insteon 2413S Serial PLM protocol.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use parking_lot::{Mutex, RwLock};
+use tokio::sync::watch;
+use totem_adapter_sdk::schemas::{
+    BrightnessState, HumidityReading, SwitchState, TemperatureReading, ThermostatState,
+};
+use totem_adapter_sdk::{
+    AdapterApp, AdapterRuntime, ByteTransport, HandlerResponse, RequestContext, SdkError,
+    SdkResult,
+};
+use totem_core::Path;
+
+use crate::device::{
+    hvac_action_from_wire, DeviceCategory, DiscoverySummary, ManagedDevice, ThermostatMode,
+};
+use crate::plm::{
+    InsteonPlmSession, PlmSessionConfig, ThermostatStatusReply, UnsolicitedInsteonMessage,
+};
+use crate::protocol::{
+    brightness_to_insteon, celsius_to_insteon_half_f, insteon_half_f_to_celsius,
+    insteon_to_brightness, AllLinkRecord, ExtendedMessage, InsteonAddress, MessageType,
+    StandardMessage, CMD_LIGHT_FAST_OFF, CMD_LIGHT_FAST_ON, CMD_LIGHT_OFF, CMD_LIGHT_ON,
+    CMD_THERMOSTAT_CONTROL, CMD_THERMOSTAT_COOL_SETPOINT, CMD_THERMOSTAT_HEAT_SETPOINT,
+    CMD_THERMOSTAT_HUMIDITY_CHANGE, CMD_THERMOSTAT_MODE_CHANGE, CMD_THERMOSTAT_STATUS,
+    CMD_THERMOSTAT_TEMP_CHANGE,
+};
+
+/// Configuration for building an [`InsteonAdapter`].
+#[derive(Debug, Clone)]
+pub struct InsteonConfig {
+    pub name: String,
+    pub owned_prefix: String,
+    pub hardware_spec: String,
+    pub session: PlmSessionConfig,
+}
+
+impl Default for InsteonConfig {
+    fn default() -> Self {
+        Self {
+            name: "insteon-plm".to_string(),
+            owned_prefix: "/insteon".to_string(),
+            hardware_spec: "serial:insteon-2413s".to_string(),
+            session: PlmSessionConfig::default(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct AdapterState {
+    session: Mutex<Option<InsteonPlmSession>>,
+    by_address: RwLock<HashMap<InsteonAddress, ManagedDevice>>,
+    by_path: RwLock<HashMap<Path, InsteonAddress>>,
+}
+
+impl AdapterState {
+    fn session(&self) -> SdkResult<InsteonPlmSession> {
+        self.session
+            .lock()
+            .clone()
+            .ok_or_else(|| SdkError::Disconnected("Insteon PLM session is not ready".to_string()))
+    }
+
+    fn device_by_path(&self, path: &Path) -> SdkResult<ManagedDevice> {
+        let addr = *self.by_path.read().get(path).ok_or_else(|| {
+            SdkError::handler(
+                "unknown_device",
+                format!("no Insteon device mounted at '{path}'"),
+            )
+        })?;
+        self.by_address.read().get(&addr).cloned().ok_or_else(|| {
+            SdkError::handler(
+                "unknown_device",
+                format!("Insteon device '{addr}' missing from registry"),
+            )
+        })
+    }
+
+    fn device_by_address(&self, addr: InsteonAddress) -> Option<ManagedDevice> {
+        self.by_address.read().get(&addr).cloned()
+    }
+}
+
+/// Complete Insteon 2413S Serial PLM Adapter built directly on [`AdapterApp`].
+pub struct InsteonAdapter {
+    app: Arc<AdapterApp>,
+    state: Arc<AdapterState>,
+    discovery_rx: watch::Receiver<Option<Result<DiscoverySummary, String>>>,
+}
+
+impl InsteonAdapter {
+    /// Builds a validated [`InsteonAdapter`] over any [`ByteTransport`].
+    pub fn build<T: ByteTransport>(transport: T, config: InsteonConfig) -> SdkResult<Self> {
+        let state = Arc::new(AdapterState::default());
+        let (discovery_tx, discovery_rx) =
+            watch::channel::<Option<Result<DiscoverySummary, String>>>(None);
+        let transport_slot = Arc::new(Mutex::new(Some(transport)));
+
+        let prefix = config.owned_prefix.trim_end_matches('/').to_string();
+        let all_glob = format!("{prefix}/**");
+        let dimmer_glob = format!("{prefix}/dimmer/**");
+        let thermostat_glob = format!("{prefix}/thermostat/**");
+
+        let switch_state = Arc::clone(&state);
+        let dimmer_state = Arc::clone(&state);
+        let thermo_state = Arc::clone(&state);
+        let run_state = Arc::clone(&state);
+        let run_prefix = prefix.clone();
+        let run_session_cfg = config.session.clone();
+
+        let app = AdapterApp::builder(config.name, config.owned_prefix)?
+            .hardware(config.hardware_spec)
+            .emit_typed_schema::<TemperatureReading>()
+            .emit_typed_schema::<HumidityReading>()
+            .on_request_typed::<SwitchState, _, _>(all_glob, move |req, desired| {
+                let state = Arc::clone(&switch_state);
+                async move { handle_switch_request(state, req, desired).await }
+            })?
+            .on_request_typed::<BrightnessState, _, _>(dimmer_glob, move |req, desired| {
+                let state = Arc::clone(&dimmer_state);
+                async move { handle_brightness_request(state, req, desired).await }
+            })?
+            .on_request_typed::<ThermostatState, _, _>(thermostat_glob, move |req, desired| {
+                let state = Arc::clone(&thermo_state);
+                async move { handle_thermostat_request(state, req, desired).await }
+            })?
+            .on_run(move |rt| {
+                let transport_slot = Arc::clone(&transport_slot);
+                let state = Arc::clone(&run_state);
+                let prefix = run_prefix.clone();
+                let session_cfg = run_session_cfg.clone();
+                let discovery_tx = discovery_tx.clone();
+                async move {
+                    let Some(transport) = transport_slot.lock().take() else {
+                        return Err(SdkError::Disconnected(
+                            "Insteon serial transport already consumed".to_string(),
+                        ));
+                    };
+                    run_plm_loop(rt, transport, session_cfg, prefix, state, discovery_tx).await
+                }
+            })
+            .build()?;
+
+        Ok(Self {
+            app: Arc::new(app),
+            state,
+            discovery_rx,
+        })
+    }
+
+    /// Returns the runnable [`AdapterApp`] for mounting under a `Supervisor` or `TestHarness`.
+    pub fn app(&self) -> Arc<AdapterApp> {
+        Arc::clone(&self.app)
+    }
+
+    /// Waits until startup `0x60` Get IM Info + ALDB walk finishes mounting discovered Things.
+    pub async fn wait_discovered(&self) -> SdkResult<DiscoverySummary> {
+        let mut rx = self.discovery_rx.clone();
+        loop {
+            if let Some(result) = rx.borrow().clone() {
+                return result.map_err(SdkError::Protocol);
+            }
+            if rx.changed().await.is_err() {
+                return Err(SdkError::Disconnected(
+                    "Insteon adapter stopped before discovery completed".to_string(),
+                ));
+            }
+        }
+    }
+
+    /// Explicitly polls an Insteon device (`0x19` for dimmers/switches, `0x6A` for thermostats)
+    /// and emits normalized Totem `Fact` Events for its reported state.
+    pub async fn refresh_device_status(&self, address: InsteonAddress) -> SdkResult<()> {
+        let session = self.state.session()?;
+        let device = self.state.device_by_address(address).ok_or_else(|| {
+            SdkError::handler(
+                "unknown_device",
+                format!("Insteon device '{address}' is not registered"),
+            )
+        })?;
+
+        match device.category {
+            DeviceCategory::Dimmer => {
+                let ack = session.query_status(address).await?;
+                let raw_level = ack.cmd2;
+                if let Some(entry) = self.state.by_address.write().get_mut(&address) {
+                    entry.last_level = Some(raw_level);
+                }
+                let _ = device.thing.emit_typed(&SwitchState { on: raw_level > 0 });
+                let _ = device.thing.emit_typed(&BrightnessState {
+                    level: insteon_to_brightness(raw_level),
+                });
+            }
+            DeviceCategory::Switch => {
+                let ack = session.query_status(address).await?;
+                let on = ack.cmd2 != 0;
+                if let Some(entry) = self.state.by_address.write().get_mut(&address) {
+                    entry.last_level = Some(if on { 0xFF } else { 0x00 });
+                }
+                let _ = device.thing.emit_typed(&SwitchState { on });
+            }
+            DeviceCategory::Thermostat => {
+                let reply = session.query_thermostat_status(address).await?;
+                apply_thermostat_reply(&self.state, &device, reply, None);
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn run_plm_loop<T: ByteTransport>(
+    rt: AdapterRuntime,
+    transport: T,
+    session_cfg: PlmSessionConfig,
+    owned_prefix: String,
+    state: Arc<AdapterState>,
+    discovery_tx: watch::Sender<Option<Result<DiscoverySummary, String>>>,
+) -> SdkResult<()> {
+    let mut shutdown = rt.shutdown();
+    let (session, mut unsolicited_rx) =
+        InsteonPlmSession::spawn(transport, session_cfg, shutdown.clone());
+    *state.session.lock() = Some(session.clone());
+
+    let summary = match discover_and_mount(&rt, &session, &owned_prefix, &state).await {
+        Ok(summary) => {
+            let _ = discovery_tx.send(Some(Ok(summary.clone())));
+            summary
+        }
+        Err(err) => {
+            let _ = discovery_tx.send(Some(Err(err.to_string())));
+            return Err(err);
+        }
+    };
+    tracing::info!(
+        modem = %summary.modem.address,
+        devices = summary.devices.len(),
+        "Insteon 2413S PLM discovery complete"
+    );
+
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            maybe_msg = unsolicited_rx.recv() => {
+                let Some(msg) = maybe_msg else {
+                    break;
+                };
+                match msg {
+                    UnsolicitedInsteonMessage::Standard(std_msg) => {
+                        handle_unsolicited_standard(&state, std_msg);
+                    }
+                    UnsolicitedInsteonMessage::Extended(ext_msg) => {
+                        handle_unsolicited_extended(&state, ext_msg);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn discover_and_mount(
+    rt: &AdapterRuntime,
+    session: &InsteonPlmSession,
+    owned_prefix: &str,
+    state: &AdapterState,
+) -> SdkResult<DiscoverySummary> {
+    let modem = session.get_im_info().await?;
+    let records = session.walk_aldb().await?;
+
+    // Collapse duplicate controller/responder ALDB entries per 3-byte address.
+    let collapsed = collapse_aldb_records(&records);
+    let mut mounted_infos = Vec::new();
+
+    for (addr, candidate) in collapsed {
+        let (devcat, subcat, firmware) = if DeviceCategory::from_devcat(candidate.0).is_some() {
+            candidate
+        } else {
+            match session.request_device_id(addr).await {
+                Ok(id) => id,
+                Err(err) => {
+                    tracing::debug!(address = %addr, error = %err, "skipping unidentified ALDB device");
+                    continue;
+                }
+            }
+        };
+
+        let Some(category) = DeviceCategory::from_devcat(devcat) else {
+            tracing::debug!(
+                address = %addr,
+                devcat = format!("0x{devcat:02X}"),
+                "skipping unsupported Insteon device category"
+            );
+            continue;
+        };
+
+        let path_str = category.thing_path(owned_prefix, addr);
+        let thing = rt.mount_thing(
+            &path_str,
+            category.schemas_emitted(),
+            category.schemas_accepted(),
+        )?;
+        let path = thing.path().clone();
+        let managed = ManagedDevice {
+            address: addr,
+            devcat,
+            subcat,
+            firmware,
+            category,
+            path: path.clone(),
+            thing,
+            last_level: None,
+            thermostat_mode: None,
+            target_celsius: None,
+            current_celsius: None,
+            hvac_action: None,
+        };
+        mounted_infos.push(managed.info());
+        state.by_address.write().insert(addr, managed);
+        state.by_path.write().insert(path, addr);
+    }
+
+    Ok(DiscoverySummary {
+        modem,
+        devices: mounted_infos,
+    })
+}
+
+fn collapse_aldb_records(records: &[AllLinkRecord]) -> BTreeMap<InsteonAddress, (u8, u8, u8)> {
+    // Store `(is_responder, (devcat, subcat, firmware))` so responder metadata wins over controller links.
+    let mut map: BTreeMap<InsteonAddress, (bool, (u8, u8, u8))> = BTreeMap::new();
+    for rec in records {
+        if !rec.is_in_use() {
+            continue;
+        }
+        let meta = (rec.link_data[0], rec.link_data[1], rec.link_data[2]);
+        let known = DeviceCategory::from_devcat(meta.0).is_some();
+        match map.get(&rec.address) {
+            None => {
+                map.insert(rec.address, (rec.is_responder(), meta));
+            }
+            Some(&(existing_resp, existing_meta)) => {
+                let existing_known = DeviceCategory::from_devcat(existing_meta.0).is_some();
+                let should_replace = (known && !existing_known)
+                    || (known && rec.is_responder() && !existing_resp);
+                if should_replace {
+                    map.insert(rec.address, (rec.is_responder(), meta));
+                }
+            }
+        }
+    }
+    map.into_iter().map(|(addr, (_, meta))| (addr, meta)).collect()
+}
+
+async fn handle_switch_request(
+    state: Arc<AdapterState>,
+    req: RequestContext,
+    desired: SwitchState,
+) -> SdkResult<HandlerResponse> {
+    let session = state.session()?;
+    let device = state.device_by_path(req.path())?;
+    if !matches!(
+        device.category,
+        DeviceCategory::Dimmer | DeviceCategory::Switch
+    ) {
+        return Err(SdkError::handler(
+            "unsupported_schema",
+            format!("device at '{}' does not support switch@1", req.path()),
+        ));
+    }
+
+    let (cmd1, cmd2) = if desired.on {
+        (CMD_LIGHT_ON, 0xFF)
+    } else {
+        (CMD_LIGHT_OFF, 0x00)
+    };
+    let ack = session
+        .send_direct_standard(device.address, cmd1, cmd2)
+        .await?;
+
+    let confirmed_on = ack.cmd1 != CMD_LIGHT_OFF && (ack.cmd2 != 0 || desired.on);
+    let confirmed_raw = if confirmed_on {
+        if ack.cmd2 > 0 { ack.cmd2 } else { 0xFF }
+    } else {
+        0x00
+    };
+    if let Some(entry) = state.by_address.write().get_mut(&device.address) {
+        entry.last_level = Some(confirmed_raw);
+    }
+
+    let confirmed = SwitchState { on: confirmed_on };
+    let _ = req.emit_typed_fact_caused_by(&confirmed);
+    if device.category == DeviceCategory::Dimmer {
+        let _ = req.emit_typed_fact_caused_by(&BrightnessState {
+            level: insteon_to_brightness(confirmed_raw),
+        });
+    }
+    HandlerResponse::typed(&confirmed)
+}
+
+async fn handle_brightness_request(
+    state: Arc<AdapterState>,
+    req: RequestContext,
+    desired: BrightnessState,
+) -> SdkResult<HandlerResponse> {
+    let session = state.session()?;
+    let device = state.device_by_path(req.path())?;
+    if device.category != DeviceCategory::Dimmer {
+        return Err(SdkError::handler(
+            "unsupported_schema",
+            format!("device at '{}' is not a dimmer", req.path()),
+        ));
+    }
+
+    let raw_level = brightness_to_insteon(desired.level);
+    let (cmd1, cmd2) = if raw_level == 0 {
+        (CMD_LIGHT_OFF, 0x00)
+    } else {
+        (CMD_LIGHT_ON, raw_level)
+    };
+    let ack = session
+        .send_direct_standard(device.address, cmd1, cmd2)
+        .await?;
+
+    let confirmed_raw = if ack.cmd1 == CMD_LIGHT_OFF {
+        0x00
+    } else {
+        ack.cmd2
+    };
+    if let Some(entry) = state.by_address.write().get_mut(&device.address) {
+        entry.last_level = Some(confirmed_raw);
+    }
+
+    let confirmed = BrightnessState {
+        level: insteon_to_brightness(confirmed_raw),
+    };
+    let _ = req.emit_typed_fact_caused_by(&confirmed);
+    let _ = req.emit_typed_fact_caused_by(&SwitchState {
+        on: confirmed_raw > 0,
+    });
+    HandlerResponse::typed(&confirmed)
+}
+
+async fn handle_thermostat_request(
+    state: Arc<AdapterState>,
+    req: RequestContext,
+    desired: ThermostatState,
+) -> SdkResult<HandlerResponse> {
+    let session = state.session()?;
+    let device = state.device_by_path(req.path())?;
+    if device.category != DeviceCategory::Thermostat {
+        return Err(SdkError::handler(
+            "unsupported_schema",
+            format!("device at '{}' is not a thermostat", req.path()),
+        ));
+    }
+
+    let mut effective_mode = device.thermostat_mode;
+    let mut did_write = false;
+
+    if let Some(mode_str) = desired.mode.as_deref() {
+        let mode = ThermostatMode::parse(mode_str)?;
+        session
+            .send_direct_standard(device.address, CMD_THERMOSTAT_CONTROL, mode.to_control_cmd2())
+            .await?;
+        effective_mode = Some(mode);
+        if let Some(entry) = state.by_address.write().get_mut(&device.address) {
+            entry.thermostat_mode = Some(mode);
+        }
+        did_write = true;
+    }
+
+    if let Some(target_c) = desired.target_celsius {
+        let raw_half_f = celsius_to_insteon_half_f(target_c);
+        let cmd1 = match effective_mode {
+            Some(ThermostatMode::Cool) => CMD_THERMOSTAT_COOL_SETPOINT,
+            _ => CMD_THERMOSTAT_HEAT_SETPOINT,
+        };
+        let ack = session
+            .send_direct_standard(device.address, cmd1, raw_half_f)
+            .await?;
+        let confirmed_c = insteon_half_f_to_celsius(if ack.cmd2 > 0 { ack.cmd2 } else { raw_half_f });
+        if let Some(entry) = state.by_address.write().get_mut(&device.address) {
+            entry.target_celsius = Some(confirmed_c);
+        }
+        did_write = true;
+    }
+
+    if !did_write {
+        let reply = session.query_thermostat_status(device.address).await?;
+        let confirmed = apply_thermostat_reply(&state, &device, reply, Some(&req));
+        return HandlerResponse::typed(&confirmed);
+    }
+
+    let confirmed = current_thermostat_state(&state, device.address);
+    let _ = req.emit_typed_fact_caused_by(&confirmed);
+    HandlerResponse::typed(&confirmed)
+}
+
+fn handle_unsolicited_standard(state: &AdapterState, msg: StandardMessage) {
+    let Some(device) = state.device_by_address(msg.from) else {
+        tracing::debug!(from = %msg.from, cmd1 = format!("0x{:02X}", msg.cmd1), "ignored message from unknown Insteon address");
+        return;
+    };
+
+    match device.category {
+        DeviceCategory::Dimmer | DeviceCategory::Switch => {
+            let msg_type = msg.flags.message_type();
+            if !matches!(
+                msg_type,
+                MessageType::GroupBroadcast
+                    | MessageType::GroupCleanup
+                    | MessageType::Direct
+                    | MessageType::DirectAck
+            ) {
+                return;
+            }
+            match msg.cmd1 {
+                CMD_LIGHT_ON | CMD_LIGHT_FAST_ON => {
+                    let level_raw = if msg_type == MessageType::GroupCleanup {
+                        // In GroupCleanup, cmd2 carries the ALL-Link group number, not brightness.
+                        device.last_level.filter(|&lvl| lvl > 0).unwrap_or(0xFF)
+                    } else if msg.cmd2 == 0 {
+                        // GroupBroadcast ON with cmd2=0 signals local ON (full level when unknown).
+                        0xFF
+                    } else {
+                        msg.cmd2
+                    };
+                    if let Some(entry) = state.by_address.write().get_mut(&device.address) {
+                        entry.last_level = Some(level_raw);
+                    }
+                    let _ = device.thing.emit_typed(&SwitchState { on: true });
+                    if device.category == DeviceCategory::Dimmer {
+                        let _ = device.thing.emit_typed(&BrightnessState {
+                            level: insteon_to_brightness(level_raw),
+                        });
+                    }
+                }
+                CMD_LIGHT_OFF | CMD_LIGHT_FAST_OFF => {
+                    if let Some(entry) = state.by_address.write().get_mut(&device.address) {
+                        entry.last_level = Some(0x00);
+                    }
+                    let _ = device.thing.emit_typed(&SwitchState { on: false });
+                    if device.category == DeviceCategory::Dimmer {
+                        let _ = device.thing.emit_typed(&BrightnessState { level: 0.0 });
+                    }
+                }
+                _ => {}
+            }
+        }
+        DeviceCategory::Thermostat => match msg.cmd1 {
+            CMD_THERMOSTAT_STATUS | CMD_THERMOSTAT_TEMP_CHANGE => {
+                if msg.cmd2 > 0 {
+                    let celsius = insteon_half_f_to_celsius(msg.cmd2);
+                    if let Some(entry) = state.by_address.write().get_mut(&device.address) {
+                        entry.current_celsius = Some(celsius);
+                    }
+                    let _ = device.thing.emit_typed(&TemperatureReading {
+                        celsius,
+                        raw_value: Some(f64::from(msg.cmd2) / 2.0),
+                        unit: Some("F".to_string()),
+                    });
+                }
+            }
+            CMD_THERMOSTAT_HUMIDITY_CHANGE => {
+                let percent = f64::from(msg.cmd2.min(100));
+                let _ = device.thing.emit_typed(&HumidityReading { percent });
+            }
+            CMD_THERMOSTAT_MODE_CHANGE | CMD_THERMOSTAT_CONTROL => {
+                if let Some(mode) = ThermostatMode::from_wire_byte(msg.cmd2) {
+                    if let Some(entry) = state.by_address.write().get_mut(&device.address) {
+                        entry.thermostat_mode = Some(mode);
+                    }
+                    let snapshot = current_thermostat_state(state, device.address);
+                    let _ = device.thing.emit_typed(&snapshot);
+                }
+            }
+            _ => {}
+        },
+    }
+}
+
+fn handle_unsolicited_extended(state: &AdapterState, msg: ExtendedMessage) {
+    let Some(device) = state.device_by_address(msg.from) else {
+        return;
+    };
+    if device.category == DeviceCategory::Thermostat && msg.cmd1 == CMD_THERMOSTAT_STATUS {
+        apply_thermostat_reply(state, &device, ThermostatStatusReply::Extended(msg), None);
+    }
+}
+
+fn apply_thermostat_reply(
+    state: &AdapterState,
+    device: &ManagedDevice,
+    reply: ThermostatStatusReply,
+    req: Option<&RequestContext>,
+) -> ThermostatState {
+    match reply {
+        ThermostatStatusReply::Standard(msg) => {
+            if msg.cmd2 > 0 {
+                let celsius = insteon_half_f_to_celsius(msg.cmd2);
+                if let Some(entry) = state.by_address.write().get_mut(&device.address) {
+                    entry.current_celsius = Some(celsius);
+                }
+                let reading = TemperatureReading {
+                    celsius,
+                    raw_value: Some(f64::from(msg.cmd2) / 2.0),
+                    unit: Some("F".to_string()),
+                };
+                emit_fact(device, req, &reading);
+            }
+            let snapshot = current_thermostat_state(state, device.address);
+            emit_fact(device, req, &snapshot);
+            snapshot
+        }
+        ThermostatStatusReply::Extended(msg) => {
+            // Extended 0x6A status payload:
+            // d[0]=ambient_temp(0.5F), d[1]=humidity(%), d[2]=mode,
+            // d[3]=cool_setpoint(0.5F), d[4]=heat_setpoint(0.5F), d[5]=hvac_action.
+            let d = msg.user_data;
+            let current_c = (d[0] > 0).then(|| insteon_half_f_to_celsius(d[0]));
+            let humidity_pct = f64::from(d[1].min(100));
+            let mode = ThermostatMode::from_wire_byte(d[2]);
+            let cool_c = (d[3] > 0).then(|| insteon_half_f_to_celsius(d[3]));
+            let heat_c = (d[4] > 0).then(|| insteon_half_f_to_celsius(d[4]));
+            let target_c = match mode {
+                Some(ThermostatMode::Cool) => cool_c.or(heat_c),
+                _ => heat_c.or(cool_c),
+            };
+            let hvac_action = hvac_action_from_wire(d[5]).to_string();
+
+            if let Some(entry) = state.by_address.write().get_mut(&device.address) {
+                if let Some(c) = current_c {
+                    entry.current_celsius = Some(c);
+                }
+                if let Some(m) = mode {
+                    entry.thermostat_mode = Some(m);
+                }
+                if let Some(t) = target_c {
+                    entry.target_celsius = Some(t);
+                }
+                entry.hvac_action = Some(hvac_action);
+            }
+
+            if let Some(c) = current_c {
+                emit_fact(
+                    device,
+                    req,
+                    &TemperatureReading {
+                        celsius: c,
+                        raw_value: Some(f64::from(d[0]) / 2.0),
+                        unit: Some("F".to_string()),
+                    },
+                );
+            }
+            emit_fact(
+                device,
+                req,
+                &HumidityReading {
+                    percent: humidity_pct,
+                },
+            );
+            let snapshot = current_thermostat_state(state, device.address);
+            emit_fact(device, req, &snapshot);
+            snapshot
+        }
+    }
+}
+
+fn emit_fact<T: totem_adapter_sdk::TypedSchema>(
+    device: &ManagedDevice,
+    req: Option<&RequestContext>,
+    payload: &T,
+) {
+    if let Some(req) = req {
+        let _ = req.emit_typed_fact_caused_by(payload);
+    } else {
+        let _ = device.thing.emit_typed(payload);
+    }
+}
+
+fn current_thermostat_state(state: &AdapterState, address: InsteonAddress) -> ThermostatState {
+    let guard = state.by_address.read();
+    match guard.get(&address) {
+        Some(dev) => ThermostatState {
+            mode: dev.thermostat_mode.map(|m| m.as_str().to_string()),
+            target_celsius: dev.target_celsius,
+            current_celsius: dev.current_celsius,
+            hvac_action: dev.hvac_action.clone(),
+        },
+        None => ThermostatState::default(),
+    }
+}
