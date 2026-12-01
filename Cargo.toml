@@ -18,7 +18,6 @@ members = [
     "crates/totem-adapter-vault",
     "crates/totem-mcp",
     "crates/totem-cli",
-    "crates/totem-demo",
 ]
 
 [workspace.package]
