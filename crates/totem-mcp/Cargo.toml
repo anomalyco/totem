@@ -1,0 +1,30 @@
+[package]
+name = "totem-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room Model Context Protocol (MCP) JSON-RPC 2.0 stdio server for Totem operating as an authenticated Agent principal."
+
+[[bin]]
+name = "totem-mcp"
+path = "src/main.rs"
+
+[dependencies]
+bytes = "1"
+chrono.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+futures-util.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+totem-core = { path = "../totem-core" }
+totem-protocol = { path = "../totem-protocol" }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+totem-server = { path = "../totem-server" }

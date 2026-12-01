@@ -4,6 +4,8 @@ members = [
     "crates/totem-core",
     "crates/totem-protocol",
     "crates/totem-server",
+    "crates/totem-mcp",
+    "crates/totem-cli",
     "crates/totem-demo",
 ]
 
