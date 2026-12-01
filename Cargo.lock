@@ -2822,6 +2822,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-adapter-sdk"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "parking_lot",
+ "reqwest",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "totem-core",
+ "tracing",
+ "url",
+ "uuid",
+ "webpki-roots 1.0.12",
+]
+
+[[package]]
 name = "totem-adapter-vault"
 version = "0.1.0"
 dependencies = [

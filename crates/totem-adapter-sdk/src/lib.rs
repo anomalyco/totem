@@ -1,0 +1,51 @@
+//! `totem-adapter-sdk`: Ergonomic SDK and reusable protocol helpers for building Totem Adapters.
+//!
+//! Strictly consumes only the public API of `totem-core` (`Adapter`, `AdapterContext`,
+//! `AdapterManifest`, `Event`, `Path`, `Schema`, `Route`, `Grant`). Never bypasses
+//! `totem-core` Grants, causality, or monotonic provenance.
+//!
+//! # Modules
+//! - [`schemas`]: Standard reusable versioned schemas (`switch@1`, `brightness@1`, `color_temp@1`,
+//!   `temperature@1`, `humidity@1`, `occupancy@1`, `cover@1` [`totem_core::SafetyClass::Critical`],
+//!   `thermostat@1`, `sun@1`, `clock.tick@1`) and typed payload structs.
+//! - [`app`] & [`thing`]: Fluent [`AdapterApp`] builder, [`AdapterRuntime`], [`ThingHandle`], and
+//!   typed Request dispatch with automatic correlated Response/error handling.
+//! - [`http`]: Hardened `reqwest` JSON REST client, SSRF/cloud-metadata egress guard,
+//!   local bridge CA pinning, line-buffered UTF-8 SSE reader with exponential backoff, and
+//!   `clock.tick@1` poller helper.
+//! - [`tcp_json`]: Pluggable TCP / `rustls` TLS (including mTLS) / in-memory duplex
+//!   newline-delimited JSON framing with size caps, tag correlation, keepalive, and reconnect.
+//! - [`serial`]: Pluggable [`serial::ByteTransport`] & [`serial::FrameCodec`] async framed
+//!   send/recv loop with timeout, retry, and deterministic in-memory [`serial::ByteChannel`].
+//! - [`testing`]: [`TestHarness`] booting a real hardened `totem-core` `EventBus` + `Supervisor`
+//!   for fast, deterministic Adapter integration tests.
+
+pub mod app;
+pub mod error;
+pub mod http;
+pub mod schemas;
+pub mod serial;
+pub mod tcp_json;
+pub mod testing;
+pub mod thing;
+
+pub use app::{AdapterApp, AdapterAppBuilder, AdapterRuntime, HandlerResponse, RequestContext};
+pub use error::{SdkError, SdkResult};
+pub use http::{
+    run_clock_poller, EgressPolicy, HttpClient, HttpClientConfig, SseConfig, SseDecoder, SseEvent,
+};
+pub use schemas::{
+    AdapterErrorPayload, BrightnessState, ClockTick, ColorTempState, CoverState, HumidityReading,
+    OccupancyState, SunPosition, SwitchState, TemperatureReading, ThermostatState, TypedSchema,
+};
+pub use serial::{
+    AsyncIoByteTransport, ByteChannel, ByteTransport, FrameCodec, SerialFrameClient,
+    SerialFrameConfig,
+};
+pub use tcp_json::{
+    AsyncStream, DuplexConnector, StreamConnector, TcpConnector, TcpJsonClient, TcpJsonConfig,
+    TlsConnector, TlsConnectorConfig,
+};
+pub use testing::{PendingAskHandle, TestHarness};
+pub use thing::ThingHandle;
+pub use totem_core;

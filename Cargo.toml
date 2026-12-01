@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/totem-core",
+    "crates/totem-adapter-sdk",
     "crates/totem-protocol",
     "crates/totem-server",
     "crates/totem-adapter-ha-bridge",
