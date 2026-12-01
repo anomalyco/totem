@@ -1,0 +1,25 @@
+[package]
+name = "totem-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "HTTP + SSE API surface implemented strictly as a Totem Adapter over totem-core."
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+totem-core = { path = "../totem-core" }
+totem-protocol = { path = "../totem-protocol" }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tower.workspace = true

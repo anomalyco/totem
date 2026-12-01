@@ -1,0 +1,40 @@
+//! `totem-core`: Clean-room event-driven core primitives for Totem.
+//!
+//! Six primitives, zero disk storage, zero adapter crate dependencies:
+//! - [`Event`] (with [`Causality`] and monotonic [`Provenance`])
+//! - [`Path`] & [`PathTree`] (immutable [`ThingId`] + mutable mounts/aliases)
+//! - [`Schema`] & [`SchemaRegistry`] (`name@major`, `retained`, `ephemeral`, [`SafetyClass`])
+//! - [`Adapter`], [`AdapterManifest`], [`AdapterContext`], [`Supervisor`], & [`Flow`]
+//! - [`Route`] & [`EventBus`] (`Latest` drop-oldest vs `Reliable` at-least-once)
+//! - [`Grant`] & [`GrantTable`] (fail-closed, monotone `Deny`-wins, Exfiltration Triangle,
+//!   monotonic child delegation, epochs & [`StreamCapabilityToken`], `Ask` bound to
+//!   `correlation_id` + SHA-256 `payload_hash`).
+
+pub mod adapter;
+pub mod bus;
+pub mod error;
+pub mod event;
+pub mod grant;
+pub mod path;
+pub mod route;
+pub mod schema;
+
+pub use adapter::{
+    Adapter, AdapterContext, AdapterHandle, AdapterHealth, AdapterManifest, AdapterStatus, Flow,
+    PrincipalSession, Supervisor,
+};
+pub use bus::{EventBus, Subscription};
+pub use error::{CoreError, ManifestError, RejectionReason};
+pub use event::{
+    compute_request_payload_hash, BusId, Causality, CorrelationId, Event, EventId, EventKind,
+    GrantApprovalPayload, GrantAskPayload, Origin, Provenance, DEFAULT_HOP_COUNT,
+};
+pub use grant::{
+    intersect_sandbox_capabilities, validate_sandbox_capabilities, AskReason, BusAction,
+    DenyReason, EffectiveChildGrants, EgressRule, Grant, GrantCheck, GrantConstraints,
+    GrantDecision, GrantEffect, GrantEpoch, GrantTable, GrantTarget, PrincipalId, RateLimit,
+    SandboxCapability, SecretMode, StreamCapabilityToken,
+};
+pub use path::{monotonic_utc_now, Path, PathGlob, PathTree, ReplacementResult, ThingId, ThingRecord};
+pub use route::{AckHandle, Delivery, DeliveryClass, Route, RouteFilter, RouteId};
+pub use schema::{SafetyClass, Schema, SchemaName, SchemaPattern, SchemaRegistry, SubscriberClass};

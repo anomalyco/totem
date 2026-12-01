@@ -1,0 +1,591 @@
+//! Immutable Thing identities and the mutable hierarchical Path tree.
+//!
+//! Enforces Invariant 1: identity is not the path. Every Thing has an immutable
+//! UUIDv7 identifier plus a monotonic generation counter. Paths are mutable
+//! mounts pointing at a `ThingId`, and a single Thing may have multiple aliases.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use chrono::{DateTime, TimeZone, Utc};
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use crate::error::CoreError;
+use crate::schema::SchemaName;
+
+static LAST_UTC_NANOS: AtomicI64 = AtomicI64::new(0);
+
+/// Returns a strictly monotonic UTC timestamp so ordering between grant creation
+/// and subsequent Thing mounts is deterministic even within the same microsecond.
+pub fn monotonic_utc_now() -> DateTime<Utc> {
+    let wall = Utc::now()
+        .timestamp_nanos_opt()
+        .unwrap_or_else(|| Utc::now().timestamp_micros() * 1_000);
+    let mut prev = LAST_UTC_NANOS.load(Ordering::Relaxed);
+    loop {
+        let next = if wall > prev { wall } else { prev + 1 };
+        match LAST_UTC_NANOS.compare_exchange_weak(
+            prev,
+            next,
+            Ordering::SeqCst,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return Utc.timestamp_nanos(next),
+            Err(observed) => prev = observed,
+        }
+    }
+}
+
+/// Immutable identity of a Thing: UUIDv7 plus a generation counter.
+///
+/// Renaming or moving a path keeps the exact same `ThingId`.
+/// Explicitly replacing the backing hardware mints a brand-new `ThingId`
+/// (fresh UUIDv7 and incremented generation) so old grants never silently transfer.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToSchema,
+)]
+pub struct ThingId {
+    /// Time-sortable 128-bit UUIDv7 identifier.
+    pub id: Uuid,
+    /// Monotonic generation counter starting at 1.
+    pub generation: u64,
+}
+
+impl ThingId {
+    /// Mints a brand-new `ThingId` at generation 1.
+    pub fn mint() -> Self {
+        Self {
+            id: Uuid::now_v7(),
+            generation: 1,
+        }
+    }
+
+    /// Mints a replacement `ThingId` with a fresh UUIDv7 and `generation = self.generation + 1`.
+    pub fn mint_replacement(&self) -> Self {
+        Self {
+            id: Uuid::now_v7(),
+            generation: self.generation.saturating_add(1),
+        }
+    }
+}
+
+impl fmt::Display for ThingId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}#{}", self.id, self.generation)
+    }
+}
+
+/// Validated absolute path in the Totem tree, e.g. `/zones/alpha/sensor-1`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
+#[serde(try_from = "String", into = "String")]
+pub struct Path(String);
+
+impl Path {
+    /// Parses and validates an absolute path.
+    pub fn new(raw: impl AsRef<str>) -> Result<Self, CoreError> {
+        let s = raw.as_ref();
+        if !s.starts_with('/') {
+            return Err(CoreError::InvalidPath {
+                path: s.to_string(),
+                reason: "must start with '/'".to_string(),
+            });
+        }
+        if s == "/" {
+            return Ok(Self("/".to_string()));
+        }
+        if s.ends_with('/') {
+            return Err(CoreError::InvalidPath {
+                path: s.to_string(),
+                reason: "must not end with '/'".to_string(),
+            });
+        }
+        for seg in s[1..].split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return Err(CoreError::InvalidPath {
+                    path: s.to_string(),
+                    reason: format!("invalid segment '{seg}'"),
+                });
+            }
+            if !seg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            {
+                return Err(CoreError::InvalidPath {
+                    path: s.to_string(),
+                    reason: format!("segment '{seg}' contains unsupported characters"),
+                });
+            }
+        }
+        Ok(Self(s.to_string()))
+    }
+
+    /// Returns the raw string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns the path segments (empty for root `/`).
+    pub fn segments(&self) -> Vec<&str> {
+        if self.0 == "/" {
+            Vec::new()
+        } else {
+            self.0[1..].split('/').collect()
+        }
+    }
+
+    /// Returns `true` if `self` is equal to `prefix` or nested under `prefix`.
+    pub fn is_under(&self, prefix: &Path) -> bool {
+        if prefix.0 == "/" {
+            return true;
+        }
+        if self.0 == prefix.0 {
+            return true;
+        }
+        self.0.starts_with(&prefix.0) && self.0.as_bytes().get(prefix.0.len()) == Some(&b'/')
+    }
+}
+
+impl TryFrom<String> for Path {
+    type Error = CoreError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<Path> for String {
+    fn from(value: Path) -> Self {
+        value.0
+    }
+}
+
+impl fmt::Display for Path {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Glob pattern over Totem paths supporting exact segments, `*` (single segment),
+/// and trailing `/**` (recursive subtree).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
+#[serde(try_from = "String", into = "String")]
+pub struct PathGlob(String);
+
+impl PathGlob {
+    /// Parses and validates a path glob pattern.
+    pub fn new(raw: impl AsRef<str>) -> Result<Self, CoreError> {
+        let s = raw.as_ref();
+        if !s.starts_with('/') {
+            return Err(CoreError::InvalidPathGlob {
+                glob: s.to_string(),
+                reason: "must start with '/'".to_string(),
+            });
+        }
+        if s == "/" || s == "/**" {
+            return Ok(Self(s.to_string()));
+        }
+        if s.ends_with('/') {
+            return Err(CoreError::InvalidPathGlob {
+                glob: s.to_string(),
+                reason: "must not end with '/'".to_string(),
+            });
+        }
+        let segs: Vec<&str> = s[1..].split('/').collect();
+        for (idx, seg) in segs.iter().enumerate() {
+            if seg.is_empty() || *seg == "." || *seg == ".." {
+                return Err(CoreError::InvalidPathGlob {
+                    glob: s.to_string(),
+                    reason: format!("invalid segment '{seg}'"),
+                });
+            }
+            if *seg == "**" {
+                if idx + 1 != segs.len() {
+                    return Err(CoreError::InvalidPathGlob {
+                        glob: s.to_string(),
+                        reason: "'**' is only allowed as the final segment".to_string(),
+                    });
+                }
+                continue;
+            }
+            if *seg == "*" {
+                continue;
+            }
+            if !seg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            {
+                return Err(CoreError::InvalidPathGlob {
+                    glob: s.to_string(),
+                    reason: format!("segment '{seg}' contains unsupported characters"),
+                });
+            }
+        }
+        Ok(Self(s.to_string()))
+    }
+
+    /// Returns a glob matching every path (`/**`).
+    pub fn any() -> Self {
+        Self("/**".to_string())
+    }
+
+    /// Returns the raw glob string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns the pattern segments.
+    pub fn segments(&self) -> Vec<&str> {
+        if self.0 == "/" {
+            Vec::new()
+        } else {
+            self.0[1..].split('/').collect()
+        }
+    }
+
+    /// Returns `true` if `path` matches this glob.
+    pub fn matches(&self, path: &Path) -> bool {
+        if self.0 == "/**" {
+            return true;
+        }
+        let pat_segs = self.segments();
+        let path_segs = path.segments();
+
+        if pat_segs.last() == Some(&"**") {
+            let prefix = &pat_segs[..pat_segs.len() - 1];
+            if path_segs.len() < prefix.len() {
+                return false;
+            }
+            return prefix
+                .iter()
+                .zip(path_segs.iter())
+                .all(|(p, s)| *p == "*" || p == s);
+        }
+
+        if pat_segs.len() != path_segs.len() {
+            return false;
+        }
+        pat_segs
+            .iter()
+            .zip(path_segs.iter())
+            .all(|(p, s)| *p == "*" || p == s)
+    }
+
+    /// Specificity ranking tuple used for deterministic grant resolution.
+    ///
+    /// Higher values are more specific:
+    /// `(has_no_recursive_wildcard, literal_prefix_segments, literal_segments, raw_len)`.
+    pub fn specificity(&self) -> (u8, usize, usize, usize) {
+        let segs = self.segments();
+        let has_recursive = segs.last() == Some(&"**");
+        let literal_prefix = segs
+            .iter()
+            .take_while(|s| **s != "*" && **s != "**")
+            .count();
+        let literal_total = segs.iter().filter(|s| **s != "*" && **s != "**").count();
+        let no_recursive_score = if has_recursive { 0 } else { 1 };
+        (no_recursive_score, literal_prefix, literal_total, self.0.len())
+    }
+
+    /// Conservative subset check: returns `true` only when every path matched
+    /// by `self` is guaranteed to also be matched by `parent`.
+    pub fn is_subset_of(&self, parent: &PathGlob) -> bool {
+        if parent.0 == "/**" {
+            return true;
+        }
+        let child_segs = self.segments();
+        let parent_segs = parent.segments();
+        let child_recursive = child_segs.last() == Some(&"**");
+        let parent_recursive = parent_segs.last() == Some(&"**");
+
+        if parent_recursive {
+            let parent_prefix = &parent_segs[..parent_segs.len() - 1];
+            let child_core = if child_recursive {
+                &child_segs[..child_segs.len() - 1]
+            } else {
+                &child_segs[..]
+            };
+            if child_core.len() < parent_prefix.len() {
+                return false;
+            }
+            return parent_prefix
+                .iter()
+                .zip(child_core.iter())
+                .all(|(p, c)| *p == "*" || p == c);
+        }
+
+        if child_recursive || child_segs.len() != parent_segs.len() {
+            return false;
+        }
+
+        parent_segs
+            .iter()
+            .zip(child_segs.iter())
+            .all(|(p, c)| *p == "*" || p == c)
+    }
+}
+
+impl TryFrom<String> for PathGlob {
+    type Error = CoreError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<PathGlob> for String {
+    fn from(value: PathGlob) -> Self {
+        value.0
+    }
+}
+
+impl fmt::Display for PathGlob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Snapshot of a registered Thing in the `PathTree`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ThingRecord {
+    pub thing_id: ThingId,
+    pub primary_path: Path,
+    pub aliases: Vec<Path>,
+    pub schemas_emitted: Vec<SchemaName>,
+    pub schemas_accepted: Vec<SchemaName>,
+    pub created_at: DateTime<Utc>,
+    /// Per-mount timestamps keyed by path string so newly mounted aliases are tracked.
+    pub mount_timestamps: BTreeMap<String, DateTime<Utc>>,
+}
+
+/// Result returned when hardware backing a Thing is explicitly replaced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ReplacementResult {
+    pub previous_id: ThingId,
+    pub new_id: ThingId,
+    pub rebound_paths: Vec<Path>,
+}
+
+#[derive(Debug, Default)]
+struct PathTreeState {
+    path_to_id: BTreeMap<Path, ThingId>,
+    things: HashMap<ThingId, ThingRecord>,
+}
+
+/// In-memory mapping between mutable `Path` mounts and immutable `ThingId`s.
+///
+/// Stores nothing on disk.
+#[derive(Debug, Default)]
+pub struct PathTree {
+    state: RwLock<PathTreeState>,
+}
+
+impl PathTree {
+    /// Creates an empty in-memory `PathTree`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a new Thing at `primary_path`, minting a fresh `ThingId`.
+    pub fn register(
+        &self,
+        primary_path: Path,
+        schemas_emitted: Vec<SchemaName>,
+        schemas_accepted: Vec<SchemaName>,
+    ) -> Result<ThingId, CoreError> {
+        let mut guard = self.state.write();
+        if guard.path_to_id.contains_key(&primary_path) {
+            return Err(CoreError::PathAlreadyMounted(primary_path.to_string()));
+        }
+        let thing_id = ThingId::mint();
+        let now = monotonic_utc_now();
+        let mut mount_timestamps = BTreeMap::new();
+        mount_timestamps.insert(primary_path.as_str().to_string(), now);
+        let record = ThingRecord {
+            thing_id,
+            primary_path: primary_path.clone(),
+            aliases: Vec::new(),
+            schemas_emitted,
+            schemas_accepted,
+            created_at: now,
+            mount_timestamps,
+        };
+        guard.path_to_id.insert(primary_path, thing_id);
+        guard.things.insert(thing_id, record);
+        Ok(thing_id)
+    }
+
+    /// Adds an additional alias path pointing to an existing `ThingId`.
+    pub fn mount_alias(&self, thing_id: ThingId, alias: Path) -> Result<(), CoreError> {
+        let mut guard = self.state.write();
+        if guard.path_to_id.contains_key(&alias) {
+            return Err(CoreError::PathAlreadyMounted(alias.to_string()));
+        }
+        let record = guard
+            .things
+            .get_mut(&thing_id)
+            .ok_or_else(|| CoreError::ThingNotFound(thing_id.to_string()))?;
+        let now = monotonic_utc_now();
+        record.aliases.push(alias.clone());
+        record
+            .mount_timestamps
+            .insert(alias.as_str().to_string(), now);
+        guard.path_to_id.insert(alias, thing_id);
+        Ok(())
+    }
+
+    /// Moves a mounted path `from` to `to`, keeping the exact same `ThingId`.
+    pub fn rename(&self, from: &Path, to: Path) -> Result<ThingId, CoreError> {
+        let mut guard = self.state.write();
+        if guard.path_to_id.contains_key(&to) {
+            return Err(CoreError::PathAlreadyMounted(to.to_string()));
+        }
+        let thing_id = guard
+            .path_to_id
+            .remove(from)
+            .ok_or_else(|| CoreError::PathNotFound(from.to_string()))?;
+        let now = monotonic_utc_now();
+        if let Some(record) = guard.things.get_mut(&thing_id) {
+            if &record.primary_path == from {
+                record.primary_path = to.clone();
+            } else {
+                record.aliases.retain(|p| p != from);
+                record.aliases.push(to.clone());
+            }
+            record.mount_timestamps.remove(from.as_str());
+            record.mount_timestamps.insert(to.as_str().to_string(), now);
+        }
+        guard.path_to_id.insert(to, thing_id);
+        Ok(thing_id)
+    }
+
+    /// Removes a single path mount. If the primary path is removed and an alias
+    /// exists, the first alias becomes primary; if no mounts remain, the Thing
+    /// stays recorded by `ThingId` with no active mounts.
+    pub fn unmount(&self, path: &Path) -> Result<ThingId, CoreError> {
+        let mut guard = self.state.write();
+        let thing_id = guard
+            .path_to_id
+            .remove(path)
+            .ok_or_else(|| CoreError::PathNotFound(path.to_string()))?;
+        if let Some(record) = guard.things.get_mut(&thing_id) {
+            record.mount_timestamps.remove(path.as_str());
+            if &record.primary_path == path {
+                if !record.aliases.is_empty() {
+                    record.primary_path = record.aliases.remove(0);
+                }
+            } else {
+                record.aliases.retain(|p| p != path);
+            }
+        }
+        Ok(thing_id)
+    }
+
+    /// Explicitly replaces the backing hardware mounted at `path`.
+    ///
+    /// Mints a brand-new `ThingId` (fresh UUIDv7 and incremented generation)
+    /// and rebinds `path` and its aliases to the new identity. Old grants pinned
+    /// to `previous_id` are never transferred.
+    pub fn replace_hardware(&self, path: &Path) -> Result<ReplacementResult, CoreError> {
+        let mut guard = self.state.write();
+        let previous_id = *guard
+            .path_to_id
+            .get(path)
+            .ok_or_else(|| CoreError::PathNotFound(path.to_string()))?;
+        let previous = guard
+            .things
+            .get(&previous_id)
+            .cloned()
+            .ok_or_else(|| CoreError::ThingNotFound(previous_id.to_string()))?;
+
+        let new_id = previous_id.mint_replacement();
+        let now = monotonic_utc_now();
+
+        let mut rebound_paths = Vec::with_capacity(1 + previous.aliases.len());
+        rebound_paths.push(previous.primary_path.clone());
+        rebound_paths.extend(previous.aliases.iter().cloned());
+
+        let mut mount_timestamps = BTreeMap::new();
+        for p in &rebound_paths {
+            guard.path_to_id.insert(p.clone(), new_id);
+            mount_timestamps.insert(p.as_str().to_string(), now);
+        }
+
+        let new_record = ThingRecord {
+            thing_id: new_id,
+            primary_path: previous.primary_path,
+            aliases: previous.aliases,
+            schemas_emitted: previous.schemas_emitted,
+            schemas_accepted: previous.schemas_accepted,
+            created_at: now,
+            mount_timestamps,
+        };
+        guard.things.insert(new_id, new_record);
+
+        Ok(ReplacementResult {
+            previous_id,
+            new_id,
+            rebound_paths,
+        })
+    }
+
+    /// Resolves a path to its currently mounted `ThingId`.
+    pub fn resolve(&self, path: &Path) -> Option<ThingId> {
+        self.state.read().path_to_id.get(path).copied()
+    }
+
+    /// Returns all currently mounted paths (primary + aliases) for `thing_id`.
+    pub fn paths_for(&self, thing_id: ThingId) -> Vec<Path> {
+        let guard = self.state.read();
+        guard
+            .path_to_id
+            .iter()
+            .filter(|(_, id)| **id == thing_id)
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    /// Returns the `ThingRecord` for `thing_id`, if registered.
+    pub fn get(&self, thing_id: ThingId) -> Option<ThingRecord> {
+        self.state.read().things.get(&thing_id).cloned()
+    }
+
+    /// Returns the timestamp at which `thing_id` was mounted at `path` (falling
+    /// back to `thing.created_at` if queried directly by `ThingId`).
+    pub fn mounted_at(&self, thing_id: ThingId, path: &Path) -> Option<DateTime<Utc>> {
+        let guard = self.state.read();
+        let record = guard.things.get(&thing_id)?;
+        record
+            .mount_timestamps
+            .get(path.as_str())
+            .copied()
+            .or(Some(record.created_at))
+    }
+
+    /// Lists all active Thing records that currently have at least one mounted path.
+    pub fn list(&self) -> Vec<ThingRecord> {
+        let guard = self.state.read();
+        let active_ids: std::collections::HashSet<ThingId> =
+            guard.path_to_id.values().copied().collect();
+        guard
+            .things
+            .values()
+            .filter(|rec| active_ids.contains(&rec.thing_id))
+            .cloned()
+            .collect()
+    }
+
+    /// Returns all `(Path, ThingId)` mounts matching `glob`.
+    pub fn match_glob(&self, glob: &PathGlob) -> Vec<(Path, ThingId)> {
+        let guard = self.state.read();
+        guard
+            .path_to_id
+            .iter()
+            .filter(|(p, _)| glob.matches(p))
+            .map(|(p, id)| (p.clone(), *id))
+            .collect()
+    }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "totem-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Schema-first public client-server API contract and OpenAPI 3.1 generator for Totem."
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+totem-core = { path = "../totem-core" }
+utoipa.workspace = true
+uuid.workspace = true
