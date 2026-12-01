@@ -1,0 +1,20 @@
+[package]
+name = "totem-adapter-hue"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room Philips Hue CLIP v2 local HTTPS/SSE Adapter for Totem built on totem-adapter-sdk."
+
+[dependencies]
+totem-adapter-sdk = { path = "../totem-adapter-sdk" }
+totem-core = { path = "../totem-core" }
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+futures-util.workspace = true

@@ -1,0 +1,814 @@
+//! End-to-end integration test suite for `totem-adapter-hue`.
+//!
+//! Uses `totem_adapter_sdk::TestHarness` (real hardened `totem-core` `EventBus` + `Supervisor`)
+//! paired with an in-process `axum` mock Philips Hue CLIP v2 Bridge serving
+//! `/clip/v2/resource/{device,room,light}`, `PUT /clip/v2/resource/{light,grouped_light}/:id`,
+//! and live `GET /eventstream/clip/v2` SSE frames.
+
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event as AxumSseEvent, KeepAlive, Sse};
+use axum::response::IntoResponse;
+use axum::routing::{get, put};
+use axum::{Json, Router};
+use futures_util::stream;
+use parking_lot::Mutex;
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, Notify};
+use totem_adapter_hue::{HueAdapter, HueAdapterConfig, HUE_APP_KEY_HEADER};
+use totem_adapter_sdk::schemas::{self, AdapterErrorPayload};
+use totem_adapter_sdk::TestHarness;
+use totem_core::{
+    BusAction, EventKind, Path, PrincipalKind, SchemaPattern, SubscriberClass,
+};
+
+const TEST_APP_KEY: &str = "test-hue-app-key-0000";
+
+const DEV_DESK_ID: &str = "00000000-0000-4000-8000-000000000001";
+const DEV_FLOOR_ID: &str = "00000000-0000-4000-8000-000000000002";
+const DEV_HALL_ID: &str = "00000000-0000-4000-8000-000000000003";
+const DEV_SOLO_ID: &str = "00000000-0000-4000-8000-000000000004";
+
+const ROOM_ALPHA_ID: &str = "00000000-0000-4000-8000-000000000101";
+const ROOM_BETA_ID: &str = "00000000-0000-4000-8000-000000000102";
+const GROUPED_ALPHA_ID: &str = "00000000-0000-4000-8000-000000000201";
+
+const LIGHT_DESK_ID: &str = "00000000-0000-4000-8000-000000000301";
+const LIGHT_FLOOR_ID: &str = "00000000-0000-4000-8000-000000000302";
+const LIGHT_HALL_ID: &str = "00000000-0000-4000-8000-000000000303";
+const LIGHT_SOLO_ID: &str = "00000000-0000-4000-8000-000000000304";
+const LIGHT_ACCENT_ID: &str = "00000000-0000-4000-8000-000000000305";
+
+#[derive(Debug, Clone, PartialEq)]
+struct RecordedPut {
+    resource_type: String,
+    resource_id: String,
+    body: Value,
+}
+
+#[derive(Clone)]
+struct MockHueBridge {
+    expected_key: String,
+    recorded_puts: Arc<Mutex<Vec<RecordedPut>>>,
+    sse_tx: broadcast::Sender<String>,
+    sse_connected: Arc<Notify>,
+    sse_active_count: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl MockHueBridge {
+    fn new(expected_key: &str) -> Self {
+        let (sse_tx, _) = broadcast::channel(64);
+        Self {
+            expected_key: expected_key.to_string(),
+            recorded_puts: Arc::new(Mutex::new(Vec::new())),
+            sse_tx,
+            sse_connected: Arc::new(Notify::new()),
+            sse_active_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    fn verify_key(&self, headers: &HeaderMap) -> Result<(), StatusCode> {
+        let key = headers
+            .get(HUE_APP_KEY_HEADER)
+            .and_then(|v| v.to_str().ok());
+        if key == Some(self.expected_key.as_str()) {
+            Ok(())
+        } else {
+            Err(StatusCode::FORBIDDEN)
+        }
+    }
+
+    async fn wait_sse_connected(&self) {
+        if self
+            .sse_active_count
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+        {
+            return;
+        }
+        tokio::time::timeout(Duration::from_secs(3), self.sse_connected.notified())
+            .await
+            .expect("Hue adapter SSE stream did not connect within 3s");
+    }
+
+    fn push_sse(&self, payload: Value) {
+        let _ = self.sse_tx.send(payload.to_string());
+    }
+
+    fn take_puts(&self) -> Vec<RecordedPut> {
+        std::mem::take(&mut *self.recorded_puts.lock())
+    }
+}
+
+async fn start_mock_hue_bridge() -> (String, MockHueBridge) {
+    let bridge = MockHueBridge::new(TEST_APP_KEY);
+
+    let router = Router::new()
+        .route(
+            "/clip/v2/resource/device",
+            get(|State(st): State<MockHueBridge>, headers: HeaderMap| async move {
+                if let Err(code) = st.verify_key(&headers) {
+                    return code.into_response();
+                }
+                Json(json!({
+                    "errors": [],
+                    "data": [
+                        {
+                            "id": DEV_DESK_ID,
+                            "metadata": { "name": "Desk Lamp Device" },
+                            "services": [{ "rid": LIGHT_DESK_ID, "rtype": "light" }]
+                        },
+                        {
+                            "id": DEV_FLOOR_ID,
+                            "metadata": { "name": "Floor Lamp Device" },
+                            "services": [{ "rid": LIGHT_FLOOR_ID, "rtype": "light" }]
+                        },
+                        {
+                            "id": DEV_HALL_ID,
+                            "metadata": { "name": "Hall Bulb Device" },
+                            "services": [{ "rid": LIGHT_HALL_ID, "rtype": "light" }]
+                        },
+                        {
+                            "id": DEV_SOLO_ID,
+                            "metadata": { "name": "Standalone Lamp Device" },
+                            "services": [{ "rid": LIGHT_SOLO_ID, "rtype": "light" }]
+                        }
+                    ]
+                }))
+                .into_response()
+            }),
+        )
+        .route(
+            "/clip/v2/resource/room",
+            get(|State(st): State<MockHueBridge>, headers: HeaderMap| async move {
+                if let Err(code) = st.verify_key(&headers) {
+                    return code.into_response();
+                }
+                Json(json!({
+                    "errors": [],
+                    "data": [
+                        {
+                            "id": ROOM_ALPHA_ID,
+                            "metadata": { "name": "Zone Alpha", "archetype": "other" },
+                            "children": [
+                                { "rid": DEV_DESK_ID, "rtype": "device" },
+                                { "rid": DEV_FLOOR_ID, "rtype": "device" }
+                            ],
+                            "services": [
+                                { "rid": GROUPED_ALPHA_ID, "rtype": "grouped_light" }
+                            ]
+                        },
+                        {
+                            "id": ROOM_BETA_ID,
+                            "metadata": { "name": "Zone Beta", "archetype": "other" },
+                            "children": [
+                                { "rid": DEV_HALL_ID, "rtype": "device" }
+                            ],
+                            "services": []
+                        }
+                    ]
+                }))
+                .into_response()
+            }),
+        )
+        .route(
+            "/clip/v2/resource/light",
+            get(|State(st): State<MockHueBridge>, headers: HeaderMap| async move {
+                if let Err(code) = st.verify_key(&headers) {
+                    return code.into_response();
+                }
+                Json(json!({
+                    "errors": [],
+                    "data": [
+                        {
+                            "id": LIGHT_DESK_ID,
+                            "owner": { "rid": DEV_DESK_ID, "rtype": "device" },
+                            "metadata": { "name": "Desk Lamp", "archetype": "table_shade" },
+                            "on": { "on": true },
+                            "dimming": { "brightness": 80.0, "min_dim_level": 1.0 },
+                            "color_temperature": {
+                                "mirek": 333,
+                                "mirek_valid": true,
+                                "mirek_schema": { "mirek_minimum": 153, "mirek_maximum": 500 }
+                            }
+                        },
+                        {
+                            "id": LIGHT_FLOOR_ID,
+                            "owner": { "rid": DEV_FLOOR_ID, "rtype": "device" },
+                            "metadata": { "name": "Floor Lamp", "archetype": "floor_shade" },
+                            "on": { "on": false },
+                            "dimming": { "brightness": 25.0 }
+                        },
+                        {
+                            "id": LIGHT_HALL_ID,
+                            "owner": { "rid": DEV_HALL_ID, "rtype": "device" },
+                            "metadata": { "name": "Hall Bulb", "archetype": "classic_bulb" },
+                            "on": { "on": true },
+                            "dimming": { "brightness": 50.0 }
+                        },
+                        {
+                            "id": LIGHT_SOLO_ID,
+                            "owner": { "rid": DEV_SOLO_ID, "rtype": "device" },
+                            "metadata": { "name": "Standalone Lamp", "archetype": "classic_bulb" },
+                            "on": { "on": false }
+                        }
+                    ]
+                }))
+                .into_response()
+            }),
+        )
+        .route(
+            "/clip/v2/resource/light/{id}",
+            put(
+                |State(st): State<MockHueBridge>,
+                 headers: HeaderMap,
+                 AxumPath(id): AxumPath<String>,
+                 Json(body): Json<Value>| async move {
+                    if let Err(code) = st.verify_key(&headers) {
+                        return code.into_response();
+                    }
+                    st.recorded_puts.lock().push(RecordedPut {
+                        resource_type: "light".to_string(),
+                        resource_id: id.clone(),
+                        body,
+                    });
+                    Json(json!({
+                        "errors": [],
+                        "data": [{ "rid": id, "rtype": "light" }]
+                    }))
+                    .into_response()
+                },
+            ),
+        )
+        .route(
+            "/clip/v2/resource/grouped_light/{id}",
+            put(
+                |State(st): State<MockHueBridge>,
+                 headers: HeaderMap,
+                 AxumPath(id): AxumPath<String>,
+                 Json(body): Json<Value>| async move {
+                    if let Err(code) = st.verify_key(&headers) {
+                        return code.into_response();
+                    }
+                    st.recorded_puts.lock().push(RecordedPut {
+                        resource_type: "grouped_light".to_string(),
+                        resource_id: id.clone(),
+                        body,
+                    });
+                    Json(json!({
+                        "errors": [],
+                        "data": [{ "rid": id, "rtype": "grouped_light" }]
+                    }))
+                    .into_response()
+                },
+            ),
+        )
+        .route(
+            "/eventstream/clip/v2",
+            get(|State(st): State<MockHueBridge>, headers: HeaderMap| async move {
+                if let Err(code) = st.verify_key(&headers) {
+                    return code.into_response();
+                }
+                let rx = st.sse_tx.subscribe();
+                st.sse_active_count
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                st.sse_connected.notify_waiters();
+
+                let stream = stream::unfold(rx, |mut rx| async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok(data) => {
+                                return Some((
+                                    Ok::<AxumSseEvent, Infallible>(
+                                        AxumSseEvent::default().event("message").data(data),
+                                    ),
+                                    rx,
+                                ));
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                });
+                Sse::new(stream)
+                    .keep_alive(KeepAlive::default())
+                    .into_response()
+            }),
+        )
+        .with_state(bridge.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    (format!("http://{addr}"), bridge)
+}
+
+#[tokio::test]
+async fn hue_discovery_mounts_nested_rooms_and_lights_with_stable_thing_ids() {
+    let (base_url, bridge) = start_mock_hue_bridge().await;
+    let harness = TestHarness::new();
+
+    let hue = HueAdapter::build(
+        HueAdapterConfig::new(base_url, TEST_APP_KEY)
+            .with_sse_backoff(Duration::from_millis(20), Duration::from_millis(100)),
+    )
+    .unwrap();
+    harness.mount_app(hue.app()).await.unwrap();
+    hue.wait_discovered().await.unwrap();
+    bridge.wait_sse_connected().await;
+
+    // Verify nested room & light Things mounted cleanly.
+    let paths = harness.bus().paths();
+    let room_alpha_id = paths
+        .resolve(&Path::new("/hue/rooms/zone-alpha").unwrap())
+        .expect("room zone-alpha mounted");
+    let room_beta_id = paths
+        .resolve(&Path::new("/hue/rooms/zone-beta").unwrap())
+        .expect("room zone-beta mounted");
+    let desk_id = paths
+        .resolve(&Path::new("/hue/rooms/zone-alpha/desk-lamp").unwrap())
+        .expect("desk-lamp nested under zone-alpha");
+    let floor_id = paths
+        .resolve(&Path::new("/hue/rooms/zone-alpha/floor-lamp").unwrap())
+        .expect("floor-lamp nested under zone-alpha");
+    let hall_id = paths
+        .resolve(&Path::new("/hue/rooms/zone-beta/hall-bulb").unwrap())
+        .expect("hall-bulb nested under zone-beta");
+    let solo_id = paths
+        .resolve(&Path::new("/hue/lights/standalone-lamp").unwrap())
+        .expect("unassigned light mounted under /hue/lights");
+
+    // Verify distinct immutable ThingIds and accurate per-bulb capabilities.
+    assert_ne!(room_alpha_id, room_beta_id);
+    assert_ne!(desk_id, floor_id);
+    assert_ne!(hall_id, solo_id);
+
+    let desk_rec = paths.get(desk_id).unwrap();
+    assert!(desk_rec.schemas_emitted.contains(&schemas::switch()));
+    assert!(desk_rec.schemas_emitted.contains(&schemas::brightness()));
+    assert!(desk_rec.schemas_emitted.contains(&schemas::color_temp()));
+
+    let floor_rec = paths.get(floor_id).unwrap();
+    assert!(floor_rec.schemas_emitted.contains(&schemas::switch()));
+    assert!(floor_rec.schemas_emitted.contains(&schemas::brightness()));
+    assert!(!floor_rec.schemas_emitted.contains(&schemas::color_temp()));
+
+    let solo_rec = paths.get(solo_id).unwrap();
+    assert_eq!(solo_rec.schemas_emitted, vec![schemas::switch()]);
+
+    // Verify initial discovery Facts arrived on the bus.
+    let init_sw = harness
+        .next_fact_matching(
+            "/hue/rooms/zone-alpha/desk-lamp",
+            schemas::switch(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init_sw.thing_id, desk_id);
+    assert_eq!(init_sw.payload, json!({ "on": true }));
+
+    let init_br = harness
+        .next_fact_matching(
+            "/hue/rooms/zone-alpha/desk-lamp",
+            schemas::brightness(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init_br.thing_id, desk_id);
+    assert_eq!(init_br.payload, json!({ "level": 0.8 }));
+
+    let init_ct = harness
+        .next_fact_matching(
+            "/hue/rooms/zone-alpha/desk-lamp",
+            schemas::color_temp(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init_ct.thing_id, desk_id);
+    assert_eq!(init_ct.payload, json!({ "kelvin": 3003, "mireds": 333 }));
+
+    // A duplicate SSE `add` for an already mounted light preserves its exact ThingId.
+    bridge.push_sse(json!([
+        {
+            "id": "ev-dup-add",
+            "type": "add",
+            "data": [{
+                "id": LIGHT_DESK_ID,
+                "type": "light",
+                "owner": { "rid": DEV_DESK_ID, "rtype": "device" },
+                "metadata": { "name": "Desk Lamp" },
+                "on": { "on": false }
+            }]
+        }
+    ]));
+    let dup_ev = harness
+        .next_fact_matching(
+            "/hue/rooms/zone-alpha/desk-lamp",
+            schemas::switch(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_ev.thing_id, desk_id);
+    assert_eq!(dup_ev.payload, json!({ "on": false }));
+    assert_eq!(
+        paths.resolve(&Path::new("/hue/rooms/zone-alpha/desk-lamp").unwrap()),
+        Some(desk_id)
+    );
+
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn hue_live_sse_push_emits_normalized_facts_and_handles_add_and_delete() {
+    let (base_url, bridge) = start_mock_hue_bridge().await;
+    let harness = TestHarness::new();
+
+    let hue = HueAdapter::build(
+        HueAdapterConfig::new(base_url, TEST_APP_KEY)
+            .with_sse_backoff(Duration::from_millis(20), Duration::from_millis(100)),
+    )
+    .unwrap();
+    harness.mount_app(hue.app()).await.unwrap();
+    hue.wait_discovered().await.unwrap();
+    bridge.wait_sse_connected().await;
+    harness.drain_events();
+
+    let desk_id = harness
+        .bus()
+        .paths()
+        .resolve(&Path::new("/hue/rooms/zone-alpha/desk-lamp").unwrap())
+        .unwrap();
+
+    // 1. Live CLIP v2 SSE `update` frame on a light immediately emits normalized Totem Facts.
+    bridge.push_sse(json!([
+        {
+            "id": "ev-update-1",
+            "type": "update",
+            "data": [{
+                "id": LIGHT_DESK_ID,
+                "type": "light",
+                "on": { "on": true },
+                "dimming": { "brightness": 42.5 },
+                "color_temperature": { "mirek": 250, "mirek_valid": true }
+            }]
+        }
+    ]));
+
+    let sw = harness
+        .next_fact_matching(
+            "/hue/rooms/zone-alpha/desk-lamp",
+            schemas::switch(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sw.thing_id, desk_id);
+    assert_eq!(sw.payload, json!({ "on": true }));
+
+    let br = harness
+        .next_fact_matching(
+            "/hue/rooms/zone-alpha/desk-lamp",
+            schemas::brightness(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(br.thing_id, desk_id);
+    assert_eq!(br.payload, json!({ "level": 0.425 }));
+
+    let ct = harness
+        .next_fact_matching(
+            "/hue/rooms/zone-alpha/desk-lamp",
+            schemas::color_temp(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ct.thing_id, desk_id);
+    assert_eq!(ct.payload, json!({ "kelvin": 4000, "mireds": 250 }));
+
+    // 2. Live SSE `grouped_light` update emits normalized Fact on the parent Room Thing.
+    bridge.push_sse(json!([
+        {
+            "id": "ev-group-1",
+            "type": "update",
+            "data": [{
+                "id": GROUPED_ALPHA_ID,
+                "type": "grouped_light",
+                "on": { "on": false },
+                "dimming": { "brightness": 10.0 }
+            }]
+        }
+    ]));
+    let room_sw = harness
+        .next_fact_matching(
+            "/hue/rooms/zone-alpha",
+            schemas::switch(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(room_sw.payload, json!({ "on": false }));
+    let room_br = harness
+        .next_fact_matching(
+            "/hue/rooms/zone-alpha",
+            schemas::brightness(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(room_br.payload, json!({ "level": 0.1 }));
+
+    // 3. Live SSE `add` mounts a new light dynamically under Zone Beta, and `delete` deactivates it.
+    bridge.push_sse(json!([
+        {
+            "id": "ev-add-1",
+            "type": "add",
+            "data": [{
+                "id": LIGHT_ACCENT_ID,
+                "type": "light",
+                "owner": { "rid": DEV_HALL_ID, "rtype": "device" },
+                "metadata": { "name": "Accent Lamp" },
+                "on": { "on": true },
+                "dimming": { "brightness": 60.0 }
+            }]
+        }
+    ]));
+    let added_br = harness
+        .next_fact_matching(
+            "/hue/rooms/zone-beta/accent-lamp",
+            schemas::brightness(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(added_br.payload, json!({ "level": 0.6 }));
+
+    bridge.push_sse(json!([
+        {
+            "id": "ev-del-1",
+            "type": "delete",
+            "data": [{
+                "id": LIGHT_ACCENT_ID,
+                "type": "light"
+            }]
+        }
+    ]));
+
+    // Wait briefly for delete frame processing, then confirm requests return resource_not_found.
+    let mut deleted_ok = false;
+    for _ in 0..20 {
+        let resp = harness
+            .request(
+                "/hue/rooms/zone-beta/accent-lamp",
+                schemas::switch(),
+                json!({ "on": false }),
+            )
+            .await
+            .unwrap();
+        if resp.schema == schemas::adapter_error() {
+            let err: AdapterErrorPayload = serde_json::from_value(resp.payload).unwrap();
+            assert_eq!(err.code, "resource_not_found");
+            deleted_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(deleted_ok, "expected deleted light to return resource_not_found");
+
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn hue_outbound_requests_send_exact_clip_v2_puts_and_return_correlated_responses() {
+    let (base_url, bridge) = start_mock_hue_bridge().await;
+    let harness = TestHarness::new();
+
+    let hue = HueAdapter::build(HueAdapterConfig::new(base_url, TEST_APP_KEY)).unwrap();
+    harness.mount_app(hue.app()).await.unwrap();
+    hue.wait_discovered().await.unwrap();
+    harness.drain_events();
+
+    // 1. switch@1 Request -> exact PUT /clip/v2/resource/light/<id> { "on": { "on": false } }
+    let sw_resp = harness
+        .request(
+            "/hue/rooms/zone-alpha/desk-lamp",
+            schemas::switch(),
+            json!({ "on": false }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(sw_resp.kind, EventKind::Response { .. }));
+    assert_eq!(sw_resp.schema, schemas::switch());
+    assert_eq!(sw_resp.payload, json!({ "on": false }));
+    assert!(sw_resp.causality.caused_by.is_some());
+
+    // 2. brightness@1 Request -> exact PUT { "dimming": { "brightness": 65.0 } }
+    let br_resp = harness
+        .request(
+            "/hue/rooms/zone-alpha/desk-lamp",
+            schemas::brightness(),
+            json!({ "level": 0.65 }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(br_resp.kind, EventKind::Response { .. }));
+    assert_eq!(br_resp.schema, schemas::brightness());
+    assert_eq!(br_resp.payload, json!({ "level": 0.65 }));
+
+    // 3. color_temp@1 Request -> exact PUT { "color_temperature": { "mirek": 250 } } (4000K)
+    let ct_resp = harness
+        .request(
+            "/hue/rooms/zone-alpha/desk-lamp",
+            schemas::color_temp(),
+            json!({ "kelvin": 4000 }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(ct_resp.kind, EventKind::Response { .. }));
+    assert_eq!(ct_resp.schema, schemas::color_temp());
+    assert_eq!(ct_resp.payload, json!({ "kelvin": 4000, "mireds": 250 }));
+
+    // 4. Room Thing with grouped_light -> PUT /clip/v2/resource/grouped_light/<id>
+    let room_resp = harness
+        .request(
+            "/hue/rooms/zone-alpha",
+            schemas::brightness(),
+            json!({ "level": 0.4 }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(room_resp.kind, EventKind::Response { .. }));
+    assert_eq!(room_resp.payload, json!({ "level": 0.4 }));
+
+    // 5. Room Thing without grouped_light fans out PUT /clip/v2/resource/light/<member>
+    let beta_resp = harness
+        .request(
+            "/hue/rooms/zone-beta",
+            schemas::switch(),
+            json!({ "on": false }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(beta_resp.kind, EventKind::Response { .. }));
+    assert_eq!(beta_resp.payload, json!({ "on": false }));
+
+    let puts = bridge.take_puts();
+    assert_eq!(
+        puts,
+        vec![
+            RecordedPut {
+                resource_type: "light".to_string(),
+                resource_id: LIGHT_DESK_ID.to_string(),
+                body: json!({ "on": { "on": false } }),
+            },
+            RecordedPut {
+                resource_type: "light".to_string(),
+                resource_id: LIGHT_DESK_ID.to_string(),
+                body: json!({ "dimming": { "brightness": 65.0 } }),
+            },
+            RecordedPut {
+                resource_type: "light".to_string(),
+                resource_id: LIGHT_DESK_ID.to_string(),
+                body: json!({ "color_temperature": { "mirek": 250 } }),
+            },
+            RecordedPut {
+                resource_type: "grouped_light".to_string(),
+                resource_id: GROUPED_ALPHA_ID.to_string(),
+                body: json!({ "dimming": { "brightness": 40.0 } }),
+            },
+            RecordedPut {
+                resource_type: "light".to_string(),
+                resource_id: LIGHT_HALL_ID.to_string(),
+                body: json!({ "on": { "on": false } }),
+            },
+        ]
+    );
+
+    // 6. color_temp@1 on dimmable-only bulb returns clean adapter.error@1 without hitting bridge.
+    let err_resp = harness
+        .request(
+            "/hue/rooms/zone-alpha/floor-lamp",
+            schemas::color_temp(),
+            json!({ "kelvin": 3000 }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(err_resp.kind, EventKind::Response { .. }));
+    assert_eq!(err_resp.schema, schemas::adapter_error());
+    let err_payload: AdapterErrorPayload = serde_json::from_value(err_resp.payload).unwrap();
+    assert!(!err_payload.ok);
+    assert_eq!(err_payload.code, "unsupported_capability");
+    assert!(bridge.take_puts().is_empty());
+
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn hue_unauthorized_principal_is_rejected_by_totem_core_grants() {
+    let (base_url, bridge) = start_mock_hue_bridge().await;
+    let harness = TestHarness::new();
+
+    let hue = HueAdapter::build(HueAdapterConfig::new(base_url, TEST_APP_KEY)).unwrap();
+    harness.mount_app(hue.app()).await.unwrap();
+    hue.wait_discovered().await.unwrap();
+
+    // Unauthorized principal has ZERO grants -> denied by totem-core before reaching the adapter.
+    let stranger = harness
+        .register_principal(
+            "/principals/untrusted-client",
+            PrincipalKind::Adapter,
+            SubscriberClass::Standard,
+        )
+        .unwrap();
+
+    harness
+        .assert_request_denied(
+            &stranger,
+            "/hue/rooms/zone-alpha/desk-lamp",
+            schemas::switch(),
+            json!({ "on": false }),
+        )
+        .await;
+    harness
+        .assert_request_denied(
+            &stranger,
+            "/hue/rooms/zone-alpha/desk-lamp",
+            schemas::brightness(),
+            json!({ "level": 0.5 }),
+        )
+        .await;
+    harness
+        .assert_request_denied(
+            &stranger,
+            "/hue/rooms/zone-alpha/desk-lamp",
+            schemas::color_temp(),
+            json!({ "kelvin": 3000 }),
+        )
+        .await;
+
+    // Confirm zero outbound HTTP PUT calls leaked to the mock Hue bridge!
+    assert!(bridge.take_puts().is_empty());
+
+    // Also verify an LlmAgent with an Ask grant suspends until human approval and marks provenance.
+    let agent = harness
+        .register_principal(
+            "/principals/lighting-agent",
+            PrincipalKind::LlmAgent,
+            SubscriberClass::Agent,
+        )
+        .unwrap();
+    harness
+        .ask(
+            &agent,
+            BusAction::Request,
+            "/hue/**",
+            SchemaPattern::Exact(schemas::brightness()),
+        )
+        .unwrap();
+    harness
+        .allow(
+            &agent,
+            BusAction::Receive,
+            "/hue/**",
+            SchemaPattern::Exact(schemas::brightness()),
+        )
+        .unwrap();
+
+    let pending = harness
+        .assert_ask_required(
+            &agent,
+            "/hue/rooms/zone-alpha/desk-lamp",
+            schemas::brightness(),
+            json!({ "level": 0.25 }),
+        )
+        .await;
+    assert!(bridge.take_puts().is_empty());
+
+    let approved = pending.approve().await.unwrap();
+    assert!(matches!(approved.kind, EventKind::Response { .. }));
+    assert_eq!(approved.payload, json!({ "level": 0.25 }));
+    assert!(approved.provenance.llm_derived);
+    assert_eq!(
+        bridge.take_puts(),
+        vec![RecordedPut {
+            resource_type: "light".to_string(),
+            resource_id: LIGHT_DESK_ID.to_string(),
+            body: json!({ "dimming": { "brightness": 25.0 } }),
+        }]
+    );
+
+    harness.shutdown();
+}
