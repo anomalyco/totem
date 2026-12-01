@@ -10,6 +10,8 @@ Totem is an early design study, not working software yet. The idea:
 - It is agent-first: MCP, a CLI and Code Mode scripting are generated from the same schema as the core API, so clients and dashboards are built on top.
 - A bridge plugin brings in what Home Assistant already supports.
 
+Start with [PRINCIPLES.md](PRINCIPLES.md). Agents: read [AGENTS.md](AGENTS.md).
+
 ## Research
 
 | Document | What it is |
@@ -19,6 +21,8 @@ Totem is an early design study, not working software yet. The idea:
 | [research/neon/architecture.md](research/neon/architecture.md) | Architecture proposal from Gemini 4 Neon, with 7 diagrams in [research/neon/diagrams](research/neon/diagrams) |
 
 The proposals were written independently from the same brief, so they disagree in places. Their working names have been changed to Totem.
+
+Topic research lives in [research/topics/](research/topics/).
 
 ## Status
 
