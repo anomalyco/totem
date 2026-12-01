@@ -29,7 +29,7 @@ fn rules_gate_zero_device_words_in_totem_core_src() {
 
     // Word-boundary case-insensitive check for all forbidden device words.
     let device_re = Regex::new(
-        r"(?i)\b(light|bulb|thermostat|car|garage|hvac|lock|camera|hue|zigbee|tesla|bank)\b",
+        r"(?i)\b(light|bulb|thermostat|car|garage|hvac|lock|camera|hue|zigbee|tesla|bank|sensor|switch|door|relay|meter|speaker|plug|alarm)\b",
     )
     .unwrap();
 
@@ -109,10 +109,35 @@ fn rules_gate_core_stores_nothing_on_disk_and_has_no_adapter_deps() {
     }
 
     let cargo_toml = std::fs::read_to_string(manifest_dir.join("Cargo.toml")).unwrap();
-    for forbidden_dep in ["totem-server", "totem-protocol", "totem-adapter"] {
-        assert!(
-            !cargo_toml.contains(forbidden_dep),
-            "RULES.md Enforcement violation — totem-core must not depend on '{forbidden_dep}'"
-        );
+    let mut in_deps_section = false;
+    for (line_idx, raw_line) in cargo_toml.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.starts_with('[') {
+            in_deps_section = line == "[dependencies]"
+                || line == "[dev-dependencies]"
+                || line == "[build-dependencies]";
+            continue;
+        }
+        if !in_deps_section || line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((dep_name, dep_val)) = line.split_once('=') {
+            let dep = dep_name.trim();
+            assert!(
+                !dep.starts_with("totem-adapter-")
+                    && dep != "totem-adapter"
+                    && dep != "totem-server"
+                    && dep != "totem-protocol",
+                "RULES.md Enforcement violation — totem-core Cargo.toml:{} must not depend on '{dep}'",
+                line_idx + 1
+            );
+            if dep == "tokio" {
+                assert!(
+                    !dep_val.contains("\"full\"") && !dep_val.contains("\"fs\""),
+                    "RULES.md Rule 6 violation — totem-core Cargo.toml:{} must not enable tokio 'full' or 'fs' features: {raw_line}",
+                    line_idx + 1
+                );
+            }
+        }
     }
 }

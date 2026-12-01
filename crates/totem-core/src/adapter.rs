@@ -14,12 +14,10 @@ use uuid::Uuid;
 
 use crate::bus::{EventBus, Subscription};
 use crate::error::{CoreError, ManifestError};
-use crate::event::{
-    BusId, Event, EventId, GrantApprovalPayload, GrantAskPayload, Origin, Provenance,
-};
+use crate::event::{BusId, Event, EventId, GrantApprovalPayload, GrantAskPayload, Provenance};
 use crate::grant::{
     validate_sandbox_capabilities, BusAction, Grant, GrantCheck, GrantDecision, GrantEffect,
-    GrantEpoch, GrantTarget, PrincipalId, SandboxCapability, StreamCapabilityToken,
+    GrantEpoch, GrantTarget, PrincipalId, PrincipalKind, SandboxCapability, StreamCapabilityToken,
 };
 use crate::path::{Path, ReplacementResult, ThingId, ThingRecord};
 use crate::route::{DeliveryClass, Route, RouteFilter};
@@ -45,12 +43,16 @@ pub struct AdapterHealth {
 
 /// Declarative manifest every adapter ships before starting.
 ///
-/// Validated against the Exfiltration Triangle invariant before any adapter may run.
+/// Validated against the Exfiltration Triangle invariant, CIDR restrictions,
+/// and principal kind rules before any adapter may run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct AdapterManifest {
     pub name: String,
     pub version: String,
     pub principal: PrincipalId,
+    /// Authoritative principal kind for bus-stamped provenance (cannot be `Human` for adapters, C3/C4).
+    #[serde(default)]
+    pub principal_kind: PrincipalKind,
     #[serde(default)]
     pub subscriber_class: SubscriberClass,
     pub owned_prefix: Path,
@@ -67,13 +69,30 @@ pub struct AdapterManifest {
 }
 
 impl AdapterManifest {
-    /// Validates manifest metadata and off-bus sandbox capabilities (Exfiltration Triangle).
+    /// Validates manifest metadata, principal kind, and off-bus sandbox capabilities.
     pub fn validate(&self) -> Result<(), ManifestError> {
-        if self.name.trim().is_empty() {
+        let name = self.name.trim();
+        if name.is_empty() {
             return Err(ManifestError::EmptyName);
+        }
+        if name == "."
+            || name == ".."
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            return Err(ManifestError::Invalid(format!(
+                "adapter name '{name}' must be a single valid path segment"
+            )));
         }
         if self.version.trim().is_empty() {
             return Err(ManifestError::EmptyVersion);
+        }
+        // C3/C4: Adapters can never self-declare PrincipalKind::Human.
+        if self.principal_kind == PrincipalKind::Human {
+            return Err(ManifestError::Invalid(
+                "adapters cannot declare principal_kind = Human".to_string(),
+            ));
         }
         validate_sandbox_capabilities(&self.sandbox)?;
         Ok(())
@@ -97,11 +116,14 @@ pub trait Adapter: Send + Sync + 'static {
 pub struct AdapterHandle {
     pub principal: PrincipalId,
     pub effective_sandbox: Vec<SandboxCapability>,
+    pub effective_subscriber_class: SubscriberClass,
+    pub effective_principal_kind: PrincipalKind,
 }
 
 /// Capability-checked public context handed to every adapter.
 ///
-/// Built-in adapters (including the HTTP/SSE server) compile strictly against this API.
+/// Built-in adapters (including the HTTP/SSE server and policy adapters) compile strictly
+/// against this API with zero private hooks.
 #[derive(Clone)]
 pub struct AdapterContext {
     manifest: AdapterManifest,
@@ -130,7 +152,8 @@ impl AdapterContext {
             .unwrap_or(0)
     }
 
-    /// Registers a new Thing under this adapter's `owned_prefix`.
+    /// Registers a new Thing under this adapter's `owned_prefix`, recording this adapter
+    /// as its authoritative owner (H2).
     pub fn register_thing(
         &self,
         path: Path,
@@ -143,9 +166,12 @@ impl AdapterContext {
                 self.manifest.owned_prefix
             )));
         }
-        self.bus
-            .paths()
-            .register(path, schemas_emitted, schemas_accepted)
+        self.bus.paths().register_owned(
+            path,
+            schemas_emitted,
+            schemas_accepted,
+            self.manifest.principal.clone(),
+        )
     }
 
     /// Mounts an alias path for `thing_id`, enforcing `BusAction::Mount` on BOTH source and destination.
@@ -173,9 +199,10 @@ impl AdapterContext {
         self.bus.paths().replace_hardware(path)
     }
 
-    /// Registers a versioned schema descriptor in the core registry.
+    /// Registers a versioned schema descriptor in the core registry, gated by
+    /// `BusAction::RegisterSchema` (C5).
     pub fn register_schema(&self, schema: Schema) -> Result<(), CoreError> {
-        self.bus.schemas().register(schema)
+        self.bus.register_schema_as(&self.manifest.principal, schema)
     }
 
     /// Emits an event stamped with this adapter's principal identity.
@@ -190,7 +217,8 @@ impl AdapterContext {
         self.bus.request(event).await
     }
 
-    /// Subscribes to events matching `filter` using this adapter's principal and `SubscriberClass`.
+    /// Subscribes to events matching `filter` as an active request handler using this
+    /// adapter's fixed principal and `SubscriberClass`.
     pub fn subscribe(&self, filter: RouteFilter, delivery: DeliveryClass) -> Subscription {
         let route = Route::new(
             self.manifest.principal.clone(),
@@ -201,8 +229,75 @@ impl AdapterContext {
         self.bus.subscribe(route)
     }
 
-    /// Spawns a child adapter whose effective grants are strictly the monotonic
-    /// intersection `effective(parent) ∩ child_manifest`.
+    /// Subscribes to events matching `filter` as a passive observer (never counts as a
+    /// request handler / owner, M4).
+    pub fn subscribe_observer(&self, filter: RouteFilter, delivery: DeliveryClass) -> Subscription {
+        let route = Route::observer(
+            self.manifest.principal.clone(),
+            self.manifest.subscriber_class,
+            filter,
+            delivery,
+        );
+        self.bus.subscribe(route)
+    }
+
+    /// Authenticated grant addition for registered policy adapters (M2).
+    ///
+    /// Derives `issued_by` strictly from `self.principal()` (never trusts caller-supplied
+    /// `grant.issued_by`) and enforces policy self-elevation prevention.
+    pub fn add_grant(&self, grant: Grant) -> Result<Uuid, CoreError> {
+        self.ensure_policy_authority()?;
+        self.bus
+            .grants()
+            .add_grant_as(&self.manifest.principal, grant)
+    }
+
+    /// Authenticated grant revocation for registered policy adapters (M2).
+    pub fn revoke_grant(&self, grant_id: Uuid) -> Result<GrantEpoch, CoreError> {
+        self.ensure_policy_authority()?;
+        self.bus
+            .grants()
+            .revoke_grant(grant_id, &self.manifest.principal)
+    }
+
+    /// Authenticated revoking `Deny` insertion for registered policy adapters (M2).
+    pub fn add_revoking_deny(&self, mut deny_grant: Grant) -> Result<GrantEpoch, CoreError> {
+        self.ensure_policy_authority()?;
+        deny_grant.issued_by = self.manifest.principal.clone();
+        deny_grant.effect = GrantEffect::Deny;
+        self.bus.grants().add_revoking_deny(deny_grant)
+    }
+
+    /// Authenticated revocation of all grants for a principal (M2).
+    pub fn revoke_all_for_principal(
+        &self,
+        principal: &PrincipalId,
+    ) -> Result<GrantEpoch, CoreError> {
+        self.ensure_policy_authority()?;
+        self.bus
+            .grants()
+            .revoke_all_for_principal(principal, &self.manifest.principal)
+    }
+
+    fn ensure_policy_authority(&self) -> Result<(), CoreError> {
+        if self.manifest.principal.is_root()
+            || (self.manifest.is_policy_adapter
+                && self
+                    .bus
+                    .grants()
+                    .is_policy_principal(&self.manifest.principal))
+        {
+            Ok(())
+        } else {
+            Err(CoreError::Denied(format!(
+                "adapter '{}' is not a registered policy adapter",
+                self.manifest.principal
+            )))
+        }
+    }
+
+    /// Spawns a child adapter whose principal is strictly derived as `<parent>/<child_name>`
+    /// and whose effective grants are strictly `effective(parent) ∩ child_manifest` (C2, H1).
     pub fn spawn_child(&self, child: Arc<dyn Adapter>) -> Result<AdapterHandle, CoreError> {
         let sup = self
             .supervisor
@@ -245,10 +340,10 @@ impl AdapterContext {
     }
 }
 
-/// Authenticated, epoch-bound session for a remote or client principal.
+/// Authenticated, epoch-bound, scope-enforced session for a remote or client principal.
 ///
-/// Every action re-verifies the token's live `GrantEpoch`, so revoking a grant immediately
-/// rejects subsequent calls and notifies active streams via [`Self::watch_epoch`].
+/// Every action re-verifies the token's live `GrantEpoch` AND its `(target, schema)` scope (M8),
+/// so revoking a grant immediately rejects subsequent calls and notifies active streams.
 #[derive(Clone)]
 pub struct PrincipalSession {
     token: StreamCapabilityToken,
@@ -280,33 +375,68 @@ impl PrincipalSession {
         self.bus.paths().resolve(path)
     }
 
-    /// Emits an event as this session's authenticated principal.
+    /// Emits an event as this session's authenticated principal, enforcing token scope (M8).
     pub fn emit(&self, mut event: Event) -> Result<EventId, CoreError> {
-        self.verify_active()?;
+        let resolved_id = self
+            .bus
+            .paths()
+            .resolve(&event.path)
+            .ok_or_else(|| CoreError::PathNotFound(event.path.to_string()))?;
+        self.bus.grants().verify_stream_token_for(
+            &self.token,
+            resolved_id,
+            &event.path,
+            &event.schema,
+        )?;
+        event.thing_id = resolved_id;
         event.emitter = self.token.principal.clone();
         self.bus.emit(event)
     }
 
-    /// Submits a correlated request event as this session's authenticated principal.
+    /// Submits a correlated request event as this session's authenticated principal,
+    /// enforcing token scope (M8).
     pub async fn request(&self, mut event: Event) -> Result<Event, CoreError> {
-        self.verify_active()?;
+        let resolved_id = self
+            .bus
+            .paths()
+            .resolve(&event.path)
+            .ok_or_else(|| CoreError::PathNotFound(event.path.to_string()))?;
+        self.bus.grants().verify_stream_token_for(
+            &self.token,
+            resolved_id,
+            &event.path,
+            &event.schema,
+        )?;
+        event.thing_id = resolved_id;
         event.emitter = self.token.principal.clone();
         self.bus.request(event).await
     }
 
-    /// Subscribes to matching events as this session's authenticated principal.
+    /// Subscribes to matching events as a passive observer using this principal's
+    /// fixed `SubscriberClass` (C5) and enforcing token `(target, schema)` scope (M8).
     pub fn subscribe(
         &self,
         filter: RouteFilter,
         delivery: DeliveryClass,
-        subscriber_class: SubscriberClass,
     ) -> Result<Subscription, CoreError> {
         self.verify_active()?;
-        let route = Route::new(self.token.principal.clone(), subscriber_class, filter, delivery);
+        if !self.token.allows_filter(&filter, self.bus.paths()) {
+            return Err(CoreError::Denied(
+                "capability token scope does not cover requested subscription filter".to_string(),
+            ));
+        }
+        let subscriber_class = self.bus.grants().subscriber_class(&self.token.principal);
+        let route = Route::observer(
+            self.token.principal.clone(),
+            subscriber_class,
+            filter,
+            delivery,
+        );
         Ok(self.bus.subscribe(route))
     }
 
-    /// Lists registered Thing paths visible to this principal's active `Receive` grants.
+    /// Lists registered Thing paths visible to this principal's active `Receive` grants
+    /// and within this capability token's `(target, schema)` scope (M8).
     pub fn list_paths(&self) -> Result<Vec<ThingRecord>, CoreError> {
         self.verify_active()?;
         let now = Utc::now();
@@ -314,6 +444,8 @@ impl PrincipalSession {
         let schemas = self.bus.schemas();
         let all = self.bus.paths().list();
         let fallback_schema = SchemaName::parse("state@1").expect("static schema valid");
+        let subscriber_class = grants.subscriber_class(&self.token.principal);
+        let origin = grants.principal_kind(&self.token.principal).origin();
 
         let mut visible = Vec::new();
         for rec in all {
@@ -329,9 +461,12 @@ impl PrincipalSession {
 
             let allowed = all_paths.iter().any(|p| {
                 candidate_schemas.iter().any(|s| {
+                    if !self.token.allows_event(rec.thing_id, p, s) {
+                        return false;
+                    }
                     let check = GrantCheck {
                         principal: &self.token.principal,
-                        subscriber_class: SubscriberClass::Standard,
+                        subscriber_class,
                         action: BusAction::Receive,
                         thing_id: rec.thing_id,
                         path: p,
@@ -339,7 +474,7 @@ impl PrincipalSession {
                         schema_ephemeral: schemas.is_ephemeral(s),
                         schema_safety: schemas.safety_class(s),
                         thing_mounted_at: rec.mount_timestamps.get(p.as_str()).copied(),
-                        provenance: Provenance::from_origin(Origin::Human),
+                        provenance: Provenance::from_origin(origin),
                         hop_count: 1,
                         now,
                     };
@@ -354,7 +489,7 @@ impl PrincipalSession {
         Ok(visible)
     }
 
-    /// Lists schemas matched by this principal's active non-Deny grants.
+    /// Lists schemas matched by this principal's active non-Deny grants and token scope (M8).
     pub fn list_schemas(&self) -> Result<Vec<Schema>, CoreError> {
         self.verify_active()?;
         let my_grants = self.bus.grants().list_for_principal(&self.token.principal);
@@ -362,9 +497,10 @@ impl PrincipalSession {
         let filtered = all_schemas
             .into_iter()
             .filter(|schema| {
-                my_grants
-                    .iter()
-                    .any(|g| g.effect != GrantEffect::Deny && g.schema.matches(&schema.name))
+                self.token.schema.matches(&schema.name)
+                    && my_grants
+                        .iter()
+                        .any(|g| g.effect != GrantEffect::Deny && g.schema.matches(&schema.name))
             })
             .collect();
         Ok(filtered)
@@ -382,28 +518,26 @@ impl PrincipalSession {
         Ok(self.bus.pending_ask(approval_id))
     }
 
-    /// Submits a human approval or denial bound to `(approval_id, correlation_id, payload_hash, expires_at)`.
+    /// Submits a human approval or denial bound to `(approval_id, correlation_id, payload_hash, expires_at)` (C3, M8).
     pub fn submit_approval(
         &self,
         approval: GrantApprovalPayload,
     ) -> Result<EventId, CoreError> {
         self.verify_active()?;
-        let schema = if approval.approved {
-            SchemaName::grant_approved()
-        } else {
-            SchemaName::grant_denied()
-        };
-        let payload = serde_json::to_value(&approval)
-            .map_err(|e| CoreError::Adapter(format!("failed to serialize approval: {e}")))?;
-        let event = Event::fact(
-            self.bus.system_thing_id(),
-            Path::new("/system/bus").expect("static bus path valid"),
-            schema,
-            payload,
-            self.token.principal.clone(),
-            Origin::Human,
-        );
-        self.bus.emit(event)
+        let ask = self
+            .bus
+            .pending_ask(approval.approval_id)
+            .ok_or(CoreError::ApprovalNotFound(approval.approval_id))?;
+        if !self
+            .token
+            .allows_event(ask.thing_id, &ask.path, &ask.schema)
+        {
+            return Err(CoreError::Denied(format!(
+                "capability token scope does not cover approval target '{}' ({})",
+                ask.path, ask.schema
+            )));
+        }
+        self.bus.submit_approval(&self.token.principal, approval)
     }
 }
 
@@ -438,107 +572,24 @@ impl Supervisor {
         self: &Arc<Self>,
         adapter: Arc<dyn Adapter>,
     ) -> Result<AdapterHandle, CoreError> {
-        let manifest = adapter.manifest().clone();
+        let mut manifest = adapter.manifest().clone();
         manifest.validate()?;
 
-        if manifest.is_policy_adapter {
-            self.bus
-                .grants()
-                .register_policy_principal(manifest.principal.clone());
-        }
-
-        for mut grant in manifest.bus_grants.clone() {
-            grant.principal = manifest.principal.clone();
-            grant.issued_by = PrincipalId::root();
-            self.bus.grants().add_grant(grant)?;
-        }
-
-        let effective_sandbox = manifest.sandbox.clone();
-        self.launch_adapter(adapter, manifest, effective_sandbox)
-    }
-
-    /// Spawns a child adapter on behalf of `parent_principal`.
-    ///
-    /// Checks `BusAction::Spawn` on `parent_principal`, validates the child manifest
-    /// (including Exfiltration Triangle), and installs only the monotonic intersection
-    /// `effective(parent) ∩ child_manifest`.
-    pub fn spawn_child_adapter(
-        self: &Arc<Self>,
-        parent_principal: &PrincipalId,
-        child: Arc<dyn Adapter>,
-    ) -> Result<AdapterHandle, CoreError> {
-        let child_manifest = child.manifest().clone();
-        child_manifest.validate()?;
-
-        if child_manifest.is_policy_adapter {
-            return Err(CoreError::PolicySelfElevation(
-                "child adapters cannot self-register as a policy adapter".to_string(),
+        if manifest.principal.is_root() {
+            return Err(CoreError::Denied(
+                "adapter cannot register as the root principal".to_string(),
             ));
         }
 
-        // Verify parent holds BusAction::Spawn for child's owned_prefix.
-        let spawn_schema = SchemaName::adapter_health();
-        let spawn_thing = self
-            .bus
-            .paths()
-            .resolve(&child_manifest.owned_prefix)
-            .unwrap_or_else(|| self.bus.system_thing_id());
-        let spawn_check = GrantCheck {
-            principal: parent_principal,
-            subscriber_class: SubscriberClass::Standard,
-            action: BusAction::Spawn,
-            thing_id: spawn_thing,
-            path: &child_manifest.owned_prefix,
-            schema: &spawn_schema,
-            schema_ephemeral: false,
-            schema_safety: SafetyClass::Standard,
-            thing_mounted_at: None,
-            provenance: Provenance::from_origin(Origin::Adapter),
-            hop_count: 1,
-            now: Utc::now(),
-        };
-        if !matches!(
-            self.bus.grants().evaluate(&spawn_check),
-            GrantDecision::Allow { .. }
-        ) {
-            return Err(CoreError::Denied(format!(
-                "parent '{parent_principal}' lacks Spawn grant for '{}'",
-                child_manifest.owned_prefix
-            )));
+        if manifest.principal_kind == PrincipalKind::LlmAgent {
+            manifest.subscriber_class = SubscriberClass::Agent;
         }
 
-        let parent_sandbox = self
-            .entries
-            .read()
-            .get(parent_principal)
-            .map(|e| e.effective_sandbox.clone())
-            .unwrap_or_default();
-
-        let effective = self.bus.grants().delegate_for_child(
-            parent_principal,
-            &child_manifest.principal,
-            &child_manifest.bus_grants,
-            &child_manifest.sandbox,
-            &parent_sandbox,
-            self.bus.paths(),
-        )?;
-
-        for grant in effective.bus_grants {
-            self.bus.grants().add_grant(grant)?;
-        }
-
-        self.launch_adapter(child, child_manifest, effective.sandbox)
-    }
-
-    fn launch_adapter(
-        self: &Arc<Self>,
-        adapter: Arc<dyn Adapter>,
-        manifest: AdapterManifest,
-        effective_sandbox: Vec<SandboxCapability>,
-    ) -> Result<AdapterHandle, CoreError> {
+        let effective_sandbox = manifest.sandbox.clone();
         let principal = manifest.principal.clone();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+        // Reserve entry FIRST so duplicate launches fail cleanly before touching grants.
         {
             let mut guard = self.entries.write();
             if guard.contains_key(&principal) {
@@ -556,6 +607,231 @@ impl Supervisor {
                 },
             );
         }
+
+        // Install principal metadata & grants; roll back entry cleanly if anything fails.
+        self.bus.grants().register_principal(
+            principal.clone(),
+            manifest.principal_kind,
+            manifest.subscriber_class,
+        );
+        if manifest.is_policy_adapter {
+            self.bus
+                .grants()
+                .register_policy_principal(principal.clone());
+        }
+
+        let mut added_ok = Ok(());
+        for mut grant in manifest.bus_grants.clone() {
+            grant.principal = principal.clone();
+            grant.issued_by = PrincipalId::root();
+            if let Err(err) = self.bus.grants().add_grant(grant) {
+                added_ok = Err(err);
+                break;
+            }
+        }
+        if let Err(err) = added_ok {
+            self.entries.write().remove(&principal);
+            let _ = self
+                .bus
+                .grants()
+                .revoke_all_for_principal(&principal, &PrincipalId::root());
+            if manifest.is_policy_adapter {
+                self.bus.grants().unregister_policy_principal(&principal);
+            }
+            return Err(err);
+        }
+
+        self.spawn_task(adapter, manifest, effective_sandbox, shutdown_rx)
+    }
+
+    /// Spawns a child adapter on behalf of `parent_principal`.
+    ///
+    /// Enforces:
+    /// - C2: Supervisor derives child principal STRICTLY as `<parent_path>/<child_name>`
+    ///   (never child-chosen!), rejects principals that already exist or hold grants,
+    ///   and installs delegated grants ONLY after launch reservation succeeds.
+    /// - H1: Monotonic delegation (`effective(child) = effective(parent) ∩ child_manifest`),
+    ///   inherited `SubscriberClass` and `PrincipalKind`, parent->child links for cascading revocation.
+    pub fn spawn_child_adapter(
+        self: &Arc<Self>,
+        parent_principal: &PrincipalId,
+        child: Arc<dyn Adapter>,
+    ) -> Result<AdapterHandle, CoreError> {
+        let mut child_manifest = child.manifest().clone();
+        child_manifest.validate()?;
+
+        if child_manifest.is_policy_adapter {
+            return Err(CoreError::PolicySelfElevation(
+                "child adapters cannot self-register as a policy adapter".to_string(),
+            ));
+        }
+
+        // Look up running parent metadata.
+        let (parent_sandbox, parent_owned_prefix, parent_sub_class, parent_kind) = {
+            let guard = self.entries.read();
+            let Some(parent_entry) = guard.get(parent_principal) else {
+                return Err(CoreError::Denied(format!(
+                    "parent adapter '{parent_principal}' is not running"
+                )));
+            };
+            (
+                parent_entry.effective_sandbox.clone(),
+                parent_entry.manifest.owned_prefix.clone(),
+                parent_entry.manifest.subscriber_class,
+                parent_entry.manifest.principal_kind,
+            )
+        };
+
+        // C2: Derive child principal strictly as `<parent_path>/<child_name>` (never child-chosen!).
+        let derived_path = Path::new(format!(
+            "{}/{}",
+            parent_principal.as_str().trim_end_matches('/'),
+            child_manifest.name.trim()
+        ))?;
+        let derived_principal = PrincipalId(derived_path);
+
+        if derived_principal.is_root() {
+            return Err(CoreError::Denied(
+                "child principal cannot be root".to_string(),
+            ));
+        }
+
+        // Enforce child owned_prefix stays within parent's owned_prefix.
+        if !child_manifest.owned_prefix.is_under(&parent_owned_prefix) {
+            return Err(CoreError::Denied(format!(
+                "child owned_prefix '{}' is outside parent owned_prefix '{parent_owned_prefix}'",
+                child_manifest.owned_prefix
+            )));
+        }
+
+        // C2: Reject principals that already exist or already hold grants!
+        if self.entries.read().contains_key(&derived_principal)
+            || self.bus.grants().has_any_grants(&derived_principal)
+            || self.bus.grants().is_principal_registered(&derived_principal)
+        {
+            return Err(CoreError::Denied(format!(
+                "derived child principal '{derived_principal}' already exists or holds grants"
+            )));
+        }
+
+        // Verify parent holds BusAction::Spawn for child's owned_prefix.
+        let spawn_schema = SchemaName::adapter_health();
+        let spawn_thing = self
+            .bus
+            .paths()
+            .resolve(&child_manifest.owned_prefix)
+            .unwrap_or_else(|| self.bus.system_thing_id());
+        let spawn_check = GrantCheck {
+            principal: parent_principal,
+            subscriber_class: parent_sub_class,
+            action: BusAction::Spawn,
+            thing_id: spawn_thing,
+            path: &child_manifest.owned_prefix,
+            schema: &spawn_schema,
+            schema_ephemeral: false,
+            schema_safety: SafetyClass::Standard,
+            thing_mounted_at: self
+                .bus
+                .paths()
+                .mounted_at(spawn_thing, &child_manifest.owned_prefix),
+            provenance: Provenance::from_origin(parent_kind.origin()),
+            hop_count: 1,
+            now: Utc::now(),
+        };
+        if !matches!(
+            self.bus.grants().evaluate(&spawn_check),
+            GrantDecision::Allow { .. }
+        ) {
+            return Err(CoreError::Denied(format!(
+                "parent '{parent_principal}' lacks Spawn grant for '{}'",
+                child_manifest.owned_prefix
+            )));
+        }
+
+        // H1: Inherit PrincipalKind and SubscriberClass monotonically from parent.
+        let effective_kind = match parent_kind {
+            PrincipalKind::LlmAgent => PrincipalKind::LlmAgent,
+            PrincipalKind::ExternalUntrusted => PrincipalKind::ExternalUntrusted,
+            _ => child_manifest.principal_kind,
+        };
+        let mut effective_sub_class = match parent_sub_class {
+            SubscriberClass::Agent => SubscriberClass::Agent,
+            SubscriberClass::Storage => SubscriberClass::Storage,
+            SubscriberClass::Standard => child_manifest.subscriber_class,
+        };
+        if effective_kind == PrincipalKind::LlmAgent {
+            effective_sub_class = SubscriberClass::Agent;
+        }
+
+        child_manifest.principal = derived_principal.clone();
+        child_manifest.principal_kind = effective_kind;
+        child_manifest.subscriber_class = effective_sub_class;
+
+        let effective = self.bus.grants().delegate_for_child(
+            parent_principal,
+            &derived_principal,
+            &child_manifest.bus_grants,
+            &child_manifest.sandbox,
+            &parent_sandbox,
+            self.bus.paths(),
+        )?;
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        // C2: Reserve entry FIRST (re-checking under write guard) BEFORE adding any delegated grants!
+        {
+            let mut guard = self.entries.write();
+            if guard.contains_key(&derived_principal)
+                || self.bus.grants().has_any_grants(&derived_principal)
+                || self.bus.grants().is_principal_registered(&derived_principal)
+            {
+                return Err(CoreError::Denied(format!(
+                    "derived child principal '{derived_principal}' already exists or holds grants"
+                )));
+            }
+            guard.insert(
+                derived_principal.clone(),
+                SupervisedEntry {
+                    manifest: child_manifest.clone(),
+                    effective_sandbox: effective.sandbox.clone(),
+                    status: AdapterStatus::Running,
+                    shutdown_tx,
+                },
+            );
+        }
+
+        // Only AFTER launch reservation succeeded, register principal and install delegated grants.
+        self.bus.grants().register_principal(
+            derived_principal.clone(),
+            effective_kind,
+            effective_sub_class,
+        );
+        if let Err(err) = self.bus.grants().install_delegated_grants(
+            parent_principal,
+            &derived_principal,
+            &effective,
+        ) {
+            self.entries.write().remove(&derived_principal);
+            let _ = self
+                .bus
+                .grants()
+                .revoke_all_for_principal(&derived_principal, &PrincipalId::root());
+            return Err(err);
+        }
+
+        self.spawn_task(child, child_manifest, effective.sandbox, shutdown_rx)
+    }
+
+    fn spawn_task(
+        self: &Arc<Self>,
+        adapter: Arc<dyn Adapter>,
+        manifest: AdapterManifest,
+        effective_sandbox: Vec<SandboxCapability>,
+        shutdown_rx: watch::Receiver<bool>,
+    ) -> Result<AdapterHandle, CoreError> {
+        let principal = manifest.principal.clone();
+        let effective_subscriber_class = manifest.subscriber_class;
+        let effective_principal_kind = manifest.principal_kind;
 
         let ctx = AdapterContext {
             manifest: manifest.clone(),
@@ -578,13 +854,15 @@ impl Supervisor {
                         },
                     };
                 }
+                drop(guard);
+
+                // M9: Clean up grants and bump epoch when adapter exits.
+                let _ = sup
+                    .bus
+                    .grants()
+                    .revoke_all_for_principal(&task_principal, &PrincipalId::root());
                 if is_policy {
-                    let any_policy_running = guard.values().any(|e| {
-                        e.manifest.is_policy_adapter && matches!(e.status, AdapterStatus::Running)
-                    });
-                    if !any_policy_running {
-                        sup.bus.grants().set_policy_active(false);
-                    }
+                    sup.bus.grants().unregister_policy_principal(&task_principal);
                 }
             }
         });
@@ -592,35 +870,46 @@ impl Supervisor {
         Ok(AdapterHandle {
             principal,
             effective_sandbox,
+            effective_subscriber_class,
+            effective_principal_kind,
         })
     }
 
-    /// Signals a running adapter to stop and marks it stopped.
+    /// Signals a running adapter to stop, revokes its grants & bumps its epoch (M9).
     ///
     /// If the removed adapter was the last active policy adapter, the core
     /// immediately transitions to fail-closed mode on `Ask` and unknowns.
     pub fn stop_adapter(&self, principal: &PrincipalId) -> bool {
-        let mut guard = self.entries.write();
-        let Some(entry) = guard.remove(principal) else {
+        let entry = self.entries.write().remove(principal);
+        let Some(entry) = entry else {
             return false;
         };
         let _ = entry.shutdown_tx.send(true);
+
+        // M9: Revoke/remove all grants for the stopped adapter (cascading to children) and bump epoch.
+        let _ = self
+            .bus
+            .grants()
+            .revoke_all_for_principal(principal, &PrincipalId::root());
+
         if entry.manifest.is_policy_adapter {
-            let any_policy_running = guard
-                .values()
-                .any(|e| e.manifest.is_policy_adapter && matches!(e.status, AdapterStatus::Running));
-            if !any_policy_running {
-                self.bus.grants().set_policy_active(false);
-            }
+            self.bus.grants().unregister_policy_principal(principal);
         }
         true
     }
 
-    /// Stops all supervised adapters.
+    /// Stops all supervised adapters and cleans up their grants.
     pub fn shutdown_all(&self) {
-        let mut guard = self.entries.write();
-        for (_, entry) in guard.drain() {
+        let drained: Vec<(PrincipalId, SupervisedEntry)> = self.entries.write().drain().collect();
+        for (principal, entry) in drained {
             let _ = entry.shutdown_tx.send(true);
+            let _ = self
+                .bus
+                .grants()
+                .revoke_all_for_principal(&principal, &PrincipalId::root());
+            if entry.manifest.is_policy_adapter {
+                self.bus.grants().unregister_policy_principal(&principal);
+            }
         }
     }
 
@@ -689,7 +978,7 @@ impl Adapter for Flow {
         ctx: AdapterContext,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), CoreError> {
-        let sub = ctx.subscribe(self.filter.clone(), self.delivery);
+        let sub = ctx.subscribe_observer(self.filter.clone(), self.delivery);
         loop {
             tokio::select! {
                 _ = shutdown.changed() => {
@@ -708,6 +997,7 @@ impl Adapter for Flow {
                             out.causality.trace_id = incoming.causality.trace_id;
                             out.causality.caused_by = Some(incoming.id);
                             out.causality.hop_count = incoming.causality.hop_count;
+                            out.causality.visited_buses = incoming.causality.visited_buses.clone();
                         }
                         out.provenance = out.provenance.merge_parent(&incoming.provenance);
                         let _ = ctx.emit(out);

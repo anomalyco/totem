@@ -15,9 +15,9 @@ pub use totem_core::{
     AdapterHealth, AdapterManifest, AdapterStatus, BusAction, BusId, Causality, CorrelationId,
     DeliveryClass, EgressRule, Event, EventId, EventKind, Grant, GrantApprovalPayload,
     GrantAskPayload, GrantConstraints, GrantEffect, GrantEpoch, GrantTarget, Origin, Path,
-    PathGlob, PrincipalId, Provenance, RateLimit, RejectionReason, RouteFilter, SafetyClass,
-    SandboxCapability, Schema, SchemaName, SchemaPattern, SecretMode, StreamCapabilityToken,
-    SubscriberClass, ThingId, ThingRecord,
+    PathGlob, PrincipalId, PrincipalKind, Provenance, RateLimit, RejectionReason, RouteFilter,
+    RouteRole, SafetyClass, SandboxCapability, Schema, SchemaName, SchemaPattern, SecretMode,
+    StreamCapabilityToken, SubscriberClass, ThingId, ThingRecord,
 };
 
 /// Response returned by `GET /v1/health`.
@@ -55,6 +55,9 @@ pub enum StreamControl {
 }
 
 /// Query parameters accepted by `GET /v1/events`.
+///
+/// Note: `SubscriberClass` is fixed per principal at registration and cannot be
+/// overridden via query parameters (C5).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, IntoParams, ToSchema)]
 pub struct EventStreamQuery {
     /// Path glob filter (defaults to `/**`).
@@ -65,23 +68,20 @@ pub struct EventStreamQuery {
     pub delivery: Option<String>,
     /// Bounded queue capacity (defaults to 64).
     pub capacity: Option<usize>,
-    /// Subscriber class for ephemeral enforcement (`standard`, `storage`, or `agent`).
-    pub subscriber_class: Option<SubscriberClass>,
     /// Whether to replay matching in-memory retained events on connect (defaults to `true`).
     pub include_retained: Option<bool>,
 }
 
 /// Request body for `POST /v1/events`.
+///
+/// `thing_id` is resolved authoritatively from `path` in the `PathTree` (C1), and
+/// `origin` is stamped authoritatively by the bus from the authenticated principal's
+/// registered `PrincipalKind` (C4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct EmitEventRequest {
-    /// Optional explicit `ThingId`; if omitted, resolved from `path` in the `PathTree`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thing_id: Option<ThingId>,
     pub path: Path,
     pub schema: SchemaName,
     pub payload: serde_json::Value,
-    #[serde(default)]
-    pub origin: Origin,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caused_by: Option<EventId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -95,18 +95,17 @@ pub struct EmitEventResponse {
 }
 
 /// Request body for `POST /v1/requests`.
+///
+/// `thing_id` is resolved authoritatively from `path` in the `PathTree` (C1), and
+/// `origin` is stamped authoritatively by the bus from the authenticated principal's
+/// registered `PrincipalKind` (C4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct SubmitRequestBody {
-    /// Optional explicit `ThingId`; if omitted, resolved from `path` in the `PathTree`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thing_id: Option<ThingId>,
     pub path: Path,
     pub schema: SchemaName,
     pub payload: serde_json::Value,
     #[serde(default = "default_deadline_ms")]
     pub deadline_ms: u64,
-    #[serde(default)]
-    pub origin: Origin,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caused_by: Option<EventId>,
 }
@@ -203,7 +202,9 @@ mod openapi_paths {
         security(("bearer_capability" = [])),
         responses(
             (status = 200, description = "Server-Sent Events stream of EventFrame and StreamControl", content_type = "text/event-stream", body = EventFrame),
-            (status = 401, description = "Missing, expired, or revoked capability token", body = ApiErrorResponse)
+            (status = 400, description = "Invalid path_glob, schema, or delivery query parameter", body = ApiErrorResponse),
+            (status = 401, description = "Missing, expired, or revoked capability token", body = ApiErrorResponse),
+            (status = 403, description = "Requested filter exceeds capability token scope", body = ApiErrorResponse)
         )
     )]
     pub fn stream_events() {}
@@ -216,10 +217,11 @@ mod openapi_paths {
         security(("bearer_capability" = [])),
         responses(
             (status = 202, description = "Event accepted and routed by EventBus", body = EmitEventResponse),
-            (status = 400, description = "Invalid path, schema, or causality", body = ApiErrorResponse),
+            (status = 400, description = "Invalid path, unregistered schema, or causality loop", body = ApiErrorResponse),
             (status = 401, description = "Unauthorized or revoked token", body = ApiErrorResponse),
-            (status = 403, description = "Denied by GrantTable", body = ApiErrorResponse),
-            (status = 429, description = "Grant rate limit exceeded", body = ApiErrorResponse)
+            (status = 403, description = "Denied by GrantTable or capability token scope", body = ApiErrorResponse),
+            (status = 429, description = "Grant rate limit exceeded", body = ApiErrorResponse),
+            (status = 503, description = "Reliable subscriber queue is full (backpressure)", body = ApiErrorResponse)
         )
     )]
     pub fn emit_event() {}
@@ -232,8 +234,10 @@ mod openapi_paths {
         security(("bearer_capability" = [])),
         responses(
             (status = 200, description = "Correlated Response or synthetic Rejection event", body = RequestResponse),
-            (status = 400, description = "Invalid request body", body = ApiErrorResponse),
-            (status = 401, description = "Unauthorized or revoked token", body = ApiErrorResponse)
+            (status = 400, description = "Invalid request body, unknown path, or unregistered schema", body = ApiErrorResponse),
+            (status = 401, description = "Unauthorized or revoked token", body = ApiErrorResponse),
+            (status = 403, description = "Capability token scope exceeded or reserved schema", body = ApiErrorResponse),
+            (status = 429, description = "Pending request or ask limit exceeded", body = ApiErrorResponse)
         )
     )]
     pub fn submit_request() {}
@@ -371,6 +375,7 @@ impl Modify for BearerSecurityAddon {
         EventKind,
         Event,
         PrincipalId,
+        PrincipalKind,
         BusAction,
         EgressRule,
         SecretMode,
@@ -386,6 +391,7 @@ impl Modify for BearerSecurityAddon {
         StreamCapabilityToken,
         DeliveryClass,
         RouteFilter,
+        RouteRole,
         AdapterManifest,
         AdapterStatus,
         AdapterHealth,

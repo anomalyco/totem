@@ -63,11 +63,20 @@ pub enum CoreError {
     #[error("schema conflict for '{0}': already registered with a different definition")]
     SchemaConflict(String),
 
+    #[error("schema not registered: '{0}'")]
+    SchemaNotFound(String),
+
     #[error("permission denied: {0}")]
     Denied(String),
 
     #[error("rate limited; retry after {retry_after_ms}ms")]
     RateLimited { retry_after_ms: u64 },
+
+    #[error("reliable route queue full: {0}")]
+    QueueFull(String),
+
+    #[error("resource limit exceeded: {0}")]
+    ResourceExhausted(String),
 
     #[error("loop detected: {0}")]
     LoopDetected(String),

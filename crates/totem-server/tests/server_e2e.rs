@@ -10,8 +10,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use totem_core::{
     BusAction, DeliveryClass, Event, EventBus, EventKind, Grant, GrantAskPayload, GrantEffect,
-    GrantTarget, Origin, Path, PathGlob, PrincipalId, Route, RouteFilter, Schema, SchemaName,
-    SchemaPattern, SubscriberClass, Supervisor,
+    GrantTarget, Origin, Path, PathGlob, PrincipalId, PrincipalKind, Route, RouteFilter, Schema,
+    SchemaName, SchemaPattern, SubscriberClass, Supervisor,
 };
 use totem_protocol::{
     openapi_spec, ApprovalDecisionRequest, EmitEventRequest, EventFrame, GrantsResponse,
@@ -114,8 +114,8 @@ async fn start_test_server(bus: &Arc<EventBus>) -> (Arc<Supervisor>, SocketAddr)
     let server = Arc::new(ServerAdapter::with_listener(listener).unwrap());
     let supervisor = Supervisor::new(Arc::clone(bus));
     supervisor.start_root_adapter(server).unwrap();
-    // Brief yield for axum::serve to begin accepting connections.
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    // Yield so the spawned axum::serve task begins polling the already-bound listener.
+    tokio::task::yield_now().await;
     (supervisor, addr)
 }
 
@@ -145,6 +145,7 @@ async fn server_health_openapi_auth_discovery_emit_and_request() {
     let reading_s = schema("reading@1");
     let secret_s = schema("secret.reading@1");
     let cmd_s = schema("unit.cmd@1");
+    let ack_s = schema("unit.ack@1");
     bus.schemas()
         .register(Schema::new(reading_s.clone(), json!({})).with_retained(true))
         .unwrap();
@@ -153,6 +154,9 @@ async fn server_health_openapi_auth_discovery_emit_and_request() {
         .unwrap();
     bus.schemas()
         .register(Schema::new(cmd_s.clone(), json!({})))
+        .unwrap();
+    bus.schemas()
+        .register(Schema::new(ack_s.clone(), json!({})))
         .unwrap();
 
     let pub_tid = bus
@@ -169,8 +173,14 @@ async fn server_health_openapi_auth_discovery_emit_and_request() {
         .unwrap();
 
     let client = principal("/users/client-1");
+    bus.grants().register_principal(
+        client.clone(),
+        PrincipalKind::Human,
+        SubscriberClass::Standard,
+    );
     for (action, pat) in [
         (BusAction::Receive, SchemaPattern::Exact(reading_s.clone())),
+        (BusAction::Receive, SchemaPattern::Exact(ack_s.clone())),
         (BusAction::Emit, SchemaPattern::Exact(reading_s.clone())),
         (BusAction::Request, SchemaPattern::Exact(cmd_s.clone())),
     ] {
@@ -205,21 +215,22 @@ async fn server_health_openapi_auth_discovery_emit_and_request() {
     assert_eq!(paths.paths.len(), 1);
     assert_eq!(paths.paths[0].primary_path, p("/public/node-1"));
 
-    // 5. GET /v1/schemas -> only reading@1 & unit.cmd@1, NOT secret.reading@1!
+    // 5. GET /v1/schemas -> only reading@1, unit.cmd@1, unit.ack@1, NOT secret.reading@1!
     let schemas_resp = http_request(addr, "GET", "/v1/schemas", Some(&token), None).await;
     assert_eq!(schemas_resp.status, 200);
     let schemas: SchemasResponse = serde_json::from_str(&schemas_resp.body).unwrap();
     let names: Vec<&str> = schemas.schemas.iter().map(|s| s.name.as_str()).collect();
     assert!(names.contains(&"reading@1"));
     assert!(names.contains(&"unit.cmd@1"));
+    assert!(names.contains(&"unit.ack@1"));
     assert!(!names.contains(&"secret.reading@1"));
 
-    // 6. GET /v1/grants -> returns client's own 3 grants.
+    // 6. GET /v1/grants -> returns client's own 4 grants.
     let grants_resp = http_request(addr, "GET", "/v1/grants", Some(&token), None).await;
     assert_eq!(grants_resp.status, 200);
     let grants: GrantsResponse = serde_json::from_str(&grants_resp.body).unwrap();
     assert_eq!(grants.principal, client);
-    assert_eq!(grants.grants.len(), 3);
+    assert_eq!(grants.grants.len(), 4);
 
     // 7. POST /v1/events -> 202 Accepted on permitted path, 403 Forbidden on denied path.
     let emit_ok = http_request(
@@ -229,11 +240,9 @@ async fn server_health_openapi_auth_discovery_emit_and_request() {
         Some(&token),
         Some(
             &serde_json::to_value(EmitEventRequest {
-                thing_id: None,
                 path: p("/public/node-1"),
                 schema: reading_s.clone(),
                 payload: json!({"v": 7}),
-                origin: Origin::Human,
                 caused_by: None,
                 idempotency_key: None,
             })
@@ -250,11 +259,9 @@ async fn server_health_openapi_auth_discovery_emit_and_request() {
         Some(&token),
         Some(
             &serde_json::to_value(EmitEventRequest {
-                thing_id: None,
                 path: p("/private/node-2"),
                 schema: secret_s,
                 payload: json!({"v": 99}),
-                origin: Origin::Human,
                 caused_by: None,
                 idempotency_key: None,
             })
@@ -289,7 +296,7 @@ async fn server_health_openapi_auth_discovery_emit_and_request() {
         if let Some(d) = owner_sub.recv().await {
             let reply = Event::response_to(
                 &d.event,
-                schema("unit.ack@1"),
+                ack_s,
                 json!({"applied": d.event.payload["mode"]}),
                 owner,
                 Origin::Adapter,
@@ -305,12 +312,10 @@ async fn server_health_openapi_auth_discovery_emit_and_request() {
         Some(&token),
         Some(
             &serde_json::to_value(SubmitRequestBody {
-                thing_id: None,
                 path: p("/public/node-1"),
                 schema: cmd_s,
                 payload: json!({"mode": "eco"}),
                 deadline_ms: 1_500,
-                origin: Origin::Human,
                 caused_by: None,
             })
             .unwrap(),
@@ -333,6 +338,9 @@ async fn sse_streams_events_and_terminates_immediately_on_grant_revocation() {
     let emitter = principal("/adapters/emitter");
     let watcher = principal("/users/watcher");
     let metric = schema("metric@1");
+    bus.schemas()
+        .register(Schema::new(metric.clone(), json!({})))
+        .unwrap();
 
     bus.grants()
         .add_grant(Grant::new(
@@ -381,12 +389,14 @@ async fn sse_streams_events_and_terminates_immediately_on_grant_revocation() {
     stream.write_all(req.as_bytes()).await.unwrap();
     stream.flush().await.unwrap();
 
-    // Emit one live event, then revoke watcher's grant!
+    // Wait until SSE route attaches, emit one live event, then revoke watcher's grant!
     let bus_bg = Arc::clone(&bus);
     let emitter_bg = emitter.clone();
     let metric_bg = metric.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        while bus_bg.route_count() == 0 {
+            tokio::task::yield_now().await;
+        }
         bus_bg
             .emit(Event::fact(
                 tid,
@@ -397,7 +407,8 @@ async fn sse_streams_events_and_terminates_immediately_on_grant_revocation() {
                 Origin::Adapter,
             ))
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        // Brief yield so the SSE writer task dequeues and writes event 101 before revocation.
+        tokio::time::sleep(Duration::from_millis(20)).await;
         // Revoke watcher's grant -> SSE stream MUST emit StreamControl::Revoked and close!
         bus_bg
             .grants()
@@ -452,15 +463,26 @@ async fn sse_streams_events_and_terminates_immediately_on_grant_revocation() {
 #[tokio::test]
 async fn http_approvals_endpoint_enforces_payload_hash_and_resumes_suspended_request() {
     let bus = EventBus::new("bus-http-ask");
+    bus.grants().set_policy_active(true);
     let (supervisor, addr) = start_test_server(&bus).await;
 
     let agent = principal("/agents/caller");
     let root = PrincipalId::root();
     let owner = principal("/adapters/owner");
     let cmd = schema("critical.op@1");
+    let done = schema("critical.done@1");
+    bus.schemas()
+        .register(Schema::new(cmd.clone(), json!({})))
+        .unwrap();
+    bus.schemas()
+        .register(Schema::new(done.clone(), json!({})))
+        .unwrap();
     let tid = bus.paths().register(p("/zone/op-1"), vec![], vec![cmd.clone()]).unwrap();
 
-    // Agent has Ask on tid.
+    bus.grants()
+        .register_principal(agent.clone(), PrincipalKind::LlmAgent, SubscriberClass::Agent);
+
+    // Agent has Ask on tid and Receive for critical.done@1.
     bus.grants()
         .add_grant(Grant::new(
             agent.clone(),
@@ -471,21 +493,41 @@ async fn http_approvals_endpoint_enforces_payload_hash_and_resumes_suspended_req
             root.clone(),
         ))
         .unwrap();
+    bus.grants()
+        .add_grant(Grant::new(
+            agent.clone(),
+            BusAction::Receive,
+            GrantTarget::Thing(tid),
+            SchemaPattern::Exact(done.clone()),
+            GrantEffect::Allow,
+            root.clone(),
+        ))
+        .unwrap();
 
-    // Root & owner grants.
-    for who in [&root, &owner] {
-        for action in [BusAction::Emit, BusAction::Receive] {
-            bus.grants()
-                .add_grant(Grant::new(
-                    who.clone(),
-                    action,
-                    GrantTarget::PathGlob(PathGlob::any()),
-                    SchemaPattern::Any,
-                    GrantEffect::Allow,
-                    root.clone(),
-                ))
-                .unwrap();
-        }
+    // Root (with Approve!) & owner grants.
+    for action in [BusAction::Emit, BusAction::Receive, BusAction::Approve] {
+        bus.grants()
+            .add_grant(Grant::new(
+                root.clone(),
+                action,
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                root.clone(),
+            ))
+            .unwrap();
+    }
+    for action in [BusAction::Emit, BusAction::Receive] {
+        bus.grants()
+            .add_grant(Grant::new(
+                owner.clone(),
+                action,
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                root.clone(),
+            ))
+            .unwrap();
     }
 
     // Owner answers approved requests.
@@ -500,7 +542,7 @@ async fn http_approvals_endpoint_enforces_payload_hash_and_resumes_suspended_req
         if let Some(d) = owner_sub.recv().await {
             let _ = bus_owner.emit(Event::response_to(
                 &d.event,
-                schema("critical.done@1"),
+                done,
                 json!({"done": true}),
                 owner,
                 Origin::Adapter,
@@ -541,12 +583,10 @@ async fn http_approvals_endpoint_enforces_payload_hash_and_resumes_suspended_req
             Some(&agent_tok),
             Some(
                 &serde_json::to_value(SubmitRequestBody {
-                    thing_id: None,
                     path: p("/zone/op-1"),
                     schema: cmd,
                     payload: json!({"step": "engage"}),
                     deadline_ms: 3_000,
-                    origin: Origin::LlmDerived,
                     caused_by: None,
                 })
                 .unwrap(),
@@ -608,6 +648,382 @@ async fn http_approvals_endpoint_enforces_payload_hash_and_resumes_suspended_req
     let rr: RequestResponse = serde_json::from_str(&req_reply.body).unwrap();
     assert!(matches!(rr.outcome.kind, EventKind::Response { .. }));
     assert_eq!(rr.outcome.payload["done"], true);
+
+    supervisor.shutdown_all();
+}
+
+#[tokio::test]
+async fn http_security_regressions_c1_c3_c4_c5_h5_m3_m8() {
+    let bus = EventBus::new("bus-http-sec");
+    bus.grants().set_policy_active(true);
+    let (supervisor, addr) = start_test_server(&bus).await;
+
+    let root = PrincipalId::root();
+    let agent = principal("/agents/http-agent");
+    let human_no_approve = principal("/users/observer");
+    let owner = principal("/adapters/owner");
+
+    bus.grants()
+        .register_principal(agent.clone(), PrincipalKind::LlmAgent, SubscriberClass::Agent);
+    bus.grants().register_principal(
+        human_no_approve.clone(),
+        PrincipalKind::Human,
+        SubscriberClass::Standard,
+    );
+
+    let note_s = schema("note@1");
+    let pin_s = schema("pin.code@1");
+    let op_s = schema("vault.op@1");
+    bus.schemas()
+        .register(Schema::new(note_s.clone(), json!({})))
+        .unwrap();
+    bus.schemas()
+        .register(Schema::new(pin_s.clone(), json!({})).with_ephemeral(true))
+        .unwrap();
+    bus.schemas()
+        .register(Schema::new(op_s.clone(), json!({})))
+        .unwrap();
+
+    let pub_tid = bus
+        .paths()
+        .register(p("/public/a"), vec![note_s.clone(), pin_s.clone()], vec![op_s.clone()])
+        .unwrap();
+    let _priv_tid = bus
+        .paths()
+        .register(p("/private/b"), vec![note_s.clone()], vec![])
+        .unwrap();
+
+    // Grant agent broad Emit/Receive/Request (Ask on op_s).
+    for action in [BusAction::Emit, BusAction::Receive] {
+        bus.grants()
+            .add_grant(Grant::new(
+                agent.clone(),
+                action,
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                root.clone(),
+            ))
+            .unwrap();
+    }
+    bus.grants()
+        .add_grant(Grant::new(
+            agent.clone(),
+            BusAction::Request,
+            GrantTarget::Thing(pub_tid),
+            SchemaPattern::Exact(op_s.clone()),
+            GrantEffect::Ask,
+            root.clone(),
+        ))
+        .unwrap();
+    // Also give human_no_approve Receive (no Approve!) and owner/root full grants.
+    bus.grants()
+        .add_grant(Grant::new(
+            human_no_approve.clone(),
+            BusAction::Receive,
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Any,
+            GrantEffect::Allow,
+            root.clone(),
+        ))
+        .unwrap();
+    for who in [&root, &owner] {
+        for action in [BusAction::Emit, BusAction::Receive, BusAction::Approve] {
+            bus.grants()
+                .add_grant(Grant::new(
+                    who.clone(),
+                    action,
+                    GrantTarget::PathGlob(PathGlob::any()),
+                    SchemaPattern::Any,
+                    GrantEffect::Allow,
+                    root.clone(),
+                ))
+                .unwrap();
+        }
+    }
+
+    // Mint a token scoped strictly to /public/** for agent (M8).
+    let agent_scoped_tok = bus
+        .grants()
+        .mint_stream_token(
+            &agent,
+            GrantTarget::PathGlob(pg("/public/**")),
+            SchemaPattern::Any,
+            300,
+        )
+        .unwrap()
+        .encode_bearer()
+        .unwrap();
+    let human_no_approve_tok = bus
+        .grants()
+        .mint_stream_token(
+            &human_no_approve,
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Any,
+            300,
+        )
+        .unwrap()
+        .encode_bearer()
+        .unwrap();
+
+    // C1 + C4: Agent posts JSON containing forged `thing_id` and `origin: "human"`.
+    // Server ignores unknown fields, resolves real pub_tid, and bus stamps Origin::LlmDerived!
+    let watch_sub = bus.subscribe(Route::new(
+        root.clone(),
+        SubscriberClass::Standard,
+        RouteFilter::new(GrantTarget::Thing(pub_tid), SchemaPattern::Exact(note_s.clone())),
+        DeliveryClass::Latest { capacity: 16 },
+    ));
+    let spoof_emit = http_request(
+        addr,
+        "POST",
+        "/v1/events",
+        Some(&agent_scoped_tok),
+        Some(&json!({
+            "thing_id": {"id": uuid::Uuid::now_v7(), "generation": 99},
+            "path": "/public/a",
+            "schema": "note@1",
+            "payload": {"hello": "world"},
+            "origin": "human"
+        })),
+    )
+    .await;
+    assert_eq!(spoof_emit.status, 202);
+    let delivered = watch_sub.try_recv().unwrap();
+    assert_eq!(delivered.event.thing_id, pub_tid);
+    assert_eq!(delivered.event.provenance.origin, Origin::LlmDerived);
+    assert!(delivered.event.provenance.llm_derived);
+
+    // C5: Unregistered schema rejected with 400!
+    let unreg_resp = http_request(
+        addr,
+        "POST",
+        "/v1/events",
+        Some(&agent_scoped_tok),
+        Some(&json!({
+            "path": "/public/a",
+            "schema": "does.not.exist@1",
+            "payload": {}
+        })),
+    )
+    .await;
+    assert_eq!(unreg_resp.status, 400);
+
+    // M8: Token scoped to /public/** gets 403 Forbidden on /private/b emit AND /private/** SSE!
+    let oos_emit = http_request(
+        addr,
+        "POST",
+        "/v1/events",
+        Some(&agent_scoped_tok),
+        Some(&json!({
+            "path": "/private/b",
+            "schema": "note@1",
+            "payload": {}
+        })),
+    )
+    .await;
+    assert_eq!(oos_emit.status, 403);
+    let oos_sse = http_request(
+        addr,
+        "GET",
+        "/v1/events?path_glob=/private/**",
+        Some(&agent_scoped_tok),
+        None,
+    )
+    .await;
+    assert_eq!(oos_sse.status, 403);
+
+    // M3: Emit with caused_by pointing to a hop-0 event -> 400 loop_detected (never resets to 16)!
+    let mut hop1 = Event::fact(
+        pub_tid,
+        p("/public/a"),
+        note_s.clone(),
+        json!({"hop": 1}),
+        owner.clone(),
+        Origin::Adapter,
+    );
+    hop1.causality = totem_core::Causality::with_hops(1);
+    let hop1_id = bus.emit(hop1).unwrap(); // dispatched with remaining_hop_count = 0
+    let loop_resp = http_request(
+        addr,
+        "POST",
+        "/v1/events",
+        Some(&agent_scoped_tok),
+        Some(&json!({
+            "path": "/public/a",
+            "schema": "note@1",
+            "payload": {"hop": 2},
+            "caused_by": hop1_id
+        })),
+    )
+    .await;
+    assert_eq!(loop_resp.status, 400);
+    assert!(loop_resp.body.contains("loop_detected"));
+
+    // C5 + H5: Agent connects to SSE trying `?subscriber_class=standard`, receives NO ephemeral pin.code@1,
+    // AND disconnecting the SSE socket drops the route immediately!
+    let routes_before_sse = bus.route_count();
+    {
+        let mut sse_stream = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /v1/events?path_glob=/public/**&subscriber_class=standard HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {agent_scoped_tok}\r\nAccept: text/event-stream\r\n\r\n"
+        );
+        sse_stream.write_all(req.as_bytes()).await.unwrap();
+        sse_stream.flush().await.unwrap();
+
+        // Wait until SSE route is attached.
+        while bus.route_count() <= routes_before_sse {
+            tokio::task::yield_now().await;
+        }
+
+        // Emit an ephemeral pin.code@1 event AND a normal note@1 event.
+        bus.emit(Event::fact(
+            pub_tid,
+            p("/public/a"),
+            pin_s,
+            json!({"pin": "secret-4242"}),
+            owner.clone(),
+            Origin::Adapter,
+        ))
+        .unwrap();
+        bus.emit(Event::fact(
+            pub_tid,
+            p("/public/a"),
+            note_s,
+            json!({"marker": "after-pin"}),
+            owner,
+            Origin::Adapter,
+        ))
+        .unwrap();
+
+        // Read SSE chunks until we see "after-pin"; verify "secret-4242" NEVER appeared!
+        let mut buf = vec![0u8; 4096];
+        let mut seen = String::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !seen.contains("after-pin") {
+                let n = sse_stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        })
+        .await
+        .expect("expected normal note@1 event over SSE");
+        assert!(
+            !seen.contains("secret-4242"),
+            "ephemeral pin.code@1 MUST NOT leak to Agent over SSE even with ?subscriber_class=standard!"
+        );
+    }
+    // sse_stream was dropped -> server detects tx.closed() and unregisters route immediately!
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while bus.route_count() > routes_before_sse {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("H5: SSE disconnect must drop route immediately");
+
+    // C3 + H5: Huge deadline_ms = u64::MAX on Ask does not panic, AND self-approval / non-approver get 403!
+    let ask_sub = bus.subscribe(Route::new(
+        root.clone(),
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Exact(SchemaName::grant_ask()),
+        ),
+        DeliveryClass::Latest { capacity: 8 },
+    ));
+    let agent_tok_bg = agent_scoped_tok.clone();
+    let req_task = tokio::spawn(async move {
+        http_request(
+            addr,
+            "POST",
+            "/v1/requests",
+            Some(&agent_tok_bg),
+            Some(&json!({
+                "path": "/public/a",
+                "schema": "vault.op@1",
+                "payload": {"step": 1},
+                "deadline_ms": u64::MAX
+            })),
+        )
+        .await
+    });
+
+    let ask_ev = tokio::time::timeout(Duration::from_secs(1), ask_sub.recv())
+        .await
+        .expect("grant.ask@1 expected")
+        .unwrap();
+    let ask: GrantAskPayload = serde_json::from_value(ask_ev.event.payload).unwrap();
+
+    // Agent trying to approve its own Ask via HTTP -> 403 Forbidden!
+    let self_app = http_request(
+        addr,
+        "POST",
+        &format!("/v1/approvals/{}", ask.approval_id),
+        Some(&agent_scoped_tok),
+        Some(
+            &serde_json::to_value(ApprovalDecisionRequest {
+                correlation_id: ask.correlation_id,
+                payload_hash: ask.payload_hash.clone(),
+                expires_at: ask.expires_at,
+                approved: true,
+                reason: None,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(self_app.status, 403);
+
+    // Human lacking BusAction::Approve trying to approve via HTTP -> 403 Forbidden!
+    let no_grant_app = http_request(
+        addr,
+        "POST",
+        &format!("/v1/approvals/{}", ask.approval_id),
+        Some(&human_no_approve_tok),
+        Some(
+            &serde_json::to_value(ApprovalDecisionRequest {
+                correlation_id: ask.correlation_id,
+                payload_hash: ask.payload_hash.clone(),
+                expires_at: ask.expires_at,
+                approved: true,
+                reason: None,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(no_grant_app.status, 403);
+
+    // Cleanly deny via root so req_task finishes immediately.
+    let root_tok = bus
+        .grants()
+        .mint_stream_token(&root, GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, 300)
+        .unwrap()
+        .encode_bearer()
+        .unwrap();
+    let deny_ok = http_request(
+        addr,
+        "POST",
+        &format!("/v1/approvals/{}", ask.approval_id),
+        Some(&root_tok),
+        Some(
+            &serde_json::to_value(ApprovalDecisionRequest {
+                correlation_id: ask.correlation_id,
+                payload_hash: ask.payload_hash,
+                expires_at: ask.expires_at,
+                approved: false,
+                reason: Some("denied in test".to_string()),
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(deny_ok.status, 200);
+    let final_req = req_task.await.unwrap();
+    assert_eq!(final_req.status, 200);
 
     supervisor.shutdown_all();
 }

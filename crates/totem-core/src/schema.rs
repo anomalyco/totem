@@ -111,6 +111,15 @@ impl SchemaName {
     pub fn path_mount() -> Self {
         Self("path.mount@1".to_string())
     }
+
+    /// Returns `true` if this schema is reserved strictly for internal bus emission
+    /// (`grant.*` and `request.rejected@1`).
+    pub fn is_reserved_bus_schema(&self) -> bool {
+        let family = self.family();
+        family == "grant"
+            || family.starts_with("grant.")
+            || self.as_str() == "request.rejected@1"
+    }
 }
 
 impl TryFrom<String> for SchemaName {

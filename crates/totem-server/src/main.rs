@@ -32,6 +32,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         BusAction::Request,
         BusAction::Spawn,
         BusAction::Mount,
+        BusAction::Approve,
+        BusAction::RegisterSchema,
     ] {
         bus.grants().add_grant(Grant::new(
             root.clone(),
@@ -43,7 +45,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ))?;
     }
 
-    let bootstrap_token = bus
+    let _bootstrap_token = bus
         .grants()
         .mint_stream_token(
             &root,
@@ -67,7 +69,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tracing::info!(%bound, "totem-server listening (in-memory core, zero disk persistence)");
     tracing::info!("OpenAPI 3.1 spec available at http://{bound}/v1/openapi.json");
-    tracing::info!("Ephemeral root bearer token (valid 1h): {bootstrap_token}");
+    // M8: Never log capability bearer tokens at info or any other log level.
+    tracing::info!(principal = %root, ttl_secs = 3600, "ephemeral root capability token minted (redacted from logs)");
 
     tokio::signal::ctrl_c().await?;
     tracing::info!("shutting down totem-server");

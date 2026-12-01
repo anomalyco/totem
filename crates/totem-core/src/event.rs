@@ -181,14 +181,15 @@ impl Causality {
 
     /// Derives a child causality envelope from a parent event.
     ///
-    /// Preserves `trace_id`, links `caused_by`, and keeps the remaining `hop_count`
-    /// already decremented when the parent was delivered by the bus.
+    /// Preserves `trace_id`, links `caused_by`, keeps the remaining `hop_count`
+    /// already decremented when the parent was delivered by the bus, and preserves
+    /// `visited_buses` so federation loop detection cannot be bypassed via derivation.
     pub fn caused_by_event(parent: &Event) -> Self {
         Self {
             trace_id: parent.causality.trace_id,
             caused_by: Some(parent.id),
             hop_count: parent.causality.hop_count,
-            visited_buses: Vec::new(),
+            visited_buses: parent.causality.visited_buses.clone(),
         }
     }
 }

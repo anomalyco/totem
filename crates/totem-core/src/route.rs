@@ -85,6 +85,21 @@ impl RouteFilter {
     }
 }
 
+/// Distinguishes active request handlers from passive observers (M4).
+///
+/// Passive observers (recorders, dashboards, SSE streams, flows) receive matching
+/// events if permitted, but NEVER count as a request owner/route — preventing a
+/// `/**` recorder from turning `NoRoute` into a timeout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteRole {
+    /// Passive observer; never counts as a request-handling route.
+    Observer,
+    /// Active request handler; counts as a route for `EventKind::Request`.
+    #[default]
+    Handler,
+}
+
 /// Standing subscription routing matching events to a subscriber principal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct Route {
@@ -93,10 +108,34 @@ pub struct Route {
     pub subscriber_class: SubscriberClass,
     pub filter: RouteFilter,
     pub delivery: DeliveryClass,
+    #[serde(default)]
+    pub role: RouteRole,
 }
 
 impl Route {
     pub fn new(
+        subscriber: PrincipalId,
+        subscriber_class: SubscriberClass,
+        filter: RouteFilter,
+        delivery: DeliveryClass,
+    ) -> Self {
+        let role = if matches!(subscriber_class, SubscriberClass::Storage) {
+            RouteRole::Observer
+        } else {
+            RouteRole::Handler
+        };
+        Self {
+            id: RouteId::mint(),
+            subscriber,
+            subscriber_class,
+            filter,
+            delivery,
+            role,
+        }
+    }
+
+    /// Creates a passive observer route that never counts as a request handler.
+    pub fn observer(
         subscriber: PrincipalId,
         subscriber_class: SubscriberClass,
         filter: RouteFilter,
@@ -108,7 +147,23 @@ impl Route {
             subscriber_class,
             filter,
             delivery,
+            role: RouteRole::Observer,
         }
+    }
+
+    /// Sets the route role (note: `SubscriberClass::Storage` is always enforced as `Observer`).
+    pub fn with_role(mut self, role: RouteRole) -> Self {
+        self.role = if matches!(self.subscriber_class, SubscriberClass::Storage) {
+            RouteRole::Observer
+        } else {
+            role
+        };
+        self
+    }
+
+    /// Returns `true` if this route is allowed to act as a request handler.
+    pub fn is_request_handler(&self) -> bool {
+        self.role == RouteRole::Handler && self.subscriber_class != SubscriberClass::Storage
     }
 }
 
@@ -145,12 +200,24 @@ pub struct Delivery {
     pub ack: Option<AckHandle>,
 }
 
+/// Result of attempting to enqueue an event into a `RouteQueue`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PushOutcome {
+    Enqueued,
+    Deduplicated,
+    QueueFull,
+    Closed,
+}
+
 #[derive(Debug)]
 struct QueueState {
     items: VecDeque<Event>,
     unacked: HashMap<EventId, Event>,
-    seen_order: VecDeque<String>,
-    seen_set: HashSet<String>,
+    /// Emitter-scoped idempotency keys recorded ONLY after successful enqueue (H4).
+    seen_order: VecDeque<(PrincipalId, String)>,
+    seen_set: HashSet<(PrincipalId, String)>,
+    /// Tracks recently delivered EventIds to deduplicate retained replay against live push.
+    delivered_ids: HashSet<EventId>,
     dropped_count: u64,
     closed: bool,
 }
@@ -172,6 +239,7 @@ impl RouteQueue {
                 unacked: HashMap::new(),
                 seen_order: VecDeque::new(),
                 seen_set: HashSet::new(),
+                delivered_ids: HashSet::new(),
                 dropped_count: 0,
                 closed: false,
             }),
@@ -180,10 +248,16 @@ impl RouteQueue {
     }
 
     /// Non-blocking enqueue called by `EventBus`. Never stalls the bus.
-    pub(crate) fn push(&self, event: Event) -> bool {
+    ///
+    /// For `DeliveryClass::Reliable`:
+    /// 1. Checks emitter-scoped idempotency deduplication.
+    /// 2. Checks queue capacity BEFORE recording any idempotency key (H4).
+    /// 3. Records the emitter-scoped idempotency key ONLY after successful enqueue.
+    /// 4. Returns `PushOutcome::QueueFull` under backpressure so callers can retry without data loss.
+    pub(crate) fn push(&self, event: Event) -> PushOutcome {
         let mut guard = self.state.write();
         if guard.closed {
-            return false;
+            return PushOutcome::Closed;
         }
         match self.delivery {
             DeliveryClass::Latest { capacity } => {
@@ -192,35 +266,62 @@ impl RouteQueue {
                     guard.items.pop_front();
                     guard.dropped_count = guard.dropped_count.saturating_add(1);
                 }
+                guard.delivered_ids.insert(event.id);
                 guard.items.push_back(event);
                 drop(guard);
                 self.notify.notify_one();
-                true
+                PushOutcome::Enqueued
             }
             DeliveryClass::Reliable { capacity } => {
-                if let Some(key) = &event.idempotency_key {
-                    if guard.seen_set.contains(key) {
-                        return true;
+                let scoped_key = event
+                    .idempotency_key
+                    .as_ref()
+                    .map(|k| (event.emitter.clone(), k.clone()));
+
+                if let Some(ref scoped) = scoped_key {
+                    if guard.seen_set.contains(scoped) {
+                        return PushOutcome::Deduplicated;
                     }
+                }
+
+                // H4: Check queue capacity FIRST before recording idempotency key!
+                let cap = capacity.max(1);
+                if guard.items.len() >= cap {
+                    guard.dropped_count = guard.dropped_count.saturating_add(1);
+                    return PushOutcome::QueueFull;
+                }
+
+                // Enqueue succeeded -> now record emitter-scoped idempotency key.
+                guard.delivered_ids.insert(event.id);
+                guard.items.push_back(event);
+                if let Some(scoped) = scoped_key {
                     if guard.seen_order.len() >= MAX_IDEMPOTENCY_KEYS {
                         if let Some(oldest) = guard.seen_order.pop_front() {
                             guard.seen_set.remove(&oldest);
                         }
                     }
-                    guard.seen_order.push_back(key.clone());
-                    guard.seen_set.insert(key.clone());
+                    guard.seen_order.push_back(scoped.clone());
+                    guard.seen_set.insert(scoped);
                 }
-                let cap = capacity.max(1);
-                if guard.items.len() >= cap {
-                    guard.dropped_count = guard.dropped_count.saturating_add(1);
-                    return false;
-                }
-                guard.items.push_back(event);
                 drop(guard);
                 self.notify.notify_one();
-                true
+                PushOutcome::Enqueued
             }
         }
+    }
+
+    /// Pushes a retained snapshot event on subscribe without duplicating any live event
+    /// that arrived concurrently after the route was inserted.
+    pub(crate) fn push_retained(&self, event: Event) -> PushOutcome {
+        let guard = self.state.read();
+        if guard.closed {
+            return PushOutcome::Closed;
+        }
+        if guard.delivered_ids.contains(&event.id) {
+            return PushOutcome::Deduplicated;
+        }
+        drop(guard);
+        self.push(event)
     }
 
     /// Awaits the next delivery or returns `None` when closed and drained.

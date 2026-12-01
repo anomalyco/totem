@@ -18,8 +18,8 @@ use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 use totem_core::{
     Adapter, AdapterContext, AdapterManifest, Causality, CoreError, DeliveryClass, EgressRule,
-    Event, EventKind, GrantApprovalPayload, GrantTarget, Path, PathGlob, PrincipalId,
-    PrincipalSession, Provenance, RouteFilter, SandboxCapability, SchemaName, SchemaPattern,
+    Event, EventKind, GrantApprovalPayload, GrantTarget, Origin, Path, PathGlob, PrincipalId,
+    PrincipalKind, PrincipalSession, RouteFilter, SandboxCapability, SchemaName, SchemaPattern,
     StreamCapabilityToken, SubscriberClass,
 };
 use totem_protocol::{
@@ -92,6 +92,7 @@ impl ServerAdapter {
             version: env!("CARGO_PKG_VERSION").to_string(),
             principal: PrincipalId::new("/adapters/http-server")
                 .expect("static server principal valid"),
+            principal_kind: PrincipalKind::Adapter,
             subscriber_class: SubscriberClass::Standard,
             owned_prefix: Path::new("/adapters/http-server").expect("static prefix valid"),
             is_policy_adapter: false,
@@ -174,6 +175,16 @@ impl ApiError {
                 "rate_limited",
                 format!("rate limited; retry after {retry_after_ms}ms"),
             ),
+            CoreError::ResourceExhausted(msg) => {
+                Self::new(StatusCode::TOO_MANY_REQUESTS, "resource_exhausted", msg)
+            }
+            CoreError::QueueFull(msg) => {
+                Self::new(StatusCode::SERVICE_UNAVAILABLE, "queue_full", msg)
+            }
+            CoreError::SchemaNotFound(msg) => {
+                Self::new(StatusCode::BAD_REQUEST, "schema_not_found", msg)
+            }
+            CoreError::PathNotFound(msg) => Self::new(StatusCode::BAD_REQUEST, "unknown_path", msg),
             CoreError::ApprovalNotFound(id) => Self::new(
                 StatusCode::NOT_FOUND,
                 "approval_not_found",
@@ -268,13 +279,13 @@ async fn handle_stream_events(
         }
     };
 
-    let subscriber_class = query.subscriber_class.unwrap_or(SubscriberClass::Standard);
+    // C5: SubscriberClass is fixed per principal in GrantTable, never taken from query string.
     let include_retained = query.include_retained.unwrap_or(true);
     let filter = RouteFilter::new(GrantTarget::PathGlob(glob), schema)
         .with_retained(include_retained);
 
     let sub = session
-        .subscribe(filter, delivery, subscriber_class)
+        .subscribe(filter, delivery)
         .map_err(ApiError::from_core)?;
     let mut epoch_rx = session.watch_epoch();
     let initial_epoch = session.grant_epoch();
@@ -307,6 +318,10 @@ async fn handle_stream_events(
             }
 
             tokio::select! {
+                // H5: Drop the route immediately when the SSE client disconnects.
+                _ = tx.closed() => {
+                    break;
+                }
                 changed = epoch_rx.changed() => {
                     if changed.is_err() || *epoch_rx.borrow() != initial_epoch {
                         let revoked = StreamControl::Revoked {
@@ -365,26 +380,26 @@ async fn handle_emit_event(
     Json(body): Json<EmitEventRequest>,
 ) -> Result<(StatusCode, Json<EmitEventResponse>), ApiError> {
     let session = authenticate(&state.ctx, &headers)?;
-    let thing_id = match body.thing_id {
-        Some(id) => id,
-        None => session.resolve_path(&body.path).ok_or_else(|| {
-            ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "unknown_path",
-                format!("path '{}' is not registered and no thing_id was supplied", body.path),
-            )
-        })?,
-    };
+    // C1: Resolve thing_id authoritatively from PathTree (never caller-supplied).
+    let thing_id = session.resolve_path(&body.path).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "unknown_path",
+            format!("path '{}' is not registered", body.path),
+        )
+    })?;
 
+    // C4: Origin is stamped authoritatively inside EventBus from PrincipalKind.
     let mut event = Event::fact(
         thing_id,
         body.path,
         body.schema,
         body.payload,
         session.principal().clone(),
-        body.origin,
+        Origin::Adapter,
     );
     if let Some(parent_id) = body.caused_by {
+        // M3: EventBus derives hop_count, trace_id, and visited_buses from parent_id.
         let mut causality = Causality::root();
         causality.caused_by = Some(parent_id);
         event = event.with_causality(causality);
@@ -403,17 +418,16 @@ async fn handle_submit_request(
     Json(body): Json<SubmitRequestBody>,
 ) -> Result<Json<RequestResponse>, ApiError> {
     let session = authenticate(&state.ctx, &headers)?;
-    let thing_id = match body.thing_id {
-        Some(id) => id,
-        None => session.resolve_path(&body.path).ok_or_else(|| {
-            ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "unknown_path",
-                format!("path '{}' is not registered and no thing_id was supplied", body.path),
-            )
-        })?,
-    };
+    // C1: Resolve thing_id authoritatively from PathTree (never caller-supplied).
+    let thing_id = session.resolve_path(&body.path).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "unknown_path",
+            format!("path '{}' is not registered", body.path),
+        )
+    })?;
 
+    // C4: Origin is stamped authoritatively inside EventBus from PrincipalKind.
     let mut event = Event::request(
         thing_id,
         body.path,
@@ -421,14 +435,14 @@ async fn handle_submit_request(
         body.payload,
         body.deadline_ms,
         session.principal().clone(),
-        body.origin,
+        Origin::Adapter,
     );
     if let Some(parent_id) = body.caused_by {
+        // M3: EventBus derives hop_count, trace_id, and visited_buses from parent_id.
         let mut causality = Causality::root();
         causality.caused_by = Some(parent_id);
         event = event.with_causality(causality);
     }
-    event = event.with_provenance(Provenance::from_origin(body.origin));
 
     let correlation_id = match event.kind {
         EventKind::Request { correlation_id, .. } => correlation_id,

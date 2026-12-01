@@ -23,18 +23,21 @@ pub use adapter::{
     Adapter, AdapterContext, AdapterHandle, AdapterHealth, AdapterManifest, AdapterStatus, Flow,
     PrincipalSession, Supervisor,
 };
-pub use bus::{EventBus, Subscription};
+pub use bus::{
+    EventBus, Subscription, MAX_PENDING_ASKS_PER_PRINCIPAL, MAX_PENDING_REQUESTS_PER_PRINCIPAL,
+    MAX_REQUEST_DEADLINE_MS,
+};
 pub use error::{CoreError, ManifestError, RejectionReason};
 pub use event::{
     compute_request_payload_hash, BusId, Causality, CorrelationId, Event, EventId, EventKind,
     GrantApprovalPayload, GrantAskPayload, Origin, Provenance, DEFAULT_HOP_COUNT,
 };
 pub use grant::{
-    intersect_sandbox_capabilities, validate_sandbox_capabilities, AskReason, BusAction,
-    DenyReason, EffectiveChildGrants, EgressRule, Grant, GrantCheck, GrantConstraints,
-    GrantDecision, GrantEffect, GrantEpoch, GrantTable, GrantTarget, PrincipalId, RateLimit,
-    SandboxCapability, SecretMode, StreamCapabilityToken,
+    intersect_sandbox_capabilities, is_strictly_local_cidr, validate_sandbox_capabilities,
+    AskReason, BusAction, DenyReason, EffectiveChildGrants, EgressRule, Grant, GrantCheck,
+    GrantConstraints, GrantDecision, GrantEffect, GrantEpoch, GrantTable, GrantTarget, PrincipalId,
+    PrincipalKind, RateLimit, SandboxCapability, SecretMode, StreamCapabilityToken,
 };
 pub use path::{monotonic_utc_now, Path, PathGlob, PathTree, ReplacementResult, ThingId, ThingRecord};
-pub use route::{AckHandle, Delivery, DeliveryClass, Route, RouteFilter, RouteId};
+pub use route::{AckHandle, Delivery, DeliveryClass, Route, RouteFilter, RouteId, RouteRole};
 pub use schema::{SafetyClass, Schema, SchemaName, SchemaPattern, SchemaRegistry, SubscriberClass};

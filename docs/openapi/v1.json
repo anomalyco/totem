@@ -22,7 +22,7 @@
         "type": "object"
       },
       "AdapterManifest": {
-        "description": "Declarative manifest every adapter ships before starting.\n\nValidated against the Exfiltration Triangle invariant before any adapter may run.",
+        "description": "Declarative manifest every adapter ships before starting.\n\nValidated against the Exfiltration Triangle invariant, CIDR restrictions,\nand principal kind rules before any adapter may run.",
         "properties": {
           "bus_grants": {
             "items": {
@@ -41,6 +41,10 @@
           },
           "principal": {
             "$ref": "#/components/schemas/PrincipalId"
+          },
+          "principal_kind": {
+            "$ref": "#/components/schemas/PrincipalKind",
+            "description": "Authoritative principal kind for bus-stamped provenance (cannot be `Human` for adapters, C3/C4)."
           },
           "sandbox": {
             "items": {
@@ -216,7 +220,9 @@
           "receive",
           "request",
           "spawn",
-          "mount"
+          "mount",
+          "approve",
+          "register_schema"
         ],
         "type": "string"
       },
@@ -333,7 +339,7 @@
             "type": "object"
           },
           {
-            "description": "Local network / loopback CIDRs only (no public internet egress).",
+            "description": "Local network / loopback / RFC1918 / link-local / ULA CIDRs only (no public internet egress).",
             "properties": {
               "cidrs": {
                 "items": {
@@ -379,7 +385,7 @@
         ]
       },
       "EmitEventRequest": {
-        "description": "Request body for `POST /v1/events`.",
+        "description": "Request body for `POST /v1/events`.\n\n`thing_id` is resolved authoritatively from `path` in the `PathTree` (C1), and\n`origin` is stamped authoritatively by the bus from the authenticated principal's\nregistered `PrincipalKind` (C4).",
         "properties": {
           "caused_by": {
             "oneOf": [
@@ -397,26 +403,12 @@
               "null"
             ]
           },
-          "origin": {
-            "$ref": "#/components/schemas/Origin"
-          },
           "path": {
             "$ref": "#/components/schemas/Path"
           },
           "payload": {},
           "schema": {
             "$ref": "#/components/schemas/SchemaName"
-          },
-          "thing_id": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/ThingId",
-                "description": "Optional explicit `ThingId`; if omitted, resolved from `path` in the `PathTree`."
-              }
-            ]
           }
         },
         "required": [
@@ -601,7 +593,7 @@
         ]
       },
       "EventStreamQuery": {
-        "description": "Query parameters accepted by `GET /v1/events`.",
+        "description": "Query parameters accepted by `GET /v1/events`.\n\nNote: `SubscriberClass` is fixed per principal at registration and cannot be\noverridden via query parameters (C5).",
         "properties": {
           "capacity": {
             "description": "Bounded queue capacity (defaults to 64).",
@@ -638,17 +630,6 @@
               "string",
               "null"
             ]
-          },
-          "subscriber_class": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/SubscriberClass",
-                "description": "Subscriber class for ephemeral enforcement (`standard`, `storage`, or `agent`)."
-              }
-            ]
           }
         },
         "type": "object"
@@ -663,7 +644,7 @@
             "$ref": "#/components/schemas/GrantConstraints"
           },
           "created_at": {
-            "description": "Creation timestamp used to detect newly mounted Things under path-glob grants.",
+            "description": "Creation timestamp used to detect newly mounted Things under non-pinned grants.",
             "format": "date-time",
             "type": "string"
           },
@@ -671,7 +652,7 @@
             "$ref": "#/components/schemas/GrantEffect"
           },
           "follow_new": {
-            "description": "If `false`, a non-`ThingId`-pinned grant does NOT auto-allow Things mounted\nafter `created_at` (even for `SafetyClass::Standard` schemas).\nFor `SafetyClass::Critical` schemas, newly mounted Things ALWAYS downgrade to `Ask`\nunder path-glob grants regardless of `follow_new`.",
+            "description": "If `false`, a non-`ThingId`-pinned grant does NOT auto-allow Things mounted\nafter `created_at` (even for `SafetyClass::Standard` schemas), downgrading\nhardware replacements to `Ask` (H3).\n\nDefaults to `false` for [`GrantTarget::ExactPath`] and when omitted in JSON;\nfor `SafetyClass::Critical` schemas, newly mounted Things ALWAYS downgrade\nto `Ask` under non-pinned grants regardless of `follow_new`.",
             "type": "boolean"
           },
           "id": {
@@ -680,6 +661,14 @@
           },
           "issued_by": {
             "$ref": "#/components/schemas/PrincipalId"
+          },
+          "parent_grant_id": {
+            "description": "Optional parent grant ID for delegated child grants (enables cascading revocation, H1).",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "principal": {
             "$ref": "#/components/schemas/PrincipalId"
@@ -964,7 +953,7 @@
         "type": "string"
       },
       "Path": {
-        "description": "Validated absolute path in the Totem tree, e.g. `/zones/alpha/sensor-1`.",
+        "description": "Validated absolute path in the Totem tree, e.g. `/zones/alpha/unit-1`.",
         "type": "string"
       },
       "PathGlob": {
@@ -989,6 +978,16 @@
       "PrincipalId": {
         "$ref": "#/components/schemas/Path",
         "description": "A principal in Totem, identified by a `Path` (e.g. `/principals/root`, `/adapters/http`)."
+      },
+      "PrincipalKind": {
+        "description": "Authoritative classification of a registered principal (C3, C4).\n\nThe bus derives event [`Origin`] strictly from the principal's registered\n`PrincipalKind` rather than trusting caller-supplied provenance.",
+        "enum": [
+          "human",
+          "adapter",
+          "external_untrusted",
+          "llm_agent"
+        ],
+        "type": "string"
       },
       "Provenance": {
         "description": "Monotonically inherited provenance metadata carried on every Event (Invariant 9).\n\nOnce `tainted_by_external` or `llm_derived` becomes `true` anywhere in the\n`caused_by` causal chain, it can never be cleared by downstream actors.",
@@ -1170,6 +1169,14 @@
           "schema"
         ],
         "type": "object"
+      },
+      "RouteRole": {
+        "description": "Distinguishes active request handlers from passive observers (M4).\n\nPassive observers (recorders, dashboards, SSE streams, flows) receive matching\nevents if permitted, but NEVER count as a request owner/route — preventing a\n`/**` recorder from turning `NoRoute` into a timeout.",
+        "enum": [
+          "observer",
+          "handler"
+        ],
+        "type": "string"
       },
       "SafetyClass": {
         "description": "Generic safety classification of a schema.\n\nNewly mounted Things matched by a path-glob grant on a `Critical` schema\nare never silently auto-allowed; they downgrade to `Ask` until approved/pinned.",
@@ -1395,7 +1402,7 @@
         ]
       },
       "StreamCapabilityToken": {
-        "description": "Short-lived capability token bound to `(principal, grant_epoch, expires_at)` (Invariant 10).\n\nRevoking any grant for `principal` increments their `GrantEpoch` and immediately\ninvalidates all previously minted tokens and active streams.",
+        "description": "Short-lived capability token bound to `(principal, grant_epoch, target, schema, expires_at)` (Invariant 10).\n\nRevoking any grant for `principal` increments their `GrantEpoch` and immediately\ninvalidates all previously minted tokens and active streams.",
         "properties": {
           "expires_at": {
             "format": "date-time",
@@ -1411,7 +1418,7 @@
             "$ref": "#/components/schemas/SchemaPattern"
           },
           "signature": {
-            "description": "Base64url-encoded HMAC-SHA256 tag verified against the bus's ephemeral in-memory key.",
+            "description": "Base64url-encoded HMAC-SHA256 tag verified in constant time against the bus's CSPRNG key.",
             "type": "string"
           },
           "target": {
@@ -1518,7 +1525,7 @@
         ]
       },
       "SubmitRequestBody": {
-        "description": "Request body for `POST /v1/requests`.",
+        "description": "Request body for `POST /v1/requests`.\n\n`thing_id` is resolved authoritatively from `path` in the `PathTree` (C1), and\n`origin` is stamped authoritatively by the bus from the authenticated principal's\nregistered `PrincipalKind` (C4).",
         "properties": {
           "caused_by": {
             "oneOf": [
@@ -1535,26 +1542,12 @@
             "minimum": 0,
             "type": "integer"
           },
-          "origin": {
-            "$ref": "#/components/schemas/Origin"
-          },
           "path": {
             "$ref": "#/components/schemas/Path"
           },
           "payload": {},
           "schema": {
             "$ref": "#/components/schemas/SchemaName"
-          },
-          "thing_id": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/ThingId",
-                "description": "Optional explicit `ThingId`; if omitted, resolved from `path` in the `PathTree`."
-              }
-            ]
           }
         },
         "required": [
@@ -1617,6 +1610,17 @@
               "type": "string"
             },
             "type": "object"
+          },
+          "owner": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PrincipalId",
+                "description": "Principal owning this Thing (authorized to answer requests targeting it)."
+              }
+            ]
           },
           "primary_path": {
             "$ref": "#/components/schemas/Path"
@@ -1810,22 +1814,6 @@
             }
           },
           {
-            "description": "Subscriber class for ephemeral enforcement (`standard`, `storage`, or `agent`).",
-            "in": "path",
-            "name": "subscriber_class",
-            "required": true,
-            "schema": {
-              "oneOf": [
-                {
-                  "type": "null"
-                },
-                {
-                  "$ref": "#/components/schemas/SubscriberClass"
-                }
-              ]
-            }
-          },
-          {
             "description": "Whether to replay matching in-memory retained events on connect (defaults to `true`).",
             "in": "path",
             "name": "include_retained",
@@ -1849,6 +1837,16 @@
             },
             "description": "Server-Sent Events stream of EventFrame and StreamControl"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid path_glob, schema, or delivery query parameter"
+          },
           "401": {
             "content": {
               "application/json": {
@@ -1858,6 +1856,16 @@
               }
             },
             "description": "Missing, expired, or revoked capability token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Requested filter exceeds capability token scope"
           }
         },
         "security": [
@@ -1900,7 +1908,7 @@
                 }
               }
             },
-            "description": "Invalid path, schema, or causality"
+            "description": "Invalid path, unregistered schema, or causality loop"
           },
           "401": {
             "content": {
@@ -1920,7 +1928,7 @@
                 }
               }
             },
-            "description": "Denied by GrantTable"
+            "description": "Denied by GrantTable or capability token scope"
           },
           "429": {
             "content": {
@@ -1931,6 +1939,16 @@
               }
             },
             "description": "Grant rate limit exceeded"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Reliable subscriber queue is full (backpressure)"
           }
         },
         "security": [
@@ -2083,7 +2101,7 @@
                 }
               }
             },
-            "description": "Invalid request body"
+            "description": "Invalid request body, unknown path, or unregistered schema"
           },
           "401": {
             "content": {
@@ -2094,6 +2112,26 @@
               }
             },
             "description": "Unauthorized or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Capability token scope exceeded or reserved schema"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Pending request or ask limit exceeded"
           }
         },
         "security": [

@@ -15,6 +15,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::error::CoreError;
+use crate::grant::PrincipalId;
 use crate::schema::SchemaName;
 
 static LAST_UTC_NANOS: AtomicI64 = AtomicI64::new(0);
@@ -79,7 +80,7 @@ impl fmt::Display for ThingId {
     }
 }
 
-/// Validated absolute path in the Totem tree, e.g. `/zones/alpha/sensor-1`.
+/// Validated absolute path in the Totem tree, e.g. `/zones/alpha/unit-1`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
 #[serde(try_from = "String", into = "String")]
 pub struct Path(String);
@@ -356,6 +357,9 @@ pub struct ThingRecord {
     pub aliases: Vec<Path>,
     pub schemas_emitted: Vec<SchemaName>,
     pub schemas_accepted: Vec<SchemaName>,
+    /// Principal owning this Thing (authorized to answer requests targeting it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<PrincipalId>,
     pub created_at: DateTime<Utc>,
     /// Per-mount timestamps keyed by path string so newly mounted aliases are tracked.
     pub mount_timestamps: BTreeMap<String, DateTime<Utc>>,
@@ -396,6 +400,27 @@ impl PathTree {
         schemas_emitted: Vec<SchemaName>,
         schemas_accepted: Vec<SchemaName>,
     ) -> Result<ThingId, CoreError> {
+        self.register_with_owner(primary_path, schemas_emitted, schemas_accepted, None)
+    }
+
+    /// Registers a new Thing at `primary_path` owned by `owner`, minting a fresh `ThingId`.
+    pub fn register_owned(
+        &self,
+        primary_path: Path,
+        schemas_emitted: Vec<SchemaName>,
+        schemas_accepted: Vec<SchemaName>,
+        owner: PrincipalId,
+    ) -> Result<ThingId, CoreError> {
+        self.register_with_owner(primary_path, schemas_emitted, schemas_accepted, Some(owner))
+    }
+
+    fn register_with_owner(
+        &self,
+        primary_path: Path,
+        schemas_emitted: Vec<SchemaName>,
+        schemas_accepted: Vec<SchemaName>,
+        owner: Option<PrincipalId>,
+    ) -> Result<ThingId, CoreError> {
         let mut guard = self.state.write();
         if guard.path_to_id.contains_key(&primary_path) {
             return Err(CoreError::PathAlreadyMounted(primary_path.to_string()));
@@ -410,12 +435,22 @@ impl PathTree {
             aliases: Vec::new(),
             schemas_emitted,
             schemas_accepted,
+            owner,
             created_at: now,
             mount_timestamps,
         };
         guard.path_to_id.insert(primary_path, thing_id);
         guard.things.insert(thing_id, record);
         Ok(thing_id)
+    }
+
+    /// Returns the registered owner principal for `thing_id`, if any.
+    pub fn owner_of(&self, thing_id: ThingId) -> Option<PrincipalId> {
+        self.state
+            .read()
+            .things
+            .get(&thing_id)
+            .and_then(|rec| rec.owner.clone())
     }
 
     /// Adds an additional alias path pointing to an existing `ThingId`.
@@ -520,6 +555,7 @@ impl PathTree {
             aliases: previous.aliases,
             schemas_emitted: previous.schemas_emitted,
             schemas_accepted: previous.schemas_accepted,
+            owner: previous.owner,
             created_at: now,
             mount_timestamps,
         };
@@ -553,16 +589,13 @@ impl PathTree {
         self.state.read().things.get(&thing_id).cloned()
     }
 
-    /// Returns the timestamp at which `thing_id` was mounted at `path` (falling
-    /// back to `thing.created_at` if queried directly by `ThingId`).
+    /// Returns the timestamp at which `thing_id` was mounted at `path`, or `None` if
+    /// `thing_id` is unknown or not currently mounted at `path` (which `GrantTable`
+    /// treats fail-safely as newly mounted).
     pub fn mounted_at(&self, thing_id: ThingId, path: &Path) -> Option<DateTime<Utc>> {
         let guard = self.state.read();
         let record = guard.things.get(&thing_id)?;
-        record
-            .mount_timestamps
-            .get(path.as_str())
-            .copied()
-            .or(Some(record.created_at))
+        record.mount_timestamps.get(path.as_str()).copied()
     }
 
     /// Lists all active Thing records that currently have at least one mounted path.
