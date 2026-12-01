@@ -652,7 +652,7 @@
             "$ref": "#/components/schemas/GrantEffect"
           },
           "follow_new": {
-            "description": "If `false`, a non-`ThingId`-pinned grant does NOT auto-allow Things mounted\nafter `created_at` (even for `SafetyClass::Standard` schemas), downgrading\nhardware replacements to `Ask` (H3).\n\nDefaults to `false` for [`GrantTarget::ExactPath`] and when omitted in JSON;\nfor `SafetyClass::Critical` schemas, newly mounted Things ALWAYS downgrade\nto `Ask` under non-pinned grants regardless of `follow_new`.",
+            "description": "If `false`, a non-`ThingId`-pinned grant does NOT auto-allow Things mounted\nafter `created_at` (even for `SafetyClass::Standard` schemas), downgrading\nhardware replacements to `Ask` (H3).\n\nDefaults identically in [`Grant::new`] and JSON deserialization: `false` for\n[`GrantTarget::ExactPath`] and `true` for [`GrantTarget::PathGlob`] / [`GrantTarget::Thing`].\nFor `SafetyClass::Critical` schemas, newly mounted Things ALWAYS downgrade\nto `Ask` under non-pinned grants regardless of `follow_new`.",
             "type": "boolean"
           },
           "id": {

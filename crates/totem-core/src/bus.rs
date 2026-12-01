@@ -55,14 +55,14 @@ struct RateLimiter {
 }
 
 impl RateLimiter {
-    /// Atomically checks ALL matching `(grant_id, RateLimit)` buckets before recording (M1).
+    /// Atomically checks ALL matching `(owner_principal, grant_id, RateLimit)` buckets
+    /// across the principal AND its ancestor chain before recording (M1, H1).
     ///
     /// If ANY matching grant's rate limit or cooldown is exceeded, no buckets are modified
     /// and the strictest `retry_after_ms` is returned.
     fn check_and_record_all(
         &mut self,
-        principal: &PrincipalId,
-        limits: &[(Uuid, RateLimit)],
+        limits: &[(PrincipalId, Uuid, RateLimit)],
         now: Instant,
     ) -> Result<(), u64> {
         if limits.is_empty() {
@@ -71,10 +71,10 @@ impl RateLimiter {
 
         // Phase 1: check all buckets without mutating timestamps/last_event (except pruning expired).
         let mut max_retry: Option<u64> = None;
-        for &(grant_id, limit) in limits {
+        for (owner, grant_id, limit) in limits {
             let entry = self
                 .buckets
-                .entry((principal.clone(), grant_id))
+                .entry((owner.clone(), *grant_id))
                 .or_insert_with(|| RateBucket {
                     timestamps: VecDeque::new(),
                     last_event: None,
@@ -117,8 +117,8 @@ impl RateLimiter {
         }
 
         // Phase 2: all passed -> record `now` in every matching bucket.
-        for &(grant_id, _) in limits {
-            if let Some(entry) = self.buckets.get_mut(&(principal.clone(), grant_id)) {
+        for (owner, grant_id, _) in limits {
+            if let Some(entry) = self.buckets.get_mut(&(owner.clone(), *grant_id)) {
                 entry.timestamps.push_back(now);
                 entry.last_event = Some(now);
             }
@@ -265,6 +265,21 @@ impl Subscription {
         self.queue.dropped_count()
     }
 
+    /// Returns `true` if this route experienced backpressure / dropped deliveries (N1).
+    pub fn is_lagged(&self) -> bool {
+        self.queue.is_lagged()
+    }
+
+    /// Clears the sticky lagged flag after the subscriber has handled backpressure / resynced.
+    pub fn clear_lagged(&self) {
+        self.queue.clear_lagged();
+    }
+
+    /// Returns the current number of entries held in the retained-replay deduplication buffer (N2).
+    pub fn delivered_dedup_len(&self) -> usize {
+        self.queue.delivered_dedup_len()
+    }
+
     /// Returns the number of currently unacknowledged `Reliable` deliveries.
     pub fn unacked_count(&self) -> usize {
         self.queue.unacked_count()
@@ -297,6 +312,9 @@ pub struct EventBus {
     rate_limiter: RwLock<RateLimiter>,
     causality_ring: RwLock<CausalityRing>,
     seen_correlations: RwLock<CorrelationRing>,
+    /// Per-principal sticky session taint set whenever a non-Human principal receives a
+    /// `tainted_by_external` event (C4). Only a registered Human may clear an entry.
+    tainted_principals: RwLock<HashSet<PrincipalId>>,
     pending_requests: RwLock<HashMap<CorrelationId, PendingRequestEntry>>,
     pending_asks: RwLock<HashMap<Uuid, PendingAskEntry>>,
 }
@@ -348,6 +366,7 @@ impl EventBus {
             rate_limiter: RwLock::new(RateLimiter::default()),
             causality_ring: RwLock::new(CausalityRing::default()),
             seen_correlations: RwLock::new(CorrelationRing::default()),
+            tainted_principals: RwLock::new(HashSet::new()),
             pending_requests: RwLock::new(HashMap::new()),
             pending_asks: RwLock::new(HashMap::new()),
         })
@@ -404,6 +423,46 @@ impl EventBus {
             .map(|entry| entry.ask.clone())
     }
 
+    /// Returns `true` if `principal`'s session is currently tainted by external untrusted input (C4).
+    pub fn is_session_tainted(&self, principal: &PrincipalId) -> bool {
+        self.tainted_principals.read().contains(principal)
+    }
+
+    /// Clears sticky session taint on `target`.
+    ///
+    /// Strictly restricted to registered [`PrincipalKind::Human`] actors (C4).
+    /// Returns `Ok(true)` if `target` was tainted and is now clean, `Ok(false)` if it was already clean.
+    pub fn clear_session_taint(
+        &self,
+        actor: &PrincipalId,
+        target: &PrincipalId,
+    ) -> Result<bool, CoreError> {
+        let actor_kind = self.grants.principal_kind(actor);
+        if actor_kind != PrincipalKind::Human {
+            return Err(CoreError::Denied(format!(
+                "principal '{actor}' is registered as {actor_kind:?}, not Human; cannot clear session taint"
+            )));
+        }
+        Ok(self.tainted_principals.write().remove(target))
+    }
+
+    fn mark_session_tainted_if_non_human(&self, principal: &PrincipalId, event: &Event) {
+        if event.provenance.tainted_by_external
+            && !matches!(event.kind, EventKind::Rejection { .. })
+            && self.grants.principal_kind(principal) != PrincipalKind::Human
+        {
+            self.tainted_principals.write().insert(principal.clone());
+        }
+    }
+
+    fn principal_base_provenance(&self, principal: &PrincipalId) -> Provenance {
+        let mut prov = Provenance::from_origin(self.grants.principal_kind(principal).origin());
+        if self.tainted_principals.read().contains(principal) {
+            prov.tainted_by_external = true;
+        }
+        prov
+    }
+
     /// Registers a schema on behalf of `principal`, gated behind `BusAction::RegisterSchema` (C5).
     pub fn register_schema_as(
         &self,
@@ -429,7 +488,7 @@ impl EventBus {
             schema_ephemeral: schema.ephemeral,
             schema_safety: schema.safety,
             thing_mounted_at: mounted_at,
-            provenance: Provenance::from_origin(self.grants.principal_kind(principal).origin()),
+            provenance: self.principal_base_provenance(principal),
             hop_count: 1,
             now: Utc::now(),
         };
@@ -483,7 +542,7 @@ impl EventBus {
         let now = Utc::now();
         let mount_schema = SchemaName::path_mount();
         let mounted_at = self.paths.mounted_at(thing_id, source_path);
-        let origin = self.grants.principal_kind(principal).origin();
+        let provenance = self.principal_base_provenance(principal);
 
         let src_check = GrantCheck {
             principal,
@@ -495,7 +554,7 @@ impl EventBus {
             schema_ephemeral: false,
             schema_safety: SafetyClass::Standard,
             thing_mounted_at: mounted_at,
-            provenance: Provenance::from_origin(origin),
+            provenance,
             hop_count: 1,
             now,
         };
@@ -515,7 +574,7 @@ impl EventBus {
             schema_ephemeral: false,
             schema_safety: SafetyClass::Standard,
             thing_mounted_at: mounted_at,
-            provenance: Provenance::from_origin(origin),
+            provenance,
             hop_count: 1,
             now,
         };
@@ -533,7 +592,8 @@ impl EventBus {
     /// - Enforces the principal's fixed `SubscriberClass` (C5).
     /// - Forces `SubscriberClass::Storage` to `RouteRole::Observer` (M4).
     /// - Inserts the route BEFORE cloning retained events to close the boot race without
-    ///   missing concurrent live events (deduplicating via `push_retained`).
+    ///   missing concurrent live events (deduplicating via bounded `push_retained`, then
+    ///   releasing the replay dedup buffer immediately once replay finishes, N2).
     pub fn subscribe(self: &Arc<Self>, mut route: Route) -> Subscription {
         // C5: Enforce fixed SubscriberClass registered for this principal.
         if let Some(fixed_class) = self.grants.registered_subscriber_class(&route.subscriber) {
@@ -545,7 +605,8 @@ impl EventBus {
         }
 
         let route_id = route.id;
-        let queue = RouteQueue::new(route.delivery);
+        let queue =
+            RouteQueue::with_replay_tracking(route.delivery, route.filter.include_retained);
 
         // Insert route BEFORE cloning retained events (closes boot race).
         self.routes.write().insert(
@@ -562,9 +623,14 @@ impl EventBus {
             let now = Utc::now();
             for ev in snapshot {
                 if route.filter.matches(&ev) && self.can_deliver_to_route(&route, &ev, now) {
-                    let _ = queue.push_retained(ev);
+                    let outcome = queue.push_retained(ev.clone());
+                    if matches!(outcome, PushOutcome::Enqueued | PushOutcome::Deduplicated) {
+                        self.mark_session_tainted_if_non_human(&route.subscriber, &ev);
+                    }
                 }
             }
+            // N2: Release replay deduplication set immediately after the retained-replay window.
+            queue.finish_retained_replay();
         }
 
         Subscription {
@@ -589,8 +655,8 @@ impl EventBus {
     /// - C4 / M3: Bus-stamped `Origin` from `PrincipalKind`, bus-enforced `hop_count` & `visited_buses`
     /// - C5: Rejects unregistered schemas; runs `can_deliver_to_route` (Receive + ephemeral) on Responses
     /// - H2: Accepts `Response` ONLY from the authorized thing/path owner matching `(thing_id, path)`
-    /// - H4: Surfaces `CoreError::QueueFull` when a `Reliable` route is at capacity
-    /// - M1: Atomic rate-limit enforcement across ALL matching grants.
+    /// - N1: Isolates `Reliable` backpressure strictly to the lagging route (never fails the emitter)
+    /// - M1 & H1: Atomic rate-limit enforcement across ALL matching child + ancestor grants.
     pub fn emit(&self, mut event: Event) -> Result<EventId, CoreError> {
         // H2: Only the bus may emit synthetic Rejection events.
         if matches!(event.kind, EventKind::Rejection { .. }) {
@@ -669,11 +735,11 @@ impl EventBus {
         match decision {
             GrantDecision::Allow { .. } => {
                 if !rate_limits.is_empty() {
-                    if let Err(retry_after_ms) = self.rate_limiter.write().check_and_record_all(
-                        &event.emitter,
-                        &rate_limits,
-                        Instant::now(),
-                    ) {
+                    if let Err(retry_after_ms) = self
+                        .rate_limiter
+                        .write()
+                        .check_and_record_all(&rate_limits, Instant::now())
+                    {
                         return Err(CoreError::RateLimited { retry_after_ms });
                     }
                 }
@@ -690,14 +756,9 @@ impl EventBus {
 
         let dispatched = self.prepare_dispatched_copy(&event);
 
-        // H4: Dispatch to routes and surface backpressure if any Reliable route is full.
-        let dispatch_res = self.dispatch_to_routes(&dispatched, now);
-        if let Some(full_route) = dispatch_res.full_reliable_route {
-            return Err(CoreError::QueueFull(format!(
-                "reliable route {full_route} queue is full"
-            )));
-        }
-
+        // N1: Record causality, update retained state, fan out to all routes (isolating any
+        // lagging Reliable route to its own queue so it NEVER fails emits/responses for anyone
+        // else), and resolve pending request waiters immediately.
         let event_id = event.id;
         self.causality_ring.write().record(
             event_id,
@@ -715,7 +776,9 @@ impl EventBus {
                 .insert((event.thing_id, event.schema.clone()), event.clone());
         }
 
-        // H2 & C5: Resolve awaiting request waiter ONLY if authorized AND requester can receive it.
+        let _dispatch_res = self.dispatch_to_routes(&dispatched, now);
+
+        // H2, C4, & C5: Resolve awaiting request waiter ONLY if authorized AND requester can receive it.
         if let EventKind::Response { correlation_id } = event.kind {
             let waiter = {
                 let mut pending = self.pending_requests.write();
@@ -733,6 +796,8 @@ impl EventBus {
             if let Some(waiter) = waiter {
                 // C5: Enforce Receive grant + ephemeral protection on Response delivery!
                 if self.can_deliver_to_principal(&waiter.requester, &dispatched, now) {
+                    // C4: Sticky session taint when a non-Human requester receives a tainted Response.
+                    self.mark_session_tainted_if_non_human(&waiter.requester, &dispatched);
                     let _ = waiter.responder.send(dispatched);
                 } else {
                     let rejection = self.build_synthetic_rejection(
@@ -978,13 +1043,13 @@ impl EventBus {
             }
         }
 
-        // M1: Rate limit check across ALL matching grants.
+        // M1 & H1: Rate limit check across ALL matching child + ancestor grants.
         if !rate_limits.is_empty() {
-            if let Err(retry_after_ms) = self.rate_limiter.write().check_and_record_all(
-                &event.emitter,
-                &rate_limits,
-                Instant::now(),
-            ) {
+            if let Err(retry_after_ms) = self
+                .rate_limiter
+                .write()
+                .check_and_record_all(&rate_limits, Instant::now())
+            {
                 return Ok(self.emit_synthetic_rejection(
                     &event,
                     correlation_id,
@@ -1075,13 +1140,15 @@ impl EventBus {
         let mut delivered_to_handler = 0usize;
         for (route, queue) in candidate_routes {
             let outcome = queue.push(dispatched.clone());
-            if matches!(outcome, PushOutcome::Enqueued | PushOutcome::Deduplicated)
-                && route.is_request_handler()
-                && explicit_owner
-                    .as_ref()
-                    .is_none_or(|owner| owner == &route.subscriber)
-            {
-                delivered_to_handler += 1;
+            if matches!(outcome, PushOutcome::Enqueued | PushOutcome::Deduplicated) {
+                self.mark_session_tainted_if_non_human(&route.subscriber, &dispatched);
+                if route.is_request_handler()
+                    && explicit_owner
+                        .as_ref()
+                        .is_none_or(|owner| owner == &route.subscriber)
+                {
+                    delivered_to_handler += 1;
+                }
             }
         }
 
@@ -1261,7 +1328,7 @@ impl EventBus {
         Ok(audit_event.id)
     }
 
-    /// Enforces C4 (authoritative PrincipalKind origin + unknown `caused_by` tainted)
+    /// Enforces C4 (authoritative PrincipalKind origin + sticky session taint + unknown `caused_by` tainted)
     /// and M3 (bus-derived `hop_count = parent.hop_count - 1` + `visited_buses` loop detection).
     ///
     /// Returns the `pre_dispatch_visited_buses` list to record for downstream causal children.
@@ -1272,6 +1339,10 @@ impl EventBus {
         // C4: Stamp Origin strictly from registered PrincipalKind (never caller-supplied!).
         let stamped_origin = self.grants.principal_kind(&event.emitter).origin();
         let mut prov = Provenance::from_origin(stamped_origin);
+        // C4: Inherit sticky session taint even when `caused_by: None`!
+        if self.tainted_principals.read().contains(&event.emitter) {
+            prov.tainted_by_external = true;
+        }
         // Allow callers to monotonically add taint flags, never strip them or forge Origin.
         prov.tainted_by_external |= event.provenance.tainted_by_external;
         prov.llm_derived |= event.provenance.llm_derived;
@@ -1425,17 +1496,19 @@ impl EventBus {
             .collect();
 
         let mut delivered = 0usize;
-        let mut full_reliable_route = None;
+        let mut lagged_routes = 0usize;
         for (route, queue) in entries {
             if route.filter.matches(event) && self.can_deliver_to_route(&route, event, now) {
                 match queue.push(event.clone()) {
                     PushOutcome::Enqueued | PushOutcome::Deduplicated => {
+                        self.mark_session_tainted_if_non_human(&route.subscriber, event);
                         delivered += 1;
                     }
                     PushOutcome::QueueFull => {
-                        if full_reliable_route.is_none() {
-                            full_reliable_route = Some(route.id);
-                        }
+                        // N1: Backpressure is isolated strictly to this lagging route (queue
+                        // already recorded dropped_count & lagged=true without poisoning
+                        // idempotency keys); healthy routes and the emitter proceed normally.
+                        lagged_routes += 1;
                     }
                     PushOutcome::Closed => {}
                 }
@@ -1443,7 +1516,7 @@ impl EventBus {
         }
         DispatchOutcome {
             delivered,
-            full_reliable_route,
+            lagged_routes,
         }
     }
 
@@ -1528,5 +1601,6 @@ impl EventBus {
 struct DispatchOutcome {
     #[allow(dead_code)]
     delivered: usize,
-    full_reliable_route: Option<RouteId>,
+    #[allow(dead_code)]
+    lagged_routes: usize,
 }

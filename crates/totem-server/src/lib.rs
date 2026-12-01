@@ -2,7 +2,9 @@
 //! compiling against the public `AdapterContext` API only (zero private core hooks).
 
 use std::convert::Infallible;
+use std::io::Write as _;
 use std::net::SocketAddr;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -12,7 +14,11 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use futures_util::Stream;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
@@ -30,14 +36,157 @@ use totem_protocol::{
 };
 use uuid::Uuid;
 
+/// Minimum length enforced for operator-supplied `TOTEM_ROOT_TOKEN` secrets (M8).
+pub const MIN_ROOT_TOKEN_LEN: usize = 32;
+
+/// Origin of the provisioned root bearer credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootTokenSource {
+    /// Supplied by the operator via `TOTEM_ROOT_TOKEN`.
+    EnvVar,
+    /// Freshly generated from OS CSPRNG.
+    Generated,
+}
+
+/// Result of provisioning the server binary's root bearer credential.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvisionedRootToken {
+    pub token: String,
+    pub source: RootTokenSource,
+    pub wrote_file: Option<PathBuf>,
+    pub should_print_stderr: bool,
+}
+
+/// Generates a 256-bit OS CSPRNG root bearer token (`totem_root_<base64url>`).
+pub fn generate_csprng_root_token() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| format!("OS CSPRNG failure: {e}"))?;
+    Ok(format!("totem_root_{}", URL_SAFE_NO_PAD.encode(bytes)))
+}
+
+/// Provisions the root bearer credential for the `totem-server` binary (M8):
+///
+/// - If `env_token` (`TOTEM_ROOT_TOKEN`) is set, validates minimum length (`>= 32`) and
+///   rejects whitespace/control characters.
+/// - Otherwise generates a fresh 256-bit OS CSPRNG token and requires at least one explicit
+///   delivery channel (`token_file` via `TOTEM_ROOT_TOKEN_FILE` or `print_to_stderr` via
+///   `--print-root-token`) so the server never silently discards its only usable credential.
+/// - When `token_file` is provided, writes the token with strict `0600` permissions on Unix.
+pub fn provision_root_token(
+    env_token: Option<&str>,
+    token_file: Option<&FsPath>,
+    print_to_stderr: bool,
+) -> Result<ProvisionedRootToken, String> {
+    let (token, source) = match env_token {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.len() < MIN_ROOT_TOKEN_LEN {
+                return Err(format!(
+                    "TOTEM_ROOT_TOKEN must be at least {MIN_ROOT_TOKEN_LEN} characters (got {})",
+                    trimmed.len()
+                ));
+            }
+            if trimmed.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+                return Err(
+                    "TOTEM_ROOT_TOKEN must contain only printable non-whitespace ASCII characters"
+                        .to_string(),
+                );
+            }
+            (trimmed.to_string(), RootTokenSource::EnvVar)
+        }
+        None => {
+            if token_file.is_none() && !print_to_stderr {
+                return Err(
+                    "no root token delivery configured: set TOTEM_ROOT_TOKEN (min 32 chars), \
+                     set TOTEM_ROOT_TOKEN_FILE, or pass --print-root-token"
+                        .to_string(),
+                );
+            }
+            (generate_csprng_root_token()?, RootTokenSource::Generated)
+        }
+    };
+
+    let wrote_file = if let Some(path) = token_file {
+        write_secret_file_0600(path, &token)?;
+        Some(path.to_path_buf())
+    } else {
+        None
+    };
+
+    Ok(ProvisionedRootToken {
+        token,
+        source,
+        wrote_file,
+        should_print_stderr: print_to_stderr,
+    })
+}
+
+fn write_secret_file_0600(path: &FsPath, token: &str) -> Result<(), String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("failed to open token file '{}': {e}", path.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let perms = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(path, perms).map_err(|e| {
+            format!(
+                "failed to set 0600 permissions on token file '{}': {e}",
+                path.display()
+            )
+        })?;
+    }
+
+    writeln!(file, "{token}")
+        .and_then(|()| file.flush())
+        .map_err(|e| format!("failed to write token file '{}': {e}", path.display()))?;
+    Ok(())
+}
+
+#[derive(Clone)]
+struct RootBearerAuth {
+    token_sha256: [u8; 32],
+    cap_token: StreamCapabilityToken,
+}
+
+impl RootBearerAuth {
+    fn new(bearer: &str, cap_token: StreamCapabilityToken) -> Self {
+        let digest = Sha256::digest(bearer.as_bytes());
+        let mut token_sha256 = [0u8; 32];
+        token_sha256.copy_from_slice(&digest);
+        Self {
+            token_sha256,
+            cap_token,
+        }
+    }
+
+    fn matches(&self, candidate: &str) -> bool {
+        let digest = Sha256::digest(candidate.as_bytes());
+        bool::from(digest.as_slice().ct_eq(&self.token_sha256[..]))
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     ctx: AdapterContext,
+    root_auth: Option<RootBearerAuth>,
 }
 
 /// Builds the Axum HTTP + SSE router strictly over a public `AdapterContext`.
 pub fn build_router(ctx: AdapterContext) -> Router {
-    let state = AppState { ctx };
+    build_router_inner(ctx, None)
+}
+
+fn build_router_inner(ctx: AdapterContext, root_auth: Option<RootBearerAuth>) -> Router {
+    let state = AppState { ctx, root_auth };
     Router::new()
         .route("/v1/health", get(handle_health))
         .route("/v1/openapi.json", get(handle_openapi))
@@ -57,6 +206,7 @@ pub struct ServerAdapter {
     prebound_listener: tokio::sync::Mutex<Option<TcpListener>>,
     bound_addr_tx: watch::Sender<Option<SocketAddr>>,
     bound_addr_rx: watch::Receiver<Option<SocketAddr>>,
+    root_auth: Option<RootBearerAuth>,
 }
 
 impl ServerAdapter {
@@ -69,6 +219,7 @@ impl ServerAdapter {
             prebound_listener: tokio::sync::Mutex::new(None),
             bound_addr_tx,
             bound_addr_rx,
+            root_auth: None,
         }
     }
 
@@ -82,7 +233,15 @@ impl ServerAdapter {
             prebound_listener: tokio::sync::Mutex::new(Some(listener)),
             bound_addr_tx,
             bound_addr_rx,
+            root_auth: None,
         })
+    }
+
+    /// Configures a root bearer secret verified in constant time (SHA-256 + `subtle::ConstantTimeEq`)
+    /// that opens a normal capability-checked `PrincipalSession` backed by `cap_token` (M8).
+    pub fn with_root_bearer(mut self, bearer: &str, cap_token: StreamCapabilityToken) -> Self {
+        self.root_auth = Some(RootBearerAuth::new(bearer, cap_token));
+        self
     }
 
     /// Returns the default manifest for the built-in HTTP + SSE API adapter.
@@ -132,7 +291,7 @@ impl Adapter for ServerAdapter {
             let _ = self.bound_addr_tx.send(Some(addr));
         }
 
-        let app = build_router(ctx);
+        let app = build_router_inner(ctx, self.root_auth.clone());
         axum::serve(listener, app)
             .with_graceful_shutdown(async move {
                 loop {
@@ -214,10 +373,7 @@ impl IntoResponse for ApiError {
     }
 }
 
-fn authenticate(
-    ctx: &AdapterContext,
-    headers: &HeaderMap,
-) -> Result<PrincipalSession, ApiError> {
+fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<PrincipalSession, ApiError> {
     let raw_header = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -237,9 +393,20 @@ fn authenticate(
                 "invalid_authorization",
                 "expected Bearer token",
             )
-        })?;
-    let token = StreamCapabilityToken::decode_bearer(bearer.trim()).map_err(ApiError::from_core)?;
-    ctx.open_session(&token).map_err(ApiError::from_core)
+        })?
+        .trim();
+
+    if let Some(ref root_auth) = state.root_auth {
+        if root_auth.matches(bearer) {
+            return state
+                .ctx
+                .open_session(&root_auth.cap_token)
+                .map_err(ApiError::from_core);
+        }
+    }
+
+    let token = StreamCapabilityToken::decode_bearer(bearer).map_err(ApiError::from_core)?;
+    state.ctx.open_session(&token).map_err(ApiError::from_core)
 }
 
 async fn handle_health(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -259,7 +426,7 @@ async fn handle_stream_events(
     headers: HeaderMap,
     Query(query): Query<EventStreamQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
-    let session = authenticate(&state.ctx, &headers)?;
+    let session = authenticate(&state, &headers)?;
 
     let glob_str = query.path_glob.as_deref().unwrap_or("/**");
     let glob = PathGlob::new(glob_str).map_err(ApiError::from_core)?;
@@ -304,6 +471,7 @@ async fn handle_stream_events(
 
     tokio::spawn(async move {
         let sub = Arc::new(sub);
+        let mut last_reported_dropped = 0u64;
         loop {
             if *epoch_rx.borrow() != initial_epoch || session.verify_active().is_err() {
                 let revoked = StreamControl::Revoked {
@@ -350,6 +518,22 @@ async fn handle_stream_events(
                         }
                         break;
                     }
+                    let current_dropped = sub.dropped_count();
+                    if current_dropped > last_reported_dropped {
+                        let lagged = StreamControl::Lagged {
+                            dropped: current_dropped - last_reported_dropped,
+                        };
+                        last_reported_dropped = current_dropped;
+                        if let Ok(json) = serde_json::to_string(&lagged) {
+                            if tx
+                                .send(Ok(SseEvent::default().event("control").data(json)))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
                     let frame = EventFrame {
                         id: delivery.event.id,
                         event: delivery.event,
@@ -379,7 +563,7 @@ async fn handle_emit_event(
     headers: HeaderMap,
     Json(body): Json<EmitEventRequest>,
 ) -> Result<(StatusCode, Json<EmitEventResponse>), ApiError> {
-    let session = authenticate(&state.ctx, &headers)?;
+    let session = authenticate(&state, &headers)?;
     // C1: Resolve thing_id authoritatively from PathTree (never caller-supplied).
     let thing_id = session.resolve_path(&body.path).ok_or_else(|| {
         ApiError::new(
@@ -417,7 +601,7 @@ async fn handle_submit_request(
     headers: HeaderMap,
     Json(body): Json<SubmitRequestBody>,
 ) -> Result<Json<RequestResponse>, ApiError> {
-    let session = authenticate(&state.ctx, &headers)?;
+    let session = authenticate(&state, &headers)?;
     // C1: Resolve thing_id authoritatively from PathTree (never caller-supplied).
     let thing_id = session.resolve_path(&body.path).ok_or_else(|| {
         ApiError::new(
@@ -460,7 +644,7 @@ async fn handle_list_paths(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<PathsResponse>, ApiError> {
-    let session = authenticate(&state.ctx, &headers)?;
+    let session = authenticate(&state, &headers)?;
     let paths = session.list_paths().map_err(ApiError::from_core)?;
     Ok(Json(PathsResponse { paths }))
 }
@@ -469,7 +653,7 @@ async fn handle_list_schemas(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<SchemasResponse>, ApiError> {
-    let session = authenticate(&state.ctx, &headers)?;
+    let session = authenticate(&state, &headers)?;
     let schemas = session.list_schemas().map_err(ApiError::from_core)?;
     Ok(Json(SchemasResponse { schemas }))
 }
@@ -478,7 +662,7 @@ async fn handle_list_grants(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<GrantsResponse>, ApiError> {
-    let session = authenticate(&state.ctx, &headers)?;
+    let session = authenticate(&state, &headers)?;
     let grants = session.list_grants().map_err(ApiError::from_core)?;
     Ok(Json(GrantsResponse {
         principal: session.principal().clone(),
@@ -493,7 +677,7 @@ async fn handle_submit_approval(
     AxumPath(approval_id): AxumPath<Uuid>,
     Json(body): Json<ApprovalDecisionRequest>,
 ) -> Result<Json<ApprovalDecisionResponse>, ApiError> {
-    let session = authenticate(&state.ctx, &headers)?;
+    let session = authenticate(&state, &headers)?;
     let payload = GrantApprovalPayload {
         approval_id,
         correlation_id: body.correlation_id,
@@ -510,4 +694,63 @@ async fn handle_submit_approval(
         event_id,
         approved: body.approved,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_token_provisioning_enforces_min_len_writes_0600_file_and_supports_stderr_flag() {
+        // 1. No env var, no file, no --print-root-token -> fails fast (never silently discards token).
+        let err = provision_root_token(None, None, false).unwrap_err();
+        assert!(err.contains("TOTEM_ROOT_TOKEN"));
+
+        // 2. Short TOTEM_ROOT_TOKEN -> rejected.
+        let short_err = provision_root_token(Some("too-short"), None, false).unwrap_err();
+        assert!(short_err.contains("at least 32"));
+
+        // 3. Whitespace / newline inside TOTEM_ROOT_TOKEN -> rejected.
+        let ws_err = provision_root_token(
+            Some("valid_prefix_0123456789_has space_0123456789"),
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(ws_err.contains("printable non-whitespace"));
+
+        // 4. Valid TOTEM_ROOT_TOKEN -> accepted, not printed to stderr by default.
+        let supplied = "operator_root_secret_0123456789abcdef0123456789";
+        let prov_env = provision_root_token(Some(supplied), None, false).unwrap();
+        assert_eq!(prov_env.token, supplied);
+        assert_eq!(prov_env.source, RootTokenSource::EnvVar);
+        assert!(prov_env.wrote_file.is_none());
+        assert!(!prov_env.should_print_stderr);
+
+        // 5. Generated CSPRNG token written to TOTEM_ROOT_TOKEN_FILE with mode 0600 on Unix.
+        let token_path = std::env::temp_dir().join(format!("totem-root-tok-{}.secret", Uuid::now_v7()));
+        let prov_file = provision_root_token(None, Some(&token_path), false).unwrap();
+        assert_eq!(prov_file.source, RootTokenSource::Generated);
+        assert!(prov_file.token.starts_with("totem_root_"));
+        assert!(prov_file.token.len() >= MIN_ROOT_TOKEN_LEN);
+        assert_eq!(prov_file.wrote_file.as_deref(), Some(token_path.as_path()));
+        assert!(!prov_file.should_print_stderr);
+
+        let contents = std::fs::read_to_string(&token_path).unwrap();
+        assert_eq!(contents.trim(), prov_file.token);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&token_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "token file must have mode 0600, got {mode:#o}");
+        }
+        let _ = std::fs::remove_file(&token_path);
+
+        // 6. Generated CSPRNG token with --print-root-token -> distinct CSPRNG value + stderr flag set.
+        let prov_stderr = provision_root_token(None, None, true).unwrap();
+        assert_eq!(prov_stderr.source, RootTokenSource::Generated);
+        assert!(prov_stderr.should_print_stderr);
+        assert_ne!(prov_stderr.token, prov_file.token);
+    }
 }

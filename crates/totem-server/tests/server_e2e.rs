@@ -1027,3 +1027,200 @@ async fn http_security_regressions_c1_c3_c4_c5_h5_m3_m8() {
 
     supervisor.shutdown_all();
 }
+
+#[tokio::test]
+async fn root_bearer_auth_and_slow_reliable_sse_never_breaks_http_emits_or_requests() {
+    let bus = EventBus::new("bus-r2-http");
+    let root = PrincipalId::root();
+    let owner = principal("/adapters/owner");
+    let slow_client = principal("/users/slow-sse");
+
+    let state_s = schema("unit.state@1");
+    let cmd_s = schema("unit.cmd@1");
+    let ack_s = schema("unit.ack@1");
+    bus.schemas()
+        .register(Schema::new(state_s.clone(), json!({})).with_retained(true))
+        .unwrap();
+    bus.schemas()
+        .register(Schema::new(cmd_s.clone(), json!({})))
+        .unwrap();
+    bus.schemas()
+        .register(Schema::new(ack_s.clone(), json!({})))
+        .unwrap();
+    let tid = bus
+        .paths()
+        .register(
+            p("/zone/unit-1"),
+            vec![state_s.clone(), ack_s.clone()],
+            vec![cmd_s.clone()],
+        )
+        .unwrap();
+
+    for action in [
+        BusAction::Emit,
+        BusAction::Receive,
+        BusAction::Request,
+        BusAction::Approve,
+    ] {
+        bus.grants()
+            .add_grant(Grant::new(
+                root.clone(),
+                action,
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                root.clone(),
+            ))
+            .unwrap();
+    }
+    for action in [BusAction::Emit, BusAction::Receive] {
+        bus.grants()
+            .add_grant(Grant::new(
+                owner.clone(),
+                action,
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                root.clone(),
+            ))
+            .unwrap();
+    }
+    bus.grants()
+        .add_grant(Grant::new(
+            slow_client.clone(),
+            BusAction::Receive,
+            GrantTarget::PathGlob(pg("/zone/**")),
+            SchemaPattern::Any,
+            GrantEffect::Allow,
+            root.clone(),
+        ))
+        .unwrap();
+
+    // Provision a CSPRNG root token with --print-root-token flag and attach via with_root_bearer.
+    let provisioned = totem_server::provision_root_token(None, None, true).unwrap();
+    let root_cap = bus
+        .grants()
+        .mint_stream_token(
+            &root,
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Any,
+            300,
+        )
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Arc::new(
+        ServerAdapter::with_listener(listener)
+            .unwrap()
+            .with_root_bearer(&provisioned.token, root_cap),
+    );
+    let supervisor = Supervisor::new(Arc::clone(&bus));
+    supervisor.start_root_adapter(server).unwrap();
+    tokio::task::yield_now().await;
+
+    // 1. Provisioned root token works on authenticated endpoints; wrong bearer gets 401.
+    let ok_grants = http_request(addr, "GET", "/v1/grants", Some(&provisioned.token), None).await;
+    assert_eq!(ok_grants.status, 200);
+    let bad_grants = http_request(
+        addr,
+        "GET",
+        "/v1/grants",
+        Some("wrong_root_token_0123456789abcdef0123456789"),
+        None,
+    )
+    .await;
+    assert_eq!(bad_grants.status, 401);
+
+    // 2. Connect a slow SSE subscriber with `?delivery=reliable&capacity=1` that NEVER reads!
+    let slow_tok = bus
+        .grants()
+        .mint_stream_token(
+            &slow_client,
+            GrantTarget::PathGlob(pg("/zone/**")),
+            SchemaPattern::Any,
+            300,
+        )
+        .unwrap()
+        .encode_bearer()
+        .unwrap();
+    let mut slow_stream = TcpStream::connect(addr).await.unwrap();
+    let sse_req = format!(
+        "GET /v1/events?path_glob=/zone/**&delivery=reliable&capacity=1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {slow_tok}\r\nAccept: text/event-stream\r\n\r\n"
+    );
+    slow_stream.write_all(sse_req.as_bytes()).await.unwrap();
+    slow_stream.flush().await.unwrap();
+    while bus.route_count() == 0 {
+        tokio::task::yield_now().await;
+    }
+
+    // Flood 30 events over HTTP while slow_stream never reads -> EVERY POST MUST return 202!
+    for i in 0..30 {
+        let emit_res = http_request(
+            addr,
+            "POST",
+            "/v1/events",
+            Some(&provisioned.token),
+            Some(
+                &serde_json::to_value(EmitEventRequest {
+                    path: p("/zone/unit-1"),
+                    schema: state_s.clone(),
+                    payload: json!({ "n": i }),
+                    caused_by: None,
+                    idempotency_key: None,
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+        assert_eq!(
+            emit_res.status, 202,
+            "N1: slow reliable SSE subscriber must not break HTTP emits (iter {i})"
+        );
+    }
+
+    // Owner responds to HTTP request while slow_stream is still unread -> MUST return 200 Response!
+    let owner_sub = bus.subscribe(Route::new(
+        owner.clone(),
+        SubscriberClass::Standard,
+        RouteFilter::new(GrantTarget::Thing(tid), SchemaPattern::Exact(cmd_s.clone())),
+        DeliveryClass::Latest { capacity: 8 },
+    ));
+    let bus_bg = Arc::clone(&bus);
+    tokio::spawn(async move {
+        if let Some(d) = owner_sub.recv().await {
+            let _ = bus_bg.emit(Event::response_to(
+                &d.event,
+                ack_s,
+                json!({"ok": true}),
+                owner,
+                Origin::Adapter,
+            ));
+        }
+    });
+
+    let req_res = http_request(
+        addr,
+        "POST",
+        "/v1/requests",
+        Some(&provisioned.token),
+        Some(
+            &serde_json::to_value(SubmitRequestBody {
+                path: p("/zone/unit-1"),
+                schema: cmd_s,
+                payload: json!({"op": "check"}),
+                deadline_ms: 1_500,
+                caused_by: None,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(req_res.status, 200);
+    let rr: RequestResponse = serde_json::from_str(&req_res.body).unwrap();
+    assert!(matches!(rr.outcome.kind, EventKind::Response { .. }));
+    assert_eq!(rr.outcome.payload["ok"], true);
+
+    drop(slow_stream);
+    supervisor.shutdown_all();
+}

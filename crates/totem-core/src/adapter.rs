@@ -2,6 +2,7 @@
 //! PrincipalSession for gateway adapters, and clean-room functional Flow helper.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
@@ -542,6 +543,7 @@ impl PrincipalSession {
 }
 
 struct SupervisedEntry {
+    generation: u64,
     manifest: AdapterManifest,
     effective_sandbox: Vec<SandboxCapability>,
     status: AdapterStatus,
@@ -552,6 +554,7 @@ struct SupervisedEntry {
 pub struct Supervisor {
     bus: Arc<EventBus>,
     entries: RwLock<HashMap<PrincipalId, SupervisedEntry>>,
+    next_generation: AtomicU64,
 }
 
 impl Supervisor {
@@ -560,6 +563,7 @@ impl Supervisor {
         Arc::new(Self {
             bus,
             entries: RwLock::new(HashMap::new()),
+            next_generation: AtomicU64::new(1),
         })
     }
 
@@ -588,11 +592,15 @@ impl Supervisor {
         let effective_sandbox = manifest.sandbox.clone();
         let principal = manifest.principal.clone();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let launch_gen = self.next_generation.fetch_add(1, Ordering::SeqCst);
 
-        // Reserve entry FIRST so duplicate launches fail cleanly before touching grants.
+        // Reserve entry and install grants atomically under the entries write guard so a
+        // stale stopped task can never race with a freshly restarted generation (M9).
         {
             let mut guard = self.entries.write();
-            if guard.contains_key(&principal) {
+            if guard.get(&principal).is_some_and(|e| {
+                matches!(e.status, AdapterStatus::Starting | AdapterStatus::Running)
+            }) {
                 return Err(CoreError::Adapter(format!(
                     "adapter '{principal}' is already registered"
                 )));
@@ -600,48 +608,50 @@ impl Supervisor {
             guard.insert(
                 principal.clone(),
                 SupervisedEntry {
+                    generation: launch_gen,
                     manifest: manifest.clone(),
                     effective_sandbox: effective_sandbox.clone(),
                     status: AdapterStatus::Running,
                     shutdown_tx,
                 },
             );
-        }
 
-        // Install principal metadata & grants; roll back entry cleanly if anything fails.
-        self.bus.grants().register_principal(
-            principal.clone(),
-            manifest.principal_kind,
-            manifest.subscriber_class,
-        );
-        if manifest.is_policy_adapter {
-            self.bus
-                .grants()
-                .register_policy_principal(principal.clone());
-        }
-
-        let mut added_ok = Ok(());
-        for mut grant in manifest.bus_grants.clone() {
-            grant.principal = principal.clone();
-            grant.issued_by = PrincipalId::root();
-            if let Err(err) = self.bus.grants().add_grant(grant) {
-                added_ok = Err(err);
-                break;
-            }
-        }
-        if let Err(err) = added_ok {
-            self.entries.write().remove(&principal);
-            let _ = self
-                .bus
-                .grants()
-                .revoke_all_for_principal(&principal, &PrincipalId::root());
+            self.bus.grants().clear_parent_link(&principal);
+            self.bus.grants().register_principal(
+                principal.clone(),
+                manifest.principal_kind,
+                manifest.subscriber_class,
+            );
             if manifest.is_policy_adapter {
-                self.bus.grants().unregister_policy_principal(&principal);
+                self.bus
+                    .grants()
+                    .register_policy_principal(principal.clone());
             }
-            return Err(err);
+
+            let mut added_ok = Ok(());
+            for mut grant in manifest.bus_grants.clone() {
+                grant.principal = principal.clone();
+                grant.issued_by = PrincipalId::root();
+                if let Err(err) = self.bus.grants().add_grant(grant) {
+                    added_ok = Err(err);
+                    break;
+                }
+            }
+            if let Err(err) = added_ok {
+                guard.remove(&principal);
+                let _ = self
+                    .bus
+                    .grants()
+                    .revoke_all_for_principal(&principal, &PrincipalId::root());
+                if manifest.is_policy_adapter {
+                    self.bus.grants().unregister_policy_principal(&principal);
+                }
+                self.bus.grants().unregister_principal(&principal);
+                return Err(err);
+            }
         }
 
-        self.spawn_task(adapter, manifest, effective_sandbox, shutdown_rx)
+        self.spawn_task(adapter, manifest, effective_sandbox, shutdown_rx, launch_gen)
     }
 
     /// Spawns a child adapter on behalf of `parent_principal`.
@@ -674,6 +684,14 @@ impl Supervisor {
                     "parent adapter '{parent_principal}' is not running"
                 )));
             };
+            if !matches!(
+                parent_entry.status,
+                AdapterStatus::Starting | AdapterStatus::Running
+            ) {
+                return Err(CoreError::Denied(format!(
+                    "parent adapter '{parent_principal}' is not running"
+                )));
+            }
             (
                 parent_entry.effective_sandbox.clone(),
                 parent_entry.manifest.owned_prefix.clone(),
@@ -704,8 +722,12 @@ impl Supervisor {
             )));
         }
 
-        // C2: Reject principals that already exist or already hold grants!
-        if self.entries.read().contains_key(&derived_principal)
+        // C2: Reject principals that are currently running or already hold grants/registration!
+        // Stopped adapters have their grants revoked and registration cleared so names can be reused.
+        let active_entry = self.entries.read().get(&derived_principal).is_some_and(|e| {
+            matches!(e.status, AdapterStatus::Starting | AdapterStatus::Running)
+        });
+        if active_entry
             || self.bus.grants().has_any_grants(&derived_principal)
             || self.bus.grants().is_principal_registered(&derived_principal)
         {
@@ -777,11 +799,16 @@ impl Supervisor {
         )?;
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let launch_gen = self.next_generation.fetch_add(1, Ordering::SeqCst);
 
-        // C2: Reserve entry FIRST (re-checking under write guard) BEFORE adding any delegated grants!
+        // C2 & M9: Reserve entry, register principal, and install delegated grants atomically
+        // under the entries write guard so a stale stopped task can never race with restart.
         {
             let mut guard = self.entries.write();
-            if guard.contains_key(&derived_principal)
+            let active_entry = guard.get(&derived_principal).is_some_and(|e| {
+                matches!(e.status, AdapterStatus::Starting | AdapterStatus::Running)
+            });
+            if active_entry
                 || self.bus.grants().has_any_grants(&derived_principal)
                 || self.bus.grants().is_principal_registered(&derived_principal)
             {
@@ -792,34 +819,41 @@ impl Supervisor {
             guard.insert(
                 derived_principal.clone(),
                 SupervisedEntry {
+                    generation: launch_gen,
                     manifest: child_manifest.clone(),
                     effective_sandbox: effective.sandbox.clone(),
                     status: AdapterStatus::Running,
                     shutdown_tx,
                 },
             );
+
+            self.bus.grants().register_principal(
+                derived_principal.clone(),
+                effective_kind,
+                effective_sub_class,
+            );
+            if let Err(err) = self.bus.grants().install_delegated_grants(
+                parent_principal,
+                &derived_principal,
+                &effective,
+            ) {
+                guard.remove(&derived_principal);
+                let _ = self
+                    .bus
+                    .grants()
+                    .revoke_all_for_principal(&derived_principal, &PrincipalId::root());
+                self.bus.grants().unregister_principal(&derived_principal);
+                return Err(err);
+            }
         }
 
-        // Only AFTER launch reservation succeeded, register principal and install delegated grants.
-        self.bus.grants().register_principal(
-            derived_principal.clone(),
-            effective_kind,
-            effective_sub_class,
-        );
-        if let Err(err) = self.bus.grants().install_delegated_grants(
-            parent_principal,
-            &derived_principal,
-            &effective,
-        ) {
-            self.entries.write().remove(&derived_principal);
-            let _ = self
-                .bus
-                .grants()
-                .revoke_all_for_principal(&derived_principal, &PrincipalId::root());
-            return Err(err);
-        }
-
-        self.spawn_task(child, child_manifest, effective.sandbox, shutdown_rx)
+        self.spawn_task(
+            child,
+            child_manifest,
+            effective.sandbox,
+            shutdown_rx,
+            launch_gen,
+        )
     }
 
     fn spawn_task(
@@ -828,6 +862,7 @@ impl Supervisor {
         manifest: AdapterManifest,
         effective_sandbox: Vec<SandboxCapability>,
         shutdown_rx: watch::Receiver<bool>,
+        launch_gen: u64,
     ) -> Result<AdapterHandle, CoreError> {
         let principal = manifest.principal.clone();
         let effective_subscriber_class = manifest.subscriber_class;
@@ -846,23 +881,25 @@ impl Supervisor {
             let result = adapter.run(ctx, shutdown_rx).await;
             if let Some(sup) = sup_weak.upgrade() {
                 let mut guard = sup.entries.write();
+                // M9: Guard cleanup by launch generation ID so a stale stopped task can NEVER
+                // revoke a restarted adapter's grants or clobber its status!
                 if let Some(entry) = guard.get_mut(&task_principal) {
-                    entry.status = match result {
-                        Ok(()) => AdapterStatus::Stopped,
-                        Err(err) => AdapterStatus::Failed {
-                            message: err.to_string(),
-                        },
-                    };
-                }
-                drop(guard);
-
-                // M9: Clean up grants and bump epoch when adapter exits.
-                let _ = sup
-                    .bus
-                    .grants()
-                    .revoke_all_for_principal(&task_principal, &PrincipalId::root());
-                if is_policy {
-                    sup.bus.grants().unregister_policy_principal(&task_principal);
+                    if entry.generation == launch_gen {
+                        entry.status = match result {
+                            Ok(()) => AdapterStatus::Stopped,
+                            Err(err) => AdapterStatus::Failed {
+                                message: err.to_string(),
+                            },
+                        };
+                        let _ = sup
+                            .bus
+                            .grants()
+                            .revoke_all_for_principal(&task_principal, &PrincipalId::root());
+                        if is_policy {
+                            sup.bus.grants().unregister_policy_principal(&task_principal);
+                        }
+                        sup.bus.grants().unregister_principal(&task_principal);
+                    }
                 }
             }
         });
@@ -880,13 +917,14 @@ impl Supervisor {
     /// If the removed adapter was the last active policy adapter, the core
     /// immediately transitions to fail-closed mode on `Ask` and unknowns.
     pub fn stop_adapter(&self, principal: &PrincipalId) -> bool {
-        let entry = self.entries.write().remove(principal);
-        let Some(entry) = entry else {
+        let mut guard = self.entries.write();
+        let Some(entry) = guard.remove(principal) else {
             return false;
         };
         let _ = entry.shutdown_tx.send(true);
 
-        // M9: Revoke/remove all grants for the stopped adapter (cascading to children) and bump epoch.
+        // M9: Revoke/remove all grants for the stopped adapter (cascading to children),
+        // bump epoch, and unregister principal so the name can be cleanly reused.
         let _ = self
             .bus
             .grants()
@@ -895,12 +933,14 @@ impl Supervisor {
         if entry.manifest.is_policy_adapter {
             self.bus.grants().unregister_policy_principal(principal);
         }
+        self.bus.grants().unregister_principal(principal);
         true
     }
 
     /// Stops all supervised adapters and cleans up their grants.
     pub fn shutdown_all(&self) {
-        let drained: Vec<(PrincipalId, SupervisedEntry)> = self.entries.write().drain().collect();
+        let mut guard = self.entries.write();
+        let drained: Vec<(PrincipalId, SupervisedEntry)> = guard.drain().collect();
         for (principal, entry) in drained {
             let _ = entry.shutdown_tx.send(true);
             let _ = self
@@ -910,6 +950,7 @@ impl Supervisor {
             if entry.manifest.is_policy_adapter {
                 self.bus.grants().unregister_policy_principal(&principal);
             }
+            self.bus.grants().unregister_principal(&principal);
         }
     }
 

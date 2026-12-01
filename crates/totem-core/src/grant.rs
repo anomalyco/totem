@@ -625,7 +625,7 @@ impl GrantConstraints {
 }
 
 /// Core Grant primitive authorizing or restricting a principal's bus actions.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct Grant {
     pub id: Uuid,
     pub principal: PrincipalId,
@@ -641,10 +641,11 @@ pub struct Grant {
     /// after `created_at` (even for `SafetyClass::Standard` schemas), downgrading
     /// hardware replacements to `Ask` (H3).
     ///
-    /// Defaults to `false` for [`GrantTarget::ExactPath`] and when omitted in JSON;
-    /// for `SafetyClass::Critical` schemas, newly mounted Things ALWAYS downgrade
+    /// Defaults identically in [`Grant::new`] and JSON deserialization: `false` for
+    /// [`GrantTarget::ExactPath`] and `true` for [`GrantTarget::PathGlob`] / [`GrantTarget::Thing`].
+    /// For `SafetyClass::Critical` schemas, newly mounted Things ALWAYS downgrade
     /// to `Ask` under non-pinned grants regardless of `follow_new`.
-    #[serde(default)]
+    #[schema(required = false)]
     pub follow_new: bool,
     pub issued_by: PrincipalId,
     /// Optional parent grant ID for delegated child grants (enables cascading revocation, H1).
@@ -652,7 +653,56 @@ pub struct Grant {
     pub parent_grant_id: Option<Uuid>,
 }
 
+impl<'de> Deserialize<'de> for Grant {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct GrantRaw {
+            id: Uuid,
+            principal: PrincipalId,
+            action: BusAction,
+            target: GrantTarget,
+            schema: SchemaPattern,
+            effect: GrantEffect,
+            #[serde(default)]
+            constraints: GrantConstraints,
+            created_at: DateTime<Utc>,
+            #[serde(default)]
+            follow_new: Option<bool>,
+            issued_by: PrincipalId,
+            #[serde(default)]
+            parent_grant_id: Option<Uuid>,
+        }
+
+        let raw = GrantRaw::deserialize(deserializer)?;
+        let follow_new = raw
+            .follow_new
+            .unwrap_or_else(|| Grant::default_follow_new(&raw.target));
+        Ok(Self {
+            id: raw.id,
+            principal: raw.principal,
+            action: raw.action,
+            target: raw.target,
+            schema: raw.schema,
+            effect: raw.effect,
+            constraints: raw.constraints,
+            created_at: raw.created_at,
+            follow_new,
+            issued_by: raw.issued_by,
+            parent_grant_id: raw.parent_grant_id,
+        })
+    }
+}
+
 impl Grant {
+    /// Canonical default value for `follow_new` shared by [`Grant::new`] and JSON serde:
+    /// `false` for [`GrantTarget::ExactPath`] (H3) and `true` for `PathGlob` / `Thing`.
+    pub fn default_follow_new(target: &GrantTarget) -> bool {
+        !matches!(target, GrantTarget::ExactPath(_))
+    }
+
     /// Creates a new Grant stamped with the current monotonic UTC timestamp.
     ///
     /// Defaults `follow_new = false` for [`GrantTarget::ExactPath`] (H3) so hardware
@@ -665,7 +715,7 @@ impl Grant {
         effect: GrantEffect,
         issued_by: PrincipalId,
     ) -> Self {
-        let follow_new = !matches!(target, GrantTarget::ExactPath(_));
+        let follow_new = Self::default_follow_new(&target);
         Self {
             id: Uuid::now_v7(),
             principal,
@@ -886,6 +936,8 @@ struct GrantTableState {
     derived_grants: HashMap<Uuid, Vec<Uuid>>,
     /// Maps parent principal -> child principals for cascading Deny propagation (H1).
     child_principals: HashMap<PrincipalId, Vec<PrincipalId>>,
+    /// Maps child principal -> parent principal for runtime full-ancestry evaluation (H1).
+    parent_of: HashMap<PrincipalId, PrincipalId>,
 }
 
 /// Fail-closed in-memory Grant enforcement table.
@@ -940,6 +992,7 @@ impl GrantTable {
                 principal_epochs: HashMap::new(),
                 derived_grants: HashMap::new(),
                 child_principals: HashMap::new(),
+                parent_of: HashMap::new(),
             }),
             global_epoch: AtomicU64::new(1),
             token_secret,
@@ -1007,6 +1060,31 @@ impl GrantTable {
     /// Returns `true` if `principal` is explicitly registered in the table.
     pub fn is_principal_registered(&self, principal: &PrincipalId) -> bool {
         self.state.read().principals.contains_key(principal)
+    }
+
+    /// Removes a stopped non-root adapter's registration and parent/child links so the name
+    /// can be cleanly reused, while preserving `principal_epochs` so old tokens stay invalid.
+    pub(crate) fn unregister_principal(&self, principal: &PrincipalId) {
+        if principal.is_root() {
+            return;
+        }
+        let mut guard = self.state.write();
+        guard.principals.remove(principal);
+        if let Some(parent) = guard.parent_of.remove(principal) {
+            if let Some(siblings) = guard.child_principals.get_mut(&parent) {
+                siblings.retain(|c| c != principal);
+            }
+        }
+    }
+
+    /// Clears any stale parent link when starting a top-level root adapter.
+    pub(crate) fn clear_parent_link(&self, principal: &PrincipalId) {
+        let mut guard = self.state.write();
+        if let Some(parent) = guard.parent_of.remove(principal) {
+            if let Some(siblings) = guard.child_principals.get_mut(&parent) {
+                siblings.retain(|c| c != principal);
+            }
+        }
     }
 
     /// Returns `true` if `principal` currently holds any grants (including expired/Deny).
@@ -1123,10 +1201,17 @@ impl GrantTable {
             }
         }
 
+        if parent == child {
+            return Err(CoreError::Denied(format!(
+                "principal '{child}' cannot be its own parent"
+            )));
+        }
+
         let child_list = guard.child_principals.entry(parent.clone()).or_default();
         if !child_list.contains(child) {
             child_list.push(child.clone());
         }
+        guard.parent_of.insert(child.clone(), parent.clone());
 
         for grant in &effective.bus_grants {
             if let Some(pid) = grant.parent_grant_id {
@@ -1378,12 +1463,141 @@ impl GrantTable {
         self.evaluate_with_limits(req).0
     }
 
-    /// Evaluates a grant check and also returns every `(grant_id, RateLimit)` from all
-    /// matching grants so the bus enforces all overlapping rate buckets atomically (M1).
+    /// Evaluates a grant check across the principal AND its full parent/ancestor chain (H1),
+    /// returning every `(owner_principal, grant_id, RateLimit)` from all matching grants across
+    /// child and ancestors so the bus enforces all overlapping rate buckets atomically (M1, H1).
     pub(crate) fn evaluate_with_limits(
         &self,
         req: &GrantCheck<'_>,
-    ) -> (GrantDecision, Vec<(Uuid, RateLimit)>) {
+    ) -> (GrantDecision, Vec<(PrincipalId, Uuid, RateLimit)>) {
+        let guard = self.state.read();
+
+        let (mut combined_decision, mut combined_limits) = Self::evaluate_single(&guard, req);
+        if matches!(combined_decision, GrantDecision::Deny(_)) {
+            return (combined_decision, Vec::new());
+        }
+
+        // H1: Walk the full ancestry chain (parent -> grandparent -> ...) on the exact same
+        // GrantCheck, combining with strictest effect (Deny > Ask > Allow) and combined
+        // constraints + rate limits across child AND every ancestor.
+        let mut visited: HashSet<PrincipalId> = HashSet::new();
+        visited.insert(req.principal.clone());
+        let mut current = req.principal.clone();
+
+        while let Some(ancestor) = guard.parent_of.get(&current).cloned() {
+            if !visited.insert(ancestor.clone()) {
+                return (
+                    GrantDecision::Deny(DenyReason::NoMatchingGrant),
+                    Vec::new(),
+                );
+            }
+            let ancestor_class = guard
+                .principals
+                .get(&ancestor)
+                .map(|m| m.subscriber_class)
+                .unwrap_or(SubscriberClass::Standard);
+            let effective_class = match (req.subscriber_class, ancestor_class) {
+                (SubscriberClass::Storage, _) | (_, SubscriberClass::Storage) => {
+                    SubscriberClass::Storage
+                }
+                (SubscriberClass::Agent, _) | (_, SubscriberClass::Agent) => {
+                    SubscriberClass::Agent
+                }
+                _ => SubscriberClass::Standard,
+            };
+            let ancestor_req = GrantCheck {
+                principal: &ancestor,
+                subscriber_class: effective_class,
+                action: req.action,
+                thing_id: req.thing_id,
+                path: req.path,
+                schema: req.schema,
+                schema_ephemeral: req.schema_ephemeral,
+                schema_safety: req.schema_safety,
+                thing_mounted_at: req.thing_mounted_at,
+                provenance: req.provenance,
+                hop_count: req.hop_count,
+                now: req.now,
+            };
+
+            let (anc_decision, anc_limits) = Self::evaluate_single(&guard, &ancestor_req);
+            match anc_decision {
+                GrantDecision::Deny(reason) => {
+                    return (GrantDecision::Deny(reason), Vec::new());
+                }
+                GrantDecision::Ask {
+                    grant_id: anc_gid,
+                    reason: anc_reason,
+                    constraints: anc_constraints,
+                } => {
+                    combined_limits.extend(anc_limits);
+                    combined_decision = match combined_decision {
+                        GrantDecision::Allow { constraints, .. } => GrantDecision::Ask {
+                            grant_id: anc_gid,
+                            reason: anc_reason,
+                            constraints: constraints.intersect(&anc_constraints),
+                        },
+                        GrantDecision::Ask {
+                            grant_id,
+                            reason,
+                            constraints,
+                        } => {
+                            let (best_gid, best_reason) = if reason == AskReason::ExplicitAsk {
+                                (grant_id, reason)
+                            } else if anc_reason == AskReason::ExplicitAsk {
+                                (anc_gid, anc_reason)
+                            } else {
+                                (grant_id, reason)
+                            };
+                            GrantDecision::Ask {
+                                grant_id: best_gid,
+                                reason: best_reason,
+                                constraints: constraints.intersect(&anc_constraints),
+                            }
+                        }
+                        GrantDecision::Deny(r) => GrantDecision::Deny(r),
+                    };
+                }
+                GrantDecision::Allow {
+                    constraints: anc_constraints,
+                    ..
+                } => {
+                    combined_limits.extend(anc_limits);
+                    combined_decision = match combined_decision {
+                        GrantDecision::Allow {
+                            grant_id,
+                            constraints,
+                        } => GrantDecision::Allow {
+                            grant_id,
+                            constraints: constraints.intersect(&anc_constraints),
+                        },
+                        GrantDecision::Ask {
+                            grant_id,
+                            reason,
+                            constraints,
+                        } => GrantDecision::Ask {
+                            grant_id,
+                            reason,
+                            constraints: constraints.intersect(&anc_constraints),
+                        },
+                        GrantDecision::Deny(r) => GrantDecision::Deny(r),
+                    };
+                }
+            }
+            current = ancestor;
+        }
+
+        // Deduplicate rate-limit buckets by (owner_principal, grant_id).
+        let mut seen_buckets: HashSet<(PrincipalId, Uuid)> = HashSet::new();
+        combined_limits.retain(|(owner, gid, _)| seen_buckets.insert((owner.clone(), *gid)));
+
+        (combined_decision, combined_limits)
+    }
+
+    fn evaluate_single(
+        guard: &GrantTableState,
+        req: &GrantCheck<'_>,
+    ) -> (GrantDecision, Vec<(PrincipalId, Uuid, RateLimit)>) {
         // 1. Hard invariant (Invariant 11): ephemeral schemas can NEVER reach Storage or Agent.
         if req.action == BusAction::Receive
             && req.schema_ephemeral
@@ -1394,8 +1608,6 @@ impl GrantTable {
         {
             return (GrantDecision::Deny(DenyReason::EphemeralRestricted), Vec::new());
         }
-
-        let guard = self.state.read();
 
         let matching: Vec<&Grant> = guard
             .grants
@@ -1441,7 +1653,7 @@ impl GrantTable {
                 }
             }
             if let Some(rl) = g.constraints.max_rate {
-                rate_limits.push((g.id, rl));
+                rate_limits.push((g.principal.clone(), g.id, rl));
             }
         }
 
@@ -1470,13 +1682,16 @@ impl GrantTable {
             .expect("matching is non-empty");
 
         // 5. Newly mounted Thing protection for non-pinned grants (C1, H3):
-        // Unknown mount time (`None`) is treated fail-safely as newly mounted!
+        // Unknown mount time (`None`) is treated fail-safely as newly mounted.
+        // `BusAction::Spawn` targets a child adapter namespace prefix rather than a mounted
+        // hardware Thing, so an explicit Allow on ExactPath does not downgrade to Ask.
         let is_newly_mounted = match req.thing_mounted_at {
             Some(mounted_at) => mounted_at > winner.created_at,
             None => true,
         };
 
-        let downgraded_to_ask = winner.effect == GrantEffect::Allow
+        let downgraded_to_ask = req.action != BusAction::Spawn
+            && winner.effect == GrantEffect::Allow
             && !winner.target.is_thing_pinned()
             && is_newly_mounted
             && (req.schema_safety == SafetyClass::Critical || !winner.follow_new);
@@ -1593,6 +1808,11 @@ impl GrantTable {
                     earliest_created_at = pg.created_at;
                 }
                 combined_follow_new = combined_follow_new && pg.follow_new;
+                // H1(c) defense-in-depth: an ExactPath child under an ID-pinned parent
+                // must never follow hardware replacements.
+                if matches!(cg.target, GrantTarget::ExactPath(_)) && pg.target.is_thing_pinned() {
+                    combined_follow_new = false;
+                }
             }
 
             let mut effect = match (winning_parent.effect, cg.effect) {

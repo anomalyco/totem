@@ -16,6 +16,8 @@ use crate::grant::{GrantTarget, PrincipalId};
 use crate::schema::{SchemaPattern, SubscriberClass};
 
 const MAX_IDEMPOTENCY_KEYS: usize = 4096;
+/// Maximum number of EventIds retained in the replay-deduplication ring buffer (N2).
+pub const MAX_DELIVERED_IDS: usize = 4096;
 
 /// Unique identifier for an active Route subscription.
 #[derive(
@@ -216,10 +218,28 @@ struct QueueState {
     /// Emitter-scoped idempotency keys recorded ONLY after successful enqueue (H4).
     seen_order: VecDeque<(PrincipalId, String)>,
     seen_set: HashSet<(PrincipalId, String)>,
-    /// Tracks recently delivered EventIds to deduplicate retained replay against live push.
+    /// Bounded ring buffer of recently delivered EventIds used ONLY during retained replay (N2).
+    delivered_order: VecDeque<EventId>,
     delivered_ids: HashSet<EventId>,
+    track_replay_dedup: bool,
+    lagged: bool,
     dropped_count: u64,
     closed: bool,
+}
+
+impl QueueState {
+    fn record_delivered_id(&mut self, id: EventId) {
+        if !self.track_replay_dedup || self.delivered_ids.contains(&id) {
+            return;
+        }
+        if self.delivered_order.len() >= MAX_DELIVERED_IDS {
+            if let Some(oldest) = self.delivered_order.pop_front() {
+                self.delivered_ids.remove(&oldest);
+            }
+        }
+        self.delivered_order.push_back(id);
+        self.delivered_ids.insert(id);
+    }
 }
 
 /// In-memory per-route delivery queue supporting both `Latest` and `Reliable` classes.
@@ -231,7 +251,15 @@ pub(crate) struct RouteQueue {
 }
 
 impl RouteQueue {
+    #[cfg(test)]
     pub(crate) fn new(delivery: DeliveryClass) -> Arc<Self> {
+        Self::with_replay_tracking(delivery, true)
+    }
+
+    pub(crate) fn with_replay_tracking(
+        delivery: DeliveryClass,
+        track_replay_dedup: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             delivery,
             state: RwLock::new(QueueState {
@@ -239,7 +267,10 @@ impl RouteQueue {
                 unacked: HashMap::new(),
                 seen_order: VecDeque::new(),
                 seen_set: HashSet::new(),
+                delivered_order: VecDeque::new(),
                 delivered_ids: HashSet::new(),
+                track_replay_dedup,
+                lagged: false,
                 dropped_count: 0,
                 closed: false,
             }),
@@ -249,12 +280,20 @@ impl RouteQueue {
 
     /// Non-blocking enqueue called by `EventBus`. Never stalls the bus.
     ///
+    /// Delegates to [`Self::try_enqueue`].
+    pub(crate) fn push(&self, event: Event) -> PushOutcome {
+        self.try_enqueue(event)
+    }
+
+    /// Attempts a non-blocking enqueue into this route queue.
+    ///
     /// For `DeliveryClass::Reliable`:
     /// 1. Checks emitter-scoped idempotency deduplication.
     /// 2. Checks queue capacity BEFORE recording any idempotency key (H4).
     /// 3. Records the emitter-scoped idempotency key ONLY after successful enqueue.
-    /// 4. Returns `PushOutcome::QueueFull` under backpressure so callers can retry without data loss.
-    pub(crate) fn push(&self, event: Event) -> PushOutcome {
+    /// 4. Returns `PushOutcome::QueueFull` and marks this route lagged under backpressure
+    ///    without affecting other routes or emitters (N1).
+    pub(crate) fn try_enqueue(&self, event: Event) -> PushOutcome {
         let mut guard = self.state.write();
         if guard.closed {
             return PushOutcome::Closed;
@@ -265,8 +304,9 @@ impl RouteQueue {
                 while guard.items.len() >= cap {
                     guard.items.pop_front();
                     guard.dropped_count = guard.dropped_count.saturating_add(1);
+                    guard.lagged = true;
                 }
-                guard.delivered_ids.insert(event.id);
+                guard.record_delivered_id(event.id);
                 guard.items.push_back(event);
                 drop(guard);
                 self.notify.notify_one();
@@ -288,11 +328,12 @@ impl RouteQueue {
                 let cap = capacity.max(1);
                 if guard.items.len() >= cap {
                     guard.dropped_count = guard.dropped_count.saturating_add(1);
+                    guard.lagged = true;
                     return PushOutcome::QueueFull;
                 }
 
-                // Enqueue succeeded -> now record emitter-scoped idempotency key.
-                guard.delivered_ids.insert(event.id);
+                // Enqueue succeeded -> now record bounded replay-dedup ID and idempotency key.
+                guard.record_delivered_id(event.id);
                 guard.items.push_back(event);
                 if let Some(scoped) = scoped_key {
                     if guard.seen_order.len() >= MAX_IDEMPOTENCY_KEYS {
@@ -321,7 +362,17 @@ impl RouteQueue {
             return PushOutcome::Deduplicated;
         }
         drop(guard);
-        self.push(event)
+        self.try_enqueue(event)
+    }
+
+    /// Closes the retained-replay deduplication window and frees all `delivered_ids` memory (N2).
+    pub(crate) fn finish_retained_replay(&self) {
+        let mut guard = self.state.write();
+        guard.track_replay_dedup = false;
+        guard.delivered_order.clear();
+        guard.delivered_order.shrink_to_fit();
+        guard.delivered_ids.clear();
+        guard.delivered_ids.shrink_to_fit();
     }
 
     /// Awaits the next delivery or returns `None` when closed and drained.
@@ -404,6 +455,18 @@ impl RouteQueue {
         self.state.read().dropped_count
     }
 
+    pub(crate) fn is_lagged(&self) -> bool {
+        self.state.read().lagged
+    }
+
+    pub(crate) fn clear_lagged(&self) {
+        self.state.write().lagged = false;
+    }
+
+    pub(crate) fn delivered_dedup_len(&self) -> usize {
+        self.state.read().delivered_ids.len()
+    }
+
     pub(crate) fn unacked_count(&self) -> usize {
         self.state.read().unacked.len()
     }
@@ -411,5 +474,98 @@ impl RouteQueue {
     pub(crate) fn close(&self) {
         self.state.write().closed = true;
         self.notify.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::event::Origin;
+    use crate::path::{Path, ThingId};
+    use crate::schema::SchemaName;
+
+    fn sample_event(emitter: &PrincipalId, n: usize, key: Option<&str>) -> Event {
+        let mut ev = Event::fact(
+            ThingId::mint(),
+            Path::new("/zone/item").unwrap(),
+            SchemaName::parse("ledger.entry@1").unwrap(),
+            json!({ "n": n }),
+            emitter.clone(),
+            Origin::Adapter,
+        );
+        if let Some(k) = key {
+            ev = ev.with_idempotency_key(k);
+        }
+        ev
+    }
+
+    #[test]
+    fn reliable_queue_try_enqueue_checks_capacity_before_idempotency_key() {
+        let q = RouteQueue::new(DeliveryClass::Reliable { capacity: 1 });
+        let emitter_a = PrincipalId::new("/adapters/a").unwrap();
+        let emitter_b = PrincipalId::new("/adapters/b").unwrap();
+
+        assert_eq!(
+            q.try_enqueue(sample_event(&emitter_a, 1, Some("k1"))),
+            PushOutcome::Enqueued
+        );
+        assert!(!q.is_lagged());
+
+        // Queue is full -> returns QueueFull, marks lagged, does NOT record "k2"!
+        assert_eq!(
+            q.try_enqueue(sample_event(&emitter_a, 2, Some("k2"))),
+            PushOutcome::QueueFull
+        );
+        assert!(q.is_lagged());
+        assert_eq!(q.dropped_count(), 1);
+
+        // Drain first event and ack.
+        let d1 = q.try_pop().unwrap();
+        assert_eq!(d1.event.payload["n"], 1);
+        d1.ack.unwrap().ack();
+
+        // Retry event 2 with the SAME key "k2" -> MUST enqueue (not deduplicated)!
+        assert_eq!(
+            q.try_enqueue(sample_event(&emitter_a, 2, Some("k2"))),
+            PushOutcome::Enqueued
+        );
+        let d2 = q.try_pop().unwrap();
+        assert_eq!(d2.event.payload["n"], 2);
+        d2.ack.unwrap().ack();
+
+        // Duplicate "k2" from emitter_a IS deduplicated, while emitter_b's "k1" is independent.
+        assert_eq!(
+            q.try_enqueue(sample_event(&emitter_a, 2, Some("k2"))),
+            PushOutcome::Deduplicated
+        );
+        assert_eq!(
+            q.try_enqueue(sample_event(&emitter_b, 9, Some("k1"))),
+            PushOutcome::Enqueued
+        );
+    }
+
+    #[test]
+    fn n2_route_queue_delivered_ids_stays_bounded_under_50k_events() {
+        let emitter = PrincipalId::new("/adapters/stream").unwrap();
+
+        // Even while replay tracking is active, ring buffer strictly caps at MAX_DELIVERED_IDS.
+        let q_replay = RouteQueue::with_replay_tracking(DeliveryClass::Latest { capacity: 16 }, true);
+        for i in 0..50_000 {
+            let _ = q_replay.try_enqueue(sample_event(&emitter, i, None));
+        }
+        assert!(
+            q_replay.delivered_dedup_len() <= MAX_DELIVERED_IDS,
+            "delivered_ids exceeded cap: {}",
+            q_replay.delivered_dedup_len()
+        );
+        assert_eq!(q_replay.delivered_dedup_len(), MAX_DELIVERED_IDS);
+
+        // Closing the retained-replay window frees all replay dedup memory to 0.
+        q_replay.finish_retained_replay();
+        assert_eq!(q_replay.delivered_dedup_len(), 0);
+        let _ = q_replay.try_enqueue(sample_event(&emitter, 50_001, None));
+        assert_eq!(q_replay.delivered_dedup_len(), 0);
     }
 }

@@ -39,5 +39,7 @@ pub use grant::{
     PrincipalKind, RateLimit, SandboxCapability, SecretMode, StreamCapabilityToken,
 };
 pub use path::{monotonic_utc_now, Path, PathGlob, PathTree, ReplacementResult, ThingId, ThingRecord};
-pub use route::{AckHandle, Delivery, DeliveryClass, Route, RouteFilter, RouteId, RouteRole};
+pub use route::{
+    AckHandle, Delivery, DeliveryClass, Route, RouteFilter, RouteId, RouteRole, MAX_DELIVERED_IDS,
+};
 pub use schema::{SafetyClass, Schema, SchemaName, SchemaPattern, SchemaRegistry, SubscriberClass};

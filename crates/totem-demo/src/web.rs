@@ -529,6 +529,12 @@ async fn run_prompt_injection(state: &DemoWebState) -> (StatusCode, Json<Scenari
 }
 
 async fn run_human_ask(state: &DemoWebState) -> (StatusCode, Json<ScenarioResponse>) {
+    // C4: Human root explicitly clears any sticky session taint on Jarvis (e.g. from the
+    // preceding prompt-injection scenario) before starting a fresh human-initiated Ask flow.
+    let _ = state
+        .bus
+        .clear_session_taint(&PrincipalId::root(), &principal("/agents/jarvis"));
+
     // Ensure front door starts locked so approving unlocks it visibly.
     if !state.smart_home.is_front_door_locked() {
         let relock = Event::request(
