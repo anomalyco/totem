@@ -4,6 +4,7 @@ members = [
     "crates/totem-core",
     "crates/totem-protocol",
     "crates/totem-server",
+    "crates/totem-registry",
     "crates/totem-adapter-homekit",
     "crates/totem-adapter-recorder",
     "crates/totem-adapter-flow",
