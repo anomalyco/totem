@@ -103,12 +103,17 @@ six failure modes that the definitions above must close. These are now part of t
 
 1. **Stable ids.** Every path is backed by a stable id. Paths are names for people and agents;
    ids are what events, routes, grants and history point at, so a rename or a move breaks
-   nothing. (Decided with Ryan.)
+   nothing. Replacing hardware mints a new id unless the user explicitly migrates the old one,
+   so a new device never inherits an old device's grants. Ids are UUIDv7 or ULID: 128-bit
+   and time-sortable. (Decided with Ryan.)
 2. **Last values: retained schemas in bus memory** (invariant 5). Full history and any
    persistent cache stay removable adapters.
 3. **Grant enforcement and a small fail-closed grant cache live in the core; policy lives in an adapter.** The bus must check every
    event, so the check is core and fast. Who gets which grants (rules, asking the user,
-   agent approval) is decided by a policy adapter that writes grants.
+   agent approval) is decided by a policy adapter that writes grants. If the policy adapter
+   crashes or is removed, the core keeps enforcing the last compiled grant table and fails
+   closed on `ask` and unknowns. The policy adapter can never raise its own grants; only the
+   root human principal can.
 4. **Request/response uses events.** A request is an event with a correlation id and the
    answer is an event caused by it. No separate call primitive; timeouts are a property of
    the request.
@@ -117,11 +122,9 @@ six failure modes that the definitions above must close. These are now part of t
 
 ## Open questions
 
-1. How are ids minted across federated Totems without collisions? (Probably random
-   128-bit ids, but needs checking against the federation research.)
-2. What is the smallest grant pattern language that is still enough? (Path globs plus schema
+1. What is the smallest grant pattern language that is still enough? (Path globs plus schema
    names is the starting point.)
-3. Where do adapter credentials live? Options: an encrypted vault sealed per adapter, or a
+2. Where do adapter credentials live? Options: an encrypted vault sealed per adapter, or a
    supervisor egress proxy that injects short-lived scoped tokens so the adapter never sees
    the raw secret. The second protects against a compromised adapter update; it costs a
    proxy in every cloud call.

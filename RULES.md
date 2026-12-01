@@ -23,17 +23,22 @@ Walk these questions in order and stop at the first "yes".
 
 1. **Adapter first.** Built-in adapters use exactly the same public adapter API as third-party
    ones. No private hooks, no "internal" shortcuts.
-2. **Removable.** Any adapter, including the ones installed by default, can be removed
-   without breaking the core or other unrelated adapters.
+2. **Removable, but never locked out.** Any adapter, including the ones installed by default,
+   can be removed without breaking the core or unrelated adapters. Removing the policy
+   adapter makes the core fail closed, not open. Removing every network and UI adapter still
+   leaves a local recovery path to reconfigure the system.
 3. **Act through requests.** To change something, emit a request event; the owner answers
    with a confirmation event. Nothing writes another adapter's state directly.
-4. **Everything is observable.** If a feature does something, it emits an event saying so.
+4. **Everything is observable, except what must not be kept.** If a feature does something, it
+   emits an event saying so. Secrets, PINs and private events use an `ephemeral` schema, which
+   storage and LLM adapters never receive, even when subscribed to everything.
 5. **Push or pull is hidden.** Flows and other adapters can never tell whether data was
    pushed or polled.
 6. **The core stores nothing.** Persistence, history and caches are adapters.
-7. **Permissions are grants.** An adapter declares the grants it needs in its manifest; users
-   and agents get grants too. No feature bypasses the grant check.
-8. **One schema, every surface.** The HTTP API, MCP, CLI and SDKs are generated from schemas.
+7. **Permissions are grants, on and off the bus.** An adapter's manifest declares its bus
+   grants (paths, schemas) and its sandbox capabilities (network egress, USB, radios, mDNS,
+   storage). Child adapters get at most a subset of their parent's grants. Users and agents
+   get grants too. No feature bypasses the grant check.
    No hand-written endpoint that only one client can use.
 9. **No device words in the core.** "Light", "car", "thermostat" belong in schemas and
    adapters, never in core source.
@@ -56,4 +61,7 @@ When code starts, these rules become checks, not just docs:
 - Built-in adapters compile against the public adapter API only.
 - A lint fails if device words (from a maintained list) appear in core source.
 - Every API, MCP and CLI surface is generated; CI fails if the generated code is stale.
-- Every adapter ships a manifest with its schemas and grants; CI rejects one without it.
+- Every adapter ships a manifest with its schemas, grants and sandbox capabilities; CI rejects
+  one without it.
+- A capability-diff gate flags any adapter update that asks for wider grants than its previous
+  version, so reviewers only look at what changed.
