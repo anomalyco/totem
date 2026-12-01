@@ -22,6 +22,15 @@ pub const MIN_DEBOUNCE_WINDOW_MS: u64 = 1;
 /// Maximum allowed debounce window in milliseconds (1 hour).
 pub const MAX_DEBOUNCE_WINDOW_MS: u64 = 3_600_000;
 
+/// Minimum allowed hold duration in milliseconds.
+pub const MIN_HOLD_DURATION_MS: u64 = 1;
+
+/// Maximum allowed hold duration in milliseconds (24 hours).
+pub const MAX_HOLD_DURATION_MS: u64 = 86_400_000;
+
+/// Maximum absolute fixed timezone offset in minutes (±14 hours).
+pub const MAX_TZ_OFFSET_MINUTES: i32 = 840;
+
 /// Minimum allowed request deadline in milliseconds.
 pub const MIN_FLOW_REQUEST_DEADLINE_MS: u64 = 1;
 
@@ -138,6 +147,19 @@ pub enum EventKindMatch {
     Rejection,
 }
 
+/// Timezone interpretation for [`FilterPredicate::TimeOfDay`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TimeZoneSpec {
+    /// Interpret time-of-day in UTC.
+    #[default]
+    Utc,
+    /// Interpret time-of-day using the host's local timezone.
+    Local,
+    /// Interpret time-of-day using a fixed offset from UTC in minutes (e.g. `-300` for UTC-5).
+    FixedOffset { offset_minutes: i32 },
+}
+
 /// Data-driven predicate evaluated purely over an incoming `Event`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -168,12 +190,92 @@ pub enum FilterPredicate {
     OriginIs { origin: Origin },
     /// Incoming event kind matches `kind`.
     EventKindIs { kind: EventKindMatch },
+    /// Event timestamp matches a time-of-day schedule (`hour:minute`, optional exclusive
+    /// end boundary `end_hour:end_minute` supporting overnight wrap, optional timezone,
+    /// and optional payload RFC 3339 timestamp pointer).
+    ///
+    /// When `timestamp_pointer` is omitted, checks `payload.emitted_at` (used by `clock.tick@1`)
+    /// if present as a valid RFC 3339 string, otherwise falls back to `event.timestamp`.
+    TimeOfDay {
+        /// Start (or exact) hour in `0..=23`.
+        hour: u8,
+        /// Start (or exact) minute in `0..=59`.
+        minute: u8,
+        /// Optional exclusive end hour in `0..=23` for a range window.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_hour: Option<u8>,
+        /// Optional exclusive end minute in `0..=59` for a range window.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_minute: Option<u8>,
+        /// Timezone used to interpret wall-clock hour/minute (`Utc`, `Local`, or `FixedOffset`).
+        #[serde(default)]
+        timezone: TimeZoneSpec,
+        /// Optional JSON pointer or dot-path in `event.payload` holding an RFC 3339 timestamp.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timestamp_pointer: Option<String>,
+    },
     /// Logical negation of a nested predicate.
     Not { predicate: Box<FilterPredicate> },
     /// Logical OR across nested predicates.
     Any { predicates: Vec<FilterPredicate> },
     /// Logical AND across nested predicates.
     All { predicates: Vec<FilterPredicate> },
+}
+
+impl FilterPredicate {
+    /// Matches an exact `hour:minute` in UTC (e.g. `22:00` matches `22:00:00..=22:00:59Z`).
+    pub fn at_time_utc(hour: u8, minute: u8) -> Self {
+        Self::TimeOfDay {
+            hour,
+            minute,
+            end_hour: None,
+            end_minute: None,
+            timezone: TimeZoneSpec::Utc,
+            timestamp_pointer: None,
+        }
+    }
+
+    /// Matches an exact `hour:minute` in the host's local timezone.
+    pub fn at_time_local(hour: u8, minute: u8) -> Self {
+        Self::TimeOfDay {
+            hour,
+            minute,
+            end_hour: None,
+            end_minute: None,
+            timezone: TimeZoneSpec::Local,
+            timestamp_pointer: None,
+        }
+    }
+
+    /// Matches an exact `hour:minute` at a fixed UTC offset in minutes (e.g. `-300` for UTC-5).
+    pub fn at_time_offset(hour: u8, minute: u8, offset_minutes: i32) -> Self {
+        Self::TimeOfDay {
+            hour,
+            minute,
+            end_hour: None,
+            end_minute: None,
+            timezone: TimeZoneSpec::FixedOffset { offset_minutes },
+            timestamp_pointer: None,
+        }
+    }
+
+    /// Matches a `[start, end)` wall-clock window (supporting overnight wrap past midnight).
+    pub fn time_window(
+        start_hour: u8,
+        start_minute: u8,
+        end_hour: u8,
+        end_minute: u8,
+        timezone: TimeZoneSpec,
+    ) -> Self {
+        Self::TimeOfDay {
+            hour: start_hour,
+            minute: start_minute,
+            end_hour: Some(end_hour),
+            end_minute: Some(end_minute),
+            timezone,
+            timestamp_pointer: None,
+        }
+    }
 }
 
 /// Transformation operation applied to a single field in [`TransformSpec::Map`].
@@ -253,6 +355,19 @@ pub enum TransformSpec {
         key_pointer: Option<String>,
         #[serde(default)]
         mode: DebounceMode,
+    },
+    /// Emits only after `predicate` remains continuously true for `duration_ms` per key
+    /// (defaulting to `event.thing_id`), cancelling the timer immediately if an event
+    /// arrives where `predicate` evaluates `false`.
+    Hold {
+        predicate: Box<FilterPredicate>,
+        duration_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_pointer: Option<String>,
+        /// When `false` (default), fires once per false->true hold cycle until `predicate`
+        /// transitions back to `false`. When `true`, re-arms on subsequent `true` events.
+        #[serde(default)]
+        retrigger: bool,
     },
     /// Chains multiple transforms sequentially.
     Pipeline { steps: Vec<TransformSpec> },
@@ -348,8 +463,67 @@ impl FlowSpec {
                 }
             }
         }
+        for pred in &self.filter_predicates {
+            validate_predicate(pred, 0)?;
+        }
         validate_transform(&self.transform, 0)?;
         Ok(())
+    }
+}
+
+fn validate_predicate(pred: &FilterPredicate, depth: usize) -> Result<(), String> {
+    if depth > 16 {
+        return Err("filter predicate nesting exceeds maximum depth (16)".to_string());
+    }
+    match pred {
+        FilterPredicate::TimeOfDay {
+            hour,
+            minute,
+            end_hour,
+            end_minute,
+            timezone,
+            ..
+        } => {
+            if *hour > 23 {
+                return Err(format!("time_of_day hour ({hour}) must be in 0..=23"));
+            }
+            if *minute > 59 {
+                return Err(format!("time_of_day minute ({minute}) must be in 0..=59"));
+            }
+            match (end_hour, end_minute) {
+                (Some(eh), Some(em)) => {
+                    if *eh > 23 {
+                        return Err(format!("time_of_day end_hour ({eh}) must be in 0..=23"));
+                    }
+                    if *em > 59 {
+                        return Err(format!("time_of_day end_minute ({em}) must be in 0..=59"));
+                    }
+                }
+                (None, None) => {}
+                _ => {
+                    return Err(
+                        "time_of_day end_hour and end_minute must either both be set or both omitted"
+                            .to_string(),
+                    );
+                }
+            }
+            if let TimeZoneSpec::FixedOffset { offset_minutes } = timezone {
+                if !(-MAX_TZ_OFFSET_MINUTES..=MAX_TZ_OFFSET_MINUTES).contains(offset_minutes) {
+                    return Err(format!(
+                        "time_of_day timezone offset_minutes ({offset_minutes}) must be within [-{MAX_TZ_OFFSET_MINUTES}, {MAX_TZ_OFFSET_MINUTES}]"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        FilterPredicate::Not { predicate } => validate_predicate(predicate, depth + 1),
+        FilterPredicate::Any { predicates } | FilterPredicate::All { predicates } => {
+            for p in predicates {
+                validate_predicate(p, depth + 1)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -364,6 +538,18 @@ fn validate_transform(spec: &TransformSpec, depth: usize) -> Result<(), String> 
             Err(format!(
                 "debounce window_ms ({window_ms}) must be within [{MIN_DEBOUNCE_WINDOW_MS}, {MAX_DEBOUNCE_WINDOW_MS}]"
             ))
+        }
+        TransformSpec::Hold {
+            predicate,
+            duration_ms,
+            ..
+        } => {
+            if *duration_ms < MIN_HOLD_DURATION_MS || *duration_ms > MAX_HOLD_DURATION_MS {
+                return Err(format!(
+                    "hold duration_ms ({duration_ms}) must be within [{MIN_HOLD_DURATION_MS}, {MAX_HOLD_DURATION_MS}]"
+                ));
+            }
+            validate_predicate(predicate, 0)
         }
         TransformSpec::Pipeline { steps } => {
             if steps.len() > MAX_PIPELINE_STEPS {

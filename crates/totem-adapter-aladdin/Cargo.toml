@@ -1,0 +1,18 @@
+[package]
+name = "totem-adapter-aladdin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room cloud garage door Adapter built on totem-adapter-sdk HttpClient, exposing cover@1 (SafetyClass::Critical) with opaque secret:// auth."
+
+[dependencies]
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+totem-adapter-sdk = { path = "../totem-adapter-sdk" }
+tracing.workspace = true
+
+[dev-dependencies]
+axum.workspace = true

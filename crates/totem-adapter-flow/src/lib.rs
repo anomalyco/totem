@@ -9,13 +9,14 @@
 //! authorization on dynamic flow management (`flow.upsert.request@1`,
 //! `flow.remove.request@1`, `flow.list.request@1`).
 
+pub mod clock;
 pub mod eval;
 pub mod spec;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -28,11 +29,12 @@ use totem_core::{
     SchemaPattern, SubscriberClass, Subscription, ThingId,
 };
 
+pub use clock::{FlowClock, SystemFlowClock, VirtualFlowClock};
 pub use eval::{
-    apply_transform, apply_transform_at_instant, build_derived_events, evaluate_predicate,
-    evaluate_predicates, render_string_template, render_template, resolve_field, BoundedLru,
-    BuiltOutputs, FlowRuntimeState, TransformOutcome, MAX_COALESCE_ENTRY_BYTES,
-    MAX_COALESCE_FIELDS, MAX_STATE_KEYS,
+    apply_transform, apply_transform_at_elapsed, apply_transform_at_instant, build_derived_events,
+    evaluate_predicate, evaluate_predicate_on_payload, evaluate_predicates, render_string_template,
+    render_template, resolve_field, BoundedLru, BuiltOutputs, FlowRuntimeState, TransformOutcome,
+    MAX_COALESCE_ENTRY_BYTES, MAX_COALESCE_FIELDS, MAX_STATE_KEYS,
 };
 pub use spec::{
     flow_list_request_schema_name, flow_list_response_schema_name, flow_management_schemas,
@@ -40,11 +42,12 @@ pub use spec::{
     flow_upsert_request_schema_name, flow_upsert_response_schema_name, DebounceMode, EmitAction,
     EventKindMatch, FieldMapping, FilterPredicate, FlowListRequest, FlowListResponse,
     FlowManagerPolicy, FlowRemoveRequest, FlowRemoveResponse, FlowSpec, FlowUpsertRequest,
-    FlowUpsertResponse, MapOp, TransformSpec, TriggerRoute, FLOW_LIST_REQUEST_SCHEMA,
+    FlowUpsertResponse, MapOp, TimeZoneSpec, TransformSpec, TriggerRoute, FLOW_LIST_REQUEST_SCHEMA,
     FLOW_LIST_RESPONSE_SCHEMA, FLOW_REMOVE_REQUEST_SCHEMA, FLOW_REMOVE_RESPONSE_SCHEMA,
     FLOW_UPSERT_REQUEST_SCHEMA, FLOW_UPSERT_RESPONSE_SCHEMA, MAX_DEBOUNCE_WINDOW_MS,
-    MAX_EMIT_ACTIONS, MAX_FILTER_PREDICATES, MAX_FLOW_REQUEST_DEADLINE_MS, MAX_PIPELINE_STEPS,
-    MIN_DEBOUNCE_WINDOW_MS, MIN_FLOW_REQUEST_DEADLINE_MS,
+    MAX_EMIT_ACTIONS, MAX_FILTER_PREDICATES, MAX_FLOW_REQUEST_DEADLINE_MS, MAX_HOLD_DURATION_MS,
+    MAX_PIPELINE_STEPS, MAX_TZ_OFFSET_MINUTES, MIN_DEBOUNCE_WINDOW_MS,
+    MIN_FLOW_REQUEST_DEADLINE_MS, MIN_HOLD_DURATION_MS,
 };
 
 /// Default cap on concurrent in-flight `EmitRequest` tasks spawned by the Flow Engine.
@@ -111,6 +114,8 @@ pub struct FlowEngineConfig {
     pub manager_policies: Vec<FlowManagerPolicy>,
     /// Maximum concurrent in-flight `EmitRequest` tasks.
     pub max_concurrent_requests: usize,
+    /// Injectable monotonic clock driving `Hold` and `Debounce` timers (defaults to [`SystemFlowClock`]).
+    pub clock: Arc<dyn FlowClock>,
 }
 
 impl Default for FlowEngineConfig {
@@ -129,7 +134,14 @@ impl FlowEngineConfig {
             extra_grants: Vec::new(),
             manager_policies: Vec::new(),
             max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
+            clock: Arc::new(SystemFlowClock::new()),
         }
+    }
+
+    /// Injects a custom [`FlowClock`] (e.g. [`VirtualFlowClock`] for millisecond hold timer tests).
+    pub fn with_clock(mut self, clock: Arc<dyn FlowClock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     pub fn with_prefix(mut self, principal: PrincipalId, owned_prefix: Path) -> Self {
@@ -191,12 +203,19 @@ struct RunningFlow {
     task: JoinHandle<()>,
 }
 
+struct HoldCompletion {
+    step_idx: usize,
+    group_key: String,
+    retrigger: bool,
+}
+
 struct DeferredEntry {
-    deadline: tokio::time::Instant,
+    deadline: Duration,
     trigger: Event,
     payload: Value,
     provenance: Provenance,
     remaining_steps: Vec<TransformSpec>,
+    hold: Option<HoldCompletion>,
 }
 
 /// Removable data-driven Flow Engine Adapter implementing `totem_core::Adapter`.
@@ -492,10 +511,12 @@ impl FlowEngineAdapter {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_flow_task(
         ctx: AdapterContext,
         stats: Arc<FlowEngineStats>,
         request_semaphore: Arc<Semaphore>,
+        clock: Arc<dyn FlowClock>,
         spec: FlowSpec,
         installed_by: PrincipalId,
         install_provenance: Provenance,
@@ -521,6 +542,7 @@ impl FlowEngineAdapter {
                     ctx,
                     stats,
                     request_semaphore,
+                    clock,
                     task_spec,
                     install_provenance,
                     subscription,
@@ -572,10 +594,12 @@ fn target_covered_by(candidate: &GrantTarget, allowed: &[GrantTarget]) -> bool {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_flow_loop(
     ctx: AdapterContext,
     stats: Arc<FlowEngineStats>,
     request_semaphore: Arc<Semaphore>,
+    clock: Arc<dyn FlowClock>,
     spec: FlowSpec,
     install_provenance: Provenance,
     sub: Subscription,
@@ -599,32 +623,38 @@ async fn run_flow_loop(
             }
             _ = async {
                 match next_deadline {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    Some(deadline) => clock.sleep_until(deadline).await,
                     None => std::future::pending::<()>().await,
                 }
             } => {
-                let now_tokio = tokio::time::Instant::now();
-                let now_std = Instant::now();
+                let now = clock.now();
                 let due_keys: Vec<String> = deferred
                     .iter()
-                    .filter(|(_, entry)| entry.deadline <= now_tokio)
+                    .filter(|(_, entry)| entry.deadline <= now)
                     .map(|(k, _)| k.clone())
                     .collect();
                 for key in due_keys {
                     if let Some(entry) = deferred.remove(&key) {
+                        if let Some(hold) = entry.hold {
+                            if hold.retrigger {
+                                state.reset_hold_idle(hold.step_idx, &hold.group_key);
+                            } else {
+                                state.mark_hold_fired(hold.step_idx, &hold.group_key);
+                            }
+                        }
                         let resolved = if entry.remaining_steps.is_empty() {
                             Some((entry.payload, entry.provenance))
                         } else {
                             let tail = TransformSpec::Pipeline {
                                 steps: entry.remaining_steps,
                             };
-                            match apply_transform_at_instant(
+                            match apply_transform_at_elapsed(
                                 &tail,
                                 &mut state,
                                 &entry.trigger,
                                 entry.payload,
                                 entry.provenance,
-                                now_std,
+                                now,
                             ) {
                                 TransformOutcome::Emit { payload, provenance } => {
                                     Some((payload, provenance))
@@ -641,14 +671,59 @@ async fn run_flow_loop(
                                         &mut deferred,
                                         nested_key,
                                         DeferredEntry {
-                                            deadline: tokio::time::Instant::now()
-                                                + Duration::from_millis(delay_ms),
+                                            deadline: now.saturating_add(Duration::from_millis(delay_ms)),
                                             trigger: entry.trigger.clone(),
                                             payload,
                                             provenance,
                                             remaining_steps,
+                                            hold: None,
                                         },
                                     );
+                                    None
+                                }
+                                TransformOutcome::HoldArmed {
+                                    key: nested_key,
+                                    step_idx,
+                                    group_key,
+                                    retrigger,
+                                    delay_ms,
+                                    payload,
+                                    provenance,
+                                    remaining_steps,
+                                } => {
+                                    insert_deferred_bounded(
+                                        &mut deferred,
+                                        nested_key,
+                                        DeferredEntry {
+                                            deadline: now.saturating_add(Duration::from_millis(delay_ms)),
+                                            trigger: entry.trigger.clone(),
+                                            payload,
+                                            provenance,
+                                            remaining_steps,
+                                            hold: Some(HoldCompletion {
+                                                step_idx,
+                                                group_key,
+                                                retrigger,
+                                            }),
+                                        },
+                                    );
+                                    None
+                                }
+                                TransformOutcome::HoldRefreshed {
+                                    key: nested_key,
+                                    payload,
+                                    provenance,
+                                } => {
+                                    if let Some(existing) = deferred.get_mut(&nested_key) {
+                                        existing.provenance =
+                                            provenance.merge_parent(&existing.provenance);
+                                        existing.payload = payload;
+                                        existing.trigger = entry.trigger.clone();
+                                    }
+                                    None
+                                }
+                                TransformOutcome::HoldCancelled { key: nested_key } => {
+                                    deferred.remove(&nested_key);
                                     None
                                 }
                             }
@@ -683,13 +758,14 @@ async fn run_flow_loop(
                     continue;
                 }
 
-                let outcome = apply_transform_at_instant(
+                let now = clock.now();
+                let outcome = apply_transform_at_elapsed(
                     &spec.transform,
                     &mut state,
                     &incoming,
                     incoming.payload.clone(),
                     incoming.provenance,
-                    Instant::now(),
+                    now,
                 );
                 match outcome {
                     TransformOutcome::Emit {
@@ -725,14 +801,60 @@ async fn run_flow_loop(
                             &mut deferred,
                             key,
                             DeferredEntry {
-                                deadline: tokio::time::Instant::now()
-                                    + Duration::from_millis(delay_ms),
+                                deadline: now.saturating_add(Duration::from_millis(delay_ms)),
                                 trigger: incoming,
                                 payload,
                                 provenance: merged_prov,
                                 remaining_steps,
+                                hold: None,
                             },
                         );
+                    }
+                    TransformOutcome::HoldArmed {
+                        key,
+                        step_idx,
+                        group_key,
+                        retrigger,
+                        delay_ms,
+                        payload,
+                        provenance,
+                        remaining_steps,
+                    } => {
+                        let merged_prov = deferred
+                            .get(&key)
+                            .map(|prev| provenance.merge_parent(&prev.provenance))
+                            .unwrap_or(provenance);
+                        insert_deferred_bounded(
+                            &mut deferred,
+                            key,
+                            DeferredEntry {
+                                deadline: now.saturating_add(Duration::from_millis(delay_ms)),
+                                trigger: incoming,
+                                payload,
+                                provenance: merged_prov,
+                                remaining_steps,
+                                hold: Some(HoldCompletion {
+                                    step_idx,
+                                    group_key,
+                                    retrigger,
+                                }),
+                            },
+                        );
+                    }
+                    TransformOutcome::HoldRefreshed {
+                        key,
+                        payload,
+                        provenance,
+                    } => {
+                        // Preserve the original hold deadline while accumulating monotonic taint.
+                        if let Some(existing) = deferred.get_mut(&key) {
+                            existing.provenance = provenance.merge_parent(&existing.provenance);
+                            existing.payload = payload;
+                            existing.trigger = incoming;
+                        }
+                    }
+                    TransformOutcome::HoldCancelled { key } => {
+                        deferred.remove(&key);
                     }
                 }
 
@@ -939,6 +1061,7 @@ impl Adapter for FlowEngineAdapter {
                 ctx.clone(),
                 Arc::clone(&self.stats),
                 Arc::clone(&self.request_semaphore),
+                Arc::clone(&self.config.clock),
                 spec.clone(),
                 PrincipalId::root(),
                 Provenance::from_origin(Origin::Human),
@@ -986,6 +1109,7 @@ impl Adapter for FlowEngineAdapter {
                                                 ctx.clone(),
                                                 Arc::clone(&self.stats),
                                                 Arc::clone(&self.request_semaphore),
+                                                Arc::clone(&self.config.clock),
                                                 parsed.spec,
                                                 req.emitter.clone(),
                                                 req.provenance,

@@ -31,8 +31,8 @@ pub use mapper::{
     ProjectionRegistry, SchemaProjectionRule, BRIDGE_ROOT_AID, MAX_BRIDGED_AID, MIN_BRIDGED_AID,
 };
 pub use mdns::{
-    Advertiser, AdvertiserError, HapServiceAdvertisement, InMemoryAdvertiser, UdpMdnsAdvertiser,
-    HAP_CATEGORY_BRIDGE, HAP_MDNS_SERVICE_TYPE,
+    Advertiser, AdvertiserError, HapServiceAdvertisement, InMemoryAdvertiser, MdnsSdAdvertiser,
+    MockAdvertiser, UdpMdnsAdvertiser, HAP_CATEGORY_BRIDGE, HAP_MDNS_SERVICE_TYPE,
 };
 pub use server::{map_rejection_to_hap_status, HomeKitBridgeConfig};
 pub use store::{

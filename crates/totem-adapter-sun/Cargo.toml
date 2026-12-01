@@ -1,0 +1,21 @@
+[package]
+name = "totem-adapter-sun"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room pure-Rust NOAA solar position and sunrise/sunset Adapter built on totem-adapter-sdk (zero network egress)."
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+totem-adapter-sdk = { path = "../totem-adapter-sdk" }
+tracing.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+totem-adapter-aladdin = { path = "../totem-adapter-aladdin" }
+totem-adapter-clock = { path = "../totem-adapter-clock" }
+totem-adapter-flow = { path = "../totem-adapter-flow" }

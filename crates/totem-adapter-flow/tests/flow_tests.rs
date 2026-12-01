@@ -10,14 +10,15 @@ use totem_adapter_clock::{
     build_clock_adapter, clock_tick_schema_name, ClockConfig, TickSchedule,
 };
 use totem_adapter_flow::{
-    apply_transform, apply_transform_at_instant, evaluate_predicates,
+    apply_transform, apply_transform_at_instant, evaluate_predicate, evaluate_predicates,
     flow_list_request_schema_name, flow_list_response_schema_name,
     flow_remove_request_schema_name, flow_remove_response_schema_name,
     flow_upsert_request_schema_name, flow_upsert_response_schema_name, DebounceMode, EmitAction,
     EventKindMatch, FieldMapping, FilterPredicate, FlowEngineAdapter, FlowEngineConfig,
     FlowListResponse, FlowManagerPolicy, FlowRemoveRequest, FlowRemoveResponse, FlowRuntimeState,
-    FlowSpec, FlowUpsertRequest, FlowUpsertResponse, MapOp, TransformOutcome, TransformSpec,
-    TriggerRoute, MAX_DEBOUNCE_WINDOW_MS, MAX_FLOW_REQUEST_DEADLINE_MS,
+    FlowSpec, FlowUpsertRequest, FlowUpsertResponse, MapOp, TimeZoneSpec, TransformOutcome,
+    TransformSpec, TriggerRoute, VirtualFlowClock, MAX_DEBOUNCE_WINDOW_MS,
+    MAX_FLOW_REQUEST_DEADLINE_MS, MAX_HOLD_DURATION_MS,
 };
 use totem_core::{
     Adapter, AdapterContext, AdapterManifest, AdapterStatus, BusAction, Causality, CoreError,
@@ -1597,5 +1598,259 @@ async fn security_fable_5_unresolved_target_path_is_skipped_without_fallback() {
 
     // Silence unused import warning if Provenance isn't directly named in tests.
     let _ = Provenance::default();
+    supervisor.shutdown_all();
+}
+
+#[test]
+fn time_of_day_predicate_supports_exact_utc_fixed_offset_and_overnight_windows() {
+    let make_tick = |rfc3339: &str| {
+        Event::fact(
+            ThingId::mint(),
+            p("/adapters/clock/minute"),
+            clock_tick_schema_name(),
+            json!({
+                "schedule": "minute",
+                "interval_ms": 60_000,
+                "sequence": 1,
+                "emitted_at": rfc3339
+            }),
+            principal("/adapters/clock"),
+            Origin::Adapter,
+        )
+    };
+
+    // Exact 22:00 UTC schedule.
+    let at_2200 = FilterPredicate::at_time_utc(22, 0);
+    assert!(evaluate_predicate(&at_2200, &make_tick("2026-06-21T22:00:00Z")));
+    assert!(evaluate_predicate(&at_2200, &make_tick("2026-06-21T22:00:45Z")));
+    assert!(!evaluate_predicate(&at_2200, &make_tick("2026-06-21T21:59:59Z")));
+    assert!(!evaluate_predicate(&at_2200, &make_tick("2026-06-21T22:01:00Z")));
+
+    // Fixed offset: 22:00 UTC-5 == 03:00Z next day.
+    let at_2200_est = FilterPredicate::at_time_offset(22, 0, -300);
+    assert!(evaluate_predicate(
+        &at_2200_est,
+        &make_tick("2026-06-22T03:00:12Z")
+    ));
+    assert!(!evaluate_predicate(
+        &at_2200_est,
+        &make_tick("2026-06-21T22:00:00Z")
+    ));
+
+    // Overnight window 22:00..06:00 UTC.
+    let overnight = FilterPredicate::time_window(22, 0, 6, 0, TimeZoneSpec::Utc);
+    assert!(evaluate_predicate(&overnight, &make_tick("2026-06-21T22:00:00Z")));
+    assert!(evaluate_predicate(&overnight, &make_tick("2026-06-22T02:30:00Z")));
+    assert!(evaluate_predicate(&overnight, &make_tick("2026-06-22T05:59:00Z")));
+    assert!(!evaluate_predicate(&overnight, &make_tick("2026-06-22T06:00:00Z")));
+    assert!(!evaluate_predicate(&overnight, &make_tick("2026-06-21T15:00:00Z")));
+
+    // Daytime window 08:00..17:00 UTC.
+    let daytime = FilterPredicate::time_window(8, 0, 17, 0, TimeZoneSpec::Utc);
+    assert!(evaluate_predicate(&daytime, &make_tick("2026-06-21T08:00:00Z")));
+    assert!(evaluate_predicate(&daytime, &make_tick("2026-06-21T16:59:00Z")));
+    assert!(!evaluate_predicate(&daytime, &make_tick("2026-06-21T17:00:00Z")));
+
+    // Validation catches out-of-range hour, minute, offset, and unpaired end boundary.
+    let base_flow = |pred: FilterPredicate| FlowSpec {
+        id: "tod-check".to_string(),
+        enabled: true,
+        trigger_route: TriggerRoute::new(RouteFilter::new(
+            GrantTarget::PathGlob(pg("/adapters/clock/**")),
+            SchemaPattern::Exact(clock_tick_schema_name()),
+        )),
+        filter_predicates: vec![pred],
+        transform: TransformSpec::Identity,
+        emit_actions: vec![EmitAction::EmitFact {
+            target_path: p("/alerts/out"),
+            schema: schema("alert@1"),
+            payload_override: None,
+            idempotency_key_template: None,
+        }],
+    };
+    assert!(base_flow(at_2200).validate().is_ok());
+    assert!(base_flow(FilterPredicate::at_time_utc(24, 0)).validate().is_err());
+    assert!(base_flow(FilterPredicate::at_time_utc(22, 60)).validate().is_err());
+    assert!(base_flow(FilterPredicate::at_time_offset(22, 0, 900)).validate().is_err());
+    assert!(base_flow(FilterPredicate::TimeOfDay {
+        hour: 22,
+        minute: 0,
+        end_hour: Some(23),
+        end_minute: None,
+        timezone: TimeZoneSpec::Utc,
+        timestamp_pointer: None,
+    })
+    .validate()
+    .is_err());
+}
+
+#[tokio::test]
+async fn hold_transform_fires_after_5m_and_cancels_cleanly_using_virtual_clock() {
+    let bus = EventBus::new("bus-flow-hold");
+    register_schemas(&bus, &["occupancy@1", "switch@1"]);
+    let supervisor = Supervisor::new(Arc::clone(&bus));
+
+    let sensor_tid = bus
+        .paths()
+        .register(p("/areas/garage/occupancy"), vec![schema("occupancy@1")], vec![])
+        .unwrap();
+    bus.paths()
+        .register(
+            p("/areas/garage/lights/overhead"),
+            vec![schema("switch@1")],
+            vec![schema("switch@1")],
+        )
+        .unwrap();
+
+    let vclock = Arc::new(VirtualFlowClock::new());
+
+    // Hold condition: occupied == false for 5 minutes (300_000 ms).
+    let hold_flow = FlowSpec {
+        id: "garage-vacancy-off".to_string(),
+        enabled: true,
+        trigger_route: TriggerRoute::new(RouteFilter::new(
+            GrantTarget::ExactPath(p("/areas/garage/occupancy")),
+            SchemaPattern::Exact(schema("occupancy@1")),
+        )),
+        filter_predicates: vec![],
+        transform: TransformSpec::Pipeline {
+            steps: vec![
+                TransformSpec::Hold {
+                    predicate: Box::new(FilterPredicate::FieldEquals {
+                        pointer: "occupied".to_string(),
+                        value: json!(false),
+                    }),
+                    duration_ms: 300_000,
+                    key_pointer: None,
+                    retrigger: false,
+                },
+                TransformSpec::Template {
+                    template: json!({ "on": false }),
+                },
+            ],
+        },
+        emit_actions: vec![EmitAction::EmitFact {
+            target_path: p("/areas/garage/lights/overhead"),
+            schema: schema("switch@1"),
+            payload_override: None,
+            idempotency_key_template: None,
+        }],
+    };
+    assert!(hold_flow.validate().is_ok());
+
+    // Validate bounds on Hold duration.
+    let bad_hold = FlowSpec {
+        transform: TransformSpec::Hold {
+            predicate: Box::new(FilterPredicate::FieldEquals {
+                pointer: "occupied".to_string(),
+                value: json!(false),
+            }),
+            duration_ms: MAX_HOLD_DURATION_MS + 1,
+            key_pointer: None,
+            retrigger: false,
+        },
+        ..hold_flow.clone()
+    };
+    assert!(bad_hold.validate().is_err());
+
+    let flow_cfg = FlowEngineConfig::new()
+        .with_clock(Arc::clone(&vclock) as Arc<dyn totem_adapter_flow::FlowClock>)
+        .with_initial_flows(vec![hold_flow])
+        .with_flow_access(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any);
+    let engine = Arc::new(FlowEngineAdapter::new(flow_cfg).unwrap());
+    supervisor
+        .start_root_adapter(Arc::clone(&engine) as Arc<dyn Adapter>)
+        .unwrap();
+    engine.wait_ready().await.unwrap();
+
+    let tester = principal("/principals/tester");
+    allow_all(&bus, &tester);
+    let obs = bus.subscribe(Route::observer(
+        tester.clone(),
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::ExactPath(p("/areas/garage/lights/overhead")),
+            SchemaPattern::Exact(schema("switch@1")),
+        )
+        .with_retained(false),
+        DeliveryClass::Latest { capacity: 16 },
+    ));
+
+    let emit_occ = |occupied: bool| {
+        bus.emit(Event::fact(
+            sensor_tid,
+            p("/areas/garage/occupancy"),
+            schema("occupancy@1"),
+            json!({ "occupied": occupied }),
+            tester.clone(),
+            Origin::Adapter,
+        ))
+        .unwrap();
+    };
+    let wait_received = |target: u64| {
+        let eng = Arc::clone(&engine);
+        async move {
+            for _ in 0..100 {
+                if eng.stats().events_received >= target {
+                    return;
+                }
+                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            panic!("flow engine did not process {target} events in time");
+        }
+    };
+
+    // 1. Room becomes vacant at t = 0s -> hold timer armed for t = 300s.
+    emit_occ(false);
+    wait_received(1).await;
+
+    // 2. Advance 3 minutes (180s) -> must NOT fire yet.
+    vclock.advance_mins(3);
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert!(obs.try_recv().is_none(), "hold must not fire at 3 minutes");
+
+    // 3. Motion returns at 3 minutes -> cancels the 5-minute hold timer!
+    emit_occ(true);
+    wait_received(2).await;
+
+    // 4. Advance another 3 minutes (now t = 6m) -> still MUST NOT fire!
+    vclock.advance_mins(3);
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert!(
+        obs.try_recv().is_none(),
+        "cancelled hold must not fire after original 5m mark passes"
+    );
+
+    // 5. Room becomes vacant again at t = 6m -> fresh 5-minute hold armed for t = 11m.
+    emit_occ(false);
+    wait_received(3).await;
+
+    // 6. Redundant vacancy report at t = 8m must NOT reset the deadline!
+    vclock.advance_mins(2);
+    emit_occ(false);
+    wait_received(4).await;
+
+    // 7. Advance 2m59s (total 4m59s since re-arm) -> still not fired.
+    vclock.advance_secs(179);
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert!(obs.try_recv().is_none(), "hold must not fire at 4m59s");
+
+    // 8. Advance 1 more second (now 5m00s since re-arm) -> fires immediately!
+    vclock.advance_secs(1);
+    let fired = tokio::time::timeout(Duration::from_secs(1), obs.recv())
+        .await
+        .expect("hold must fire immediately at 5m00s")
+        .unwrap()
+        .event;
+    assert_eq!(fired.payload, json!({ "on": false }));
+
+    // 9. Another vacancy event while still vacant does NOT re-trigger (retrigger=false).
+    emit_occ(false);
+    wait_received(5).await;
+    vclock.advance_mins(10);
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert!(obs.try_recv().is_none(), "retrigger=false must not repeat while condition stays true");
+
     supervisor.shutdown_all();
 }

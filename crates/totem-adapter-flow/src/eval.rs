@@ -7,11 +7,13 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, FixedOffset, Local, Timelike, Utc};
 use serde_json::{Map, Value};
 use totem_core::{CorrelationId, Event, EventKind, Origin, Path, PrincipalId, Provenance, ThingId};
 
 use crate::spec::{
-    DebounceMode, EmitAction, EventKindMatch, FilterPredicate, FlowSpec, MapOp, TransformSpec,
+    DebounceMode, EmitAction, EventKindMatch, FilterPredicate, FlowSpec, MapOp, TimeZoneSpec,
+    TransformSpec,
 };
 
 /// Maximum number of distinct keys tracked per flow in coalesce or debounce state.
@@ -134,41 +136,39 @@ pub fn evaluate_predicates(predicates: &[FilterPredicate], event: &Event) -> boo
 
 /// Evaluates a single [`FilterPredicate`] purely over `event`.
 pub fn evaluate_predicate(pred: &FilterPredicate, event: &Event) -> bool {
+    evaluate_predicate_on_payload(pred, event, &event.payload)
+}
+
+/// Evaluates a single [`FilterPredicate`] over `event` using an explicit `payload` view
+/// (useful when `TransformSpec::Hold` follows an earlier transform in a `Pipeline`).
+pub fn evaluate_predicate_on_payload(
+    pred: &FilterPredicate,
+    event: &Event,
+    payload: &Value,
+) -> bool {
     match pred {
-        FilterPredicate::FieldEquals { pointer, value } => {
-            resolve_field(&event.payload, pointer) == Some(value)
-        }
+        FilterPredicate::FieldEquals { pointer, value } => resolve_field(payload, pointer) == Some(value),
         FilterPredicate::FieldNotEquals { pointer, value } => {
-            resolve_field(&event.payload, pointer) != Some(value)
+            resolve_field(payload, pointer) != Some(value)
         }
         FilterPredicate::FieldExists { pointer } => {
-            matches!(resolve_field(&event.payload, pointer), Some(v) if !v.is_null())
+            matches!(resolve_field(payload, pointer), Some(v) if !v.is_null())
         }
-        FilterPredicate::GreaterThan { pointer, threshold } => {
-            resolve_field(&event.payload, pointer)
-                .and_then(Value::as_f64)
-                .is_some_and(|v| v > *threshold)
-        }
-        FilterPredicate::GreaterOrEqual { pointer, threshold } => {
-            resolve_field(&event.payload, pointer)
-                .and_then(Value::as_f64)
-                .is_some_and(|v| v >= *threshold)
-        }
-        FilterPredicate::LessThan { pointer, threshold } => {
-            resolve_field(&event.payload, pointer)
-                .and_then(Value::as_f64)
-                .is_some_and(|v| v < *threshold)
-        }
-        FilterPredicate::LessOrEqual { pointer, threshold } => {
-            resolve_field(&event.payload, pointer)
-                .and_then(Value::as_f64)
-                .is_some_and(|v| v <= *threshold)
-        }
-        FilterPredicate::Contains { pointer, substring } => {
-            resolve_field(&event.payload, pointer)
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.contains(substring.as_str()))
-        }
+        FilterPredicate::GreaterThan { pointer, threshold } => resolve_field(payload, pointer)
+            .and_then(Value::as_f64)
+            .is_some_and(|v| v > *threshold),
+        FilterPredicate::GreaterOrEqual { pointer, threshold } => resolve_field(payload, pointer)
+            .and_then(Value::as_f64)
+            .is_some_and(|v| v >= *threshold),
+        FilterPredicate::LessThan { pointer, threshold } => resolve_field(payload, pointer)
+            .and_then(Value::as_f64)
+            .is_some_and(|v| v < *threshold),
+        FilterPredicate::LessOrEqual { pointer, threshold } => resolve_field(payload, pointer)
+            .and_then(Value::as_f64)
+            .is_some_and(|v| v <= *threshold),
+        FilterPredicate::Contains { pointer, substring } => resolve_field(payload, pointer)
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains(substring.as_str())),
         FilterPredicate::OriginIs { origin } => event.provenance.origin == *origin,
         FilterPredicate::EventKindIs { kind } => matches!(
             (&event.kind, kind),
@@ -177,13 +177,104 @@ pub fn evaluate_predicate(pred: &FilterPredicate, event: &Event) -> bool {
                 | (EventKind::Response { .. }, EventKindMatch::Response)
                 | (EventKind::Rejection { .. }, EventKindMatch::Rejection)
         ),
-        FilterPredicate::Not { predicate } => !evaluate_predicate(predicate, event),
-        FilterPredicate::Any { predicates } => {
-            predicates.iter().any(|p| evaluate_predicate(p, event))
+        FilterPredicate::TimeOfDay {
+            hour,
+            minute,
+            end_hour,
+            end_minute,
+            timezone,
+            timestamp_pointer,
+        } => evaluate_time_of_day(
+            event,
+            payload,
+            *hour,
+            *minute,
+            *end_hour,
+            *end_minute,
+            *timezone,
+            timestamp_pointer.as_deref(),
+        ),
+        FilterPredicate::Not { predicate } => {
+            !evaluate_predicate_on_payload(predicate, event, payload)
         }
-        FilterPredicate::All { predicates } => {
-            predicates.iter().all(|p| evaluate_predicate(p, event))
+        FilterPredicate::Any { predicates } => predicates
+            .iter()
+            .any(|p| evaluate_predicate_on_payload(p, event, payload)),
+        FilterPredicate::All { predicates } => predicates
+            .iter()
+            .all(|p| evaluate_predicate_on_payload(p, event, payload)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_time_of_day(
+    event: &Event,
+    payload: &Value,
+    hour: u8,
+    minute: u8,
+    end_hour: Option<u8>,
+    end_minute: Option<u8>,
+    timezone: TimeZoneSpec,
+    timestamp_pointer: Option<&str>,
+) -> bool {
+    if hour > 23 || minute > 59 {
+        return false;
+    }
+
+    let utc_ts: DateTime<Utc> = if let Some(ptr) = timestamp_pointer {
+        let Some(raw) = resolve_field(payload, ptr).and_then(Value::as_str) else {
+            return false;
+        };
+        let Ok(parsed) = DateTime::parse_from_rfc3339(raw) else {
+            return false;
+        };
+        parsed.with_timezone(&Utc)
+    } else if let Some(raw) = resolve_field(payload, "emitted_at").and_then(Value::as_str) {
+        DateTime::parse_from_rfc3339(raw)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or(event.timestamp)
+    } else {
+        event.timestamp
+    };
+
+    let (curr_h, curr_m) = match timezone {
+        TimeZoneSpec::Utc => (utc_ts.hour(), utc_ts.minute()),
+        TimeZoneSpec::Local => {
+            let local = utc_ts.with_timezone(&Local);
+            (local.hour(), local.minute())
         }
+        TimeZoneSpec::FixedOffset { offset_minutes } => {
+            let Some(offset) = offset_minutes
+                .checked_mul(60)
+                .and_then(FixedOffset::east_opt)
+            else {
+                return false;
+            };
+            let shifted = utc_ts.with_timezone(&offset);
+            (shifted.hour(), shifted.minute())
+        }
+    };
+
+    let current_mod = curr_h * 60 + curr_m;
+    let start_mod = u32::from(hour) * 60 + u32::from(minute);
+
+    match (end_hour, end_minute) {
+        (Some(eh), Some(em)) => {
+            if eh > 23 || em > 59 {
+                return false;
+            }
+            let end_mod = u32::from(eh) * 60 + u32::from(em);
+            if start_mod == end_mod {
+                current_mod == start_mod
+            } else if start_mod < end_mod {
+                current_mod >= start_mod && current_mod < end_mod
+            } else {
+                // Overnight wrap across midnight (e.g. 22:00..06:00).
+                current_mod >= start_mod || current_mod < end_mod
+            }
+        }
+        (None, None) => current_mod == start_mod,
+        _ => false,
     }
 }
 
@@ -221,11 +312,35 @@ impl CoalesceBucket {
     }
 }
 
-/// Bounded runtime state maintained per active Flow for `Coalesce` and `Debounce` transforms.
+#[derive(Debug, Clone, Copy)]
+enum MonotonicMark {
+    Instant(Instant),
+    Elapsed(Duration),
+}
+
+impl MonotonicMark {
+    fn elapsed_since(self, earlier: Self) -> Duration {
+        match (self, earlier) {
+            (Self::Instant(now), Self::Instant(prev)) => now.saturating_duration_since(prev),
+            (Self::Elapsed(now), Self::Elapsed(prev)) => now.saturating_sub(prev),
+            _ => Duration::MAX,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldKeyState {
+    Idle,
+    Armed,
+    Fired,
+}
+
+/// Bounded runtime state maintained per active Flow for `Coalesce`, `Debounce`, and `Hold` transforms.
 #[derive(Debug, Clone)]
 pub struct FlowRuntimeState {
     coalesced: BoundedLru<(usize, String), CoalesceBucket>,
-    debounce_last_emitted: BoundedLru<(usize, String), Instant>,
+    debounce_last_emitted: BoundedLru<(usize, String), MonotonicMark>,
+    hold_states: BoundedLru<(usize, String), HoldKeyState>,
 }
 
 impl Default for FlowRuntimeState {
@@ -244,6 +359,7 @@ impl FlowRuntimeState {
         Self {
             coalesced: BoundedLru::new(max_keys),
             debounce_last_emitted: BoundedLru::new(max_keys),
+            hold_states: BoundedLru::new(max_keys),
         }
     }
 
@@ -255,6 +371,23 @@ impl FlowRuntimeState {
     /// Returns the number of active debounce keys tracked.
     pub fn debounce_key_count(&self) -> usize {
         self.debounce_last_emitted.len()
+    }
+
+    /// Returns the number of active hold keys tracked.
+    pub fn hold_key_count(&self) -> usize {
+        self.hold_states.len()
+    }
+
+    /// Marks a hold key as fired (when `retrigger == false`, prevents re-arming until predicate turns false).
+    pub fn mark_hold_fired(&mut self, step_idx: usize, group_key: &str) {
+        self.hold_states
+            .insert((step_idx, group_key.to_string()), HoldKeyState::Fired);
+    }
+
+    /// Resets a hold key back to idle (e.g. after firing with `retrigger == true`).
+    pub fn reset_hold_idle(&mut self, step_idx: usize, group_key: &str) {
+        self.hold_states
+            .insert((step_idx, group_key.to_string()), HoldKeyState::Idle);
     }
 }
 
@@ -277,6 +410,26 @@ pub enum TransformOutcome {
         provenance: Provenance,
         remaining_steps: Vec<TransformSpec>,
     },
+    /// Arms a cancellable `Hold` timer for `delay_ms` on `key`.
+    HoldArmed {
+        key: String,
+        step_idx: usize,
+        group_key: String,
+        retrigger: bool,
+        delay_ms: u64,
+        payload: Value,
+        provenance: Provenance,
+        remaining_steps: Vec<TransformSpec>,
+    },
+    /// Keeps an already-armed `Hold` timer's original deadline while updating payload
+    /// and monotonically merging provenance taint.
+    HoldRefreshed {
+        key: String,
+        payload: Value,
+        provenance: Provenance,
+    },
+    /// Immediately cancels an armed `Hold` timer because its predicate evaluated `false`.
+    HoldCancelled { key: String },
 }
 
 /// Pure transform step over `(state, event, payload)` using the current local monotonic `Instant`.
@@ -305,7 +458,35 @@ pub fn apply_transform_at_instant(
     base_provenance: Provenance,
     now: Instant,
 ) -> TransformOutcome {
-    apply_transform_inner(spec, 0, state, event, input_payload, base_provenance, now)
+    apply_transform_inner(
+        spec,
+        0,
+        state,
+        event,
+        input_payload,
+        base_provenance,
+        MonotonicMark::Instant(now),
+    )
+}
+
+/// Deterministic transform step driven by an injectable [`crate::FlowClock`] elapsed `Duration`.
+pub fn apply_transform_at_elapsed(
+    spec: &TransformSpec,
+    state: &mut FlowRuntimeState,
+    event: &Event,
+    input_payload: Value,
+    base_provenance: Provenance,
+    elapsed: Duration,
+) -> TransformOutcome {
+    apply_transform_inner(
+        spec,
+        0,
+        state,
+        event,
+        input_payload,
+        base_provenance,
+        MonotonicMark::Elapsed(elapsed),
+    )
 }
 
 fn apply_transform_inner(
@@ -315,7 +496,7 @@ fn apply_transform_inner(
     event: &Event,
     input_payload: Value,
     base_provenance: Provenance,
-    now: Instant,
+    now: MonotonicMark,
 ) -> TransformOutcome {
     match spec {
         TransformSpec::Identity => TransformOutcome::Emit {
@@ -426,11 +607,11 @@ fn apply_transform_inner(
             let key = extract_group_key(key_pointer.as_deref(), event, &input_payload);
             match mode {
                 DebounceMode::Leading => {
-                    // Use local monotonic Instant (never emitter-supplied timestamps).
+                    // Use local monotonic clock (never emitter-supplied timestamps).
                     let window = Duration::from_millis(*window_ms);
                     let bucket_key = (step_idx, key);
                     if let Some(&mut last) = state.debounce_last_emitted.get_mut(&bucket_key) {
-                        if now.saturating_duration_since(last) < window {
+                        if now.elapsed_since(last) < window {
                             return TransformOutcome::Suppressed;
                         }
                     }
@@ -441,12 +622,70 @@ fn apply_transform_inner(
                     }
                 }
                 DebounceMode::Trailing => TransformOutcome::Deferred {
-                    key,
+                    key: format!("debounce:{step_idx}:{key}"),
                     delay_ms: *window_ms,
                     payload: input_payload,
                     provenance: base_provenance,
                     remaining_steps: Vec::new(),
                 },
+            }
+        }
+        TransformSpec::Hold {
+            predicate,
+            duration_ms,
+            key_pointer,
+            retrigger,
+        } => {
+            let group_key = extract_group_key(key_pointer.as_deref(), event, &input_payload);
+            let deferred_key = format!("hold:{step_idx}:{group_key}");
+            let bucket_key = (step_idx, group_key.clone());
+
+            if evaluate_predicate_on_payload(predicate, event, &input_payload) {
+                let current = state
+                    .hold_states
+                    .get_mut(&bucket_key)
+                    .copied()
+                    .unwrap_or(HoldKeyState::Idle);
+                match current {
+                    HoldKeyState::Idle => {
+                        state.hold_states.insert(bucket_key, HoldKeyState::Armed);
+                        TransformOutcome::HoldArmed {
+                            key: deferred_key,
+                            step_idx,
+                            group_key,
+                            retrigger: *retrigger,
+                            delay_ms: *duration_ms,
+                            payload: input_payload,
+                            provenance: base_provenance,
+                            remaining_steps: Vec::new(),
+                        }
+                    }
+                    HoldKeyState::Armed => TransformOutcome::HoldRefreshed {
+                        key: deferred_key,
+                        payload: input_payload,
+                        provenance: base_provenance,
+                    },
+                    HoldKeyState::Fired => {
+                        if *retrigger {
+                            state.hold_states.insert(bucket_key, HoldKeyState::Armed);
+                            TransformOutcome::HoldArmed {
+                                key: deferred_key,
+                                step_idx,
+                                group_key,
+                                retrigger: true,
+                                delay_ms: *duration_ms,
+                                payload: input_payload,
+                                provenance: base_provenance,
+                                remaining_steps: Vec::new(),
+                            }
+                        } else {
+                            TransformOutcome::Suppressed
+                        }
+                    }
+                }
+            } else {
+                state.hold_states.insert(bucket_key, HoldKeyState::Idle);
+                TransformOutcome::HoldCancelled { key: deferred_key }
             }
         }
         TransformSpec::Pipeline { steps } => {
@@ -486,6 +725,42 @@ fn apply_transform_inner(
                             provenance: current_provenance.merge_parent(&provenance),
                             remaining_steps,
                         };
+                    }
+                    TransformOutcome::HoldArmed {
+                        key,
+                        step_idx: hold_step_idx,
+                        group_key,
+                        retrigger,
+                        delay_ms,
+                        payload,
+                        provenance,
+                        mut remaining_steps,
+                    } => {
+                        remaining_steps.extend(steps[idx + 1..].iter().cloned());
+                        return TransformOutcome::HoldArmed {
+                            key,
+                            step_idx: hold_step_idx,
+                            group_key,
+                            retrigger,
+                            delay_ms,
+                            payload,
+                            provenance: current_provenance.merge_parent(&provenance),
+                            remaining_steps,
+                        };
+                    }
+                    TransformOutcome::HoldRefreshed {
+                        key,
+                        payload,
+                        provenance,
+                    } => {
+                        return TransformOutcome::HoldRefreshed {
+                            key,
+                            payload,
+                            provenance: current_provenance.merge_parent(&provenance),
+                        };
+                    }
+                    TransformOutcome::HoldCancelled { key } => {
+                        return TransformOutcome::HoldCancelled { key };
                     }
                 }
             }
