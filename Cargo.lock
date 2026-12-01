@@ -881,6 +881,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-demo"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
+ "totem-core",
+ "totem-protocol",
+ "totem-server",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "totem-protocol"
 version = "0.1.0"
 dependencies = [

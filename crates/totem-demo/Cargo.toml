@@ -1,0 +1,22 @@
+[package]
+name = "totem-demo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Interactive zero-config Totem demo combining multi-domain simulated Adapters, Flows, AI Agent security demos, and an embedded web control plane."
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+totem-core = { path = "../totem-core" }
+totem-protocol = { path = "../totem-protocol" }
+totem-server = { path = "../totem-server" }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

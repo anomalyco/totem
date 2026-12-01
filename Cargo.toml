@@ -4,6 +4,7 @@ members = [
     "crates/totem-core",
     "crates/totem-protocol",
     "crates/totem-server",
+    "crates/totem-demo",
 ]
 
 [workspace.package]
