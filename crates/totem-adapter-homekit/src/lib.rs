@@ -1,0 +1,42 @@
+//! `totem-adapter-homekit`: Clean-room Apple HomeKit HAP-IP Bridge Adapter.
+//!
+//! Exposes any Totem Thing dynamically to Apple Home (iOS / macOS) strictly as
+//! a Totem `Adapter` consuming ONLY `totem-core`'s public API:
+//! - Clean-room HAP TLV8 codec with >255-byte fragmentation & reassembly ([`tlv8`])
+//! - Clean-room RFC 5054 3072-bit SRP-6a + HKDF-SHA512 + ChaCha20-Poly1305 ([`crypto`])
+//! - Pair-Setup (M1–M6), Pair-Verify (M1–M4), and `/pairings` management ([`pairing`])
+//! - Adapter-owned [`PairingStore`] with zero secrets in `totem-core` ([`store`])
+//! - Encrypted HAP session framing ([`session`])
+//! - mDNS `_hap._tcp` TXT builder + pluggable [`Advertiser`] trait ([`mdns`])
+//! - Dynamic Totem Thing <-> HAP Bridge Mapper with extensible [`ProjectionRegistry`] ([`mapper`])
+//! - HAP HTTP/1.1 + `EVENT/1.0` server & [`HomeKitBridgeAdapter`] ([`http`], [`server`], [`adapter`])
+//! - Simulated Apple Home controller client for E2E verification ([`client`])
+
+pub mod adapter;
+pub mod client;
+pub mod crypto;
+pub mod http;
+pub mod mapper;
+pub mod mdns;
+pub mod pairing;
+pub mod server;
+pub mod session;
+pub mod store;
+pub mod tlv8;
+
+pub use adapter::HomeKitBridgeAdapter;
+pub use client::{ClientError, ControllerIdentity, HapControllerClient};
+pub use mapper::{
+    hap_uuid, BridgeMapper, BridgeMetadata, CharacteristicRule, HapFormat, HapStatus, HapUnit,
+    ProjectionRegistry, SchemaProjectionRule, BRIDGE_ROOT_AID, MAX_BRIDGED_AID, MIN_BRIDGED_AID,
+};
+pub use mdns::{
+    Advertiser, AdvertiserError, HapServiceAdvertisement, InMemoryAdvertiser, UdpMdnsAdvertiser,
+    HAP_CATEGORY_BRIDGE, HAP_MDNS_SERVICE_TYPE,
+};
+pub use server::{map_rejection_to_hap_status, HomeKitBridgeConfig};
+pub use store::{
+    generate_pairing_id, validate_setup_code, BridgeIdentity, FilePairingStore,
+    InMemoryPairingStore, PairedController, PairingStore, PairingStoreError,
+};
+pub use tlv8::{PairingMethod, PairingPermissions, TlvError, TlvErrorCode, TlvItem, TlvList, TlvTag};
