@@ -63,6 +63,21 @@
 | SI-30 | **A request carries a mandatory deadline and an authority epoch; stale intent is never delivered.** Only `comfort` requests may queue offline. | Bus, links, owning Adapter; §5.6 |
 | SI-31 | **Resource bounds are per principal,** including instance slots and metered logging. | Runtime Adapter; §7.3 |
 
+### 1.3 Cross-check against `research/PRIMITIVES.md` (Invariants 1–11 & Decision 6)
+
+Every security invariant from the six-primitive break-test in [research/PRIMITIVES.md](../PRIMITIVES.md) maps directly onto the hardened controls in this document, with four red-team tightenings added on top:
+
+| `PRIMITIVES.md` control | Security property verified | Hardened tightening folded into this spec | Where |
+|---|---|---|---|
+| **Inv. 1 (Immutable `ThingId` + generation vs. mutable `Path`)** | Hardware replacement at a reused Path never silently inherits old Grants or history | Adapter supervision tree separated from Thing mount Paths; hardware swap mints a new `ThingId` unless explicitly migrated | [architecture.md](./architecture.md) §4.2, §4.4 |
+| **Inv. 2 & 3 (Causality/`hop_count` + Grant rate-limits)** | Stops multi-hop loops and hardware-damaging actuation bursts | Causality fields become bus-owned (anti-spoofing, RT-3-03); per-Grant caps augmented with a **Thing-scoped actuation ledger** so two Grants cannot sum to chatter a relay (RT-3-01) | §5.5; [architecture.md](./architecture.md) §3.5 |
+| **Inv. 4, 5 & 6 (Route delivery classes, in-memory `retained` schemas, request deadlines + `request.rejected`)** | Prevents telemetry starvation, closes boot races without disk writes, distinguishes failure modes | Edge-preserving per-source limits on the Safety lane (RT-3-04); mandatory non-optional `deadline_ms` + Thing authority epoch blocking stale offline unlocks (RT-3-06) | §5.6; [architecture.md](./architecture.md) §3.1, §3.3.4, §3.5.2 |
+| **Inv. 7 & 8 (Grants cover sandbox/egress/hardware + `allow`/`deny`/`ask` + monotonic child delegation)** | Blocks LAN port-scanning, SSRF, and child privilege escalation | Typed host-constructed egress (`HostId` + `RelPath`, RFC 1918 / NAT64 / DNS-rebinding / redirect blocking, §4); statically declared child grant templates in a Merkle closure fingerprint (F-2); fail-closed PEP | §4, §5.2, §7.3 |
+| **Inv. 9 (Provenance & taint against prompt injection)** | Blocks untrusted external text from driving physical-safety actions via LLMs | Clamped Schema `max_trust` + owner-signed `RiskBinding` (RT-2.5); upgraded from argument taint to **monotonic session control-flow taint** + graph-wide lethal-trifecta check + host-rendered approval prompts (XF-2.4) | §5.1, §6 |
+| **Inv. 10 (OOB stream handles bound to `grant_epoch`)** | Revoking a Grant kills live camera/audio streams immediately | Monotonic `grant_epoch` checked per request and per stream frame, bound to bus epoch so reboot cannot resurrect expired tokens (XF-2.3) | §5.6 |
+| **Inv. 11 (`ephemeral` schema tag)** | PINs, auth handshakes, and private events never reach Storage or LLM Adapters even under `/**` | Structural bus exclusion enforced before route delivery; zero disk writes in core | §6.8; [architecture.md](./architecture.md) §3.1.2 |
+| **Dec. 6 (Break the exfiltration triangle & Principle 8 credential custody)** | No untrusted Adapter holds raw secret bytes and internet egress simultaneously; core holds zero secrets | `vault.sealed` and per-family `auth.broker` forced into separate confined Tier 2 processes (RT-2.1); `secrets.materialize` deleted in favour of `use-secret`/`bind-transport` (RT-2.2); direct-secret escape hatch restricted to zero network route; honest `NoSealedSecrets` profile on TPM-less boards | §3.4–§3.7, §9.1 |
+
 ---
 
 ## 2. Threat model
