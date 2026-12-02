@@ -1,0 +1,30 @@
+[package]
+name = "totem-adapter-camera"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room ONVIF/RTSP camera adapter for Totem: retained camera.info@1, short-lived stream offers redeemed out of band at totem-media-proxy, motion/detection/doorbell events and PTZ control."
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+totem-adapter-sdk = { path = "../totem-adapter-sdk" }
+totem-core = { path = "../totem-core" }
+totem-media-proxy = { path = "../totem-media-proxy" }
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
+tokio-stream.workspace = true
+tower.workspace = true

@@ -2920,18 +2920,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "totem-adapter-calendar"
-version = "0.1.0"
-dependencies = [
- "axum",
- "serde",
- "serde_json",
- "tokio",
- "totem-adapter-sdk",
- "totem-adapter-vault",
-]
-
-[[package]]
 name = "totem-adapter-backup"
 version = "0.1.0"
 dependencies = [
@@ -2951,6 +2939,43 @@ dependencies = [
  "tracing",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "totem-adapter-calendar"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "serde",
+ "serde_json",
+ "tokio",
+ "totem-adapter-sdk",
+ "totem-adapter-vault",
+]
+
+[[package]]
+name = "totem-adapter-camera"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "parking_lot",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "totem-adapter-sdk",
+ "totem-core",
+ "totem-media-proxy",
+ "tower",
+ "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -3476,6 +3501,32 @@ dependencies = [
  "uuid",
  "webpki-roots 1.0.12",
  "zeroize",
+]
+
+[[package]]
+name = "totem-adapter-voice"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "parking_lot",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "totem-adapter-recorder",
+ "totem-adapter-sdk",
+ "totem-core",
+ "tower",
+ "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]

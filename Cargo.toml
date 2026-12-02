@@ -44,6 +44,8 @@ members = [
     "crates/totem-adapter-helpers",
     "crates/totem-mcp",
     "crates/totem-cli",
+    "crates/totem-adapter-camera",
+    "crates/totem-adapter-voice",
 ]
 
 [workspace.package]
