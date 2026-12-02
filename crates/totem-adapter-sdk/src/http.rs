@@ -700,7 +700,7 @@ fn build_reqwest_client(
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier))
             .with_no_client_auth();
-        tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
         builder = builder.use_preconfigured_tls(tls_config);
     } else {
         for pem in &config.extra_root_certs_pem {

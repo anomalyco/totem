@@ -282,7 +282,7 @@ impl TlsConnector {
             .with_safe_default_protocol_versions()
             .map_err(|e| SdkError::Tls(format!("TLS protocol version setup failed: {e}")))?;
 
-        let builder = if !config.use_webpki_roots && !pinned_ders.is_empty() {
+        let builder = if !pinned_ders.is_empty() {
             let verifier =
                 crate::tls_pin::PinnedBridgeCertVerifier::new(roots, pinned_ders, provider)?;
             base_builder
