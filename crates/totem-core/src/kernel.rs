@@ -1979,7 +1979,8 @@ pub enum RetainedUpdate {
     Store,
     /// Drop any value for the key (the Thing lost its last mount).
     Evict,
-    /// The schema is not retained (or is ephemeral): never cached.
+    /// Never cached: the schema is not retained (or is ephemeral), or the event is not a
+    /// state `Fact` — see [`is_retained_state_event`].
     Skip,
 }
 
@@ -2024,19 +2025,49 @@ pub fn is_retained_schema(schema: &Schema) -> bool {
     schema.retained && !schema.ephemeral
 }
 
+/// Whether an event of `kind` on `schema` may become the cached last value for its
+/// `(ThingId, SchemaName)` key.
+///
+/// Only a `Fact` is state. A correlated `Response` is a one-shot reply to a single requester,
+/// and a `Request` is a command, so neither is an observation of the Thing's state — but both
+/// may legitimately carry a retained schema name (an adapter is free to answer with its own
+/// state schema).
+///
+/// Caching them is a lost update. A handler publishes its state `Fact` inside its own
+/// critical section, but the SDK emits the correlated `Response` only *after* the handler
+/// future has returned, from up to 64 handler tasks at once and therefore outside that
+/// critical section. Both events then race for the same retained key and the last writer
+/// wins, so a reply carrying an older value silently overwrites a newer state `Fact` and the
+/// retained last value regresses. Retained replay would also hand that reply to later
+/// subscribers as though it were state.
+pub fn is_retained_state_event(schema: &Schema, kind: &EventKind) -> bool {
+    matches!(kind, EventKind::Fact) && is_retained_schema(schema)
+}
+
 /// Decides the retained-map effect of an emit.
 ///
 /// Invariant 1: state for a Thing that lost its last mount is never kept, so replaced
 /// hardware can never leak stale state to a later subscriber, and the map never reports a
 /// value older than one a live subscriber already received.
-pub fn decide_retained_update(schema: &Schema, has_mounts: bool) -> RetainedUpdate {
+///
+/// Invariant 5: only a `Fact` is ever stored — see [`is_retained_state_event`]. A `Request`,
+/// `Response` or `Rejection` on a retained schema still evicts a key whose Thing lost its
+/// last mount, but never becomes the cached last value.
+pub fn decide_retained_update(
+    schema: &Schema,
+    kind: &EventKind,
+    has_mounts: bool,
+) -> RetainedUpdate {
     if !is_retained_schema(schema) {
         return RetainedUpdate::Skip;
     }
-    if has_mounts {
+    if !has_mounts {
+        return RetainedUpdate::Evict;
+    }
+    if is_retained_state_event(schema, kind) {
         RetainedUpdate::Store
     } else {
-        RetainedUpdate::Evict
+        RetainedUpdate::Skip
     }
 }
 
@@ -4037,6 +4068,7 @@ impl KernelState {
         // Invariant 1 + Invariant 5: retained state only for Things that still have a mount.
         let update = decide_retained_update(
             &decision.schema,
+            &original.kind,
             self.paths.has_mounts(original.thing_id),
         );
         apply_retained_update(&mut self.retained, &original, update);

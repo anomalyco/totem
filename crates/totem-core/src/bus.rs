@@ -178,7 +178,8 @@ pub struct EventBus {
     grants: Arc<GrantTable>,
     /// In-memory last-value map (Invariant 5), keyed by `ThingId` then `SchemaName`.
     /// Values are shared behind `Arc`, so a retained emit and every fan-out copy reference one
-    /// immutable event.
+    /// immutable event. Only state `Fact`s are ever stored — see
+    /// [`kernel::is_retained_state_event`].
     retained: RwLock<RetainedMap>,
     /// Serializes retained emits that share a `(ThingId, SchemaName)` key, so the order a
     /// subscriber observes always matches the order the retained map was updated in.
@@ -625,6 +626,12 @@ impl EventBus {
         //
         // A non-retained schema never enters the retained map and can never be replayed, so it
         // needs no retained guard at all — the fast path never touches it.
+        //
+        // Inside, `kernel::decide_retained_update` keeps the cached last value a state `Fact`:
+        // a correlated `Response` may carry the same retained schema and is emitted outside
+        // the handler's own critical section, so caching it would let a stale reply overwrite
+        // a newer Fact (a lost update) and would replay that reply to later subscribers as
+        // though it were state.
         if kernel::is_retained_schema(&schema_desc) {
             // Same-key retained emits are serialized end to end so the order a subscriber
             // observes matches the order the retained map was updated in (last value wins).
@@ -636,6 +643,7 @@ impl EventBus {
                 // (hardware replaced or unmounted) while this emit was in flight.
                 let update = kernel::decide_retained_update(
                     &schema_desc,
+                    &original.kind,
                     self.paths.has_mounts(original.thing_id),
                 );
                 kernel::apply_retained_update(&mut retained_guard, &original, update);
