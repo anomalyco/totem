@@ -17,6 +17,25 @@
 //! never turned into a key, and a key outside `doors/<single segment>` is never turned into a
 //! request, so one malformed record can neither escape the adapter's owned prefix nor point
 //! the request somewhere else.
+//!
+//! Two modes are supported and differ only in the paths they use: [`LegacyRest`](AladdinApiMode::LegacyRest)
+//! polls `/v1/doors` and [`GenieOAuth2`](AladdinApiMode::GenieOAuth2) polls `/v2/doors`. Both
+//! `/v1/doors` and `/v2/doors` are **this crate's own placeholder surfaces**, chosen so the two
+//! modes can be exercised end to end. Neither is a verified vendor path: the vendor's published
+//! documentation describes a different shape, and the crate README's "Sources" and "Inferred"
+//! sections record what was read and what was guessed.
+//!
+//! Both modes are described by exactly the same values, decode the same door status words and
+//! are driven by the same host. That vocabulary — `open`, `opening`, `closed`, `closing` and
+//! `stopped`, plus an unknown fallback that keeps its text — is **this crate's own
+//! normalisation**, explicitly not a verified vendor list. The credential of either mode is
+//! injected by the host as a bearer header the codec never sees, so switching modes never moves
+//! a secret into this module.
+//!
+//! [`GenieOAuth2`](AladdinApiMode::GenieOAuth2) is an OAuth2-bearer-token mode: its credential
+//! is brokered by `totem-adapter-vault` and injected by the host, and the codec only ever
+//! describes a path. The wire shape of that mode is still to be confirmed against the vendor
+//! documentation; see the crate README's "Sources" and "Inferred" sections.
 
 use serde::{Deserialize, Serialize};
 
@@ -24,10 +43,43 @@ use totem_adapter_sdk::pure::{
     AlgebraError, HttpSpec, PollAdapter, SchemaTag, ThingDelta, ThingKey,
 };
 
+/// Which of this crate's two placeholder cloud surfaces the codec speaks.
+///
+/// The two modes exist so a host can exercise both a static-token surface and an
+/// OAuth2-bearer-token surface against the same codec. Neither mode's path is a verified vendor
+/// path; see the crate README's "Sources" and "Inferred" sections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AladdinApiMode {
+    /// This crate's own placeholder `/v1` REST surface, polled at [`LEGACY_DOORS_PATH`].
+    #[default]
+    LegacyRest,
+    /// An OAuth2-bearer-token mode, polled at this crate's own placeholder [`GENIE_DOORS_PATH`].
+    ///
+    /// The credential is brokered by `totem-adapter-vault` and injected by the host as
+    /// `Authorization: Bearer ...`; the codec never sees it. The wire shape of this mode is
+    /// still to be confirmed against the vendor documentation — see the crate README's
+    /// "Sources" and "Inferred" sections.
+    GenieOAuth2,
+}
+
+/// Door-list poll path of this crate's own placeholder [`LegacyRest`](AladdinApiMode::LegacyRest)
+/// surface.
+///
+/// This path is a placeholder chosen by this crate to exercise the mode; it is explicitly not a
+/// verified vendor path. See the crate README's "Inferred" section.
+pub const LEGACY_DOORS_PATH: &str = "/v1/doors";
+
+/// Door-list poll path of this crate's own placeholder [`GenieOAuth2`](AladdinApiMode::GenieOAuth2)
+/// surface.
+///
+/// This path is a placeholder chosen by this crate to exercise the mode; it is explicitly not a
+/// verified vendor path. See the crate README's "Inferred" section.
+pub const GENIE_DOORS_PATH: &str = "/v2/doors";
+
 /// The canonical cover schema this adapter emits.
 pub const COVER_SCHEMA_TAG: &str = "cover@1";
 
-/// One door as the cloud reports it in a poll response.
+/// One door as this crate's placeholder cloud surface reports it in a poll response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudDoorStatus {
     /// Cloud-side door identifier.
@@ -35,21 +87,26 @@ pub struct CloudDoorStatus {
     /// Optional human-readable label. Never used as an identifier.
     #[serde(default)]
     pub name: Option<String>,
-    /// Cloud-side state word (`closed`, `open`, `opening`, `closing`, `stopped`, ...).
+    /// State word, as normalised by this crate: `open`, `opening`, `closed`, `closing` or
+    /// `stopped`, with any other word kept verbatim as the unknown fallback. This is this
+    /// crate's own vocabulary, explicitly not a verified vendor list.
     pub state: String,
 }
 
-/// Body of the door-list poll response.
+/// Body of the door-list poll response, in this crate's placeholder shape.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudDoorListResponse {
     /// Every door the credential can see.
     pub doors: Vec<CloudDoorStatus>,
 }
 
-/// Body of a door command request.
+/// Body of a door command request, in this crate's placeholder shape.
+///
+/// The `action` field name is this crate's own choice and is explicitly not a verified vendor
+/// field; see the crate README's "Sources" and "Inferred" sections.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudDoorCommandRequest {
-    /// Command verb the cloud understands (`open`, `close`, `stop`).
+    /// Command verb this crate's placeholder surface accepts (`open`, `close`, `stop`).
     pub action: String,
 }
 
@@ -99,12 +156,15 @@ pub fn validate_door_id(id: &str) -> Result<(), AlgebraError> {
     Ok(())
 }
 
-/// Maps a cloud state word onto a `cover@1` payload.
+/// Maps a state word onto a `cover@1` payload.
 ///
-/// `closed` is `0.0`, `open` is `1.0`, and the transitional words (`opening`, `closing`,
-/// `stopped`) map to the midpoint because the cloud does not report a finer position. Any
-/// other word keeps its text and reports no position at all, so an unknown state is visible
-/// downstream instead of being guessed.
+/// The vocabulary handled here — `open`, `opening`, `closed`, `closing` and `stopped`, plus an
+/// unknown fallback — is **this crate's own normalisation**, explicitly not a verified vendor
+/// list, and both modes map it identically: `closed` is `0.0`, `open` is `1.0`, and the three
+/// transitional words (`opening`, `closing`, `stopped`) map to the midpoint because no finer
+/// position is available. Any other word keeps its text and reports no position at all, so an
+/// unknown state is visible downstream instead of being guessed. The word is lowercased first,
+/// so a surface that capitalises its states is normalised the same way in either mode.
 #[must_use]
 pub fn door_status_to_cover(status: &str) -> CoverPayload {
     let state = status.to_ascii_lowercase();
@@ -123,7 +183,7 @@ pub fn door_status_to_cover(status: &str) -> CoverPayload {
     }
 }
 
-/// Resolves a `cover@1` request payload into a cloud command verb.
+/// Resolves a `cover@1` request payload into the command verb this crate sends.
 ///
 /// Garage doors have no tilt actuator, so any `tilt` field is rejected rather than silently
 /// dropped. When `position` is supplied it must be finite and within `0.0..=1.0`, mapping
@@ -184,18 +244,72 @@ pub fn cover_request_to_action(cmd: &CoverPayload) -> Result<&'static str, Algeb
     ))
 }
 
-/// The pure Aladdin codec: a zero-sized value implementing [`PollAdapter`].
+/// The pure Aladdin codec: a small copyable value implementing [`PollAdapter`].
 ///
-/// It holds no state of its own. Everything a poll learns is expressed as deltas, which is why
-/// the associated [`State`](PollAdapter::State) is the unit type.
+/// The only thing it holds is the [`AladdinApiMode`] it speaks, which selects the paths of the
+/// requests it describes. It holds no state of its own beyond that: everything a poll learns is
+/// expressed as deltas, which is why the associated [`State`](PollAdapter::State) is the unit
+/// type.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct AladdinCodec;
+pub struct AladdinCodec {
+    /// Which mode the described requests belong to.
+    mode: AladdinApiMode,
+}
 
 impl AladdinCodec {
-    /// Creates the codec.
+    /// Creates the codec for the placeholder `/v1` surface.
+    ///
+    /// This is the behaviour the adapter had before the OAuth2 mode existed: every path is
+    /// under [`LEGACY_DOORS_PATH`], this crate's own placeholder surface.
     #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self {
+            mode: AladdinApiMode::LegacyRest,
+        }
+    }
+
+    /// Creates the codec for an explicit [`AladdinApiMode`].
+    #[must_use]
+    pub const fn with_mode(mode: AladdinApiMode) -> Self {
+        Self { mode }
+    }
+
+    /// Creates the codec for the OAuth2-bearer-token mode.
+    ///
+    /// The mode polls this crate's own placeholder [`GENIE_DOORS_PATH`] surface, which is not a
+    /// verified vendor path; the credential is brokered by `totem-adapter-vault` and injected by
+    /// the host. See the crate README's "Sources" and "Inferred" sections.
+    #[must_use]
+    pub const fn genie_oauth2() -> Self {
+        Self {
+            mode: AladdinApiMode::GenieOAuth2,
+        }
+    }
+
+    /// The mode this codec speaks.
+    #[must_use]
+    pub const fn mode(&self) -> AladdinApiMode {
+        self.mode
+    }
+
+    /// The door-list path this mode polls.
+    #[must_use]
+    pub const fn doors_path(&self) -> &'static str {
+        match self.mode {
+            AladdinApiMode::LegacyRest => LEGACY_DOORS_PATH,
+            AladdinApiMode::GenieOAuth2 => GENIE_DOORS_PATH,
+        }
+    }
+
+    /// The command path for one already-validated door id in this mode.
+    ///
+    /// Crate-internal on purpose: `door_id` must already have passed [`validate_door_id`], and
+    /// this helper only assembles text and never validates, so it is not part of the public API.
+    /// [`PollAdapter::encode_command`] validates the id first, and the spec it returns is
+    /// validated before it leaves the codec, so no caller outside this module needs the
+    /// unvalidated form.
+    fn command_path(&self, door_id: &str) -> String {
+        format!("{}/{door_id}/command", self.doors_path())
     }
 }
 
@@ -204,7 +318,7 @@ impl PollAdapter for AladdinCodec {
     type Command = CoverPayload;
 
     fn poll_spec(&self) -> HttpSpec {
-        HttpSpec::get("/v1/doors")
+        HttpSpec::get(self.doors_path())
     }
 
     fn decode_poll(
@@ -251,12 +365,16 @@ impl PollAdapter for AladdinCodec {
         validate_door_id(id).map_err(|_| AlgebraError::UnknownThing { key: key.clone() })?;
 
         let action = cover_request_to_action(&cmd)?;
-        HttpSpec::post_json(
-            format!("/v1/doors/{id}/command"),
+        let spec = HttpSpec::post_json(
+            self.command_path(id),
             &CloudDoorCommandRequest {
                 action: action.to_string(),
             },
-        )
+        )?;
+        // The host validates again before it performs anything; checking here means a spec
+        // this codec could never legally describe is reported as a value instead of escaping.
+        spec.validate()?;
+        Ok(spec)
     }
 
     fn decode_command_response(
@@ -414,7 +532,7 @@ mod tests {
 
     #[test]
     fn poll_carries_the_cover_schema_on_every_delta() {
-        let codec = AladdinCodec;
+        let codec = AladdinCodec::new();
         let (_, deltas) = codec
             .decode_poll(&(), 200, POLL_FIXTURE)
             .expect("valid poll");
@@ -431,7 +549,7 @@ mod tests {
 
     #[test]
     fn poll_rejects_non_2xx_and_malformed_bodies() {
-        let codec = AladdinCodec;
+        let codec = AladdinCodec::new();
 
         for status in [0, 199, 300, 404, 503] {
             match codec.decode_poll(&(), status, b"{}") {
@@ -616,7 +734,7 @@ mod tests {
 
     #[test]
     fn encode_command_emits_a_validated_relative_post() {
-        let codec = AladdinCodec;
+        let codec = AladdinCodec::new();
         let spec = codec
             .encode_command(&(), &key("doors/bay-1"), command(Some("open"), None, None))
             .expect("command encodes");
@@ -641,7 +759,7 @@ mod tests {
 
     #[test]
     fn commands_for_keys_this_adapter_does_not_own_are_rejected() {
-        let codec = AladdinCodec;
+        let codec = AladdinCodec::new();
         for raw in [
             "elsewhere/bay-1",
             "doors/bay-1/extra",
@@ -658,7 +776,7 @@ mod tests {
 
     #[test]
     fn command_response_is_correlated_and_normalized() {
-        let codec = AladdinCodec;
+        let codec = AladdinCodec::new();
         let door = key("doors/bay-1");
         let body = br#"{"id":"bay-1","name":"Main","state":"open"}"#;
 
@@ -686,7 +804,7 @@ mod tests {
 
     #[test]
     fn command_response_for_another_door_is_rejected() {
-        let codec = AladdinCodec;
+        let codec = AladdinCodec::new();
         let requested = key("doors/bay-1");
         for body in [
             br#"{"id":"bay-2","state":"open"}"#.as_slice(),
@@ -704,7 +822,7 @@ mod tests {
 
     #[test]
     fn command_response_rejects_non_2xx_and_malformed_bodies() {
-        let codec = AladdinCodec;
+        let codec = AladdinCodec::new();
         let door = key("doors/bay-1");
 
         match codec.decode_command_response(&(), &door, 401, b"") {
@@ -719,7 +837,7 @@ mod tests {
 
     #[test]
     fn every_emitted_spec_is_safe_for_the_host() {
-        let codec = AladdinCodec;
+        let codec = AladdinCodec::new();
 
         let poll = codec.poll_spec();
         assert_eq!(poll.relative_path, "/v1/doors");
@@ -760,5 +878,215 @@ mod tests {
             serde_json::from_value(serde_json::json!({"action": "Open"})).expect("deserializes");
         assert_eq!(parsed.action.as_deref(), Some("Open"));
         assert_eq!(parsed.position, None);
+    }
+
+    /// Every mode the codec can speak, with the placeholder door-list path each one polls.
+    const MODES: [(AladdinApiMode, &str); 2] = [
+        (AladdinApiMode::LegacyRest, LEGACY_DOORS_PATH),
+        (AladdinApiMode::GenieOAuth2, GENIE_DOORS_PATH),
+    ];
+
+    #[test]
+    fn each_mode_polls_and_commands_its_own_surface() {
+        assert_eq!(LEGACY_DOORS_PATH, "/v1/doors");
+        assert_eq!(GENIE_DOORS_PATH, "/v2/doors");
+
+        let legacy = AladdinCodec::new();
+        assert_eq!(legacy.mode(), AladdinApiMode::LegacyRest);
+        assert_eq!(legacy.doors_path(), "/v1/doors");
+        assert_eq!(legacy.poll_spec().relative_path, "/v1/doors");
+        assert_eq!(
+            legacy
+                .encode_command(&(), &key("doors/bay-1"), command(Some("open"), None, None))
+                .expect("command encodes")
+                .relative_path,
+            "/v1/doors/bay-1/command"
+        );
+
+        let genie = AladdinCodec::genie_oauth2();
+        assert_eq!(genie.mode(), AladdinApiMode::GenieOAuth2);
+        assert_eq!(genie.doors_path(), "/v2/doors");
+        assert_eq!(genie.poll_spec().relative_path, "/v2/doors");
+        assert_eq!(
+            genie
+                .encode_command(&(), &key("doors/bay-1"), command(Some("open"), None, None))
+                .expect("command encodes")
+                .relative_path,
+            "/v2/doors/bay-1/command"
+        );
+
+        for codec in [legacy, genie] {
+            let poll = codec.poll_spec();
+            assert_eq!(poll.method.as_str(), "GET");
+            poll.validate().expect("poll spec is host-safe");
+
+            let spec = codec
+                .encode_command(&(), &key("doors/bay-1"), command(Some("open"), None, None))
+                .expect("command encodes");
+            assert_eq!(spec.method.as_str(), "POST");
+            assert_eq!(
+                spec.relative_path,
+                format!("{}/bay-1/command", codec.doors_path())
+            );
+            assert_eq!(
+                spec.body.as_deref(),
+                Some(br#"{"action":"open"}"#.as_slice())
+            );
+            spec.validate().expect("command spec is host-safe");
+        }
+    }
+
+    #[test]
+    fn every_mode_emits_specs_the_host_accepts() {
+        for (mode, path) in MODES {
+            let codec = AladdinCodec::with_mode(mode);
+
+            let poll = codec.poll_spec();
+            poll.validate()
+                .unwrap_or_else(|err| panic!("{mode:?} poll spec is not host-safe: {err}"));
+            assert_eq!(poll.relative_path, path);
+
+            for id in ["bay-1", "BAY_2", "9", "a-b_c"] {
+                for cmd in [
+                    command(Some("open"), None, None),
+                    command(Some("close"), None, None),
+                    command(Some("stop"), None, None),
+                    command(None, Some(0.0), None),
+                    command(None, Some(1.0), None),
+                ] {
+                    let spec = codec
+                        .encode_command(&(), &key(&format!("doors/{id}")), cmd)
+                        .expect("command encodes");
+                    spec.validate().unwrap_or_else(|err| {
+                        panic!("{mode:?} spec for {id} is not host-safe: {err}")
+                    });
+                    assert!(spec.relative_path.starts_with(path), "{mode:?} {id}");
+                    assert!(!spec.relative_path.contains("://"), "{mode:?} {id}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_normalised_status_vocabulary_is_fully_covered() {
+        for (word, position) in [
+            ("open", 1.0),
+            ("opening", 0.5),
+            ("closed", 0.0),
+            ("closing", 0.5),
+            ("stopped", 0.5),
+        ] {
+            let cover = door_status_to_cover(word);
+            assert_eq!(cover.position, Some(position), "{word}");
+            assert_eq!(cover.state.as_deref(), Some(word), "{word}");
+            assert_eq!(cover.tilt, None, "{word}");
+            assert_eq!(cover.action, None, "{word}");
+        }
+
+        // A word outside the vocabulary keeps its lowercased text and claims no position.
+        for word in ["Jammed", "unknown", ""] {
+            let cover = door_status_to_cover(word);
+            let lowered = word.to_ascii_lowercase();
+            assert_eq!(cover.position, None, "{word}");
+            assert_eq!(cover.state.as_deref(), Some(lowered.as_str()), "{word}");
+            assert_eq!(cover.tilt, None, "{word}");
+            assert_eq!(cover.action, None, "{word}");
+        }
+
+        // Both surfaces decode the same recorded bytes into the same deltas: the mode selects
+        // paths only, never the vocabulary.
+        let (_, baseline) = AladdinCodec::new()
+            .decode_poll(&(), 200, POLL_FIXTURE)
+            .expect("valid poll");
+        for (mode, _) in MODES {
+            let codec = AladdinCodec::with_mode(mode);
+            let (_, deltas) = codec
+                .decode_poll(&(), 200, POLL_FIXTURE)
+                .expect("valid poll");
+            assert_eq!(
+                upserts(&deltas),
+                upserts(&baseline),
+                "{mode:?} decodes exactly like the original surface"
+            );
+        }
+    }
+
+    #[test]
+    fn modes_round_trip_and_the_default_is_the_original_surface() {
+        assert_eq!(AladdinApiMode::default(), AladdinApiMode::LegacyRest);
+        assert_eq!(AladdinCodec::default(), AladdinCodec::new());
+        assert_eq!(AladdinCodec::default().mode(), AladdinApiMode::LegacyRest);
+        assert_eq!(
+            AladdinCodec::default().poll_spec().relative_path,
+            LEGACY_DOORS_PATH
+        );
+
+        for mode in [AladdinApiMode::LegacyRest, AladdinApiMode::GenieOAuth2] {
+            let codec = AladdinCodec::with_mode(mode);
+            assert_eq!(codec.mode(), mode);
+            assert_eq!(AladdinCodec::with_mode(codec.mode()), codec);
+            // The codec is copyable, so handing it around by value keeps the mode.
+            let copied = codec;
+            assert_eq!(copied.mode(), mode);
+            assert_eq!(copied, codec);
+        }
+
+        assert_ne!(
+            AladdinCodec::genie_oauth2().poll_spec(),
+            AladdinCodec::new().poll_spec()
+        );
+        assert_ne!(AladdinCodec::genie_oauth2(), AladdinCodec::new());
+    }
+
+    #[test]
+    fn the_codec_carries_no_credential_clock_or_io() {
+        for (mode, _) in MODES {
+            let codec = AladdinCodec::with_mode(mode);
+
+            // No credential: the poll sets no header, no query pair and no body at all, and the
+            // command sets only its content type. Validation, which rejects every host-owned
+            // header and any opaque vault handle text, passes on both.
+            let poll = codec.poll_spec();
+            assert!(poll.headers.is_empty(), "{mode:?} poll sets no header");
+            assert!(poll.query.is_empty(), "{mode:?} poll sets no query pair");
+            assert!(poll.body.is_none(), "{mode:?} poll sends no body");
+            poll.validate().expect("poll spec is host-safe");
+
+            let encoded = codec
+                .encode_command(&(), &key("doors/bay-1"), command(Some("open"), None, None))
+                .expect("command encodes");
+            assert_eq!(
+                encoded.headers,
+                vec![("Content-Type".to_string(), "application/json".to_string())],
+                "{mode:?} command sets only its content type"
+            );
+            assert!(
+                encoded.query.is_empty(),
+                "{mode:?} command sets no query pair"
+            );
+            assert_eq!(
+                encoded.body.as_deref(),
+                Some(br#"{"action":"open"}"#.as_slice()),
+                "{mode:?} command body carries the verb and nothing else"
+            );
+            encoded.validate().expect("command spec is host-safe");
+
+            // No clock and no I/O: nothing is remembered between calls and nothing depends on
+            // when or how often a call happens, so every value is reproduced exactly.
+            let (first_state, first) = codec
+                .decode_poll(&(), 200, POLL_FIXTURE)
+                .expect("valid poll");
+            let (second_state, second) = codec
+                .decode_poll(&(), 200, POLL_FIXTURE)
+                .expect("valid poll");
+            assert_eq!(first_state, ());
+            assert_eq!(second_state, ());
+            assert_eq!(first, second, "{mode:?} decodes the same bytes identically");
+            assert_eq!(
+                codec.encode_command(&(), &key("doors/bay-1"), command(Some("open"), None, None)),
+                codec.encode_command(&(), &key("doors/bay-1"), command(Some("open"), None, None)),
+                "{mode:?} encodes the same command identically"
+            );
+        }
     }
 }

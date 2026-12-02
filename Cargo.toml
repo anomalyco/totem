@@ -33,6 +33,7 @@ members = [
     "crates/totem-adapter-hue",
     "crates/totem-adapter-insteon",
     "crates/totem-adapter-aladdin",
+    "crates/totem-adapter-shelly",
     "crates/totem-adapter-sun",
     "crates/totem-adapter-setup",
     "crates/totem-mcp",

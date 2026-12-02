@@ -17,8 +17,10 @@
 //! # Safety
 //!
 //! `cover@1` is [`SafetyClass::Critical`](totem_adapter_sdk::totem_core::SafetyClass::Critical),
-//! so an unpinned grant on a door is downgraded to `Ask` by the core and a tainted LLM request
-//! is denied before the adapter ever sees it. A door id that is not one safe path segment is
+//! so an unpinned path-glob grant on a door is downgraded to `Ask` by the core and an open or
+//! close suspends until a human approves it. A tainted LLM request is a separate matter: the core
+//! denies it before the adapter ever sees it only when a matching grant carries the
+//! `deny_tainted_llm` constraint. A door id that is not one safe path segment is
 //! never turned into a key, and a key the adapter does not own is never turned into a request.
 //!
 //! # Example
@@ -45,13 +47,14 @@ pub mod codec;
 pub mod host;
 
 pub use codec::{
-    cover_request_to_action, door_status_to_cover, validate_door_id, AladdinCodec,
+    cover_request_to_action, door_status_to_cover, validate_door_id, AladdinApiMode, AladdinCodec,
     CloudDoorCommandRequest, CloudDoorListResponse, CloudDoorStatus, CoverPayload,
-    COVER_SCHEMA_TAG,
+    COVER_SCHEMA_TAG, GENIE_DOORS_PATH, LEGACY_DOORS_PATH,
 };
 
 #[cfg(feature = "host")]
 pub use host::{
     build_aladdin_adapter, build_aladdin_adapter_with_broker, build_aladdin_interpreter,
-    AladdinConfig, DEFAULT_CLOUD_HOST_PATTERN,
+    build_aladdin_interpreter_with_mode, AladdinConfig, DEFAULT_CLOUD_HOST_PATTERN,
+    GENIE_API_HOST_PATTERN, GENIE_TOKEN_HOST_PATTERN,
 };

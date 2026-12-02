@@ -17,6 +17,9 @@ totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }
 totem-adapter-vault = { path = "../totem-adapter-vault", optional = true }
 
 [dev-dependencies]
+async-trait.workspace = true
 axum.workspace = true
+chrono.workspace = true
+reqwest = { workspace = true, features = ["json"] }
 tokio.workspace = true
 totem-adapter-vault = { path = "../totem-adapter-vault" }
