@@ -51,9 +51,17 @@ totem-adapter-hue = { path = "../totem-adapter-hue" }
 totem-adapter-lutron = { path = "../totem-adapter-lutron" }
 totem-adapter-insteon = { path = "../totem-adapter-insteon" }
 totem-adapter-homekit = { path = "../totem-adapter-homekit" }
+totem-adapter-homekit-controller = { path = "../totem-adapter-homekit-controller" }
 totem-adapter-mqtt = { path = "../totem-adapter-mqtt" }
+totem-adapter-esphome = { path = "../totem-adapter-esphome" }
+totem-adapter-zwave = { path = "../totem-adapter-zwave" }
+totem-adapter-matter = { path = "../totem-adapter-matter" }
 totem-adapter-aladdin = { path = "../totem-adapter-aladdin" }
+totem-adapter-notify = { path = "../totem-adapter-notify" }
+totem-adapter-presence = { path = "../totem-adapter-presence" }
+totem-adapter-energy = { path = "../totem-adapter-energy" }
 totem-adapter-discovery = { path = "../totem-adapter-discovery" }
+totem-adapter-setup = { path = "../totem-adapter-setup" }
 totem-adapter-federation = { path = "../totem-adapter-federation" }
 
 [dev-dependencies]

@@ -3291,6 +3291,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-adapter-setup"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "totem-adapter-discovery",
+ "totem-adapter-homekit-controller",
+ "totem-adapter-hue",
+ "totem-adapter-lutron",
+ "totem-adapter-sdk",
+ "totem-adapter-vault",
+ "totem-core",
+ "tracing",
+ "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "totem-adapter-state"
 version = "0.1.0"
 dependencies = [
@@ -3460,19 +3485,27 @@ dependencies = [
  "totem-adapter-aladdin",
  "totem-adapter-clock",
  "totem-adapter-discovery",
+ "totem-adapter-energy",
+ "totem-adapter-esphome",
  "totem-adapter-federation",
  "totem-adapter-flow",
  "totem-adapter-ha-bridge",
  "totem-adapter-homekit",
+ "totem-adapter-homekit-controller",
  "totem-adapter-hue",
  "totem-adapter-insteon",
  "totem-adapter-lutron",
+ "totem-adapter-matter",
  "totem-adapter-mqtt",
+ "totem-adapter-notify",
+ "totem-adapter-presence",
  "totem-adapter-recorder",
  "totem-adapter-sdk",
+ "totem-adapter-setup",
  "totem-adapter-state",
  "totem-adapter-sun",
  "totem-adapter-vault",
+ "totem-adapter-zwave",
  "totem-core",
  "totem-protocol",
  "totem-server",

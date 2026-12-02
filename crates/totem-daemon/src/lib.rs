@@ -13,11 +13,16 @@
 
 pub mod backup;
 pub mod config;
+pub mod ha_readonly;
 pub mod runtime;
 
 pub use backup::{
     create_encrypted_backup, restore_encrypted_backup, BackupCreateRequest, BackupError,
     BackupKdfParams, BackupManifest, BackupRestoreReport, BackupRestoreTargets,
 };
-pub use config::{ConfigError, DaemonConfig};
+pub use config::{ConfigError, DaemonConfig, SafetyProfile};
+pub use ha_readonly::{
+    is_read_only_allowed_type, ReadOnlyHaBridgeAdapter, ReadOnlyWsConnection, ReadOnlyWsTransport,
+    READ_ONLY_ALLOWED_HA_TYPES,
+};
 pub use runtime::{DaemonError, DaemonRuntime, RunningDaemon};

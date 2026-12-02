@@ -34,6 +34,7 @@ members = [
     "crates/totem-adapter-insteon",
     "crates/totem-adapter-aladdin",
     "crates/totem-adapter-sun",
+    "crates/totem-adapter-setup",
     "crates/totem-mcp",
     "crates/totem-cli",
 ]

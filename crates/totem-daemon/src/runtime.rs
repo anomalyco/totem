@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path as FsPath;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,25 +26,38 @@ use totem_adapter_clock::{build_clock_adapter, ClockConfig, ClockDriver, TickSch
 use totem_adapter_discovery::{
     DiscoveryAdapter, DiscoveryAdapterConfig, DiscoveryListener, UdpMdnsListener, UdpSsdpListener,
 };
+use totem_adapter_energy::{EnergyAdapter, EnergyConfig, EnergyRole, TariffSchedule, TariffTier};
+use totem_adapter_esphome::{build_esphome_adapter, EsphomeConfig, NoisePsk, TcpEsphomeConnector};
 use totem_adapter_federation::{
     validate_federation_ws_url, FederationEdgeAdapter, FederationEdgeConfig, FederationHubAdapter,
     FederationHubConfig, PathPrefixMap, PeerMountRule,
 };
 use totem_adapter_flow::{FlowEngineAdapter, FlowEngineConfig, FlowSpec};
-use totem_adapter_ha_bridge::{HaBridgeAdapter, HaBridgeConfig, SecretToken};
+use totem_adapter_ha_bridge::{BridgeStatus, HaBridgeAdapter, HaBridgeConfig, SecretToken};
 use totem_adapter_homekit::{
     Advertiser, FilePairingStore, HomeKitBridgeAdapter, HomeKitBridgeConfig, InMemoryAdvertiser,
     MdnsSdAdvertiser, PairingStore, UdpMdnsAdvertiser,
 };
+use totem_adapter_homekit_controller::{
+    FileControllerStore, HomeKitControllerAdapter, HomeKitControllerConfig,
+};
 use totem_adapter_hue::{HueAdapter, HueAdapterConfig};
 use totem_adapter_insteon::{InsteonAdapter, InsteonConfig, SerialPortTransport};
 use totem_adapter_lutron::{build_lutron_tls_adapter, leap_tls_config, LutronConfig};
+use totem_adapter_matter::{build_matter_adapter, MatterConfig};
 use totem_adapter_mqtt::{
     MqttAdapter, MqttAdapterConfig, MqttTransport, RumqttcConfig, RumqttcTransport,
 };
+use totem_adapter_notify::{
+    build_notify_adapter, MockSink, NotifyAdapterConfig, NotifySink, NtfySink, PushoverSink,
+    SignedWebhookSink, DEFAULT_PUSHOVER_API_URL,
+};
+use totem_adapter_presence::{FusionConfig, PresenceAdapter, PresenceAdapterConfig, ZoneConfig};
 use totem_adapter_recorder::{
     start_recorder, RecorderConfig, RecorderHandle, RecorderStorage, RetentionPolicy,
 };
+use totem_adapter_sdk::{EgressPolicy, HttpClient, HttpClientConfig};
+use totem_adapter_setup::{SetupAdapter, SetupAdapterConfig};
 use totem_adapter_state::{
     restore_state_into_bus, StartupRestoreReport, StateAdapter, StateConfig, StateStorage,
     StateStore,
@@ -53,6 +67,7 @@ use totem_adapter_vault::{
     DisabledOAuthRefresher, EgressBroker, EgressBrokerConfig, OAuthBroker, SystemDnsResolver,
     VaultAdapter, VaultStore,
 };
+use totem_adapter_zwave::{build_zwave_adapter, ZwaveConfig};
 use totem_core::{
     Adapter, AdapterManifest, AdapterStatus, BusAction, CoreError, EgressRule, EventBus, Grant,
     GrantEffect, GrantTable, GrantTarget, Path as TotemPath, PathGlob, PrincipalId, PrincipalKind,
@@ -63,7 +78,8 @@ use totem_server::{build_router, generate_csprng_root_token, provision_root_toke
 use tower::limit::ConcurrencyLimitLayer;
 use zeroize::Zeroizing;
 
-use crate::config::DaemonConfig;
+use crate::config::{DaemonConfig, NotifyChannelKind, SafetyProfile};
+use crate::ha_readonly::ReadOnlyHaBridgeAdapter;
 
 /// Errors raised while assembling or shutting down a Totem node.
 #[derive(Debug, thiserror::Error)]
@@ -107,7 +123,13 @@ pub struct RunningDaemon {
     restore_report: StartupRestoreReport,
     clock_driver: Option<ClockDriver>,
     recorder_handle: Option<RecorderHandle>,
+    vault_store: Option<Arc<VaultStore>>,
     critical_adapters: Vec<PrincipalId>,
+    enabled_adapters: Vec<&'static str>,
+    safety_profile: SafetyProfile,
+    ha_bridge_read_only: Option<bool>,
+    ha_bridge_blocked_writes: Option<Arc<AtomicU64>>,
+    ha_bridge_status: Option<watch::Receiver<BridgeStatus>>,
     revocation_stop_tx: watch::Sender<bool>,
     revocation_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -156,6 +178,75 @@ impl RunningDaemon {
         self.recorder_handle.as_ref()
     }
 
+    /// Returns the shared Vault store when the Vault Adapter is enabled.
+    ///
+    /// The same store backs the `SetupAdapter`, so callers can inspect sealed
+    /// `secret://` entries without opening the Vault a second time.
+    pub fn vault_store(&self) -> Option<&Arc<VaultStore>> {
+        self.vault_store.as_ref()
+    }
+
+    /// Returns the names of every Adapter that booted, in startup order.
+    pub fn enabled_adapters(&self) -> &[&'static str] {
+        &self.enabled_adapters
+    }
+
+    /// Returns the house-safety profile the node started with.
+    pub fn safety_profile(&self) -> SafetyProfile {
+        self.safety_profile
+    }
+
+    /// Returns whether the Home Assistant bridge booted as a read-only mirror.
+    ///
+    /// `None` means the bridge Adapter is not enabled.
+    pub fn ha_bridge_read_only(&self) -> Option<bool> {
+        self.ha_bridge_read_only
+    }
+
+    /// Returns how many outbound Home Assistant commands the read-only wire
+    /// firewall has blocked so far (`0` when the bridge is not read-only).
+    pub fn ha_bridge_blocked_writes(&self) -> u64 {
+        self.ha_bridge_blocked_writes
+            .as_ref()
+            .map(|counter| counter.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    /// Returns the last observed Home Assistant bridge status, if it booted.
+    pub fn ha_bridge_status(&self) -> Option<BridgeStatus> {
+        self.ha_bridge_status
+            .as_ref()
+            .map(|status| status.borrow().clone())
+    }
+
+    /// Starts a root Adapter dynamically and returns its principal.
+    ///
+    /// Under `safety_profile = side_by_side_readonly` a writable Adapter (one that
+    /// accepts at least one Schema) is refused before the supervisor ever sees it.
+    /// The new principal is immediately covered by the monotone
+    /// `setup.flow.step@1` Receive Deny (S1-21), exactly like a startup Adapter.
+    pub fn start_adapter(&self, adapter: Arc<dyn Adapter>) -> Result<PrincipalId, DaemonError> {
+        if self.safety_profile == SafetyProfile::SideBySideReadonly
+            && !adapter.manifest().schemas_accepted.is_empty()
+        {
+            return Err(DaemonError::Startup(
+                "cannot start writable adapter under safety_profile = side_by_side_readonly"
+                    .to_string(),
+            ));
+        }
+        start_guarded_root_adapter(&self.supervisor, self.bus.grants().as_ref(), adapter)
+    }
+
+    /// Stops an Adapter cleanly, revoking its Grants. Returns `false` when it was unknown.
+    pub fn stop_adapter(&self, principal: &PrincipalId) -> bool {
+        self.supervisor.stop_adapter(principal)
+    }
+
+    /// Returns the lifecycle status of an Adapter.
+    pub fn adapter_status(&self, principal: &PrincipalId) -> Option<AdapterStatus> {
+        self.supervisor.status(principal)
+    }
+
     /// Returns any critical Adapter that entered `Failed` or `Stopped` unexpectedly.
     pub fn failed_critical_adapters(&self) -> Vec<(PrincipalId, String)> {
         let mut failed = Vec::new();
@@ -165,7 +256,10 @@ impl RunningDaemon {
                     failed.push((principal.clone(), message));
                 }
                 Some(AdapterStatus::Stopped) | None => {
-                    failed.push((principal.clone(), "adapter stopped unexpectedly".to_string()));
+                    failed.push((
+                        principal.clone(),
+                        "adapter stopped unexpectedly".to_string(),
+                    ));
                 }
                 Some(AdapterStatus::Starting | AdapterStatus::Running) => {}
             }
@@ -199,7 +293,11 @@ impl RunningDaemon {
         // Yield briefly so final blocking SQLite writes observe the shutdown signal.
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        let checkpoint_err = self.state_store.checkpoint_wal().err().map(DaemonError::from);
+        let checkpoint_err = self
+            .state_store
+            .checkpoint_wal()
+            .err()
+            .map(DaemonError::from);
         if let Some(err) = first_err.or(checkpoint_err) {
             return Err(err);
         }
@@ -266,14 +364,25 @@ impl DaemonRuntime {
         let restore_report = restore_state_into_bus(state_store.as_ref(), bus.as_ref())?;
         bootstrap_root_grants(&bus)?;
 
+        // S1-01: every principal restored from durable state must be unable to passively
+        // observe ephemeral setup steps, exactly like root and freshly authenticated callers.
+        let grants = bus.grants();
+        for record in state_store.list_principals()? {
+            deny_setup_step_receive(grants.as_ref(), &record.principal)?;
+        }
+
         let mut critical_adapters: Vec<PrincipalId> = Vec::new();
+        let mut enabled_adapters: Vec<&'static str> = Vec::new();
 
         let state_adapter = Arc::new(StateAdapter::from_store(
             StateConfig::new(),
             Arc::clone(&state_store),
         )?);
-        let state_principal = state_adapter.manifest().principal.clone();
-        supervisor.start_root_adapter(Arc::clone(&state_adapter) as Arc<dyn Adapter>)?;
+        let state_principal = start_guarded_root_adapter(
+            &supervisor,
+            grants.as_ref(),
+            Arc::clone(&state_adapter) as Arc<dyn Adapter>,
+        )?;
         wait_adapter_ready(
             &supervisor,
             &state_principal,
@@ -282,22 +391,32 @@ impl DaemonRuntime {
         )
         .await?;
         critical_adapters.push(state_principal);
+        enabled_adapters.push("state");
 
         let mut clock_driver = None;
         let mut recorder_handle = None;
+        let mut vault_store: Option<Arc<VaultStore>> = None;
 
         if let Some(vault) = config.vault.as_ref().filter(|section| section.enabled) {
-            let p = start_vault_adapter(&supervisor, vault)?;
+            let (p, store) = start_vault_adapter(&supervisor, grants.as_ref(), vault)?;
             critical_adapters.push(p);
+            vault_store = Some(store);
+            enabled_adapters.push("vault");
         }
 
         if let Some(recorder) = config.recorder.as_ref().filter(|section| section.enabled) {
             let handle = start_recorder_adapter(&supervisor, recorder, &config.daemon.data_dir)?;
             let rec_principal = handle.recorder_principal().clone();
+            // `start_recorder` starts both `/adapters/recorder` and `/adapters/recorder-query`
+            // through the recorder crate rather than the guarded wrapper, so install the
+            // `setup.flow.step@1` Receive Deny on both principals here (S1-21).
+            deny_setup_step_receive(grants.as_ref(), &rec_principal)?;
+            deny_setup_step_receive(grants.as_ref(), handle.query_principal())?;
             wait_adapter_ready(&supervisor, &rec_principal, handle.wait_ready(), "recorder")
                 .await?;
             critical_adapters.push(rec_principal);
             recorder_handle = Some(handle);
+            enabled_adapters.push("recorder");
         }
 
         if let Some(clock) = config.clock.as_ref().filter(|section| section.enabled) {
@@ -312,10 +431,14 @@ impl DaemonRuntime {
                 .collect::<Vec<_>>();
             let (adapter, driver) = build_clock_adapter(ClockConfig::new(schedules))
                 .map_err(|err| adapter_failed("clock", err))?;
-            let clock_principal = adapter.manifest().principal.clone();
-            supervisor.start_root_adapter(adapter as Arc<dyn Adapter>)?;
+            let clock_principal = start_guarded_root_adapter(
+                &supervisor,
+                grants.as_ref(),
+                adapter as Arc<dyn Adapter>,
+            )?;
             wait_adapter_ready(&supervisor, &clock_principal, driver.wait_ready(), "clock").await?;
             clock_driver = Some(driver);
+            enabled_adapters.push("clock");
         }
 
         if let Some(sun) = config.sun.as_ref().filter(|section| section.enabled) {
@@ -325,49 +448,123 @@ impl DaemonRuntime {
                 .with_clock_glob(sun.clock_glob.clone())
                 .with_emit_on_start(sun.emit_on_start);
             let app = build_sun_adapter(sun_config).map_err(|err| adapter_failed("sun", err))?;
-            supervisor.start_root_adapter(Arc::new(app) as Arc<dyn Adapter>)?;
+            start_guarded_root_adapter(
+                &supervisor,
+                grants.as_ref(),
+                Arc::new(app) as Arc<dyn Adapter>,
+            )?;
+            enabled_adapters.push("sun");
         }
 
         if config.flows.enabled {
             let flow_principal =
-                start_flow_adapter(&supervisor, &config.flows, &restore_report).await?;
+                start_flow_adapter(&supervisor, grants.as_ref(), &config.flows, &restore_report)
+                    .await?;
             critical_adapters.push(flow_principal);
-        }
-
-        if let Some(bridge) = config.ha_bridge.as_ref().filter(|section| section.enabled) {
-            start_ha_bridge_adapter(&supervisor, bridge)?;
-        }
-
-        if let Some(hue) = config.hue.as_ref().filter(|section| section.enabled) {
-            start_hue_adapter(&supervisor, hue).await?;
-        }
-
-        if let Some(lutron) = config.lutron.as_ref().filter(|section| section.enabled) {
-            start_lutron_adapter(&supervisor, lutron).await?;
-        }
-
-        if let Some(insteon) = config.insteon.as_ref().filter(|section| section.enabled) {
-            start_insteon_adapter(&supervisor, insteon).await?;
-        }
-
-        if let Some(homekit) = config.homekit.as_ref().filter(|section| section.enabled) {
-            start_homekit_adapter(&supervisor, homekit)?;
-        }
-
-        if let Some(mqtt) = config.mqtt.as_ref().filter(|section| section.enabled) {
-            start_mqtt_adapter(&supervisor, mqtt)?;
-        }
-
-        if let Some(aladdin) = config.aladdin.as_ref().filter(|section| section.enabled) {
-            start_aladdin_adapter(&supervisor, aladdin)?;
+            enabled_adapters.push("flows");
         }
 
         if let Some(discovery) = config.discovery.as_ref().filter(|section| section.enabled) {
-            start_discovery_adapter(&supervisor, discovery)?;
+            start_discovery_adapter(&supervisor, grants.as_ref(), discovery)?;
+            enabled_adapters.push("discovery");
+        }
+
+        if let Some(setup) = config.setup.as_ref().filter(|section| section.enabled) {
+            start_setup_adapter(&supervisor, grants.as_ref(), setup, vault_store.as_ref()).await?;
+            enabled_adapters.push("setup");
+        }
+
+        let mut ha_bridge_read_only = None;
+        let mut ha_bridge_blocked_writes = None;
+        let mut ha_bridge_status = None;
+        if let Some(bridge) = config.ha_bridge.as_ref().filter(|section| section.enabled) {
+            let startup = start_ha_bridge_adapter(
+                &supervisor,
+                grants.as_ref(),
+                bridge,
+                config.daemon.safety_profile,
+            )?;
+            ha_bridge_read_only = Some(startup.read_only);
+            ha_bridge_blocked_writes = startup.blocked_writes;
+            ha_bridge_status = startup.status;
+            enabled_adapters.push("ha_bridge");
+        }
+
+        if let Some(hue) = config.hue.as_ref().filter(|section| section.enabled) {
+            start_hue_adapter(&supervisor, grants.as_ref(), hue).await?;
+            enabled_adapters.push("hue");
+        }
+
+        if let Some(lutron) = config.lutron.as_ref().filter(|section| section.enabled) {
+            start_lutron_adapter(&supervisor, grants.as_ref(), lutron).await?;
+            enabled_adapters.push("lutron");
+        }
+
+        if let Some(insteon) = config.insteon.as_ref().filter(|section| section.enabled) {
+            start_insteon_adapter(&supervisor, grants.as_ref(), insteon).await?;
+            enabled_adapters.push("insteon");
+        }
+
+        if let Some(homekit) = config.homekit.as_ref().filter(|section| section.enabled) {
+            start_homekit_adapter(&supervisor, grants.as_ref(), homekit)?;
+            enabled_adapters.push("homekit");
+        }
+
+        if let Some(controller) = config
+            .homekit_controller
+            .as_ref()
+            .filter(|section| section.enabled)
+        {
+            start_homekit_controller_adapter(&supervisor, grants.as_ref(), controller)?;
+            enabled_adapters.push("homekit_controller");
+        }
+
+        if let Some(mqtt) = config.mqtt.as_ref().filter(|section| section.enabled) {
+            start_mqtt_adapter(&supervisor, grants.as_ref(), mqtt)?;
+            enabled_adapters.push("mqtt");
+        }
+
+        if let Some(esphome) = config.esphome.as_ref().filter(|section| section.enabled) {
+            start_esphome_adapter(&supervisor, grants.as_ref(), esphome)?;
+            enabled_adapters.push("esphome");
+        }
+
+        if let Some(zwave) = config.zwave.as_ref().filter(|section| section.enabled) {
+            start_zwave_adapter(&supervisor, grants.as_ref(), zwave)?;
+            enabled_adapters.push("zwave");
+        }
+
+        if let Some(matter) = config.matter.as_ref().filter(|section| section.enabled) {
+            start_matter_adapter(&supervisor, grants.as_ref(), matter)?;
+            enabled_adapters.push("matter");
+        }
+
+        if let Some(aladdin) = config.aladdin.as_ref().filter(|section| section.enabled) {
+            start_aladdin_adapter(&supervisor, grants.as_ref(), aladdin)?;
+            enabled_adapters.push("aladdin");
+        }
+
+        if let Some(notify) = config.notify.as_ref().filter(|section| section.enabled) {
+            start_notify_adapter(&supervisor, grants.as_ref(), notify, vault_store.as_ref())?;
+            enabled_adapters.push("notify");
+        }
+
+        if let Some(presence) = config.presence.as_ref().filter(|section| section.enabled) {
+            start_presence_adapter(&supervisor, grants.as_ref(), presence)?;
+            enabled_adapters.push("presence");
+        }
+
+        if let Some(energy) = config.energy.as_ref().filter(|section| section.enabled) {
+            start_energy_adapter(&supervisor, grants.as_ref(), energy)?;
+            enabled_adapters.push("energy");
         }
 
         if let Some(federation) = config.federation.as_ref() {
-            start_federation_adapters(&supervisor, federation)?;
+            let federation_principals =
+                start_federation_adapters(&supervisor, grants.as_ref(), federation)?;
+            if !federation_principals.is_empty() {
+                enabled_adapters.push("federation");
+            }
         }
 
         let http_adapter = Arc::new(DaemonHttpAdapter::new(
@@ -376,12 +573,16 @@ impl DaemonRuntime {
             Arc::clone(&state_store),
             root_token.as_str(),
         )?);
-        let http_principal = http_adapter.manifest().principal.clone();
         let mut bound_addr = http_adapter.bound_addr_watcher();
-        supervisor.start_root_adapter(Arc::clone(&http_adapter) as Arc<dyn Adapter>)?;
+        let http_principal = start_guarded_root_adapter(
+            &supervisor,
+            grants.as_ref(),
+            Arc::clone(&http_adapter) as Arc<dyn Adapter>,
+        )?;
         let http_addr =
             wait_for_bound_addr(&supervisor, &http_principal, &mut bound_addr, "http").await?;
         critical_adapters.push(http_principal);
+        enabled_adapters.push("http");
 
         // Background watcher propagating CLI/DB principal revocations onto the live
         // GrantTable so GrantEpoch bumps immediately terminate active SSE streams (H1).
@@ -403,7 +604,13 @@ impl DaemonRuntime {
             restore_report,
             clock_driver,
             recorder_handle,
+            vault_store,
             critical_adapters,
+            enabled_adapters,
+            safety_profile: config.daemon.safety_profile,
+            ha_bridge_read_only,
+            ha_bridge_blocked_writes,
+            ha_bridge_status,
             revocation_stop_tx,
             revocation_task: Some(revocation_task),
         })
@@ -473,13 +680,74 @@ fn bootstrap_root_grants(bus: &Arc<EventBus>) -> Result<(), DaemonError> {
         );
         grants.add_grant(grant)?;
     }
+    // S1-01: root may still Request `setup.flow.step@1` and Receive the resulting
+    // `setup.flow.state@1`, but it must never passively observe the ephemeral step itself.
+    deny_setup_step_receive(grants.as_ref(), &PrincipalId::root())?;
     Ok(())
+}
+
+/// Installs a monotone `Deny` preventing `principal` from receiving `setup.flow.step@1`.
+///
+/// Only the setup Adapter itself may ever Receive an ephemeral setup step; every other
+/// principal (root included) is blocked from SSE/observer streams that would leak a
+/// credential travelling through a guided setup step (S1-01).
+fn deny_setup_step_receive(grants: &GrantTable, principal: &PrincipalId) -> Result<(), CoreError> {
+    // The setup Adapter owns the flow and must receive its own step requests.
+    if principal.as_str() == "/adapters/setup" {
+        return Ok(());
+    }
+
+    let already_denied = grants.list_for_principal(principal).iter().any(|grant| {
+        grant.action == BusAction::Receive
+            && grant.effect == GrantEffect::Deny
+            && grant.schema == SchemaPattern::Exact(totem_adapter_setup::schema_flow_step())
+    });
+    if already_denied {
+        return Ok(());
+    }
+
+    grants.add_grant(Grant::new(
+        principal.clone(),
+        BusAction::Receive,
+        GrantTarget::PathGlob(PathGlob::any()),
+        SchemaPattern::Exact(totem_adapter_setup::schema_flow_step()),
+        GrantEffect::Deny,
+        PrincipalId::root(),
+    ))?;
+    Ok(())
+}
+
+/// Starts a root Adapter and installs the mandatory `setup.flow.step@1` Receive Deny.
+///
+/// Every principal on the bus — root, principals restored from durable state,
+/// HTTP-authenticated callers, built-in Adapters and dynamically started Adapters —
+/// must be unable to passively observe an ephemeral guided-setup step, while the
+/// setup Adapter itself still receives its own step requests (S1-21).
+///
+/// Routing every start site through this wrapper is what keeps that invariant
+/// complete: a denial installed only for the Adapters that happen to remember it
+/// leaves the rest of the bus observable. If the Deny cannot be installed the
+/// Adapter is stopped again and the failure is returned, so startup fails closed
+/// rather than running an unguarded principal.
+fn start_guarded_root_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    adapter: Arc<dyn Adapter>,
+) -> Result<PrincipalId, DaemonError> {
+    let principal = adapter.manifest().principal.clone();
+    // Install the monotone `setup.flow.step@1` Receive Deny BEFORE spawning the
+    // adapter task so there is not even a microsecond window where a dynamically
+    // started non-setup adapter could subscribe without the Deny in place.
+    deny_setup_step_receive(grants, &principal)?;
+    supervisor.start_root_adapter(Arc::clone(&adapter))?;
+    Ok(principal)
 }
 
 fn start_vault_adapter(
     supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
     vault: &crate::config::VaultSection,
-) -> Result<PrincipalId, DaemonError> {
+) -> Result<(PrincipalId, Arc<VaultStore>), DaemonError> {
     let passphrase = vault
         .passphrase
         .as_deref()
@@ -503,10 +771,9 @@ fn start_vault_adapter(
         Arc::new(SystemDnsResolver),
         EgressBrokerConfig::default(),
     ));
-    let adapter = Arc::new(VaultAdapter::new(vault_store, oauth, egress));
-    let principal = adapter.manifest().principal.clone();
-    supervisor.start_root_adapter(adapter as Arc<dyn Adapter>)?;
-    Ok(principal)
+    let adapter = Arc::new(VaultAdapter::new(Arc::clone(&vault_store), oauth, egress));
+    let principal = start_guarded_root_adapter(supervisor, grants, adapter as Arc<dyn Adapter>)?;
+    Ok((principal, vault_store))
 }
 
 fn start_recorder_adapter(
@@ -541,6 +808,7 @@ fn start_recorder_adapter(
 
 async fn start_flow_adapter(
     supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
     flows: &crate::config::FlowsSection,
     restore_report: &StartupRestoreReport,
 ) -> Result<PrincipalId, DaemonError> {
@@ -559,16 +827,47 @@ async fn start_flow_adapter(
         .with_manager(PrincipalId::root());
     let adapter =
         Arc::new(FlowEngineAdapter::new(config).map_err(|err| adapter_failed("flow", err))?);
-    let principal = adapter.manifest().principal.clone();
-    supervisor.start_root_adapter(Arc::clone(&adapter) as Arc<dyn Adapter>)?;
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&adapter) as Arc<dyn Adapter>)?;
     wait_adapter_ready(supervisor, &principal, adapter.wait_ready(), "flow").await?;
     Ok(principal)
 }
 
-fn start_ha_bridge_adapter(
+async fn start_setup_adapter(
     supervisor: &Arc<Supervisor>,
-    bridge: &crate::config::HaBridgeSection,
+    grants: &GrantTable,
+    setup: &crate::config::SetupSection,
+    vault_store: Option<&Arc<VaultStore>>,
 ) -> Result<(), DaemonError> {
+    let mut config = SetupAdapterConfig {
+        owned_prefix: TotemPath::new(&setup.owned_prefix)?,
+        allowed_cidrs: setup.allowed_cidrs.clone(),
+        ..SetupAdapterConfig::default()
+    }
+    .with_limits(setup.max_active_flows, setup.max_discovered_candidates);
+    if let Some(store) = vault_store {
+        config = config.with_vault(Arc::clone(store));
+    }
+    let adapter =
+        Arc::new(SetupAdapter::try_new(config).map_err(|err| adapter_failed("setup", err))?);
+    // The setup Adapter is the single principal allowed to Receive its own steps;
+    // the guarded starter installs the Deny for everyone else and skips it here.
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&adapter) as Arc<dyn Adapter>)?;
+    wait_adapter_ready(supervisor, &principal, adapter.wait_ready(), "setup").await?;
+    Ok(())
+}
+
+/// What the daemon keeps from a Home Assistant bridge start.
+struct HaBridgeStartup {
+    read_only: bool,
+    blocked_writes: Option<Arc<AtomicU64>>,
+    status: Option<watch::Receiver<BridgeStatus>>,
+}
+
+fn ha_bridge_config(
+    bridge: &crate::config::HaBridgeSection,
+) -> Result<HaBridgeConfig, DaemonError> {
     let token = SecretToken::from_token("secret://ha-bridge-token", bridge.token.clone());
     let mut config = HaBridgeConfig::new(bridge.ws_url.clone(), token)
         .with_owned_prefix(TotemPath::new(&bridge.owned_prefix)?);
@@ -577,14 +876,46 @@ fn start_ha_bridge_adapter(
             cidrs: bridge.allowed_cidrs.clone(),
         });
     }
-    let adapter =
-        HaBridgeAdapter::try_new(config).map_err(|err| adapter_failed("ha-bridge", err))?;
-    supervisor.start_root_adapter(Arc::new(adapter) as Arc<dyn Adapter>)?;
-    Ok(())
+    Ok(config)
+}
+
+fn start_ha_bridge_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    bridge: &crate::config::HaBridgeSection,
+    safety_profile: SafetyProfile,
+) -> Result<HaBridgeStartup, DaemonError> {
+    let read_only = bridge.read_only || safety_profile == SafetyProfile::SideBySideReadonly;
+    let config = ha_bridge_config(bridge)?;
+
+    if read_only {
+        let adapter = Arc::new(
+            ReadOnlyHaBridgeAdapter::try_new(config)
+                .map_err(|err| adapter_failed("ha-bridge", err))?,
+        );
+        let blocked_writes = Some(adapter.blocked_outbound_counter());
+        let status = Some(adapter.status_watcher());
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&adapter) as Arc<dyn Adapter>)?;
+        Ok(HaBridgeStartup {
+            read_only,
+            blocked_writes,
+            status,
+        })
+    } else {
+        let adapter =
+            HaBridgeAdapter::try_new(config).map_err(|err| adapter_failed("ha-bridge", err))?;
+        start_guarded_root_adapter(supervisor, grants, Arc::new(adapter) as Arc<dyn Adapter>)?;
+        Ok(HaBridgeStartup {
+            read_only,
+            blocked_writes: None,
+            status: None,
+        })
+    }
 }
 
 async fn start_hue_adapter(
     supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
     hue: &crate::config::HueSection,
 ) -> Result<(), DaemonError> {
     let mut config = HueAdapterConfig::new(hue.base_url.clone(), hue.application_key.clone())
@@ -597,12 +928,13 @@ async fn start_hue_adapter(
         config = config.with_pinned_ca_pem(pem);
     }
     let adapter = HueAdapter::build(config).map_err(|err| adapter_failed("hue", err))?;
-    supervisor.start_root_adapter(adapter.app() as Arc<dyn Adapter>)?;
+    start_guarded_root_adapter(supervisor, grants, adapter.app() as Arc<dyn Adapter>)?;
     Ok(())
 }
 
 async fn start_lutron_adapter(
     supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
     lutron: &crate::config::LutronSection,
 ) -> Result<(), DaemonError> {
     let ca = tokio::fs::read(&lutron.ca_cert_path).await?;
@@ -620,12 +952,13 @@ async fn start_lutron_adapter(
         config = config.with_egress_cidrs(lutron.allowed_cidrs.clone());
     }
     let app = build_lutron_tls_adapter(config, tls).map_err(|err| adapter_failed("lutron", err))?;
-    supervisor.start_root_adapter(app as Arc<dyn Adapter>)?;
+    start_guarded_root_adapter(supervisor, grants, app as Arc<dyn Adapter>)?;
     Ok(())
 }
 
 async fn start_insteon_adapter(
     supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
     insteon: &crate::config::InsteonSection,
 ) -> Result<(), DaemonError> {
     let transport = SerialPortTransport::open_plm(&insteon.serial_port)
@@ -639,12 +972,13 @@ async fn start_insteon_adapter(
     };
     let adapter =
         InsteonAdapter::build(transport, config).map_err(|err| adapter_failed("insteon", err))?;
-    supervisor.start_root_adapter(adapter.app() as Arc<dyn Adapter>)?;
+    start_guarded_root_adapter(supervisor, grants, adapter.app() as Arc<dyn Adapter>)?;
     Ok(())
 }
 
 fn start_homekit_adapter(
     supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
     homekit: &crate::config::HomeKitSection,
 ) -> Result<(), DaemonError> {
     let pairing_store = FilePairingStore::load_or_create(
@@ -674,12 +1008,411 @@ fn start_homekit_adapter(
         ..HomeKitBridgeConfig::default()
     };
     let adapter = HomeKitBridgeAdapter::new(homekit.bind_addr, config, pairing_store, advertiser);
-    supervisor.start_root_adapter(Arc::new(adapter) as Arc<dyn Adapter>)?;
+    start_guarded_root_adapter(supervisor, grants, Arc::new(adapter) as Arc<dyn Adapter>)?;
+    Ok(())
+}
+
+fn start_homekit_controller_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    controller: &crate::config::HomeKitControllerSection,
+) -> Result<(), DaemonError> {
+    let target = controller.target.ok_or_else(|| {
+        adapter_failed(
+            "homekit-controller",
+            "homekit_controller.target is required when the Adapter is enabled",
+        )
+    })?;
+
+    if let Some(parent) = controller
+        .pairing_store_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        ensure_private_dir(parent)?;
+    }
+    let store = FileControllerStore::load_or_create(
+        &controller.pairing_store_path,
+        controller.controller_id.as_bytes(),
+    )
+    .map_err(|err| adapter_failed("homekit-controller", err))?;
+
+    let mut config = HomeKitControllerConfig::new(target)
+        .with_accessory_label(controller.accessory_label.clone())
+        .with_owned_prefix(controller.owned_prefix.clone());
+    if let Some(setup_code) = controller
+        .setup_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+    {
+        config = config.with_setup_code(setup_code.to_string());
+    }
+
+    let adapter = HomeKitControllerAdapter::build(config, Arc::new(store))
+        .map_err(|err| adapter_failed("homekit-controller", err))?;
+    start_guarded_root_adapter(supervisor, grants, adapter.app() as Arc<dyn Adapter>)?;
+    Ok(())
+}
+
+fn start_esphome_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    esphome: &crate::config::EsphomeSection,
+) -> Result<(), DaemonError> {
+    let cidrs = if esphome.allowed_cidrs.is_empty() {
+        EsphomeConfig::default().egress_cidrs
+    } else {
+        esphome.allowed_cidrs.clone()
+    };
+    let egress = EgressPolicy::local_only(cidrs);
+    let mut connector =
+        TcpEsphomeConnector::new(esphome.host.clone(), egress).with_port(esphome.port);
+    if let Some(key) = esphome.encryption_key.as_ref() {
+        let psk = NoisePsk::parse_base64(key).map_err(|err| adapter_failed("esphome", err))?;
+        connector = connector.with_noise_psk(psk);
+    }
+    if let Some(node_name) = esphome.expected_node_name.as_ref() {
+        connector = connector.with_expected_node_name(node_name.clone());
+    }
+
+    let mut config = EsphomeConfig::default()
+        .with_prefix(esphome.owned_prefix.clone())
+        .with_max_entities(esphome.max_entities);
+    if !esphome.allowed_cidrs.is_empty() {
+        config = config.with_egress_cidrs(esphome.allowed_cidrs.clone());
+    }
+
+    let app =
+        build_esphome_adapter(config, connector).map_err(|err| adapter_failed("esphome", err))?;
+    start_guarded_root_adapter(supervisor, grants, app as Arc<dyn Adapter>)?;
+    Ok(())
+}
+
+fn start_zwave_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    zwave: &crate::config::ZwaveSection,
+) -> Result<(), DaemonError> {
+    let mut config = ZwaveConfig::default()
+        .with_server_url(zwave.server_url.clone())
+        .with_prefix(zwave.owned_prefix.clone());
+    if !zwave.allowed_cidrs.is_empty() {
+        config = config.with_egress_cidrs(zwave.allowed_cidrs.clone());
+    }
+    let app = build_zwave_adapter(config).map_err(|err| adapter_failed("zwave", err))?;
+    start_guarded_root_adapter(supervisor, grants, app as Arc<dyn Adapter>)?;
+    Ok(())
+}
+
+fn start_matter_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    matter: &crate::config::MatterSection,
+) -> Result<(), DaemonError> {
+    let mut config = MatterConfig::new(matter.ws_url.clone(), matter.owned_prefix.clone());
+    if !matter.allowed_cidrs.is_empty() {
+        config = config.with_egress_cidrs(matter.allowed_cidrs.clone());
+    }
+    let app = build_matter_adapter(config).map_err(|err| adapter_failed("matter", err))?;
+    start_guarded_root_adapter(supervisor, grants, app as Arc<dyn Adapter>)?;
+    Ok(())
+}
+
+fn start_notify_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    notify: &crate::config::NotifySection,
+    vault_store: Option<&Arc<VaultStore>>,
+) -> Result<(), DaemonError> {
+    let egress_rule = if !notify.allowed_cidrs.is_empty() {
+        EgressRule::LocalOnly {
+            cidrs: notify.allowed_cidrs.clone(),
+        }
+    } else if !notify.allowed_hosts.is_empty() {
+        EgressRule::HostPattern {
+            hosts: notify.allowed_hosts.clone(),
+        }
+    } else {
+        EgressRule::None
+    };
+
+    // S1-09: an internet-facing sink must never receive the literal
+    // `x-totem-secret-handle` header. Without an egress broker proxy to inject the
+    // real credential, refuse the whole Adapter instead of leaking or signing badly.
+    if matches!(&egress_rule, EgressRule::HostPattern { .. })
+        && notify.channels.iter().any(|channel| {
+            notify_secret_handle(&channel.secret_handle).is_some()
+                || notify_secret_handle(&channel.user_secret_handle).is_some()
+        })
+    {
+        return Err(adapter_failed(
+            "notify",
+            "internet-facing notify secret handles require an egress broker proxy; use LocalOnly egress with Vault or a mock sink",
+        ));
+    }
+
+    let client = if matches!(&egress_rule, EgressRule::None) {
+        None
+    } else {
+        let config = HttpClientConfig::new(EgressPolicy::from_rule(egress_rule.clone()));
+        Some(HttpClient::new(config).map_err(|err| adapter_failed("notify", err))?)
+    };
+    let require_client = || {
+        client
+            .clone()
+            .ok_or_else(|| adapter_failed("notify", "network channel requires an egress rule"))
+    };
+
+    let mut config = NotifyAdapterConfig::new(egress_rule.clone())
+        .with_owned_prefix(notify.owned_prefix.clone())
+        .with_default_channel(notify.default_channel.clone());
+
+    for channel in &notify.channels {
+        let sink: Arc<dyn NotifySink> = match channel.kind {
+            NotifyChannelKind::Mock => Arc::new(MockSink::new(256)),
+            NotifyChannelKind::Ntfy => {
+                let client = require_client()?;
+                let url = channel.url.as_deref().unwrap_or_default();
+                let topic = channel.topic.as_deref().unwrap_or_default();
+                let sink = match notify_secret_handle(&channel.secret_handle) {
+                    Some(handle) => {
+                        let secret = resolve_notify_vault_secret(vault_store, handle)?;
+                        NtfySink::with_direct_token(url, topic, secret.as_str(), client)
+                    }
+                    None => NtfySink::new(url, topic, None, client),
+                }
+                .map_err(|err| adapter_failed("notify", err))?;
+                Arc::new(sink)
+            }
+            NotifyChannelKind::Pushover => {
+                let client = require_client()?;
+                let app_handle = notify_secret_handle(&channel.secret_handle).ok_or_else(|| {
+                    adapter_failed("notify", "pushover channel requires a secret_handle")
+                })?;
+                let user_handle =
+                    notify_secret_handle(&channel.user_secret_handle).ok_or_else(|| {
+                        adapter_failed("notify", "pushover channel requires a user_secret_handle")
+                    })?;
+                let app_token = resolve_notify_vault_secret(vault_store, app_handle)?;
+                let user_key = resolve_notify_vault_secret(vault_store, user_handle)?;
+                let sink = PushoverSink::with_api_url(
+                    DEFAULT_PUSHOVER_API_URL,
+                    app_token.as_str(),
+                    user_key.as_str(),
+                    channel.device.clone(),
+                    client,
+                )
+                .map_err(|err| adapter_failed("notify", err))?;
+                Arc::new(sink)
+            }
+            NotifyChannelKind::Webhook => {
+                let client = require_client()?;
+                let url = channel.url.as_deref().unwrap_or_default();
+                let handle = notify_secret_handle(&channel.secret_handle).ok_or_else(|| {
+                    adapter_failed("notify", "webhook channel requires a secret_handle")
+                })?;
+                let secret = resolve_notify_vault_secret(vault_store, handle)?;
+                let sink = SignedWebhookSink::new(url, secret.as_str(), client)
+                    .map_err(|err| adapter_failed("notify", err))?;
+                Arc::new(sink)
+            }
+        };
+        config = config
+            .with_channel(channel.name.clone(), sink)
+            .map_err(|err| adapter_failed("notify", err))?;
+    }
+
+    let app = build_notify_adapter(config).map_err(|err| adapter_failed("notify", err))?;
+    start_guarded_root_adapter(supervisor, grants, app as Arc<dyn Adapter>)?;
+    Ok(())
+}
+
+fn notify_secret_handle(handle: &Option<String>) -> Option<&str> {
+    handle
+        .as_deref()
+        .map(str::trim)
+        .filter(|handle| !handle.is_empty())
+}
+
+/// Parses `secret://<scope>/<name>` into a Vault owner principal and secret name.
+///
+/// Supported forms:
+/// - `secret://adapters/<adapter>/<name>` → owner `/adapters/<adapter>`.
+/// - `secret://notify/<name>` (or any other single scope) → owner `/adapters/<scope>`.
+/// - `secret://<name>` → owner `/adapters/notify`.
+fn parse_notify_secret_handle(rest: &str) -> Option<(String, &str)> {
+    if let Some(after) = rest.strip_prefix("adapters/") {
+        let (adapter, name) = after.split_once('/')?;
+        if adapter.is_empty() || name.is_empty() {
+            return None;
+        }
+        return Some((format!("/adapters/{}", adapter.trim_matches('/')), name));
+    }
+    if let Some((scope, name)) = rest.split_once('/') {
+        if scope.is_empty() || name.is_empty() {
+            return None;
+        }
+        let owner = if scope == "notify" {
+            "/adapters/notify".to_string()
+        } else {
+            format!("/adapters/{}", scope.trim_matches('/'))
+        };
+        return Some((owner, name));
+    }
+    if rest.is_empty() {
+        None
+    } else {
+        Some(("/adapters/notify".to_string(), rest))
+    }
+}
+
+/// Resolves a Notify `secret://` handle from the Vault and fails closed otherwise (S1-09).
+///
+/// The returned bytes are wrapped in [`Zeroizing`] so the in-process credential is wiped
+/// when the sink has copied it into its own zeroizing auth material.
+fn resolve_notify_vault_secret(
+    vault: Option<&Arc<VaultStore>>,
+    handle: &str,
+) -> Result<Zeroizing<String>, DaemonError> {
+    let vault = vault.ok_or_else(|| {
+        adapter_failed(
+            "notify",
+            "notify secret_handle requires [vault] enabled = true",
+        )
+    })?;
+
+    let handle = handle.trim();
+    let rest = handle.strip_prefix("secret://").ok_or_else(|| {
+        adapter_failed(
+            "notify",
+            format!("notify secret handle '{handle}' is not a secret:// reference"),
+        )
+    })?;
+    let (owner, name) = parse_notify_secret_handle(rest).ok_or_else(|| {
+        adapter_failed(
+            "notify",
+            format!("notify secret handle '{handle}' has an invalid Vault scope"),
+        )
+    })?;
+    let owner = PrincipalId::new(&owner).map_err(|_| {
+        adapter_failed(
+            "notify",
+            format!("notify secret handle '{handle}' has an invalid Vault scope"),
+        )
+    })?;
+
+    let entry = vault
+        .get(&owner, name)
+        .map_err(|err| adapter_failed("notify", err))?
+        .ok_or_else(|| {
+            adapter_failed(
+                "notify",
+                format!("notify secret handle '{handle}' not found in Vault"),
+            )
+        })?;
+    let secret = String::from_utf8(entry.value.as_bytes().to_vec()).map_err(|_| {
+        adapter_failed(
+            "notify",
+            format!("notify secret handle '{handle}' is not valid UTF-8"),
+        )
+    })?;
+    Ok(Zeroizing::new(secret))
+}
+
+fn start_presence_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    presence: &crate::config::PresenceSection,
+) -> Result<(), DaemonError> {
+    let zones = presence
+        .zones
+        .iter()
+        .map(|zone| ZoneConfig::new(zone.name.clone(), zone.lat, zone.lon, zone.radius_m))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| adapter_failed("presence", err))?;
+
+    let mut config = PresenceAdapterConfig {
+        owned_prefix: presence.owned_prefix.clone(),
+        people: presence.people.clone(),
+        clock_glob: presence.clock_glob.clone(),
+        fusion: FusionConfig {
+            zones,
+            ..FusionConfig::default()
+        },
+        webhook_bind: presence.webhook_bind,
+        ..PresenceAdapterConfig::default()
+    };
+    for (person, secret) in &presence.webhook_secrets {
+        config = config.with_webhook_person_secret(person.clone(), secret.clone().into_bytes());
+    }
+
+    let app = PresenceAdapter::build(config).map_err(|err| adapter_failed("presence", err))?;
+    start_guarded_root_adapter(supervisor, grants, app as Arc<dyn Adapter>)?;
+    Ok(())
+}
+
+fn parse_energy_role(role: &str) -> Result<EnergyRole, DaemonError> {
+    match role {
+        "grid_import" => Ok(EnergyRole::GridImport),
+        "grid_export" => Ok(EnergyRole::GridExport),
+        "grid_net" => Ok(EnergyRole::GridNet),
+        "solar" => Ok(EnergyRole::Solar),
+        "battery_charge" => Ok(EnergyRole::BatteryCharge),
+        "battery_discharge" => Ok(EnergyRole::BatteryDischarge),
+        "battery_net" => Ok(EnergyRole::BatteryNet),
+        "ev_charger" => Ok(EnergyRole::EvCharger),
+        other => Err(adapter_failed(
+            "energy",
+            format!("unknown energy binding role '{other}'"),
+        )),
+    }
+}
+
+fn start_energy_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    energy: &crate::config::EnergySection,
+) -> Result<(), DaemonError> {
+    let tier = TariffTier::new(
+        "default",
+        energy.default_import_rate,
+        energy.default_export_rate,
+    )
+    .map_err(|err| adapter_failed("energy", err))?;
+    let tariff = TariffSchedule::new(
+        energy.currency.clone(),
+        energy.utc_offset_minutes,
+        tier,
+        Vec::new(),
+    )
+    .map_err(|err| adapter_failed("energy", err))?;
+
+    let mut config = EnergyConfig::new(tariff);
+    config = config
+        .with_owned_prefix(&energy.owned_prefix)
+        .map_err(|err| adapter_failed("energy", err))?;
+    config = config
+        .with_subscribe_glob(&energy.subscribe_glob)
+        .map_err(|err| adapter_failed("energy", err))?;
+    config = config
+        .with_emit_on_update(energy.emit_on_update)
+        .with_allow_self_declared_roles(energy.allow_self_declared_roles);
+    for binding in &energy.bindings {
+        let role = parse_energy_role(&binding.role)?;
+        config = config
+            .with_binding(&binding.glob, role)
+            .map_err(|err| adapter_failed("energy", err))?;
+    }
+
+    let adapter = EnergyAdapter::new(config).map_err(|err| adapter_failed("energy", err))?;
+    start_guarded_root_adapter(supervisor, grants, adapter.app() as Arc<dyn Adapter>)?;
     Ok(())
 }
 
 fn start_mqtt_adapter(
     supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
     mqtt: &crate::config::MqttSection,
 ) -> Result<(), DaemonError> {
     let mut transport_config =
@@ -703,12 +1436,13 @@ fn start_mqtt_adapter(
         ..MqttAdapterConfig::default()
     };
     let adapter = MqttAdapter::new(config, transport);
-    supervisor.start_root_adapter(Arc::new(adapter) as Arc<dyn Adapter>)?;
+    start_guarded_root_adapter(supervisor, grants, Arc::new(adapter) as Arc<dyn Adapter>)?;
     Ok(())
 }
 
 fn start_aladdin_adapter(
     supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
     aladdin: &crate::config::AladdinSection,
 ) -> Result<(), DaemonError> {
     let egress = if aladdin.allowed_hosts.is_empty() {
@@ -731,12 +1465,13 @@ fn start_aladdin_adapter(
         .with_initial_doors(aladdin.initial_doors.clone())
         .map_err(|err| adapter_failed("aladdin", err))?;
     let app = build_aladdin_adapter(config).map_err(|err| adapter_failed("aladdin", err))?;
-    supervisor.start_root_adapter(Arc::new(app) as Arc<dyn Adapter>)?;
+    start_guarded_root_adapter(supervisor, grants, Arc::new(app) as Arc<dyn Adapter>)?;
     Ok(())
 }
 
 fn start_discovery_adapter(
     supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
     discovery: &crate::config::DiscoverySection,
 ) -> Result<(), DaemonError> {
     let mut listeners: Vec<Arc<dyn DiscoveryListener>> = Vec::new();
@@ -761,14 +1496,17 @@ fn start_discovery_adapter(
         ..DiscoveryAdapterConfig::default()
     };
     let adapter = DiscoveryAdapter::new(config, listeners);
-    supervisor.start_root_adapter(Arc::new(adapter) as Arc<dyn Adapter>)?;
+    start_guarded_root_adapter(supervisor, grants, Arc::new(adapter) as Arc<dyn Adapter>)?;
     Ok(())
 }
 
 fn start_federation_adapters(
     supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
     federation: &crate::config::FederationSection,
-) -> Result<(), DaemonError> {
+) -> Result<Vec<PrincipalId>, DaemonError> {
+    let mut principals = Vec::new();
+
     if let Some(hub) = federation.hub.as_ref().filter(|section| section.enabled) {
         let mut config = FederationHubConfig::default().with_ws_path(hub.ws_path.clone());
         for peer in &hub.peers {
@@ -785,7 +1523,9 @@ fn start_federation_adapters(
             config.peer_rules.insert(principal, rule);
         }
         let adapter = FederationHubAdapter::new(hub.bind_addr, config);
-        supervisor.start_root_adapter(Arc::new(adapter) as Arc<dyn Adapter>)?;
+        let principal =
+            start_guarded_root_adapter(supervisor, grants, Arc::new(adapter) as Arc<dyn Adapter>)?;
+        principals.push(principal);
     }
 
     if let Some(edge) = federation.edge.as_ref().filter(|section| section.enabled) {
@@ -795,10 +1535,13 @@ fn start_federation_adapters(
         let config = FederationEdgeConfig::new(path_map);
         let adapter =
             FederationEdgeAdapter::new(edge.hub_url.clone(), edge.bearer_token.clone(), config);
-        supervisor.start_root_adapter(Arc::new(adapter) as Arc<dyn Adapter>)?;
+        // S1-21: the Edge principal is guarded on start, not post hoc in `start()`.
+        let principal =
+            start_guarded_root_adapter(supervisor, grants, Arc::new(adapter) as Arc<dyn Adapter>)?;
+        principals.push(principal);
     }
 
-    Ok(())
+    Ok(principals)
 }
 
 async fn wait_adapter_ready<F>(
@@ -1070,6 +1813,11 @@ async fn verify_principal_token(state: &HttpAuthState, bearer: &str) -> Option<P
             }
         }
     }
+    // S1-01: a dynamically authenticated principal must never passively observe the
+    // ephemeral `setup.flow.step@1`, even if it holds a broad Receive grant.
+    if let Err(err) = deny_setup_step_receive(state.grants.as_ref(), &record.principal) {
+        tracing::warn!(principal = %record.principal, error = %err, "failed to install setup step receive deny");
+    }
     Some(record.principal)
 }
 
@@ -1137,4 +1885,59 @@ async fn authorize_request(
     };
     request.headers_mut().insert(header::AUTHORIZATION, value);
     next.run(request).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup_step_denies(grants: &GrantTable, principal: &PrincipalId) -> usize {
+        grants
+            .list_for_principal(principal)
+            .iter()
+            .filter(|grant| {
+                grant.action == BusAction::Receive
+                    && grant.effect == GrantEffect::Deny
+                    && grant.schema == SchemaPattern::Exact(totem_adapter_setup::schema_flow_step())
+            })
+            .count()
+    }
+
+    /// S1-21: every Adapter principal leaves the guarded start with a monotone
+    /// `Deny Receive` on `setup.flow.step@1`, and repeating the install is a no-op.
+    #[tokio::test]
+    async fn guarded_start_denies_setup_step_receive_for_adapter_principal() {
+        let bus = EventBus::new("guarded-start-bus");
+        let supervisor = Supervisor::new(Arc::clone(&bus));
+        let (clock, _driver) = build_clock_adapter(ClockConfig::new(Vec::new())).expect("clock");
+        let expected = clock.manifest().principal.clone();
+
+        let principal = start_guarded_root_adapter(
+            &supervisor,
+            bus.grants().as_ref(),
+            clock as Arc<dyn Adapter>,
+        )
+        .expect("guarded start");
+
+        assert_eq!(principal, expected);
+        assert_eq!(setup_step_denies(bus.grants().as_ref(), &principal), 1);
+
+        deny_setup_step_receive(bus.grants().as_ref(), &principal).expect("idempotent re-install");
+        assert_eq!(setup_step_denies(bus.grants().as_ref(), &principal), 1);
+
+        supervisor.shutdown_all();
+    }
+
+    /// The setup Adapter itself must keep receiving its own ephemeral steps.
+    #[tokio::test]
+    async fn setup_principal_is_never_denied_its_own_steps() {
+        let bus = EventBus::new("setup-principal-bus");
+        let grants = bus.grants().as_ref();
+        let setup_principal = PrincipalId::new("/adapters/setup").expect("valid principal");
+
+        deny_setup_step_receive(grants, &setup_principal).expect("skipped for setup");
+
+        assert_eq!(setup_step_denies(grants, &setup_principal), 0);
+        assert!(grants.list_for_principal(&setup_principal).is_empty());
+    }
 }

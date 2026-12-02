@@ -3,11 +3,13 @@
 # =============================================================================
 #
 # Copy to /etc/totem/totem.toml on the host (or mount it at
-# /etc/totem/totem.toml in the container). Every credential below is written as
-# a ${ENV_VAR} placeholder and expanded by the daemon at startup; a literal
-# secret in this file is rejected so tokens cannot accidentally reach version
-# control. Put the real values in /etc/totem/totem.env (mode 0600) or in the
-# container environment.
+# /etc/totem/totem.toml in the container). Token and key fields below are
+# written as ${ENV_VAR} placeholders expanded by the daemon at startup, and the
+# dedicated handle fields (aladdin.secret_handle, notify.channels[].secret_handle
+# and notify.channels[].user_secret_handle) are secret:// Vault references. A
+# literal secret in this file is rejected, so credentials cannot accidentally
+# reach version control. Put the real values in /etc/totem/totem.env (mode 0600)
+# or in the container environment.
 #
 # Vocabulary used throughout: Adapter, Flow, Thing, Event, Path, Schema, Route,
 # and Grant.
@@ -50,6 +52,44 @@ root_token = "${TOTEM_ROOT_TOKEN}"
 
 # One of: error, warn, info, debug, trace.
 log_level = "info"
+
+# House-safety profile. Two values are accepted:
+#
+#   "standard"              Totem owns the Paths it mounts and writes Events to
+#                           them. Use this for a Totem-run installation.
+#
+#   "side_by_side_readonly" Mirror an existing home-automation controller with
+#                           ZERO writes to the house. Only passive sections may
+#                           be enabled: vault, recorder, clock, sun, discovery,
+#                           setup, presence, energy, notify, plus ha_bridge with
+#                           read_only = true. Validation fails closed if any
+#                           write/actuating Adapter is enabled: flows, hue,
+#                           lutron, insteon, homekit, homekit_controller, mqtt,
+#                           esphome, zwave, matter, aladdin, federation.hub or
+#                           federation.edge. Home Assistant stays 100% intact and
+#                           stopping Totem reverts everything. [setup] is
+#                           optional in this mode: it is allowed because its
+#                           steps only reach strictly local targets, but a Hue or
+#                           Lutron link-button pairing still presses the local
+#                           bridge's pairing button and stores the local bridge
+#                           key it returns, so it stays disabled below unless
+#                           that local pairing is exactly what you want.
+#
+# Side-by-side readonly mirror of an existing Home Assistant install:
+#
+#   [daemon]
+#   safety_profile = "side_by_side_readonly"
+#
+#   [ha_bridge]
+#   enabled = true
+#   read_only = true
+#
+#   [setup]
+#   enabled = false
+#
+# That combination only observes HA: no service calls, no state writes, no
+# device actions ever leave Totem.
+safety_profile = "standard"
 
 # -----------------------------------------------------------------------------
 # [vault] — encrypted secret store for Adapter credentials
@@ -144,8 +184,16 @@ enabled = false
 ws_url = "ws://192.168.1.10:8123/api/websocket"
 token = "${TOTEM_HA_TOKEN}"
 owned_prefix = "/adapters/ha-bridge"
-# Only these source networks may reach the bridge's inbound Routes.
+# Egress allow-list: the upstream endpoint must resolve into one of these
+# ranges (it bounds where the bridge may connect, not who may call it).
 allowed_cidrs = ["192.168.1.0/24"]
+
+# Never write to Home Assistant. This defaults to true and is the fail-safe
+# setting: the bridge mirrors state but never issues service calls, so an
+# existing HA install is never modified by Totem. Set false only when Totem is
+# meant to own and drive the HA entities. A daemon with
+# safety_profile = "side_by_side_readonly" refuses to start if this is false.
+read_only = true
 
 # -----------------------------------------------------------------------------
 # [hue] — Philips Hue CLIP v2 Adapter
@@ -260,3 +308,161 @@ hub_url = "wss://192.168.1.40:8443/v1/federation"
 bearer_token = "${TOTEM_FEDERATION_TOKEN}"
 local_prefix = "/home"
 remote_prefix = "/annex"
+
+# -----------------------------------------------------------------------------
+# [setup] — guided setup Adapter (onboarding candidates -> Vault)
+# -----------------------------------------------------------------------------
+# Surfaces the unverified discovery candidates found on the local network and
+# guides a multi-step onboarding flow: the operator picks a candidate, works
+# through the steps that configure it, and every step seals the credential it
+# collected into the Vault. It never invents Grants or Things, so a candidate
+# only goes live through an explicit operator action elsewhere.
+#
+# `totemd init` writes enabled = false so onboarding is an explicit opt-in; this
+# example enables it to showcase guided first-run onboarding.
+[setup]
+enabled = true
+owned_prefix = "/adapters/setup"
+# Strictly local CIDRs the onboarding pairing/bridge steps may contact OUTBOUND.
+# This is NOT a client access ACL; it bounds where onboarding can reach. Only
+# loopback, RFC 1918, link-local and ULA ranges are accepted.
+allowed_cidrs = ["127.0.0.1/32", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+max_active_flows = 32
+max_discovered_candidates = 128
+
+# -----------------------------------------------------------------------------
+# [homekit_controller] — pair with an existing HomeKit accessory (mirror mode)
+# -----------------------------------------------------------------------------
+# The reverse of [homekit]: Totem is the controller and the accessory is the
+# peer. This Adapter still actuates accessories, so it may NOT be enabled under
+# safety_profile = "side_by_side_readonly".
+[homekit_controller]
+enabled = false
+# HAP pairing endpoint of the accessory. Loopback or RFC 1918 only: controller
+# pairing never leaves the local network.
+target = "192.168.1.31:51827"
+# Setup code used for the first pairing only. A literal is rejected at startup;
+# export TOTEM_HOMEKIT_CONTROLLER_CODE and uncomment this line to pair.
+# setup_code = "${TOTEM_HOMEKIT_CONTROLLER_CODE}"
+accessory_label = "homekit-accessory"
+controller_id = "totem-controller"
+pairing_store_path = "/var/lib/totem/homekit-controller-pairings.json"
+owned_prefix = "/homekit"
+
+# -----------------------------------------------------------------------------
+# [esphome] — ESPHome native-API Adapter
+# -----------------------------------------------------------------------------
+[esphome]
+enabled = false
+host = "192.168.1.41"
+port = 6053
+# API encryption key reported by the device. Placeholder only; a literal key is
+# rejected at startup. Export TOTEM_ESPHOME_ENCRYPTION_KEY to use it.
+# encryption_key = "${TOTEM_ESPHOME_ENCRYPTION_KEY}"
+# Optional guard: refuse a device whose advertised node name differs.
+expected_node_name = "totem-esphome"
+owned_prefix = "/esphome"
+allowed_cidrs = ["192.168.1.0/24"]
+max_entities = 512
+
+# -----------------------------------------------------------------------------
+# [zwave] — Z-Wave JS server Adapter
+# -----------------------------------------------------------------------------
+[zwave]
+enabled = false
+# Local Z-Wave JS server on the loopback interface, hence the loopback /32 below.
+server_url = "ws://127.0.0.1:3000"
+owned_prefix = "/zwave"
+allowed_cidrs = ["127.0.0.1/32", "192.168.1.0/24"]
+
+# -----------------------------------------------------------------------------
+# [matter] — Matter controller WebSocket Adapter
+# -----------------------------------------------------------------------------
+[matter]
+enabled = false
+# Local Matter controller bridge on the loopback interface, hence the loopback /32.
+ws_url = "ws://127.0.0.1:5580/ws"
+owned_prefix = "/matter"
+allowed_cidrs = ["127.0.0.1/32", "192.168.1.0/24"]
+
+# -----------------------------------------------------------------------------
+# [notify] — outbound notifications (ntfy, Pushover, webhooks)
+# -----------------------------------------------------------------------------
+[notify]
+enabled = false
+owned_prefix = "/notify"
+default_channel = "alerts"
+# Outbound egress rule for delivery destinations: set allowed_cidrs OR
+# allowed_hosts, never both. These bound where notifications may be sent, not
+# who may call the Adapter.
+allowed_cidrs = ["192.168.1.0/24"]
+
+[[notify.channels]]
+name = "alerts"
+kind = "ntfy"
+# Local ntfy server. Public ntfy servers should take the topic (which acts as a
+# capability on shared instances) from an ${ENV_VAR} placeholder rather than
+# naming it in this file. URLs must never carry userinfo (user:pass@host) or a
+# query string: credentials belong in a secret:// handle.
+url = "http://192.168.1.25"
+topic = "totem-alerts"
+
+# Secret-bearing channels reference the sealed Vault, never an inline
+# credential: every secret_handle / user_secret_handle starts with "secret://".
+# Pushover delivers to the public Pushover API, so it is internet-facing. With
+# the current fail-closed egress rules an allowed_hosts rule combined with a raw
+# secret:// handle is refused at startup (there is no brokered egress proxy to
+# inject the credential), so this block only becomes usable against a local test
+# endpoint, or once a brokered internet egress proxy exists. The local ntfy
+# channel above works today: it stays inside allowed_cidrs and reads its token
+# straight from the Vault.
+# [[notify.channels]]
+# name = "pager"
+# kind = "pushover"
+# secret_handle = "secret://notify/pushover-app"
+# user_secret_handle = "secret://notify/pushover-user"
+
+# -----------------------------------------------------------------------------
+# [presence] — per-person geofence presence Adapter
+# -----------------------------------------------------------------------------
+[presence]
+enabled = false
+owned_prefix = "/presence"
+people = ["alex"]
+clock_glob = "/adapters/clock/**"
+
+[[presence.zones]]
+name = "home"
+# Replace with the installation's own coordinates.
+lat = 51.4779
+lon = -0.0015
+radius_m = 150.0
+
+# The signed webhook needs BOTH a bind address and at least one per-person
+# secret. Uncomment the bind and every secret you need together; validation
+# fails closed otherwise. Secrets are environment placeholders only.
+# webhook_bind = "127.0.0.1:8799"
+
+[presence.webhook_secrets]
+# alex = "${TOTEM_PRESENCE_WEBHOOK_SECRET}"
+
+# -----------------------------------------------------------------------------
+# [energy] — energy metering and tariff roll-up Adapter
+# -----------------------------------------------------------------------------
+[energy]
+enabled = false
+owned_prefix = "/adapters/energy"
+subscribe_glob = "/meters/**"
+currency = "USD"
+# Local UTC offset in minutes, in [-720, 840]. Day buckets use this offset.
+utc_offset_minutes = 0
+default_import_rate = 0.15
+default_export_rate = 0.05
+emit_on_update = true
+allow_self_declared_roles = false
+
+# Map Path globs to energy roles: grid_import, grid_export, grid_net, solar,
+# battery_charge, battery_discharge, battery_net or ev_charger.
+# [[energy.bindings]]
+# glob = "/meters/solar/**"
+# role = "solar"

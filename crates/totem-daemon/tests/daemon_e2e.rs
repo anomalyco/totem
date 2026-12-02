@@ -1,7 +1,8 @@
 //! End-to-end tests for the `totemd` daemon.
 //!
-//! Five scenarios are exercised against the real runtime, SQLite state store,
-//! Vault, Recorder, Clock, Sun, Flow engine, HTTP API and encrypted backup:
+//! Nine scenarios are exercised against the real runtime, SQLite state store,
+//! Vault, Recorder, Clock, Sun, Flow engine, HTTP API, Home Assistant bridge,
+//! guided setup flows and encrypted backup:
 //!
 //! 1. `${ENV_VAR}` expansion and refusal of literal secrets in `totem.toml`.
 //! 2. Boot with several Adapters, a Sun-driven Flow and Recorder persistence.
@@ -10,6 +11,15 @@
 //! 4. Encrypted backup/restore round trip covering every bundled artefact.
 //! 5. Multi-user household authorisation: Guest denied Critical, allowed
 //!    Standard; Admin allowed Critical; revocation invalidates the token.
+//! 6. Read-only Home Assistant mirroring: inbound `state_changed` becomes a
+//!    Totem Fact while outbound writes are rejected before reaching HA.
+//! 7. Guided setup from discovered candidates: Hue link-button pairing and the
+//!    HA side-by-side mirror flow seal credentials into the Vault; setup step
+//!    Events never reach the Recorder or the raw database file.
+//! 8. Boot with every local Adapter enabled and dynamic adapter lifecycle
+//!    (start/stop) through the supervisor.
+//! 9. Notify Vault secret resolution: a local webhook channel's HMAC key is read
+//!    from the Vault, and startup fails closed when the handle is missing.
 //!
 //! All fixtures use RFC 5737 / loopback / RFC 1918 example addresses only, and
 //! every temporary directory is removed by an RAII guard.
@@ -23,22 +33,30 @@ use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::{json, Value};
 use tokio::sync::watch;
+use totem_adapter_discovery::{CatalogMatch, DiscoveryFoundPayload, DiscoveryTransport};
 use totem_adapter_flow::{EmitAction, FlowSpec, TransformSpec, TriggerRoute};
+use totem_adapter_ha_bridge::mock::MockHaServer;
+use totem_adapter_ha_bridge::{BridgeStatus, HaStateObject};
 use totem_adapter_homekit::{FilePairingStore, PairingStore};
 use totem_adapter_recorder::RecorderQueryRequest;
+use totem_adapter_setup::{
+    instance_secret_name, schema_flow_list, schema_flow_start, schema_flow_step, vault_handle,
+    HA_BRIDGE_ADAPTER_ID, HA_SECRET_PREFIX, HA_TOKEN_SECRET_NAME, HUE_ADAPTER_ID,
+    HUE_APPLICATION_KEY_SECRET_NAME, HUE_CLIENT_KEY_SECRET_NAME, HUE_SECRET_PREFIX,
+};
 use totem_adapter_state::{PersistedThingMount, PrincipalRole, StateStorage, StateStore};
 use totem_adapter_vault::{SecretEntry, SecretKind, SecretValue, VaultStore};
 use totem_core::{
-    Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, DeliveryClass, EgressRule,
-    Event, EventBus, EventKind, Grant, GrantEffect, GrantTarget, Origin, Path, PathGlob,
-    PrincipalId, PrincipalKind, Route, RouteFilter, SafetyClass, SandboxCapability, Schema,
-    SchemaName, SchemaPattern, SubscriberClass, Subscription, ThingId,
+    Adapter, AdapterContext, AdapterManifest, AdapterStatus, BusAction, CoreError, DeliveryClass,
+    EgressRule, Event, EventBus, EventKind, Grant, GrantEffect, GrantTarget, Origin, Path,
+    PathGlob, PrincipalId, PrincipalKind, Route, RouteFilter, SafetyClass, SandboxCapability,
+    Schema, SchemaName, SchemaPattern, SubscriberClass, Subscription, ThingId,
 };
 use totem_daemon::backup::{
     create_encrypted_backup, restore_encrypted_backup, BackupCreateRequest, BackupKdfParams,
     BackupRestoreTargets, BACKUP_ARCHIVE_VERSION,
 };
-use totem_daemon::config::DaemonConfig;
+use totem_daemon::config::{DaemonConfig, SafetyProfile};
 use totem_daemon::runtime::{DaemonRuntime, RunningDaemon};
 use uuid::Uuid;
 
@@ -55,6 +73,16 @@ const RADIO_KEY: [u8; 32] = [
     0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00,
     0x0f, 0x1e, 0x2d, 0x3c, 0x4b, 0x5a, 0x69, 0x78, 0x87, 0x96, 0xa5, 0xb4, 0xc3, 0xd2, 0xe1, 0xf0,
 ];
+/// Fabricated Hue application key returned by the loopback mock bridge.
+const HUE_APPLICATION_KEY: &str = "e2e-sealed-hue-app-key-999";
+/// Fabricated Hue entertainment `clientkey` returned by the mock bridge.
+const HUE_CLIENT_KEY: &str = "AABBCCDDEEFF00112233445566778899";
+/// Fabricated Home Assistant long-lived token sealed by the mirror flow.
+const HA_E2E_TOKEN: &str = "e2e-super-secret-ha-token-xyz";
+/// Discovery fingerprint of the fixture Hue bridge candidate.
+const HUE_CANDIDATE_FINGERPRINT: &str = "fp-e2e-hue-bridge";
+/// Discovery fingerprint of the fixture Home Assistant candidate.
+const HA_CANDIDATE_FINGERPRINT: &str = "fp-e2e-home-assistant";
 
 // ---------------------------------------------------------------------------
 // Fixtures and helpers
@@ -202,14 +230,29 @@ fn grant_everything(bus: &EventBus, who: &PrincipalId) {
 }
 
 fn observer(bus: &Arc<EventBus>, who: &PrincipalId, name: &SchemaName) -> Subscription {
+    observer_on(bus, who, "/**", name)
+}
+
+/// Observes one Schema under a specific Path glob, live only.
+///
+/// Retained replay is disabled so a test that subscribes *after* a prefix is
+/// already populated (for example a mirrored Home Assistant Thing) observes
+/// exactly the next live Event, not the retained last value.
+fn observer_on(
+    bus: &Arc<EventBus>,
+    who: &PrincipalId,
+    target_glob: &str,
+    name: &SchemaName,
+) -> Subscription {
     grant_everything(bus, who);
     bus.subscribe(Route::observer(
         who.clone(),
         SubscriberClass::Standard,
         RouteFilter::new(
-            GrantTarget::PathGlob(glob("/**")),
+            GrantTarget::PathGlob(glob(target_glob)),
             SchemaPattern::Exact(name.clone()),
-        ),
+        )
+        .with_retained(false),
         DeliveryClass::Latest { capacity: 64 },
     ))
 }
@@ -219,6 +262,18 @@ async fn recv_event(sub: &Subscription, wait: Duration) -> Option<Event> {
         Ok(Some(delivery)) => Some(delivery.event),
         _ => None,
     }
+}
+
+/// Passive root observer over every Path and Schema, used to prove that even root
+/// cannot passively receive the ephemeral `setup.flow.step@1` (S1-01).
+fn root_any_observer(bus: &Arc<EventBus>) -> Subscription {
+    bus.subscribe(Route::observer(
+        PrincipalId::root(),
+        SubscriberClass::Standard,
+        RouteFilter::new(GrantTarget::PathGlob(glob("/**")), SchemaPattern::Any)
+            .with_retained(false),
+        DeliveryClass::Latest { capacity: 256 },
+    ))
 }
 
 fn http_url(addr: SocketAddr, suffix: &str) -> String {
@@ -341,6 +396,467 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     needle.len() <= haystack.len() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+/// Configuration for Scenario 6: a side-by-side read-only Home Assistant mirror.
+fn ha_bridge_read_only_config_toml(dir: &FsPath, ws_url: &str) -> String {
+    let dir = dir.display();
+    format!(
+        r#"
+[daemon]
+bus_id = "totem-e2e-ha-readonly"
+bind_addr = "127.0.0.1:0"
+data_dir = "{dir}"
+state_db = "{dir}/state.db"
+root_token = "${{TOTEM_ROOT_TOKEN}}"
+log_level = "warn"
+safety_profile = "side_by_side_readonly"
+
+[ha_bridge]
+enabled = true
+ws_url = "{ws_url}"
+token = "${{TOTEM_HA_TOKEN}}"
+owned_prefix = "/ha"
+read_only = true
+allowed_cidrs = ["127.0.0.1/32"]
+"#
+    )
+}
+
+/// Configuration for Scenario 7: guided setup fed by discovery, with a Vault and
+/// a Recorder. Discovery binds no LAN multicast sockets (`mdns`/`ssdp` = false),
+/// so the test emits `discovery.found@1` Facts itself over loopback.
+fn guided_setup_config_toml(dir: &FsPath) -> String {
+    let dir = dir.display();
+    format!(
+        r#"
+[daemon]
+bus_id = "totem-e2e-setup"
+bind_addr = "127.0.0.1:0"
+data_dir = "{dir}"
+state_db = "{dir}/state.db"
+root_token = "${{TOTEM_ROOT_TOKEN}}"
+log_level = "warn"
+
+[vault]
+enabled = true
+path = "{dir}/vault.bin"
+passphrase = "${{TOTEM_VAULT_KEY}}"
+
+[recorder]
+enabled = true
+db_path = "{dir}/recorder.db"
+max_age_days = 7
+max_events = 10000
+purge_interval_secs = 60
+
+[discovery]
+enabled = true
+mdns = false
+ssdp = false
+max_active_candidates = 16
+
+[setup]
+enabled = true
+owned_prefix = "/adapters/setup"
+allowed_cidrs = ["127.0.0.1/32", "::1/128"]
+max_active_flows = 8
+max_discovered_candidates = 16
+"#
+    )
+}
+
+/// Configuration for Scenario 8: every Adapter that needs no outbound LAN
+/// hardware is enabled; every hardware Adapter is present but disabled.
+fn all_local_adapters_config_toml(dir: &FsPath) -> String {
+    let dir = dir.display();
+    format!(
+        r#"
+[daemon]
+bus_id = "totem-e2e-all-local"
+bind_addr = "127.0.0.1:0"
+data_dir = "{dir}"
+state_db = "{dir}/state.db"
+root_token = "${{TOTEM_ROOT_TOKEN}}"
+log_level = "warn"
+safety_profile = "standard"
+
+[vault]
+enabled = true
+path = "{dir}/vault.bin"
+passphrase = "${{TOTEM_VAULT_KEY}}"
+
+[recorder]
+enabled = true
+db_path = "{dir}/recorder.db"
+max_age_days = 7
+max_events = 10000
+purge_interval_secs = 60
+
+[clock]
+enabled = true
+
+[[clock.schedules]]
+name = "manual"
+interval_ms = 60000
+emit_on_start = false
+
+[sun]
+enabled = true
+latitude = 51.4779
+longitude = -0.0015
+clock_glob = "/adapters/clock/**"
+emit_on_start = false
+
+[flows]
+enabled = true
+max_concurrent_requests = 8
+definitions = []
+
+[discovery]
+enabled = true
+mdns = false
+ssdp = false
+max_active_candidates = 16
+
+[setup]
+enabled = true
+owned_prefix = "/adapters/setup"
+allowed_cidrs = ["127.0.0.1/32", "::1/128"]
+max_active_flows = 8
+max_discovered_candidates = 16
+
+[notify]
+enabled = true
+owned_prefix = "/notify"
+default_channel = "default"
+
+[[notify.channels]]
+name = "default"
+kind = "mock"
+
+[presence]
+enabled = true
+owned_prefix = "/presence"
+people = ["alex"]
+clock_glob = "/adapters/clock/**"
+
+[[presence.zones]]
+name = "home"
+lat = 51.4779
+lon = -0.0015
+radius_m = 150.0
+
+[energy]
+enabled = true
+owned_prefix = "/adapters/energy"
+subscribe_glob = "/meters/**"
+currency = "USD"
+utc_offset_minutes = 0
+default_import_rate = 0.15
+default_export_rate = 0.05
+emit_on_update = true
+allow_self_declared_roles = false
+
+[[energy.bindings]]
+glob = "/meters/grid/**"
+role = "grid_import"
+
+[ha_bridge]
+enabled = false
+ws_url = "ws://127.0.0.1:8123/api/websocket"
+token = "${{TOTEM_HA_TOKEN}}"
+read_only = true
+
+[hue]
+enabled = false
+base_url = "https://127.0.0.1:443"
+application_key = "${{TOTEM_HUE_APP_KEY}}"
+
+[lutron]
+enabled = false
+
+[insteon]
+enabled = false
+
+[homekit]
+enabled = false
+setup_code = "${{TOTEM_HOMEKIT_SETUP_CODE}}"
+
+[homekit_controller]
+enabled = false
+
+[mqtt]
+enabled = false
+host = "127.0.0.1"
+username = "${{TOTEM_MQTT_USERNAME}}"
+password = "${{TOTEM_MQTT_PASSWORD}}"
+
+[esphome]
+enabled = false
+
+[zwave]
+enabled = false
+
+[matter]
+enabled = false
+
+[aladdin]
+enabled = false
+api_base_url = "https://127.0.0.1:443"
+secret_handle = "secret://adapters/aladdin/cloud-token"
+
+[federation.hub]
+enabled = false
+
+[federation.edge]
+enabled = false
+"#
+    )
+}
+
+/// Configuration for Scenario 9: a local webhook Notify channel whose HMAC key is
+/// resolved from the encrypted Vault.
+fn notify_vault_config_toml(dir: &FsPath, handle: &str) -> String {
+    let dir = dir.display();
+    format!(
+        r#"
+[daemon]
+bus_id = "totem-e2e-notify"
+bind_addr = "127.0.0.1:0"
+data_dir = "{dir}"
+state_db = "{dir}/state.db"
+root_token = "${{TOTEM_ROOT_TOKEN}}"
+log_level = "warn"
+
+[vault]
+enabled = true
+path = "{dir}/vault.bin"
+passphrase = "${{TOTEM_VAULT_KEY}}"
+
+[notify]
+enabled = true
+owned_prefix = "/notify"
+default_channel = "hook"
+allowed_cidrs = ["127.0.0.1/32"]
+
+[[notify.channels]]
+name = "hook"
+kind = "webhook"
+url = "http://127.0.0.1:9/totem-hook"
+secret_handle = "{handle}"
+"#
+    )
+}
+
+fn outcome_kind(body: &Value) -> &str {
+    body.pointer("/outcome/kind/type")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+}
+
+fn outcome_payload(body: &Value) -> Value {
+    body.pointer("/outcome/payload")
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+/// Sends an authenticated `POST /v1/requests` and returns the whole response body.
+async fn post_bus_request(
+    client: &reqwest::Client,
+    addr: SocketAddr,
+    token: &str,
+    target_path: &str,
+    target_schema: &SchemaName,
+    payload: Value,
+    deadline_ms: u64,
+) -> Value {
+    let response = client
+        .post(http_url(addr, "/v1/requests"))
+        .bearer_auth(token)
+        .json(&json!({
+            "path": target_path,
+            "schema": target_schema.to_string(),
+            "payload": payload,
+            "deadline_ms": deadline_ms,
+        }))
+        .send()
+        .await
+        .expect("POST /v1/requests");
+    assert_eq!(
+        response.status(),
+        200,
+        "request to '{target_path}' ({target_schema}) was refused"
+    );
+    response.json().await.expect("RequestResponse JSON body")
+}
+
+/// Sends a guided setup request to `/adapters/setup` and requires an answer.
+async fn setup_request(
+    client: &reqwest::Client,
+    addr: SocketAddr,
+    token: &str,
+    schema_name: &SchemaName,
+    payload: Value,
+    deadline_ms: u64,
+) -> Value {
+    let body = post_bus_request(
+        client,
+        addr,
+        token,
+        "/adapters/setup",
+        schema_name,
+        payload,
+        deadline_ms,
+    )
+    .await;
+    assert_eq!(
+        outcome_kind(&body),
+        "response",
+        "setup request {schema_name} must be answered by the setup Adapter, got: {body}"
+    );
+    body
+}
+
+/// Waits until two discovered setup candidates are reported by `setup.flow.list@1`.
+async fn wait_for_setup_candidates(
+    client: &reqwest::Client,
+    addr: SocketAddr,
+    token: &str,
+) -> Value {
+    let mut last = Value::Null;
+    for _ in 0..200 {
+        let body = post_bus_request(
+            client,
+            addr,
+            token,
+            "/adapters/setup",
+            &schema_flow_list(),
+            json!({}),
+            2_000,
+        )
+        .await;
+        if outcome_kind(&body) == "response" {
+            last = outcome_payload(&body);
+            let enough = last
+                .get("discovered_candidates")
+                .and_then(Value::as_array)
+                .is_some_and(|candidates| candidates.len() >= 2);
+            if enough {
+                return last;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("setup.flow.list@1 never reported both discovered candidates; last answer: {last}");
+}
+
+/// Waits (bounded) for an Adapter to finish its initial Home Assistant sync.
+async fn wait_for_bridge_synced(daemon: &RunningDaemon) -> BridgeStatus {
+    for _ in 0..400 {
+        match daemon.ha_bridge_status() {
+            Some(status @ BridgeStatus::Synced { .. }) => return status,
+            Some(BridgeStatus::AuthFailed { message }) => {
+                panic!("the read-only Home Assistant bridge failed authentication: {message}")
+            }
+            Some(BridgeStatus::Stopped) => {
+                panic!("the read-only Home Assistant bridge stopped before syncing")
+            }
+            _ => tokio::time::sleep(Duration::from_millis(25)).await,
+        }
+    }
+    panic!(
+        "the Home Assistant bridge never reached BridgeStatus::Synced (last: {:?})",
+        daemon.ha_bridge_status()
+    );
+}
+
+/// Waits (bounded) until `name` is registered on the bus.
+async fn wait_for_schema(bus: &Arc<EventBus>, name: &SchemaName) {
+    for _ in 0..200 {
+        if bus.schemas().get(name).is_some() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("Schema {name} was never registered on the bus");
+}
+
+/// Fixture `discovery.found@1` payload for a loopback Philips Hue bridge.
+fn hue_discovery_payload(port: u16) -> DiscoveryFoundPayload {
+    let now = Utc::now();
+    DiscoveryFoundPayload {
+        fingerprint: HUE_CANDIDATE_FINGERPRINT.to_string(),
+        transport: DiscoveryTransport::Ssdp,
+        scope: "loopback".to_string(),
+        service_type: "_hue._tcp".to_string(),
+        instance_name: "E2E Hue Bridge".to_string(),
+        host: Some("127.0.0.1".to_string()),
+        addresses: vec!["127.0.0.1".to_string()],
+        port: Some(port),
+        location: None,
+        properties: Default::default(),
+        ttl_secs: 300,
+        first_seen: now,
+        last_seen: now,
+        expires_at: now + chrono::Duration::seconds(300),
+        matched_adapters: vec![CatalogMatch {
+            adapter_id: "totem-adapter-hue".to_string(),
+            rule_name: "philips-hue".to_string(),
+            display_name: "Philips Hue Bridge".to_string(),
+            third_party: false,
+        }],
+    }
+}
+
+/// Fixture `discovery.found@1` payload for a loopback Home Assistant instance.
+fn home_assistant_discovery_payload(port: u16) -> DiscoveryFoundPayload {
+    let now = Utc::now();
+    DiscoveryFoundPayload {
+        fingerprint: HA_CANDIDATE_FINGERPRINT.to_string(),
+        transport: DiscoveryTransport::Mdns,
+        scope: "loopback".to_string(),
+        service_type: "_home-assistant._tcp".to_string(),
+        instance_name: "E2E Home Assistant".to_string(),
+        host: Some("127.0.0.1".to_string()),
+        addresses: vec!["127.0.0.1".to_string()],
+        port: Some(port),
+        location: None,
+        properties: Default::default(),
+        ttl_secs: 300,
+        first_seen: now,
+        last_seen: now,
+        expires_at: now + chrono::Duration::seconds(300),
+        matched_adapters: vec![CatalogMatch {
+            adapter_id: "totem-adapter-ha-bridge".to_string(),
+            rule_name: "home-assistant".to_string(),
+            display_name: "Home Assistant".to_string(),
+            third_party: false,
+        }],
+    }
+}
+
+/// Answer returned by the loopback Hue mock for every `POST /api` pairing poll.
+async fn mock_hue_pairing() -> axum::Json<Value> {
+    axum::Json(json!([{
+        "success": {
+            "username": HUE_APPLICATION_KEY,
+            "clientkey": HUE_CLIENT_KEY,
+        }
+    }]))
+}
+
+/// Starts a minimal loopback Hue bridge mock and returns its address.
+async fn spawn_mock_hue_bridge() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let app = axum::Router::new().route("/api", axum::routing::post(mock_hue_pairing));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the loopback Hue mock");
+    let addr = listener.local_addr().expect("Hue mock local_addr");
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (addr, handle)
+}
+
 // ---------------------------------------------------------------------------
 // Scenario 1: configuration parsing
 // ---------------------------------------------------------------------------
@@ -435,6 +951,27 @@ fn example_configuration_parses_and_validates() {
         .is_some_and(|section| section.hub.is_some() && section.edge.is_some()));
     let aladdin = config.aladdin.as_ref().expect("Aladdin section is present");
     assert!(aladdin.secret_handle.starts_with("secret://"));
+
+    // The template ships the documented first-run path (guided setup) and the
+    // fail-safe read-only Home Assistant mirror.
+    assert!(
+        config.setup.as_ref().is_some_and(|section| section.enabled),
+        "totem.example.toml must keep [setup] enabled as the documented first-run path"
+    );
+    assert_eq!(
+        config.ha_bridge.as_ref().map(|bridge| bridge.read_only),
+        Some(true),
+        "totem.example.toml must keep [ha_bridge] read_only = true (fail-safe default)"
+    );
+
+    // Every newer built-in Adapter section must stay present in the template.
+    assert!(config.homekit_controller.is_some(), "[homekit_controller]");
+    assert!(config.esphome.is_some(), "[esphome]");
+    assert!(config.zwave.is_some(), "[zwave]");
+    assert!(config.matter.is_some(), "[matter]");
+    assert!(config.notify.is_some(), "[notify]");
+    assert!(config.presence.is_some(), "[presence]");
+    assert!(config.energy.is_some(), "[energy]");
 }
 
 // ---------------------------------------------------------------------------
@@ -1195,4 +1732,623 @@ async fn multi_user_household_principal_auth_guest_denied_critical_admin_allowed
     );
 
     daemon.shutdown().await.expect("clean shutdown");
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 6: read-only Home Assistant mirroring
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ha_bridge_read_only_mirrors_inbound_states_and_blocks_outbound_writes() {
+    let dir = TempDir::new();
+    let mock = MockHaServer::start("fixture-ha-token").await;
+    mock.set_states(vec![
+        HaStateObject::new("light.kitchen_lamp", "on", json!({ "brightness": 255 })),
+        HaStateObject::new("switch.hall_fan", "on", json!({})),
+    ]);
+
+    let config = DaemonConfig::from_toml_str_with_env(
+        &ha_bridge_read_only_config_toml(dir.path(), &mock.ws_url()),
+        fixture_env,
+    )
+    .expect("the read-only HA mirror configuration parses and validates");
+    let daemon = DaemonRuntime::start(config)
+        .await
+        .expect("daemon boots with a read-only Home Assistant bridge");
+
+    assert_eq!(daemon.safety_profile(), SafetyProfile::SideBySideReadonly);
+    assert_eq!(daemon.ha_bridge_read_only(), Some(true));
+    assert!(daemon.enabled_adapters().contains(&"ha_bridge"));
+
+    // Bounded wait for the real WebSocket handshake + initial state sync.
+    let synced = wait_for_bridge_synced(&daemon).await;
+    assert!(
+        matches!(synced, BridgeStatus::Synced { thing_count, .. } if thing_count >= 2),
+        "the bridge must mirror both seeded states, got {synced:?}"
+    );
+
+    // Every seeded Home Assistant entity is mounted as a Thing under /ha/**.
+    let mounted = daemon.bus().paths().match_glob(&glob("/ha/**"));
+    let (lamp_path, _lamp_thing) = mounted
+        .iter()
+        .find(|(mounted_path, _)| mounted_path.as_str().contains("kitchen_lamp"))
+        .cloned()
+        .expect("the read-only bridge must mount light.kitchen_lamp under /ha");
+    assert!(
+        mounted
+            .iter()
+            .any(|(mounted_path, _)| mounted_path.as_str().contains("hall_fan")),
+        "the read-only bridge must mount the seeded switch.hall_fan, got {mounted:?}"
+    );
+
+    // Subscribe before pushing so the live state_changed is observed, not replayed.
+    let switch_schema = schema("switch@1");
+    let switch_sub = observer_on(
+        daemon.bus(),
+        &principal("/observers/ha-readonly"),
+        "/ha/**",
+        &switch_schema,
+    );
+
+    // A live Home Assistant state_changed is mirrored as a switch@1 Totem Fact.
+    mock.push_state_changed(HaStateObject::new("light.kitchen_lamp", "off", json!({})));
+    let mirrored = recv_event(&switch_sub, Duration::from_secs(5))
+        .await
+        .expect("the read-only mirror must emit a mirrored switch@1 Fact");
+    assert_eq!(mirrored.schema, switch_schema);
+    assert_eq!(mirrored.kind, EventKind::Fact);
+    assert_eq!(mirrored.path, lamp_path);
+    assert_eq!(
+        mirrored.payload["on"],
+        json!(false),
+        "the mirrored switch Fact must reflect the live off state: {:?}",
+        mirrored.payload
+    );
+
+    // An authenticated root write must be rejected by the bus/manifest firewall,
+    // and nothing may ever reach Home Assistant as a call_service frame.
+    let client = reqwest::Client::new();
+    let body = post_bus_request(
+        &client,
+        daemon.http_addr(),
+        daemon.root_token(),
+        lamp_path.as_str(),
+        &switch_schema,
+        json!({ "on": true }),
+        2_000,
+    )
+    .await;
+    assert_eq!(
+        outcome_kind(&body),
+        "rejection",
+        "a read-only mirror must reject outbound switch writes, got: {body}"
+    );
+    assert!(
+        mock.recorded_service_calls().is_empty(),
+        "the read-only bridge must never send call_service frames to Home Assistant, recorded: {:?}",
+        mock.recorded_service_calls()
+    );
+    assert_eq!(
+        daemon.ha_bridge_blocked_writes(),
+        0,
+        "the bus firewall must reject the write before any frame reaches the wire firewall"
+    );
+
+    // S1-03 / S1-16: the runtime itself refuses to start a writable Adapter while
+    // the node is running side-by-side in read-only mode.
+    let writable = daemon.start_adapter(Arc::new(MockActuatorAdapter::new(
+        schema("lock@1"),
+        schema("switch@1"),
+        schema("actuator.ack@1"),
+    )) as Arc<dyn Adapter>);
+    let rejection = writable.expect_err(
+        "a writable Adapter must be rejected under safety_profile = side_by_side_readonly",
+    );
+    assert!(
+        rejection.to_string().contains("side_by_side_readonly"),
+        "the rejection must name the active safety profile, got: {rejection}"
+    );
+
+    mock.shutdown();
+    daemon.shutdown().await.expect("clean shutdown");
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 7: guided setup from discovery to Vault seal and ephemeral privacy
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn guided_setup_flow_from_discovery_found_to_vault_seal_and_ephemeral_privacy() {
+    let dir = TempDir::new();
+    let (hue_addr, hue_server) = spawn_mock_hue_bridge().await;
+
+    let config =
+        DaemonConfig::from_toml_str_with_env(&guided_setup_config_toml(dir.path()), fixture_env)
+            .expect("the guided setup configuration parses and validates");
+    let daemon = DaemonRuntime::start(config)
+        .await
+        .expect("daemon boots with guided setup and discovery enabled");
+
+    for adapter in ["state", "vault", "recorder", "discovery", "setup", "http"] {
+        assert!(
+            daemon.enabled_adapters().contains(&adapter),
+            "the guided setup scenario requires the '{adapter}' Adapter"
+        );
+    }
+
+    // The test plays the LAN listener's role: mount a fixture Path under the discovery
+    // namespace and emit the two discovery.found@1 Facts from the trusted discovery
+    // principal so the setup Adapter's scoped discovery check accepts them (S1-11).
+    let fixture_path = path("/adapters/discovery/candidates/e2e");
+    let found_schema = schema("discovery.found@1");
+    let fixture_thing = daemon
+        .bus()
+        .paths()
+        .register(fixture_path.clone(), vec![found_schema.clone()], Vec::new())
+        .expect("mount the discovery fixture Path");
+    let discovery_principal = principal("/adapters/discovery");
+    grant_everything(daemon.bus(), &discovery_principal);
+    wait_for_schema(daemon.bus(), &found_schema).await;
+
+    for payload in [
+        hue_discovery_payload(hue_addr.port()),
+        home_assistant_discovery_payload(8123),
+    ] {
+        let event = Event::fact(
+            fixture_thing,
+            fixture_path.clone(),
+            found_schema.clone(),
+            serde_json::to_value(&payload).expect("discovery payload serializes"),
+            discovery_principal.clone(),
+            Origin::Adapter,
+        );
+        daemon.bus().emit(event).expect("emit discovery.found@1");
+    }
+
+    let client = reqwest::Client::new();
+    let addr = daemon.http_addr();
+    let root = daemon.root_token();
+
+    let list = wait_for_setup_candidates(&client, addr, root).await;
+    let candidates = list["discovered_candidates"]
+        .as_array()
+        .expect("discovered_candidates is an array");
+    let hue_candidate = candidates
+        .iter()
+        .find(|candidate| candidate["fingerprint"] == HUE_CANDIDATE_FINGERPRINT)
+        .expect("the Hue candidate is listed");
+    assert_eq!(hue_candidate["flow_kind"], "philips_hue");
+    assert!(
+        candidates.iter().any(|candidate| {
+            candidate["flow_kind"] == "home_assistant_mirror"
+                && candidate["fingerprint"] == HA_CANDIDATE_FINGERPRINT
+        }),
+        "the Home Assistant candidate must be listed as a mirror flow: {list}"
+    );
+
+    // -- Philips Hue link-button flow ---------------------------------------
+    let started = setup_request(
+        &client,
+        addr,
+        root,
+        &schema_flow_start(),
+        json!({ "candidate_fingerprint": HUE_CANDIDATE_FINGERPRINT }),
+        5_000,
+    )
+    .await;
+    let hue_started = outcome_payload(&started);
+    assert_eq!(hue_started["status"], "awaiting_input");
+    let hue_flow_id = hue_started["flow_id"]
+        .as_str()
+        .expect("the Hue flow id")
+        .to_string();
+
+    let hue_step1 = setup_request(
+        &client,
+        addr,
+        root,
+        &schema_flow_step(),
+        json!({
+            "flow_id": hue_flow_id,
+            "inputs": {
+                "base_url": format!("http://127.0.0.1:{}", hue_addr.port()),
+                "allow_insecure_http": true,
+                "timeout_secs": 5,
+            }
+        }),
+        15_000,
+    )
+    .await;
+    assert_eq!(outcome_payload(&hue_step1)["status"], "awaiting_input");
+
+    let hue_step2 = setup_request(
+        &client,
+        addr,
+        root,
+        &schema_flow_step(),
+        json!({
+            "flow_id": hue_flow_id,
+            "inputs": { "confirm_link_button": true }
+        }),
+        20_000,
+    )
+    .await;
+    let hue_completed = outcome_payload(&hue_step2);
+    assert_eq!(
+        hue_completed["status"], "completed",
+        "the Hue guided setup flow did not complete: {hue_step2}"
+    );
+    let hue_handles = hue_completed["vault_handles"]
+        .as_array()
+        .expect("vault_handles is an array");
+    let hue_instance = hue_completed["config_summary"]["instance_id"]
+        .as_str()
+        .expect("the Hue flow records its instance_id");
+    let application_key_name = instance_secret_name(
+        HUE_SECRET_PREFIX,
+        hue_instance,
+        HUE_APPLICATION_KEY_SECRET_NAME,
+    );
+    let client_key_name =
+        instance_secret_name(HUE_SECRET_PREFIX, hue_instance, HUE_CLIENT_KEY_SECRET_NAME);
+    let application_key_handle = vault_handle(HUE_ADAPTER_ID, &application_key_name);
+    let client_key_handle = vault_handle(HUE_ADAPTER_ID, &client_key_name);
+    assert!(
+        hue_handles
+            .iter()
+            .any(|handle| handle == &application_key_handle),
+        "the Hue flow must report the instance-scoped application_key handle, got {hue_handles:?}"
+    );
+    assert!(
+        hue_handles
+            .iter()
+            .any(|handle| handle == &client_key_handle),
+        "the Hue flow must report the instance-scoped client_key handle, got {hue_handles:?}"
+    );
+    assert!(
+        application_key_name.contains(hue_instance),
+        "the sealed application key name must be scoped to instance '{hue_instance}'"
+    );
+    assert!(
+        client_key_name.contains(hue_instance),
+        "the sealed client key name must be scoped to instance '{hue_instance}'"
+    );
+
+    let hue_json = serde_json::to_string(&hue_step2).expect("serialize the Hue setup response");
+    assert!(
+        !hue_json.contains(HUE_APPLICATION_KEY),
+        "the Hue application key must never be echoed in a setup response"
+    );
+    assert!(
+        !hue_json.contains(HUE_CLIENT_KEY),
+        "the Hue client key must never be echoed in a setup response"
+    );
+
+    {
+        let vault = daemon
+            .vault_store()
+            .expect("the guided setup scenario enables the Vault");
+        let entry = vault
+            .get(&principal(HUE_ADAPTER_ID), &application_key_name)
+            .expect("read the sealed Hue application key")
+            .expect("the Vault holds the instance-scoped Hue application key");
+        assert_eq!(entry.value.as_bytes(), HUE_APPLICATION_KEY.as_bytes());
+        let client_entry = vault
+            .get(&principal(HUE_ADAPTER_ID), &client_key_name)
+            .expect("read the sealed Hue client key")
+            .expect("the Vault holds the instance-scoped Hue client key");
+        assert_eq!(client_entry.value.as_bytes(), HUE_CLIENT_KEY.as_bytes());
+    }
+
+    // -- Home Assistant side-by-side mirror flow ----------------------------
+    let started = setup_request(
+        &client,
+        addr,
+        root,
+        &schema_flow_start(),
+        json!({ "flow_kind": "home_assistant_mirror" }),
+        5_000,
+    )
+    .await;
+    let ha_flow_id = outcome_payload(&started)["flow_id"]
+        .as_str()
+        .expect("the Home Assistant flow id")
+        .to_string();
+
+    // S1-01: root may drive the flow over HTTP but must never passively see the
+    // ephemeral `setup.flow.step@1` Events on its own observer/SSE stream.
+    let root_step_observer = root_any_observer(daemon.bus());
+
+    let ha_step1 = setup_request(
+        &client,
+        addr,
+        root,
+        &schema_flow_step(),
+        json!({
+            "flow_id": ha_flow_id,
+            "inputs": {
+                "ws_url": "ws://127.0.0.1:8123/api/websocket",
+                "read_only": true,
+            }
+        }),
+        5_000,
+    )
+    .await;
+    assert_eq!(outcome_payload(&ha_step1)["status"], "awaiting_input");
+
+    let ha_step2 = setup_request(
+        &client,
+        addr,
+        root,
+        &schema_flow_step(),
+        json!({
+            "flow_id": ha_flow_id,
+            "inputs": { "token": HA_E2E_TOKEN }
+        }),
+        5_000,
+    )
+    .await;
+    let ha_completed = outcome_payload(&ha_step2);
+    assert_eq!(
+        ha_completed["status"], "completed",
+        "the Home Assistant mirror flow did not complete: {ha_step2}"
+    );
+    assert_eq!(ha_completed["config_summary"]["read_only"], json!(true));
+    let ha_json = serde_json::to_string(&ha_step2).expect("serialize the HA setup response");
+    assert!(
+        !ha_json.contains(HA_E2E_TOKEN),
+        "the Home Assistant token must never be echoed in a setup response"
+    );
+
+    let ha_instance = ha_completed["config_summary"]["instance_id"]
+        .as_str()
+        .expect("the Home Assistant flow records its instance_id");
+    let ha_secret_name = instance_secret_name(HA_SECRET_PREFIX, ha_instance, HA_TOKEN_SECRET_NAME);
+    let ha_handle = vault_handle(HA_BRIDGE_ADAPTER_ID, &ha_secret_name);
+    assert!(
+        ha_completed["vault_handles"]
+            .as_array()
+            .is_some_and(|handles| handles.iter().any(|handle| handle == &ha_handle)),
+        "the HA flow must report the instance-scoped token handle, got {}",
+        ha_completed["vault_handles"]
+    );
+
+    {
+        let vault = daemon
+            .vault_store()
+            .expect("the guided setup scenario enables the Vault");
+        let entry = vault
+            .get(&principal(HA_BRIDGE_ADAPTER_ID), &ha_secret_name)
+            .expect("read the sealed Home Assistant token")
+            .expect("the Vault holds the instance-scoped Home Assistant token");
+        assert_eq!(entry.value.as_bytes(), HA_E2E_TOKEN.as_bytes());
+    }
+
+    // Drain everything the root observer saw during both HA steps and prove that
+    // not a single ephemeral step Event leaked to it.
+    let mut root_step_events = 0usize;
+    while let Some(event) = recv_event(&root_step_observer, Duration::from_millis(300)).await {
+        if event.schema == schema_flow_step() {
+            root_step_events += 1;
+        }
+    }
+    assert_eq!(
+        root_step_events, 0,
+        "root must never receive setup.flow.step@1: /adapters/setup still answers the Request, \
+         but the ephemeral step itself is Deny-Receive for every other principal"
+    );
+
+    // -- Invariant 11: ephemeral privacy ------------------------------------
+    // First wait until the Recorder has ingested a non-ephemeral setup Event so
+    // the "zero step Events" check is not a race against its writer queue.
+    wait_for_recorded_schema(&daemon, &schema("setup.flow.state@1")).await;
+    let recorder = daemon
+        .recorder_handle()
+        .expect("the guided setup scenario enables the Recorder");
+    let response = recorder
+        .recorder()
+        .store()
+        .query(&RecorderQueryRequest {
+            schema: Some(schema_flow_step()),
+            ..RecorderQueryRequest::default()
+        })
+        .expect("Recorder query for setup.flow.step@1");
+    assert!(
+        response.events.is_empty(),
+        "setup.flow.step@1 is ephemeral and must never be stored by the Recorder, found {} Event(s)",
+        response.events.len()
+    );
+
+    daemon.sync_state().expect("checkpoint durable state");
+    daemon.shutdown().await.expect("clean shutdown");
+    hue_server.abort();
+
+    // The raw on-disk Recorder database (and its WAL, when present) must never
+    // contain a sealed setup credential either.
+    let recorder_path = dir.join("recorder.db");
+    let mut raw = std::fs::read(&recorder_path).expect("read the raw recorder database");
+    if let Ok(wal) = std::fs::read(dir.join("recorder.db-wal")) {
+        raw.extend_from_slice(&wal);
+    }
+    assert!(
+        contains_bytes(&raw, b"setup.flow.state@1"),
+        "the privacy scan must cover a recorder database that really stored guided setup Events"
+    );
+    for secret in [HA_E2E_TOKEN, HUE_APPLICATION_KEY, HUE_CLIENT_KEY] {
+        assert!(
+            !contains_bytes(&raw, secret.as_bytes()),
+            "the raw recorder database must never contain a sealed setup credential"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 8: every local Adapter plus dynamic Adapter lifecycle
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn daemon_boots_all_local_adapters_and_supports_dynamic_adapter_lifecycle() {
+    let dir = TempDir::new();
+    let config = DaemonConfig::from_toml_str_with_env(
+        &all_local_adapters_config_toml(dir.path()),
+        fixture_env,
+    )
+    .expect("the all-local-adapter configuration parses and validates");
+    let daemon = DaemonRuntime::start(config)
+        .await
+        .expect("daemon boots with every local Adapter enabled");
+
+    assert!(
+        daemon.failed_critical_adapters().is_empty(),
+        "startup reported failed critical Adapters: {:?}",
+        daemon.failed_critical_adapters()
+    );
+
+    for adapter in [
+        "state",
+        "vault",
+        "recorder",
+        "clock",
+        "sun",
+        "flows",
+        "discovery",
+        "setup",
+        "notify",
+        "presence",
+        "energy",
+        "http",
+    ] {
+        assert!(
+            daemon.enabled_adapters().contains(&adapter),
+            "the all-local boot must enable '{adapter}', got {:?}",
+            daemon.enabled_adapters()
+        );
+    }
+    for adapter in [
+        "ha_bridge",
+        "hue",
+        "lutron",
+        "insteon",
+        "homekit",
+        "homekit_controller",
+        "mqtt",
+        "esphome",
+        "zwave",
+        "matter",
+        "aladdin",
+        "federation",
+    ] {
+        assert!(
+            !daemon.enabled_adapters().contains(&adapter),
+            "the disabled Adapter '{adapter}' must not boot"
+        );
+    }
+
+    // Dynamic lifecycle through the supervisor's public API: start, observe,
+    // then stop and confirm the Adapter leaves the running set.
+    let lock_schema = schema("lock@1");
+    let switch_schema = schema("switch@1");
+    let ack_schema = schema("actuator.ack@1");
+    register_schema(daemon.bus(), &lock_schema, SafetyClass::Critical);
+    register_schema(daemon.bus(), &switch_schema, SafetyClass::Standard);
+    register_schema(daemon.bus(), &ack_schema, SafetyClass::Standard);
+
+    let actuator: Arc<dyn Adapter> = Arc::new(MockActuatorAdapter::new(
+        lock_schema,
+        switch_schema,
+        ack_schema,
+    ));
+    let actuator_principal = daemon
+        .start_adapter(actuator)
+        .expect("a dynamically started Adapter boots through the supervisor");
+    let status = daemon
+        .adapter_status(&actuator_principal)
+        .expect("the dynamically started Adapter is supervised");
+    assert!(
+        matches!(status, AdapterStatus::Running | AdapterStatus::Starting),
+        "unexpected status right after start: {status:?}"
+    );
+
+    assert!(
+        daemon.stop_adapter(&actuator_principal),
+        "stopping a supervised Adapter returns true"
+    );
+    let mut retired = false;
+    for _ in 0..80 {
+        match daemon.adapter_status(&actuator_principal) {
+            None | Some(AdapterStatus::Stopped) => {
+                retired = true;
+                break;
+            }
+            Some(AdapterStatus::Running | AdapterStatus::Starting)
+            | Some(AdapterStatus::Failed { .. }) => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+    }
+    assert!(
+        retired,
+        "the stopped Adapter must leave the running set (last: {:?})",
+        daemon.adapter_status(&actuator_principal)
+    );
+
+    daemon.shutdown().await.expect("clean shutdown");
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 9: Notify Vault secret resolution and fail-closed startup
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn notify_local_webhook_resolves_hmac_key_from_vault_and_fails_closed_when_missing() {
+    let dir = TempDir::new();
+    let notify_owner = principal("/adapters/notify");
+    let secret_name = "hook.hmac";
+    let hmac_key = b"totem-e2e-webhook-hmac-key-0123456789";
+
+    {
+        let vault = VaultStore::encrypted_file(dir.join("vault.bin"), VAULT_PASSPHRASE.as_bytes())
+            .expect("create the encrypted Vault");
+        vault
+            .put(SecretEntry::new(
+                notify_owner,
+                secret_name,
+                Vec::new(),
+                SecretKind::HmacSigningKey,
+                SecretValue::new(hmac_key.to_vec()),
+                None,
+            ))
+            .expect("seal the webhook HMAC key");
+    }
+
+    let config = DaemonConfig::from_toml_str_with_env(
+        &notify_vault_config_toml(dir.path(), "secret://adapters/notify/hook.hmac"),
+        fixture_env,
+    )
+    .expect("the Vault-backed Notify configuration parses and validates");
+    let daemon = DaemonRuntime::start(config)
+        .await
+        .expect("the Notify Adapter resolves its HMAC key from the Vault");
+    assert!(
+        daemon.enabled_adapters().contains(&"notify"),
+        "the Vault-backed webhook channel must boot, got {:?}",
+        daemon.enabled_adapters()
+    );
+    daemon.shutdown().await.expect("clean shutdown");
+
+    // A handle with no sealed secret must fail the whole Adapter closed.
+    let missing_dir = TempDir::new();
+    let missing = DaemonConfig::from_toml_str_with_env(
+        &notify_vault_config_toml(missing_dir.path(), "secret://adapters/notify/absent.hmac"),
+        fixture_env,
+    )
+    .expect("the missing-secret configuration still parses");
+    let error = match DaemonRuntime::start(missing).await {
+        Ok(_) => panic!("a Notify secret handle with no Vault entry must fail closed"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("not found in Vault"),
+        "unexpected fail-closed message: {error}"
+    );
 }
