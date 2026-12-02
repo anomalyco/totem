@@ -2920,6 +2920,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-adapter-calendar"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "serde",
+ "serde_json",
+ "tokio",
+ "totem-adapter-sdk",
+ "totem-adapter-vault",
+]
+
+[[package]]
 name = "totem-adapter-clock"
 version = "0.1.0"
 dependencies = [
@@ -3189,6 +3201,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-adapter-media"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "serde",
+ "serde_json",
+ "tokio",
+ "totem-adapter-sdk",
+ "totem-adapter-vault",
+]
+
+[[package]]
 name = "totem-adapter-mqtt"
 version = "0.1.0"
 dependencies = [
@@ -3398,6 +3423,18 @@ dependencies = [
  "uuid",
  "webpki-roots 1.0.12",
  "zeroize",
+]
+
+[[package]]
+name = "totem-adapter-weather"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "serde",
+ "serde_json",
+ "tokio",
+ "totem-adapter-sdk",
+ "totem-adapter-vault",
 ]
 
 [[package]]
