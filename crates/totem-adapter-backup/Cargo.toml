@@ -1,0 +1,25 @@
+[package]
+name = "totem-adapter-backup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Removable encrypted backup and disaster-recovery adapter for Totem: atomic AEAD .totembak archives, authenticated manifests, verified restore and retention pruning"
+
+[dependencies]
+totem-core = { path = "../totem-core" }
+totem-adapter-sdk = { path = "../totem-adapter-sdk" }
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
+base64.workspace = true
+chacha20poly1305 = "0.10"
+chrono.workspace = true
+parking_lot.workspace = true
+rand_core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zeroize = { version = "1", features = ["derive"] }

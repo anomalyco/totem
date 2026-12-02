@@ -2932,6 +2932,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-adapter-backup"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "base64 0.22.1",
+ "chacha20poly1305",
+ "chrono",
+ "parking_lot",
+ "rand_core 0.6.4",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "tokio",
+ "totem-adapter-sdk",
+ "totem-core",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "totem-adapter-clock"
 version = "0.1.0"
 dependencies = [
