@@ -1,0 +1,28 @@
+[package]
+name = "totem-adapter-zwave"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room Z-Wave JS Server (WebSocket, port 3000) Adapter built on totem-adapter-sdk."
+
+[dependencies]
+totem-adapter-sdk = { path = "../totem-adapter-sdk" }
+async-trait.workspace = true
+futures-util.workspace = true
+parking_lot.workspace = true
+# Pin the `ring` crypto provider explicitly: the workspace links both `ring` and
+# `aws-lc-rs`, so `rustls::ClientConfig::builder()` (process default provider) can panic.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+tracing.workspace = true
+url = "2"
+uuid.workspace = true
+webpki-roots = "1"
+
+[dev-dependencies]
+totem-core = { path = "../totem-core" }

@@ -2795,6 +2795,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-adapter-esphome"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "chacha20poly1305",
+ "getrandom 0.4.3",
+ "hkdf",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "totem-adapter-sdk",
+ "totem-core",
+ "tracing",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
 name = "totem-adapter-federation"
 version = "0.1.0"
 dependencies = [
@@ -2938,6 +2961,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-adapter-matter"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures-util",
+ "parking_lot",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "totem-adapter-sdk",
+ "totem-core",
+ "tracing",
+ "url",
+ "uuid",
+ "webpki-roots 1.0.12",
+]
+
+[[package]]
 name = "totem-adapter-mqtt"
 version = "0.1.0"
 dependencies = [
@@ -3044,6 +3088,27 @@ dependencies = [
  "uuid",
  "webpki-roots 1.0.12",
  "zeroize",
+]
+
+[[package]]
+name = "totem-adapter-zwave"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures-util",
+ "parking_lot",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "totem-adapter-sdk",
+ "totem-core",
+ "tracing",
+ "url",
+ "uuid",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

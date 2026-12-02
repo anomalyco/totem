@@ -1,0 +1,1847 @@
+//! ESPHome Native API Adapter: handshake, discovery, state ingestion and actuation.
+//!
+//! Every connection performs the full session sequence:
+//!
+//! `HelloRequest` -> `HelloResponse` -> [`ConnectRequest` -> `ConnectResponse`] ->
+//! `DeviceInfoRequest` -> `DeviceInfoResponse` -> `ListEntitiesRequest` ->
+//! `ListEntities*Response` (until `ListEntitiesDoneResponse`) -> `SubscribeStatesRequest`.
+//!
+//! ESPHome 2026.1 (API 1.10) removed `ConnectRequest`/`ConnectResponse`; nodes at or
+//! above that version skip the bracketed step and are expected to answer
+//! `DeviceInfoRequest` directly. Older nodes still get the password-free connect
+//! exchange and are rejected when they demand a legacy password.
+//!
+//! Each ESPHome protocol entity is mounted as a Totem Thing under the Adapter's owned prefix,
+//! for example `/esphome/light/living-room-lamp`, `/esphome/sensor/attic-temperature`,
+//! `/esphome/cover/garage-door`. Mounting is idempotent across reconnects and restarts.
+//!
+//! # Safety
+//!
+//! - `cover@1` is [`totem_adapter_sdk::totem_core::SafetyClass::Critical`]; cover Things
+//!   accept **only** `cover@1` and never a Standard schema.
+//! - All numeric inputs are checked with `is_finite()` and explicit range bounds; Kelvin
+//!   conversion guards against division by zero.
+//! - The legacy plaintext password handshake is not supported: a node that requires a
+//!   password is reported as disconnected rather than having a secret written in clear.
+//! - Command acknowledgement is correlated per request with a timeout, and the pending
+//!   command channel is bounded.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::{Mutex, RwLock};
+use tokio::sync::{mpsc, oneshot};
+use totem_adapter_sdk::schemas as standard;
+use totem_adapter_sdk::{
+    AdapterApp, AdapterRuntime, HandlerResponse, SdkError, SdkResult, ThingHandle,
+};
+
+use crate::framing::{EsphomeConnector, FrameTransport};
+use crate::proto::{
+    self, msg, BinarySensorInfo, ButtonCommand, ButtonInfo, ClimateCommand, ClimateInfo,
+    ClimateStateUpdate, ConnectRequest, ConnectResponse, CoverCommand, CoverInfo, CoverStateUpdate,
+    DeviceInfo, HelloRequest, HelloResponse, LightCommand, LightInfo, LightStateUpdate, SensorInfo,
+    SensorStateUpdate, SwitchCommand, SwitchInfo, SwitchStateUpdate,
+};
+use crate::schemas::{
+    self as esphome_schemas, sanitize_path_segment, BinarySensorReading, ButtonPress, NodeInfo,
+    SensorReading,
+};
+
+/// ESPHome API protocol major version spoken by this Adapter.
+pub const ESPHOME_API_MAJOR: u32 = 1;
+/// ESPHome API protocol minor version spoken by this Adapter.
+pub const ESPHOME_API_MINOR: u32 = 10;
+
+/// Number of commands that may be queued while the live session is busy.
+const COMMAND_CHANNEL_CAPACITY: usize = 64;
+
+/// Default ceiling on entities discovered/mounted from one ESPHome node.
+pub const DEFAULT_MAX_ENTITIES: usize = 512;
+
+/// Configuration for [`build_esphome_adapter`].
+#[derive(Debug, Clone)]
+pub struct EsphomeConfig {
+    /// Adapter name used for the principal and manifest.
+    pub adapter_name: String,
+    /// Prefix that owns every mounted Thing path.
+    pub owned_prefix: String,
+    /// CIDRs allowed for `EgressRule::LocalOnly` sandbox egress.
+    pub egress_cidrs: Vec<String>,
+    /// Ceiling on entities a single node may advertise, and on the total number
+    /// of Things this Adapter will ever mount. A node that exceeds it is
+    /// disconnected instead of being allowed to exhaust process memory.
+    pub max_entities: usize,
+    /// Timeout for each handshake/discovery request.
+    pub request_timeout: Duration,
+    /// Timeout for the whole entity discovery pass.
+    pub discovery_timeout: Duration,
+    /// Idle interval after which a keepalive ping is sent.
+    pub keepalive_interval: Duration,
+    /// First reconnect backoff delay.
+    pub initial_backoff: Duration,
+    /// Reconnect backoff ceiling.
+    pub max_backoff: Duration,
+}
+
+impl Default for EsphomeConfig {
+    fn default() -> Self {
+        Self {
+            adapter_name: "esphome".to_string(),
+            owned_prefix: "/esphome".to_string(),
+            egress_cidrs: vec![
+                "127.0.0.0/8".to_string(),
+                "10.0.0.0/8".to_string(),
+                "172.16.0.0/12".to_string(),
+                "192.168.0.0/16".to_string(),
+            ],
+            max_entities: DEFAULT_MAX_ENTITIES,
+            request_timeout: Duration::from_secs(5),
+            discovery_timeout: Duration::from_secs(15),
+            keepalive_interval: Duration::from_secs(30),
+            initial_backoff: Duration::from_millis(100),
+            max_backoff: Duration::from_secs(10),
+        }
+    }
+}
+
+impl EsphomeConfig {
+    /// Overrides the adapter name.
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.adapter_name = name.into();
+        self
+    }
+
+    /// Overrides the owned path prefix.
+    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.owned_prefix = prefix.into();
+        self
+    }
+
+    /// Overrides the allowed egress CIDRs.
+    pub fn with_egress_cidrs<I, S>(mut self, cidrs: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.egress_cidrs = cidrs.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Overrides the handshake/discovery request timeout.
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
+    /// Overrides the whole-discovery timeout.
+    pub fn with_discovery_timeout(mut self, timeout: Duration) -> Self {
+        self.discovery_timeout = timeout;
+        self
+    }
+
+    /// Overrides the entity/Thing ceiling (clamped to at least one entity).
+    pub fn with_max_entities(mut self, max_entities: usize) -> Self {
+        self.max_entities = max_entities.max(1);
+        self
+    }
+
+    /// Overrides the keepalive interval.
+    pub fn with_keepalive_interval(mut self, interval: Duration) -> Self {
+        self.keepalive_interval = interval;
+        self
+    }
+
+    /// Overrides the reconnect backoff range.
+    pub fn with_backoff(mut self, initial: Duration, max: Duration) -> Self {
+        self.initial_backoff = initial;
+        self.max_backoff = max;
+        self
+    }
+
+    /// Canonical Totem Path for one discovered entity.
+    pub fn entity_path(&self, kind: &str, segment: &str) -> String {
+        format!(
+            "{}/{kind}/{segment}",
+            self.owned_prefix.trim_end_matches('/')
+        )
+    }
+
+    /// Canonical Totem Path of the retained node metadata Thing.
+    pub fn node_path(&self) -> String {
+        format!("{}/node", self.owned_prefix.trim_end_matches('/'))
+    }
+}
+
+/// Entity kinds this Adapter understands.
+///
+/// `EntityKind` is part of the topology key: ESPHome keys are only guaranteed to
+/// be unique per entity, so looking a state frame up by key alone would let a
+/// switch and a cover that happen to share a number collide and emit Facts of
+/// the wrong kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum EntityKind {
+    Light,
+    Switch,
+    Sensor,
+    BinarySensor,
+    Climate,
+    Cover,
+    Button,
+}
+
+impl EntityKind {
+    fn directory(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Switch => "switch",
+            Self::Sensor => "sensor",
+            Self::BinarySensor => "binary_sensor",
+            Self::Climate => "climate",
+            Self::Cover => "cover",
+            Self::Button => "button",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Switch => "switch",
+            Self::Sensor => "sensor",
+            Self::BinarySensor => "binary sensor",
+            Self::Climate => "climate",
+            Self::Cover => "cover",
+            Self::Button => "button",
+        }
+    }
+}
+
+/// Topology key: an entity is identified by its kind *and* its numeric key.
+type EntityId = (EntityKind, u32);
+
+#[derive(Clone)]
+struct MountedEntity {
+    key: u32,
+    kind: EntityKind,
+    path: String,
+    handle: ThingHandle,
+    unit: Option<String>,
+    device_class: Option<String>,
+}
+
+#[derive(Default)]
+struct Topology {
+    by_key: HashMap<EntityId, MountedEntity>,
+    key_by_path: HashMap<String, EntityId>,
+    /// Lifetime count of Things mounted by this Adapter, across reconnects.
+    mounted_total: usize,
+}
+
+impl Topology {
+    fn id_of(kind: EntityKind, key: u32) -> EntityId {
+        (kind, key)
+    }
+
+    fn entity(&self, kind: EntityKind, key: u32) -> Option<MountedEntity> {
+        self.by_key.get(&Self::id_of(kind, key)).cloned()
+    }
+}
+
+struct OutboundCommand {
+    msg_type: u32,
+    payload: Vec<u8>,
+    reply: oneshot::Sender<SdkResult<()>>,
+    /// Wall-clock instant after which the command must never be written: a
+    /// request that already timed out must not actuate a device later.
+    deadline: tokio::time::Instant,
+}
+
+type CommandSender = mpsc::Sender<OutboundCommand>;
+
+/// Builds the ESPHome Adapter over any [`EsphomeConnector`].
+///
+/// The connector owns network policy (TCP + `EgressPolicy`, or an in-memory duplex
+/// pair). The Adapter itself only speaks framed ESPHome messages.
+pub fn build_esphome_adapter<C>(config: EsphomeConfig, connector: C) -> SdkResult<Arc<AdapterApp>>
+where
+    C: EsphomeConnector + Clone,
+{
+    let prefix = config.owned_prefix.trim_end_matches('/').to_string();
+    let topology = Arc::new(RwLock::new(Topology::default()));
+    let command_slot: Arc<Mutex<Option<CommandSender>>> = Arc::new(Mutex::new(None));
+
+    let light_glob = format!("{prefix}/light/*");
+    let switch_glob = format!("{prefix}/switch/*");
+    let cover_glob = format!("{prefix}/cover/*");
+    let climate_glob = format!("{prefix}/climate/*");
+    let button_glob = format!("{prefix}/button/*");
+
+    let run_cfg = config.clone();
+    let run_topology = Arc::clone(&topology);
+    let run_slot = Arc::clone(&command_slot);
+
+    let app = AdapterApp::builder(&config.adapter_name, &config.owned_prefix)?
+        .version(env!("CARGO_PKG_VERSION"))
+        .egress_local_only(config.egress_cidrs.clone())
+        .register_schemas(standard::common_schemas())
+        .register_schemas(esphome_schemas::esphome_schemas())
+        .emit_typed_schema::<SensorReading>()
+        .emit_typed_schema::<BinarySensorReading>()
+        .emit_typed_schema::<ButtonPress>()
+        .emit_typed_schema::<NodeInfo>()
+        .bidirectional_typed_schema::<standard::SwitchState>()
+        .bidirectional_typed_schema::<standard::BrightnessState>()
+        .bidirectional_typed_schema::<standard::ColorTempState>()
+        .emit_typed_schema::<standard::TemperatureReading>()
+        .emit_typed_schema::<standard::HumidityReading>()
+        .emit_typed_schema::<standard::OccupancyState>()
+        .bidirectional_typed_schema::<standard::CoverState>()
+        .bidirectional_typed_schema::<standard::ThermostatState>()
+        // Light Things accept switch@1, brightness@1 and color_temp@1.
+        .on_request_typed::<standard::SwitchState, _, _>(&light_glob, {
+            let topology = Arc::clone(&topology);
+            let slot = Arc::clone(&command_slot);
+            let timeout = config.request_timeout;
+            move |req, desired| {
+                let topology = Arc::clone(&topology);
+                let slot = Arc::clone(&slot);
+                async move {
+                    let entity = require_entity(&topology, req.path().as_str(), EntityKind::Light)?;
+                    let command = LightCommand {
+                        key: entity.key,
+                        state: Some(desired.on),
+                        brightness: Some(if desired.on { 1.0 } else { 0.0 }),
+                        color_temperature_mireds: None,
+                        transition_length_ms: None,
+                    };
+                    dispatch_command(&slot, msg::LIGHT_COMMAND_REQUEST, command.encode(), timeout)
+                        .await?;
+
+                    let switch_state = standard::SwitchState { on: desired.on };
+                    let brightness = standard::BrightnessState {
+                        level: if desired.on { 1.0 } else { 0.0 },
+                    };
+                    let _ = req.emit_typed_fact_caused_by(&switch_state);
+                    let _ = req.emit_typed_fact_caused_by(&brightness);
+                    HandlerResponse::typed(&switch_state)
+                }
+            }
+        })?
+        .on_request_typed::<standard::BrightnessState, _, _>(&light_glob, {
+            let topology = Arc::clone(&topology);
+            let slot = Arc::clone(&command_slot);
+            let timeout = config.request_timeout;
+            move |req, desired| {
+                let topology = Arc::clone(&topology);
+                let slot = Arc::clone(&slot);
+                async move {
+                    let level = validate_unit_interval(desired.level, "brightness level")?;
+                    let entity = require_entity(&topology, req.path().as_str(), EntityKind::Light)?;
+                    let on = level > 0.0;
+                    let command = LightCommand {
+                        key: entity.key,
+                        state: Some(on),
+                        brightness: Some(level as f32),
+                        color_temperature_mireds: None,
+                        transition_length_ms: None,
+                    };
+                    dispatch_command(&slot, msg::LIGHT_COMMAND_REQUEST, command.encode(), timeout)
+                        .await?;
+
+                    let brightness = standard::BrightnessState { level };
+                    let _ = req.emit_typed_fact_caused_by(&brightness);
+                    let _ = req.emit_typed_fact_caused_by(&standard::SwitchState { on });
+                    HandlerResponse::typed(&brightness)
+                }
+            }
+        })?
+        .on_request_typed::<standard::ColorTempState, _, _>(&light_glob, {
+            let topology = Arc::clone(&topology);
+            let slot = Arc::clone(&command_slot);
+            let timeout = config.request_timeout;
+            move |req, desired| {
+                let topology = Arc::clone(&topology);
+                let slot = Arc::clone(&slot);
+                async move {
+                    let (kelvin, mireds) = validate_color_temperature(&desired)?;
+                    let entity = require_entity(&topology, req.path().as_str(), EntityKind::Light)?;
+                    let command = LightCommand {
+                        key: entity.key,
+                        state: None,
+                        brightness: None,
+                        color_temperature_mireds: Some(mireds as f32),
+                        transition_length_ms: None,
+                    };
+                    dispatch_command(&slot, msg::LIGHT_COMMAND_REQUEST, command.encode(), timeout)
+                        .await?;
+
+                    let confirmed = standard::ColorTempState {
+                        kelvin,
+                        mireds: Some(mireds),
+                    };
+                    let _ = req.emit_typed_fact_caused_by(&confirmed);
+                    HandlerResponse::typed(&confirmed)
+                }
+            }
+        })?
+        // Switch Things accept switch@1 only.
+        .on_request_typed::<standard::SwitchState, _, _>(&switch_glob, {
+            let topology = Arc::clone(&topology);
+            let slot = Arc::clone(&command_slot);
+            let timeout = config.request_timeout;
+            move |req, desired| {
+                let topology = Arc::clone(&topology);
+                let slot = Arc::clone(&slot);
+                async move {
+                    let entity =
+                        require_entity(&topology, req.path().as_str(), EntityKind::Switch)?;
+                    let command = SwitchCommand {
+                        key: entity.key,
+                        state: desired.on,
+                    };
+                    dispatch_command(
+                        &slot,
+                        msg::SWITCH_COMMAND_REQUEST,
+                        command.encode(),
+                        timeout,
+                    )
+                    .await?;
+
+                    let confirmed = standard::SwitchState { on: desired.on };
+                    let _ = req.emit_typed_fact_caused_by(&confirmed);
+                    HandlerResponse::typed(&confirmed)
+                }
+            }
+        })?
+        // Cover Things accept only `cover@1` (SafetyClass::Critical).
+        .on_request_typed::<standard::CoverState, _, _>(&cover_glob, {
+            let topology = Arc::clone(&topology);
+            let slot = Arc::clone(&command_slot);
+            let timeout = config.request_timeout;
+            move |req, desired| {
+                let topology = Arc::clone(&topology);
+                let slot = Arc::clone(&slot);
+                async move {
+                    let entity = require_entity(&topology, req.path().as_str(), EntityKind::Cover)?;
+                    if !req.schema().as_str().eq("cover@1") {
+                        return Err(SdkError::handler(
+                            "unsupported_schema",
+                            "cover Things accept only cover@1",
+                        ));
+                    }
+                    let command = build_cover_command(entity.key, &desired)?;
+                    dispatch_command(&slot, msg::COVER_COMMAND_REQUEST, command.encode(), timeout)
+                        .await?;
+
+                    let position = command.position.map(f64::from);
+                    let confirmed = standard::CoverState {
+                        position,
+                        tilt: command.tilt.map(f64::from),
+                        // Derived from the position we actually commanded, never
+                        // from a requester-supplied claim about the device.
+                        state: position.map(|value| cover_state_label(value).to_string()),
+                        action: command.stop.then(|| "stop".to_string()),
+                    };
+                    let _ = req.emit_typed_fact_caused_by(&confirmed);
+                    HandlerResponse::typed(&confirmed)
+                }
+            }
+        })?
+        // Climate Things accept only `thermostat@1`.
+        .on_request_typed::<standard::ThermostatState, _, _>(&climate_glob, {
+            let topology = Arc::clone(&topology);
+            let slot = Arc::clone(&command_slot);
+            let timeout = config.request_timeout;
+            move |req, desired| {
+                let topology = Arc::clone(&topology);
+                let slot = Arc::clone(&slot);
+                async move {
+                    let entity =
+                        require_entity(&topology, req.path().as_str(), EntityKind::Climate)?;
+                    let command = build_climate_command(entity.key, &desired)?;
+                    dispatch_command(
+                        &slot,
+                        msg::CLIMATE_COMMAND_REQUEST,
+                        command.encode(),
+                        timeout,
+                    )
+                    .await?;
+
+                    let confirmed = standard::ThermostatState {
+                        mode: command
+                            .mode
+                            .map(proto::climate_mode::as_str)
+                            .map(str::to_string),
+                        target_celsius: command.target_temperature.map(f64::from),
+                        // Never echo requester-supplied measurements back as if the
+                        // device had reported them: only the validated setpoint and
+                        // mode are acknowledged here. Any real reading arrives later
+                        // as a device-originated Fact.
+                        current_celsius: None,
+                        hvac_action: None,
+                    };
+                    let _ = req.emit_typed_fact_caused_by(&confirmed);
+                    HandlerResponse::typed(&confirmed)
+                }
+            }
+        })?
+        // Button Things accept `button@1` press requests.
+        .on_request_typed::<ButtonPress, _, _>(&button_glob, {
+            let topology = Arc::clone(&topology);
+            let slot = Arc::clone(&command_slot);
+            let timeout = config.request_timeout;
+            move |req, desired| {
+                let topology = Arc::clone(&topology);
+                let slot = Arc::clone(&slot);
+                async move {
+                    if !desired.pressed {
+                        return Err(SdkError::handler(
+                            "invalid_button_request",
+                            "button@1 requests must set pressed = true",
+                        ));
+                    }
+                    let entity =
+                        require_entity(&topology, req.path().as_str(), EntityKind::Button)?;
+                    let command = ButtonCommand { key: entity.key };
+                    dispatch_command(
+                        &slot,
+                        msg::BUTTON_COMMAND_REQUEST,
+                        command.encode(),
+                        timeout,
+                    )
+                    .await?;
+
+                    let confirmed = ButtonPress { pressed: true };
+                    let _ = req.emit_typed_fact_caused_by(&confirmed);
+                    HandlerResponse::typed(&confirmed)
+                }
+            }
+        })?
+        .on_run(move |rt| {
+            let connector = connector.clone();
+            let topology = Arc::clone(&run_topology);
+            let slot = Arc::clone(&run_slot);
+            let cfg = run_cfg.clone();
+            async move {
+                let mut shutdown = rt.shutdown();
+                let mut backoff = cfg.initial_backoff;
+
+                loop {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+
+                    match connector.connect().await {
+                        Ok(mut transport) => {
+                            let (tx, rx) =
+                                mpsc::channel::<OutboundCommand>(COMMAND_CHANNEL_CAPACITY);
+
+                            match run_session(&mut transport, &rt, &topology, &cfg, &slot, tx, rx)
+                                .await
+                            {
+                                Ok(()) => {
+                                    tracing::debug!("ESPHome session ended cleanly");
+                                    backoff = cfg.initial_backoff;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "ESPHome session failed");
+                                }
+                            }
+                            // Belt and braces: a failed session must never leave a
+                            // stale sender behind for the next connection attempt.
+                            *slot.lock() = None;
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "ESPHome connection attempt failed");
+                        }
+                    }
+
+                    if *shutdown.borrow() {
+                        break;
+                    }
+
+                    let delay = backoff;
+                    backoff = (backoff * 2).min(cfg.max_backoff);
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {}
+                        changed = shutdown.changed() => {
+                            if changed.is_err() || *shutdown.borrow() {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                *slot.lock() = None;
+                Ok(())
+            }
+        })
+        .build()?;
+
+    Ok(Arc::new(app))
+}
+
+fn require_entity(
+    topology: &RwLock<Topology>,
+    path: &str,
+    expected: EntityKind,
+) -> SdkResult<MountedEntity> {
+    let guard = topology.read();
+    let id = *guard.key_by_path.get(path).ok_or_else(|| {
+        SdkError::handler(
+            "unknown_entity",
+            format!("no ESPHome entity is mounted at '{path}'"),
+        )
+    })?;
+    let entity = guard.by_key.get(&id).cloned().ok_or_else(|| {
+        SdkError::handler(
+            "unknown_entity",
+            format!("ESPHome entity {} is no longer mounted", id.1),
+        )
+    })?;
+    if entity.kind != expected {
+        return Err(SdkError::handler(
+            "wrong_entity_kind",
+            format!(
+                "'{path}' is a {} Thing, not a {} Thing",
+                entity.kind.label(),
+                expected.label()
+            ),
+        ));
+    }
+    Ok(entity)
+}
+
+fn validate_unit_interval(value: f64, field: &str) -> SdkResult<f64> {
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err(SdkError::handler(
+            "invalid_value",
+            format!("{field} must be a finite number in 0.0..=1.0"),
+        ));
+    }
+    Ok(value)
+}
+
+fn validate_color_temperature(desired: &standard::ColorTempState) -> SdkResult<(u32, u32)> {
+    if !(1000..=20000).contains(&desired.kelvin) {
+        return Err(SdkError::handler(
+            "invalid_kelvin",
+            "color temperature must be in 1000..=20000 Kelvin",
+        ));
+    }
+    let mireds = match desired.mireds {
+        Some(mireds) if (50..=1000).contains(&mireds) => mireds,
+        Some(_) => {
+            return Err(SdkError::handler(
+                "invalid_mireds",
+                "color temperature mireds must be in 50..=1000",
+            ))
+        }
+        None => {
+            let kelvin = f64::from(desired.kelvin);
+            if !kelvin.is_finite() || kelvin <= 0.0 {
+                return Err(SdkError::handler(
+                    "invalid_kelvin",
+                    "color temperature must be a positive finite Kelvin value",
+                ));
+            }
+            (1_000_000.0 / kelvin).round().clamp(1.0, 1000.0) as u32
+        }
+    };
+    Ok((desired.kelvin, mireds))
+}
+
+fn build_cover_command(key: u32, desired: &standard::CoverState) -> SdkResult<CoverCommand> {
+    let mut position: Option<f32> = None;
+    let mut tilt: Option<f32> = None;
+    let mut stop = false;
+
+    if let Some(value) = desired.position {
+        position = Some(validate_unit_interval(value, "cover position")? as f32);
+    }
+    if let Some(value) = desired.tilt {
+        tilt = Some(validate_unit_interval(value, "cover tilt")? as f32);
+    }
+    if let Some(action) = desired.action.as_deref() {
+        match action.trim().to_ascii_lowercase().as_str() {
+            "open" => position = Some(1.0),
+            "close" => position = Some(0.0),
+            "stop" => stop = true,
+            "idle" | "unknown" => {}
+            other => {
+                return Err(SdkError::handler(
+                    "unsupported_cover_action",
+                    format!("unsupported cover action '{other}'"),
+                ))
+            }
+        }
+    }
+
+    if position.is_none() && tilt.is_none() && !stop {
+        match desired.state.as_deref() {
+            Some("open") => position = Some(1.0),
+            Some("closed") => position = Some(0.0),
+            _ => {
+                return Err(SdkError::handler(
+                    "invalid_cover_request",
+                    "cover@1 requires position, tilt, state or action",
+                ))
+            }
+        }
+    }
+
+    Ok(CoverCommand {
+        key,
+        position,
+        tilt,
+        stop,
+    })
+}
+
+fn build_climate_command(
+    key: u32,
+    desired: &standard::ThermostatState,
+) -> SdkResult<ClimateCommand> {
+    let mode = match desired.mode.as_deref() {
+        Some(raw) => Some(proto::climate_mode::parse(raw).ok_or_else(|| {
+            SdkError::handler(
+                "invalid_climate_mode",
+                format!("unsupported thermostat mode '{raw}'"),
+            )
+        })?),
+        None => None,
+    };
+
+    let target = match desired.target_celsius {
+        Some(value) => {
+            if !value.is_finite() || !(-100.0..=200.0).contains(&value) {
+                return Err(SdkError::handler(
+                    "invalid_target_temperature",
+                    "thermostat target must be a finite Celsius value in -100..=200",
+                ));
+            }
+            Some(value as f32)
+        }
+        None => None,
+    };
+
+    if mode.is_none() && target.is_none() {
+        return Err(SdkError::handler(
+            "invalid_thermostat_request",
+            "thermostat@1 requires mode and/or target_celsius",
+        ));
+    }
+
+    Ok(ClimateCommand {
+        key,
+        mode,
+        target_temperature: target,
+    })
+}
+
+async fn dispatch_command(
+    slot: &Mutex<Option<CommandSender>>,
+    msg_type: u32,
+    payload: Vec<u8>,
+    timeout: Duration,
+) -> SdkResult<()> {
+    let sender = slot
+        .lock()
+        .clone()
+        .ok_or_else(|| SdkError::Disconnected("ESPHome session is not connected".to_string()))?;
+    let (reply, wait) = oneshot::channel();
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    // Enqueue and wait under ONE overall deadline: a queue that is slow must not
+    // extend the caller's patience, and the same deadline travels with the
+    // command so a frame that is dequeued late is dropped instead of being sent.
+    let exchange = async {
+        sender
+            .send(OutboundCommand {
+                msg_type,
+                payload,
+                reply,
+                deadline,
+            })
+            .await
+            .map_err(|_| {
+                SdkError::Disconnected(
+                    "ESPHome session closed before the command was sent".to_string(),
+                )
+            })?;
+        wait.await.map_err(|_| {
+            SdkError::Disconnected("ESPHome command acknowledgement channel closed".to_string())
+        })?
+    };
+
+    match tokio::time::timeout(timeout, exchange).await {
+        Ok(result) => result,
+        Err(_) => Err(SdkError::Timeout(
+            "ESPHome command acknowledgement timed out".to_string(),
+        )),
+    }
+}
+
+fn entity_schemas(
+    kind: EntityKind,
+    unit: Option<&str>,
+    device_class: Option<&str>,
+) -> (
+    Vec<totem_adapter_sdk::totem_core::SchemaName>,
+    Vec<totem_adapter_sdk::totem_core::SchemaName>,
+) {
+    use totem_adapter_sdk::totem_core::SchemaName;
+    let sensor_extra: Vec<SchemaName> = {
+        let mut schemas = Vec::new();
+        let unit = unit.unwrap_or("");
+        let class = device_class.unwrap_or("");
+        if unit == "°C" || unit == "°F" || class == "temperature" {
+            schemas.push(standard::temperature());
+        }
+        if class == "humidity" || (unit == "%" && class.is_empty()) {
+            schemas.push(standard::humidity());
+        }
+        schemas
+    };
+
+    match kind {
+        EntityKind::Light => (
+            vec![
+                standard::switch(),
+                standard::brightness(),
+                standard::color_temp(),
+            ],
+            vec![
+                standard::switch(),
+                standard::brightness(),
+                standard::color_temp(),
+            ],
+        ),
+        EntityKind::Switch => (vec![standard::switch()], vec![standard::switch()]),
+        EntityKind::Sensor => {
+            let mut emitted = vec![esphome_schemas::sensor()];
+            emitted.extend(sensor_extra);
+            (emitted, Vec::new())
+        }
+        EntityKind::BinarySensor => {
+            let mut emitted = vec![esphome_schemas::binary_sensor()];
+            if is_occupancy_class(device_class) {
+                emitted.push(standard::occupancy());
+            }
+            (emitted, Vec::new())
+        }
+        EntityKind::Climate => (vec![standard::thermostat()], vec![standard::thermostat()]),
+        EntityKind::Cover => (vec![standard::cover()], vec![standard::cover()]),
+        EntityKind::Button => (
+            vec![esphome_schemas::button()],
+            vec![esphome_schemas::button()],
+        ),
+    }
+}
+
+fn is_occupancy_class(device_class: Option<&str>) -> bool {
+    matches!(
+        device_class.map(|value| value.trim().to_ascii_lowercase()),
+        Some(ref class)
+            if matches!(
+                class.as_str(),
+                "motion" | "occupancy" | "presence" | "moving"
+            )
+    )
+}
+
+fn non_empty(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(trimmed, 160))
+    }
+}
+
+/// Truncates on a character boundary so multi-byte names are never split.
+fn truncate_chars(value: &str, max: usize) -> String {
+    value.chars().take(max).collect()
+}
+
+struct DiscoveredEntity<'a> {
+    key: u32,
+    kind: EntityKind,
+    object_id: &'a str,
+    name: &'a str,
+    unit: Option<String>,
+    device_class: Option<String>,
+}
+
+fn mount_entity(
+    rt: &AdapterRuntime,
+    topology: &RwLock<Topology>,
+    prefix: &str,
+    max_things: usize,
+    entity: DiscoveredEntity<'_>,
+) -> SdkResult<()> {
+    let DiscoveredEntity {
+        key,
+        kind,
+        object_id,
+        name,
+        unit,
+        device_class,
+    } = entity;
+
+    let base = if object_id.trim().is_empty() {
+        name
+    } else {
+        object_id
+    };
+    let mut segment = sanitize_path_segment(base);
+    if segment == "unnamed" {
+        segment = format!("{}-{key:08x}", kind.directory());
+    }
+    let id = Topology::id_of(kind, key);
+
+    let mut path = format!("{prefix}/{}/{}", kind.directory(), segment);
+    {
+        let guard = topology.read();
+        if let Some(existing) = guard.by_key.get(&id) {
+            path = existing.path.clone();
+        }
+        if guard
+            .key_by_path
+            .get(&path)
+            .is_some_and(|existing| *existing != id)
+        {
+            path = format!("{path}-{key:08x}");
+        }
+    }
+
+    let (emitted, accepted) = entity_schemas(kind, unit.as_deref(), device_class.as_deref());
+    let handle = match rt.thing(&path) {
+        Some(handle) => handle,
+        None => {
+            // Lifetime cap: even across reconnects a peer may not keep growing the
+            // process's Thing set forever, so a rogue or malicious node cannot OOM
+            // the Adapter by advertising an unbounded entity list.
+            {
+                let mut guard = topology.write();
+                if guard.mounted_total >= max_things {
+                    return Err(SdkError::Protocol(format!(
+                        "ESPHome node exceeded the {max_things}-Thing mount cap"
+                    )));
+                }
+                guard.mounted_total += 1;
+            }
+            rt.mount_thing(&path, emitted, accepted)?
+        }
+    };
+
+    let mut guard = topology.write();
+    guard.key_by_path.insert(path.clone(), id);
+    guard.by_key.insert(
+        id,
+        MountedEntity {
+            key,
+            kind,
+            path,
+            handle,
+            unit,
+            device_class,
+        },
+    );
+    Ok(())
+}
+
+/// ESPHome API minor version that removed `ConnectRequest`/`ConnectResponse`
+/// (ESPHome 2026.1.0). Nodes at or above it answer `HelloResponse` and then go
+/// straight to `DeviceInfoRequest`.
+const ESPHOME_API_MINOR_NO_CONNECT: u32 = 10;
+
+/// Returns `true` when a node still expects the legacy connect exchange.
+fn requires_connect_response(major: u32, minor: u32) -> bool {
+    major < ESPHOME_API_MAJOR
+        || (major == ESPHOME_API_MAJOR && minor < ESPHOME_API_MINOR_NO_CONNECT)
+}
+
+/// Writes one frame under a timeout so a peer that stops reading cannot wedge
+/// the session on a half-open socket.
+async fn send_frame_with_timeout(
+    transport: &mut Box<dyn FrameTransport>,
+    msg_type: u32,
+    payload: &[u8],
+    timeout: Duration,
+) -> SdkResult<()> {
+    tokio::time::timeout(timeout, transport.send_frame(msg_type, payload))
+        .await
+        .map_err(|_| SdkError::Timeout("ESPHome frame write timed out".to_string()))?
+}
+
+async fn request_reply(
+    transport: &mut Box<dyn FrameTransport>,
+    request_type: u32,
+    request_payload: Vec<u8>,
+    expected: &[u32],
+    timeout: Duration,
+) -> SdkResult<Vec<u8>> {
+    send_frame_with_timeout(transport, request_type, &request_payload, timeout).await?;
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(SdkError::Timeout(
+                "ESPHome handshake request timed out".to_string(),
+            ));
+        }
+        let frame = tokio::time::timeout(remaining, transport.recv_frame())
+            .await
+            .map_err(|_| SdkError::Timeout("ESPHome handshake request timed out".to_string()))??;
+        let (msg_type, payload) = frame.ok_or_else(|| {
+            SdkError::Disconnected("ESPHome node closed the connection".to_string())
+        })?;
+
+        if msg_type == msg::PING_REQUEST {
+            send_frame_with_timeout(transport, msg::PING_RESPONSE, &[], timeout).await?;
+            continue;
+        }
+        if msg_type == msg::DISCONNECT_REQUEST {
+            let _ =
+                send_frame_with_timeout(transport, msg::DISCONNECT_RESPONSE, &[], timeout).await;
+            return Err(SdkError::Disconnected(
+                "ESPHome node requested a disconnect".to_string(),
+            ));
+        }
+        if expected.contains(&msg_type) {
+            return Ok(payload);
+        }
+    }
+}
+
+async fn run_session(
+    transport: &mut Box<dyn FrameTransport>,
+    rt: &AdapterRuntime,
+    topology: &Arc<RwLock<Topology>>,
+    cfg: &EsphomeConfig,
+    commands_tx: &Mutex<Option<CommandSender>>,
+    sender: CommandSender,
+    commands: mpsc::Receiver<OutboundCommand>,
+) -> SdkResult<()> {
+    // 1. Hello handshake.
+    let hello = HelloRequest {
+        client_info: "totem".to_string(),
+        api_version_major: ESPHOME_API_MAJOR,
+        api_version_minor: ESPHOME_API_MINOR,
+    };
+    let payload = request_reply(
+        transport,
+        msg::HELLO_REQUEST,
+        hello.encode(),
+        &[msg::HELLO_RESPONSE],
+        cfg.request_timeout,
+    )
+    .await?;
+    let hello_response = HelloResponse::decode(&payload)?;
+    if hello_response.api_version_major != 0
+        && hello_response.api_version_major != ESPHOME_API_MAJOR
+    {
+        return Err(SdkError::Disconnected(format!(
+            "ESPHome node speaks unsupported API major version {}",
+            hello_response.api_version_major
+        )));
+    }
+
+    // 2. Connect. ESPHome 2026.1 (API 1.10) removed ConnectRequest/ConnectResponse:
+    //    the node no longer answers type 4, so waiting for it would hang until the
+    //    request timeout. Legacy nodes still get the (password-free) exchange.
+    if requires_connect_response(
+        hello_response.api_version_major,
+        hello_response.api_version_minor,
+    ) {
+        let payload = request_reply(
+            transport,
+            msg::CONNECT_REQUEST,
+            ConnectRequest.encode(),
+            &[msg::CONNECT_RESPONSE],
+            cfg.request_timeout,
+        )
+        .await?;
+        if ConnectResponse::decode(&payload)?.invalid_password {
+            return Err(SdkError::Disconnected(
+                "ESPHome node requires legacy password authentication; configure a Noise PSK instead"
+                    .to_string(),
+            ));
+        }
+    } else {
+        tracing::debug!(
+            major = hello_response.api_version_major,
+            minor = hello_response.api_version_minor,
+            "node does not use ConnectResponse; proceeding to DeviceInfoRequest"
+        );
+    }
+
+    // 3. Device info -> retained node metadata Thing.
+    let payload = request_reply(
+        transport,
+        msg::DEVICE_INFO_REQUEST,
+        Vec::new(),
+        &[msg::DEVICE_INFO_RESPONSE],
+        cfg.request_timeout,
+    )
+    .await?;
+    let device = DeviceInfo::decode(&payload)?;
+    let node_path = cfg.node_path();
+    let node_handle = match rt.thing(&node_path) {
+        Some(handle) => handle,
+        None => rt.mount_thing(&node_path, vec![esphome_schemas::node_info()], Vec::new())?,
+    };
+    let node_name = if device.name.trim().is_empty() {
+        if hello_response.name.trim().is_empty() {
+            "esphome-node".to_string()
+        } else {
+            hello_response.name.clone()
+        }
+    } else {
+        device.name.clone()
+    };
+    let node_info = NodeInfo {
+        name: truncate_chars(node_name.trim(), 160),
+        friendly_name: non_empty(&device.friendly_name),
+        esphome_version: non_empty(&device.esphome_version),
+        model: non_empty(&device.model),
+    };
+    node_handle.emit_typed(&node_info)?;
+
+    // 4. Entity discovery (also re-run on every reconnect to resync).
+    {
+        let mut guard = topology.write();
+        guard.by_key.clear();
+        guard.key_by_path.clear();
+    }
+    discover_entities(transport, rt, topology, cfg).await?;
+
+    // 5. Subscribe to live state pushes.
+    send_frame_with_timeout(
+        transport,
+        msg::SUBSCRIBE_STATES_REQUEST,
+        &[],
+        cfg.request_timeout,
+    )
+    .await?;
+
+    // 6. Only now, once the session is fully live, publish the command sender.
+    //    Handlers that fire during handshake/discovery get "not connected" rather
+    //    than queueing a frame that would land on the wire minutes later.
+    *commands_tx.lock() = Some(sender);
+
+    let result = live_loop(transport, rt, topology, cfg, commands).await;
+
+    // 7. Clear the sender immediately so late Requests fail fast instead of
+    //    queueing against a dead session.
+    *commands_tx.lock() = None;
+    result
+}
+
+fn ensure_discovery_budget(discovered: usize, max_entities: usize) -> SdkResult<()> {
+    if discovered >= max_entities {
+        return Err(SdkError::Protocol(format!(
+            "ESPHome node advertised more than {max_entities} entities; discovery aborted"
+        )));
+    }
+    Ok(())
+}
+
+async fn discover_entities(
+    transport: &mut Box<dyn FrameTransport>,
+    rt: &AdapterRuntime,
+    topology: &Arc<RwLock<Topology>>,
+    cfg: &EsphomeConfig,
+) -> SdkResult<()> {
+    send_frame_with_timeout(
+        transport,
+        msg::LIST_ENTITIES_REQUEST,
+        &[],
+        cfg.request_timeout,
+    )
+    .await?;
+    let deadline = tokio::time::Instant::now() + cfg.discovery_timeout;
+    let prefix = cfg.owned_prefix.trim_end_matches('/').to_string();
+    let mut discovered = 0usize;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(SdkError::Timeout(
+                "ESPHome entity discovery timed out".to_string(),
+            ));
+        }
+        let frame = tokio::time::timeout(remaining, transport.recv_frame())
+            .await
+            .map_err(|_| SdkError::Timeout("ESPHome entity discovery timed out".to_string()))??;
+        let (msg_type, payload) = frame.ok_or_else(|| {
+            SdkError::Disconnected(
+                "ESPHome node closed the connection during discovery".to_string(),
+            )
+        })?;
+
+        match msg_type {
+            msg::LIST_ENTITIES_DONE_RESPONSE => break,
+            msg::PING_REQUEST => {
+                send_frame_with_timeout(transport, msg::PING_RESPONSE, &[], cfg.request_timeout)
+                    .await?;
+            }
+            msg::DISCONNECT_REQUEST => {
+                let _ = send_frame_with_timeout(
+                    transport,
+                    msg::DISCONNECT_RESPONSE,
+                    &[],
+                    cfg.request_timeout,
+                )
+                .await;
+                return Err(SdkError::Disconnected(
+                    "ESPHome node requested a disconnect during discovery".to_string(),
+                ));
+            }
+            msg::LIST_ENTITIES_LIGHT_RESPONSE => {
+                let info = LightInfo::decode(&payload)?;
+                ensure_discovery_budget(discovered, cfg.max_entities)?;
+                mount_entity(
+                    rt,
+                    topology,
+                    &prefix,
+                    cfg.max_entities.saturating_add(1),
+                    DiscoveredEntity {
+                        key: info.base.key,
+                        kind: EntityKind::Light,
+                        object_id: &info.base.object_id,
+                        name: &info.base.name,
+                        unit: None,
+                        device_class: None,
+                    },
+                )?;
+                discovered += 1;
+            }
+            msg::LIST_ENTITIES_SWITCH_RESPONSE => {
+                let info = SwitchInfo::decode(&payload)?;
+                ensure_discovery_budget(discovered, cfg.max_entities)?;
+                mount_entity(
+                    rt,
+                    topology,
+                    &prefix,
+                    cfg.max_entities.saturating_add(1),
+                    DiscoveredEntity {
+                        key: info.base.key,
+                        kind: EntityKind::Switch,
+                        object_id: &info.base.object_id,
+                        name: &info.base.name,
+                        unit: None,
+                        device_class: None,
+                    },
+                )?;
+                discovered += 1;
+            }
+            msg::LIST_ENTITIES_SENSOR_RESPONSE => {
+                let info = SensorInfo::decode(&payload)?;
+                ensure_discovery_budget(discovered, cfg.max_entities)?;
+                mount_entity(
+                    rt,
+                    topology,
+                    &prefix,
+                    cfg.max_entities.saturating_add(1),
+                    DiscoveredEntity {
+                        key: info.base.key,
+                        kind: EntityKind::Sensor,
+                        object_id: &info.base.object_id,
+                        name: &info.base.name,
+                        unit: non_empty(&info.unit_of_measurement),
+                        device_class: non_empty(&info.device_class),
+                    },
+                )?;
+                discovered += 1;
+            }
+            msg::LIST_ENTITIES_BINARY_SENSOR_RESPONSE => {
+                let info = BinarySensorInfo::decode(&payload)?;
+                ensure_discovery_budget(discovered, cfg.max_entities)?;
+                mount_entity(
+                    rt,
+                    topology,
+                    &prefix,
+                    cfg.max_entities.saturating_add(1),
+                    DiscoveredEntity {
+                        key: info.base.key,
+                        kind: EntityKind::BinarySensor,
+                        object_id: &info.base.object_id,
+                        name: &info.base.name,
+                        unit: None,
+                        device_class: non_empty(&info.device_class),
+                    },
+                )?;
+                discovered += 1;
+            }
+            msg::LIST_ENTITIES_CLIMATE_RESPONSE => {
+                let info = ClimateInfo::decode(&payload)?;
+                ensure_discovery_budget(discovered, cfg.max_entities)?;
+                mount_entity(
+                    rt,
+                    topology,
+                    &prefix,
+                    cfg.max_entities.saturating_add(1),
+                    DiscoveredEntity {
+                        key: info.base.key,
+                        kind: EntityKind::Climate,
+                        object_id: &info.base.object_id,
+                        name: &info.base.name,
+                        unit: None,
+                        device_class: None,
+                    },
+                )?;
+                discovered += 1;
+            }
+            msg::LIST_ENTITIES_COVER_RESPONSE => {
+                let info = CoverInfo::decode(&payload)?;
+                ensure_discovery_budget(discovered, cfg.max_entities)?;
+                mount_entity(
+                    rt,
+                    topology,
+                    &prefix,
+                    cfg.max_entities.saturating_add(1),
+                    DiscoveredEntity {
+                        key: info.base.key,
+                        kind: EntityKind::Cover,
+                        object_id: &info.base.object_id,
+                        name: &info.base.name,
+                        unit: None,
+                        device_class: non_empty(&info.device_class),
+                    },
+                )?;
+                discovered += 1;
+            }
+            msg::LIST_ENTITIES_BUTTON_RESPONSE => {
+                let info = ButtonInfo::decode(&payload)?;
+                ensure_discovery_budget(discovered, cfg.max_entities)?;
+                mount_entity(
+                    rt,
+                    topology,
+                    &prefix,
+                    cfg.max_entities.saturating_add(1),
+                    DiscoveredEntity {
+                        key: info.base.key,
+                        kind: EntityKind::Button,
+                        object_id: &info.base.object_id,
+                        name: &info.base.name,
+                        unit: None,
+                        device_class: non_empty(&info.device_class),
+                    },
+                )?;
+                discovered += 1;
+            }
+            _ => {}
+        }
+    }
+
+    tracing::debug!(entities = discovered, "ESPHome discovery completed");
+    Ok(())
+}
+
+enum SessionEvent {
+    Shutdown,
+    Idle,
+    Command(Option<OutboundCommand>),
+    Frame(SdkResult<Option<(u32, Vec<u8>)>>),
+}
+
+/// A queued command is stale when nobody is waiting for it any more or its
+/// deadline has passed. Stale commands are dropped instead of written.
+fn command_is_stale(
+    reply: &oneshot::Sender<SdkResult<()>>,
+    deadline: tokio::time::Instant,
+) -> bool {
+    reply.is_closed() || tokio::time::Instant::now() >= deadline
+}
+
+async fn live_loop(
+    transport: &mut Box<dyn FrameTransport>,
+    rt: &AdapterRuntime,
+    topology: &RwLock<Topology>,
+    cfg: &EsphomeConfig,
+    mut commands: mpsc::Receiver<OutboundCommand>,
+) -> SdkResult<()> {
+    let mut shutdown = rt.shutdown();
+
+    loop {
+        // The receive future buffers partial frames inside the transport, so it is
+        // safe to cancel it whenever a command needs the write half.
+        let event = tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    SessionEvent::Shutdown
+                } else {
+                    continue;
+                }
+            }
+            command = commands.recv() => SessionEvent::Command(command),
+            frame = tokio::time::timeout(cfg.keepalive_interval, transport.recv_frame()) => {
+                match frame {
+                    Ok(result) => SessionEvent::Frame(result),
+                    Err(_) => SessionEvent::Idle,
+                }
+            }
+        };
+
+        match event {
+            SessionEvent::Shutdown => return Ok(()),
+            SessionEvent::Idle => {
+                send_frame_with_timeout(transport, msg::PING_REQUEST, &[], cfg.request_timeout)
+                    .await?;
+            }
+            SessionEvent::Command(None) => return Ok(()),
+            SessionEvent::Command(Some(command)) => {
+                // A command whose requester already gave up must never actuate.
+                if command_is_stale(&command.reply, command.deadline) {
+                    let _ = command.reply.send(Err(SdkError::Timeout(
+                        "ESPHome command expired before it could be sent".to_string(),
+                    )));
+                    continue;
+                }
+
+                let remaining = command
+                    .deadline
+                    .saturating_duration_since(tokio::time::Instant::now());
+                let result = send_frame_with_timeout(
+                    transport,
+                    command.msg_type,
+                    &command.payload,
+                    remaining.min(cfg.request_timeout),
+                )
+                .await;
+                let ok = result.is_ok();
+                let _ = command.reply.send(result);
+                if !ok {
+                    return Err(SdkError::Disconnected(
+                        "ESPHome connection failed while sending a command".to_string(),
+                    ));
+                }
+            }
+            SessionEvent::Frame(Ok(None)) => return Ok(()),
+            SessionEvent::Frame(Err(err)) => return Err(err),
+            SessionEvent::Frame(Ok(Some((msg_type, payload)))) => {
+                if !handle_live_frame(transport, topology, msg_type, &payload, cfg).await? {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+async fn handle_live_frame(
+    transport: &mut Box<dyn FrameTransport>,
+    topology: &RwLock<Topology>,
+    msg_type: u32,
+    payload: &[u8],
+    cfg: &EsphomeConfig,
+) -> SdkResult<bool> {
+    match msg_type {
+        msg::PING_REQUEST => {
+            send_frame_with_timeout(transport, msg::PING_RESPONSE, &[], cfg.request_timeout)
+                .await?;
+            Ok(true)
+        }
+        msg::DISCONNECT_REQUEST => {
+            let _ = send_frame_with_timeout(
+                transport,
+                msg::DISCONNECT_RESPONSE,
+                &[],
+                cfg.request_timeout,
+            )
+            .await;
+            Ok(false)
+        }
+        msg::SENSOR_STATE_RESPONSE
+        | msg::BINARY_SENSOR_STATE_RESPONSE
+        | msg::SWITCH_STATE_RESPONSE
+        | msg::LIGHT_STATE_RESPONSE
+        | msg::COVER_STATE_RESPONSE
+        | msg::CLIMATE_STATE_RESPONSE => {
+            if let Err(err) = emit_state(topology, msg_type, payload) {
+                tracing::debug!(error = %err, msg_type, "ignoring malformed ESPHome state frame");
+            }
+            Ok(true)
+        }
+        _ => Ok(true),
+    }
+}
+
+fn emit_state(topology: &RwLock<Topology>, msg_type: u32, payload: &[u8]) -> SdkResult<()> {
+    match msg_type {
+        msg::SENSOR_STATE_RESPONSE => {
+            let update = SensorStateUpdate::decode(payload)?;
+            if update.missing_state {
+                return Ok(());
+            }
+            let entity = topology.read().entity(EntityKind::Sensor, update.key);
+            if let Some(entity) = entity {
+                emit_sensor(&entity, update.state);
+            }
+        }
+        msg::BINARY_SENSOR_STATE_RESPONSE => {
+            let update = proto::BinarySensorStateUpdate::decode(payload)?;
+            if update.missing_state {
+                return Ok(());
+            }
+            let entity = topology.read().entity(EntityKind::BinarySensor, update.key);
+            if let Some(entity) = entity {
+                emit_binary_sensor(&entity, update.state);
+            }
+        }
+        msg::SWITCH_STATE_RESPONSE => {
+            let update = SwitchStateUpdate::decode(payload)?;
+            if update.missing_state {
+                return Ok(());
+            }
+            let entity = topology.read().entity(EntityKind::Switch, update.key);
+            if let Some(entity) = entity {
+                let _ = entity
+                    .handle
+                    .emit_typed(&standard::SwitchState { on: update.state });
+            }
+        }
+        msg::LIGHT_STATE_RESPONSE => {
+            let update = LightStateUpdate::decode(payload)?;
+            if update.missing_state {
+                return Ok(());
+            }
+            let entity = topology.read().entity(EntityKind::Light, update.key);
+            if let Some(entity) = entity {
+                emit_light(&entity, &update);
+            }
+        }
+        msg::COVER_STATE_RESPONSE => {
+            let update = CoverStateUpdate::decode(payload)?;
+            let entity = topology.read().entity(EntityKind::Cover, update.key);
+            if let Some(entity) = entity {
+                emit_cover(&entity, &update);
+            }
+        }
+        msg::CLIMATE_STATE_RESPONSE => {
+            let update = ClimateStateUpdate::decode(payload)?;
+            if update.missing_state {
+                return Ok(());
+            }
+            let entity = topology.read().entity(EntityKind::Climate, update.key);
+            if let Some(entity) = entity {
+                emit_climate(&entity, &update);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn emit_sensor(entity: &MountedEntity, value: f32) {
+    if !value.is_finite() {
+        return;
+    }
+    let value = f64::from(value);
+    let unit = entity.unit.clone();
+    let device_class = entity.device_class.clone();
+
+    let mut celsius: Option<f64> = None;
+    if let Some(unit) = unit.as_deref() {
+        let normalized = unit.trim();
+        if normalized == "°C" || normalized.eq_ignore_ascii_case("c") {
+            celsius = Some(value);
+        } else if normalized == "°F" || normalized.eq_ignore_ascii_case("f") {
+            let converted = (value - 32.0) * 5.0 / 9.0;
+            if converted.is_finite() {
+                celsius = Some(converted);
+            }
+        }
+    }
+    if celsius.is_none() && device_class.as_deref() == Some("temperature") {
+        celsius = Some(value);
+    }
+    if let Some(celsius) = celsius {
+        if celsius.is_finite() && (-200.0..=500.0).contains(&celsius) {
+            let _ = entity.handle.emit_typed(&standard::TemperatureReading {
+                celsius,
+                raw_value: Some(value),
+                unit: unit.clone(),
+            });
+        }
+    }
+
+    let looks_like_humidity = device_class.as_deref() == Some("humidity")
+        || (unit.as_deref() == Some("%") && device_class.is_none());
+    if looks_like_humidity && (0.0..=100.0).contains(&value) {
+        let _ = entity
+            .handle
+            .emit_typed(&standard::HumidityReading { percent: value });
+    }
+
+    let _ = entity.handle.emit_typed(&SensorReading {
+        value,
+        unit,
+        device_class,
+    });
+}
+
+fn emit_binary_sensor(entity: &MountedEntity, active: bool) {
+    let _ = entity.handle.emit_typed(&BinarySensorReading {
+        active,
+        device_class: entity.device_class.clone(),
+    });
+    if is_occupancy_class(entity.device_class.as_deref()) {
+        let _ = entity
+            .handle
+            .emit_typed(&standard::OccupancyState { occupied: active });
+    }
+}
+
+fn emit_light(entity: &MountedEntity, update: &LightStateUpdate) {
+    let level = if update.brightness.is_finite() {
+        f64::from(update.brightness).clamp(0.0, 1.0)
+    } else if update.state {
+        1.0
+    } else {
+        0.0
+    };
+
+    let _ = entity
+        .handle
+        .emit_typed(&standard::SwitchState { on: update.state });
+    let _ = entity
+        .handle
+        .emit_typed(&standard::BrightnessState { level });
+
+    let mireds = f64::from(update.color_temperature);
+    if mireds.is_finite() && mireds >= 1.0 {
+        let kelvin = 1_000_000.0 / mireds;
+        if kelvin.is_finite() && (1000.0..=20000.0).contains(&kelvin) {
+            let _ = entity.handle.emit_typed(&standard::ColorTempState {
+                kelvin: kelvin.round() as u32,
+                mireds: Some(mireds.round() as u32),
+            });
+        }
+    }
+}
+
+/// Position-only state label. `0.0` is closed, anything above it is not closed.
+fn cover_state_label(position: f64) -> &'static str {
+    if position <= 0.0 {
+        "closed"
+    } else {
+        "open"
+    }
+}
+
+/// Builds the normalized `cover@1` payload for one device state frame.
+///
+/// proto3 omits zero scalars, so a closed, idle cover arrives with only its key.
+/// `position` and `current_operation` have already been defaulted by the decoder;
+/// the state is always emitted and derived from the position (with the legacy
+/// enum and the operation as tie-breakers for mid positions) so an omitted field
+/// is never mistaken for "no state".
+fn cover_state_from_update(update: &CoverStateUpdate) -> standard::CoverState {
+    let position = update
+        .position
+        .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
+        .map(f64::from);
+    let tilt = update
+        .tilt
+        .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
+        .map(f64::from);
+    let operation = update.current_operation;
+
+    let state = match position {
+        Some(value) if value <= 0.0 => "closed",
+        Some(value) if value >= 1.0 => "open",
+        Some(_) => match operation {
+            Some(proto::cover_operation::CLOSING) => "closed",
+            Some(proto::cover_operation::OPENING) => "open",
+            _ => match update.legacy_state {
+                Some(proto::legacy_cover_state::CLOSED) => "closed",
+                _ => "open",
+            },
+        },
+        None => match update.legacy_state {
+            Some(proto::legacy_cover_state::CLOSED) => "closed",
+            _ => "open",
+        },
+    };
+    let action = operation
+        .map(proto::cover_operation::as_str)
+        .unwrap_or("idle")
+        .to_string();
+
+    standard::CoverState {
+        position,
+        tilt,
+        state: Some(state.to_string()),
+        action: Some(action),
+    }
+}
+
+fn emit_cover(entity: &MountedEntity, update: &CoverStateUpdate) {
+    let _ = entity.handle.emit_typed(&cover_state_from_update(update));
+}
+
+/// Builds the normalized `thermostat@1` payload for one device state frame.
+///
+/// `mode = OFF` and `action = OFF` are proto3 defaults and have already been
+/// filled in by the decoder, so a switched-off node still produces a state.
+/// Measured temperatures are only included when the device actually reported
+/// them; they are never fabricated.
+fn climate_state_from_update(update: &ClimateStateUpdate) -> standard::ThermostatState {
+    let mode = update
+        .mode
+        .map(proto::climate_mode::as_str)
+        .filter(|mode| *mode != "unknown")
+        .unwrap_or("off");
+    let current = update
+        .current_temperature
+        .filter(|value| value.is_finite())
+        .map(f64::from);
+    let target = update
+        .target_temperature
+        .filter(|value| value.is_finite())
+        .map(f64::from);
+    let action = update
+        .action
+        .map(proto::climate_action::as_str)
+        .filter(|action| *action != "unknown")
+        .unwrap_or("off");
+
+    standard::ThermostatState {
+        mode: Some(mode.to_string()),
+        target_celsius: target,
+        current_celsius: current,
+        hvac_action: Some(action.to_string()),
+    }
+}
+
+fn emit_climate(entity: &MountedEntity, update: &ClimateStateUpdate) {
+    let _ = entity.handle.emit_typed(&climate_state_from_update(update));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// proto3 omits zero scalars: `CoverStateResponse` for a closed, idle cover
+    /// carries only its key.
+    #[test]
+    fn cover_state_frame_with_only_a_key_uses_proto3_defaults() {
+        let update = CoverStateUpdate::decode(&[0x0d, 0x07, 0x00, 0x00, 0x00]).expect("decodes");
+        assert_eq!(update.key, 7);
+        assert_eq!(update.position, Some(0.0));
+        assert_eq!(update.current_operation, Some(proto::cover_operation::IDLE));
+
+        let state = cover_state_from_update(&update);
+        assert_eq!(state.position, Some(0.0));
+        assert_eq!(state.state.as_deref(), Some("closed"));
+        assert_eq!(state.action.as_deref(), Some("idle"));
+    }
+
+    #[test]
+    fn cover_state_frame_with_full_position_is_open() {
+        // key 7 then field 3 (fixed32) = 1.0f32
+        let update =
+            CoverStateUpdate::decode(&[0x0d, 0x07, 0x00, 0x00, 0x00, 0x1d, 0x00, 0x00, 0x80, 0x3f])
+                .expect("decodes");
+        let state = cover_state_from_update(&update);
+        assert_eq!(state.position, Some(1.0));
+        assert_eq!(state.state.as_deref(), Some("open"));
+        assert_eq!(state.action.as_deref(), Some("idle"));
+    }
+
+    /// A switched-off thermostat sends only its key: `mode = OFF` and
+    /// `action = OFF` are the proto3 defaults and must still be reported.
+    #[test]
+    fn climate_state_frame_with_only_a_key_uses_proto3_defaults() {
+        let update = ClimateStateUpdate::decode(&[0x0d, 0x06, 0x00, 0x00, 0x00]).expect("decodes");
+        assert_eq!(update.key, 6);
+        assert_eq!(update.mode, Some(proto::climate_mode::OFF));
+        assert_eq!(update.action, Some(proto::climate_action::OFF));
+
+        let state = climate_state_from_update(&update);
+        assert_eq!(state.mode.as_deref(), Some("off"));
+        assert_eq!(state.hvac_action.as_deref(), Some("off"));
+        assert!(state.current_celsius.is_none());
+        assert!(state.target_celsius.is_none());
+    }
+
+    #[test]
+    fn climate_state_reports_a_measured_temperature_only_when_present() {
+        // key 6 then field 3 (fixed32) = 21.5f32
+        let update = ClimateStateUpdate::decode(&[
+            0x0d, 0x06, 0x00, 0x00, 0x00, 0x1d, 0x00, 0x00, 0xac, 0x41,
+        ])
+        .expect("decodes");
+        let state = climate_state_from_update(&update);
+        assert_eq!(state.current_celsius, Some(21.5));
+        assert_eq!(state.mode.as_deref(), Some("off"));
+    }
+
+    #[test]
+    fn connect_response_is_only_expected_below_api_1_10() {
+        assert!(requires_connect_response(1, 0));
+        assert!(requires_connect_response(1, 9));
+        assert!(!requires_connect_response(1, 10));
+        assert!(!requires_connect_response(1, 11));
+        assert!(!requires_connect_response(2, 0));
+        // Unknown/old nodes are treated as legacy so nothing hangs silently.
+        assert!(requires_connect_response(0, 0));
+    }
+
+    #[test]
+    fn discovery_budget_rejects_the_entity_over_the_cap() {
+        assert!(ensure_discovery_budget(0, 1).is_ok());
+        assert!(ensure_discovery_budget(1, 1).is_err());
+        assert!(ensure_discovery_budget(511, 512).is_ok());
+        assert!(ensure_discovery_budget(512, 512).is_err());
+    }
+
+    #[test]
+    fn topology_keys_are_scoped_by_entity_kind() {
+        assert_ne!(
+            Topology::id_of(EntityKind::Switch, 7),
+            Topology::id_of(EntityKind::Cover, 7)
+        );
+        assert_eq!(
+            Topology::id_of(EntityKind::Cover, 7),
+            Topology::id_of(EntityKind::Cover, 7)
+        );
+    }
+
+    #[test]
+    fn stale_commands_are_dropped_before_they_can_actuate() {
+        let (tx, rx) = oneshot::channel::<SdkResult<()>>();
+        let future = tokio::time::Instant::now() + Duration::from_secs(5);
+        assert!(!command_is_stale(&tx, future), "a live waiter is not stale");
+        drop(rx);
+        assert!(
+            command_is_stale(&tx, tokio::time::Instant::now() + Duration::from_secs(5)),
+            "an abandoned waiter must be treated as stale"
+        );
+
+        let (tx, _rx) = oneshot::channel::<SdkResult<()>>();
+        assert!(
+            command_is_stale(&tx, tokio::time::Instant::now()),
+            "an expired deadline must be treated as stale"
+        );
+        assert!(
+            !command_is_stale(&tx, tokio::time::Instant::now() + Duration::from_millis(50)),
+            "a future deadline must not be stale"
+        );
+    }
+
+    #[test]
+    fn truncate_chars_never_splits_a_codepoint() {
+        let long = "é".repeat(200);
+        let truncated = truncate_chars(&long, 160);
+        assert_eq!(truncated.chars().count(), 160);
+        assert_eq!(truncated.len(), 320);
+        assert!(truncated.chars().all(|ch| ch == 'é'));
+        assert_eq!(truncate_chars("short", 160), "short");
+    }
+}

@@ -1,0 +1,26 @@
+[package]
+name = "totem-adapter-matter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room Matter Controller Sidecar WebSocket Adapter (matterjs-server / Matter Server JSON-WS API) built on totem-adapter-sdk."
+
+[dependencies]
+totem-adapter-sdk = { path = "../totem-adapter-sdk" }
+async-trait.workspace = true
+futures-util.workspace = true
+parking_lot.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+tracing.workspace = true
+url = "2"
+uuid.workspace = true
+webpki-roots = "1"
+
+[dev-dependencies]
+totem-core = { path = "../totem-core" }

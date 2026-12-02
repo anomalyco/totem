@@ -1,0 +1,28 @@
+[package]
+name = "totem-adapter-esphome"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room ESPHome Native API (TCP 6053) Adapter with plaintext and Noise_NNpsk0_25519_ChaChaPoly_SHA256 transports, built strictly on totem-adapter-sdk."
+
+[dependencies]
+totem-adapter-sdk = { path = "../totem-adapter-sdk" }
+async-trait.workspace = true
+base64.workspace = true
+bytes = "1"
+chacha20poly1305 = "0.10"
+getrandom.workspace = true
+hkdf = "0.12"
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+totem-core = { path = "../totem-core" }
