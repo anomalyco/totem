@@ -280,15 +280,16 @@ impl SimulatedHouse {
             .iter()
             .position(|d| &d.path == path)
             .ok_or_else(|| RequestError::UnknownDevice(path.to_string()))?;
-        if !self.devices[index].accepted.contains(schema) {
+        let canonical = normalize_request_schema(schema);
+        if !self.devices[index].accepted.contains(&canonical) {
             return Err(RequestError::UnsupportedSchema(schema.to_string()));
         }
         {
             let device = &mut self.devices[index];
-            apply_to_device(device, schema, payload)?;
+            apply_to_device(device, schema, &canonical, payload)?;
         }
         let device = &self.devices[index];
-        let state_schema = state_schema_for_request(schema)?;
+        let state_schema = state_schema_for_request(&canonical)?;
         let payload = payload_for(&state_schema, &device.state).ok_or_else(|| {
             RequestError::InvalidPayload(format!(
                 "device '{}' cannot project state schema '{state_schema}'",
@@ -300,6 +301,15 @@ impl SimulatedHouse {
             payload,
         })
     }
+}
+
+fn normalize_request_schema(schema: &SchemaName) -> SchemaName {
+    if schema.family().ends_with(".request") {
+        return schema.clone();
+    }
+    let (_, major) = schema.as_str().split_once('@').unwrap_or(("", "1"));
+    let candidate = format!("{}.request@{major}", schema.family());
+    SchemaName::parse(&candidate).unwrap_or_else(|_| schema.clone())
 }
 
 fn state_schema_for_request(request: &SchemaName) -> Result<SchemaName, RequestError> {
@@ -356,6 +366,8 @@ pub fn payload_for(schema: &SchemaName, s: &DeviceState) -> Option<Value> {
             "target_mode": s.target_mode,
             "current_temp": round2(s.celsius),
             "target_temp": round2(s.target_temp),
+            "current_celsius": round2(s.celsius),
+            "target_celsius": round2(s.target_temp),
             "display_units": s.display_units,
         }),
         "cover@1" => json!({
@@ -666,6 +678,7 @@ fn require_string<'a>(payload: &'a Value, key: &str) -> Result<&'a str, RequestE
 
 fn apply_to_device(
     device: &mut SimDevice,
+    raw_schema: &SchemaName,
     schema: &SchemaName,
     payload: &Value,
 ) -> Result<(), RequestError> {
@@ -675,7 +688,13 @@ fn apply_to_device(
             state.on = require_bool(payload, "on")?;
         }
         "brightness.request@1" => {
-            let level = require_range(number(payload, "level")?, "level", 0.0, 100.0)?;
+            let raw = number(payload, "level")?;
+            let scaled = if raw_schema.as_str() == "brightness@1" && (0.0..=1.0).contains(&raw) {
+                raw * 100.0
+            } else {
+                raw
+            };
+            let level = require_range(scaled, "level", 0.0, 100.0)?;
             state.level = level.round() as u8;
             if state.level > 0 {
                 state.on = true;
@@ -745,7 +764,10 @@ fn apply_to_device(
         }
         "thermostat.request@1" => {
             let mode = optional_integer(payload, "target_mode")?;
-            let temp = optional_number(payload, "target_temp")?;
+            let temp = match optional_number(payload, "target_temp")? {
+                Some(t) => Some(t),
+                None => optional_number(payload, "target_celsius")?,
+            };
             let units = optional_integer(payload, "display_units")?;
             if mode.is_none() && temp.is_none() && units.is_none() {
                 return Err(RequestError::InvalidPayload(
@@ -764,16 +786,28 @@ fn apply_to_device(
             }
         }
         "cover.request@1" => {
-            let target = require_string(payload, "target_state")?;
-            state.cover_target = match target {
-                "open" => CoverTarget::Open,
-                "closed" => CoverTarget::Closed,
-                other => {
-                    return Err(RequestError::InvalidPayload(format!(
-                        "'target_state' must be \"open\" or \"closed\" (got \"{other}\")"
-                    )))
-                }
-            };
+            if let Some(target) = field(payload, "target_state").and_then(Value::as_str) {
+                state.cover_target = match target {
+                    "open" => CoverTarget::Open,
+                    "closed" => CoverTarget::Closed,
+                    other => {
+                        return Err(RequestError::InvalidPayload(format!(
+                            "'target_state' must be \"open\" or \"closed\" (got \"{other}\")"
+                        )))
+                    }
+                };
+            } else if let Some(pos) = optional_number(payload, "position")? {
+                let pos = require_range(pos, "position", 0.0, 1.0)?;
+                state.cover_target = if pos <= 0.01 {
+                    CoverTarget::Closed
+                } else {
+                    CoverTarget::Open
+                };
+            } else {
+                return Err(RequestError::InvalidPayload(
+                    "'target_state' or 'position' is required".to_string(),
+                ));
+            }
             state.cover_state = match state.cover_target {
                 CoverTarget::Open if state.position < 1.0 => CoverState::Opening,
                 CoverTarget::Open => CoverState::Open,

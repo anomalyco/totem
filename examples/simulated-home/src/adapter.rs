@@ -107,7 +107,7 @@ pub fn manifest() -> AdapterManifest {
             .iter()
             .map(|s| s.name.clone())
             .collect(),
-        schemas_accepted: schemas::request_schema_names(),
+        schemas_accepted: schemas::command_schema_names(),
         bus_grants: vec![
             Grant::new(
                 principal.clone(),
@@ -147,7 +147,7 @@ impl SimulatedHouseAdapter {
             manifest: manifest(),
             house,
             tick: tick.max(Duration::from_millis(50)),
-            request_schemas: schemas::request_schema_names(),
+            request_schemas: schemas::command_schema_names(),
             owned_glob: PathGlob::new(OWNED_GLOB).expect("static owned glob is valid"),
         }
     }
