@@ -3471,6 +3471,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-algebra"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "totem-cli"
 version = "0.1.0"
 dependencies = [
@@ -3586,6 +3595,25 @@ dependencies = [
  "totem-core",
  "uuid",
  "wasmparser 0.228.0",
+]
+
+[[package]]
+name = "totem-runtime"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "totem-adapter-sdk",
+ "totem-adapter-vault",
+ "totem-algebra",
+ "totem-core",
+ "tracing",
+ "url",
 ]
 
 [[package]]

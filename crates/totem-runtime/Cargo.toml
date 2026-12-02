@@ -1,0 +1,24 @@
+[package]
+name = "totem-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Capability-injecting effect interpreter: runs pure totem-algebra adapters as totem-core Adapters, mediating every effect through host-owned grants, egress and vault handles."
+
+[dependencies]
+totem-algebra = { path = "../totem-algebra" }
+totem-core = { path = "../totem-core" }
+totem-adapter-vault = { path = "../totem-adapter-vault" }
+async-trait.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url = "2"
+
+[dev-dependencies]
+axum.workspace = true
+totem-adapter-sdk = { path = "../totem-adapter-sdk" }
