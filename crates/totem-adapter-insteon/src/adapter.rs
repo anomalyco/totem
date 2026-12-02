@@ -40,8 +40,8 @@ pub struct InsteonConfig {
     pub owned_prefix: String,
     pub hardware_spec: String,
     pub session: PlmSessionConfig,
-    /// Optional mapping from Insteon 3-byte address (e.g. `"4e.ca.57"`) to an explicit
-    /// Totem Path under `owned_prefix` (e.g. `"/home/living_room/entrance_chandelier"`).
+    /// Optional mapping from Insteon 3-byte address (e.g. `"aa.bb.cc"`) to an explicit
+    /// Totem Path under `owned_prefix` (e.g. `"/home/living_room/ceiling_lamp"`).
     /// Insteon PLM hardware EEPROM stores only hex addresses, never room/friendly names.
     pub device_paths: BTreeMap<String, String>,
     /// Whether to poll each discovered device (`0x19` / `0x6A`) in the background after
