@@ -68,6 +68,17 @@ pub struct HapServiceAdvertisement {
 }
 
 impl HapServiceAdvertisement {
+    /// Returns `true` when re-publishing `other` immediately after `self` would put
+    /// byte-identical PTR/SRV/TXT records on the LAN, i.e. the update is redundant.
+    ///
+    /// The four fields that actually change at runtime are the pairing status flag
+    /// (`sf`, HAP R2 Section 6.4.1 Table 6-7), the configuration number (`c#`), the
+    /// advertised TCP `port`, and the accessory `id` (device ID). Every other field is
+    /// compared too, so a bridge rename or model change is never silently suppressed.
+    pub fn is_redundant_with(&self, other: &HapServiceAdvertisement) -> bool {
+        self == other
+    }
+
     /// Computes the HAP Setup Hash (`sh`): Base64 of the first 4 bytes of `SHA-512(setup_id || device_id)`.
     pub fn setup_hash(&self) -> Option<String> {
         let setup_id = self.setup_id.as_deref()?;
@@ -113,9 +124,12 @@ impl HapServiceAdvertisement {
 
     /// Encodes a clean-room RFC 6762 / RFC 6763 mDNS response packet advertising
     /// PTR (`_hap._tcp.local.`), SRV, and TXT records (TTL = `ttl_secs`, 0 for goodbye).
+    ///
+    /// The Bonjour instance name is encoded as a single DNS label even when it
+    /// contains dots (RFC 6763 Section 4.1.1). No `A`/`AAAA` record is included:
+    /// this packet is an announcement only, not a complete responder answer.
     pub fn encode_mdns_announcement(&self, ttl_secs: u32) -> Result<Vec<u8>, AdvertiserError> {
         let service_name = HAP_MDNS_SERVICE_TYPE;
-        let instance_fqdn = format!("{}.{service_name}", self.instance_name);
         let txt_rdata = self.encode_txt_rdata()?;
 
         let mut pkt = Vec::with_capacity(256);
@@ -127,9 +141,18 @@ impl HapServiceAdvertisement {
         pkt.extend_from_slice(&[0x00, 0x00]); // NSCOUNT
         pkt.extend_from_slice(&[0x00, 0x00]); // ARCOUNT
 
+        let service_wire = encode_dns_name(service_name)?;
+        let instance_wire = encode_service_instance_name(&self.instance_name, service_name)?;
+
         // 1. PTR record: _hap._tcp.local. -> <instance>._hap._tcp.local.
-        let ptr_rdata = encode_dns_name(&instance_fqdn)?;
-        push_rr(&mut pkt, service_name, 12, 0x0001, ttl_secs, &ptr_rdata)?;
+        push_rr(
+            &mut pkt,
+            &service_wire,
+            12,
+            0x0001,
+            ttl_secs,
+            &instance_wire,
+        )?;
 
         // 2. SRV record: <instance>._hap._tcp.local. -> priority(0) weight(0) port target
         let mut srv_rdata = Vec::new();
@@ -137,10 +160,10 @@ impl HapServiceAdvertisement {
         srv_rdata.extend_from_slice(&0u16.to_be_bytes()); // weight
         srv_rdata.extend_from_slice(&self.port.to_be_bytes());
         srv_rdata.extend_from_slice(&encode_dns_name(&self.host_name)?);
-        push_rr(&mut pkt, &instance_fqdn, 33, 0x8001, ttl_secs, &srv_rdata)?;
+        push_rr(&mut pkt, &instance_wire, 33, 0x8001, ttl_secs, &srv_rdata)?;
 
         // 3. TXT record: <instance>._hap._tcp.local. -> TXT rdata
-        push_rr(&mut pkt, &instance_fqdn, 16, 0x8001, ttl_secs, &txt_rdata)?;
+        push_rr(&mut pkt, &instance_wire, 16, 0x8001, ttl_secs, &txt_rdata)?;
 
         Ok(pkt)
     }
@@ -204,10 +227,9 @@ fn normalize_local_hostname(raw: &str) -> Result<String, AdvertiserError> {
     }
 }
 
-fn encode_dns_name(name: &str) -> Result<Vec<u8>, AdvertiserError> {
-    let trimmed = name.trim_end_matches('.');
+fn encode_dns_labels(labels: &[&str], name: &str) -> Result<Vec<u8>, AdvertiserError> {
     let mut out = Vec::new();
-    for label in trimmed.split('.') {
+    for label in labels {
         if label.is_empty() || label.len() > 63 {
             return Err(AdvertiserError::InvalidRecord(format!(
                 "invalid DNS label '{label}' in '{name}'"
@@ -220,9 +242,28 @@ fn encode_dns_name(name: &str) -> Result<Vec<u8>, AdvertiserError> {
     Ok(out)
 }
 
+fn encode_dns_name(name: &str) -> Result<Vec<u8>, AdvertiserError> {
+    let trimmed = name.trim_end_matches('.');
+    let labels: Vec<&str> = trimmed.split('.').collect();
+    encode_dns_labels(&labels, name)
+}
+
+/// Encodes a DNS-SD Service Instance Name (`<Instance>.<Service>.<Domain>`), keeping
+/// `<Instance>` as exactly **one** DNS label.
+///
+/// RFC 6763 Section 4.1.1 allows any character in `<Instance>` — "including dots" —
+/// and requires it to be "stored directly in the DNS as a single DNS label", so
+/// splitting the instance name on `'.'` would corrupt the wire name.
+/// See <https://www.rfc-editor.org/rfc/rfc6763#section-4.1.1>.
+fn encode_service_instance_name(instance: &str, service: &str) -> Result<Vec<u8>, AdvertiserError> {
+    let mut labels = vec![instance];
+    labels.extend(service.trim_end_matches('.').split('.'));
+    encode_dns_labels(&labels, &format!("{instance}.{service}"))
+}
+
 fn push_rr(
     pkt: &mut Vec<u8>,
-    owner: &str,
+    owner: &[u8],
     rtype: u16,
     rclass: u16,
     ttl: u32,
@@ -233,7 +274,7 @@ fn push_rr(
             "RDATA exceeds 65535 bytes".to_string(),
         ));
     }
-    pkt.extend_from_slice(&encode_dns_name(owner)?);
+    pkt.extend_from_slice(owner);
     pkt.extend_from_slice(&rtype.to_be_bytes());
     pkt.extend_from_slice(&rclass.to_be_bytes());
     pkt.extend_from_slice(&ttl.to_be_bytes());
@@ -281,6 +322,24 @@ impl InMemoryAdvertiser {
     pub fn is_unpublished(&self) -> bool {
         *self.unpublished.read()
     }
+
+    /// Returns the total number of `publish()` calls recorded, including redundant ones.
+    ///
+    /// Lets tests assert that a no-op refresh does **not** put a new advertisement on the LAN.
+    pub fn publish_count(&self) -> usize {
+        self.history.read().len()
+    }
+
+    /// Returns the `(sf, c#)` TXT pair of every published advertisement in chronological order.
+    ///
+    /// Convenience for asserting exact live mDNS transitions (HAP R2 Section 6.4.1).
+    pub fn txt_transitions(&self) -> Vec<(u8, u32)> {
+        self.history
+            .read()
+            .iter()
+            .map(|ad| (ad.status_flags, ad.config_number))
+            .collect()
+    }
 }
 
 #[async_trait]
@@ -297,9 +356,22 @@ impl Advertiser for InMemoryAdvertiser {
     }
 }
 
-/// Clean-room UDP mDNS announcement hook transmitting RFC 6762/6763 PTR/SRV/TXT packets.
+/// Diagnostic / test UDP announcer that transmits one RFC 6762/6763 PTR/SRV/TXT packet.
 ///
-/// Defaults to `224.0.0.251:5353` for real LAN discovery; configurable to any UDP target.
+/// **This is not a discoverable mDNS responder and does not provide real LAN
+/// discovery.** It binds an ephemeral source port, sends a single unsolicited
+/// announcement carrying only PTR/SRV/TXT (no `A`/`AAAA` records), never listens for
+/// or answers queries, and never re-announces. RFC 6762 Section 6 requires the source
+/// port of every mDNS response to be 5353 and tells implementations to "silently
+/// ignore any Multicast DNS responses they receive where the source UDP port is not
+/// 5353" (<https://www.rfc-editor.org/rfc/rfc6762#section-6>), and Apple Home
+/// discovers accessories by *querying* `_hap._tcp.local.` — so nothing that queries
+/// will ever learn about a service announced through this type.
+///
+/// Use it to inspect the exact wire bytes Totem would put on the LAN, or to feed a
+/// test listener. For real discovery use [`MdnsSdAdvertiser`], which runs a full
+/// RFC 6762 responder (answers queries, advertises `A`/`AAAA`, re-announces and sends
+/// goodbye packets).
 pub struct UdpMdnsAdvertiser {
     target: SocketAddr,
     ttl_secs: u32,
@@ -307,7 +379,12 @@ pub struct UdpMdnsAdvertiser {
 }
 
 impl UdpMdnsAdvertiser {
-    /// Creates an advertiser targeting standard IPv4 mDNS multicast (`224.0.0.251:5353`).
+    /// Creates a diagnostic announcer targeting the standard IPv4 mDNS multicast
+    /// group (`224.0.0.251:5353`).
+    ///
+    /// The packet is still sent from an ephemeral source port, so receivers following
+    /// RFC 6762 Section 6 will ignore it: see the type-level documentation and use
+    /// [`MdnsSdAdvertiser`] for real discovery.
     pub fn multicast_v4() -> Self {
         Self {
             target: SocketAddr::V4(MDNS_MULTICAST_V4),
@@ -316,7 +393,8 @@ impl UdpMdnsAdvertiser {
         }
     }
 
-    /// Creates an advertiser targeting a custom UDP address.
+    /// Creates a diagnostic announcer targeting a custom UDP address (for example a
+    /// loopback test listener).
     pub fn with_target(target: SocketAddr, ttl_secs: u32) -> Self {
         Self {
             target,
@@ -568,5 +646,146 @@ mod tests {
 
         advertiser.unpublish().await.unwrap();
         assert!(advertiser.active_fullname().is_none());
+    }
+
+    #[test]
+    fn redundancy_check_detects_sf_and_config_number_changes() {
+        let base = HapServiceAdvertisement {
+            instance_name: "Totem Bridge".to_string(),
+            host_name: "totem-bridge.local.".to_string(),
+            port: 51826,
+            device_id: "02:AA:BB:CC:DD:EE".to_string(),
+            model: "Totem-Bridge".to_string(),
+            config_number: 1,
+            state_number: 1,
+            feature_flags: 0,
+            status_flags: 1,
+            category_id: HAP_CATEGORY_BRIDGE,
+            protocol_version: "1.1".to_string(),
+            setup_id: Some("TOTM".to_string()),
+        };
+
+        assert!(base.is_redundant_with(&base.clone()));
+
+        let mut paired = base.clone();
+        paired.status_flags = 0;
+        assert!(!base.is_redundant_with(&paired));
+
+        let mut bumped = base.clone();
+        bumped.config_number = 2;
+        assert!(!base.is_redundant_with(&bumped));
+
+        let mut moved = base.clone();
+        moved.port = 51827;
+        assert!(!base.is_redundant_with(&moved));
+
+        let mut renamed = base.clone();
+        renamed.device_id = "02:AA:BB:CC:DD:EF".to_string();
+        assert!(!base.is_redundant_with(&renamed));
+    }
+
+    #[tokio::test]
+    async fn in_memory_advertiser_records_publish_count_and_txt_transitions() {
+        let advertiser = InMemoryAdvertiser::new();
+        assert_eq!(advertiser.publish_count(), 0);
+        assert!(advertiser.txt_transitions().is_empty());
+
+        let mut ad = HapServiceAdvertisement {
+            instance_name: "Totem Bridge".to_string(),
+            host_name: "totem-bridge.local.".to_string(),
+            port: 51826,
+            device_id: "02:AA:BB:CC:DD:EE".to_string(),
+            model: "Totem-Bridge".to_string(),
+            config_number: 1,
+            state_number: 1,
+            feature_flags: 0,
+            status_flags: 1,
+            category_id: HAP_CATEGORY_BRIDGE,
+            protocol_version: "1.1".to_string(),
+            setup_id: Some("TOTM".to_string()),
+        };
+
+        advertiser.publish(ad.clone()).await.unwrap();
+        ad.status_flags = 0;
+        advertiser.publish(ad.clone()).await.unwrap();
+        ad.config_number = 2;
+        advertiser.publish(ad).await.unwrap();
+
+        assert_eq!(advertiser.publish_count(), 3);
+        assert_eq!(advertiser.txt_transitions(), vec![(1, 1), (0, 1), (0, 2)]);
+
+        advertiser.unpublish().await.unwrap();
+        assert!(advertiser.is_unpublished());
+        assert_eq!(advertiser.publish_count(), 3);
+    }
+
+    fn dotted_instance_ad() -> HapServiceAdvertisement {
+        HapServiceAdvertisement {
+            instance_name: "Living Room.Lamp".to_string(),
+            host_name: "totem-bridge.local.".to_string(),
+            port: 51826,
+            device_id: "02:AA:BB:CC:DD:EE".to_string(),
+            model: "Totem-Bridge".to_string(),
+            config_number: 1,
+            state_number: 1,
+            feature_flags: 0,
+            status_flags: 1,
+            category_id: HAP_CATEGORY_BRIDGE,
+            protocol_version: "1.1".to_string(),
+            setup_id: None,
+        }
+    }
+
+    #[test]
+    fn instance_name_with_dots_is_encoded_as_one_dns_label() {
+        // RFC 6763 Section 4.1.1: <Instance> may contain dots and is stored as a
+        // single DNS label, so splitting it on '.' would corrupt the wire name.
+        let wire = encode_service_instance_name("Living Room.Lamp", HAP_MDNS_SERVICE_TYPE)
+            .expect("instance name encodes");
+        let mut expected = Vec::new();
+        expected.push(16u8);
+        expected.extend_from_slice(b"Living Room.Lamp");
+        expected.extend_from_slice(&[4, b'_', b'h', b'a', b'p', 4, b'_', b't', b'c', b'p', 5]);
+        expected.extend_from_slice(b"local");
+        expected.push(0);
+        assert_eq!(wire, expected);
+
+        // A dot-free instance name encodes exactly as before.
+        assert_eq!(
+            encode_service_instance_name("Totem Bridge", HAP_MDNS_SERVICE_TYPE)
+                .expect("instance name encodes"),
+            encode_dns_name("Totem Bridge._hap._tcp.local.").expect("legacy encoding")
+        );
+    }
+
+    #[test]
+    fn announcement_uses_the_single_label_instance_name_for_ptr_srv_and_txt() {
+        let ad = dotted_instance_ad();
+        let pkt = ad.encode_mdns_announcement(4500).expect("announcement");
+        assert_eq!(&pkt[6..8], &[0x00, 0x03], "3 answer RRs");
+
+        let instance_wire =
+            encode_service_instance_name(&ad.instance_name, HAP_MDNS_SERVICE_TYPE).unwrap();
+        // PTR rdata, plus the SRV and TXT owner names, all carry the single label.
+        assert_eq!(
+            pkt.windows(instance_wire.len())
+                .filter(|window| *window == instance_wire.as_slice())
+                .count(),
+            3,
+            "PTR rdata, SRV owner and TXT owner must all use the one-label instance name"
+        );
+    }
+
+    #[test]
+    fn instance_name_longer_than_one_dns_label_is_rejected() {
+        let too_long = "x".repeat(64);
+        let error = encode_service_instance_name(&too_long, HAP_MDNS_SERVICE_TYPE)
+            .expect_err("a 64-byte instance label exceeds the 63-byte DNS label limit");
+        assert!(matches!(error, AdvertiserError::InvalidRecord(_)));
+
+        let mut ad = dotted_instance_ad();
+        ad.instance_name = too_long;
+        assert!(ad.encode_mdns_announcement(4500).is_err());
+        assert!(ad.encode_mdns_announcement(0).is_err());
     }
 }

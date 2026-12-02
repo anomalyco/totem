@@ -285,8 +285,12 @@ impl Adapter for HomeKitBridgeAdapter {
             event_tasks.push(tokio::spawn(async move {
                 loop {
                     tokio::select! {
-                        _ = event_shutdown.changed() => {
-                            if *event_shutdown.borrow() {
+                        // `watch::Receiver::changed` resolves with `Err` forever once every
+                        // sender is dropped, so an `Err` must end the loop exactly like a `true`
+                        // shutdown signal: treating it as "not yet" makes this arm ready on
+                        // every iteration and the task spins on a core until it is aborted.
+                        changed = event_shutdown.changed() => {
+                            if changed.is_err() || *event_shutdown.borrow() {
                                 break;
                             }
                         }
@@ -307,12 +311,15 @@ impl Adapter for HomeKitBridgeAdapter {
         // Serve HAP-IP TCP connections until shutdown.
         serve_hap_listener(listener, Arc::clone(&state), shutdown.clone()).await;
 
-        // Clean shutdown: abort event tasks and unpublish mDNS.
+        // Clean shutdown: abort event tasks and send the mDNS goodbye through
+        // `BridgeState::unpublish_advertisement`, which also clears the publish-suppression
+        // record. Calling `Advertiser::unpublish` directly would leave that record populated
+        // and silently suppress the next `sf`/`c#` transition after a restart in-process.
         let _ = shutdown.borrow();
         for task in event_tasks {
             task.abort();
         }
-        let _ = self.advertiser.unpublish().await;
+        state.unpublish_advertisement().await;
         Ok(())
     }
 }

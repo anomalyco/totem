@@ -4,15 +4,29 @@
 //! Apple Home controller client against `HomeKitBridgeAdapter` running under
 //! hardened `totem_core::Supervisor`.
 
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use ed25519_dalek::Signer as _;
 use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
+use totem_adapter_homekit::crypto::{
+    chacha20_decrypt, chacha20_encrypt, hap_label_nonce, hkdf_sha512_32, SymmetricKey,
+};
+use totem_adapter_homekit::http::{
+    encode_hap_request, try_parse_client_message, HapClientMessage, CONTENT_TYPE_HAP_JSON,
+    CONTENT_TYPE_TLV8,
+};
+use totem_adapter_homekit::session::{HapFrameReader, HapFrameWriter};
+use totem_adapter_homekit::setup_uri::{
+    decode_uri, format_setup_code, parse_setup_code, setup_hash, SetupPayload,
+};
 use totem_adapter_homekit::{
     hap_uuid, ClientError, ControllerIdentity, FilePairingStore, HapControllerClient, HapStatus,
     HomeKitBridgeAdapter, HomeKitBridgeConfig, InMemoryAdvertiser, InMemoryPairingStore,
@@ -22,9 +36,39 @@ use totem_adapter_homekit::{
 use totem_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, DeliveryClass, EgressRule,
     Event, EventBus, EventKind, Grant, GrantEffect, GrantTarget, Origin, Path, PathGlob,
-    PrincipalId, PrincipalKind, RouteFilter, SandboxCapability, Schema, SchemaName, SchemaPattern,
-    SubscriberClass, Supervisor, ThingId,
+    PrincipalId, PrincipalKind, RouteFilter, SafetyClass, SandboxCapability, Schema, SchemaName,
+    SchemaPattern, SubscriberClass, Supervisor, ThingId,
 };
+use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey};
+
+/// Explicit deadline applied to every network-touching await in this file.
+///
+/// No test may block forever on a socket: a hang is a defect, not a flake.
+const DEADLINE: Duration = Duration::from_secs(5);
+
+/// Whole-test watchdog for the pre-existing tests in this file, whose individual awaits are
+/// not each wrapped. It bounds the entire test so none of them can hang.
+const TEST_WATCHDOG: Duration = Duration::from_secs(30);
+
+/// Bounds `fut` with [`DEADLINE`], failing the test instead of hanging.
+async fn bounded<F>(fut: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    tokio::time::timeout(DEADLINE, fut)
+        .await
+        .expect("operation exceeded the explicit test deadline")
+}
+
+/// Bounds a whole test body with [`TEST_WATCHDOG`], failing the test instead of hanging.
+async fn watchdog<F>(fut: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    tokio::time::timeout(TEST_WATCHDOG, fut)
+        .await
+        .expect("test exceeded its watchdog deadline")
+}
 
 fn schema(name: &str) -> SchemaName {
     SchemaName::parse(name).expect("static schema name valid")
@@ -427,39 +471,107 @@ async fn start_bridge(
     start_bridge_with_config(supervisor, config, store, advertiser).await
 }
 
-fn find_char_iid(accessories: &Value, accessory_name: &str, char_type: &str) -> Option<(u64, u64)> {
+/// Compares two HAP UUID spellings, accepting both the short hex form (`"25"`) and the
+/// full canonical 128-bit form (`"00000025-0000-1000-8000-0026BB765291"`, HAP R2
+/// Section 6.6.1) in any case.
+fn type_matches(actual: &str, wanted: &str) -> bool {
+    match (
+        hap_uuid::normalize_uuid(actual),
+        hap_uuid::normalize_uuid(wanted),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => actual == wanted,
+    }
+}
+
+/// Returns the normalized short HAP type of a JSON `type` field, if it is a HAP UUID.
+fn norm_type(value: &Value) -> Option<String> {
+    hap_uuid::normalize_uuid(value.as_str()?)
+}
+
+/// Returns `true` when `services` contains an `Accessory Information` service whose
+/// `Name` characteristic equals `accessory_name`.
+fn accessory_named(services: &[Value], accessory_name: &str) -> bool {
+    services.iter().any(|svc| {
+        type_matches(
+            svc.get("type").and_then(Value::as_str).unwrap_or_default(),
+            hap_uuid::ACCESSORY_INFORMATION,
+        ) && svc
+            .get("characteristics")
+            .and_then(Value::as_array)
+            .is_some_and(|chars| {
+                chars.iter().any(|ch| {
+                    type_matches(
+                        ch.get("type").and_then(Value::as_str).unwrap_or_default(),
+                        hap_uuid::NAME,
+                    ) && ch.get("value").and_then(Value::as_str) == Some(accessory_name)
+                })
+            })
+    })
+}
+
+/// Returns every service of the accessory named `accessory_name`, in wire order.
+fn services_of(accessories: &Value, accessory_name: &str) -> Vec<Value> {
+    let list = accessories
+        .get("accessories")
+        .and_then(Value::as_array)
+        .expect("accessories array");
+    for acc in list {
+        let services = acc
+            .get("services")
+            .and_then(Value::as_array)
+            .expect("services array");
+        if accessory_named(services, accessory_name) {
+            return services.clone();
+        }
+    }
+    panic!("no accessory named {accessory_name} in {accessories}");
+}
+
+/// Returns the single service of `accessory_name` whose HAP type is `service_type`.
+fn service_of(accessories: &Value, accessory_name: &str, service_type: &str) -> Value {
+    let services = services_of(accessories, accessory_name);
+    let matched: Vec<&Value> = services
+        .iter()
+        .filter(|svc| {
+            type_matches(
+                svc.get("type").and_then(Value::as_str).unwrap_or_default(),
+                service_type,
+            )
+        })
+        .collect();
+    assert_eq!(
+        matched.len(),
+        1,
+        "expected exactly one {service_type} service on {accessory_name}, found {}",
+        matched.len()
+    );
+    matched[0].clone()
+}
+
+/// Returns `(aid, characteristic)` for `char_type` on the accessory named `accessory_name`.
+fn find_char(accessories: &Value, accessory_name: &str, char_type: &str) -> Option<(u64, Value)> {
     let list = accessories.get("accessories")?.as_array()?;
     for acc in list {
         let aid = acc.get("aid")?.as_u64()?;
         let services = acc.get("services")?.as_array()?;
-        let mut matches_name = false;
-        for svc in services {
-            if svc.get("type").and_then(Value::as_str) == Some(hap_uuid::ACCESSORY_INFORMATION) {
-                if let Some(chars) = svc.get("characteristics").and_then(Value::as_array) {
-                    for ch in chars {
-                        if ch.get("type").and_then(Value::as_str) == Some(hap_uuid::NAME)
-                            && ch.get("value").and_then(Value::as_str) == Some(accessory_name)
-                        {
-                            matches_name = true;
-                        }
-                    }
-                }
-            }
-        }
-        if !matches_name {
+        if !accessory_named(services, accessory_name) {
             continue;
         }
         for svc in services {
-            if let Some(chars) = svc.get("characteristics").and_then(Value::as_array) {
-                for ch in chars {
-                    if ch.get("type").and_then(Value::as_str) == Some(char_type) {
-                        return Some((aid, ch.get("iid")?.as_u64()?));
-                    }
+            for ch in svc.get("characteristics")?.as_array()? {
+                if type_matches(ch.get("type")?.as_str()?, char_type) {
+                    return Some((aid, ch.clone()));
                 }
             }
         }
     }
     None
+}
+
+fn find_char_iid(accessories: &Value, accessory_name: &str, char_type: &str) -> Option<(u64, u64)> {
+    let (aid, ch) = find_char(accessories, accessory_name, char_type)?;
+    Some((aid, ch.get("iid")?.as_u64()?))
 }
 
 #[test]
@@ -499,6 +611,10 @@ fn default_scope_is_narrow_not_global_wildcard() {
 
 #[tokio::test]
 async fn full_pair_setup_pair_verify_pairings_and_encrypted_session() {
+    watchdog(full_pair_setup_pair_verify_pairings_and_encrypted_session_inner()).await;
+}
+
+async fn full_pair_setup_pair_verify_pairings_and_encrypted_session_inner() {
     let bus = EventBus::new("homekit-test-bus-1");
     let supervisor = Supervisor::new(Arc::clone(&bus));
     let setup_code = "314-15-926";
@@ -570,7 +686,11 @@ async fn full_pair_setup_pair_verify_pairings_and_encrypted_session() {
     assert_eq!(pairings[0].2, PairingPermissions::Admin);
 
     let mut second_id = ControllerIdentity::generate(b"apple-home-member-mac");
+    // Pin BOTH halves of the accessory pairing Pair-Setup M6 returned: Pair-Verify fails closed
+    // unless the accessory identifier and its LTPK are both pinned, so this second identity
+    // still authenticates the real bridge instead of trusting whoever answers.
     second_id.accessory_ltpk = verified_client.identity().accessory_ltpk;
+    second_id.accessory_id = verified_client.identity().accessory_id.clone();
     verified_client
         .add_pairing(
             &second_id.id,
@@ -613,6 +733,10 @@ async fn full_pair_setup_pair_verify_pairings_and_encrypted_session() {
 
 #[tokio::test]
 async fn accessories_put_request_and_live_event_1_0_push_notifications() {
+    watchdog(accessories_put_request_and_live_event_1_0_push_notifications_inner()).await;
+}
+
+async fn accessories_put_request_and_live_event_1_0_push_notifications_inner() {
     let bus = EventBus::new("homekit-test-bus-2");
     register_demo_schemas(&bus);
     let supervisor = Supervisor::new(Arc::clone(&bus));
@@ -729,6 +853,10 @@ async fn accessories_put_request_and_live_event_1_0_push_notifications() {
 
 #[tokio::test]
 async fn grant_denial_returns_hap_insufficient_privileges_without_bypassing_core() {
+    watchdog(grant_denial_returns_hap_insufficient_privileges_without_bypassing_core_inner()).await;
+}
+
+async fn grant_denial_returns_hap_insufficient_privileges_without_bypassing_core_inner() {
     let bus = EventBus::new("homekit-test-bus-3");
     register_demo_schemas(&bus);
     let supervisor = Supervisor::new(Arc::clone(&bus));
@@ -849,6 +977,10 @@ fn file_pairing_store_persists_keys_with_atomic_0600_mode_and_aids() {
 
 #[tokio::test]
 async fn all_eight_schema_projections_multi_frame_encrypted_accessories_and_no_route() {
+    watchdog(all_eight_schema_projections_multi_frame_encrypted_accessories_and_no_route_inner()).await;
+}
+
+async fn all_eight_schema_projections_multi_frame_encrypted_accessories_and_no_route_inner() {
     let bus = EventBus::new("homekit-test-bus-4");
     register_demo_schemas(&bus);
     let supervisor = Supervisor::new(Arc::clone(&bus));
@@ -939,6 +1071,10 @@ async fn all_eight_schema_projections_multi_frame_encrypted_accessories_and_no_r
 /// any further reads or writes!
 #[tokio::test]
 async fn removed_controller_cut_off_immediately_on_open_session() {
+    watchdog(removed_controller_cut_off_immediately_on_open_session_inner()).await;
+}
+
+async fn removed_controller_cut_off_immediately_on_open_session_inner() {
     let bus = EventBus::new("homekit-test-bus-revocation");
     register_demo_schemas(&bus);
     let supervisor = Supervisor::new(Arc::clone(&bus));
@@ -963,7 +1099,10 @@ async fn removed_controller_cut_off_immediately_on_open_session() {
     admin.pair_verify().await.unwrap();
 
     let mut guest_id = ControllerIdentity::generate(b"guest-ipad");
+    // Pin the accessory identifier as well as its LTPK: Pair-Verify authenticates the peer only
+    // when both are pinned.
     guest_id.accessory_ltpk = admin.identity().accessory_ltpk;
+    guest_id.accessory_id = admin.identity().accessory_id.clone();
     admin
         .add_pairing(
             &guest_id.id,
@@ -1015,7 +1154,10 @@ async fn removed_controller_cut_off_immediately_on_open_session() {
     // Also prove per-request `store.get_pairing` blocks an open session even if removed
     // directly from the backing PairingStore without going through `/pairings`!
     let mut second_id = ControllerIdentity::generate(b"guest-2");
+    // Pin the accessory identifier as well as its LTPK: Pair-Verify authenticates the peer only
+    // when both are pinned.
     second_id.accessory_ltpk = admin.identity().accessory_ltpk;
+    second_id.accessory_id = admin.identity().accessory_id.clone();
     admin
         .add_pairing(
             &second_id.id,
@@ -1051,6 +1193,10 @@ async fn removed_controller_cut_off_immediately_on_open_session() {
 /// changing the mounted Thing set NEVER renumbers bridged accessories!
 #[tokio::test]
 async fn persisted_aids_survive_restart_with_changed_thing_set() {
+    watchdog(persisted_aids_survive_restart_with_changed_thing_set_inner()).await;
+}
+
+async fn persisted_aids_survive_restart_with_changed_thing_set_inner() {
     let dir = std::env::temp_dir().join(format!("totem-homekit-aid-{}", uuid::Uuid::now_v7()));
     let store_path = dir.join("pairings.json");
     let setup_code = "618-03-398";
@@ -1148,6 +1294,10 @@ async fn persisted_aids_survive_restart_with_changed_thing_set() {
 /// pairings, closes their open sessions, flips mDNS `sf=1`, and allows fresh Pair-Setup!
 #[tokio::test]
 async fn removing_last_admin_clears_regular_pairings_and_unpairs_cleanly() {
+    watchdog(removing_last_admin_clears_regular_pairings_and_unpairs_cleanly_inner()).await;
+}
+
+async fn removing_last_admin_clears_regular_pairings_and_unpairs_cleanly_inner() {
     let bus = EventBus::new("homekit-test-bus-last-admin");
     let supervisor = Supervisor::new(Arc::clone(&bus));
     let setup_code = "808-19-202";
@@ -1164,7 +1314,10 @@ async fn removing_last_admin_clears_regular_pairings_and_unpairs_cleanly() {
     admin.pair_verify().await.unwrap();
 
     let mut guest_id = ControllerIdentity::generate(b"regular-user");
+    // Pin the accessory identifier as well as its LTPK: Pair-Verify authenticates the peer only
+    // when both are pinned.
     guest_id.accessory_ltpk = admin.identity().accessory_ltpk;
+    guest_id.accessory_id = admin.identity().accessory_id.clone();
     admin
         .add_pairing(
             &guest_id.id,
@@ -1214,6 +1367,10 @@ async fn removing_last_admin_clears_regular_pairings_and_unpairs_cleanly() {
 /// Verifies connection cap, handshake timeout, and TTL expiration on the global Pair-Setup lease.
 #[tokio::test]
 async fn lan_dos_hardening_connection_cap_handshake_timeout_and_lease_ttl() {
+    watchdog(lan_dos_hardening_connection_cap_handshake_timeout_and_lease_ttl_inner()).await;
+}
+
+async fn lan_dos_hardening_connection_cap_handshake_timeout_and_lease_ttl_inner() {
     let bus = EventBus::new("homekit-test-bus-dos");
     let supervisor = Supervisor::new(Arc::clone(&bus));
     let setup_code = "135-79-246";
@@ -1294,18 +1451,1868 @@ async fn lan_dos_hardening_connection_cap_handshake_timeout_and_lease_ttl() {
     ));
     drop(peer2);
 
-    // Wait for Peer 1's 400ms lease TTL to expire WITHOUT dropping Peer 1 first,
-    // proving TTL preemption works even when the stalling TCP socket stays open!
-    tokio::time::sleep(Duration::from_millis(450)).await;
-    let mut peer2_retry =
-        HapControllerClient::connect(addr, ControllerIdentity::generate(b"legit-peer"))
-            .await
-            .unwrap();
-    peer2_retry
-        .pair_setup(setup_code)
+    // Wait for Peer 1's lease to expire WITHOUT dropping Peer 1 first, proving TTL preemption
+    // works even when the stalling TCP socket stays open.
+    //
+    // An M1 that never sends an M3 only earns a short provisional lease, and when that lease
+    // ends the bridge arms a per-peer-IP M1 cooldown (5 s, doubling per strike) so an
+    // unauthenticated peer cannot keep the global lease. Both peers are on loopback, so Peer 2's
+    // retries are refused with `Busy` until that cooldown elapses: keep attempting Pair-Setup
+    // until it succeeds, bounded well inside the 30 s test watchdog.
+    let retry_until = Instant::now() + Duration::from_secs(20);
+    let mut busy_refusals = 0usize;
+    let mut preempted = false;
+    while Instant::now() < retry_until {
+        let mut peer2_retry = bounded(HapControllerClient::connect(
+            addr,
+            ControllerIdentity::generate(b"legit-peer"),
+        ))
         .await
-        .expect("Peer 2 must preempt expired Pair-Setup lease");
+        .expect("Peer 2 retry connection");
+        match bounded(peer2_retry.pair_setup(setup_code)).await {
+            Ok(()) => {
+                preempted = true;
+                break;
+            }
+            Err(ClientError::PairingError(TlvErrorCode::Busy)) => {
+                busy_refusals += 1;
+            }
+            Err(other) => {
+                panic!("unexpected Pair-Setup failure while waiting out the M1 cooldown: {other:?}")
+            }
+        }
+        drop(peer2_retry);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(
+        preempted,
+        "Peer 2 must preempt the expired Pair-Setup lease once the per-peer-IP M1 cooldown \
+         elapses (Busy refusals before success: {busy_refusals})"
+    );
+    assert!(
+        busy_refusals > 0,
+        "attempts made while Peer 1's lease or its M1 cooldown is still live must be refused \
+         with Busy"
+    );
 
     drop(peer1);
     supervisor.shutdown_all();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Extended acceptance suite
+//
+// Everything below drives a REAL paired, ChaCha20-Poly1305 encrypted HAP-IP session against
+// `HomeKitBridgeAdapter` running under `totem_core::Supervisor`, over loopback TCP on an
+// ephemeral port. Every network-touching await is bounded by `bounded` / `DEADLINE`.
+// ---------------------------------------------------------------------------------------------
+
+/// Registers every Totem schema the built-in HAP projections observe or command.
+///
+/// When `critical_cover_request` is true, `cover.request@1` is registered with
+/// [`SafetyClass::Critical`], so a garage-door command submitted through a non-pinned grant
+/// downgrades to `Ask` and is refused while no policy adapter is active.
+fn register_all_schemas(bus: &EventBus, critical_cover_request: bool) {
+    let retained = [
+        "switch@1",
+        "brightness@1",
+        "color@1",
+        "color_temp@1",
+        "temperature@1",
+        "humidity@1",
+        "motion@1",
+        "occupancy@1",
+        "contact@1",
+        "lock@1",
+        "thermostat@1",
+        "cover@1",
+        "blind@1",
+        "fan@1",
+        "outlet@1",
+        "smoke@1",
+        "co@1",
+        "leak@1",
+        "security_system@1",
+        "battery@1",
+    ];
+    for name in retained {
+        let _ = bus
+            .schemas()
+            .register(Schema::new(schema(name), json!({ "type": "object" })).with_retained(true));
+    }
+
+    let requests = [
+        "switch.request@1",
+        "brightness.request@1",
+        "color.request@1",
+        "color_temp.request@1",
+        "lock.request@1",
+        "thermostat.request@1",
+        "cover.request@1",
+        "blind.request@1",
+        "fan.request@1",
+        "outlet.request@1",
+        "security_system.request@1",
+        "adapter.error@1",
+    ];
+    for name in requests {
+        let safety = if critical_cover_request && name == "cover.request@1" {
+            SafetyClass::Critical
+        } else {
+            SafetyClass::Standard
+        };
+        let _ = bus
+            .schemas()
+            .register(Schema::new(schema(name), json!({ "type": "object" })).with_safety(safety));
+    }
+}
+
+/// One Thing an owner adapter mounts on the bus.
+struct ThingSpec {
+    path: &'static str,
+    emitted: &'static [&'static str],
+    accepted: &'static [&'static str],
+}
+
+impl ThingSpec {
+    const fn new(
+        path: &'static str,
+        emitted: &'static [&'static str],
+        accepted: &'static [&'static str],
+    ) -> Self {
+        Self {
+            path,
+            emitted,
+            accepted,
+        }
+    }
+}
+
+/// Maps a Totem request schema + payload onto the state schema + payload the owner confirms.
+fn state_response_for(request_schema: &str, payload: &Value) -> Option<(&'static str, Value)> {
+    let state = match request_schema {
+        "switch.request@1" => ("switch@1", json!({ "on": payload.get("on") })),
+        "brightness.request@1" => ("brightness@1", json!({ "level": payload.get("level") })),
+        "color.request@1" => {
+            if payload.get("hue").is_some() {
+                ("color@1", json!({ "hue": payload.get("hue") }))
+            } else {
+                (
+                    "color@1",
+                    json!({ "saturation": payload.get("saturation") }),
+                )
+            }
+        }
+        "color_temp.request@1" => ("color_temp@1", json!({ "mireds": payload.get("mireds") })),
+        "cover.request@1" => (
+            "cover@1",
+            json!({ "target_state": payload.get("target_state") }),
+        ),
+        "blind.request@1" => (
+            "blind@1",
+            json!({ "target_position": payload.get("target_position") }),
+        ),
+        "fan.request@1" => {
+            if payload.get("on").is_some() {
+                ("fan@1", json!({ "on": payload.get("on") }))
+            } else {
+                ("fan@1", json!({ "speed": payload.get("speed") }))
+            }
+        }
+        "outlet.request@1" => ("outlet@1", json!({ "on": payload.get("on") })),
+        "security_system.request@1" => (
+            "security_system@1",
+            json!({ "target_state": payload.get("target_state") }),
+        ),
+        _ => return None,
+    };
+    Some(state)
+}
+
+/// Owning Totem adapter for the Things the extended suite bridges.
+///
+/// It registers each [`ThingSpec`] under its own `owned_prefix`, subscribes as an active
+/// request handler, and answers every Request with the matching state `Response` — or, when
+/// `answer_with_error` is set, with a correlated `adapter.error@1` Response.
+struct HomeThingsAdapter {
+    manifest: AdapterManifest,
+    specs: Vec<ThingSpec>,
+    things: Arc<parking_lot::RwLock<HashMap<String, ThingId>>>,
+    last_responses: Arc<parking_lot::RwLock<HashMap<String, Value>>>,
+    ctx_slot: Arc<parking_lot::RwLock<Option<AdapterContext>>>,
+    requests_received: Arc<AtomicUsize>,
+    answer_with_error: bool,
+}
+
+impl HomeThingsAdapter {
+    fn new(specs: Vec<ThingSpec>, answer_with_error: bool) -> Self {
+        let principal = PrincipalId::new("/adapters/home-things").unwrap();
+        let owned_prefix = Path::new("/rooms").unwrap();
+        let rooms_glob = PathGlob::new("/rooms/**").unwrap();
+
+        let manifest = AdapterManifest {
+            name: "home-things".to_string(),
+            version: "0.1.0".to_string(),
+            principal: principal.clone(),
+            principal_kind: PrincipalKind::Adapter,
+            subscriber_class: SubscriberClass::Standard,
+            owned_prefix,
+            is_policy_adapter: false,
+            schemas_emitted: Vec::new(),
+            schemas_accepted: Vec::new(),
+            bus_grants: vec![
+                Grant::new(
+                    principal.clone(),
+                    BusAction::Emit,
+                    GrantTarget::PathGlob(rooms_glob.clone()),
+                    SchemaPattern::Any,
+                    GrantEffect::Allow,
+                    PrincipalId::root(),
+                ),
+                Grant::new(
+                    principal,
+                    BusAction::Receive,
+                    GrantTarget::PathGlob(rooms_glob),
+                    SchemaPattern::Any,
+                    GrantEffect::Allow,
+                    PrincipalId::root(),
+                ),
+            ],
+            sandbox: vec![SandboxCapability::Egress(EgressRule::None)],
+        };
+
+        Self {
+            manifest,
+            specs,
+            things: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            last_responses: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            ctx_slot: Arc::new(parking_lot::RwLock::new(None)),
+            requests_received: Arc::new(AtomicUsize::new(0)),
+            answer_with_error,
+        }
+    }
+
+    fn principal(&self) -> PrincipalId {
+        self.manifest.principal.clone()
+    }
+
+    fn thing_id(&self, path: &str) -> ThingId {
+        *self
+            .things
+            .read()
+            .get(path)
+            .unwrap_or_else(|| panic!("thing {path} was never registered"))
+    }
+
+    fn last_response(&self, path: &str) -> Option<Value> {
+        self.last_responses.read().get(path).cloned()
+    }
+
+    /// Emits a Totem `Fact` on one of this adapter's Things.
+    fn emit_fact(&self, path: &str, schema_name: &str, payload: Value) {
+        let ctx = self.ctx_slot.read().clone().expect("owner adapter started");
+        let tid = self.thing_id(path);
+        ctx.emit(Event::fact(
+            tid,
+            Path::new(path).unwrap(),
+            schema(schema_name),
+            payload,
+            ctx.principal().clone(),
+            Origin::Adapter,
+        ))
+        .expect("emit fact");
+    }
+
+    fn build_response(&self, ctx: &AdapterContext, request: &Event) -> Event {
+        let principal = ctx.principal().clone();
+        if self.answer_with_error {
+            return Event::response_to(
+                request,
+                schema("adapter.error@1"),
+                json!({ "ok": false, "code": "hardware_failure" }),
+                principal,
+                Origin::Adapter,
+            );
+        }
+        match state_response_for(request.schema.as_str(), &request.payload) {
+            Some((state_schema, payload)) => Event::response_to(
+                request,
+                schema(state_schema),
+                payload,
+                principal,
+                Origin::Adapter,
+            ),
+            None => Event::response_to(
+                request,
+                schema("adapter.error@1"),
+                json!({ "ok": false, "code": "unsupported_schema" }),
+                principal,
+                Origin::Adapter,
+            ),
+        }
+    }
+}
+
+#[async_trait]
+impl Adapter for HomeThingsAdapter {
+    fn manifest(&self) -> &AdapterManifest {
+        &self.manifest
+    }
+
+    async fn run(
+        &self,
+        ctx: AdapterContext,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Result<(), CoreError> {
+        let sub = ctx.subscribe(
+            RouteFilter::new(
+                GrantTarget::PathGlob(PathGlob::new("/rooms/**")?),
+                SchemaPattern::Any,
+            )
+            .with_retained(false),
+            DeliveryClass::Reliable { capacity: 128 },
+        );
+
+        for spec in &self.specs {
+            let tid = ctx.register_thing(
+                Path::new(spec.path)?,
+                spec.emitted.iter().map(|name| schema(name)).collect(),
+                spec.accepted.iter().map(|name| schema(name)).collect(),
+            )?;
+            self.things.write().insert(spec.path.to_string(), tid);
+        }
+        *self.ctx_slot.write() = Some(ctx.clone());
+
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                }
+                maybe_delivery = sub.recv() => {
+                    let Some(delivery) = maybe_delivery else {
+                        break;
+                    };
+                    let ev = delivery.event;
+                    if let EventKind::Request { .. } = ev.kind {
+                        self.requests_received.fetch_add(1, Ordering::SeqCst);
+                        let response = self.build_response(&ctx, &ev);
+                        self.last_responses
+                            .write()
+                            .insert(ev.path.to_string(), response.payload.clone());
+                        let _ = ctx.emit(response);
+                    }
+                    if let Some(ack) = delivery.ack {
+                        ack.ack();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Pins `thing_id` for `principals` with `ThingId`-targeted `Allow` grants.
+///
+/// A [`SafetyClass::Critical`] schema downgrades a non-pinned grant to `Ask` on a newly
+/// mounted Thing, so an explicit pin is what lets a garage-door command through.
+fn pin_thing(bus: &EventBus, thing_id: ThingId, principals: &[PrincipalId]) {
+    for principal in principals {
+        for action in [BusAction::Request, BusAction::Receive, BusAction::Emit] {
+            bus.grants()
+                .add_grant(Grant::new(
+                    principal.clone(),
+                    action,
+                    GrantTarget::Thing(thing_id),
+                    SchemaPattern::Any,
+                    GrantEffect::Allow,
+                    PrincipalId::root(),
+                ))
+                .expect("install Thing-pinned grant");
+        }
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// Sends one plaintext HAP request during the pairing handshake and returns the response body.
+async fn plain_post(stream: &mut TcpStream, target: &str, body: &[u8]) -> Vec<u8> {
+    let wire = encode_hap_request("POST", target, Some(CONTENT_TYPE_TLV8), body);
+    bounded(stream.write_all(&wire))
+        .await
+        .expect("write plaintext HAP request");
+    bounded(stream.flush())
+        .await
+        .expect("flush plaintext HAP request");
+
+    let mut buf = Vec::with_capacity(4096);
+    loop {
+        if let Some(msg) = try_parse_client_message(&mut buf).expect("parse plaintext response") {
+            return msg.body;
+        }
+        let mut tmp = [0u8; 4096];
+        let read = bounded(stream.read(&mut tmp))
+            .await
+            .expect("read plaintext HAP response");
+        assert!(
+            read > 0,
+            "bridge closed the connection during the plaintext pairing handshake"
+        );
+        buf.extend_from_slice(&tmp[..read]);
+    }
+}
+
+/// Raw HAP-IP controller session for the assertions `HapControllerClient` cannot make.
+///
+/// It owns its own [`HapFrameReader`]/[`HapFrameWriter`], so a test can read the per-direction
+/// frame counters, inject a malformed raw frame, and prove that no single frame ever carries
+/// the start line of a second message (HAP R2 Section 6.5.2 / 6.8).
+struct RawHapSession {
+    stream: TcpStream,
+    reader: HapFrameReader,
+    writer: HapFrameWriter,
+    buf: Vec<u8>,
+    queued_events: VecDeque<HapClientMessage>,
+    frames_read: u64,
+    frames_written: u64,
+    interleave_violations: Vec<String>,
+}
+
+impl RawHapSession {
+    /// Connects and runs Pair-Verify (M1..M4) for an already-paired controller identity.
+    async fn pair_verify(addr: SocketAddr, identity: &ControllerIdentity) -> Self {
+        let mut stream = bounded(TcpStream::connect(addr))
+            .await
+            .expect("connect to HAP-IP bridge");
+
+        let client_sk = EphemeralSecret::random_from_rng(rand_core::OsRng);
+        let client_pk = X25519PublicKey::from(&client_sk);
+
+        let mut m1 = TlvList::new();
+        m1.push_u8(TlvTag::STATE, 0x01)
+            .push(TlvTag::PUBLIC_KEY, client_pk.as_bytes().to_vec());
+        let m2 = plain_post(&mut stream, "/pair-verify", &m1.encode()).await;
+        let tlv_m2 = TlvList::decode(&m2).expect("decode Pair-Verify M2");
+        assert_eq!(tlv_m2.require_u8(TlvTag::STATE).expect("M2 state"), 0x02);
+        assert!(tlv_m2.get_u8(TlvTag::ERROR).expect("M2 error").is_none());
+
+        let acc_pk: [u8; 32] = tlv_m2
+            .require(TlvTag::PUBLIC_KEY)
+            .expect("M2 accessory key")
+            .try_into()
+            .expect("32-byte accessory Curve25519 key");
+        let shared = client_sk.diffie_hellman(&X25519PublicKey::from(acc_pk));
+        let shared_secret = SymmetricKey(*shared.as_bytes());
+        let session_key = hkdf_sha512_32(
+            shared_secret.as_bytes(),
+            b"Pair-Verify-Encrypt-Salt",
+            b"Pair-Verify-Encrypt-Info",
+        )
+        .expect("Pair-Verify session key");
+        let plaintext_m2 = chacha20_decrypt(
+            session_key.as_bytes(),
+            &hap_label_nonce(b"PV-Msg02"),
+            &[],
+            tlv_m2.require(TlvTag::ENCRYPTED_DATA).expect("M2 data"),
+        )
+        .expect("decrypt Pair-Verify M2");
+        let sub_m2 = TlvList::decode(&plaintext_m2).expect("decode M2 sub-TLV");
+        assert!(
+            !sub_m2
+                .require(TlvTag::IDENTIFIER)
+                .expect("M2 accessory identifier")
+                .is_empty(),
+            "accessory must identify itself in Pair-Verify M2"
+        );
+
+        let mut ctrl_info = Vec::with_capacity(32 + identity.id.len() + 32);
+        ctrl_info.extend_from_slice(client_pk.as_bytes());
+        ctrl_info.extend_from_slice(&identity.id);
+        ctrl_info.extend_from_slice(&acc_pk);
+        let ctrl_sig = identity.signing_key.sign(&ctrl_info);
+        let mut sub_m3 = TlvList::new();
+        sub_m3
+            .push(TlvTag::IDENTIFIER, identity.id.clone())
+            .push(TlvTag::SIGNATURE, ctrl_sig.to_bytes().to_vec());
+        let encrypted_m3 = chacha20_encrypt(
+            session_key.as_bytes(),
+            &hap_label_nonce(b"PV-Msg03"),
+            &[],
+            &sub_m3.encode(),
+        )
+        .expect("encrypt Pair-Verify M3");
+        let mut m3 = TlvList::new();
+        m3.push_u8(TlvTag::STATE, 0x03)
+            .push(TlvTag::ENCRYPTED_DATA, encrypted_m3);
+        let m4 = plain_post(&mut stream, "/pair-verify", &m3.encode()).await;
+        let tlv_m4 = TlvList::decode(&m4).expect("decode Pair-Verify M4");
+        assert_eq!(tlv_m4.require_u8(TlvTag::STATE).expect("M4 state"), 0x04);
+        assert!(tlv_m4.get_u8(TlvTag::ERROR).expect("M4 error").is_none());
+
+        let read_key = hkdf_sha512_32(
+            shared_secret.as_bytes(),
+            b"Control-Salt",
+            b"Control-Read-Encryption-Key",
+        )
+        .expect("Control-Read-Encryption-Key");
+        let write_key = hkdf_sha512_32(
+            shared_secret.as_bytes(),
+            b"Control-Salt",
+            b"Control-Write-Encryption-Key",
+        )
+        .expect("Control-Write-Encryption-Key");
+
+        Self {
+            stream,
+            reader: HapFrameReader::new(read_key),
+            writer: HapFrameWriter::new(write_key),
+            buf: Vec::with_capacity(4096),
+            queued_events: VecDeque::new(),
+            frames_read: 0,
+            frames_written: 0,
+            interleave_violations: Vec::new(),
+        }
+    }
+
+    /// Reads and decrypts exactly one frame, recording any interleave violation.
+    ///
+    /// The bridge seals one whole outbound message at a time, so a frame may contain at most
+    /// one message start line and only at the very beginning of the message being reassembled.
+    async fn read_frame(&mut self) -> Option<Vec<u8>> {
+        let frame = bounded(self.reader.read_frame(&mut self.stream))
+            .await
+            .expect("every frame on a paired session must decrypt");
+        let frame = frame?;
+        self.frames_read += 1;
+
+        let pending = self.buf.len();
+        let mut start_lines = 0usize;
+        for token in [&b"HTTP/1.1"[..], &b"EVENT/1.0"[..]] {
+            let mut offset = 0usize;
+            while let Some(found) = find_subslice(&frame[offset..], token) {
+                start_lines += 1;
+                if pending != 0 || offset + found != 0 {
+                    self.interleave_violations.push(format!(
+                        "start line {:?} at frame offset {} with {} already-buffered bytes",
+                        String::from_utf8_lossy(token),
+                        offset + found,
+                        pending
+                    ));
+                }
+                offset += found + token.len();
+            }
+        }
+        if start_lines > 1 {
+            self.interleave_violations.push(format!(
+                "one frame carried {start_lines} message start lines"
+            ));
+        }
+
+        self.buf.extend_from_slice(&frame);
+        Some(frame)
+    }
+
+    async fn read_message(&mut self) -> HapClientMessage {
+        loop {
+            if let Some(msg) =
+                try_parse_client_message(&mut self.buf).expect("parse inbound HAP message")
+            {
+                return msg;
+            }
+            assert!(
+                self.read_frame().await.is_some(),
+                "bridge closed the connection while a message was still expected"
+            );
+        }
+    }
+
+    /// Writes an encrypted request without reading its response.
+    async fn send_only(
+        &mut self,
+        method: &str,
+        target: &str,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) {
+        let wire = encode_hap_request(method, target, content_type, body);
+        let before = self.writer.counter();
+        bounded(self.writer.write_encrypted(&mut self.stream, &wire))
+            .await
+            .expect("seal and write the encrypted request");
+        self.frames_written += self.writer.counter() - before;
+    }
+
+    async fn request(
+        &mut self,
+        method: &str,
+        target: &str,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) -> HapClientMessage {
+        self.send_only(method, target, content_type, body).await;
+        loop {
+            let msg = self.read_message().await;
+            if msg.is_event() {
+                self.queued_events.push_back(msg);
+                continue;
+            }
+            return msg;
+        }
+    }
+
+    async fn get_accessories(&mut self) -> (u16, Value) {
+        let msg = self.request("GET", "/accessories", None, &[]).await;
+        (
+            msg.status,
+            serde_json::from_slice(&msg.body).expect("accessories JSON"),
+        )
+    }
+
+    async fn get_characteristics(&mut self, ids: &str) -> (u16, Value) {
+        let msg = self
+            .request("GET", &format!("/characteristics?id={ids}"), None, &[])
+            .await;
+        (
+            msg.status,
+            serde_json::from_slice(&msg.body).expect("characteristics JSON"),
+        )
+    }
+
+    async fn put_characteristics(&mut self, payload: &Value) -> (u16, Option<Value>) {
+        let body = serde_json::to_vec(payload).expect("serialize PUT body");
+        let msg = self
+            .request(
+                "PUT",
+                "/characteristics",
+                Some(CONTENT_TYPE_HAP_JSON),
+                &body,
+            )
+            .await;
+        let parsed = if msg.body.is_empty() {
+            None
+        } else {
+            Some(serde_json::from_slice(&msg.body).expect("PUT response JSON"))
+        };
+        (msg.status, parsed)
+    }
+
+    async fn subscribe(&mut self, aid: u64, iid: u64) {
+        let (status, body) = self
+            .put_characteristics(&json!({
+                "characteristics": [{ "aid": aid, "iid": iid, "ev": true }]
+            }))
+            .await;
+        assert_eq!(status, 204, "ev subscription failed: {body:?}");
+    }
+
+    async fn recv_event(&mut self) -> Value {
+        if let Some(msg) = self.queued_events.pop_front() {
+            return serde_json::from_slice(&msg.body).expect("queued EVENT/1.0 JSON");
+        }
+        let msg = self.read_message().await;
+        assert!(
+            msg.is_event(),
+            "expected an EVENT/1.0 frame, got {} {}",
+            msg.protocol,
+            msg.status
+        );
+        serde_json::from_slice(&msg.body).expect("EVENT/1.0 JSON")
+    }
+
+    /// Bounded negative assertion: this connection must stay silent.
+    async fn expect_no_event(&mut self) {
+        assert!(
+            self.queued_events.is_empty(),
+            "unexpected queued EVENT/1.0 frames: {:?}",
+            self.queued_events
+        );
+        let inbound = tokio::time::timeout(
+            Duration::from_millis(300),
+            self.reader.read_frame(&mut self.stream),
+        )
+        .await;
+        if let Ok(frame) = inbound {
+            panic!("connection received a frame it must never see: {frame:?}");
+        }
+    }
+
+    /// Writes raw bytes straight onto the socket, bypassing the AEAD frame writer.
+    async fn write_raw(&mut self, bytes: &[u8]) {
+        bounded(self.stream.write_all(bytes))
+            .await
+            .expect("write raw bytes");
+        bounded(self.stream.flush()).await.expect("flush raw bytes");
+    }
+
+    /// Asserts the bridge tore this session down (clean EOF before the next frame header).
+    async fn expect_closed(&mut self) {
+        let frame = bounded(self.reader.read_frame(&mut self.stream)).await;
+        match frame {
+            Ok(None) => {}
+            other => panic!("expected the bridge to close the session, got {other:?}"),
+        }
+    }
+
+    fn counters(&self) -> (u64, u64) {
+        (self.reader.counter(), self.writer.counter())
+    }
+}
+
+/// The Thing matrix covering every HAP service the bridge projects.
+fn service_matrix() -> Vec<ThingSpec> {
+    vec![
+        ThingSpec::new("/rooms/garage/door", &["cover@1"], &["cover.request@1"]),
+        ThingSpec::new("/rooms/hall/occupancy", &["occupancy@1"], &[]),
+        ThingSpec::new(
+            "/rooms/living/bulb",
+            &["switch@1", "brightness@1", "color@1", "color_temp@1"],
+            &[
+                "switch.request@1",
+                "brightness.request@1",
+                "color.request@1",
+                "color_temp.request@1",
+            ],
+        ),
+        ThingSpec::new("/rooms/bedroom/blind", &["blind@1"], &["blind.request@1"]),
+        ThingSpec::new("/rooms/patio/fan", &["fan@1"], &["fan.request@1"]),
+        ThingSpec::new(
+            "/rooms/kitchen/outlet",
+            &["outlet@1"],
+            &["outlet.request@1"],
+        ),
+        ThingSpec::new("/rooms/kitchen/smoke", &["smoke@1"], &[]),
+        ThingSpec::new("/rooms/kitchen/co", &["co@1"], &[]),
+        ThingSpec::new("/rooms/kitchen/leak", &["leak@1"], &[]),
+        ThingSpec::new(
+            "/rooms/entry/alarm",
+            &["security_system@1"],
+            &["security_system.request@1"],
+        ),
+        ThingSpec::new("/rooms/entry/sensor", &["contact@1", "battery@1"], &[]),
+    ]
+}
+
+const PERMS_R_EV: &[&str] = &["pr", "ev"];
+const PERMS_RW_EV: &[&str] = &["pr", "pw", "ev"];
+
+/// Asserts the full canonical HAP UUID, format, perms and value of one characteristic.
+fn assert_char(service: &Value, char_type: &str, format: &str, perms: &[&str], value: Value) {
+    let chars = service["characteristics"]
+        .as_array()
+        .expect("service characteristics array");
+    let ch = chars
+        .iter()
+        .find(|ch| {
+            type_matches(
+                ch.get("type").and_then(Value::as_str).unwrap_or_default(),
+                char_type,
+            )
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "characteristic {char_type} missing from service {}",
+                service["type"]
+            )
+        });
+
+    assert_eq!(
+        ch["type"],
+        json!(hap_uuid::full_uuid(char_type)),
+        "characteristic {char_type} must be emitted as a full canonical HAP UUID"
+    );
+    assert_eq!(ch["format"], json!(format), "format of {char_type}");
+    let mut got: Vec<String> = ch["perms"]
+        .as_array()
+        .expect("perms array")
+        .iter()
+        .map(|p| p.as_str().expect("perm string").to_string())
+        .collect();
+    let mut want: Vec<String> = perms.iter().map(|p| (*p).to_string()).collect();
+    got.sort();
+    want.sort();
+    assert_eq!(got, want, "perms of {char_type}");
+    assert_eq!(ch["value"], value, "value of {char_type}");
+}
+
+#[tokio::test]
+async fn every_new_hap_service_is_present_with_full_uuids_formats_perms_and_values() {
+    watchdog(async {
+        let bus = EventBus::new("homekit-test-bus-services");
+        register_all_schemas(&bus, false);
+        let supervisor = Supervisor::new(Arc::clone(&bus));
+
+        let owner = Arc::new(HomeThingsAdapter::new(service_matrix(), false));
+        supervisor
+            .start_root_adapter(Arc::clone(&owner) as Arc<dyn Adapter>)
+            .expect("start owner adapter");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let setup_code = "246-80-135";
+        let store = Arc::new(InMemoryPairingStore::new("02:5E:00:00:00:01", setup_code).unwrap());
+        let advertiser = Arc::new(InMemoryAdvertiser::new());
+        let addr = start_bridge(&supervisor, store, advertiser).await;
+
+        let mut client = bounded(HapControllerClient::connect(
+            addr,
+            ControllerIdentity::generate(b"ios-services"),
+        ))
+        .await
+        .unwrap();
+        bounded(client.pair_setup(setup_code)).await.unwrap();
+        bounded(client.pair_verify()).await.unwrap();
+
+        let (status, accessories) = bounded(client.get_accessories()).await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(
+            accessories["accessories"].as_array().unwrap().len(),
+            1 + service_matrix().len(),
+            "bridge root plus one accessory per bridged Thing"
+        );
+
+        // Garage Door Opener (41) from cover@1.
+        let garage = service_of(&accessories, "door", hap_uuid::GARAGE_DOOR_OPENER);
+        assert_eq!(
+            garage["type"],
+            json!("00000041-0000-1000-8000-0026BB765291"),
+            "services must be emitted as full canonical HAP UUIDs"
+        );
+        assert_char(
+            &garage,
+            hap_uuid::CURRENT_DOOR_STATE,
+            "uint8",
+            PERMS_R_EV,
+            json!(4),
+        );
+        assert_char(
+            &garage,
+            hap_uuid::TARGET_DOOR_STATE,
+            "uint8",
+            PERMS_RW_EV,
+            json!(1),
+        );
+        assert_char(
+            &garage,
+            hap_uuid::OBSTRUCTION_DETECTED,
+            "bool",
+            PERMS_R_EV,
+            json!(false),
+        );
+
+        // Occupancy Sensor (86) from occupancy@1, distinct from Motion Sensor (85).
+        let occupancy = service_of(&accessories, "occupancy", hap_uuid::OCCUPANCY_SENSOR);
+        assert_char(
+            &occupancy,
+            hap_uuid::OCCUPANCY_DETECTED,
+            "uint8",
+            PERMS_R_EV,
+            json!(0),
+        );
+
+        // One single Lightbulb (43) carrying On + Brightness + Hue + Saturation + ColorTemperature.
+        let bulb = service_of(&accessories, "bulb", hap_uuid::LIGHTBULB);
+        assert_eq!(
+            bulb["characteristics"].as_array().unwrap().len(),
+            5,
+            "a colour bulb must project ONE Lightbulb service with all five characteristics"
+        );
+        assert_char(&bulb, hap_uuid::ON, "bool", PERMS_RW_EV, json!(false));
+        assert_char(&bulb, hap_uuid::BRIGHTNESS, "int", PERMS_RW_EV, json!(0));
+        assert_char(&bulb, hap_uuid::HUE, "float", PERMS_RW_EV, json!(0.0));
+        assert_char(
+            &bulb,
+            hap_uuid::SATURATION,
+            "float",
+            PERMS_RW_EV,
+            json!(0.0),
+        );
+        assert_char(
+            &bulb,
+            hap_uuid::COLOR_TEMPERATURE,
+            "uint16",
+            PERMS_RW_EV,
+            json!(250),
+        );
+
+        // Window Covering (8C) from blind@1.
+        let blind = service_of(&accessories, "blind", hap_uuid::WINDOW_COVERING);
+        assert_char(
+            &blind,
+            hap_uuid::CURRENT_POSITION,
+            "uint8",
+            PERMS_R_EV,
+            json!(0),
+        );
+        assert_char(
+            &blind,
+            hap_uuid::TARGET_POSITION,
+            "uint8",
+            PERMS_RW_EV,
+            json!(0),
+        );
+        assert_char(
+            &blind,
+            hap_uuid::POSITION_STATE,
+            "uint8",
+            PERMS_R_EV,
+            json!(2),
+        );
+
+        // Fan v2 (B7) from fan@1.
+        let fan = service_of(&accessories, "fan", hap_uuid::FAN);
+        assert_char(&fan, hap_uuid::ACTIVE, "uint8", PERMS_RW_EV, json!(0));
+        assert_char(
+            &fan,
+            hap_uuid::ROTATION_SPEED,
+            "float",
+            PERMS_RW_EV,
+            json!(0.0),
+        );
+
+        // Outlet (47) from outlet@1.
+        let outlet = service_of(&accessories, "outlet", hap_uuid::OUTLET);
+        assert_char(&outlet, hap_uuid::ON, "bool", PERMS_RW_EV, json!(false));
+        assert_char(
+            &outlet,
+            hap_uuid::OUTLET_IN_USE,
+            "bool",
+            PERMS_R_EV,
+            json!(false),
+        );
+
+        // Smoke (87), Carbon Monoxide (7F) and Leak (83) sensors.
+        let smoke = service_of(&accessories, "smoke", hap_uuid::SMOKE_SENSOR);
+        assert_char(
+            &smoke,
+            hap_uuid::SMOKE_DETECTED,
+            "uint8",
+            PERMS_R_EV,
+            json!(0),
+        );
+        let co = service_of(&accessories, "co", hap_uuid::CARBON_MONOXIDE_SENSOR);
+        assert_char(
+            &co,
+            hap_uuid::CARBON_MONOXIDE_DETECTED,
+            "uint8",
+            PERMS_R_EV,
+            json!(0),
+        );
+        let leak = service_of(&accessories, "leak", hap_uuid::LEAK_SENSOR);
+        assert_char(
+            &leak,
+            hap_uuid::LEAK_DETECTED,
+            "uint8",
+            PERMS_R_EV,
+            json!(0),
+        );
+
+        // Security System (7E) from security_system@1.
+        let alarm = service_of(&accessories, "alarm", hap_uuid::SECURITY_SYSTEM);
+        assert_char(
+            &alarm,
+            hap_uuid::CURRENT_SECURITY_SYSTEM_STATE,
+            "uint8",
+            PERMS_R_EV,
+            json!(3),
+        );
+        assert_char(
+            &alarm,
+            hap_uuid::TARGET_SECURITY_SYSTEM_STATE,
+            "uint8",
+            PERMS_RW_EV,
+            json!(3),
+        );
+
+        // Battery (96) is read-only and MUST be the LAST service on its accessory so it can
+        // never become the primary service (HAP R2 Section 2.3.2.3).
+        let sensor_services = services_of(&accessories, "sensor");
+        let sensor_types: Vec<String> = sensor_services
+            .iter()
+            .filter_map(|svc| norm_type(&svc["type"]))
+            .collect();
+        assert_eq!(
+            sensor_types,
+            vec![
+                hap_uuid::ACCESSORY_INFORMATION.to_string(),
+                hap_uuid::CONTACT_SENSOR.to_string(),
+                hap_uuid::BATTERY_SERVICE.to_string(),
+            ],
+            "Battery must be emitted last on its accessory"
+        );
+        let battery = service_of(&accessories, "sensor", hap_uuid::BATTERY_SERVICE);
+        assert_char(
+            &battery,
+            hap_uuid::BATTERY_LEVEL,
+            "uint8",
+            PERMS_R_EV,
+            json!(100),
+        );
+        assert_char(
+            &battery,
+            hap_uuid::CHARGING_STATE,
+            "uint8",
+            PERMS_R_EV,
+            json!(0),
+        );
+        assert_char(
+            &battery,
+            hap_uuid::STATUS_LOW_BATTERY,
+            "uint8",
+            PERMS_R_EV,
+            json!(0),
+        );
+
+        supervisor.shutdown_all();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn writable_new_services_round_trip_write_read_over_an_encrypted_session() {
+    watchdog(async {
+        let bus = EventBus::new("homekit-test-bus-writes");
+        register_all_schemas(&bus, false);
+        let supervisor = Supervisor::new(Arc::clone(&bus));
+
+        let owner = Arc::new(HomeThingsAdapter::new(service_matrix(), false));
+        supervisor
+            .start_root_adapter(Arc::clone(&owner) as Arc<dyn Adapter>)
+            .expect("start owner adapter");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let setup_code = "135-79-246";
+        let store = Arc::new(InMemoryPairingStore::new("02:57:00:00:00:01", setup_code).unwrap());
+        let advertiser = Arc::new(InMemoryAdvertiser::new());
+        let addr = start_bridge(&supervisor, store, advertiser).await;
+
+        let mut client = bounded(HapControllerClient::connect(
+            addr,
+            ControllerIdentity::generate(b"ios-writes"),
+        ))
+        .await
+        .unwrap();
+        bounded(client.pair_setup(setup_code)).await.unwrap();
+        bounded(client.pair_verify()).await.unwrap();
+
+        let (status, accessories) = bounded(client.get_accessories()).await.unwrap();
+        assert_eq!(status, 200);
+
+        // Colour Lightbulb: On, Brightness, Hue, Saturation and ColorTemperature.
+        let (bulb_aid, on_iid) = find_char_iid(&accessories, "bulb", hap_uuid::ON).unwrap();
+        let (_, bright_iid) = find_char_iid(&accessories, "bulb", hap_uuid::BRIGHTNESS).unwrap();
+        let (_, hue_iid) = find_char_iid(&accessories, "bulb", hap_uuid::HUE).unwrap();
+        let (_, sat_iid) = find_char_iid(&accessories, "bulb", hap_uuid::SATURATION).unwrap();
+        let (_, ct_iid) =
+            find_char_iid(&accessories, "bulb", hap_uuid::COLOR_TEMPERATURE).unwrap();
+
+        let (put_status, put_body) = bounded(client.put_characteristics(&json!({
+            "characteristics": [
+                { "aid": bulb_aid, "iid": on_iid, "value": true },
+                { "aid": bulb_aid, "iid": bright_iid, "value": 75 },
+                { "aid": bulb_aid, "iid": hue_iid, "value": 120.0 },
+                { "aid": bulb_aid, "iid": sat_iid, "value": 55.0 },
+                { "aid": bulb_aid, "iid": ct_iid, "value": 300 }
+            ]
+        })))
+        .await
+        .unwrap();
+        assert_eq!(put_status, 204, "colour bulb write failed: {put_body:?}");
+        assert_eq!(owner.requests_received.load(Ordering::SeqCst), 5);
+
+        let (get_status, chars) = bounded(client.get_characteristics(&format!(
+            "{bulb_aid}.{on_iid},{bulb_aid}.{bright_iid},{bulb_aid}.{hue_iid},{bulb_aid}.{sat_iid},{bulb_aid}.{ct_iid}"
+        )))
+        .await
+        .unwrap();
+        assert_eq!(get_status, 200);
+        let values: Vec<Value> = chars["characteristics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["value"].clone())
+            .collect();
+        assert_eq!(
+            values,
+            vec![
+                json!(true),
+                json!(75),
+                json!(120.0),
+                json!(55.0),
+                json!(300)
+            ]
+        );
+
+        // Window Covering target position.
+        let (blind_aid, target_pos_iid) =
+            find_char_iid(&accessories, "blind", hap_uuid::TARGET_POSITION).unwrap();
+        let (put_status, put_body) = bounded(client.put_characteristics(&json!({
+            "characteristics": [
+                { "aid": blind_aid, "iid": target_pos_iid, "value": 60 }
+            ]
+        })))
+        .await
+        .unwrap();
+        assert_eq!(put_status, 204, "blind write failed: {put_body:?}");
+        let (_, chars) = bounded(client.get_characteristics(&format!(
+            "{blind_aid}.{target_pos_iid}"
+        )))
+        .await
+        .unwrap();
+        assert_eq!(chars["characteristics"][0]["value"], json!(60));
+
+        // Fan Active + RotationSpeed.
+        let (fan_aid, active_iid) = find_char_iid(&accessories, "fan", hap_uuid::ACTIVE).unwrap();
+        let (_, speed_iid) =
+            find_char_iid(&accessories, "fan", hap_uuid::ROTATION_SPEED).unwrap();
+        let (put_status, put_body) = bounded(client.put_characteristics(&json!({
+            "characteristics": [
+                { "aid": fan_aid, "iid": active_iid, "value": 1 },
+                { "aid": fan_aid, "iid": speed_iid, "value": 40.0 }
+            ]
+        })))
+        .await
+        .unwrap();
+        assert_eq!(put_status, 204, "fan write failed: {put_body:?}");
+        let (_, chars) = bounded(
+            client.get_characteristics(&format!("{fan_aid}.{active_iid},{fan_aid}.{speed_iid}")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(chars["characteristics"][0]["value"], json!(1));
+        assert_eq!(chars["characteristics"][1]["value"], json!(40.0));
+
+        // Outlet On.
+        let (outlet_aid, outlet_on_iid) =
+            find_char_iid(&accessories, "outlet", hap_uuid::ON).unwrap();
+        let (put_status, put_body) = bounded(client.put_characteristics(&json!({
+            "characteristics": [
+                { "aid": outlet_aid, "iid": outlet_on_iid, "value": true }
+            ]
+        })))
+        .await
+        .unwrap();
+        assert_eq!(put_status, 204, "outlet write failed: {put_body:?}");
+        let (_, chars) = bounded(client.get_characteristics(&format!(
+            "{outlet_aid}.{outlet_on_iid}"
+        )))
+        .await
+        .unwrap();
+        assert_eq!(chars["characteristics"][0]["value"], json!(true));
+
+        // Security System target state.
+        let (alarm_aid, alarm_target_iid) = find_char_iid(
+            &accessories,
+            "alarm",
+            hap_uuid::TARGET_SECURITY_SYSTEM_STATE,
+        )
+        .unwrap();
+        let (put_status, put_body) = bounded(client.put_characteristics(&json!({
+            "characteristics": [
+                { "aid": alarm_aid, "iid": alarm_target_iid, "value": 1 }
+            ]
+        })))
+        .await
+        .unwrap();
+        assert_eq!(put_status, 204, "security system write failed: {put_body:?}");
+        let (_, chars) = bounded(client.get_characteristics(&format!(
+            "{alarm_aid}.{alarm_target_iid}"
+        )))
+        .await
+        .unwrap();
+        assert_eq!(chars["characteristics"][0]["value"], json!(1));
+
+        // Every write became a Totem Request the owner answered with a state Response.
+        assert_eq!(
+            owner.last_response("/rooms/living/bulb"),
+            Some(json!({ "mireds": 300 })),
+            "the owner must have answered the ColorTemperature request"
+        );
+        assert_eq!(
+            owner.last_response("/rooms/entry/alarm"),
+            Some(json!({ "target_state": "armed_away" }))
+        );
+
+        supervisor.shutdown_all();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn critical_garage_door_write_is_refused_until_the_thing_is_pinned() {
+    watchdog(async {
+        let bus = EventBus::new("homekit-test-bus-garage");
+        // `cover.request@1` is SafetyClass::Critical, so a command submitted through the
+        // bridge's non-pinned `/rooms/**` grant downgrades to `Ask` on a newly mounted Thing.
+        register_all_schemas(&bus, true);
+        let supervisor = Supervisor::new(Arc::clone(&bus));
+
+        let setup_code = "975-31-864";
+        let store = Arc::new(InMemoryPairingStore::new("02:6A:00:00:00:01", setup_code).unwrap());
+        let advertiser = Arc::new(InMemoryAdvertiser::new());
+        // The bridge starts FIRST so its Request grant predates the garage Thing mount.
+        let addr = start_bridge(&supervisor, store, advertiser).await;
+
+        let owner = Arc::new(HomeThingsAdapter::new(
+            vec![ThingSpec::new(
+                "/rooms/garage/door",
+                &["cover@1"],
+                &["cover.request@1"],
+            )],
+            false,
+        ));
+        supervisor
+            .start_root_adapter(Arc::clone(&owner) as Arc<dyn Adapter>)
+            .expect("start garage owner adapter");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let mut client = bounded(HapControllerClient::connect(
+            addr,
+            ControllerIdentity::generate(b"ios-garage"),
+        ))
+        .await
+        .unwrap();
+        bounded(client.pair_setup(setup_code)).await.unwrap();
+        bounded(client.pair_verify()).await.unwrap();
+
+        let (status, accessories) = bounded(client.get_accessories()).await.unwrap();
+        assert_eq!(status, 200);
+        let (aid, target_iid) =
+            find_char_iid(&accessories, "door", hap_uuid::TARGET_DOOR_STATE).unwrap();
+        let (_, current_iid) =
+            find_char_iid(&accessories, "door", hap_uuid::CURRENT_DOOR_STATE).unwrap();
+
+        // 1. Unpinned: the Critical command is refused before it ever reaches the owner.
+        let (put_status, put_body) = bounded(client.put_characteristics(&json!({
+            "characteristics": [{ "aid": aid, "iid": target_iid, "value": 0 }]
+        })))
+        .await
+        .unwrap();
+        assert_eq!(put_status, 207);
+        assert_eq!(
+            put_body.expect("207 body")["characteristics"][0]["status"],
+            json!(HapStatus::InsufficientPrivileges.as_i32())
+        );
+        assert_eq!(
+            owner.requests_received.load(Ordering::SeqCst),
+            0,
+            "an unpinned Critical write must never reach the owning adapter"
+        );
+        let (_, chars) = bounded(client.get_characteristics(&format!("{aid}.{current_iid}")))
+            .await
+            .unwrap();
+        assert_eq!(
+            chars["characteristics"][0]["value"],
+            json!(4),
+            "a refused write must not fabricate a door state"
+        );
+
+        // 2. Pin the Thing for the bridge and its owner, then the same write succeeds.
+        let homekit_principal = PrincipalId::new("/adapters/homekit").unwrap();
+        pin_thing(
+            &bus,
+            owner.thing_id("/rooms/garage/door"),
+            &[homekit_principal, owner.principal()],
+        );
+
+        let (put_status, put_body) = bounded(client.put_characteristics(&json!({
+            "characteristics": [{ "aid": aid, "iid": target_iid, "value": 0 }]
+        })))
+        .await
+        .unwrap();
+        assert_eq!(put_status, 204, "pinned garage write failed: {put_body:?}");
+        assert_eq!(owner.requests_received.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            owner.last_response("/rooms/garage/door"),
+            Some(json!({ "target_state": "open" }))
+        );
+
+        let (_, chars) =
+            bounded(client.get_characteristics(&format!("{aid}.{target_iid},{aid}.{current_iid}")))
+                .await
+                .unwrap();
+        assert_eq!(chars["characteristics"][0]["value"], json!(0));
+        assert_eq!(
+            chars["characteristics"][1]["value"],
+            json!(4),
+            "the bridge must never fabricate a confirmed door state before the owner reports one"
+        );
+
+        // 3. Only the owner's own Fact moves CurrentDoorState.
+        let (sub_status, _) = bounded(client.put_characteristics(&json!({
+            "characteristics": [{ "aid": aid, "iid": current_iid, "ev": true }]
+        })))
+        .await
+        .unwrap();
+        assert_eq!(sub_status, 204);
+
+        owner.emit_fact("/rooms/garage/door", "cover@1", json!({ "state": "open" }));
+        let event = bounded(client.recv_event())
+            .await
+            .expect("decode garage door EVENT/1.0");
+        assert_eq!(event["characteristics"][0]["aid"], json!(aid));
+        assert_eq!(event["characteristics"][0]["iid"], json!(current_iid));
+        assert_eq!(event["characteristics"][0]["value"], json!(0));
+
+        let (_, chars) = bounded(client.get_characteristics(&format!("{aid}.{current_iid}")))
+            .await
+            .unwrap();
+        assert_eq!(chars["characteristics"][0]["value"], json!(0));
+
+        supervisor.shutdown_all();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn owner_error_response_fails_the_hap_write_and_broadcasts_nothing() {
+    watchdog(async {
+        let bus = EventBus::new("homekit-test-bus-owner-error");
+        register_all_schemas(&bus, false);
+        let supervisor = Supervisor::new(Arc::clone(&bus));
+
+        let owner = Arc::new(HomeThingsAdapter::new(
+            vec![ThingSpec::new(
+                "/rooms/living/lamp",
+                &["switch@1"],
+                &["switch.request@1"],
+            )],
+            true,
+        ));
+        supervisor
+            .start_root_adapter(Arc::clone(&owner) as Arc<dyn Adapter>)
+            .expect("start error-answering owner adapter");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let setup_code = "808-19-202";
+        let store = Arc::new(InMemoryPairingStore::new("02:E0:00:00:00:01", setup_code).unwrap());
+        let advertiser = Arc::new(InMemoryAdvertiser::new());
+        let addr = start_bridge(&supervisor, store, advertiser).await;
+
+        let mut client = bounded(HapControllerClient::connect(
+            addr,
+            ControllerIdentity::generate(b"ios-owner-error"),
+        ))
+        .await
+        .unwrap();
+        bounded(client.pair_setup(setup_code)).await.unwrap();
+        bounded(client.pair_verify()).await.unwrap();
+
+        let (status, accessories) = bounded(client.get_accessories()).await.unwrap();
+        assert_eq!(status, 200);
+        let (aid, on_iid) = find_char_iid(&accessories, "lamp", hap_uuid::ON).unwrap();
+
+        // Subscribe first, so any EVENT/1.0 the bridge might wrongly broadcast is observable.
+        let (sub_status, _) = bounded(client.put_characteristics(&json!({
+            "characteristics": [{ "aid": aid, "iid": on_iid, "ev": true }]
+        })))
+        .await
+        .unwrap();
+        assert_eq!(sub_status, 204);
+
+        let (put_status, put_body) = bounded(client.put_characteristics(&json!({
+            "characteristics": [{ "aid": aid, "iid": on_iid, "value": true }]
+        })))
+        .await
+        .unwrap();
+        assert_eq!(
+            put_status, 207,
+            "an adapter.error@1 Response must not be reported as a successful HAP write"
+        );
+        assert_eq!(
+            put_body.expect("207 body")["characteristics"][0]["status"],
+            json!(HapStatus::ServiceCommunicationFailure.as_i32())
+        );
+        assert_eq!(owner.requests_received.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            owner.last_response("/rooms/living/lamp"),
+            Some(json!({ "ok": false, "code": "hardware_failure" }))
+        );
+
+        // Nothing changed.
+        let (get_status, chars) = bounded(client.get_characteristics(&format!("{aid}.{on_iid}")))
+            .await
+            .unwrap();
+        assert_eq!(get_status, 200);
+        assert_eq!(chars["characteristics"][0]["value"], json!(false));
+
+        // And no EVENT/1.0 was broadcast.
+        match tokio::time::timeout(Duration::from_millis(300), client.recv_event()).await {
+            Err(_) => {}
+            Ok(other) => {
+                panic!("an adapter.error@1 Response must broadcast no EVENT/1.0, got {other:?}")
+            }
+        }
+
+        supervisor.shutdown_all();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn four_concurrent_paired_controllers_stay_isolated_and_a_slow_fifth_does_not_delay_them() {
+    watchdog(async {
+        let bus = EventBus::new("homekit-test-bus-concurrency");
+        register_all_schemas(&bus, false);
+        let supervisor = Supervisor::new(Arc::clone(&bus));
+
+        let specs = vec![
+            ThingSpec::new("/rooms/ctl/lamp-a", &["switch@1"], &["switch.request@1"]),
+            ThingSpec::new("/rooms/ctl/lamp-b", &["switch@1"], &["switch.request@1"]),
+            ThingSpec::new("/rooms/ctl/lamp-c", &["switch@1"], &["switch.request@1"]),
+            ThingSpec::new("/rooms/ctl/lamp-d", &["switch@1"], &["switch.request@1"]),
+            ThingSpec::new("/rooms/ctl/shared", &["switch@1"], &["switch.request@1"]),
+            ThingSpec::new("/rooms/ctl/slow", &["switch@1"], &["switch.request@1"]),
+        ];
+        let owner = Arc::new(HomeThingsAdapter::new(specs, false));
+        supervisor
+            .start_root_adapter(Arc::clone(&owner) as Arc<dyn Adapter>)
+            .expect("start owner adapter");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let setup_code = "112-35-813";
+        let store = Arc::new(InMemoryPairingStore::new("02:C0:00:00:00:01", setup_code).unwrap());
+        let advertiser = Arc::new(InMemoryAdvertiser::new());
+        let addr = start_bridge(&supervisor, store, advertiser).await;
+
+        // One admin pairs, then adds five more independent controller identities.
+        let mut admin = bounded(HapControllerClient::connect(
+            addr,
+            ControllerIdentity::generate(b"ctl-admin"),
+        ))
+        .await
+        .unwrap();
+        bounded(admin.pair_setup(setup_code)).await.unwrap();
+        bounded(admin.pair_verify()).await.unwrap();
+
+        let mut ids = Vec::new();
+        for seed in [
+            b"ctl-one".as_slice(),
+            b"ctl-two".as_slice(),
+            b"ctl-three".as_slice(),
+            b"ctl-four".as_slice(),
+            b"ctl-slow".as_slice(),
+        ] {
+            let mut id = ControllerIdentity::generate(seed);
+            id.accessory_ltpk = admin.identity().accessory_ltpk;
+            bounded(admin.add_pairing(&id.id, &id.ltpk(), PairingPermissions::RegularUser))
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        assert_eq!(ids.len(), 5);
+        let pairings = bounded(admin.list_pairings()).await.unwrap();
+        assert_eq!(pairings.len(), 6, "six distinct controller identities");
+
+        let mut s1 = bounded(RawHapSession::pair_verify(addr, &ids[0])).await;
+        let mut s2 = bounded(RawHapSession::pair_verify(addr, &ids[1])).await;
+        let mut s3 = bounded(RawHapSession::pair_verify(addr, &ids[2])).await;
+        let mut s4 = bounded(RawHapSession::pair_verify(addr, &ids[3])).await;
+
+        // Phase 1: all four read the accessory database at the same time.
+        let (r1, r2, r3, r4) = tokio::join!(
+            s1.get_accessories(),
+            s2.get_accessories(),
+            s3.get_accessories(),
+            s4.get_accessories(),
+        );
+        for (status, body) in [&r1, &r2, &r3, &r4] {
+            assert_eq!(*status, 200);
+            assert_eq!(body["accessories"].as_array().unwrap().len(), 7);
+        }
+
+        let accessories = &r1.1;
+        let (aid_a, iid_a) = find_char_iid(accessories, "lamp-a", hap_uuid::ON).unwrap();
+        let (aid_b, iid_b) = find_char_iid(accessories, "lamp-b", hap_uuid::ON).unwrap();
+        let (aid_c, iid_c) = find_char_iid(accessories, "lamp-c", hap_uuid::ON).unwrap();
+        let (aid_d, iid_d) = find_char_iid(accessories, "lamp-d", hap_uuid::ON).unwrap();
+        let (aid_shared, iid_shared) = find_char_iid(accessories, "shared", hap_uuid::ON).unwrap();
+        let (aid_slow, iid_slow) = find_char_iid(accessories, "slow", hap_uuid::ON).unwrap();
+
+        // Phase 2: all four write to a DIFFERENT Thing at the same time.
+        let write_a = json!({ "characteristics": [{ "aid": aid_a, "iid": iid_a, "value": true }] });
+        let write_b = json!({ "characteristics": [{ "aid": aid_b, "iid": iid_b, "value": true }] });
+        let write_c = json!({ "characteristics": [{ "aid": aid_c, "iid": iid_c, "value": true }] });
+        let write_d = json!({ "characteristics": [{ "aid": aid_d, "iid": iid_d, "value": true }] });
+        let (w1, w2, w3, w4) = tokio::join!(
+            s1.put_characteristics(&write_a),
+            s2.put_characteristics(&write_b),
+            s3.put_characteristics(&write_c),
+            s4.put_characteristics(&write_d),
+        );
+        for (status, body) in [&w1, &w2, &w3, &w4] {
+            assert_eq!(*status, 204, "concurrent write failed: {body:?}");
+        }
+        assert_eq!(
+            owner.last_response("/rooms/ctl/lamp-a"),
+            Some(json!({ "on": true }))
+        );
+        assert_eq!(
+            owner.last_response("/rooms/ctl/lamp-b"),
+            Some(json!({ "on": true }))
+        );
+        assert_eq!(
+            owner.last_response("/rooms/ctl/lamp-c"),
+            Some(json!({ "on": true }))
+        );
+        assert_eq!(
+            owner.last_response("/rooms/ctl/lamp-d"),
+            Some(json!({ "on": true }))
+        );
+
+        // Phase 3: subscriptions. s1/s2 watch `shared` only; s3/s4 also watch `lamp-c`.
+        s1.subscribe(aid_shared, iid_shared).await;
+        s2.subscribe(aid_shared, iid_shared).await;
+        s3.subscribe(aid_shared, iid_shared).await;
+        s3.subscribe(aid_c, iid_c).await;
+        s4.subscribe(aid_shared, iid_shared).await;
+        s4.subscribe(aid_c, iid_c).await;
+
+        // Phase 4: one bus Fact reaches all four controllers at the same time.
+        owner.emit_fact("/rooms/ctl/shared", "switch@1", json!({ "on": true }));
+        let (e1, e2, e3, e4) = tokio::join!(
+            s1.recv_event(),
+            s2.recv_event(),
+            s3.recv_event(),
+            s4.recv_event(),
+        );
+        for event in [&e1, &e2, &e3, &e4] {
+            assert_eq!(event["characteristics"][0]["aid"], json!(aid_shared));
+            assert_eq!(event["characteristics"][0]["iid"], json!(iid_shared));
+            assert_eq!(event["characteristics"][0]["value"], json!(true));
+        }
+
+        // Phase 5: subscription filtering — nobody subscribed to `lamp-b`.
+        owner.emit_fact("/rooms/ctl/lamp-b", "switch@1", json!({ "on": false }));
+        s1.expect_no_event().await;
+        s2.expect_no_event().await;
+        s3.expect_no_event().await;
+        s4.expect_no_event().await;
+
+        // Phase 6: no self-echo — s3 writes `lamp-c`, s4 sees it, s3 must not.
+        let (status, body) = s3
+            .put_characteristics(
+                &json!({ "characteristics": [{ "aid": aid_c, "iid": iid_c, "value": false }] }),
+            )
+            .await;
+        assert_eq!(status, 204, "lamp-c write failed: {body:?}");
+        let echo = s4.recv_event().await;
+        assert_eq!(echo["characteristics"][0]["aid"], json!(aid_c));
+        assert_eq!(echo["characteristics"][0]["iid"], json!(iid_c));
+        assert_eq!(echo["characteristics"][0]["value"], json!(false));
+        s3.expect_no_event().await;
+
+        // Phase 7: a slow fifth controller that never reads must not delay the other four.
+        let mut slow = bounded(RawHapSession::pair_verify(addr, &ids[4])).await;
+        slow.subscribe(aid_slow, iid_slow).await;
+        slow.send_only("GET", "/accessories", None, &[]).await;
+        for index in 0..80u32 {
+            owner.emit_fact(
+                "/rooms/ctl/slow",
+                "switch@1",
+                json!({ "on": index.is_multiple_of(2) }),
+            );
+        }
+        owner.emit_fact("/rooms/ctl/shared", "switch@1", json!({ "on": false }));
+        let (e1, e2, e3, e4) = tokio::join!(
+            s1.recv_event(),
+            s2.recv_event(),
+            s3.recv_event(),
+            s4.recv_event(),
+        );
+        for event in [&e1, &e2, &e3, &e4] {
+            assert_eq!(event["characteristics"][0]["aid"], json!(aid_shared));
+            assert_eq!(event["characteristics"][0]["value"], json!(false));
+        }
+
+        // Phase 8: per-connection frame counters and frame/message isolation.
+        // Give s1 one extra request so the four read counters cannot coincide by accident.
+        assert_eq!(s1.get_accessories().await.0, 200);
+
+        let sessions = [&s1, &s2, &s3, &s4];
+        for (index, session) in sessions.iter().enumerate() {
+            let (read_counter, write_counter) = session.counters();
+            assert_eq!(
+                read_counter, session.frames_read,
+                "session {index}: read frame counter must advance exactly once per decrypted frame"
+            );
+            assert_eq!(
+                write_counter, session.frames_written,
+                "session {index}: write frame counter must advance exactly once per sealed frame"
+            );
+            assert!(
+                session.interleave_violations.is_empty(),
+                "session {index} saw an HTTP response and an EVENT/1.0 frame interleave: {:?}",
+                session.interleave_violations
+            );
+            assert!(
+                session.queued_events.is_empty(),
+                "session {index} has undelivered EVENT/1.0 frames: {:?}",
+                session.queued_events
+            );
+        }
+        let read_counters: Vec<u64> = sessions.iter().map(|s| s.counters().0).collect();
+        assert!(
+            read_counters.windows(2).any(|pair| pair[0] != pair[1]),
+            "per-connection frame counters must advance independently, got {read_counters:?}"
+        );
+
+        supervisor.shutdown_all();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn live_mdns_sf_and_config_number_transitions_through_the_real_bridge() {
+    watchdog(async {
+        let bus = EventBus::new("homekit-test-bus-mdns");
+        register_all_schemas(&bus, false);
+        let supervisor = Supervisor::new(Arc::clone(&bus));
+
+        let setup_code = "333-44-555";
+        let store = Arc::new(InMemoryPairingStore::new("02:3D:00:00:00:01", setup_code).unwrap());
+        let advertiser = Arc::new(InMemoryAdvertiser::new());
+        let addr = start_bridge(&supervisor, store, advertiser.clone()).await;
+
+        // sf=1 at boot (unpaired, discoverable), c#=1.
+        let boot = advertiser.latest().expect("boot advertisement published");
+        assert_eq!(boot.status_flags, 1);
+        assert_eq!(boot.config_number, 1);
+        assert_eq!(boot.port, addr.port());
+        assert_eq!(advertiser.txt_transitions(), vec![(1, 1)]);
+
+        let admin_id = ControllerIdentity::generate(b"mdns-admin");
+        let mut client = bounded(HapControllerClient::connect(addr, admin_id.clone()))
+            .await
+            .unwrap();
+        bounded(client.pair_setup(setup_code)).await.unwrap();
+        bounded(client.pair_verify()).await.unwrap();
+
+        // sf=0 immediately after the first pairing, and c# must not move.
+        assert_eq!(advertiser.latest().unwrap().status_flags, 0);
+        assert_eq!(advertiser.txt_transitions(), vec![(1, 1), (0, 1)]);
+
+        // No redundant advertisement when nothing changed.
+        let publishes_before = advertiser.publish_count();
+        assert_eq!(bounded(client.get_accessories()).await.unwrap().0, 200);
+        assert_eq!(bounded(client.get_accessories()).await.unwrap().0, 200);
+        assert_eq!(
+            advertiser.publish_count(),
+            publishes_before,
+            "re-reading an unchanged accessory database must not republish the mDNS record"
+        );
+
+        // Adding a bridged accessory bumps c#.
+        let lamp_path = Path::new("/rooms/hall/lamp").unwrap();
+        bus.paths()
+            .register(
+                lamp_path.clone(),
+                vec![schema("switch@1")],
+                vec![schema("switch.request@1")],
+            )
+            .unwrap();
+        assert_eq!(bounded(client.get_accessories()).await.unwrap().0, 200);
+        let after_add = advertiser.latest().unwrap();
+        assert!(after_add.config_number > 1);
+        assert_eq!(after_add.status_flags, 0);
+
+        // Removing it bumps c# again.
+        bus.paths().unmount(&lamp_path).unwrap();
+        assert_eq!(bounded(client.get_accessories()).await.unwrap().0, 200);
+        let after_remove = advertiser.latest().unwrap();
+        assert!(after_remove.config_number > after_add.config_number);
+        assert_eq!(after_remove.status_flags, 0);
+
+        // Removing the last pairing flips sf back to 1.
+        bounded(client.remove_pairing(&admin_id.id)).await.unwrap();
+        assert_eq!(advertiser.latest().unwrap().status_flags, 1);
+        assert_eq!(
+            advertiser.txt_transitions(),
+            vec![(1, 1), (0, 1), (0, 2), (0, 3), (1, 3)],
+            "exact live sf/c# transition sequence"
+        );
+
+        supervisor.shutdown_all();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn request_bounds_answer_hap_status_and_a_zero_length_frame_closes_the_session() {
+    watchdog(async {
+        let bus = EventBus::new("homekit-test-bus-bounds");
+        register_all_schemas(&bus, false);
+        let supervisor = Supervisor::new(Arc::clone(&bus));
+
+        let setup_code = "864-20-975";
+        let store = Arc::new(InMemoryPairingStore::new("02:B0:00:00:00:01", setup_code).unwrap());
+        let advertiser = Arc::new(InMemoryAdvertiser::new());
+        let addr = start_bridge(&supervisor, store, advertiser).await;
+
+        let identity = ControllerIdentity::generate(b"ctl-bounds");
+        let mut pairing_client = bounded(HapControllerClient::connect(addr, identity.clone()))
+            .await
+            .unwrap();
+        bounded(pairing_client.pair_setup(setup_code))
+            .await
+            .unwrap();
+        drop(pairing_client);
+
+        // Reconnect on a fresh socket and pair-verify on a raw session so malformed frames
+        // can be injected.
+        let mut session = bounded(RawHapSession::pair_verify(addr, &identity)).await;
+        assert_eq!(session.get_accessories().await.0, 200);
+
+        let invalid = HapStatus::InvalidValueInRequest.as_i32();
+
+        // 1. Over-long `id` query (> MAX_ID_QUERY_BYTES = 4096).
+        let long_id = "1.1,".repeat(2000);
+        let msg = session
+            .request("GET", &format!("/characteristics?id={long_id}"), None, &[])
+            .await;
+        assert_eq!(msg.status, 400);
+        let body: Value = serde_json::from_slice(&msg.body).expect("400 body JSON");
+        assert_eq!(body["status"], json!(invalid));
+        assert_eq!(
+            session.get_accessories().await.0,
+            200,
+            "an over-long id query must leave the session usable"
+        );
+
+        // 2. Too many ids (> MAX_GET_CHARACTERISTICS_IDS = 256).
+        let many_ids: Vec<String> = (0..300).map(|iid| format!("1.{iid}")).collect();
+        let msg = session
+            .request(
+                "GET",
+                &format!("/characteristics?id={}", many_ids.join(",")),
+                None,
+                &[],
+            )
+            .await;
+        assert_eq!(msg.status, 400);
+        assert_eq!(
+            session.get_accessories().await.0,
+            200,
+            "too many ids must leave the session usable"
+        );
+
+        // 3. Over-sized PUT body (> MAX_CHARACTERISTICS_BODY_BYTES = 32 KiB).
+        let big_body = vec![b'x'; 40 * 1024];
+        let msg = session
+            .request(
+                "PUT",
+                "/characteristics",
+                Some(CONTENT_TYPE_HAP_JSON),
+                &big_body,
+            )
+            .await;
+        assert_eq!(msg.status, 400);
+        assert_eq!(
+            session.get_accessories().await.0,
+            200,
+            "an over-sized body must leave the session usable"
+        );
+
+        // 4. Too many PUT items (> MAX_PUT_CHARACTERISTICS_ITEMS = 256).
+        let items: Vec<Value> = (0..300)
+            .map(|iid| json!({ "aid": 1, "iid": iid, "value": true }))
+            .collect();
+        let (status, _) = session
+            .put_characteristics(&json!({ "characteristics": items }))
+            .await;
+        assert_eq!(status, 400);
+        assert_eq!(
+            session.get_accessories().await.0,
+            200,
+            "too many PUT items must leave the session usable"
+        );
+
+        // 5. A zero-length encrypted frame fails the session closed (HAP R2 Section 6.5.2).
+        let (status, body) = session.get_characteristics("1.3").await;
+        assert_eq!(status, 200, "a valid read must still work: {body}");
+        assert_eq!(body["characteristics"][0]["value"], json!("Totem"));
+
+        session.write_raw(&[0u8, 0u8]).await;
+        session.expect_closed().await;
+
+        supervisor.shutdown_all();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn setup_payload_uri_round_trips_and_matches_the_mdns_setup_hash() {
+    watchdog(async {
+        let bus = EventBus::new("homekit-test-bus-setup");
+        register_all_schemas(&bus, false);
+        let supervisor = Supervisor::new(Arc::clone(&bus));
+
+        let setup_code = "031-45-154";
+        let store = Arc::new(InMemoryPairingStore::new("02:5E:70:00:00:01", setup_code).unwrap());
+        let advertiser = Arc::new(InMemoryAdvertiser::new());
+        let config = HomeKitBridgeConfig {
+            bridge_name: "Totem Setup Bridge".to_string(),
+            setup_id: Some("TOTM".to_string()),
+            ..HomeKitBridgeConfig::default()
+        };
+        let addr =
+            start_bridge_with_config(&supervisor, config, store.clone(), advertiser.clone()).await;
+
+        // The bridge's own device id and setup id, exactly as it advertises them.
+        let identity = store.bridge_identity();
+        let numeric_code = parse_setup_code(&store.setup_code()).expect("store setup code parses");
+        assert_eq!(numeric_code, 3_145_154);
+
+        let payload = SetupPayload::bridge(numeric_code, "TOTM").expect("bridge setup payload");
+        let uri = payload.encode_uri().expect("encode X-HM:// URI");
+        assert_eq!(uri, "X-HM://0023ISYWYTOTM");
+        assert_eq!(uri.len(), 20);
+        assert!(uri.starts_with("X-HM://"));
+
+        let decoded = decode_uri(&uri).expect("decode X-HM:// URI");
+        assert_eq!(decoded, payload, "the setup URI must round-trip");
+        assert_eq!(decoded.encode_uri().expect("re-encode"), uri);
+        assert_eq!(decoded.setup_code, numeric_code);
+        assert_eq!(decoded.setup_id, "TOTM");
+        assert_eq!(
+            format_setup_code(decoded.setup_code).expect("format setup code"),
+            setup_code,
+            "the URI must carry the bridge's real setup code"
+        );
+
+        // The setup hash of (setup id, device id) must equal the advertised mDNS `sh` TXT value.
+        let advertisement = advertiser.latest().expect("boot advertisement published");
+        assert_eq!(advertisement.device_id, identity.pairing_id);
+        let txt = advertisement.txt_records();
+        assert_eq!(
+            txt.get("id").map(String::as_str),
+            Some(identity.pairing_id.as_str())
+        );
+        assert_eq!(txt.get("ci").map(String::as_str), Some("2"));
+        assert_eq!(
+            txt.get("sh").map(String::as_str),
+            Some(setup_hash("TOTM", &identity.pairing_id).as_str()),
+            "mDNS sh must equal SHA-512(setup_id || device_id)[..4] in Base64"
+        );
+
+        // End to end: the setup code carried by the URI really pairs this bridge.
+        let mut client = bounded(HapControllerClient::connect(
+            addr,
+            ControllerIdentity::generate(b"ios-setup"),
+        ))
+        .await
+        .unwrap();
+        bounded(client.pair_setup(setup_code)).await.unwrap();
+        bounded(client.pair_verify()).await.unwrap();
+        assert_eq!(bounded(client.get_accessories()).await.unwrap().0, 200);
+
+        supervisor.shutdown_all();
+    })
+    .await;
 }

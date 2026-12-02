@@ -44,26 +44,24 @@ pub const MAX_UPDATES_PER_EVENT: usize = 512;
 /// Maximum characters kept in a generated Totem path segment.
 pub const MAX_SLUG_CHARS: usize = 48;
 
-/// HAP `Outlet` service (HAP R2 Chapter 8).
-const SERVICE_OUTLET: &str = "47";
-/// HAP `OccupancySensor` service.
-const SERVICE_OCCUPANCY_SENSOR: &str = "86";
-/// HAP `GarageDoorOpener` service.
-const SERVICE_GARAGE_DOOR_OPENER: &str = "40";
-/// HAP `WindowCovering` service.
-const SERVICE_WINDOW_COVERING: &str = "8C";
+// HAP service and characteristic short UUIDs are *not* duplicated here: this
+// projector reads every one of them from [`hap_uuid`], the single audited table in
+// `totem-adapter-homekit`. Two historical mistakes are worth naming, because both
+// were live in this file:
+// - `GarageDoorOpener` is `41` (HAP R2 Section 8.9). `40` is the *legacy* `Fan`
+//   service and must never be projected as a physical barrier.
+// - `TargetPosition` is `7C` (HAP R2 Section 9.34). `6B` is not `TargetPosition`
+//   and must never be written.
 
-/// HAP `OccupancyDetected` characteristic (0 = not occupied, 1 = occupied).
-const CHAR_OCCUPANCY_DETECTED: &str = "71";
-/// HAP `CurrentDoorState` characteristic (0 open, 1 closed, 2 opening, 3 closing,
-/// 4 stopped).
-const CHAR_CURRENT_DOOR_STATE: &str = "E";
-/// HAP `TargetDoorState` characteristic (0 open, 1 closed).
-const CHAR_TARGET_DOOR_STATE: &str = "32";
-/// HAP `CurrentPosition` characteristic (0..=100).
-const CHAR_CURRENT_POSITION: &str = "6D";
-/// HAP `TargetPosition` characteristic (0..=100).
-const CHAR_TARGET_POSITION: &str = "6B";
+/// Lowest HAP `ColorTemperature` value this projector reads or writes (mireds).
+///
+/// HAP R2 pins `ColorTemperature` to `minValue 140` / `maxValue 500`; values outside
+/// that range are clamped so a hostile or buggy accessory can never push a Fact
+/// outside the range every Totem consumer expects.
+pub const MIN_COLOR_TEMPERATURE_MIREDS: u64 = 140;
+
+/// Highest HAP `ColorTemperature` value this projector reads or writes (mireds).
+pub const MAX_COLOR_TEMPERATURE_MIREDS: u64 = 500;
 
 /// Errors returned while projecting a HAP accessory database.
 #[derive(Debug, Error)]
@@ -97,6 +95,36 @@ pub fn contact() -> SchemaName {
 /// Canonical schema name for `lock@1`.
 pub fn lock() -> SchemaName {
     schema_name("lock@1")
+}
+
+/// Canonical schema name for `motion@1`.
+pub fn motion() -> SchemaName {
+    schema_name("motion@1")
+}
+
+/// Canonical schema name for `color@1`.
+pub fn color() -> SchemaName {
+    schema_name("color@1")
+}
+
+/// Canonical schema name for `fan@1`.
+pub fn fan() -> SchemaName {
+    schema_name("fan@1")
+}
+
+/// Canonical schema name for `outlet@1`.
+pub fn outlet() -> SchemaName {
+    schema_name("outlet@1")
+}
+
+/// Canonical schema name for `battery@1`.
+pub fn battery() -> SchemaName {
+    schema_name("battery@1")
+}
+
+/// Canonical schema name for `blind@1`.
+pub fn blind() -> SchemaName {
+    schema_name("blind@1")
 }
 
 /// Descriptor for `contact@1` (retained, `SafetyClass::Standard`).
@@ -138,14 +166,149 @@ pub fn lock_schema() -> Schema {
     .with_description("Normalized lock mechanism state and control (SafetyClass::Critical)")
 }
 
+/// Descriptor for `motion@1` (retained, `SafetyClass::Standard`).
+///
+/// Projected from the HAP `MotionSensor` service (`85`) / `MotionDetected` (`22`).
+/// `motion@1` and `occupancy@1` are deliberately distinct: a motion detector reports
+/// movement, an occupancy sensor reports presence.
+pub fn motion_schema() -> Schema {
+    Schema::new(
+        motion(),
+        json!({
+            "type": "object",
+            "required": ["detected"],
+            "properties": {
+                "detected": { "type": "boolean" }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Normalized motion detection reading")
+}
+
+/// Descriptor for `color@1` (retained, `SafetyClass::Standard`).
+///
+/// Projected from the HAP `Lightbulb` service (`43`) `Hue` (`13`, arcdegrees
+/// 0..=360) and `Saturation` (`2F`, percentage 0..=100) characteristics.
+pub fn color_schema() -> Schema {
+    Schema::new(
+        color(),
+        json!({
+            "type": "object",
+            "properties": {
+                "hue": { "type": "number", "minimum": 0.0, "maximum": 360.0 },
+                "saturation": { "type": "number", "minimum": 0.0, "maximum": 100.0 }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Normalized hue/saturation colour state and control")
+}
+
+/// Descriptor for `fan@1` (retained, `SafetyClass::Standard`).
+///
+/// Projected from the HAP `Fan` service (`B7`): `Active` (`B0`) -> `on`,
+/// `RotationSpeed` (`29`, percentage 0..=100) -> `speed`.
+pub fn fan_schema() -> Schema {
+    Schema::new(
+        fan(),
+        json!({
+            "type": "object",
+            "properties": {
+                "on": { "type": "boolean" },
+                "speed": { "type": "number", "minimum": 0.0, "maximum": 100.0 }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Normalized fan on/off and rotation speed state and control")
+}
+
+/// Descriptor for `outlet@1` (retained, `SafetyClass::Standard`).
+///
+/// Projected from the HAP `Outlet` service (`47`): `On` (`25`) -> `on`,
+/// `OutletInUse` (`26`) -> `in_use`. Only `on` is writable; `in_use` is read-only.
+pub fn outlet_schema() -> Schema {
+    Schema::new(
+        outlet(),
+        json!({
+            "type": "object",
+            "properties": {
+                "on": { "type": "boolean" },
+                "in_use": { "type": "boolean" }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Normalized outlet power state and load detection")
+}
+
+/// Descriptor for `battery@1` (retained, `SafetyClass::Standard`, **read-only**).
+///
+/// Projected from the HAP `BatteryService` (`96`): `BatteryLevel` (`68`) -> `level`,
+/// `ChargingState` (`8F`) -> `charging`, `StatusLowBattery` (`79`) -> `low`. No
+/// characteristic of `BatteryService` is writable, so this schema is emitted but never
+/// accepted as a Request.
+pub fn battery_schema() -> Schema {
+    Schema::new(
+        battery(),
+        json!({
+            "type": "object",
+            "properties": {
+                "level": { "type": "integer", "minimum": 0, "maximum": 100 },
+                "charging": { "type": "boolean" },
+                "low": { "type": "boolean" }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Normalized battery level, charging and low-battery state")
+}
+
+/// Descriptor for `blind@1` (retained, `SafetyClass::Standard`).
+///
+/// Projected from the HAP `WindowCovering` service (`8C`): `CurrentPosition` (`6D`)
+/// -> `position`, `TargetPosition` (`7C`) -> `target_position`, `PositionState` (`72`)
+/// -> `state`. A window covering is **not** a physical security barrier, so it is kept
+/// out of the [`SafetyClass::Critical`] `cover@1` schema used for garage doors.
+pub fn blind_schema() -> Schema {
+    Schema::new(
+        blind(),
+        json!({
+            "type": "object",
+            "properties": {
+                "position": { "type": "integer", "minimum": 0, "maximum": 100 },
+                "target_position": { "type": "integer", "minimum": 0, "maximum": 100 },
+                "state": { "type": "string" }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Normalized window covering position and travel state")
+}
+
 /// Schemas this projector can accept as Totem Requests (writable HAP characteristics).
+///
+/// `battery@1` and `occupancy@1` are deliberately absent: every characteristic of the
+/// HAP `BatteryService` and `OccupancySensor` services is read-only.
 pub fn writable_schemas() -> Vec<SchemaName> {
     vec![
         schemas::switch(),
         schemas::brightness(),
+        color(),
+        schemas::color_temp(),
         lock(),
         schemas::cover(),
         schemas::thermostat(),
+        fan(),
+        outlet(),
+        blind(),
     ]
 }
 
@@ -154,37 +317,31 @@ pub fn emitted_schemas() -> Vec<SchemaName> {
     vec![
         schemas::switch(),
         schemas::brightness(),
+        color(),
+        schemas::color_temp(),
         schemas::temperature(),
         schemas::humidity(),
+        motion(),
         schemas::occupancy(),
         contact(),
         lock(),
         schemas::cover(),
         schemas::thermostat(),
+        fan(),
+        outlet(),
+        battery(),
+        blind(),
     ]
 }
 
 /// Normalizes a HAP UUID string to short canonical uppercase hex without leading zeros.
 ///
-/// Accepts `"43"`, `"f"`, `"00000043-0000-1000-8000-0026BB765291"` and rejects
-/// anything else (including over-long or non-hex identifiers).
+/// Delegates to [`hap_uuid::normalize_uuid`] so the Controller and the Bridge share a
+/// single HAP UUID parser. Accepts `"43"`, `"f"`, `"00000043-0000-1000-8000-0026BB765291"`
+/// and the dash-less full form, and rejects anything else (including over-long,
+/// non-hex, all-zero or non-Apple-suffix identifiers).
 pub fn normalize_hap_uuid(raw: &str) -> Option<String> {
-    let upper = raw.trim().to_ascii_uppercase();
-    let short = if upper.len() == 36 && upper.ends_with("-0000-1000-8000-0026BB765291") {
-        upper[..8].to_string()
-    } else if !upper.is_empty() && upper.len() <= 8 {
-        upper
-    } else {
-        return None;
-    };
-    if !short.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    let trimmed = short.trim_start_matches('0');
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(trimmed.to_string())
+    hap_uuid::normalize_uuid(raw)
 }
 
 /// One normalized Totem Thing projected from a HAP accessory.
@@ -220,19 +377,61 @@ pub struct FactUpdate {
 /// Role a HAP characteristic plays inside a projected Totem schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FieldRole {
+    /// HAP `On` (`25`) -> `switch@1` `on`.
     SwitchOn,
+    /// HAP `Brightness` (`8`) -> `brightness@1` `level`.
     Brightness,
+    /// HAP `Hue` (`13`) -> `color@1` `hue`.
+    Hue,
+    /// HAP `Saturation` (`2F`) -> `color@1` `saturation`.
+    Saturation,
+    /// HAP `ColorTemperature` (`CE`) -> `color_temp@1` `mireds` / `kelvin`.
+    ColorTemperature,
+    /// HAP `CurrentTemperature` (`11`) -> `temperature@1` `celsius`.
     Celsius,
+    /// HAP `CurrentRelativeHumidity` (`10`) -> `humidity@1` `percent`.
     Percent,
+    /// HAP `MotionDetected` (`22`) -> `motion@1` `detected`.
     Motion,
+    /// HAP `OccupancyDetected` (`71`) -> `occupancy@1` `occupied`.
     Occupancy,
+    /// HAP `ContactSensorState` (`6A`) -> `contact@1` `contact` / `open`.
     ContactState,
+    /// HAP `LockCurrentState` (`1D`) -> `lock@1` `locked` / `state`.
     LockCurrent,
+    /// HAP `LockTargetState` (`1E`) -> `lock@1` target (diagnostics only).
     LockTarget,
-    CoverPosition,
+    /// HAP `CurrentDoorState` (`E`) -> `cover@1` `state` / `position`.
     CoverDoorState,
+    /// HAP `TargetDoorState` (`32`) -> `cover@1` `target_state`.
+    CoverDoorTarget,
+    /// HAP `ObstructionDetected` (`24`) -> `cover@1` `obstructed`.
+    CoverObstruction,
+    /// HAP `CurrentPosition` (`6D`) -> `blind@1` `position`.
+    BlindCurrent,
+    /// HAP `TargetPosition` (`7C`) -> `blind@1` `target_position`.
+    BlindTarget,
+    /// HAP `PositionState` (`72`) -> `blind@1` `state`.
+    BlindState,
+    /// HAP `Active` (`B0`) -> `fan@1` `on`.
+    FanActive,
+    /// HAP `RotationSpeed` (`29`) -> `fan@1` `speed`.
+    FanSpeed,
+    /// HAP `On` (`25`) on an `Outlet` service -> `outlet@1` `on`.
+    OutletOn,
+    /// HAP `OutletInUse` (`26`) -> `outlet@1` `in_use`.
+    OutletInUse,
+    /// HAP `BatteryLevel` (`68`) -> `battery@1` `level`.
+    BatteryLevel,
+    /// HAP `ChargingState` (`8F`) -> `battery@1` `charging`.
+    BatteryCharging,
+    /// HAP `StatusLowBattery` (`79`) -> `battery@1` `low`.
+    BatteryLow,
+    /// HAP `CurrentHeatingCoolingState` (`F`) -> `thermostat@1` `mode`.
     ThermoCurrentMode,
+    /// HAP `TargetHeatingCoolingState` (`33`) -> `thermostat@1` target mode.
     ThermoTargetMode,
+    /// HAP `TargetTemperature` (`35`) -> `thermostat@1` `target_celsius`.
     ThermoTargetTemp,
 }
 
@@ -243,12 +442,25 @@ pub enum WriteEncoder {
     SwitchOn,
     /// `brightness@1` `{ level }` (0.0..=1.0) -> HAP `Brightness` integer 0..=100.
     Brightness,
+    /// `color@1` `{ hue }` -> HAP `Hue` float arcdegrees 0..=360.
+    ColorHue,
+    /// `color@1` `{ saturation }` -> HAP `Saturation` float percentage 0..=100.
+    ColorSaturation,
+    /// `color_temp@1` `{ mireds }` or `{ kelvin }` -> HAP `ColorTemperature` mireds.
+    ColorTemperature,
     /// `lock@1` `{ locked }` -> HAP `TargetLockState` (1 locked / 0 unlocked).
     LockTarget,
-    /// `cover@1` `{ position }` -> HAP `TargetPosition` 0..=100.
-    CoverPosition,
-    /// `cover@1` `{ position }` -> HAP `TargetDoorState` (0 open / 1 closed).
+    /// `cover@1` `{ target_state }` / `{ position }` -> HAP `TargetDoorState`
+    /// (0 open / 1 closed).
     CoverDoorTarget,
+    /// `blind@1` `{ position }` (0..=100) -> HAP `TargetPosition` 0..=100.
+    BlindPosition,
+    /// `fan@1` `{ on }` -> HAP `Active` (1 active / 0 inactive).
+    FanActive,
+    /// `fan@1` `{ speed }` (0..=100) -> HAP `RotationSpeed` percentage.
+    FanSpeed,
+    /// `outlet@1` `{ on }` -> HAP `On` boolean.
+    OutletOn,
     /// `thermostat@1` `{ mode }` -> HAP `TargetHeatingCoolingState`.
     ThermoMode,
     /// `thermostat@1` `{ target_celsius }` -> HAP `TargetTemperature`.
@@ -263,23 +475,43 @@ impl WriteEncoder {
                 let on = payload.get("on").and_then(Value::as_bool)?;
                 Some(Value::Bool(on))
             }
+            Self::OutletOn => {
+                let on = payload.get("on").and_then(Value::as_bool)?;
+                Some(Value::Bool(on))
+            }
             Self::Brightness => {
                 let level = payload.get("level").and_then(as_number)?;
                 let clamped = level.clamp(0.0, 1.0);
                 Some(json!((clamped * 100.0).round() as u64))
             }
+            Self::ColorHue => {
+                let hue = payload.get("hue").and_then(as_number)?;
+                Some(json!(hue.clamp(0.0, 360.0)))
+            }
+            Self::ColorSaturation => {
+                let saturation = payload.get("saturation").and_then(as_number)?;
+                Some(json!(saturation.clamp(0.0, 100.0)))
+            }
+            Self::ColorTemperature => Some(json!(color_temperature_mireds(payload)?)),
             Self::LockTarget => {
                 let locked = lock_target_state(payload)?;
                 Some(json!(u64::from(locked)))
             }
-            Self::CoverPosition => {
-                let position = payload.get("position").and_then(as_number)?;
-                Some(json!((position.clamp(0.0, 1.0) * 100.0).round() as u64))
-            }
             Self::CoverDoorTarget => {
-                let position = payload.get("position").and_then(as_number)?.clamp(0.0, 1.0);
                 // HAP TargetDoorState: 0 = open, 1 = closed.
-                Some(json!(if position >= 0.5 { 0 } else { 1 }))
+                Some(json!(u64::from(cover_target_closed(payload)?)))
+            }
+            Self::BlindPosition => {
+                let position = payload.get("position").and_then(as_number)?;
+                Some(json!(position.clamp(0.0, 100.0).round() as u64))
+            }
+            Self::FanActive => {
+                let on = payload.get("on").and_then(Value::as_bool)?;
+                Some(json!(u64::from(on)))
+            }
+            Self::FanSpeed => {
+                let speed = payload.get("speed").and_then(as_number)?;
+                Some(json!(speed.clamp(0.0, 100.0)))
             }
             Self::ThermoMode => {
                 let mode = payload.get("mode").and_then(Value::as_str)?;
@@ -299,17 +531,54 @@ impl WriteEncoder {
                 let on = payload.get("on").and_then(Value::as_bool)?;
                 Some(json!({ "on": on }))
             }
+            Self::OutletOn => {
+                let on = payload.get("on").and_then(Value::as_bool)?;
+                Some(json!({ "on": on }))
+            }
             Self::Brightness => {
                 let level = payload.get("level").and_then(as_number)?.clamp(0.0, 1.0);
                 Some(json!({ "level": level }))
+            }
+            Self::ColorHue => {
+                let hue = payload.get("hue").and_then(as_number)?.clamp(0.0, 360.0);
+                Some(json!({ "hue": hue }))
+            }
+            Self::ColorSaturation => {
+                let saturation = payload
+                    .get("saturation")
+                    .and_then(as_number)?
+                    .clamp(0.0, 100.0);
+                Some(json!({ "saturation": saturation }))
+            }
+            Self::ColorTemperature => {
+                let mireds = color_temperature_mireds(payload)?;
+                Some(json!({ "mireds": mireds, "kelvin": mireds_to_kelvin(mireds) }))
             }
             Self::LockTarget => {
                 let locked = lock_target_state(payload)?;
                 Some(json!({ "locked": locked, "state": u64::from(locked) }))
             }
-            Self::CoverPosition | Self::CoverDoorTarget => {
-                let position = payload.get("position").and_then(as_number)?.clamp(0.0, 1.0);
+            Self::CoverDoorTarget => {
+                let closed = cover_target_closed(payload)?;
+                Some(json!({
+                    "target_state": if closed { "closed" } else { "open" },
+                }))
+            }
+            Self::BlindPosition => {
+                let position = payload
+                    .get("position")
+                    .and_then(as_number)?
+                    .clamp(0.0, 100.0)
+                    .round() as u64;
                 Some(json!({ "position": position }))
+            }
+            Self::FanActive => {
+                let on = payload.get("on").and_then(Value::as_bool)?;
+                Some(json!({ "on": on }))
+            }
+            Self::FanSpeed => {
+                let speed = payload.get("speed").and_then(as_number)?.clamp(0.0, 100.0);
+                Some(json!({ "speed": speed }))
             }
             Self::ThermoMode => {
                 let mode = payload.get("mode").and_then(Value::as_str)?;
@@ -332,6 +601,19 @@ pub struct WriteOp {
     /// one `(Thing path, schema)` key carries the same `service_iid`.
     pub service_iid: u64,
     pub encoder: WriteEncoder,
+}
+
+/// One planned `PUT /characteristics` body for a single `(Thing path, schema)`.
+#[derive(Debug, Clone)]
+pub struct WritePlan {
+    /// Ready-to-send HAP `PUT /characteristics` body.
+    pub body: Value,
+    /// Normalized Totem payload actually applied by this write.
+    pub normalized: Value,
+    /// `true` when every characteristic planned for this `(path, schema)` was
+    /// encoded; `false` when at least one optional field was absent from the
+    /// Request payload and its characteristic was therefore skipped.
+    pub complete: bool,
 }
 
 #[derive(Debug)]
@@ -453,12 +735,32 @@ impl Projection {
     /// `target_celsius`); a payload no encoder can satisfy returns `None`. Every
     /// write op under one `(path, schema)` belongs to a single HAP service, so the
     /// produced body can never address two doors, locks or switches at once.
+    ///
+    /// Use [`Projection::write_plan`] when the caller also needs to know whether the
+    /// write was *complete* (no characteristic skipped), which decides whether the
+    /// applied payload may safely be echoed as a retained Fact.
     pub fn write_body(
         &self,
         path: &Path,
         schema: &SchemaName,
         payload: &Value,
     ) -> Option<(Value, Value)> {
+        self.write_plan(path, schema, payload)
+            .map(|plan| (plan.body, plan.normalized))
+    }
+
+    /// Plans the HAP `PUT /characteristics` body for a Totem Request payload.
+    ///
+    /// Returns `None` when no characteristic of this `(path, schema)` can be encoded
+    /// from `payload`. `complete` is `false` when at least one planned characteristic
+    /// was skipped because its optional field was absent, so a partially applied
+    /// payload must never replace the retained Fact with a partial one.
+    pub fn write_plan(
+        &self,
+        path: &Path,
+        schema: &SchemaName,
+        payload: &Value,
+    ) -> Option<WritePlan> {
         let ops = self
             .writes
             .get(&(path.as_str().to_string(), schema.clone()))?;
@@ -468,8 +770,10 @@ impl Projection {
 
         let mut characteristics = Vec::with_capacity(ops.len());
         let mut normalized = Map::new();
+        let mut complete = true;
         for op in ops {
             let Some(value) = op.encoder.encode(payload) else {
+                complete = false;
                 continue;
             };
             if let Some(Value::Object(part)) = op.encoder.normalize(payload) {
@@ -482,10 +786,11 @@ impl Projection {
         if characteristics.is_empty() {
             return None;
         }
-        Some((
-            json!({ "characteristics": characteristics }),
-            Value::Object(normalized),
-        ))
+        Some(WritePlan {
+            body: json!({ "characteristics": characteristics }),
+            normalized: Value::Object(normalized),
+            complete,
+        })
     }
 
     fn compose(
@@ -504,16 +809,39 @@ impl Projection {
                 let hap = as_number(get(FieldRole::Brightness)?)?;
                 json!({ "level": (hap / 100.0).clamp(0.0, 1.0) })
             }
+            "color" => {
+                let mut object = Map::new();
+                if let Some(hue) = get(FieldRole::Hue).and_then(as_number) {
+                    object.insert("hue".to_string(), json!(hue.clamp(0.0, 360.0)));
+                }
+                if let Some(saturation) = get(FieldRole::Saturation).and_then(as_number) {
+                    object.insert(
+                        "saturation".to_string(),
+                        json!(saturation.clamp(0.0, 100.0)),
+                    );
+                }
+                if object.is_empty() {
+                    return None;
+                }
+                Value::Object(object)
+            }
+            "color_temp" => {
+                // HAP `ColorTemperature` is uint16 mireds (140..=500); Totem
+                // `color_temp@1` carries both mireds and the derived Kelvin value.
+                let mireds = get(FieldRole::ColorTemperature)?
+                    .as_u64()?
+                    .clamp(MIN_COLOR_TEMPERATURE_MIREDS, MAX_COLOR_TEMPERATURE_MIREDS);
+                json!({ "mireds": mireds, "kelvin": mireds_to_kelvin(mireds) })
+            }
             "temperature" => json!({ "celsius": as_number(get(FieldRole::Celsius)?)? }),
             "humidity" => {
                 let percent = as_number(get(FieldRole::Percent)?)?.clamp(0.0, 100.0);
                 json!({ "percent": percent })
             }
+            "motion" => json!({ "detected": get(FieldRole::Motion)?.as_bool()? }),
             "occupancy" => {
-                let occupied = match get(FieldRole::Occupancy) {
-                    Some(value) => value.as_u64()? != 0,
-                    None => get(FieldRole::Motion)?.as_bool()?,
-                };
+                // HAP `OccupancyDetected`: 0 = not occupied, 1 = occupied.
+                let occupied = get(FieldRole::Occupancy)?.as_u64()? != 0;
                 json!({ "occupied": occupied })
             }
             "contact" => {
@@ -527,27 +855,92 @@ impl Projection {
                 json!({ "locked": state == 1, "state": state })
             }
             "cover" => {
-                if let Some(position) = get(FieldRole::CoverPosition) {
-                    let normalized = (as_number(position)? / 100.0).clamp(0.0, 1.0);
-                    json!({
-                        "position": normalized,
-                        "state": if normalized > 0.0 { "open" } else { "closed" },
-                    })
-                } else {
-                    // Garage doors only expose `CurrentDoorState`. Every HAP value
-                    // 0..=4 maps to a distinct Totem state so a transitional push
-                    // never leaves a stale "closed" Fact behind.
-                    let door = get(FieldRole::CoverDoorState)?.as_u64()?;
-                    let label = door_state_label(door)?;
-                    let position = match door {
-                        0 => 1.0,
-                        1 => 0.0,
-                        // Opening/closing/stopped: the true travel position is
-                        // unknown, so report mid-position like other Totem adapters.
-                        _ => 0.5,
-                    };
-                    json!({ "position": position, "state": label })
+                // Garage doors expose `CurrentDoorState` only. Every HAP value 0..=4
+                // maps to a distinct Totem state so a transitional push never leaves a
+                // stale "closed" Fact behind.
+                let door = get(FieldRole::CoverDoorState)?.as_u64()?;
+                let label = door_state_label(door)?;
+                let position = match door {
+                    0 => 1.0,
+                    1 => 0.0,
+                    // Opening/closing/stopped: the true travel position is unknown, so
+                    // report mid-position like other Totem adapters.
+                    _ => 0.5,
+                };
+                let mut object = Map::new();
+                object.insert("position".to_string(), json!(position));
+                object.insert("state".to_string(), json!(label));
+                if let Some(obstructed) = get(FieldRole::CoverObstruction).and_then(Value::as_bool)
+                {
+                    object.insert("obstructed".to_string(), json!(obstructed));
                 }
+                if let Some(target) = get(FieldRole::CoverDoorTarget).and_then(Value::as_u64) {
+                    if let Some(label) = door_target_label(target) {
+                        object.insert("target_state".to_string(), json!(label));
+                    }
+                }
+                Value::Object(object)
+            }
+            "blind" => {
+                // HAP `CurrentPosition` / `TargetPosition` are uint8 percentages.
+                let position = get(FieldRole::BlindCurrent)?.as_u64()?.min(100);
+                let mut object = Map::new();
+                object.insert("position".to_string(), json!(position));
+                if let Some(target) = get(FieldRole::BlindTarget).and_then(Value::as_u64) {
+                    object.insert("target_position".to_string(), json!(target.min(100)));
+                }
+                object.insert(
+                    "state".to_string(),
+                    json!(blind_state_label(
+                        get(FieldRole::BlindState).and_then(Value::as_u64)
+                    )),
+                );
+                Value::Object(object)
+            }
+            "fan" => {
+                let mut object = Map::new();
+                if let Some(active) = get(FieldRole::FanActive).and_then(Value::as_u64) {
+                    // HAP `Active`: 0 = inactive, 1 = active.
+                    object.insert("on".to_string(), json!(active != 0));
+                }
+                if let Some(speed) = get(FieldRole::FanSpeed).and_then(as_number) {
+                    object.insert("speed".to_string(), json!(speed.clamp(0.0, 100.0)));
+                }
+                if object.is_empty() {
+                    return None;
+                }
+                Value::Object(object)
+            }
+            "outlet" => {
+                let mut object = Map::new();
+                if let Some(on) = get(FieldRole::OutletOn).and_then(Value::as_bool) {
+                    object.insert("on".to_string(), json!(on));
+                }
+                if let Some(in_use) = get(FieldRole::OutletInUse).and_then(Value::as_bool) {
+                    object.insert("in_use".to_string(), json!(in_use));
+                }
+                if object.is_empty() {
+                    return None;
+                }
+                Value::Object(object)
+            }
+            "battery" => {
+                let mut object = Map::new();
+                if let Some(level) = get(FieldRole::BatteryLevel).and_then(Value::as_u64) {
+                    object.insert("level".to_string(), json!(level.min(100)));
+                }
+                if let Some(state) = get(FieldRole::BatteryCharging).and_then(Value::as_u64) {
+                    // HAP `ChargingState`: 0 not charging, 1 charging, 2 not chargeable.
+                    object.insert("charging".to_string(), json!(state == 1));
+                }
+                if let Some(low) = get(FieldRole::BatteryLow).and_then(Value::as_u64) {
+                    // HAP `StatusLowBattery`: 0 normal, 1 low.
+                    object.insert("low".to_string(), json!(low == 1));
+                }
+                if object.is_empty() {
+                    return None;
+                }
+                Value::Object(object)
             }
             "thermostat" => {
                 let mut object = Map::new();
@@ -633,6 +1026,11 @@ impl<'a> ProjectionBuilder<'a> {
         }
 
         let mut parsed = Vec::with_capacity(services.len());
+        // HAP instance identifiers (`iid`) are unique within one accessory. A repeated
+        // `iid` is malformed, and accepting it would let two different characteristics
+        // share one `(aid, iid)` key — cross-contaminating the role/value tables. The
+        // first occurrence wins and later duplicates are ignored.
+        let mut seen_iids: BTreeSet<u64> = BTreeSet::new();
         for service in services {
             let service_type = service
                 .get("type")
@@ -654,6 +1052,9 @@ impl<'a> ProjectionBuilder<'a> {
                     iid: service_iid,
                 });
             }
+            if !seen_iids.insert(service_iid) {
+                continue;
+            }
 
             let mut chars: BTreeMap<String, CharRef> = BTreeMap::new();
             for characteristic in raw_chars {
@@ -664,6 +1065,9 @@ impl<'a> ProjectionBuilder<'a> {
                         .and_then(Value::as_str)
                         .and_then(normalize_hap_uuid),
                 ) else {
+                    continue;
+                };
+                if !seen_iids.insert(iid) {
                     continue;
                 };
                 let ev = characteristic
@@ -855,6 +1259,26 @@ fn plan_service(
                 FieldRole::Brightness,
                 chars.get(hap_uuid::BRIGHTNESS),
             );
+            // A colour lightbulb adds `Hue` / `Saturation` and/or `ColorTemperature`
+            // to the very same HAP service, so all four Totem schemas share it.
+            add_field(
+                &mut groups,
+                color(),
+                FieldRole::Hue,
+                chars.get(hap_uuid::HUE),
+            );
+            add_field(
+                &mut groups,
+                color(),
+                FieldRole::Saturation,
+                chars.get(hap_uuid::SATURATION),
+            );
+            add_field(
+                &mut groups,
+                schemas::color_temp(),
+                FieldRole::ColorTemperature,
+                chars.get(hap_uuid::COLOR_TEMPERATURE),
+            );
             add_write(
                 &mut write_ops,
                 schemas::switch(),
@@ -871,8 +1295,32 @@ fn plan_service(
                 chars.get(hap_uuid::BRIGHTNESS),
                 WriteEncoder::Brightness,
             );
+            add_write(
+                &mut write_ops,
+                color(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid::HUE),
+                WriteEncoder::ColorHue,
+            );
+            add_write(
+                &mut write_ops,
+                color(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid::SATURATION),
+                WriteEncoder::ColorSaturation,
+            );
+            add_write(
+                &mut write_ops,
+                schemas::color_temp(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid::COLOR_TEMPERATURE),
+                WriteEncoder::ColorTemperature,
+            );
         }
-        hap_uuid::SWITCH | SERVICE_OUTLET => {
+        hap_uuid::SWITCH => {
             add_field(
                 &mut groups,
                 schemas::switch(),
@@ -886,6 +1334,82 @@ fn plan_service(
                 service_iid,
                 chars.get(hap_uuid::ON),
                 WriteEncoder::SwitchOn,
+            );
+        }
+        hap_uuid::OUTLET => {
+            // HAP `Outlet` (47) carries `On` + `OutletInUse`, so it projects onto
+            // `outlet@1` rather than the plain `switch@1` of a `Switch` (49).
+            add_field(
+                &mut groups,
+                outlet(),
+                FieldRole::OutletOn,
+                chars.get(hap_uuid::ON),
+            );
+            add_field(
+                &mut groups,
+                outlet(),
+                FieldRole::OutletInUse,
+                chars.get(hap_uuid::OUTLET_IN_USE),
+            );
+            add_write(
+                &mut write_ops,
+                outlet(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid::ON),
+                WriteEncoder::OutletOn,
+            );
+        }
+        hap_uuid::FAN => {
+            add_field(
+                &mut groups,
+                fan(),
+                FieldRole::FanActive,
+                chars.get(hap_uuid::ACTIVE),
+            );
+            add_field(
+                &mut groups,
+                fan(),
+                FieldRole::FanSpeed,
+                chars.get(hap_uuid::ROTATION_SPEED),
+            );
+            add_write(
+                &mut write_ops,
+                fan(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid::ACTIVE),
+                WriteEncoder::FanActive,
+            );
+            add_write(
+                &mut write_ops,
+                fan(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid::ROTATION_SPEED),
+                WriteEncoder::FanSpeed,
+            );
+        }
+        // Every `BatteryService` characteristic is read-only: `battery@1` is emitted
+        // and never accepted as a Request.
+        hap_uuid::BATTERY_SERVICE => {
+            add_field(
+                &mut groups,
+                battery(),
+                FieldRole::BatteryLevel,
+                chars.get(hap_uuid::BATTERY_LEVEL),
+            );
+            add_field(
+                &mut groups,
+                battery(),
+                FieldRole::BatteryCharging,
+                chars.get(hap_uuid::CHARGING_STATE),
+            );
+            add_field(
+                &mut groups,
+                battery(),
+                FieldRole::BatteryLow,
+                chars.get(hap_uuid::STATUS_LOW_BATTERY),
             );
         }
         hap_uuid::TEMPERATURE_SENSOR => add_field(
@@ -902,15 +1426,16 @@ fn plan_service(
         ),
         hap_uuid::MOTION_SENSOR => add_field(
             &mut groups,
-            schemas::occupancy(),
+            motion(),
             FieldRole::Motion,
             chars.get(hap_uuid::MOTION_DETECTED),
         ),
-        SERVICE_OCCUPANCY_SENSOR => add_field(
+        // `OccupancySensor` (86) is read-only, exactly like `BatteryService`.
+        hap_uuid::OCCUPANCY_SENSOR => add_field(
             &mut groups,
             schemas::occupancy(),
             FieldRole::Occupancy,
-            chars.get(CHAR_OCCUPANCY_DETECTED),
+            chars.get(hap_uuid::OCCUPANCY_DETECTED),
         ),
         hap_uuid::CONTACT_SENSOR => add_field(
             &mut groups,
@@ -940,36 +1465,60 @@ fn plan_service(
                 WriteEncoder::LockTarget,
             );
         }
-        SERVICE_GARAGE_DOOR_OPENER => {
+        hap_uuid::GARAGE_DOOR_OPENER => {
             add_field(
                 &mut groups,
                 schemas::cover(),
                 FieldRole::CoverDoorState,
-                chars.get(CHAR_CURRENT_DOOR_STATE),
+                chars.get(hap_uuid::CURRENT_DOOR_STATE),
             );
-            add_write(
-                &mut write_ops,
-                schemas::cover(),
-                aid,
-                service_iid,
-                chars.get(CHAR_TARGET_DOOR_STATE),
-                WriteEncoder::CoverDoorTarget,
-            );
-        }
-        SERVICE_WINDOW_COVERING => {
             add_field(
                 &mut groups,
                 schemas::cover(),
-                FieldRole::CoverPosition,
-                chars.get(CHAR_CURRENT_POSITION),
+                FieldRole::CoverDoorTarget,
+                chars.get(hap_uuid::TARGET_DOOR_STATE),
+            );
+            add_field(
+                &mut groups,
+                schemas::cover(),
+                FieldRole::CoverObstruction,
+                chars.get(hap_uuid::OBSTRUCTION_DETECTED),
             );
             add_write(
                 &mut write_ops,
                 schemas::cover(),
                 aid,
                 service_iid,
-                chars.get(CHAR_TARGET_POSITION),
-                WriteEncoder::CoverPosition,
+                chars.get(hap_uuid::TARGET_DOOR_STATE),
+                WriteEncoder::CoverDoorTarget,
+            );
+        }
+        hap_uuid::WINDOW_COVERING => {
+            add_field(
+                &mut groups,
+                blind(),
+                FieldRole::BlindCurrent,
+                chars.get(hap_uuid::CURRENT_POSITION),
+            );
+            add_field(
+                &mut groups,
+                blind(),
+                FieldRole::BlindTarget,
+                chars.get(hap_uuid::TARGET_POSITION),
+            );
+            add_field(
+                &mut groups,
+                blind(),
+                FieldRole::BlindState,
+                chars.get(hap_uuid::POSITION_STATE),
+            );
+            add_write(
+                &mut write_ops,
+                blind(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid::TARGET_POSITION),
+                WriteEncoder::BlindPosition,
             );
         }
         hap_uuid::THERMOSTAT => {
@@ -1063,17 +1612,32 @@ fn add_write(
 /// Normalizes a raw HAP characteristic value into the representation `role` expects.
 fn normalize_value(role: FieldRole, raw: &Value) -> Option<Value> {
     match role {
-        FieldRole::SwitchOn | FieldRole::Motion => raw.as_bool().map(Value::Bool),
+        FieldRole::SwitchOn
+        | FieldRole::Motion
+        | FieldRole::OutletOn
+        | FieldRole::OutletInUse
+        | FieldRole::CoverObstruction => as_bool(raw).map(Value::Bool),
         FieldRole::Brightness
+        | FieldRole::Hue
+        | FieldRole::Saturation
         | FieldRole::Celsius
         | FieldRole::Percent
+        | FieldRole::FanSpeed
         | FieldRole::ThermoTargetTemp => as_number(raw).map(|n| json!(n)),
-        FieldRole::Occupancy
+        FieldRole::ColorTemperature
+        | FieldRole::Occupancy
         | FieldRole::ContactState
         | FieldRole::LockCurrent
         | FieldRole::LockTarget
-        | FieldRole::CoverPosition
         | FieldRole::CoverDoorState
+        | FieldRole::CoverDoorTarget
+        | FieldRole::BlindCurrent
+        | FieldRole::BlindTarget
+        | FieldRole::BlindState
+        | FieldRole::FanActive
+        | FieldRole::BatteryLevel
+        | FieldRole::BatteryCharging
+        | FieldRole::BatteryLow
         | FieldRole::ThermoCurrentMode
         | FieldRole::ThermoTargetMode => as_u64(raw).map(|n| json!(n)),
     }
@@ -1092,6 +1656,65 @@ fn as_u64(value: &Value) -> Option<u64> {
         Some(float.round() as u64)
     } else {
         None
+    }
+}
+
+/// Reads a HAP boolean characteristic.
+///
+/// HAP declares `On`, `MotionDetected`, `OutletInUse` and `ObstructionDetected` as
+/// `bool` (HAP R2 Table 6-5), but accessories are known to encode them as `0`/`1`,
+/// so a numeric value is accepted and normalized to a JSON boolean.
+fn as_bool(value: &Value) -> Option<bool> {
+    match value {
+        Value::Bool(flag) => Some(*flag),
+        other => as_u64(other).map(|n| n != 0),
+    }
+}
+
+/// Converts HAP `ColorTemperature` mireds into Kelvin (`K = 1_000_000 / mireds`).
+fn mireds_to_kelvin(mireds: u64) -> u64 {
+    if mireds == 0 {
+        return 0;
+    }
+    (1_000_000.0 / mireds as f64).round() as u64
+}
+
+/// Resolves the HAP `ColorTemperature` value (mireds) for a `color_temp@1` payload.
+///
+/// An explicit `mireds` wins over `kelvin` because mireds is the HAP-native unit; the
+/// result is clamped to the HAP range [`MIN_COLOR_TEMPERATURE_MIREDS`]..=
+/// [`MAX_COLOR_TEMPERATURE_MIREDS`] so an out-of-range Request can never be written.
+fn color_temperature_mireds(payload: &Value) -> Option<u64> {
+    let mireds = match payload.get("mireds").and_then(as_u64) {
+        Some(mireds) => mireds,
+        None => {
+            let kelvin = payload.get("kelvin").and_then(as_number)?;
+            if !kelvin.is_finite() || kelvin <= 0.0 {
+                return None;
+            }
+            (1_000_000.0 / kelvin).round() as u64
+        }
+    };
+    Some(mireds.clamp(MIN_COLOR_TEMPERATURE_MIREDS, MAX_COLOR_TEMPERATURE_MIREDS))
+}
+
+/// Resolves the HAP `TargetDoorState` (`0` open / `1` closed) from a `cover@1` payload.
+///
+/// An explicit `target_state` of `"open"` / `"closed"` wins; otherwise the normalized
+/// `position` (`0.0` fully closed .. `1.0` fully open) decides. Anything else is
+/// rejected rather than guessed, because a wrong guess moves a physical barrier.
+fn cover_target_closed(payload: &Value) -> Option<bool> {
+    match payload.get("target_state") {
+        Some(Value::String(state)) => match state.as_str() {
+            "open" => Some(false),
+            "closed" => Some(true),
+            _ => None,
+        },
+        Some(_) => None,
+        None => {
+            let position = payload.get("position").and_then(as_number)?.clamp(0.0, 1.0);
+            Some(position < 0.5)
+        }
     }
 }
 
@@ -1143,6 +1766,27 @@ fn door_state_label(code: u64) -> Option<&'static str> {
         3 => Some("closing"),
         4 => Some("stopped"),
         _ => None,
+    }
+}
+
+/// Maps HAP `TargetDoorState` (`0` open / `1` closed) to the `cover@1` label.
+fn door_target_label(code: u64) -> Option<&'static str> {
+    match code {
+        0 => Some("open"),
+        1 => Some("closed"),
+        _ => None,
+    }
+}
+
+/// Maps HAP `PositionState` to the `blind@1` travel state.
+///
+/// HAP R2 defines `0` = decreasing, `1` = increasing, `2` = stopped; a missing or
+/// unknown value is reported as `"stopped"`, never as motion.
+fn blind_state_label(code: Option<u64>) -> &'static str {
+    match code {
+        Some(0) => "closing",
+        Some(1) => "opening",
+        _ => "stopped",
     }
 }
 
@@ -1203,6 +1847,67 @@ mod tests {
         );
         assert_eq!(normalize_hap_uuid("6A").as_deref(), Some("6A"));
         assert_eq!(normalize_hap_uuid("not-a-uuid"), None);
+        // A full UUID with a non-Apple suffix is not a HAP UUID.
+        assert_eq!(
+            normalize_hap_uuid("00000043-0000-1000-8000-0026BB765292"),
+            None
+        );
+        assert_eq!(normalize_hap_uuid("0"), None);
+        assert_eq!(normalize_hap_uuid(""), None);
+    }
+
+    #[test]
+    fn hap_type_constants_match_the_contract_table() {
+        // The two constants that were wrong in this file, plus every UUID this
+        // projector relies on (HAP R2 Chapters 8 and 9).
+        assert_eq!(hap_uuid::GARAGE_DOOR_OPENER, "41");
+        assert_eq!(hap_uuid::TARGET_POSITION, "7C");
+        for (actual, expected) in [
+            (hap_uuid::LIGHTBULB, "43"),
+            (hap_uuid::SWITCH, "49"),
+            (hap_uuid::OUTLET, "47"),
+            (hap_uuid::FAN, "B7"),
+            (hap_uuid::BATTERY_SERVICE, "96"),
+            (hap_uuid::OCCUPANCY_SENSOR, "86"),
+            (hap_uuid::MOTION_SENSOR, "85"),
+            (hap_uuid::CONTACT_SENSOR, "80"),
+            (hap_uuid::LOCK_MECHANISM, "45"),
+            (hap_uuid::THERMOSTAT, "4A"),
+            (hap_uuid::TEMPERATURE_SENSOR, "8A"),
+            (hap_uuid::HUMIDITY_SENSOR, "82"),
+            (hap_uuid::WINDOW_COVERING, "8C"),
+            (hap_uuid::ON, "25"),
+            (hap_uuid::BRIGHTNESS, "8"),
+            (hap_uuid::HUE, "13"),
+            (hap_uuid::SATURATION, "2F"),
+            (hap_uuid::COLOR_TEMPERATURE, "CE"),
+            (hap_uuid::CURRENT_TEMPERATURE, "11"),
+            (hap_uuid::CURRENT_RELATIVE_HUMIDITY, "10"),
+            (hap_uuid::MOTION_DETECTED, "22"),
+            (hap_uuid::OCCUPANCY_DETECTED, "71"),
+            (hap_uuid::CONTACT_SENSOR_STATE, "6A"),
+            (hap_uuid::LOCK_CURRENT_STATE, "1D"),
+            (hap_uuid::LOCK_TARGET_STATE, "1E"),
+            (hap_uuid::CURRENT_DOOR_STATE, "E"),
+            (hap_uuid::TARGET_DOOR_STATE, "32"),
+            (hap_uuid::OBSTRUCTION_DETECTED, "24"),
+            (hap_uuid::CURRENT_POSITION, "6D"),
+            (hap_uuid::POSITION_STATE, "72"),
+            (hap_uuid::ACTIVE, "B0"),
+            (hap_uuid::ROTATION_SPEED, "29"),
+            (hap_uuid::OUTLET_IN_USE, "26"),
+            (hap_uuid::BATTERY_LEVEL, "68"),
+            (hap_uuid::CHARGING_STATE, "8F"),
+            (hap_uuid::STATUS_LOW_BATTERY, "79"),
+            (hap_uuid::CURRENT_HEATING_COOLING_STATE, "F"),
+            (hap_uuid::TARGET_HEATING_COOLING_STATE, "33"),
+            (hap_uuid::TARGET_TEMPERATURE, "35"),
+        ] {
+            assert_eq!(actual, expected);
+        }
+        // The legacy Fan service must never be mistaken for a garage door.
+        assert_ne!(hap_uuid::GARAGE_DOOR_OPENER, "40");
+        assert_ne!(hap_uuid::TARGET_POSITION, "6B");
     }
 
     #[test]
@@ -1375,9 +2080,10 @@ mod tests {
                 "services": [
                     { "iid": 1, "type": "3E", "characteristics": [
                         { "iid": 5, "type": "23", "value": "Garage", "perms": ["pr"] }]},
-                    { "iid": 8, "type": "40", "characteristics": [
+                    { "iid": 8, "type": "41", "characteristics": [
                         { "iid": 9, "type": "E", "value": door_state, "perms": ["pr", "ev"] },
-                        { "iid": 10, "type": "32", "value": 1, "perms": ["pr", "pw"] }]}
+                        { "iid": 10, "type": "32", "value": 1, "perms": ["pr", "pw"] },
+                        { "iid": 11, "type": "24", "value": false, "perms": ["pr", "ev"] }]}
                 ]
             }]
         })
@@ -1429,10 +2135,10 @@ mod tests {
                 "services": [
                     { "iid": 1, "type": "3E", "characteristics": [
                         { "iid": 5, "type": "23", "value": "Garage", "perms": ["pr"] }]},
-                    { "iid": 8, "type": "40", "characteristics": [
+                    { "iid": 8, "type": "41", "characteristics": [
                         { "iid": 9, "type": "E", "value": 1, "perms": ["pr", "ev"] },
                         { "iid": 10, "type": "32", "value": 1, "perms": ["pr", "pw"] }]},
-                    { "iid": 11, "type": "40", "characteristics": [
+                    { "iid": 11, "type": "41", "characteristics": [
                         { "iid": 12, "type": "E", "value": 0, "perms": ["pr", "ev"] },
                         { "iid": 13, "type": "32", "value": 0, "perms": ["pr", "pw"] }]},
                     { "iid": 20, "type": "45", "characteristics": [
@@ -1689,5 +2395,594 @@ mod tests {
                 "thermostat@1 {payload} has no valid writable field"
             );
         }
+    }
+
+    /// Builds a single-service accessory named `name` on `aid`.
+    fn accessory(
+        aid: u64,
+        name: &str,
+        service_iid: u64,
+        service_type: &str,
+        chars: Value,
+    ) -> Value {
+        json!({
+            "accessories": [{
+                "aid": aid,
+                "services": [
+                    { "iid": 1, "type": "3E", "characteristics": [
+                        { "iid": 5, "type": "23", "value": name, "perms": ["pr"] }]},
+                    { "iid": service_iid, "type": service_type, "characteristics": chars }
+                ]
+            }]
+        })
+    }
+
+    fn fact<'a>(updates: &'a [FactUpdate], schema: &SchemaName) -> &'a FactUpdate {
+        updates
+            .iter()
+            .find(|update| &update.schema == schema)
+            .unwrap_or_else(|| panic!("missing Fact for {schema}"))
+    }
+
+    #[test]
+    fn legacy_fan_service_uuid_is_never_projected_as_a_garage_door() {
+        // HAP R2 assigns `41` to GarageDoorOpener; `40` is the legacy Fan service.
+        // A hostile or buggy accessory advertising `40` must never become a Critical
+        // `cover@1` Thing.
+        let accessories = accessory(
+            2,
+            "Not A Door",
+            8,
+            "40",
+            json!([
+                { "iid": 9, "type": "E", "value": 1, "perms": ["pr", "ev"] },
+                { "iid": 10, "type": "32", "value": 1, "perms": ["pr", "pw"] }
+            ]),
+        );
+        let projection = Projection::parse(&accessories, &prefix()).expect("projection");
+        assert!(
+            projection.things().is_empty(),
+            "the legacy Fan UUID must never project a cover@1 Thing"
+        );
+        assert!(projection.initial_updates().is_empty());
+    }
+
+    #[test]
+    fn garage_door_projects_obstruction_and_target_state() {
+        let projection =
+            Projection::parse(&garage_door_accessory(1), &prefix()).expect("projection");
+        let updates = projection.initial_updates();
+        let cover = fact(&updates, &schemas::cover());
+        assert_eq!(cover.payload["state"], json!("closed"));
+        assert_eq!(cover.payload["position"], json!(0.0));
+        assert_eq!(cover.payload["obstructed"], json!(false));
+        assert_eq!(cover.payload["target_state"], json!("closed"));
+
+        // An obstruction push must surface as `obstructed: true` on the same Thing.
+        let facts = projection.event_updates(&json!({
+            "characteristics": [{ "aid": 2, "iid": 11, "value": true }]
+        }));
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].payload["obstructed"], json!(true));
+
+        // `target_state` is honoured; a position-only payload keeps working.
+        let path = Path::new("/homekit/garage").expect("path");
+        let (body, normalized) = projection
+            .write_body(&path, &schemas::cover(), &json!({ "target_state": "open" }))
+            .expect("target_state write");
+        assert_eq!(normalized, json!({ "target_state": "open" }));
+        assert_eq!(body["characteristics"][0]["value"], json!(0));
+
+        let (body, _) = projection
+            .write_body(&path, &schemas::cover(), &json!({ "position": 1.0 }))
+            .expect("position write");
+        assert_eq!(body["characteristics"][0]["value"], json!(0));
+
+        // An unknown target must never move a physical barrier.
+        for payload in [
+            json!({ "target_state": "ajar" }),
+            json!({ "target_state": 1 }),
+            json!({}),
+        ] {
+            assert!(
+                projection
+                    .write_body(&path, &schemas::cover(), &payload)
+                    .is_none(),
+                "cover@1 {payload} must never encode a HAP write"
+            );
+        }
+    }
+
+    #[test]
+    fn window_covering_projects_blind_and_writes_target_position_7c() {
+        let accessories = accessory(
+            3,
+            "Patio Blind",
+            8,
+            "8C",
+            json!([
+                { "iid": 9, "type": "6D", "value": 40, "perms": ["pr", "ev"] },
+                { "iid": 10, "type": "7C", "value": 100, "perms": ["pr", "pw", "ev"] },
+                { "iid": 11, "type": "72", "value": 1, "perms": ["pr", "ev"] }
+            ]),
+        );
+        let projection = Projection::parse(&accessories, &prefix()).expect("projection");
+        let updates = projection.initial_updates();
+        let blind_fact = fact(&updates, &blind());
+        assert_eq!(
+            blind_fact.payload,
+            json!({ "position": 40, "target_position": 100, "state": "opening" })
+        );
+        // A window covering is not a Critical physical barrier.
+        assert!(!updates.iter().any(|u| u.schema == schemas::cover()));
+        assert_eq!(projection.things()[0].schemas_accepted, vec![blind()]);
+
+        // HAP `TargetPosition` is `7C`: the write must address iid 10, never `6B`.
+        let (body, normalized) = projection
+            .write_body(
+                &Path::new("/homekit/patio-blind").expect("path"),
+                &blind(),
+                &json!({ "position": 75 }),
+            )
+            .expect("blind write");
+        assert_eq!(normalized, json!({ "position": 75 }));
+        let items = body["characteristics"].as_array().expect("array");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["iid"], json!(10));
+        assert_eq!(items[0]["value"], json!(75));
+
+        // Out-of-range positions are clamped into HAP's uint8 percentage range.
+        let (body, normalized) = projection
+            .write_body(
+                &Path::new("/homekit/patio-blind").expect("path"),
+                &blind(),
+                &json!({ "position": 250 }),
+            )
+            .expect("clamped blind write");
+        assert_eq!(normalized, json!({ "position": 100 }));
+        assert_eq!(body["characteristics"][0]["value"], json!(100));
+
+        for (code, label) in [
+            (0u64, "closing"),
+            (1, "opening"),
+            (2, "stopped"),
+            (9, "stopped"),
+        ] {
+            let facts = projection.event_updates(&json!({
+                "characteristics": [{ "aid": 3, "iid": 11, "value": code }]
+            }));
+            assert_eq!(
+                facts[0].payload["state"],
+                json!(label),
+                "PositionState {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_6b_characteristic_is_never_treated_as_target_position() {
+        // `6B` is not HAP `TargetPosition` (`7C`); a WindowCovering that only exposes
+        // it must stay read-only instead of being written to the wrong iid.
+        let accessories = accessory(
+            3,
+            "Odd Blind",
+            8,
+            "8C",
+            json!([
+                { "iid": 9, "type": "6D", "value": 10, "perms": ["pr", "ev"] },
+                { "iid": 10, "type": "6B", "value": 10, "perms": ["pr", "pw"] }
+            ]),
+        );
+        let projection = Projection::parse(&accessories, &prefix()).expect("projection");
+        assert!(projection.things()[0].schemas_accepted.is_empty());
+        assert!(projection
+            .write_body(
+                &Path::new("/homekit/odd-blind").expect("path"),
+                &blind(),
+                &json!({ "position": 50 })
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn colour_lightbulb_projects_color_and_color_temp() {
+        let accessories = accessory(
+            4,
+            "Kitchen Lamp",
+            8,
+            "43",
+            json!([
+                { "iid": 9, "type": "25", "value": true, "perms": ["pr", "pw", "ev"] },
+                { "iid": 10, "type": "8", "value": 50, "perms": ["pr", "pw", "ev"] },
+                { "iid": 11, "type": "13", "value": 120.0, "perms": ["pr", "pw", "ev"] },
+                { "iid": 12, "type": "2F", "value": 80.0, "perms": ["pr", "pw", "ev"] },
+                { "iid": 13, "type": "CE", "value": 250, "perms": ["pr", "pw", "ev"] }
+            ]),
+        );
+        let projection = Projection::parse(&accessories, &prefix()).expect("projection");
+        let updates = projection.initial_updates();
+        assert_eq!(
+            fact(&updates, &color()).payload,
+            json!({ "hue": 120.0, "saturation": 80.0 })
+        );
+        // 250 mireds -> 4000 K.
+        assert_eq!(
+            fact(&updates, &schemas::color_temp()).payload,
+            json!({ "mireds": 250, "kelvin": 4000 })
+        );
+
+        let path = Path::new("/homekit/kitchen-lamp").expect("path");
+        let plan = projection
+            .write_plan(
+                &path,
+                &color(),
+                &json!({ "hue": 400.0, "saturation": -5.0 }),
+            )
+            .expect("colour write");
+        assert!(plan.complete, "a hue+saturation write is complete");
+        assert_eq!(plan.normalized, json!({ "hue": 360.0, "saturation": 0.0 }));
+        let items = plan.body["characteristics"].as_array().expect("array");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["iid"], json!(11));
+        assert_eq!(items[0]["value"], json!(360.0));
+        assert_eq!(items[1]["iid"], json!(12));
+        assert_eq!(items[1]["value"], json!(0.0));
+
+        // A hue-only write skips `Saturation` and must be reported as incomplete so
+        // the caller never echoes a partial retained Fact.
+        let plan = projection
+            .write_plan(&path, &color(), &json!({ "hue": 10.0 }))
+            .expect("hue-only write");
+        assert!(!plan.complete);
+        assert_eq!(
+            plan.body["characteristics"]
+                .as_array()
+                .expect("array")
+                .len(),
+            1
+        );
+
+        // Kelvin -> mireds, clamped to the HAP 140..=500 range.
+        let (body, normalized) = projection
+            .write_body(&path, &schemas::color_temp(), &json!({ "kelvin": 2000 }))
+            .expect("kelvin write");
+        assert_eq!(body["characteristics"][0]["value"], json!(500));
+        assert_eq!(normalized, json!({ "mireds": 500, "kelvin": 2000 }));
+
+        let (body, _) = projection
+            .write_body(&path, &schemas::color_temp(), &json!({ "mireds": 100 }))
+            .expect("mireds write");
+        assert_eq!(body["characteristics"][0]["value"], json!(140));
+
+        for payload in [json!({}), json!({ "kelvin": 0 }), json!({ "kelvin": -5 })] {
+            assert!(
+                projection
+                    .write_body(&path, &schemas::color_temp(), &payload)
+                    .is_none(),
+                "color_temp@1 {payload} must never encode a HAP write"
+            );
+        }
+    }
+
+    #[test]
+    fn fan_projects_active_and_rotation_speed() {
+        let accessories = accessory(
+            5,
+            "Bedroom Fan",
+            8,
+            "B7",
+            json!([
+                { "iid": 9, "type": "B0", "value": 1, "perms": ["pr", "pw", "ev"] },
+                { "iid": 10, "type": "29", "value": 66.5, "perms": ["pr", "pw", "ev"] }
+            ]),
+        );
+        let projection = Projection::parse(&accessories, &prefix()).expect("projection");
+        let updates = projection.initial_updates();
+        assert_eq!(
+            fact(&updates, &fan()).payload,
+            json!({ "on": true, "speed": 66.5 })
+        );
+
+        let path = Path::new("/homekit/bedroom-fan").expect("path");
+        let plan = projection
+            .write_plan(&path, &fan(), &json!({ "on": false, "speed": 150.0 }))
+            .expect("fan write");
+        assert!(plan.complete);
+        assert_eq!(plan.normalized, json!({ "on": false, "speed": 100.0 }));
+        let items = plan.body["characteristics"].as_array().expect("array");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["iid"], json!(9));
+        assert_eq!(items[0]["value"], json!(0));
+        assert_eq!(items[1]["iid"], json!(10));
+        assert_eq!(items[1]["value"], json!(100.0));
+
+        // `on` alone is a legal but incomplete write: only `Active` is sent.
+        let plan = projection
+            .write_plan(&path, &fan(), &json!({ "on": true }))
+            .expect("fan on-only write");
+        assert!(!plan.complete);
+        let items = plan.body["characteristics"].as_array().expect("array");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["iid"], json!(9));
+
+        assert!(projection
+            .write_body(&path, &fan(), &json!({ "speed": "fast" }))
+            .is_none());
+    }
+
+    #[test]
+    fn outlet_projects_on_and_in_use_and_writes_only_on() {
+        let accessories = accessory(
+            6,
+            "Living Outlet",
+            8,
+            "47",
+            json!([
+                { "iid": 9, "type": "25", "value": false, "perms": ["pr", "pw", "ev"] },
+                { "iid": 10, "type": "26", "value": true, "perms": ["pr", "ev"] }
+            ]),
+        );
+        let projection = Projection::parse(&accessories, &prefix()).expect("projection");
+        let updates = projection.initial_updates();
+        assert_eq!(
+            fact(&updates, &outlet()).payload,
+            json!({ "on": false, "in_use": true })
+        );
+        // An Outlet is not a plain Switch: it never projects `switch@1`.
+        assert!(!updates.iter().any(|u| u.schema == schemas::switch()));
+
+        let (body, normalized) = projection
+            .write_body(
+                &Path::new("/homekit/living-outlet").expect("path"),
+                &outlet(),
+                &json!({ "on": true }),
+            )
+            .expect("outlet write");
+        assert_eq!(normalized, json!({ "on": true }));
+        let items = body["characteristics"].as_array().expect("array");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["iid"], json!(9));
+        assert_eq!(items[0]["value"], json!(true));
+
+        // `in_use` is read-only, so a payload carrying only `in_use` writes nothing.
+        assert!(projection
+            .write_body(
+                &Path::new("/homekit/living-outlet").expect("path"),
+                &outlet(),
+                &json!({ "in_use": true })
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn battery_service_is_emitted_but_never_writable() {
+        let accessories = accessory(
+            7,
+            "Door Sensor",
+            8,
+            "96",
+            json!([
+                { "iid": 9, "type": "68", "value": 82, "perms": ["pr", "ev"] },
+                { "iid": 10, "type": "8F", "value": 1, "perms": ["pr", "ev"] },
+                { "iid": 11, "type": "79", "value": 0, "perms": ["pr", "ev"] }
+            ]),
+        );
+        let projection = Projection::parse(&accessories, &prefix()).expect("projection");
+        let updates = projection.initial_updates();
+        assert_eq!(
+            fact(&updates, &battery()).payload,
+            json!({ "level": 82, "charging": true, "low": false })
+        );
+        assert!(projection.things()[0].schemas_accepted.is_empty());
+        assert!(!writable_schemas().contains(&battery()));
+        assert!(emitted_schemas().contains(&battery()));
+
+        // HAP `ChargingState` 2 (not chargeable) and `StatusLowBattery` 1 (low).
+        let facts = projection.event_updates(&json!({
+            "characteristics": [
+                { "aid": 7, "iid": 10, "value": 2 },
+                { "aid": 7, "iid": 11, "value": 1 },
+                { "aid": 7, "iid": 9, "value": 250 }
+            ]
+        }));
+        assert_eq!(facts.len(), 1);
+        assert_eq!(
+            facts[0].payload,
+            json!({ "level": 100, "charging": false, "low": true })
+        );
+    }
+
+    #[test]
+    fn occupancy_and_motion_sensors_project_distinct_read_only_schemas() {
+        let accessories = json!({
+            "accessories": [{
+                "aid": 8,
+                "services": [
+                    { "iid": 1, "type": "3E", "characteristics": [
+                        { "iid": 5, "type": "23", "value": "Hall", "perms": ["pr"] }]},
+                    { "iid": 8, "type": "86", "characteristics": [
+                        { "iid": 9, "type": "71", "value": 1, "perms": ["pr", "ev"] }]},
+                    { "iid": 11, "type": "85", "characteristics": [
+                        { "iid": 12, "type": "22", "value": true, "perms": ["pr", "ev"] }]}
+                ]
+            }]
+        });
+        let projection = Projection::parse(&accessories, &prefix()).expect("projection");
+        let updates = projection.initial_updates();
+        assert_eq!(
+            fact(&updates, &schemas::occupancy()).payload,
+            json!({ "occupied": true })
+        );
+        assert_eq!(
+            fact(&updates, &motion()).payload,
+            json!({ "detected": true })
+        );
+        for thing in projection.things() {
+            assert!(
+                thing.schemas_accepted.is_empty(),
+                "sensor services must never accept a Request"
+            );
+        }
+        assert!(!writable_schemas().contains(&schemas::occupancy()));
+        assert!(!writable_schemas().contains(&motion()));
+    }
+
+    #[test]
+    fn rejects_a_hostile_accessory_database_at_every_bound() {
+        // Too many services on one accessory.
+        let mut services = vec![json!({ "iid": 1, "type": "3E", "characteristics": [] })];
+        for iid in 2..=(MAX_SERVICES_PER_ACCESSORY as u64 + 2) {
+            services.push(json!({ "iid": iid, "type": "8A", "characteristics": [
+                { "iid": iid + 1000, "type": "11", "value": 20.0, "perms": ["pr", "ev"] }
+            ]}));
+        }
+        let err = Projection::parse(
+            &json!({ "accessories": [{ "aid": 1, "services": services }] }),
+            &prefix(),
+        )
+        .expect_err("oversized service list must be rejected");
+        assert!(matches!(err, ProjectionError::TooManyServices { aid: 1 }));
+
+        // Too many characteristics on one service.
+        let mut characteristics = Vec::new();
+        for iid in 1..=(MAX_CHARACTERISTICS_PER_SERVICE as u64 + 1) {
+            characteristics
+                .push(json!({ "iid": iid, "type": "11", "value": 20.0, "perms": ["pr"] }));
+        }
+        let err = Projection::parse(
+            &json!({ "accessories": [{ "aid": 2, "services": [
+                { "iid": 8, "type": "8A", "characteristics": characteristics }
+            ]}]}),
+            &prefix(),
+        )
+        .expect_err("oversized characteristic list must be rejected");
+        assert!(matches!(
+            err,
+            ProjectionError::TooManyCharacteristics { aid: 2, .. }
+        ));
+
+        // Too many projected bindings: every colour lightbulb service contributes four
+        // Totem schemas, so a few accessories of maximum size cross MAX_BINDINGS.
+        let mut list = Vec::new();
+        for aid in 1..=20u64 {
+            let mut services = Vec::with_capacity(MAX_SERVICES_PER_ACCESSORY);
+            for index in 0..MAX_SERVICES_PER_ACCESSORY as u64 {
+                let base = 100 + index * 10;
+                services.push(json!({
+                    "iid": index + 2,
+                    "type": "43",
+                    "characteristics": [
+                        { "iid": base, "type": "25", "value": true, "perms": ["pr", "pw", "ev"] },
+                        { "iid": base + 1, "type": "8", "value": 50, "perms": ["pr", "pw", "ev"] },
+                        { "iid": base + 2, "type": "13", "value": 10.0, "perms": ["pr", "pw", "ev"] },
+                        { "iid": base + 3, "type": "2F", "value": 10.0, "perms": ["pr", "pw", "ev"] },
+                        { "iid": base + 4, "type": "CE", "value": 250, "perms": ["pr", "pw", "ev"] }
+                    ],
+                }));
+            }
+            list.push(json!({ "aid": aid, "services": services }));
+        }
+        let err = Projection::parse(&json!({ "accessories": list }), &prefix())
+            .expect_err("an unbounded binding table must be rejected");
+        assert!(matches!(err, ProjectionError::TooManyBindings));
+    }
+
+    #[test]
+    fn honours_only_the_bounded_prefix_of_one_event_payload() {
+        let projection = Projection::parse(
+            &accessory(
+                9,
+                "Patio Temp",
+                8,
+                "8A",
+                json!([{ "iid": 9, "type": "11", "value": 20.0, "perms": ["pr", "ev"] }]),
+            ),
+            &prefix(),
+        )
+        .expect("projection");
+
+        // The last update beyond MAX_UPDATES_PER_EVENT must be ignored, so the
+        // retained value stays the last *bounded* one.
+        let mut changes = Vec::with_capacity(MAX_UPDATES_PER_EVENT + 1);
+        for index in 0..MAX_UPDATES_PER_EVENT {
+            changes.push(json!({ "aid": 9, "iid": 9, "value": 20.0 + index as f64 }));
+        }
+        changes.push(json!({ "aid": 9, "iid": 9, "value": -100.0 }));
+        let facts = projection.event_updates(&json!({ "characteristics": changes }));
+        assert_eq!(facts.len(), 1);
+        assert_eq!(
+            facts[0].payload["celsius"],
+            json!(20.0 + (MAX_UPDATES_PER_EVENT - 1) as f64)
+        );
+    }
+
+    #[test]
+    fn boolean_characteristics_accept_numeric_encodings() {
+        let projection = Projection::parse(
+            &accessory(
+                10,
+                "Numeric Outlet",
+                8,
+                "47",
+                json!([
+                    { "iid": 9, "type": "25", "value": 1, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 10, "type": "26", "value": 0, "perms": ["pr", "ev"] }
+                ]),
+            ),
+            &prefix(),
+        )
+        .expect("projection");
+        assert_eq!(
+            fact(&projection.initial_updates(), &outlet()).payload,
+            json!({ "on": true, "in_use": false })
+        );
+    }
+
+    #[test]
+    fn duplicate_instance_identifiers_cannot_cross_contaminate_roles() {
+        // HAP `iid`s are unique within an accessory. A hostile database reusing one
+        // must not let two different characteristics share a single `(aid, iid)` key.
+        let accessories = json!({
+            "accessories": [{
+                "aid": 12,
+                "services": [
+                    { "iid": 1, "type": "3E", "characteristics": [
+                        { "iid": 5, "type": "23", "value": "Confused", "perms": ["pr"] }]},
+                    { "iid": 8, "type": "49", "characteristics": [
+                        { "iid": 9, "type": "25", "value": true, "perms": ["pr", "pw", "ev"] },
+                        // Same iid as `On`, different type: must be ignored.
+                        { "iid": 9, "type": "6A", "value": 1, "perms": ["pr", "ev"] }]}
+                ]
+            }]
+        });
+        let projection = Projection::parse(&accessories, &prefix()).expect("projection");
+        let updates = projection.initial_updates();
+        assert_eq!(updates.len(), 1, "only the first `iid` may project a Fact");
+        assert_eq!(updates[0].payload, json!({ "on": true }));
+    }
+
+    #[test]
+    fn mireds_and_kelvin_round_trip_inside_the_hap_range() {
+        for mireds in [
+            MIN_COLOR_TEMPERATURE_MIREDS,
+            250,
+            MAX_COLOR_TEMPERATURE_MIREDS,
+        ] {
+            let kelvin = mireds_to_kelvin(mireds);
+            assert_eq!(
+                color_temperature_mireds(&json!({ "kelvin": kelvin })),
+                Some(mireds)
+            );
+        }
+        assert_eq!(
+            color_temperature_mireds(&json!({ "mireds": 1 })),
+            Some(MIN_COLOR_TEMPERATURE_MIREDS)
+        );
+        assert_eq!(
+            color_temperature_mireds(&json!({ "mireds": 10_000 })),
+            Some(MAX_COLOR_TEMPERATURE_MIREDS)
+        );
+        assert_eq!(color_temperature_mireds(&json!({ "kelvin": 0 })), None);
+        assert_eq!(color_temperature_mireds(&json!({})), None);
     }
 }

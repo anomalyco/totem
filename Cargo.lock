@@ -1929,6 +1929,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
+
+[[package]]
 name = "quinn"
 version = "0.11.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2521,6 +2527,21 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
+
+[[package]]
+name = "simulated-home"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "getrandom 0.4.3",
+ "parking_lot",
+ "serde_json",
+ "tokio",
+ "totem-adapter-homekit",
+ "totem-core",
+ "totem-server",
+ "tracing",
+]
 
 [[package]]
 name = "slab"
@@ -3166,6 +3187,7 @@ dependencies = [
  "mdns-sd",
  "num-bigint",
  "parking_lot",
+ "qrcode",
  "rand_core 0.6.4",
  "serde",
  "serde_json",

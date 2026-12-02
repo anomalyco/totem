@@ -14,7 +14,34 @@ use thiserror::Error;
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 
 /// Maximum allowed HTTP body size (256 KiB).
+///
+/// # Relationship to the per-session plaintext budget
+///
+/// This is a **parser-level, transport-wide** bound: it applies to any single HTTP message
+/// body parsed by [`try_parse_request`] *or* [`try_parse_client_message`], on either side of a
+/// HAP connection. It is deliberately **not** the accessory-side request budget, and it is not
+/// lowered to the session budget, for two reasons:
+///
+/// 1. On the accessory side it is unreachable beyond `session.rs`'s
+///    [`crate::session::MAX_SESSION_PLAINTEXT_BYTES`] (64 KiB), which caps how much plaintext
+///    may accumulate before one request is complete — both in the plaintext handshake phase and
+///    in an encrypted session. Every HAP request endpoint is additionally bounded by its own
+///    smaller cap in `server.rs` (for example
+///    [`crate::server::MAX_CHARACTERISTICS_BODY_BYTES`], 32 KiB), which `server.rs` asserts at
+///    compile time fits inside the session budget together with [`MAX_HEADER_BYTES`].
+/// 2. The *controller* side derives its response-reassembly cap from this constant
+///    (`MAX_READ_BUF_BYTES` in `totem-adapter-homekit-controller`), and a full 149-accessory
+///    `GET /accessories` response is far larger than any request the bridge accepts. Lowering
+///    this to the accessory request budget would silently truncate legitimate responses.
+///
+/// The session budget itself is a deliberate DoS bound and is never raised to meet this one.
 pub const MAX_BODY_BYTES: usize = 256 * 1024;
+
+// Compile-time relationship between this module's parser bounds and the accessory-side
+// budgets: a full header block must always fit inside one session's plaintext budget, and the
+// accessory-side per-endpoint caps must sit strictly inside this transport-wide body bound.
+const _: () = assert!(MAX_HEADER_BYTES <= crate::session::MAX_SESSION_PLAINTEXT_BYTES);
+const _: () = assert!(crate::server::MAX_CHARACTERISTICS_BODY_BYTES <= MAX_BODY_BYTES);
 
 /// HAP MIME type for pairing TLV8 payloads.
 pub const CONTENT_TYPE_TLV8: &str = "application/pairing+tlv8";

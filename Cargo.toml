@@ -47,6 +47,7 @@ members = [
     "crates/totem-cli",
     "crates/totem-adapter-camera",
     "crates/totem-adapter-voice",
+    "examples/simulated-home",
 ]
 
 [workspace.package]

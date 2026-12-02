@@ -2,24 +2,83 @@
 //! ChaCha20-Poly1305 encrypted HAP sessions.
 //!
 //! Hardened against LAN DoS and stale-session authorization bugs:
-//! - Bounded concurrent TCP connection cap via `tokio::sync::Semaphore`
-//! - Unverified handshake timeout & encrypted session idle timeout
-//! - TTL-bounded global Pair-Setup lease + `spawn_blocking` SRP modpows
-//! - Per-request `PairingStore::get_pairing` authorization re-check on every verified request
+//! - Bounded concurrent TCP connection cap via `tokio::sync::Semaphore`, with a per-peer-IP cap
+//!   and a share of permits reserved for peers that completed Pair-Verify
+//! - Unverified handshake deadline that bounds **every** plaintext step, including response writes
+//!   and the number of pipelined plaintext requests
+//! - TTL-bounded global Pair-Setup lease (short provisional M1 grant, extended only by a valid M3
+//!   proof) + per-peer-IP M1 cooldown + `spawn_blocking` SRP modpows
+//! - Per-request *and* per-`PUT`-item `PairingStore::get_pairing` authorization re-check
 //! - Infallible per-connection `CancellationToken` revocation closing all sessions of a removed controller
 //! - Rate-limited unauthenticated `POST /identify`
+//! - Bounded request shapes (body size, item counts, id-list length) answered with HAP status codes
+//! - Bounded per-connection plaintext accumulation and outbound queue with non-blocking EVENT sends
+//! - Log records never carry raw attacker bytes: only an error kind, a length and a short
+//!   `escape_debug`-escaped prefix, rate-limited per peer
+//!
+//! # Multi-controller concurrency model
+//!
+//! Every accepted TCP connection gets its **own** `handle_connection` task, its **own**
+//! `PairVerifyState` (fresh ephemeral X25519 keys, therefore fresh
+//! `Control-Read/Write-Encryption-Key` pairs), and its **own**
+//! [`HapFrameReader`]/[`HapFrameWriter`] pair. Because HAP R2 Section 6.5.2 derives the
+//! ChaCha20-Poly1305 nonce from a per-direction 64-bit frame counter, and both the key and
+//! the counter are owned by exactly one connection, two controllers can never share or
+//! desynchronise a nonce. Four or more simultaneous encrypted sessions (iPhone + iPad +
+//! HomePod + Apple TV) therefore run fully in parallel.
+//!
+//! ## Why HTTP responses and `EVENT/1.0` frames can never interleave
+//!
+//! On one connection there is exactly **one** owner of the TCP write half and of the
+//! `HapFrameWriter`: the spawned writer task. Nothing else ever touches them —
+//! `stream.into_split()` moves `OwnedWriteHalf` into that task and it is never cloned or
+//! re-borrowed. Both kinds of outbound bytes reach it through the *same* bounded
+//! `mpsc` channel:
+//!
+//! * HTTP responses are enqueued by the reader loop via `out_tx`.
+//! * `EVENT/1.0` frames are enqueued by [`BridgeState::broadcast_characteristic_updates`]
+//!   via the `Sender` clone stored in the subscriber table.
+//!
+//! The writer task pulls one `OutboundCommand` at a time and calls
+//! `HapFrameWriter::write_encrypted`, which seals the whole message into consecutive
+//! AEAD frames and only then writes and flushes it. Since the channel is FIFO and the
+//! task is single, a response is either entirely before or entirely after an event; a
+//! partial HTTP head can never be followed by an `EVENT/1.0` start line. The plaintext
+//! handshake phase writes responses directly to the `TcpStream`, but that phase has no
+//! event traffic and completes before the split.
+//!
+//! ## Slow, stalled or dead controllers
+//!
+//! Cross-controller isolation comes from three rules:
+//!
+//! 1. `broadcast_characteristic_updates` only ever uses `try_send`, so a full outbound
+//!    queue for one controller can never block the bus task or another controller.
+//! 2. Every wait in the **unverified** phase (read, response write, response flush) is bounded:
+//!    each plaintext write/flush by [`DEFAULT_PLAINTEXT_WRITE_TIMEOUT`] and the whole step by the
+//!    handshake deadline, so a peer that never reads cannot pin a connection permit. On a
+//!    **verified** session every write, response enqueue and writer join is bounded by a timeout,
+//!    but an idle *read* deliberately is **not**: an Apple home hub that only listens must never be
+//!    dropped for inbound silence (HAP has no keepalive frame), so dead verified peers are left to
+//!    TCP keepalive and, when the connection cap is actually reached, to
+//!    [`BridgeState::evict_longest_idle_verified`], which evicts the longest-idle verified session.
+//! 3. No `parking_lot` guard is ever held across an `.await`, so one connection cannot
+//!    stall the shared subscriber table or mapper.
 
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::sync::{mpsc, watch, Mutex as AsyncMutex, Semaphore};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use totem_core::{
     AdapterContext, CoreError, CorrelationId, Event, EventKind, GrantTarget, Origin, Path,
@@ -28,30 +87,193 @@ use totem_core::{
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::http::{encode_hap_event, try_parse_request, HapHttpRequest, HapHttpResponse};
-use crate::mapper::{BridgeMapper, BridgeMetadata, HapStatus, ProjectionRegistry, WriteResolution};
+use crate::http::{
+    encode_hap_event, try_parse_request, HapHttpRequest, HapHttpResponse, HttpError,
+};
+use crate::mapper::{
+    BridgeMapper, BridgeMetadata, HapStatus, PendingAidWrite, ProjectionRegistry, WriteResolution,
+};
 use crate::mdns::{Advertiser, HapServiceAdvertisement, HAP_CATEGORY_BRIDGE};
 use crate::pairing::{
     handle_pairings, PairSetupState, PairVerifyState, SessionKeys, VerifiedController,
 };
-use crate::session::{HapFrameReader, HapFrameWriter};
+use crate::session::{
+    HapFrameReader, HapFrameWriter, SessionPlaintextBudget, MAX_SESSION_PLAINTEXT_BYTES,
+};
 use crate::store::PairingStore;
 use crate::tlv8::{TlvErrorCode, TlvList, TlvTag};
+use tokio::sync::OwnedSemaphorePermit;
 
 /// Default maximum concurrent TCP connections accepted by the HAP-IP server.
+///
+/// Must comfortably exceed the number of simultaneous Apple Home controllers a household
+/// runs (iPhone + iPad + HomePod + Apple TV is already 4).
 pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
+
+/// Default maximum number of simultaneous TCP connections accepted from one peer IP address.
+///
+/// Bounds how much of the global connection cap a single LAN host (or a NAT boundary) can
+/// consume, so one hostile host cannot reject every real controller.
+pub const DEFAULT_MAX_CONNECTIONS_PER_PEER: usize = 8;
+
+/// Upper bound on the number of connection permits reserved for peers that completed Pair-Verify.
+///
+/// The actual reservation is `min(MAX_RESERVED_VERIFIED_CONNECTIONS, max_connections / 4)` so a
+/// small `max_connections` keeps its full unauthenticated capacity.
+pub const MAX_RESERVED_VERIFIED_CONNECTIONS: usize = 8;
 
 /// Default maximum time an unverified connection may remain in plaintext/handshake mode.
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Default idle read timeout for verified encrypted HAP sessions.
+/// Default inbound-silence threshold used **only** to pick a verified session to evict when the
+/// connection cap is reached.
+///
+/// Inbound silence alone never closes a verified session: an Apple home hub (HomePod, Apple TV)
+/// that subscribes and then only listens must keep receiving `EVENT/1.0` frames. Dead peers are
+/// reaped by TCP keepalive; this threshold only decides which verified session is the least
+/// valuable when a new connection has to be admitted.
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Default TTL on the global Pair-Setup lease so a stalled client cannot DoS pairing.
 pub const DEFAULT_PAIR_SETUP_LEASE_TTL: Duration = Duration::from_secs(30);
 
+/// Upper bound on the provisional Pair-Setup lease granted to an M1 that has not yet proved
+/// possession of the setup code.
+///
+/// A bare M1 must not be able to hold the global lease for the full
+/// [`DEFAULT_PAIR_SETUP_LEASE_TTL`]: the grant is only extended to the configured TTL once a
+/// valid M3 proof arrives.
+pub const DEFAULT_PAIR_SETUP_M1_LEASE_TTL: Duration = Duration::from_secs(5);
+
+/// Base per-peer-IP cooldown armed when a Pair-Setup M1 lease ends without any M3 arriving.
+///
+/// Doubles for each further unprogressed M1 from the same peer IP (see
+/// [`MAX_PAIR_SETUP_M1_PEER_COOLDOWN`]) so a peer that needs no setup code cannot make a real
+/// controller receive `kTLVError_Busy` indefinitely.
+pub const DEFAULT_PAIR_SETUP_M1_PEER_COOLDOWN: Duration = Duration::from_secs(5);
+
+/// Ceiling on the escalated per-peer-IP Pair-Setup M1 cooldown.
+pub const MAX_PAIR_SETUP_M1_PEER_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Maximum number of retained per-peer-IP Pair-Setup M1 cooldown records.
+pub const MAX_PAIR_SETUP_PEER_ENTRIES: usize = 256;
+
+/// Maximum time one plaintext handshake response write plus flush may take.
+///
+/// The plaintext phase writes straight to the `TcpStream` (no writer task exists yet), so an
+/// unauthenticated peer that never reads must not be able to pin a connection permit.
+pub const DEFAULT_PLAINTEXT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum number of pipelined plaintext requests processed out of one socket read.
+///
+/// A peer that pipelines more than this in a single read is an attack, not a controller: the
+/// leftovers stay buffered and are only served after more bytes arrive, so the handshake deadline
+/// still bounds the connection.
+pub const MAX_PLAINTEXT_REQUESTS_PER_STEP: usize = 8;
+
+/// Maximum number of plaintext requests one connection may serve before it must upgrade to an
+/// encrypted HAP session.
+///
+/// A connection that exhausts this without completing Pair-Verify is closed immediately, which
+/// releases its permits instead of waiting for the handshake deadline.
+pub const MAX_PLAINTEXT_REQUESTS_PER_CONNECTION: usize = 32;
+
+/// Overall deadline for one `PUT /characteristics` request.
+///
+/// Without it, a 256-item body bounded only by `request_deadline_ms` per item could keep
+/// dispatching Totem Requests for ~21 minutes after the controller was removed.
+pub const DEFAULT_PUT_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Minimum time between two accessory-database refreshes triggered by events from Things that
+/// are not (yet) mapped to a HAP AID.
+///
+/// A burst of events from one unmapped Thing must not force a full rebuild per event. A later
+/// event, or any `GET /accessories` / `GET /characteristics`, still refreshes unconditionally, so
+/// no topology change is lost — only delayed by at most this cooldown.
+pub const DEFAULT_UNMAPPED_REFRESH_COOLDOWN: Duration = Duration::from_secs(1);
+
+/// Minimum time between two malformed-request warnings logged for one peer IP address.
+pub const DEFAULT_MALFORMED_WARN_COOLDOWN: Duration = Duration::from_secs(10);
+
+/// Maximum number of retained per-peer-IP malformed-request warning cooldown records.
+pub const MAX_MALFORMED_WARN_PEER_ENTRIES: usize = 256;
+
+/// Maximum number of bytes of attacker-supplied request text that may reach a log record.
+///
+/// The text is truncated at a UTF-8 boundary and then `escape_debug`-escaped, so it can never
+/// inject a newline or a terminal escape sequence into the log stream.
+pub const MAX_LOGGED_REQUEST_TEXT_BYTES: usize = 64;
+
 /// Default cooldown between unauthenticated `POST /identify` invocations.
 pub const DEFAULT_IDENTIFY_COOLDOWN: Duration = Duration::from_secs(5);
+
+/// Maximum number of characteristic objects accepted in one `PUT /characteristics` body.
+///
+/// HAP R2 caps a bridge at 150 accessories (Section 6.6); 256 items leaves headroom for a
+/// bulk `ev` subscription toggle while bounding the work one request can force.
+pub const MAX_PUT_CHARACTERISTICS_ITEMS: usize = 256;
+
+/// Maximum number of `aid.iid` pairs accepted in one `GET /characteristics?id=` query.
+pub const MAX_GET_CHARACTERISTICS_IDS: usize = 256;
+
+/// Maximum byte length of the raw `id` query-string value in `GET /characteristics`.
+pub const MAX_ID_QUERY_BYTES: usize = 4096;
+
+/// Maximum accepted `PUT /characteristics` body size in bytes.
+///
+/// Sized so a maximal request still fits inside the per-session plaintext budget exported
+/// by `session.rs` ([`MAX_SESSION_PLAINTEXT_BYTES`]) once the 16 KiB header allowance from
+/// `http.rs` is added: `16 KiB + 32 KiB = 48 KiB < 64 KiB`. A legitimate 256-item write body
+/// is only a few kilobytes, so anything larger is an attack, not a batch.
+///
+/// The relationship to the transport-wide [`crate::http::MAX_BODY_BYTES`] (256 KiB) is
+/// documented there: that constant is a parser bound shared with the controller side, while
+/// this one is the accessory-side request budget. The two are reconciled by the compile-time
+/// assertions below; the session budget is a deliberate DoS bound and is never raised.
+pub const MAX_CHARACTERISTICS_BODY_BYTES: usize = 32 * 1024;
+
+// Compile-time reconciliation of the two body-size bounds (see `http::MAX_BODY_BYTES`): a
+// maximal accepted HAP request (header block + body) must fit inside one session's plaintext
+// budget, and every per-endpoint cap must sit inside the transport-wide parser bound.
+const _: () = assert!(
+    crate::http::MAX_HEADER_BYTES + MAX_CHARACTERISTICS_BODY_BYTES <= MAX_SESSION_PLAINTEXT_BYTES
+);
+const _: () = assert!(MAX_CHARACTERISTICS_BODY_BYTES <= crate::http::MAX_BODY_BYTES);
+const _: () = assert!(MAX_ID_QUERY_BYTES <= crate::http::MAX_HEADER_BYTES);
+
+/// Bounded capacity of the per-connection outbound command queue.
+///
+/// Shared by HTTP responses and `EVENT/1.0` frames, which is what guarantees they cannot
+/// interleave (see the module docs).
+pub const OUTBOUND_QUEUE_CAPACITY: usize = 64;
+
+/// Maximum time the single writer task may spend writing one outbound command.
+///
+/// A controller that stops reading (TCP window full) cannot pin a connection permit.
+pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum time a request handler waits to enqueue its HTTP response before giving up on
+/// a controller that is not draining its outbound queue.
+pub const DEFAULT_RESPONSE_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum time a connection waits for its writer task to finish during teardown.
+pub const DEFAULT_WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Maximum time one mDNS advertisement publish may take before it is abandoned.
+///
+/// Keeps a wedged mDNS responder from stalling pairing or a topology refresh.
+pub const DEFAULT_ADVERTISE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long a `CorrelationId -> connection` suppression entry is retained.
+///
+/// Entries are deliberately **not** removed when `AdapterContext::request` returns: the
+/// observer subscription can deliver the matching `Response` event after the request
+/// future resolves, and dropping the entry early would let a controller receive an
+/// `EVENT/1.0` echo of its own write (HAP R2 Section 6.8).
+pub const ORIGINATOR_SUPPRESSION_TTL: Duration = Duration::from_secs(30);
+
+/// Hard cap on retained `CorrelationId -> connection` suppression entries.
+pub const MAX_ORIGINATOR_SUPPRESSION_ENTRIES: usize = 1024;
 
 /// Configuration for the HomeKit HAP-IP Bridge server.
 #[derive(Debug, Clone)]
@@ -71,9 +293,12 @@ pub struct HomeKitBridgeConfig {
     pub request_deadline_ms: u64,
     /// Maximum concurrent HAP-IP TCP connections accepted by the bridge.
     pub max_connections: usize,
+    /// Maximum number of simultaneous connections accepted from one peer IP address.
+    pub max_connections_per_peer: usize,
     /// Maximum duration an unverified connection may spend before completing Pair-Verify.
     pub handshake_timeout: Duration,
-    /// Idle read timeout for established encrypted sessions.
+    /// Inbound-silence threshold used only to choose a verified session to evict when
+    /// `max_connections` is reached. Inbound silence alone never closes a verified session.
     pub idle_timeout: Duration,
     /// Maximum time one connection may hold the global Pair-Setup lease.
     pub pair_setup_lease_ttl: Duration,
@@ -91,6 +316,7 @@ impl Default for HomeKitBridgeConfig {
             scope: PathGlob::new("/rooms/**").expect("static default scope valid"),
             request_deadline_ms: 5_000,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_connections_per_peer: DEFAULT_MAX_CONNECTIONS_PER_PEER,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             pair_setup_lease_ttl: DEFAULT_PAIR_SETUP_LEASE_TTL,
@@ -104,6 +330,11 @@ struct EventSubscriber {
     watched: HashSet<(u64, u64)>,
     tx: mpsc::Sender<OutboundCommand>,
     cancel: CancellationToken,
+    /// Last time this verified session delivered an inbound frame.
+    ///
+    /// Only used to pick an eviction victim when the connection cap is reached: inbound silence
+    /// alone never closes a verified session (an Apple home hub may only ever listen).
+    last_inbound: Instant,
 }
 
 enum OutboundCommand {
@@ -111,9 +342,64 @@ enum OutboundCommand {
     Close,
 }
 
+/// Global Pair-Setup lease grant.
 struct PairSetupLeaseEntry {
     owner: Uuid,
-    acquired_at: Instant,
+    peer: IpAddr,
+    /// Absolute expiry of the current grant.
+    expires_at: Instant,
+    /// `true` until a valid M3 proof extends the grant to the configured TTL.
+    provisional: bool,
+    /// `true` once any M3 (valid or not) arrived under this grant.
+    saw_m3: bool,
+}
+
+/// Per-peer-IP Pair-Setup M1 cooldown record.
+struct PairSetupM1Cooldown {
+    until: Instant,
+    strikes: u32,
+}
+
+/// Which Pair-Setup step an inbound `POST /pair-setup` body carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairSetupRequestKind {
+    /// `kTLVState_M1`: starts a fresh handshake and only earns a short provisional lease.
+    M1,
+    /// `kTLVState_M3`: proves possession of the setup code.
+    M3,
+    /// `kTLVState_M5`: the encrypted controller-info exchange.
+    M5,
+    /// Anything else, including an undecodable body: treated as a handshake start.
+    Other,
+}
+
+impl PairSetupRequestKind {
+    /// Classifies a `/pair-setup` request body by its `kTLVState` byte.
+    ///
+    /// An undecodable or state-less body is reported as [`PairSetupRequestKind::Other`], which is
+    /// handled as conservatively as an M1.
+    fn from_body(body: &[u8]) -> Self {
+        let state = TlvList::decode(body)
+            .ok()
+            .and_then(|tlv| tlv.require_u8(TlvTag::STATE).ok());
+        match state {
+            Some(0x01) => Self::M1,
+            Some(0x03) => Self::M3,
+            Some(0x05) => Self::M5,
+            _ => Self::Other,
+        }
+    }
+
+    /// `true` when this request may open a new handshake and therefore needs the global lease.
+    fn starts_handshake(self) -> bool {
+        !matches!(self, Self::M3 | Self::M5)
+    }
+}
+
+/// A retained `CorrelationId -> originating connection` suppression record.
+struct OriginatorEntry {
+    conn_id: Uuid,
+    recorded_at: Instant,
 }
 
 type CharacteristicUpdate = (u64, u64, Value);
@@ -129,12 +415,27 @@ pub(crate) struct BridgeState {
     pub(crate) bridge_thing_id: RwLock<Option<ThingId>>,
     pub(crate) failed_pair_attempts: AtomicU32,
     pair_setup_lease: Mutex<Option<PairSetupLeaseEntry>>,
+    pair_setup_m1_cooldowns: Mutex<HashMap<IpAddr, PairSetupM1Cooldown>>,
     last_unpaired_identify: Mutex<Option<Instant>>,
+    /// Last accessory-database refresh triggered by an event from an unmapped Thing.
+    last_unmapped_refresh: Mutex<Option<Instant>>,
+    /// Per-peer-IP cooldown on malformed-request warnings.
+    malformed_warn_cooldowns: Mutex<HashMap<IpAddr, Instant>>,
+    /// Serialises [`BridgeState::refresh_accessories`] so concurrent callers collapse into one
+    /// refresh and a single topology change bumps `c#` exactly once.
+    refresh_lock: AsyncMutex<()>,
     pub(crate) bound_port: AtomicU16,
     subscribers: RwLock<HashMap<Uuid, EventSubscriber>>,
     /// Tracks originating HAP connection per in-flight Totem Request so responses
     /// are never echoed back as `EVENT/1.0` to the writing controller (HAP R2 Section 6.8).
-    in_flight_originators: RwLock<HashMap<CorrelationId, Uuid>>,
+    in_flight_originators: RwLock<HashMap<CorrelationId, OriginatorEntry>>,
+    /// Last advertisement actually handed to the [`Advertiser`], used to suppress
+    /// byte-identical re-publishes so a busy bus cannot spam the LAN.
+    ///
+    /// An async mutex (not `parking_lot`) because the guard is held across the
+    /// `Advertiser::publish` await; it also serialises concurrent publishes so two
+    /// topology changes can never land out of order.
+    last_published: AsyncMutex<Option<HapServiceAdvertisement>>,
 }
 
 impl BridgeState {
@@ -163,10 +464,15 @@ impl BridgeState {
             bridge_thing_id: RwLock::new(None),
             failed_pair_attempts: AtomicU32::new(0),
             pair_setup_lease: Mutex::new(None),
+            pair_setup_m1_cooldowns: Mutex::new(HashMap::new()),
             last_unpaired_identify: Mutex::new(None),
+            last_unmapped_refresh: Mutex::new(None),
+            malformed_warn_cooldowns: Mutex::new(HashMap::new()),
+            refresh_lock: AsyncMutex::new(()),
             bound_port: AtomicU16::new(0),
             subscribers: RwLock::new(HashMap::new()),
             in_flight_originators: RwLock::new(HashMap::new()),
+            last_published: AsyncMutex::new(None),
         })
     }
 
@@ -187,16 +493,169 @@ impl BridgeState {
     }
 
     /// Refreshes the dynamic Thing -> HAP mapping and bumps mDNS `c#` if topology changed.
+    ///
+    /// Topology is detected two ways so no accessory-database change can slip through
+    /// without a `c#` bump (HAP R2 Section 6.4.1 requires `c#` to change whenever the
+    /// accessory database changes):
+    ///
+    /// 1. `BridgeMapper::sync_things` reports an accessory/service-level change.
+    /// 2. A structural fingerprint of the full `GET /accessories` payload, with every
+    ///    `"value"` key stripped, differs before and after. This catches changes
+    ///    `sync_things` does not model, such as a characteristic being added to or removed
+    ///    from an existing service, without ever reacting to an ordinary state change.
+    ///
+    /// **Single-flight.** The whole body runs under [`BridgeState::refresh_lock`], so concurrent
+    /// callers (a burst of bus events plus a controller's `GET /accessories`) collapse into one
+    /// refresh: the second caller observes the already-applied topology and does not bump `c#`
+    /// a second time for the same change.
+    ///
+    /// `ThingId -> AID` persistence is deliberately done **after** the mapper write lock is
+    /// released: `BridgeMapper::sync_things` only records [`PendingAidWrite`]s, and a
+    /// `FilePairingStore` assignment is a temp-file write + `fsync` + `rename` that must never
+    /// run while the bus event task or another controller's `GET /accessories` waits on the
+    /// mapper lock. Every pending write plus the `c#` bump is then applied in a single
+    /// [`tokio::task::spawn_blocking`] task so no blocking flush ever runs on an async worker.
     pub(crate) async fn refresh_accessories(&self) {
+        let _single_flight = self.refresh_lock.lock().await;
+
+        let before = structural_fingerprint(&self.mapper.read().accessories_json());
         let visible = self.list_visible_things();
-        let changed = self.mapper.write().sync_things(&visible);
-        if changed {
-            self.store.bump_config_number();
+        let (mapper_changed, pending_aid_writes) = {
+            let mut mapper = self.mapper.write();
+            let changed = mapper.sync_things(&visible);
+            (changed, mapper.take_pending_aid_writes())
+        };
+
+        let after = structural_fingerprint(&self.mapper.read().accessories_json());
+        let topology_changed = mapper_changed || before != after;
+
+        let config_number_persisted = self
+            .flush_store_writes(pending_aid_writes, topology_changed)
+            .await;
+
+        // Only advertise a `c#` that is actually in force. When the bump could not be
+        // persisted the store still answers with the previous number, so publishing now
+        // would announce a configuration number that a restart silently reverts.
+        if topology_changed && config_number_persisted {
             self.publish_advertisement().await;
         }
     }
 
+    /// Applies recorded `ThingId -> AID` changes plus an optional `c#` bump to the adapter-owned
+    /// [`PairingStore`] inside one blocking task.
+    ///
+    /// `PairingStore` is a synchronous trait owned by another worker, and a `FilePairingStore`
+    /// write is a full-file write plus `sync_all` plus `rename`. Running that on a tokio worker
+    /// thread stalls every other connection on a slow disk (and deadlocks a current-thread
+    /// runtime), so all of it happens in [`tokio::task::spawn_blocking`], and the pending writes
+    /// and the `c#` bump share one task instead of one task per write.
+    ///
+    /// AID assignment failures are logged and swallowed: a store that cannot be written must not
+    /// stop the bridge from serving the topology it already mapped in memory (the previous
+    /// behaviour, which ignored these errors too).
+    ///
+    /// Returns `true` when the requested `c#` bump reached the store, or when none was requested.
+    /// A `c#` bump is taken through [`PairingStore::try_bump_config_number`] rather than
+    /// [`PairingStore::bump_config_number`], which cannot report a persistence failure and would
+    /// answer with a number that is not the one in force; the caller uses this to avoid
+    /// advertising a configuration number that was never persisted.
+    async fn flush_store_writes(
+        &self,
+        pending: Vec<PendingAidWrite>,
+        bump_config_number: bool,
+    ) -> bool {
+        if pending.is_empty() && !bump_config_number {
+            return true;
+        }
+        let store = Arc::clone(&self.store);
+        let joined = tokio::task::spawn_blocking(move || {
+            for write in &pending {
+                match *write {
+                    PendingAidWrite::Assign { thing_id, aid } => {
+                        if let Err(err) = store.save_aid_assignment(thing_id, aid) {
+                            warn!(%thing_id, aid, error = %err, "failed to persist ThingId -> AID assignment");
+                        }
+                    }
+                    PendingAidWrite::Remove { aid, .. } => {
+                        if let Err(err) = store.remove_aid_assignment(aid) {
+                            warn!(aid, error = %err, "failed to remove persisted AID assignment");
+                        }
+                    }
+                }
+            }
+            if bump_config_number {
+                if let Err(err) = store.try_bump_config_number() {
+                    warn!(error = %err, "failed to persist the HAP configuration number; not advertising a c# that is not in force");
+                    return false;
+                }
+            }
+            true
+        })
+        .await;
+        match joined {
+            Ok(persisted) => persisted,
+            Err(_) => {
+                warn!("pairing store flush task did not complete; AID persistence may be stale");
+                false
+            }
+        }
+    }
+
+    /// Returns `true` when an event from an unmapped Thing may trigger a refresh right now.
+    ///
+    /// A burst of events from one Thing that never gets an AID must not force a full accessory
+    /// rebuild per event; [`DEFAULT_UNMAPPED_REFRESH_COOLDOWN`] bounds that. Every
+    /// controller-driven refresh (`GET /accessories`, `GET /characteristics`) is unconditional,
+    /// so the cooldown can only delay a `c#` bump by at most one window, never lose it.
+    fn allow_unmapped_refresh_at(&self, now: Instant) -> bool {
+        let mut guard = self.last_unmapped_refresh.lock();
+        if let Some(last) = *guard {
+            if now.saturating_duration_since(last) < DEFAULT_UNMAPPED_REFRESH_COOLDOWN {
+                return false;
+            }
+        }
+        *guard = Some(now);
+        true
+    }
+
+    /// Returns `true` when a malformed-request warning may be logged for `peer` right now.
+    ///
+    /// Attacker-controlled bytes never reach the log (see [`http_error_log_fields`]); this only
+    /// bounds how often one peer can force a log record at all.
+    fn allow_malformed_warn_at(&self, peer: IpAddr, now: Instant) -> bool {
+        let mut guard = self.malformed_warn_cooldowns.lock();
+        guard.retain(|_, last| {
+            now.saturating_duration_since(*last) < DEFAULT_MALFORMED_WARN_COOLDOWN
+        });
+        if let Some(last) = guard.get(&peer) {
+            if now.saturating_duration_since(*last) < DEFAULT_MALFORMED_WARN_COOLDOWN {
+                return false;
+            }
+        }
+        if guard.len() >= MAX_MALFORMED_WARN_PEER_ENTRIES {
+            if let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, last)| **last)
+                .map(|(ip, _)| *ip)
+            {
+                guard.remove(&oldest);
+            }
+        }
+        guard.insert(peer, now);
+        true
+    }
+
     /// Builds and publishes the current `_hap._tcp` mDNS TXT advertisement.
+    ///
+    /// The advertisement is only handed to the [`Advertiser`] when something actually
+    /// changed — in practice the pairing status flag `sf` (flipping `1 -> 0` the moment the
+    /// first controller finishes Pair-Setup and `0 -> 1` the moment the last pairing is
+    /// removed), the configuration number `c#`, the bound TCP port, or the accessory `id`.
+    /// Identical re-publishes are suppressed so a busy bus or a controller hammering
+    /// `GET /accessories` cannot spam the LAN with duplicate multicast announcements.
+    ///
+    /// The goodbye path is untouched: [`BridgeState::unpublish_advertisement`] still sends
+    /// an mDNS goodbye and clears the suppression record so a later start re-advertises.
     pub(crate) async fn publish_advertisement(&self) {
         let identity = self.store.bridge_identity();
         let ad = HapServiceAdvertisement {
@@ -213,9 +672,91 @@ impl BridgeState {
             protocol_version: "1.1".to_string(),
             setup_id: self.config.setup_id.clone(),
         };
-        if let Err(err) = self.advertiser.publish(ad).await {
-            warn!(error = %err, "failed to publish HAP mDNS advertisement");
+
+        let mut last = self.last_published.lock().await;
+        if last
+            .as_ref()
+            .is_some_and(|prev| prev.is_redundant_with(&ad))
+        {
+            debug!("skipping redundant HAP mDNS advertisement publish");
+            return;
         }
+
+        let publish_res = tokio::time::timeout(
+            DEFAULT_ADVERTISE_TIMEOUT,
+            self.advertiser.publish(ad.clone()),
+        )
+        .await;
+        match publish_res {
+            Ok(Ok(())) => {
+                *last = Some(ad);
+            }
+            Ok(Err(err)) => {
+                // Forget the record so the next attempt really re-advertises.
+                *last = None;
+                warn!(error = %err, "failed to publish HAP mDNS advertisement");
+            }
+            Err(_) => {
+                *last = None;
+                warn!(
+                    timeout_ms = DEFAULT_ADVERTISE_TIMEOUT.as_millis() as u64,
+                    "timed out publishing HAP mDNS advertisement"
+                );
+            }
+        }
+    }
+
+    /// Sends the mDNS goodbye packet and clears the publish-suppression record.
+    ///
+    /// This is the only correct shutdown entry point: it clears `last_published` so a later
+    /// start (or a re-advertise in the same process) is not silently suppressed as redundant.
+    /// [`HomeKitBridgeAdapter::run`](crate::adapter::HomeKitBridgeAdapter::run) goes through
+    /// this method for exactly that reason.
+    pub(crate) async fn unpublish_advertisement(&self) {
+        *self.last_published.lock().await = None;
+        if let Err(err) = self.advertiser.unpublish().await {
+            warn!(error = %err, "failed to unpublish HAP mDNS advertisement");
+        }
+    }
+
+    /// Records that `conn_id` originated the Totem Request carrying `correlation_id`.
+    ///
+    /// The entry outlives the `AdapterContext::request` future on purpose (see
+    /// [`ORIGINATOR_SUPPRESSION_TTL`]): the observer subscription may deliver the matching
+    /// `Response` event after the request resolves, and a controller must never receive an
+    /// `EVENT/1.0` echo of its own write.
+    fn record_originator(&self, correlation_id: CorrelationId, conn_id: Uuid) {
+        let now = Instant::now();
+        let mut guard = self.in_flight_originators.write();
+        guard.retain(|_, entry| {
+            now.saturating_duration_since(entry.recorded_at) < ORIGINATOR_SUPPRESSION_TTL
+        });
+        if guard.len() >= MAX_ORIGINATOR_SUPPRESSION_ENTRIES {
+            if let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.recorded_at)
+                .map(|(cid, _)| *cid)
+            {
+                guard.remove(&oldest);
+            }
+        }
+        guard.insert(
+            correlation_id,
+            OriginatorEntry {
+                conn_id,
+                recorded_at: now,
+            },
+        );
+    }
+
+    /// Returns the connection that originated `correlation_id`, if it is still suppressed.
+    fn originator_for(&self, correlation_id: &CorrelationId) -> Option<Uuid> {
+        let now = Instant::now();
+        let mut guard = self.in_flight_originators.write();
+        guard.retain(|_, entry| {
+            now.saturating_duration_since(entry.recorded_at) < ORIGINATOR_SUPPRESSION_TTL
+        });
+        guard.get(correlation_id).map(|entry| entry.conn_id)
     }
 
     /// Handles an incoming Totem Event from the bus subscription: updates mapped
@@ -223,14 +764,16 @@ impl BridgeState {
     pub(crate) async fn handle_bus_event(&self, event: &Event) {
         let exclude_conn = match event.kind {
             EventKind::Fact => None,
-            EventKind::Response { correlation_id } => {
-                self.in_flight_originators.read().get(&correlation_id).copied()
-            }
+            EventKind::Response { correlation_id } => self.originator_for(&correlation_id),
             _ => return,
         };
 
-        // If the Thing is newly mounted and not yet in the mapper, refresh first.
-        if self.mapper.read().aid_for_thing(event.thing_id).is_none() {
+        // If the Thing is newly mounted and not yet in the mapper, refresh first — but only
+        // once per cooldown window, so a burst of events from one Thing that never gets an AID
+        // cannot force a full accessory-database rebuild per event.
+        if self.mapper.read().aid_for_thing(event.thing_id).is_none()
+            && self.allow_unmapped_refresh_at(Instant::now())
+        {
             self.refresh_accessories().await;
         }
 
@@ -246,6 +789,29 @@ impl BridgeState {
         self.broadcast_characteristic_updates(&updates, exclude_conn);
     }
 
+    /// Fans `updates` out as `EVENT/1.0` frames to every subscribed connection.
+    ///
+    /// Two invariants are enforced here:
+    ///
+    /// * **Subscription filtering.** A connection only receives characteristics present in
+    ///   its own `ev` subscription set (`PUT /characteristics` with `"ev": true`,
+    ///   HAP R2 Section 6.8). Unsubscribed characteristics are never serialised for it.
+    /// * **No self-echo.** `exclude_conn` (the connection that produced the write, either
+    ///   directly or via a correlated `Response` event) is skipped entirely, so a controller
+    ///   never receives an event notification for its own write.
+    ///
+    /// Sends are strictly non-blocking (`try_send`) so a slow, stalled or dead controller
+    /// can never delay the bus task or another controller's session.
+    ///
+    /// # Dropped `EVENT/1.0` frames
+    ///
+    /// When a controller's bounded outbound queue is full the frame is **dropped**, not
+    /// queued and not retried: HAP R2 defines no acknowledgement or retransmission for
+    /// `EVENT/1.0`, so queueing would only add latency. The authoritative value stays in
+    /// the mapper and is returned by the controller's next `GET /characteristics` or
+    /// `GET /accessories`, and Apple Home re-reads any characteristic it needs. Dropping is
+    /// always preferable to letting one unresponsive controller apply backpressure to the
+    /// Totem bus.
     fn broadcast_characteristic_updates(
         &self,
         updates: &[CharacteristicUpdate],
@@ -277,7 +843,18 @@ impl BridgeState {
                 .map(|(aid, iid, value)| json!({ "aid": aid, "iid": iid, "value": value }))
                 .collect();
             let frame = encode_hap_event(&json!({ "characteristics": chars }));
-            let _ = tx.try_send(OutboundCommand::Send(frame));
+            match tx.try_send(OutboundCommand::Send(frame)) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    debug!(
+                        capacity = OUTBOUND_QUEUE_CAPACITY,
+                        "dropping EVENT/1.0 frame: controller outbound queue is full"
+                    );
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    debug!("dropping EVENT/1.0 frame: controller connection already closed");
+                }
+            }
         }
     }
 
@@ -295,12 +872,61 @@ impl BridgeState {
                 watched: HashSet::new(),
                 tx,
                 cancel,
+                last_inbound: Instant::now(),
             },
         );
     }
 
     fn unregister_subscriber(&self, conn_id: Uuid) {
         self.subscribers.write().remove(&conn_id);
+    }
+
+    /// Records that `conn_id` delivered an inbound frame, for eviction ordering only.
+    fn touch_subscriber(&self, conn_id: Uuid) {
+        if let Some(sub) = self.subscribers.write().get_mut(&conn_id) {
+            sub.last_inbound = Instant::now();
+        }
+    }
+
+    /// Cancels the verified session that has been silent the longest, if it has been silent for
+    /// at least `config.idle_timeout`.
+    ///
+    /// This is the only path that ever closes a verified session for inbound silence, and it is
+    /// only used when the connection cap is actually reached and a new peer has to be admitted:
+    /// an event-only Apple home hub is never dropped merely because it only listens. The victim
+    /// is unregistered first so the accept loop can retry admission exactly once.
+    fn evict_longest_idle_verified_at(&self, now: Instant) -> bool {
+        let victim: Option<CancellationToken> = {
+            let mut guard = self.subscribers.write();
+            let idle_threshold = self.config.idle_timeout;
+            let candidate = guard
+                .iter()
+                .filter(|(_, sub)| {
+                    now.saturating_duration_since(sub.last_inbound) >= idle_threshold
+                })
+                .min_by_key(|(_, sub)| sub.last_inbound)
+                .map(|(cid, sub)| (*cid, sub.cancel.clone()));
+            match candidate {
+                Some((cid, token)) => {
+                    guard.remove(&cid);
+                    Some(token)
+                }
+                None => None,
+            }
+        };
+        match victim {
+            Some(token) => {
+                token.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Convenience wrapper around [`BridgeState::evict_longest_idle_verified_at`] using the
+    /// current monotonic clock.
+    fn evict_longest_idle_verified(&self) -> bool {
+        self.evict_longest_idle_verified_at(Instant::now())
     }
 
     fn set_subscription(&self, conn_id: Uuid, aid: u64, iid: u64, enabled: bool) {
@@ -334,42 +960,161 @@ impl BridgeState {
         }
     }
 
-    /// Attempts to acquire or renew the TTL-bounded global Pair-Setup lease for `owner`.
-    fn try_acquire_pair_setup_lease(&self, owner: Uuid) -> bool {
-        let now = Instant::now();
-        let ttl = self.config.pair_setup_lease_ttl;
-        let mut guard = self.pair_setup_lease.lock();
-        match guard.as_mut() {
-            None => {
-                *guard = Some(PairSetupLeaseEntry {
-                    owner,
-                    acquired_at: now,
-                });
-                true
-            }
-            Some(entry) if entry.owner == owner => {
-                if now.saturating_duration_since(entry.acquired_at) >= ttl {
-                    *guard = None;
-                    false
-                } else {
-                    true
+    /// Attempts to acquire or keep the TTL-bounded global Pair-Setup lease for `owner`.
+    ///
+    /// An M1 (or any body that is not a recognisable M3/M5) only earns a **provisional** grant of
+    /// `min(pair_setup_lease_ttl, DEFAULT_PAIR_SETUP_M1_LEASE_TTL)`: a bare M1 that never sends an
+    /// M3 must not be able to hold the lease for the full TTL and make a real controller receive
+    /// `kTLVError_Busy`. Only [`BridgeState::extend_pair_setup_lease`] — called after a valid M3
+    /// proof — raises the grant to the configured TTL.
+    ///
+    /// A grant that ends without any M3 ever arriving arms a per-peer-IP cooldown
+    /// ([`BridgeState::arm_pair_setup_m1_cooldown`]), which also refuses immediate re-acquisition
+    /// by an owner whose lease just expired.
+    fn try_acquire_pair_setup_lease(
+        &self,
+        owner: Uuid,
+        peer: IpAddr,
+        kind: PairSetupRequestKind,
+    ) -> bool {
+        self.try_acquire_pair_setup_lease_at(owner, peer, kind, Instant::now())
+    }
+
+    /// Deterministic [`BridgeState::try_acquire_pair_setup_lease`] taking the clock as a parameter.
+    fn try_acquire_pair_setup_lease_at(
+        &self,
+        owner: Uuid,
+        peer: IpAddr,
+        kind: PairSetupRequestKind,
+        now: Instant,
+    ) -> bool {
+        let full_ttl = self.config.pair_setup_lease_ttl;
+        let provisional_ttl = full_ttl.min(DEFAULT_PAIR_SETUP_M1_LEASE_TTL);
+
+        // 1. Retire an expired grant first, so its unprogressed M1 can arm the peer cooldown
+        //    before this very request is judged.
+        {
+            let mut guard = self.pair_setup_lease.lock();
+            if guard.as_ref().is_some_and(|entry| now >= entry.expires_at) {
+                let expired = guard.take();
+                if let Some(entry) = expired {
+                    self.record_unprogressed_m1(&entry, now);
                 }
             }
-            Some(entry) if now.saturating_duration_since(entry.acquired_at) >= ttl => {
-                *guard = Some(PairSetupLeaseEntry {
-                    owner,
-                    acquired_at: now,
-                });
+        }
+
+        // 2. Per-peer-IP M1 cooldown.
+        if kind.starts_handshake() && !self.allow_pair_setup_m1_at(peer, now) {
+            return false;
+        }
+
+        // 3. Acquire or keep.
+        let mut guard = self.pair_setup_lease.lock();
+        match guard.as_mut() {
+            Some(entry) if entry.owner == owner => {
+                if kind == PairSetupRequestKind::M3 {
+                    entry.saw_m3 = true;
+                }
+                if kind.starts_handshake() {
+                    // A fresh M1 on our own live grant replaces the SRP challenge but must not
+                    // push the deadline out, otherwise a peer could renew the lease forever.
+                    entry.provisional = true;
+                }
                 true
             }
             Some(_) => false,
+            None => {
+                if !kind.starts_handshake() {
+                    // M3/M5 without a grant of ours: the handshake is dead, refuse instead of
+                    // minting a full-TTL lease for a step that cannot succeed.
+                    return false;
+                }
+                *guard = Some(PairSetupLeaseEntry {
+                    owner,
+                    peer,
+                    expires_at: now + provisional_ttl,
+                    provisional: true,
+                    saw_m3: false,
+                });
+                true
+            }
+        }
+    }
+
+    /// Extends `owner`'s grant to the configured TTL after a valid M3 proof, and clears the
+    /// per-peer-IP M1 cooldown: possession of the setup code was just demonstrated.
+    fn extend_pair_setup_lease(&self, owner: Uuid, peer: IpAddr) {
+        self.extend_pair_setup_lease_at(owner, peer, Instant::now());
+    }
+
+    /// Deterministic [`BridgeState::extend_pair_setup_lease`] taking the clock as a parameter.
+    fn extend_pair_setup_lease_at(&self, owner: Uuid, peer: IpAddr, now: Instant) {
+        let full_ttl = self.config.pair_setup_lease_ttl;
+        {
+            let mut guard = self.pair_setup_lease.lock();
+            if let Some(entry) = guard.as_mut() {
+                if entry.owner == owner && now < entry.expires_at {
+                    entry.expires_at = now + full_ttl;
+                    entry.provisional = false;
+                }
+            }
+        }
+        self.clear_pair_setup_m1_cooldown(peer);
+    }
+
+    /// Clears any per-peer-IP M1 cooldown for `peer`.
+    fn clear_pair_setup_m1_cooldown(&self, peer: IpAddr) {
+        self.pair_setup_m1_cooldowns.lock().remove(&peer);
+    }
+
+    /// Returns `true` when `peer` may start a new Pair-Setup handshake right now.
+    fn allow_pair_setup_m1_at(&self, peer: IpAddr, now: Instant) -> bool {
+        let mut guard = self.pair_setup_m1_cooldowns.lock();
+        prune_pair_setup_cooldowns(&mut guard, now);
+        !guard.get(&peer).is_some_and(|rec| now < rec.until)
+    }
+
+    /// Arms (and escalates) the per-peer-IP M1 cooldown after a grant that never saw an M3.
+    fn arm_pair_setup_m1_cooldown_at(&self, peer: IpAddr, now: Instant) {
+        let mut guard = self.pair_setup_m1_cooldowns.lock();
+        prune_pair_setup_cooldowns(&mut guard, now);
+        let strikes = guard
+            .get(&peer)
+            .map_or(1, |rec| rec.strikes.saturating_add(1));
+        let cooldown = pair_setup_m1_cooldown_for(strikes);
+        guard.insert(
+            peer,
+            PairSetupM1Cooldown {
+                until: now + cooldown,
+                strikes,
+            },
+        );
+        if guard.len() > MAX_PAIR_SETUP_PEER_ENTRIES {
+            if let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, rec)| rec.until)
+                .map(|(ip, _)| *ip)
+            {
+                guard.remove(&oldest);
+            }
+        }
+    }
+
+    /// Records an unprogressed M1 for `entry`'s peer, if the grant never saw an M3.
+    fn record_unprogressed_m1(&self, entry: &PairSetupLeaseEntry, now: Instant) {
+        if !entry.saw_m3 {
+            self.arm_pair_setup_m1_cooldown_at(entry.peer, now);
         }
     }
 
     fn release_pair_setup_lease(&self, owner: Uuid) {
+        let now = Instant::now();
         let mut guard = self.pair_setup_lease.lock();
         if guard.as_ref().is_some_and(|e| e.owner == owner) {
-            *guard = None;
+            let released = guard.take();
+            if let Some(entry) = released {
+                self.record_unprogressed_m1(&entry, now);
+            }
         }
     }
 
@@ -414,35 +1159,228 @@ impl BridgeState {
     }
 }
 
+/// Computes the per-peer-IP M1 cooldown for the `strikes`-th unprogressed M1 from one peer.
+///
+/// Doubling (capped at [`MAX_PAIR_SETUP_M1_PEER_COOLDOWN`]) means a peer that needs no setup
+/// code can delay a real controller for a bounded, ever-longer window instead of forever.
+fn pair_setup_m1_cooldown_for(strikes: u32) -> Duration {
+    let shift = strikes.saturating_sub(1).min(4);
+    DEFAULT_PAIR_SETUP_M1_PEER_COOLDOWN
+        .saturating_mul(1u32 << shift)
+        .min(MAX_PAIR_SETUP_M1_PEER_COOLDOWN)
+}
+
+/// Drops Pair-Setup M1 cooldown records that can no longer influence a decision.
+///
+/// A record is only removed once it has been expired for longer than the maximum cooldown, so
+/// the escalation counter of a hostile peer is not forgotten while it still matters.
+fn prune_pair_setup_cooldowns(guard: &mut HashMap<IpAddr, PairSetupM1Cooldown>, now: Instant) {
+    guard.retain(|_, rec| {
+        now.saturating_duration_since(rec.until) < MAX_PAIR_SETUP_M1_PEER_COOLDOWN
+    });
+}
+
+/// Fields of an [`HttpError`] that are safe to write to a log record.
+///
+/// Attacker-supplied request bytes can carry bare newlines and terminal escape sequences, and a
+/// malformed header block can be up to [`crate::http::MAX_HEADER_BYTES`] long. Only the error
+/// kind, the length of the offending text and a truncated, `escape_debug`-escaped prefix are
+/// ever logged.
+struct LogSafeHttpError {
+    kind: &'static str,
+    text_len: usize,
+    prefix: String,
+}
+
+/// Extracts the log-safe fields of `err`.
+fn http_error_log_fields(err: &HttpError) -> LogSafeHttpError {
+    let (kind, text) = match err {
+        HttpError::HeadersTooLarge => ("headers_too_large", ""),
+        HttpError::BodyTooLarge => ("body_too_large", ""),
+        HttpError::MalformedStartLine(raw) => ("malformed_start_line", raw.as_str()),
+        HttpError::MalformedHeader(raw) => ("malformed_header", raw.as_str()),
+        HttpError::InvalidContentLength(raw) => ("invalid_content_length", raw.as_str()),
+        HttpError::InvalidUtf8 => ("invalid_utf8", ""),
+    };
+    LogSafeHttpError {
+        kind,
+        text_len: text.len(),
+        prefix: escaped_log_prefix(text),
+    }
+}
+
+/// Truncates `text` to at most [`MAX_LOGGED_REQUEST_TEXT_BYTES`] on a UTF-8 boundary and escapes
+/// every control character, so a log record can never contain a newline or an escape sequence.
+fn escaped_log_prefix(text: &str) -> String {
+    let mut end = text.len().min(MAX_LOGGED_REQUEST_TEXT_BYTES);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].escape_debug().to_string()
+}
+
+/// Why [`ConnectionGate::try_admit`] refused a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdmitRefusal {
+    /// The peer already holds `max_connections_per_peer` connections.
+    Peer,
+    /// The unauthenticated pool is exhausted, so only verified sessions are left.
+    Unauthenticated,
+    /// Every connection permit is taken, verified sessions included.
+    Total,
+}
+
+/// Connection admission control: the global cap, the per-peer-IP cap and the share of permits
+/// reserved for peers that complete Pair-Verify.
+///
+/// The reservation is what stops unauthenticated peers from consuming the whole cap: an accepted
+/// connection holds an *unauthenticated* permit until it completes Pair-Verify, at which point it
+/// gives that permit back and keeps only its global one, freeing capacity for the next peer that
+/// still has to authenticate.
+struct ConnectionGate {
+    total: Arc<Semaphore>,
+    unauthenticated: Arc<Semaphore>,
+    per_peer: Mutex<HashMap<IpAddr, u32>>,
+    max_per_peer: u32,
+}
+
+impl ConnectionGate {
+    fn new(max_connections: usize, max_connections_per_peer: usize) -> Arc<Self> {
+        let total = max_connections.max(1);
+        let reserved = reserved_verified_permits(total);
+        Arc::new(Self {
+            total: Arc::new(Semaphore::new(total)),
+            unauthenticated: Arc::new(Semaphore::new(total - reserved)),
+            per_peer: Mutex::new(HashMap::new()),
+            max_per_peer: max_connections_per_peer.max(1) as u32,
+        })
+    }
+
+    /// Attempts to admit one connection from `peer`.
+    fn try_admit(self: &Arc<Self>, peer: IpAddr) -> Result<ConnectionPermits, AdmitRefusal> {
+        {
+            let mut guard = self.per_peer.lock();
+            let count = guard.entry(peer).or_insert(0);
+            if *count >= self.max_per_peer {
+                return Err(AdmitRefusal::Peer);
+            }
+            *count += 1;
+        }
+
+        let unauthenticated = match Arc::clone(&self.unauthenticated).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                self.release_peer(peer);
+                return Err(AdmitRefusal::Unauthenticated);
+            }
+        };
+        let total = match Arc::clone(&self.total).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                drop(unauthenticated);
+                self.release_peer(peer);
+                return Err(AdmitRefusal::Total);
+            }
+        };
+
+        Ok(ConnectionPermits {
+            gate: Arc::clone(self),
+            peer,
+            _total: total,
+            unauthenticated: Some(unauthenticated),
+        })
+    }
+
+    fn release_peer(&self, peer: IpAddr) {
+        let mut guard = self.per_peer.lock();
+        if let Some(count) = guard.get_mut(&peer) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.remove(&peer);
+            }
+        }
+    }
+}
+
+/// Number of connection permits reserved for peers that completed Pair-Verify.
+fn reserved_verified_permits(max_connections: usize) -> usize {
+    (max_connections / 4).min(MAX_RESERVED_VERIFIED_CONNECTIONS)
+}
+
+/// RAII connection permits: the global permit, the unauthenticated permit and the per-peer count.
+struct ConnectionPermits {
+    gate: Arc<ConnectionGate>,
+    peer: IpAddr,
+    _total: OwnedSemaphorePermit,
+    unauthenticated: Option<OwnedSemaphorePermit>,
+}
+
+impl ConnectionPermits {
+    /// Gives the unauthenticated permit back after Pair-Verify succeeded, so verified sessions
+    /// can use the reserved share of the connection cap.
+    fn release_unauthenticated(&mut self) {
+        self.unauthenticated = None;
+    }
+}
+
+impl Drop for ConnectionPermits {
+    fn drop(&mut self) {
+        self.unauthenticated = None;
+        self.gate.release_peer(self.peer);
+    }
+}
+
 /// Runs the TCP accept loop with bounded concurrency until `shutdown` signals `true`.
 pub(crate) async fn serve_hap_listener(
     listener: TcpListener,
     state: Arc<BridgeState>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let conn_limiter = Arc::new(Semaphore::new(state.config.max_connections.max(1)));
+    let gate = ConnectionGate::new(
+        state.config.max_connections,
+        state.config.max_connections_per_peer,
+    );
 
     loop {
         tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
+            changed = shutdown.changed() => {
+                // A closed watch channel means the sender is gone: treat it as shutdown so the
+                // loop cannot spin on an immediately-resolving `changed()` future.
+                if changed.is_err() || *shutdown.borrow() {
                     break;
                 }
             }
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, peer)) => {
-                        let Ok(permit) = Arc::clone(&conn_limiter).try_acquire_owned() else {
-                            warn!(%peer, max = state.config.max_connections, "HAP-IP connection cap reached; rejecting peer");
-                            drop(stream);
-                            continue;
+                        let peer_ip = peer.ip();
+                        let mut admitted = gate.try_admit(peer_ip);
+                        if matches!(admitted, Err(AdmitRefusal::Total))
+                            && state.evict_longest_idle_verified()
+                        {
+                            // Evicting an idle verified session is the only way a full cap can
+                            // make room; retry admission exactly once.
+                            admitted = gate.try_admit(peer_ip);
+                        }
+                        let permits = match admitted {
+                            Ok(permits) => permits,
+                            Err(refusal) => {
+                                warn!(
+                                    %peer,
+                                    ?refusal,
+                                    max = state.config.max_connections,
+                                    per_peer_max = state.config.max_connections_per_peer,
+                                    "HAP-IP connection cap reached; rejecting peer"
+                                );
+                                drop(stream);
+                                continue;
+                            }
                         };
                         debug!(%peer, "accepted HAP-IP TCP connection");
                         let conn_state = Arc::clone(&state);
                         let conn_shutdown = shutdown.clone();
                         tokio::spawn(async move {
-                            let _permit = permit;
-                            handle_connection(stream, conn_state, conn_shutdown).await;
+                            handle_connection(stream, permits, peer_ip, conn_state, conn_shutdown).await;
                         });
                     }
                     Err(err) => {
@@ -458,22 +1396,31 @@ pub(crate) async fn serve_hap_listener(
 struct PairSetupLease {
     state: Arc<BridgeState>,
     owner: Uuid,
+    peer: IpAddr,
     held: bool,
 }
 
 impl PairSetupLease {
-    fn new(state: Arc<BridgeState>) -> Self {
+    fn new(state: Arc<BridgeState>, peer: IpAddr) -> Self {
         Self {
             state,
             owner: Uuid::now_v7(),
+            peer,
             held: false,
         }
     }
 
-    fn try_acquire(&mut self) -> bool {
-        let ok = self.state.try_acquire_pair_setup_lease(self.owner);
+    fn try_acquire(&mut self, kind: PairSetupRequestKind) -> bool {
+        let ok = self
+            .state
+            .try_acquire_pair_setup_lease(self.owner, self.peer, kind);
         self.held = ok;
         ok
+    }
+
+    /// Extends the grant to the configured TTL and clears the peer cooldown after a valid M3.
+    fn extend(&self) {
+        self.state.extend_pair_setup_lease(self.owner, self.peer);
     }
 
     fn release(&mut self) {
@@ -492,22 +1439,28 @@ impl Drop for PairSetupLease {
 
 async fn handle_connection(
     mut stream: TcpStream,
+    mut permits: ConnectionPermits,
+    peer: IpAddr,
     state: Arc<BridgeState>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut read_buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 2048];
     let mut pair_setup = PairSetupState::new();
-    let mut pair_setup_lease = PairSetupLease::new(Arc::clone(&state));
+    let mut pair_setup_lease = PairSetupLease::new(Arc::clone(&state), peer);
     let mut pair_verify = PairVerifyState::new();
     let handshake_deadline = tokio::time::Instant::now() + state.config.handshake_timeout;
+    let mut plaintext_request_budget = MAX_PLAINTEXT_REQUESTS_PER_CONNECTION;
 
     // Phase 1: Plaintext HAP HTTP/1.1 (/pair-setup, /pair-verify, unpaired /identify),
     // strictly bounded by `handshake_timeout` to prevent unauthenticated slowloris/idle DoS.
+    // Every step inside the read arm is itself bounded by the same deadline, so a peer that
+    // pipelines requests and never reads cannot pin this connection's permits: the response
+    // write cannot outlive the handshake deadline.
     let upgraded: Option<(VerifiedController, SessionKeys)> = loop {
         tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
                     return;
                 }
             }
@@ -520,17 +1473,44 @@ async fn handle_connection(
                     Ok(0) | Err(_) => return,
                     Ok(n) => {
                         read_buf.extend_from_slice(&tmp[..n]);
-                        match process_plaintext_buffer(
-                            &mut read_buf,
-                            &mut stream,
-                            &state,
-                            &mut pair_setup,
-                            &mut pair_setup_lease,
-                            &mut pair_verify,
-                        ).await {
-                            PlaintextStep::Continue => {}
-                            PlaintextStep::Upgrade(verified) => break Some(verified),
-                            PlaintextStep::Close => return,
+                        // Same bound as the encrypted session budget exported by `session.rs`:
+                        // the plaintext endpoints (/pair-setup, /pair-verify, /identify) carry
+                        // kilobyte-sized TLV8 bodies, so this only ever stops an attack.
+                        if read_buf.len() > MAX_SESSION_PLAINTEXT_BYTES {
+                            warn!(
+                                buffered = read_buf.len(),
+                                cap = MAX_SESSION_PLAINTEXT_BYTES,
+                                "plaintext HAP session exceeded accumulation cap; closing"
+                            );
+                            let _ = write_plaintext_response(
+                                &mut stream,
+                                &invalid_value_response().encode(),
+                                handshake_deadline,
+                            ).await;
+                            return;
+                        }
+                        let step = tokio::time::timeout_at(
+                            handshake_deadline,
+                            process_plaintext_buffer(
+                                &mut read_buf,
+                                &mut stream,
+                                &state,
+                                &mut pair_setup,
+                                &mut pair_setup_lease,
+                                &mut pair_verify,
+                                peer,
+                                handshake_deadline,
+                                &mut plaintext_request_budget,
+                            ),
+                        ).await;
+                        match step {
+                            Ok(PlaintextStep::Continue) => {}
+                            Ok(PlaintextStep::Upgrade(verified)) => break Some(verified),
+                            Ok(PlaintextStep::Close) => return,
+                            Err(_) => {
+                                debug!("HAP-IP handshake deadline reached while serving plaintext requests");
+                                return;
+                            }
                         }
                     }
                 }
@@ -544,15 +1524,28 @@ async fn handle_connection(
         return;
     };
 
+    // Pair-Verify succeeded: this connection no longer needs an unauthenticated permit, so the
+    // reserved share of the connection cap stays available for peers that still have to pair.
+    permits.release_unauthenticated();
+
     // Phase 2: Encrypted ChaCha20-Poly1305 HAP session with serialized outbound writer
     // and infallible `CancellationToken` revocation.
+    //
+    // Per-connection isolation: `session_keys` come from this connection's own Pair-Verify
+    // ephemeral X25519 exchange, and `frame_reader` / `frame_writer` each own a private
+    // 64-bit nonce counter (HAP R2 Section 6.5.2). No counter, key or buffer is shared
+    // with any other controller, so N concurrent sessions cannot desynchronise each other.
     let conn_id = Uuid::now_v7();
     let conn_cancel = CancellationToken::new();
-    let (mut read_half, mut write_half) = stream.into_split();
+    let (read_half, mut write_half) = stream.into_split();
     let mut frame_reader = HapFrameReader::new(session_keys.controller_to_accessory);
     let mut frame_writer = HapFrameWriter::new(session_keys.accessory_to_controller);
 
-    let (out_tx, mut out_rx) = mpsc::channel::<OutboundCommand>(64);
+    // Bytes a controller pipelined behind `POST /pair-verify` are already-encrypted HAP
+    // frames; feed them back into the frame reader instead of discarding them.
+    let mut read_half = PrefixedReader::new(std::mem::take(&mut read_buf), read_half);
+
+    let (out_tx, mut out_rx) = mpsc::channel::<OutboundCommand>(OUTBOUND_QUEUE_CAPACITY);
     state.register_subscriber(
         conn_id,
         controller.id.clone(),
@@ -569,64 +1562,99 @@ async fn handle_connection(
         return;
     }
 
+    // Single writer task: the ONLY owner of `write_half` and `frame_writer`. HTTP responses
+    // (enqueued by this reader loop) and EVENT/1.0 frames (enqueued by the bus task through
+    // the subscriber's `Sender` clone) arrive on the same FIFO channel, so they are sealed
+    // and flushed strictly one whole message at a time and can never interleave.
     let writer_cancel = conn_cancel.clone();
     let writer_task = tokio::spawn(async move {
         loop {
             tokio::select! {
                 biased;
                 _ = writer_cancel.cancelled() => {
-                    let _ = write_half.shutdown().await;
                     break;
                 }
                 maybe_cmd = out_rx.recv() => {
                     match maybe_cmd {
                         Some(OutboundCommand::Send(plain_bytes)) => {
-                            if frame_writer
-                                .write_encrypted(&mut write_half, &plain_bytes)
-                                .await
-                                .is_err()
-                            {
+                            let write_res = tokio::time::timeout(
+                                DEFAULT_WRITE_TIMEOUT,
+                                frame_writer.write_encrypted(&mut write_half, &plain_bytes),
+                            ).await;
+                            if !matches!(write_res, Ok(Ok(()))) {
+                                debug!("HAP session writer failed or timed out; closing connection");
                                 break;
                             }
                         }
                         Some(OutboundCommand::Close) | None => {
-                            let _ = write_half.shutdown().await;
                             break;
                         }
                     }
                 }
             }
         }
+        let _ = write_half.shutdown().await;
     });
 
-    read_buf.clear();
+    // Per-session plaintext budget exported by `session.rs`: bounds how much decrypted
+    // plaintext may accumulate before one HTTP/1.1 request is complete, so an authenticated
+    // peer cannot grow the reassembly buffer without bound by streaming well-formed
+    // 1024-byte frames (HAP R2 Section 6.5.2) that never terminate a request.
+    let mut plaintext_budget = SessionPlaintextBudget::new();
 
     loop {
-        let idle_timeout = state.config.idle_timeout;
         tokio::select! {
             biased;
             _ = conn_cancel.cancelled() => {
                 break;
             }
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
+            changed = shutdown.changed() => {
+                // A closed watch channel means the sender is gone: treat it as shutdown so this
+                // loop cannot spin on an immediately-resolving `changed()` future.
+                if changed.is_err() || *shutdown.borrow() {
                     break;
                 }
             }
-            frame_res = tokio::time::timeout(idle_timeout, frame_reader.read_frame(&mut read_half)) => {
+            // No idle timeout on the read: an Apple home hub that subscribes and then only
+            // listens must never be dropped for inbound silence (HAP defines no keepalive
+            // frame). Dead peers are reaped by TCP keepalive, and when the connection cap is
+            // reached `BridgeState::evict_longest_idle_verified` evicts the longest-idle
+            // verified session instead.
+            frame_res = frame_reader.read_frame(&mut read_half) => {
                 match frame_res {
-                    Ok(Ok(Some(plaintext))) => {
+                    Ok(Some(plaintext)) => {
+                        state.touch_subscriber(conn_id);
+                        if let Err(err) = plaintext_budget.accumulate(&plaintext) {
+                            warn!(
+                                conn = %conn_id,
+                                error = %err,
+                                cap = MAX_SESSION_PLAINTEXT_BYTES,
+                                "encrypted HAP session exceeded plaintext accumulation cap; failing closed"
+                            );
+                            state.unregister_subscriber(conn_id);
+                            let _ = enqueue_response(&out_tx, invalid_value_response().encode()).await;
+                            let _ = enqueue_close(&out_tx).await;
+                            await_writer(writer_task).await;
+                            return;
+                        }
                         read_buf.extend_from_slice(&plaintext);
                         loop {
                             match try_parse_request(&mut read_buf) {
                                 Ok(Some(req)) => {
+                                    // A complete request was consumed: re-account only the
+                                    // pipelined bytes still buffered for the next request.
+                                    plaintext_budget = SessionPlaintextBudget::new();
+                                    if !read_buf.is_empty() {
+                                        let _ = plaintext_budget.accumulate(&read_buf);
+                                    }
+
                                     // Re-verify pairing & live permissions on EVERY request so
                                     // removed controllers can NEVER issue another command.
                                     let Some(live_pairing) = state.store.get_pairing(&controller.id) else {
                                         debug!("rejecting request from removed controller and closing session");
                                         state.unregister_subscriber(conn_id);
                                         conn_cancel.cancel();
-                                        let _ = writer_task.await;
+                                        await_writer(writer_task).await;
                                         return;
                                     };
                                     let live_controller = VerifiedController {
@@ -634,42 +1662,76 @@ async fn handle_connection(
                                         permissions: live_pairing.permissions,
                                     };
 
-                                    let (resp, close_after) = handle_verified_request(
-                                        req,
-                                        conn_id,
-                                        &live_controller,
-                                        &state,
-                                    )
-                                    .await;
-                                    if out_tx
-                                        .send(OutboundCommand::Send(resp.encode()))
-                                        .await
-                                        .is_err()
-                                    {
+                                    // The handler itself is raced against revocation: removing a
+                                    // controller (or this session) must stop an in-flight
+                                    // `PUT /characteristics` immediately instead of letting it
+                                    // dispatch writes until its own per-item deadlines expire.
+                                    let handled = tokio::select! {
+                                        biased;
+                                        _ = conn_cancel.cancelled() => None,
+                                        res = handle_verified_request(
+                                            req,
+                                            conn_id,
+                                            &live_controller,
+                                            &state,
+                                            &conn_cancel,
+                                        ) => Some(res),
+                                    };
+                                    let Some((resp, close_after)) = handled else {
+                                        debug!("controller session revoked while handling a request; closing");
                                         state.unregister_subscriber(conn_id);
                                         conn_cancel.cancel();
-                                        let _ = writer_task.await;
+                                        await_writer(writer_task).await;
+                                        return;
+                                    };
+                                    // Bounded enqueue: a controller that is not draining its
+                                    // outbound queue must not pin this connection's permit.
+                                    if !enqueue_response(&out_tx, resp.encode()).await {
+                                        state.unregister_subscriber(conn_id);
+                                        conn_cancel.cancel();
+                                        await_writer(writer_task).await;
                                         return;
                                     }
-                                    if close_after {
+                                    // A handler can revoke the pairing it was acting on (a
+                                    // controller removing itself), or another session can have
+                                    // removed it while this request ran: close instead of
+                                    // serving one more request from a removed controller.
+                                    if close_after || state.store.get_pairing(&controller.id).is_none() {
                                         state.unregister_subscriber(conn_id);
-                                        let _ = out_tx.send(OutboundCommand::Close).await;
-                                        let _ = writer_task.await;
+                                        let _ = enqueue_close(&out_tx).await;
+                                        await_writer(writer_task).await;
                                         return;
                                     }
                                 }
                                 Ok(None) => break,
                                 Err(err) => {
-                                    warn!(error = %err, "malformed encrypted HAP HTTP request");
+                                    let safe = http_error_log_fields(&err);
+                                    if state.allow_malformed_warn_at(peer, Instant::now()) {
+                                        warn!(
+                                            peer = %peer,
+                                            kind = safe.kind,
+                                            text_len = safe.text_len,
+                                            prefix = %safe.prefix,
+                                            "malformed encrypted HAP HTTP request"
+                                        );
+                                    } else {
+                                        debug!(
+                                            peer = %peer,
+                                            kind = safe.kind,
+                                            text_len = safe.text_len,
+                                            "malformed encrypted HAP HTTP request (warning rate-limited)"
+                                        );
+                                    }
                                     state.unregister_subscriber(conn_id);
-                                    conn_cancel.cancel();
-                                    let _ = writer_task.await;
+                                    let _ = enqueue_response(&out_tx, invalid_value_response().encode()).await;
+                                    let _ = enqueue_close(&out_tx).await;
+                                    await_writer(writer_task).await;
                                     return;
                                 }
                             }
                         }
                     }
-                    Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
+                    Ok(None) | Err(_) => break,
                 }
             }
         }
@@ -677,7 +1739,136 @@ async fn handle_connection(
 
     state.unregister_subscriber(conn_id);
     conn_cancel.cancel();
-    let _ = writer_task.await;
+    await_writer(writer_task).await;
+}
+
+/// Enqueues one HTTP response on the connection's outbound queue, bounded by
+/// [`DEFAULT_RESPONSE_ENQUEUE_TIMEOUT`].
+///
+/// Returns `false` when the writer task is gone or the controller is not draining its
+/// queue, in which case the caller must tear the connection down.
+async fn enqueue_response(out_tx: &mpsc::Sender<OutboundCommand>, bytes: Vec<u8>) -> bool {
+    matches!(
+        tokio::time::timeout(
+            DEFAULT_RESPONSE_ENQUEUE_TIMEOUT,
+            out_tx.send(OutboundCommand::Send(bytes)),
+        )
+        .await,
+        Ok(Ok(()))
+    )
+}
+
+/// Enqueues a clean close so the writer task flushes any queued response first.
+async fn enqueue_close(out_tx: &mpsc::Sender<OutboundCommand>) -> bool {
+    matches!(
+        tokio::time::timeout(
+            DEFAULT_RESPONSE_ENQUEUE_TIMEOUT,
+            out_tx.send(OutboundCommand::Close),
+        )
+        .await,
+        Ok(Ok(()))
+    )
+}
+
+/// Joins the writer task, bounded by [`DEFAULT_WRITER_SHUTDOWN_TIMEOUT`].
+///
+/// The writer's own write timeout already bounds it, but a belt-and-braces timeout keeps a
+/// wedged writer from holding a connection permit for the life of the process.
+async fn await_writer(writer_task: JoinHandle<()>) {
+    if tokio::time::timeout(DEFAULT_WRITER_SHUTDOWN_TIMEOUT, writer_task)
+        .await
+        .is_err()
+    {
+        warn!("HAP session writer task did not stop within the shutdown timeout");
+    }
+}
+
+/// `AsyncRead` adapter that drains `prefix` before delegating to `inner`.
+///
+/// A controller is allowed to pipeline its first encrypted request behind `POST /pair-verify`
+/// (it already knows both session keys once it has built M3). Discarding those bytes would
+/// silently desynchronise the AEAD frame stream, so they are replayed into the
+/// [`HapFrameReader`] in arrival order.
+struct PrefixedReader<R> {
+    prefix: Vec<u8>,
+    offset: usize,
+    inner: R,
+}
+
+impl<R> PrefixedReader<R> {
+    fn new(prefix: Vec<u8>, inner: R) -> Self {
+        Self {
+            prefix,
+            offset: 0,
+            inner,
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for PrefixedReader<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.offset < this.prefix.len() {
+            let remaining = &this.prefix[this.offset..];
+            let n = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..n]);
+            this.offset += n;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+/// Builds the canonical HAP `400 Bad Request` carrying `-70410 InvalidValueInRequest`
+/// (HAP R2 Table 6-12) used for every request-shape bound violation.
+fn invalid_value_response() -> HapHttpResponse {
+    HapHttpResponse::bad_request_json(&json!({
+        "status": HapStatus::InvalidValueInRequest.as_i32()
+    }))
+}
+
+/// Computes a deterministic, value-independent fingerprint of a `GET /accessories` payload.
+///
+/// Every `"value"` key is skipped so ordinary state changes never register as a topology
+/// change, while additions or removals of accessories, services, characteristics, IIDs,
+/// types, permissions, formats or ranges all do.
+fn structural_fingerprint(value: &Value) -> String {
+    fn walk(v: &Value, out: &mut String) {
+        match v {
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                out.push('{');
+                for k in keys {
+                    if k == "value" {
+                        continue;
+                    }
+                    out.push_str(k);
+                    out.push('=');
+                    walk(&map[k], out);
+                    out.push(';');
+                }
+                out.push('}');
+            }
+            Value::Array(items) => {
+                out.push('[');
+                for item in items {
+                    walk(item, out);
+                    out.push(',');
+                }
+                out.push(']');
+            }
+            other => out.push_str(&other.to_string()),
+        }
+    }
+
+    let mut out = String::new();
+    walk(value, &mut out);
+    out
 }
 
 enum PlaintextStep {
@@ -686,6 +1877,37 @@ enum PlaintextStep {
     Close,
 }
 
+/// Writes and flushes one plaintext handshake response, bounded by both
+/// [`DEFAULT_PLAINTEXT_WRITE_TIMEOUT`] and the remaining handshake deadline.
+///
+/// The plaintext phase owns the `TcpStream` directly, so an unauthenticated peer that stops
+/// reading must never be able to pin a connection permit on a pending `write_all`.
+async fn write_plaintext_response(
+    stream: &mut TcpStream,
+    bytes: &[u8],
+    handshake_deadline: tokio::time::Instant,
+) -> bool {
+    let deadline = std::cmp::min(
+        handshake_deadline,
+        tokio::time::Instant::now() + DEFAULT_PLAINTEXT_WRITE_TIMEOUT,
+    );
+    matches!(
+        tokio::time::timeout_at(deadline, async {
+            stream.write_all(bytes).await?;
+            stream.flush().await
+        })
+        .await,
+        Ok(Ok(()))
+    )
+}
+
+/// Serves every complete plaintext request currently buffered, up to `budget` requests.
+///
+/// `budget` is the connection's remaining plaintext request allowance: each request decrements it
+/// and the connection must upgrade to an encrypted HAP session before it runs out. The per-step
+/// cap bounds how much work one socket read can force; leftovers stay buffered and are only
+/// served after more bytes arrive, so the handshake deadline still bounds the connection.
+#[allow(clippy::too_many_arguments)]
 async fn process_plaintext_buffer(
     read_buf: &mut Vec<u8>,
     stream: &mut TcpStream,
@@ -693,21 +1915,28 @@ async fn process_plaintext_buffer(
     pair_setup: &mut PairSetupState,
     pair_setup_lease: &mut PairSetupLease,
     pair_verify: &mut PairVerifyState,
+    peer: IpAddr,
+    handshake_deadline: tokio::time::Instant,
+    budget: &mut usize,
 ) -> PlaintextStep {
+    let mut served_this_step = 0usize;
     loop {
+        if *budget == 0 {
+            // The connection spent its whole plaintext allowance without upgrading: close it
+            // now instead of holding a permit until the handshake deadline.
+            return PlaintextStep::Close;
+        }
+        if served_this_step >= MAX_PLAINTEXT_REQUESTS_PER_STEP {
+            return PlaintextStep::Continue;
+        }
         match try_parse_request(read_buf) {
             Ok(Some(req)) => {
-                let (resp, upgrade) = handle_plaintext_request(
-                    req,
-                    state,
-                    pair_setup,
-                    pair_setup_lease,
-                    pair_verify,
-                )
-                .await;
-                if stream.write_all(&resp.encode()).await.is_err()
-                    || stream.flush().await.is_err()
-                {
+                served_this_step += 1;
+                *budget = budget.saturating_sub(1);
+                let (resp, upgrade) =
+                    handle_plaintext_request(req, state, pair_setup, pair_setup_lease, pair_verify)
+                        .await;
+                if !write_plaintext_response(stream, &resp.encode(), handshake_deadline).await {
                     return PlaintextStep::Close;
                 }
                 if let Some(verified) = upgrade {
@@ -716,7 +1945,32 @@ async fn process_plaintext_buffer(
             }
             Ok(None) => return PlaintextStep::Continue,
             Err(err) => {
-                warn!(error = %err, "malformed plaintext HAP HTTP request");
+                // Includes `HeadersTooLarge` / `BodyTooLarge` from the shared HTTP parser:
+                // answer with a HAP status code instead of dropping the peer silently. The
+                // error carries attacker bytes, so only log-safe fields are recorded.
+                let safe = http_error_log_fields(&err);
+                if state.allow_malformed_warn_at(peer, Instant::now()) {
+                    warn!(
+                        peer = %peer,
+                        kind = safe.kind,
+                        text_len = safe.text_len,
+                        prefix = %safe.prefix,
+                        "malformed plaintext HAP HTTP request"
+                    );
+                } else {
+                    debug!(
+                        peer = %peer,
+                        kind = safe.kind,
+                        text_len = safe.text_len,
+                        "malformed plaintext HAP HTTP request (warning rate-limited)"
+                    );
+                }
+                let _ = write_plaintext_response(
+                    stream,
+                    &invalid_value_response().encode(),
+                    handshake_deadline,
+                )
+                .await;
                 return PlaintextStep::Close;
             }
         }
@@ -732,7 +1986,8 @@ async fn handle_plaintext_request(
 ) -> (HapHttpResponse, Option<(VerifiedController, SessionKeys)>) {
     match (req.method.as_str(), req.path.as_str()) {
         ("POST", "/pair-setup") => {
-            if !pair_setup_lease.try_acquire() {
+            let kind = PairSetupRequestKind::from_body(&req.body);
+            if !pair_setup_lease.try_acquire(kind) {
                 // If our own lease expired mid-handshake, reset local PairSetupState cleanly.
                 *pair_setup = PairSetupState::new();
                 let mut busy = TlvList::new();
@@ -749,9 +2004,16 @@ async fn handle_plaintext_request(
                 .await;
             if !pair_setup.is_active() {
                 pair_setup_lease.release();
+            } else if kind == PairSetupRequestKind::M3 {
+                // A valid M3 proof: possession of the setup code was just demonstrated, so the
+                // lease may now be held for the full TTL and this peer's M1 cooldown is cleared.
+                pair_setup_lease.extend();
             }
             if reply.newly_paired {
                 state.failed_pair_attempts.store(0, Ordering::Relaxed);
+                // M6 is the exact moment the FIRST controller finishes Pair-Setup, so `sf`
+                // must flip 1 -> 0 here (HAP R2 Section 6.4.1 / Table 6-7). The publish is
+                // deduplicated, so this is a no-op on the LAN if nothing changed.
                 state.publish_advertisement().await;
             }
             (HapHttpResponse::ok_tlv8(reply.tlv_bytes), None)
@@ -787,6 +2049,7 @@ async fn handle_verified_request(
     conn_id: Uuid,
     controller: &VerifiedController,
     state: &BridgeState,
+    conn_cancel: &CancellationToken,
 ) -> (HapHttpResponse, bool) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/accessories") => {
@@ -795,9 +2058,10 @@ async fn handle_verified_request(
             (HapHttpResponse::ok_json(&payload), false)
         }
         ("GET", "/characteristics") => (handle_get_characteristics(&req, state).await, false),
-        ("PUT", "/characteristics") => {
-            (handle_put_characteristics(&req, conn_id, state).await, false)
-        }
+        ("PUT", "/characteristics") => (
+            handle_put_characteristics(&req, conn_id, controller, state, conn_cancel).await,
+            false,
+        ),
         ("POST", "/pairings") => {
             let reply = handle_pairings(&req.body, controller, state.store.as_ref());
             let mut close_self = false;
@@ -811,9 +2075,18 @@ async fn handle_verified_request(
                     state.disconnect_controller_except(removed_id, None);
                 }
             }
-            if reply.became_unpaired {
-                state.publish_advertisement().await;
-            }
+            // Re-publish unconditionally rather than trusting `reply.became_unpaired`:
+            // `handle_pairings` can still return an error reply *after* it has already removed a
+            // pairing from the store, but only in one case now — the last admin was removed and
+            // the follow-up `clear_all_pairings` could not be committed. A failed
+            // `remove_pairing` is transactional, so memory and disk are left untouched and the
+            // target is reported in `removed_controller_ids` purely so its sessions are closed.
+            // In the `clear_all_pairings` case the bridge may really be unpaired while
+            // `became_unpaired` is `false` and `sf` would stay stuck at 0. This also covers
+            // removal performed by a different controller and a controller removing itself.
+            // Redundant publishes are suppressed, so this costs nothing on the LAN when nothing
+            // changed.
+            state.publish_advertisement().await;
             (HapHttpResponse::ok_tlv8(reply.tlv_bytes), close_self)
         }
         ("POST", "/identify") => {
@@ -834,28 +2107,38 @@ async fn handle_get_characteristics(
     state: &BridgeState,
 ) -> HapHttpResponse {
     let Some(ids_raw) = req.query.get("id") else {
-        return HapHttpResponse::bad_request_json(&json!({
-            "status": HapStatus::InvalidValueInRequest.as_i32()
-        }));
+        return invalid_value_response();
     };
+
+    // Bound the query before doing any work: a controller cannot make the bridge parse an
+    // unbounded id list or allocate an unbounded result vector.
+    if ids_raw.len() > MAX_ID_QUERY_BYTES {
+        return invalid_value_response();
+    }
+
+    let mut targets: Vec<(u64, u64)> = Vec::new();
+    for pair in ids_raw.split(',') {
+        if targets.len() >= MAX_GET_CHARACTERISTICS_IDS {
+            return invalid_value_response();
+        }
+        let Some((aid_s, iid_s)) = pair.split_once('.') else {
+            return invalid_value_response();
+        };
+        let (Ok(aid), Ok(iid)) = (aid_s.parse::<u64>(), iid_s.parse::<u64>()) else {
+            return invalid_value_response();
+        };
+        targets.push((aid, iid));
+    }
+    if targets.is_empty() {
+        return invalid_value_response();
+    }
 
     state.refresh_accessories().await;
 
-    let mut results = Vec::new();
+    let mut results = Vec::with_capacity(targets.len());
     let mut any_error = false;
 
-    for pair in ids_raw.split(',') {
-        let Some((aid_s, iid_s)) = pair.split_once('.') else {
-            return HapHttpResponse::bad_request_json(&json!({
-                "status": HapStatus::InvalidValueInRequest.as_i32()
-            }));
-        };
-        let (Ok(aid), Ok(iid)) = (aid_s.parse::<u64>(), iid_s.parse::<u64>()) else {
-            return HapHttpResponse::bad_request_json(&json!({
-                "status": HapStatus::InvalidValueInRequest.as_i32()
-            }));
-        };
-
+    for (aid, iid) in targets {
         match state.mapper.read().read_characteristic(aid, iid) {
             Ok(val) => {
                 results.push(json!({
@@ -909,28 +2192,65 @@ struct PutCharacteristicItem {
     r: Option<bool>,
 }
 
+/// Handles one `PUT /characteristics` request.
+///
+/// Three bounds keep a single request from outliving the controller's authorisation:
+///
+/// * the pairing is re-checked (and `conn_cancel` polled) **before every item**, so a controller
+///   removed mid-request stops dispatching Totem Requests immediately and the remaining items are
+///   answered with [`HapStatus::InsufficientPrivileges`];
+/// * every `AdapterContext::request` is bounded by the request's own overall deadline
+///   ([`DEFAULT_PUT_TOTAL_TIMEOUT`]), and the remaining items are answered with
+///   [`HapStatus::OperationTimedOut`] once it passes;
+/// * the caller additionally races this whole handler against `conn_cancel`.
 async fn handle_put_characteristics(
     req: &HapHttpRequest,
     conn_id: Uuid,
+    controller: &VerifiedController,
     state: &BridgeState,
+    conn_cancel: &CancellationToken,
 ) -> HapHttpResponse {
+    // Bound the body before parsing: a controller cannot force an unbounded JSON parse or
+    // an unbounded number of per-item Totem Requests from one message.
+    if req.body.len() > MAX_CHARACTERISTICS_BODY_BYTES {
+        return invalid_value_response();
+    }
+
     let Ok(body) = serde_json::from_slice::<PutCharacteristicsBody>(&req.body) else {
-        return HapHttpResponse::bad_request_json(&json!({
-            "status": HapStatus::InvalidValueInRequest.as_i32()
-        }));
+        return invalid_value_response();
     };
 
-    if body.characteristics.is_empty() {
-        return HapHttpResponse::bad_request_json(&json!({
-            "status": HapStatus::InvalidValueInRequest.as_i32()
-        }));
+    if body.characteristics.is_empty() || body.characteristics.len() > MAX_PUT_CHARACTERISTICS_ITEMS
+    {
+        return invalid_value_response();
     }
 
     let mut statuses = Vec::with_capacity(body.characteristics.len());
     let mut any_error = false;
     let mut any_write_response = false;
+    let deadline = tokio::time::Instant::now() + DEFAULT_PUT_TOTAL_TIMEOUT;
 
-    for item in body.characteristics {
+    let mut items = body.characteristics.into_iter();
+    while let Some(item) = items.next() {
+        // Revocation check before EVERY item: a removed controller must not keep issuing Totem
+        // Requests (locks, garage doors) for the rest of a large body.
+        let abort_status =
+            if conn_cancel.is_cancelled() || state.store.get_pairing(&controller.id).is_none() {
+                Some(HapStatus::InsufficientPrivileges)
+            } else if tokio::time::Instant::now() >= deadline {
+                Some(HapStatus::OperationTimedOut)
+            } else {
+                None
+            };
+        if let Some(status) = abort_status {
+            any_error = true;
+            push_item_status(&mut statuses, item.aid, item.iid, status, None);
+            for rest in items {
+                push_item_status(&mut statuses, rest.aid, rest.iid, status, None);
+            }
+            break;
+        }
+
         let mut item_status = HapStatus::Success;
         let mut response_val: Option<Value> = None;
 
@@ -974,31 +2294,46 @@ async fn handle_put_characteristics(
                         );
                         let corr_id = req_event.correlation_id();
                         if let Some(cid) = corr_id {
-                            state.in_flight_originators.write().insert(cid, conn_id);
+                            state.record_originator(cid, conn_id);
                         }
-                        let req_res = state.ctx.request(req_event).await;
+                        // The whole request, not just each item, is bounded by `deadline`.
+                        let req_res =
+                            tokio::time::timeout_at(deadline, state.ctx.request(req_event)).await;
                         match req_res {
-                            Ok(reply) => match reply.kind {
+                            Err(_) => {
+                                item_status = HapStatus::OperationTimedOut;
+                            }
+                            Ok(Ok(reply)) => match reply.kind {
                                 EventKind::Response { .. } => {
-                                    // Update local cache immediately and notify OTHER subscribed controllers.
-                                    let updates = state.mapper.write().apply_totem_event(
-                                        reply.thing_id,
-                                        &reply.schema,
-                                        &reply.payload,
-                                    );
-                                    if !updates.is_empty() {
-                                        state.broadcast_characteristic_updates(
-                                            &updates,
-                                            Some(conn_id),
+                                    if let Some(status) = error_response_status(&reply) {
+                                        // The handler answered with a correlated error
+                                        // Response: nothing acted. Report a real HAP failure,
+                                        // leave the cached characteristic value untouched and
+                                        // broadcast no EVENT/1.0, so Apple Home does not show
+                                        // a write as succeeded and invite a retry of a
+                                        // physical actuation.
+                                        item_status = status;
+                                    } else {
+                                        // Update local cache immediately and notify OTHER subscribed controllers.
+                                        let updates = state.mapper.write().apply_totem_event(
+                                            reply.thing_id,
+                                            &reply.schema,
+                                            &reply.payload,
                                         );
-                                    }
-                                    if item.r.unwrap_or(false) {
-                                        any_write_response = true;
-                                        response_val = state
-                                            .mapper
-                                            .read()
-                                            .read_characteristic(item.aid, item.iid)
-                                            .ok();
+                                        if !updates.is_empty() {
+                                            state.broadcast_characteristic_updates(
+                                                &updates,
+                                                Some(conn_id),
+                                            );
+                                        }
+                                        if item.r.unwrap_or(false) {
+                                            any_write_response = true;
+                                            response_val = state
+                                                .mapper
+                                                .read()
+                                                .read_characteristic(item.aid, item.iid)
+                                                .ok();
+                                        }
                                     }
                                 }
                                 EventKind::Rejection { reason, .. } => {
@@ -1008,19 +2343,19 @@ async fn handle_put_characteristics(
                                     item_status = HapStatus::ServiceCommunicationFailure;
                                 }
                             },
-                            Err(CoreError::Denied(_)) => {
+                            Ok(Err(CoreError::Denied(_))) => {
                                 item_status = HapStatus::InsufficientPrivileges;
                             }
-                            Err(CoreError::RateLimited { .. }) => {
+                            Ok(Err(CoreError::RateLimited { .. })) => {
                                 item_status = HapStatus::ResourceBusy;
                             }
-                            Err(_) => {
+                            Ok(Err(_)) => {
                                 item_status = HapStatus::ServiceCommunicationFailure;
                             }
                         }
-                        if let Some(cid) = corr_id {
-                            state.in_flight_originators.write().remove(&cid);
-                        }
+                        // The suppression entry is deliberately NOT removed here: the observer
+                        // subscription may still deliver this Response after `request` resolves,
+                        // and removing it early would echo the write back to this controller.
                     }
                 }
             }
@@ -1029,15 +2364,7 @@ async fn handle_put_characteristics(
         if item_status != HapStatus::Success {
             any_error = true;
         }
-        let mut entry = json!({
-            "aid": item.aid,
-            "iid": item.iid,
-            "status": item_status.as_i32(),
-        });
-        if let Some(rv) = response_val {
-            entry["value"] = rv;
-        }
-        statuses.push(entry);
+        push_item_status(&mut statuses, item.aid, item.iid, item_status, response_val);
     }
 
     if any_error {
@@ -1049,6 +2376,71 @@ async fn handle_put_characteristics(
     }
 }
 
+/// Appends one HAP per-item status entry (HAP R2 Section 6.7.2) to `statuses`.
+fn push_item_status(
+    statuses: &mut Vec<Value>,
+    aid: u64,
+    iid: u64,
+    status: HapStatus,
+    value: Option<Value>,
+) {
+    let mut entry = json!({
+        "aid": aid,
+        "iid": iid,
+        "status": status.as_i32(),
+    });
+    if let Some(rv) = value {
+        entry["value"] = rv;
+    }
+    statuses.push(entry);
+}
+
+/// Schema family of the correlated error `Response` Totem request handlers emit
+/// (`adapter.error@1` in `totem-adapter-sdk`).
+const ADAPTER_ERROR_SCHEMA_PREFIX: &str = "adapter.error@";
+
+/// `adapter.error@1` `code` values that clearly mean "the request payload itself was
+/// rejected", which HAP answers with `-70410 InvalidValueInRequest` rather than the generic
+/// `-70402 ServiceCommunicationFailure` (HAP R2 Table 6-12).
+const VALIDATION_ERROR_CODES: &[&str] = &[
+    "invalid_payload",
+    "invalid_value",
+    "invalid_argument",
+    "validation_error",
+    "out_of_range",
+    "unsupported_schema",
+];
+
+/// Classifies a correlated `Response` event as an error, returning the HAP status to report.
+///
+/// A `Response` is an error when it carries the `adapter.error@1` schema family or a payload
+/// with `"ok": false`. Anything else is a successful confirmation and returns `None`.
+///
+/// The default is [`HapStatus::ServiceCommunicationFailure`]; only a payload whose `code`
+/// names a validation failure is reported as [`HapStatus::InvalidValueInRequest`], because
+/// that is the one case where the controller's own value was at fault.
+fn error_response_status(reply: &Event) -> Option<HapStatus> {
+    let schema_is_error = reply
+        .schema
+        .as_str()
+        .starts_with(ADAPTER_ERROR_SCHEMA_PREFIX);
+    let payload_says_failed = reply.payload.get("ok").and_then(Value::as_bool) == Some(false);
+    if !schema_is_error && !payload_says_failed {
+        return None;
+    }
+
+    let code = reply
+        .payload
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if VALIDATION_ERROR_CODES.contains(&code) {
+        Some(HapStatus::InvalidValueInRequest)
+    } else {
+        Some(HapStatus::ServiceCommunicationFailure)
+    }
+}
+
 /// Translates a `totem-core` synthetic `RejectionReason` into the exact HAP R2 status code.
 pub fn map_rejection_to_hap_status(reason: &RejectionReason) -> HapStatus {
     match reason {
@@ -1057,5 +2449,1876 @@ pub fn map_rejection_to_hap_status(reason: &RejectionReason) -> HapStatus {
         RejectionReason::Timeout => HapStatus::OperationTimedOut,
         RejectionReason::RateLimited { .. } => HapStatus::ResourceBusy,
         RejectionReason::LoopDetected { .. } => HapStatus::ServiceCommunicationFailure,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter::HomeKitBridgeAdapter;
+    use crate::mdns::InMemoryAdvertiser;
+    use crate::store::{InMemoryPairingStore, PairedController};
+    use crate::tlv8::PairingPermissions;
+
+    use async_trait::async_trait;
+    use std::sync::atomic::AtomicBool;
+    use totem_core::{
+        Adapter, AdapterManifest, BusAction, DeliveryClass, EventBus, Grant, GrantEffect, PathGlob,
+        PrincipalId, PrincipalKind, RouteFilter, Schema, SubscriberClass, Supervisor,
+    };
+
+    fn schema(name: &str) -> SchemaName {
+        SchemaName::parse(name).expect("static schema name valid")
+    }
+
+    /// Minimal supervised adapter that only publishes its `AdapterContext` so tests can
+    /// build a real `BridgeState` without starting a TCP listener.
+    struct CtxCaptureAdapter {
+        manifest: AdapterManifest,
+        slot: Arc<RwLock<Option<AdapterContext>>>,
+    }
+
+    #[async_trait]
+    impl Adapter for CtxCaptureAdapter {
+        fn manifest(&self) -> &AdapterManifest {
+            &self.manifest
+        }
+
+        async fn run(
+            &self,
+            ctx: AdapterContext,
+            mut shutdown: watch::Receiver<bool>,
+        ) -> Result<(), CoreError> {
+            *self.slot.write() = Some(ctx);
+            let _ = shutdown.changed().await;
+            Ok(())
+        }
+    }
+
+    struct Harness {
+        state: Arc<BridgeState>,
+        advertiser: Arc<InMemoryAdvertiser>,
+        store: Arc<InMemoryPairingStore>,
+        bus: Arc<EventBus>,
+        supervisor: Arc<Supervisor>,
+    }
+
+    async fn harness() -> Harness {
+        let bus = EventBus::new("homekit-server-unit-bus");
+        let supervisor = Supervisor::new(Arc::clone(&bus));
+
+        let scope = PathGlob::new("/rooms/**").expect("static scope valid");
+        let manifest = HomeKitBridgeAdapter::default_manifest(&scope);
+        let slot: Arc<RwLock<Option<AdapterContext>>> = Arc::new(RwLock::new(None));
+        let capture = Arc::new(CtxCaptureAdapter {
+            manifest,
+            slot: Arc::clone(&slot),
+        });
+        supervisor
+            .start_root_adapter(capture)
+            .expect("start ctx capture adapter");
+
+        // Wait for `run` to publish the context.
+        let mut ctx = None;
+        for _ in 0..200 {
+            if let Some(found) = slot.read().clone() {
+                ctx = Some(found);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let ctx = ctx.expect("capture adapter published its AdapterContext");
+
+        for name in [
+            "switch@1",
+            "brightness@1",
+            "switch.request@1",
+            "brightness.request@1",
+        ] {
+            let _ = bus
+                .schemas()
+                .register(Schema::new(schema(name), json!({ "type": "object" })));
+        }
+
+        let store = Arc::new(
+            InMemoryPairingStore::new("02:11:22:33:44:55", "314-15-926").expect("valid setup code"),
+        );
+        let advertiser = Arc::new(InMemoryAdvertiser::new());
+        let config = HomeKitBridgeConfig {
+            bridge_name: "Totem Bridge".to_string(),
+            ..HomeKitBridgeConfig::default()
+        };
+
+        let state = BridgeState::new(
+            ctx,
+            config,
+            Arc::clone(&store) as Arc<dyn PairingStore>,
+            Arc::clone(&advertiser) as Arc<dyn Advertiser>,
+            ProjectionRegistry::with_builtins(),
+        );
+        state.bound_port.store(51_826, Ordering::Relaxed);
+
+        Harness {
+            state,
+            advertiser,
+            store,
+            bus,
+            supervisor,
+        }
+    }
+
+    fn admin_controller(id: &[u8], ltpk_byte: u8) -> PairedController {
+        PairedController {
+            id: id.to_vec(),
+            ltpk: [ltpk_byte; 32],
+            permissions: PairingPermissions::Admin,
+        }
+    }
+
+    fn verified_admin(id: &[u8]) -> VerifiedController {
+        VerifiedController {
+            id: id.to_vec(),
+            permissions: PairingPermissions::Admin,
+        }
+    }
+
+    fn get_request(query: &str) -> HapHttpRequest {
+        let mut query_map = HashMap::new();
+        query_map.insert("id".to_string(), query.to_string());
+        HapHttpRequest {
+            method: "GET".to_string(),
+            path: "/characteristics".to_string(),
+            query: query_map,
+            headers: HashMap::new(),
+            body: Vec::new(),
+        }
+    }
+
+    fn put_request(body: Vec<u8>) -> HapHttpRequest {
+        HapHttpRequest {
+            method: "PUT".to_string(),
+            path: "/characteristics".to_string(),
+            query: HashMap::new(),
+            headers: HashMap::new(),
+            body,
+        }
+    }
+
+    fn status_of(resp: &HapHttpResponse) -> i32 {
+        serde_json::from_slice::<Value>(&resp.body)
+            .ok()
+            .and_then(|v| v.get("status").and_then(Value::as_i64))
+            .map(|v| v as i32)
+            .unwrap_or(i32::MIN)
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Live mDNS `sf` / `c#` transitions
+    // ---------------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn unpaired_boot_publishes_sf_1_and_c_1() {
+        let h = harness().await;
+        h.state.refresh_accessories().await;
+        h.state.publish_advertisement().await;
+
+        assert_eq!(h.advertiser.publish_count(), 1);
+        let ad = h.advertiser.latest().expect("boot advertisement published");
+        assert_eq!(ad.status_flags, 1, "unpaired bridge must advertise sf=1");
+        assert_eq!(ad.config_number, 1, "fresh store starts at c#=1");
+        assert_eq!(ad.port, 51_826);
+        assert_eq!(ad.device_id, "02:11:22:33:44:55");
+        let txt = ad.txt_records();
+        assert_eq!(txt.get("sf").map(String::as_str), Some("1"));
+        assert_eq!(txt.get("c#").map(String::as_str), Some("1"));
+    }
+
+    #[tokio::test]
+    async fn first_pairing_flips_sf_to_0_without_changing_c_number() {
+        let h = harness().await;
+        h.state.refresh_accessories().await;
+        h.state.publish_advertisement().await;
+        assert_eq!(h.advertiser.txt_transitions(), vec![(1, 1)]);
+
+        // What `PairSetupState::handle_m5` does on a successful M6.
+        h.store
+            .put_pairing(admin_controller(b"ios-iphone", 0x11))
+            .expect("persist first pairing");
+        h.state.publish_advertisement().await;
+
+        assert_eq!(
+            h.advertiser.txt_transitions(),
+            vec![(1, 1), (0, 1)],
+            "sf must flip 1 -> 0 the moment the first controller finishes Pair-Setup, \
+             and c# must not move for a pairing change"
+        );
+    }
+
+    #[tokio::test]
+    async fn adding_an_accessory_bumps_c_number_and_keeps_sf_0() {
+        let h = harness().await;
+        h.state.refresh_accessories().await;
+        h.state.publish_advertisement().await;
+        h.store
+            .put_pairing(admin_controller(b"ios-iphone", 0x11))
+            .expect("persist first pairing");
+        h.state.publish_advertisement().await;
+        assert_eq!(h.advertiser.txt_transitions(), vec![(1, 1), (0, 1)]);
+
+        // Mount a new bridged Thing under the bridge's `/rooms/**` scope.
+        h.bus
+            .paths()
+            .register(
+                Path::new("/rooms/living/lamp").expect("static path valid"),
+                vec![schema("switch@1"), schema("brightness@1")],
+                vec![schema("switch.request@1"), schema("brightness.request@1")],
+            )
+            .expect("register lamp thing");
+        h.state.refresh_accessories().await;
+
+        assert_eq!(
+            h.advertiser.txt_transitions(),
+            vec![(1, 1), (0, 1), (0, 2)],
+            "a bridged accessory appearing is a topology change: c# must increase, sf stays 0"
+        );
+
+        // Removing the accessory is also a topology change and bumps c# again.
+        h.bus
+            .paths()
+            .unmount(&Path::new("/rooms/living/lamp").expect("static path valid"))
+            .expect("unmount lamp thing");
+        h.state.refresh_accessories().await;
+        assert_eq!(
+            h.advertiser.txt_transitions(),
+            vec![(1, 1), (0, 1), (0, 2), (0, 3)]
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_the_last_pairing_flips_sf_back_to_1() {
+        let h = harness().await;
+        h.state.refresh_accessories().await;
+        h.state.publish_advertisement().await;
+        h.store
+            .put_pairing(admin_controller(b"ios-iphone", 0x11))
+            .expect("persist first pairing");
+        h.store
+            .put_pairing(admin_controller(b"ios-ipad", 0x22))
+            .expect("persist second pairing");
+        h.state.publish_advertisement().await;
+        assert_eq!(h.advertiser.txt_transitions(), vec![(1, 1), (0, 1)]);
+
+        // A *different* controller removes one pairing: sf must stay 0.
+        h.store
+            .remove_pairing(b"ios-ipad")
+            .expect("remove ipad pairing");
+        h.state.publish_advertisement().await;
+        assert_eq!(
+            h.advertiser.txt_transitions(),
+            vec![(1, 1), (0, 1)],
+            "sf stays 0 while a pairing remains; nothing changed so nothing is republished"
+        );
+
+        // The remaining controller removes itself: sf must flip back to 1.
+        h.store
+            .remove_pairing(b"ios-iphone")
+            .expect("remove iphone pairing");
+        h.state.publish_advertisement().await;
+        assert_eq!(
+            h.advertiser.txt_transitions(),
+            vec![(1, 1), (0, 1), (1, 1)],
+            "sf must flip 0 -> 1 the moment the last pairing is removed"
+        );
+    }
+
+    #[tokio::test]
+    async fn redundant_refresh_publishes_nothing_new() {
+        let h = harness().await;
+        h.bus
+            .paths()
+            .register(
+                Path::new("/rooms/kitchen/lamp").expect("static path valid"),
+                vec![schema("switch@1")],
+                vec![schema("switch.request@1")],
+            )
+            .expect("register lamp thing");
+        h.store
+            .put_pairing(admin_controller(b"ios-iphone", 0x11))
+            .expect("persist first pairing");
+
+        h.state.refresh_accessories().await;
+        h.state.publish_advertisement().await;
+        let baseline = h.advertiser.publish_count();
+        let baseline_txt = h.advertiser.txt_transitions();
+        assert_eq!(baseline, 1);
+
+        // Ten no-op refreshes and ten no-op publishes must not touch the LAN once.
+        for _ in 0..10 {
+            h.state.refresh_accessories().await;
+            h.state.publish_advertisement().await;
+        }
+        assert_eq!(
+            h.advertiser.publish_count(),
+            baseline,
+            "identical advertisements must be suppressed"
+        );
+        assert_eq!(h.advertiser.txt_transitions(), baseline_txt);
+
+        // A real state change is not a topology change: c# and sf must not move.
+        let lamp_tid = h
+            .bus
+            .paths()
+            .resolve(&Path::new("/rooms/kitchen/lamp").expect("static path valid"))
+            .expect("lamp thing id");
+        let event = Event::fact(
+            lamp_tid,
+            Path::new("/rooms/kitchen/lamp").expect("static path valid"),
+            schema("switch@1"),
+            json!({ "on": true }),
+            h.state.ctx.principal().clone(),
+            Origin::Adapter,
+        );
+        h.state.handle_bus_event(&event).await;
+        assert_eq!(h.advertiser.publish_count(), baseline);
+        assert_eq!(h.advertiser.txt_transitions(), baseline_txt);
+    }
+
+    #[tokio::test]
+    async fn config_number_never_leaves_1_to_65535_through_refresh() {
+        let h = harness().await;
+        h.state.refresh_accessories().await;
+        h.state.publish_advertisement().await;
+
+        // Drive the store to the 16-bit ceiling, then force one more topology change.
+        while h.store.bridge_identity().config_number != crate::store::MAX_CONFIG_NUMBER {
+            h.store.bump_config_number();
+        }
+        h.bus
+            .paths()
+            .register(
+                Path::new("/rooms/garage/door").expect("static path valid"),
+                vec![schema("switch@1")],
+                vec![schema("switch.request@1")],
+            )
+            .expect("register garage thing");
+        h.state.refresh_accessories().await;
+
+        let ad = h.advertiser.latest().expect("advertisement published");
+        assert_eq!(
+            ad.config_number,
+            crate::store::MIN_CONFIG_NUMBER,
+            "c# must wrap to 1, never 0"
+        );
+    }
+
+    #[tokio::test]
+    async fn unpublish_clears_suppression_so_restart_readvertises() {
+        let h = harness().await;
+        h.state.refresh_accessories().await;
+        h.state.publish_advertisement().await;
+        assert_eq!(h.advertiser.publish_count(), 1);
+
+        h.state.unpublish_advertisement().await;
+        assert!(h.advertiser.is_unpublished());
+
+        h.state.publish_advertisement().await;
+        assert_eq!(
+            h.advertiser.publish_count(),
+            2,
+            "after a goodbye the same advertisement must be published again"
+        );
+        assert!(!h.advertiser.is_unpublished());
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Request-shape bounds
+    // ---------------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn get_characteristics_rejects_missing_overlong_and_oversized_id_lists() {
+        let h = harness().await;
+
+        // Missing `id` entirely.
+        let resp = handle_get_characteristics(
+            &HapHttpRequest {
+                method: "GET".to_string(),
+                path: "/characteristics".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            },
+            &h.state,
+        )
+        .await;
+        assert_eq!(resp.status, 400);
+        assert_eq!(status_of(&resp), HapStatus::InvalidValueInRequest.as_i32());
+
+        // `id` query string longer than MAX_ID_QUERY_BYTES.
+        let long_id = (0..(MAX_ID_QUERY_BYTES / 2 + 8))
+            .map(|i| format!("{i}.{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(long_id.len() > MAX_ID_QUERY_BYTES);
+        let resp = handle_get_characteristics(&get_request(&long_id), &h.state).await;
+        assert_eq!(resp.status, 400);
+        assert_eq!(status_of(&resp), HapStatus::InvalidValueInRequest.as_i32());
+
+        // More ids than MAX_GET_CHARACTERISTICS_IDS, while staying inside the byte cap.
+        let many_ids = (0..=MAX_GET_CHARACTERISTICS_IDS)
+            .map(|i| format!("2.{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(many_ids.len() <= MAX_ID_QUERY_BYTES);
+        let resp = handle_get_characteristics(&get_request(&many_ids), &h.state).await;
+        assert_eq!(resp.status, 400);
+        assert_eq!(status_of(&resp), HapStatus::InvalidValueInRequest.as_i32());
+
+        // Exactly at the cap is accepted (unknown aids yield a 207 Multi-Status, not 400).
+        let at_cap = (0..MAX_GET_CHARACTERISTICS_IDS)
+            .map(|i| format!("2.{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let resp = handle_get_characteristics(&get_request(&at_cap), &h.state).await;
+        assert_eq!(resp.status, 207);
+
+        // Malformed pair still rejected.
+        let resp = handle_get_characteristics(&get_request("2"), &h.state).await;
+        assert_eq!(resp.status, 400);
+        assert_eq!(status_of(&resp), HapStatus::InvalidValueInRequest.as_i32());
+    }
+
+    #[tokio::test]
+    async fn put_characteristics_rejects_oversized_body_and_too_many_items() {
+        let h = harness().await;
+        let conn_id = Uuid::now_v7();
+        let controller = verified_admin(b"ios-iphone");
+        let cancel = CancellationToken::new();
+
+        // Body larger than MAX_CHARACTERISTICS_BODY_BYTES (never parsed).
+        let huge = vec![b' '; MAX_CHARACTERISTICS_BODY_BYTES + 1];
+        let resp =
+            handle_put_characteristics(&put_request(huge), conn_id, &controller, &h.state, &cancel)
+                .await;
+        assert_eq!(resp.status, 400);
+        assert_eq!(status_of(&resp), HapStatus::InvalidValueInRequest.as_i32());
+
+        // More items than MAX_PUT_CHARACTERISTICS_ITEMS.
+        let items: Vec<Value> = (0..=MAX_PUT_CHARACTERISTICS_ITEMS)
+            .map(|i| json!({ "aid": 1, "iid": i, "ev": true }))
+            .collect();
+        let body = serde_json::to_vec(&json!({ "characteristics": items })).expect("serialize");
+        assert!(body.len() <= MAX_CHARACTERISTICS_BODY_BYTES);
+        let resp =
+            handle_put_characteristics(&put_request(body), conn_id, &controller, &h.state, &cancel)
+                .await;
+        assert_eq!(resp.status, 400);
+        assert_eq!(status_of(&resp), HapStatus::InvalidValueInRequest.as_i32());
+
+        // Empty list rejected.
+        let body = br#"{"characteristics":[]}"#.to_vec();
+        let resp =
+            handle_put_characteristics(&put_request(body), conn_id, &controller, &h.state, &cancel)
+                .await;
+        assert_eq!(resp.status, 400);
+        assert_eq!(status_of(&resp), HapStatus::InvalidValueInRequest.as_i32());
+
+        // Not JSON rejected.
+        let resp = handle_put_characteristics(
+            &put_request(b"not json".to_vec()),
+            conn_id,
+            &controller,
+            &h.state,
+            &cancel,
+        )
+        .await;
+        assert_eq!(resp.status, 400);
+        assert_eq!(status_of(&resp), HapStatus::InvalidValueInRequest.as_i32());
+    }
+
+    #[test]
+    fn plaintext_cap_exceeds_one_maximum_size_legal_request() {
+        // Compile-time checked: a maximal legal request on any HAP endpoint must fit inside
+        // the per-session plaintext budget exported by `session.rs`, and the per-endpoint
+        // caps must sit inside the transport-wide caps enforced by `http.rs`.
+        const _: () = assert!(
+            crate::http::MAX_HEADER_BYTES + MAX_CHARACTERISTICS_BODY_BYTES
+                <= MAX_SESSION_PLAINTEXT_BYTES
+        );
+        const _: () = assert!(MAX_CHARACTERISTICS_BODY_BYTES <= crate::http::MAX_BODY_BYTES);
+        const _: () = assert!(MAX_ID_QUERY_BYTES <= crate::http::MAX_HEADER_BYTES);
+        const _: () = assert!(MAX_PUT_CHARACTERISTICS_ITEMS > 0);
+        const _: () = assert!(MAX_GET_CHARACTERISTICS_IDS > 0);
+        const _: () = assert!(OUTBOUND_QUEUE_CAPACITY >= 4);
+        const _: () = assert!(DEFAULT_MAX_CONNECTIONS >= 4);
+
+        // A maximal 256-item PUT body must actually fit in the accepted body size.
+        let items: Vec<Value> = (0..MAX_PUT_CHARACTERISTICS_ITEMS)
+            .map(|i| json!({ "aid": 149, "iid": i, "value": true, "ev": true, "r": true }))
+            .collect();
+        let body = serde_json::to_vec(&json!({ "characteristics": items })).expect("serialize");
+        assert!(
+            body.len() <= MAX_CHARACTERISTICS_BODY_BYTES,
+            "a maximal 256-item PUT body ({} bytes) must fit in MAX_CHARACTERISTICS_BODY_BYTES",
+            body.len()
+        );
+    }
+
+    // ---------------------------------------------------------------------------------
+    // EVENT/1.0 fan-out: subscription filtering, no self-echo, non-blocking drop
+    // ---------------------------------------------------------------------------------
+
+    fn drain_event_frames(rx: &mut mpsc::Receiver<OutboundCommand>) -> Vec<Value> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let OutboundCommand::Send(bytes) = cmd {
+                let text = String::from_utf8_lossy(&bytes).to_string();
+                let body = text
+                    .split_once("\r\n\r\n")
+                    .map(|(_, b)| b.to_string())
+                    .unwrap_or_default();
+                out.push(serde_json::from_slice::<Value>(body.as_bytes()).unwrap_or(Value::Null));
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn event_fan_out_respects_subscriptions_and_never_echoes_the_writer() {
+        let h = harness().await;
+
+        let (tx_a, mut rx_a) = mpsc::channel::<OutboundCommand>(OUTBOUND_QUEUE_CAPACITY);
+        let (tx_b, mut rx_b) = mpsc::channel::<OutboundCommand>(OUTBOUND_QUEUE_CAPACITY);
+        let conn_a = Uuid::now_v7();
+        let conn_b = Uuid::now_v7();
+        h.state.register_subscriber(
+            conn_a,
+            b"ios-iphone".to_vec(),
+            tx_a,
+            CancellationToken::new(),
+        );
+        h.state
+            .register_subscriber(conn_b, b"ios-ipad".to_vec(), tx_b, CancellationToken::new());
+
+        // A watches (2, 9); B watches (2, 10) and (2, 9).
+        h.state.set_subscription(conn_a, 2, 9, true);
+        h.state.set_subscription(conn_b, 2, 10, true);
+        h.state.set_subscription(conn_b, 2, 9, true);
+
+        let updates: Vec<CharacteristicUpdate> = vec![
+            (2, 9, json!(true)),
+            (2, 10, json!(42)),
+            (2, 11, json!("unsubscribed")),
+        ];
+        h.state.broadcast_characteristic_updates(&updates, None);
+
+        let a_frames = drain_event_frames(&mut rx_a);
+        let b_frames = drain_event_frames(&mut rx_b);
+
+        assert_eq!(
+            a_frames.len(),
+            1,
+            "A only gets the characteristic it subscribed to"
+        );
+        assert_eq!(a_frames[0]["characteristics"][0]["iid"], json!(9));
+        assert_eq!(
+            a_frames[0]["characteristics"].as_array().map(Vec::len),
+            Some(1)
+        );
+
+        assert_eq!(b_frames.len(), 1);
+        let b_iids: Vec<u64> = b_frames[0]["characteristics"]
+            .as_array()
+            .expect("characteristics array")
+            .iter()
+            .filter_map(|c| c.get("iid").and_then(Value::as_u64))
+            .collect();
+        assert_eq!(
+            b_iids,
+            vec![9, 10],
+            "B never receives the unsubscribed iid 11"
+        );
+
+        // Now exclude A (it is the writing controller): A must receive nothing.
+        h.state
+            .broadcast_characteristic_updates(&updates, Some(conn_a));
+        assert!(drain_event_frames(&mut rx_a).is_empty());
+        assert_eq!(drain_event_frames(&mut rx_b).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn event_fan_out_drops_instead_of_blocking_when_a_controller_stalls() {
+        let h = harness().await;
+
+        // A tiny queue standing in for a controller that has stopped reading.
+        let (tx_slow, mut rx_slow) = mpsc::channel::<OutboundCommand>(1);
+        let (tx_fast, mut rx_fast) = mpsc::channel::<OutboundCommand>(OUTBOUND_QUEUE_CAPACITY);
+        let slow = Uuid::now_v7();
+        let fast = Uuid::now_v7();
+        h.state
+            .register_subscriber(slow, b"stalled".to_vec(), tx_slow, CancellationToken::new());
+        h.state
+            .register_subscriber(fast, b"healthy".to_vec(), tx_fast, CancellationToken::new());
+        h.state.set_subscription(slow, 2, 9, true);
+        h.state.set_subscription(fast, 2, 9, true);
+
+        let updates: Vec<CharacteristicUpdate> = vec![(2, 9, json!(true))];
+
+        // Fill the stalled controller's queue, then push five more.
+        for _ in 0..6 {
+            h.state.broadcast_characteristic_updates(&updates, None);
+        }
+
+        let slow_frames = drain_event_frames(&mut rx_slow);
+        let fast_frames = drain_event_frames(&mut rx_fast);
+        assert_eq!(
+            slow_frames.len(),
+            1,
+            "the stalled controller's overflow must be dropped, not queued"
+        );
+        assert_eq!(
+            fast_frames.len(),
+            6,
+            "a stalled controller must never slow or starve a healthy one"
+        );
+    }
+
+    #[tokio::test]
+    async fn originator_suppression_survives_request_completion() {
+        let h = harness().await;
+        let conn_id = Uuid::now_v7();
+        let corr = CorrelationId::mint();
+
+        h.state.record_originator(corr, conn_id);
+        assert_eq!(
+            h.state.originator_for(&corr),
+            Some(conn_id),
+            "the suppression entry must outlive the request future so a late Response \
+             event cannot be echoed back to the writing controller"
+        );
+
+        // A different correlation id is unaffected.
+        assert_eq!(h.state.originator_for(&CorrelationId::mint()), None);
+    }
+
+    #[test]
+    fn structural_fingerprint_ignores_values_but_not_structure() {
+        let a = json!({
+            "accessories": [{
+                "aid": 2,
+                "services": [{
+                    "iid": 8,
+                    "type": "49",
+                    "characteristics": [{ "iid": 9, "type": "25", "value": false, "perms": ["pr"] }]
+                }]
+            }]
+        });
+        let mut b = a.clone();
+        b["accessories"][0]["services"][0]["characteristics"][0]["value"] = json!(true);
+        assert_eq!(structural_fingerprint(&a), structural_fingerprint(&b));
+
+        let mut c = a.clone();
+        c["accessories"][0]["services"][0]["characteristics"][0]["iid"] = json!(10);
+        assert_ne!(structural_fingerprint(&a), structural_fingerprint(&c));
+
+        let mut d = a.clone();
+        d["accessories"][0]["services"][0]["characteristics"][0]["perms"] = json!(["pr", "ev"]);
+        assert_ne!(structural_fingerprint(&a), structural_fingerprint(&d));
+    }
+
+    #[tokio::test]
+    async fn prefixed_reader_replays_pipelined_bytes_then_delegates() {
+        use tokio::io::AsyncReadExt as _;
+        let inner = std::io::Cursor::new(b"WORLD".to_vec());
+        let mut reader = PrefixedReader::new(b"HELLO".to_vec(), inner);
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).await.expect("read all");
+        assert_eq!(out, b"HELLOWORLD");
+    }
+
+    // ---------------------------------------------------------------------------------
+    // A Request answered with an error Response must never look like success
+    // ---------------------------------------------------------------------------------
+
+    /// Minimal owner adapter that answers every `switch.request@1` with a fixed correlated
+    /// `Response` — an `adapter.error@1` failure, or a plain confirmation.
+    struct ScriptedOwnerAdapter {
+        manifest: AdapterManifest,
+        response_schema: SchemaName,
+        response_payload: Value,
+        ready: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Adapter for ScriptedOwnerAdapter {
+        fn manifest(&self) -> &AdapterManifest {
+            &self.manifest
+        }
+
+        async fn run(
+            &self,
+            ctx: AdapterContext,
+            mut shutdown: watch::Receiver<bool>,
+        ) -> Result<(), CoreError> {
+            let filter = RouteFilter::new(
+                GrantTarget::PathGlob(PathGlob::new("/rooms/**").expect("static scope valid")),
+                SchemaPattern::Exact(schema("switch.request@1")),
+            );
+            let sub = ctx.subscribe(filter, DeliveryClass::Latest { capacity: 32 });
+            self.ready.store(true, Ordering::SeqCst);
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    maybe_delivery = sub.recv() => {
+                        let Some(delivery) = maybe_delivery else {
+                            break;
+                        };
+                        if matches!(delivery.event.kind, EventKind::Request { .. }) {
+                            let response = Event::response_to(
+                                &delivery.event,
+                                self.response_schema.clone(),
+                                self.response_payload.clone(),
+                                ctx.principal().clone(),
+                                Origin::Adapter,
+                            );
+                            let _ = ctx.emit(response);
+                        }
+                        if let Some(ack) = delivery.ack {
+                            ack.ack();
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn scripted_owner_manifest() -> AdapterManifest {
+        let principal =
+            PrincipalId::new("/adapters/error-owner").expect("static owner principal valid");
+        let scope = PathGlob::new("/rooms/**").expect("static scope valid");
+        AdapterManifest {
+            name: "error-owner".to_string(),
+            version: "0.1.0".to_string(),
+            principal: principal.clone(),
+            principal_kind: PrincipalKind::Adapter,
+            subscriber_class: SubscriberClass::Standard,
+            owned_prefix: Path::new("/adapters/error-owner").expect("static owner prefix valid"),
+            is_policy_adapter: false,
+            schemas_emitted: vec![schema("adapter.error@1"), schema("switch@1")],
+            schemas_accepted: vec![schema("switch.request@1")],
+            bus_grants: vec![
+                Grant::new(
+                    principal.clone(),
+                    BusAction::Receive,
+                    GrantTarget::PathGlob(scope.clone()),
+                    SchemaPattern::Any,
+                    GrantEffect::Allow,
+                    PrincipalId::root(),
+                ),
+                Grant::new(
+                    principal,
+                    BusAction::Emit,
+                    GrantTarget::PathGlob(scope),
+                    SchemaPattern::Any,
+                    GrantEffect::Allow,
+                    PrincipalId::root(),
+                ),
+            ],
+            sandbox: Vec::new(),
+        }
+    }
+
+    /// Drives one `PUT /characteristics` against an owner that answers with the given
+    /// correlated `Response`, and returns
+    /// `(HTTP status, response body, value before, value after, EVENT frames)`.
+    async fn scripted_response_scenario(
+        response_schema: &str,
+        response_payload: Value,
+    ) -> (u16, Value, Value, Value, Vec<Value>) {
+        let h = harness().await;
+        let _ = h.bus.schemas().register(Schema::new(
+            schema("adapter.error@1"),
+            json!({ "type": "object" }),
+        ));
+
+        let ready = Arc::new(AtomicBool::new(false));
+        let owner = Arc::new(ScriptedOwnerAdapter {
+            manifest: scripted_owner_manifest(),
+            response_schema: schema(response_schema),
+            response_payload,
+            ready: Arc::clone(&ready),
+        });
+        h.supervisor
+            .start_root_adapter(Arc::clone(&owner) as Arc<dyn Adapter>)
+            .expect("start scripted owner adapter");
+        for _ in 0..400 {
+            if ready.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            ready.load(Ordering::SeqCst),
+            "the scripted owner must subscribe before the write is issued"
+        );
+
+        let lamp_tid = h
+            .bus
+            .paths()
+            .register(
+                Path::new("/rooms/living/lamp").expect("static path valid"),
+                vec![schema("switch@1")],
+                vec![schema("switch.request@1")],
+            )
+            .expect("register lamp thing");
+        h.state.refresh_accessories().await;
+
+        let (aid, iid) = h
+            .state
+            .mapper
+            .read()
+            .find_characteristic(lamp_tid, crate::mapper::hap_uuid::ON)
+            .expect("On characteristic projected");
+        let before = h
+            .state
+            .mapper
+            .read()
+            .read_characteristic(aid, iid)
+            .expect("On characteristic readable");
+
+        // A second controller watches the characteristic, so any EVENT/1.0 fan-out is visible.
+        let (tx_b, mut rx_b) = mpsc::channel::<OutboundCommand>(OUTBOUND_QUEUE_CAPACITY);
+        let conn_b = Uuid::now_v7();
+        h.state
+            .register_subscriber(conn_b, b"ios-ipad".to_vec(), tx_b, CancellationToken::new());
+        h.state.set_subscription(conn_b, aid, iid, true);
+
+        let body = serde_json::to_vec(&json!({
+            "characteristics": [{ "aid": aid, "iid": iid, "value": true }]
+        }))
+        .expect("serialize put body");
+        // The writing controller must be paired: every item re-checks the pairing.
+        h.store
+            .put_pairing(admin_controller(b"ios-iphone", 0x11))
+            .expect("persist writing controller pairing");
+        let resp = handle_put_characteristics(
+            &put_request(body),
+            Uuid::now_v7(),
+            &verified_admin(b"ios-iphone"),
+            &h.state,
+            &CancellationToken::new(),
+        )
+        .await;
+
+        let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
+        let after = h
+            .state
+            .mapper
+            .read()
+            .read_characteristic(aid, iid)
+            .expect("On characteristic readable");
+        let frames = drain_event_frames(&mut rx_b);
+        (resp.status, parsed, before, after, frames)
+    }
+
+    /// Reads the per-item HAP status out of a `PUT /characteristics` response body.
+    fn item_status(body: &Value) -> i32 {
+        body["characteristics"][0]["status"]
+            .as_i64()
+            .expect("per-item status") as i32
+    }
+
+    #[tokio::test]
+    async fn successful_response_still_updates_the_value_and_notifies_others() {
+        let (http_status, body, before, after, frames) =
+            scripted_response_scenario("switch@1", json!({ "on": true })).await;
+        assert_eq!(
+            http_status, 204,
+            "an accepted write with no `r` flag is a 204 No Content"
+        );
+        assert_eq!(body, Value::Null, "a 204 carries no per-item statuses");
+        assert_ne!(
+            after, before,
+            "a confirmed write must still update the cached value"
+        );
+        assert_eq!(after, json!(true));
+        assert_eq!(
+            frames.len(),
+            1,
+            "other subscribed controllers must still receive the EVENT/1.0 update"
+        );
+    }
+
+    #[tokio::test]
+    async fn error_response_is_reported_as_a_hap_failure_and_changes_nothing() {
+        let (http_status, body, before, after, frames) = scripted_response_scenario(
+            "adapter.error@1",
+            json!({ "ok": false, "code": "hardware_failure", "message": "owner refused" }),
+        )
+        .await;
+        assert_eq!(
+            http_status, 207,
+            "a failed write must be a HAP Multi-Status, never 204/200"
+        );
+        assert_eq!(
+            item_status(&body),
+            HapStatus::ServiceCommunicationFailure.as_i32(),
+            "an adapter.error@1 Response must not be reported as HAP success"
+        );
+        assert_eq!(
+            after, before,
+            "the characteristic value must not be updated"
+        );
+        assert!(
+            frames.is_empty(),
+            "no EVENT/1.0 may be broadcast for a write that never happened"
+        );
+    }
+
+    #[tokio::test]
+    async fn validation_error_response_maps_to_invalid_value_in_request() {
+        let (http_status, body, before, after, frames) = scripted_response_scenario(
+            "adapter.error@1",
+            json!({ "ok": false, "code": "invalid_payload", "message": "bad value" }),
+        )
+        .await;
+        assert_eq!(http_status, 207);
+        assert_eq!(
+            item_status(&body),
+            HapStatus::InvalidValueInRequest.as_i32(),
+            "a payload-validation error code maps to -70410"
+        );
+        assert_eq!(
+            after, before,
+            "the characteristic value must not be updated"
+        );
+        assert!(frames.is_empty(), "no EVENT/1.0 for a rejected write");
+    }
+
+    #[tokio::test]
+    async fn ok_false_payload_on_any_schema_is_a_failure() {
+        let (http_status, body, before, after, frames) =
+            scripted_response_scenario("switch@1", json!({ "ok": false })).await;
+        assert_eq!(http_status, 207);
+        assert_eq!(
+            item_status(&body),
+            HapStatus::ServiceCommunicationFailure.as_i32()
+        );
+        assert_eq!(after, before);
+        assert!(frames.is_empty());
+    }
+
+    #[tokio::test]
+    async fn error_response_classifier_flags_only_real_failures() {
+        let h = harness().await;
+        let path = Path::new("/rooms/living/lamp").expect("static path valid");
+        let tid = h
+            .bus
+            .paths()
+            .register(path.clone(), Vec::new(), Vec::new())
+            .expect("register thing");
+        let principal = h.state.ctx.principal().clone();
+
+        // An ordinary confirmation Response is a success.
+        let ok = Event::fact(
+            tid,
+            path.clone(),
+            schema("switch@1"),
+            json!({ "on": true }),
+            principal.clone(),
+            Origin::Adapter,
+        );
+        assert_eq!(error_response_status(&ok), None);
+
+        // A Response explicitly carrying `"ok": false` is a failure whatever its schema.
+        let ok_false = Event::fact(
+            tid,
+            path.clone(),
+            schema("switch@1"),
+            json!({ "ok": false }),
+            principal.clone(),
+            Origin::Adapter,
+        );
+        assert_eq!(
+            error_response_status(&ok_false),
+            Some(HapStatus::ServiceCommunicationFailure)
+        );
+
+        // `adapter.error@1` is a failure even without an `ok` field.
+        let err = Event::fact(
+            tid,
+            path.clone(),
+            schema("adapter.error@1"),
+            json!({ "code": "io_error" }),
+            principal.clone(),
+            Origin::Adapter,
+        );
+        assert_eq!(
+            error_response_status(&err),
+            Some(HapStatus::ServiceCommunicationFailure)
+        );
+
+        // A validation code is the one case reported as InvalidValueInRequest.
+        let validation = Event::fact(
+            tid,
+            path,
+            schema("adapter.error@1"),
+            json!({ "ok": false, "code": "invalid_payload" }),
+            principal,
+            Origin::Adapter,
+        );
+        assert_eq!(
+            error_response_status(&validation),
+            Some(HapStatus::InvalidValueInRequest)
+        );
+    }
+
+    // ---------------------------------------------------------------------------------
+    // F-01: bounded plaintext step, per-peer connection cap, permits reserved for verified
+    // ---------------------------------------------------------------------------------
+
+    /// RFC 5737 `TEST-NET-1` addresses, so no test ever names a real host.
+    fn test_ip(last: u8) -> IpAddr {
+        IpAddr::from([192, 0, 2, last])
+    }
+
+    /// A connected loopback socket pair (`server` half first).
+    async fn loopback_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("loopback local_addr");
+        let client = TcpStream::connect(addr).await.expect("connect loopback");
+        let (server, _) = listener.accept().await.expect("accept loopback");
+        (server, client)
+    }
+
+    #[test]
+    fn verified_permit_reservation_scales_with_the_connection_cap() {
+        assert_eq!(
+            reserved_verified_permits(2),
+            0,
+            "a tiny cap must keep its full unauthenticated capacity"
+        );
+        assert_eq!(reserved_verified_permits(4), 1);
+        assert_eq!(reserved_verified_permits(64), 8);
+        assert_eq!(
+            reserved_verified_permits(1024),
+            MAX_RESERVED_VERIFIED_CONNECTIONS
+        );
+    }
+
+    #[test]
+    fn connection_gate_caps_per_peer_and_reserves_permits_for_verified_sessions() {
+        let gate = ConnectionGate::new(8, 2);
+        let mut held = Vec::new();
+
+        // Two connections from one peer are fine, a third is refused.
+        held.push(gate.try_admit(test_ip(1)).expect("first peer connection"));
+        held.push(gate.try_admit(test_ip(1)).expect("second peer connection"));
+        assert_eq!(gate.try_admit(test_ip(1)).err(), Some(AdmitRefusal::Peer));
+
+        // Six unauthenticated connections saturate the unauthenticated pool (8 - 2 reserved).
+        for last in 2..=5 {
+            held.push(gate.try_admit(test_ip(last)).expect("unauthenticated slot"));
+        }
+        assert_eq!(
+            gate.try_admit(test_ip(6)).err(),
+            Some(AdmitRefusal::Unauthenticated),
+            "unauthenticated peers must not consume the permits reserved for verified sessions"
+        );
+
+        // A peer that completes Pair-Verify gives its unauthenticated permit back.
+        held[0].release_unauthenticated();
+        held.push(
+            gate.try_admit(test_ip(6))
+                .expect("slot freed by a verified session"),
+        );
+        assert_eq!(
+            gate.try_admit(test_ip(7)).err(),
+            Some(AdmitRefusal::Unauthenticated)
+        );
+
+        // With unauthenticated permits free but every global permit taken, the refusal is Total.
+        held[1].release_unauthenticated();
+        held.push(
+            gate.try_admit(test_ip(7))
+                .expect("global permit still free"),
+        );
+        for permit in held.iter_mut().skip(2).take(3) {
+            permit.release_unauthenticated();
+        }
+        assert_eq!(
+            gate.try_admit(test_ip(8)).err(),
+            Some(AdmitRefusal::Total),
+            "a verified session must be able to use the reserved share of the global cap"
+        );
+
+        // Dropping a connection releases its per-peer slot.
+        let dropped = held.remove(0);
+        drop(dropped);
+        held.push(gate.try_admit(test_ip(1)).expect("per-peer slot released"));
+    }
+
+    #[tokio::test]
+    async fn plaintext_step_caps_pipelined_requests_per_read() {
+        use crate::http::encode_hap_request;
+        let h = harness().await;
+        let (mut server, mut client) = loopback_pair().await;
+
+        let mut read_buf = Vec::new();
+        for _ in 0..(MAX_PLAINTEXT_REQUESTS_PER_STEP + 1) {
+            read_buf.extend_from_slice(&encode_hap_request("GET", "/accessories", None, &[]));
+        }
+        let total = read_buf.len();
+        let mut budget = MAX_PLAINTEXT_REQUESTS_PER_CONNECTION;
+
+        let step = process_plaintext_buffer(
+            &mut read_buf,
+            &mut server,
+            &h.state,
+            &mut PairSetupState::new(),
+            &mut PairSetupLease::new(Arc::clone(&h.state), test_ip(1)),
+            &mut PairVerifyState::new(),
+            test_ip(1),
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            &mut budget,
+        )
+        .await;
+
+        assert!(matches!(step, PlaintextStep::Continue));
+        assert_eq!(
+            budget,
+            MAX_PLAINTEXT_REQUESTS_PER_CONNECTION - MAX_PLAINTEXT_REQUESTS_PER_STEP,
+            "one socket read must not force more than MAX_PLAINTEXT_REQUESTS_PER_STEP requests"
+        );
+        assert!(
+            read_buf.len() < total && !read_buf.is_empty(),
+            "the requests beyond the cap stay buffered instead of being served"
+        );
+
+        let mut received = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = client
+                    .read(&mut tmp)
+                    .await
+                    .expect("read plaintext response");
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&tmp[..n]);
+                if String::from_utf8_lossy(&received)
+                    .matches("HTTP/1.1 470")
+                    .count()
+                    >= MAX_PLAINTEXT_REQUESTS_PER_STEP
+                {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert_eq!(
+            String::from_utf8_lossy(&received)
+                .matches("HTTP/1.1 470")
+                .count(),
+            MAX_PLAINTEXT_REQUESTS_PER_STEP
+        );
+    }
+
+    #[tokio::test]
+    async fn plaintext_step_stops_when_the_connection_budget_is_spent() {
+        use crate::http::encode_hap_request;
+        let h = harness().await;
+        let (mut server, _client) = loopback_pair().await;
+
+        let mut read_buf = Vec::new();
+        for _ in 0..3 {
+            read_buf.extend_from_slice(&encode_hap_request("GET", "/accessories", None, &[]));
+        }
+        let mut budget = 1usize;
+
+        let step = process_plaintext_buffer(
+            &mut read_buf,
+            &mut server,
+            &h.state,
+            &mut PairSetupState::new(),
+            &mut PairSetupLease::new(Arc::clone(&h.state), test_ip(1)),
+            &mut PairVerifyState::new(),
+            test_ip(1),
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            &mut budget,
+        )
+        .await;
+
+        assert!(
+            matches!(step, PlaintextStep::Close),
+            "a connection that spent its plaintext allowance without upgrading is closed"
+        );
+        assert_eq!(budget, 0);
+        assert!(!read_buf.is_empty());
+    }
+
+    #[tokio::test]
+    async fn plaintext_write_is_abandoned_once_the_handshake_deadline_passed() {
+        let (mut server, _client) = loopback_pair().await;
+
+        // A small response still goes out while the deadline is alive.
+        assert!(
+            write_plaintext_response(
+                &mut server,
+                b"HTTP/1.1 200 OK\r\n\r\n",
+                tokio::time::Instant::now() + Duration::from_secs(30),
+            )
+            .await
+        );
+
+        // The peer never reads, so the send buffer fills and `write_all` cannot complete: the
+        // write must be abandoned by the deadline instead of pinning the connection.
+        let payload = vec![b'x'; 16 * 1024 * 1024];
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        let started = Instant::now();
+        let wrote = write_plaintext_response(&mut server, &payload, deadline).await;
+        let elapsed = started.elapsed();
+        assert!(
+            !wrote,
+            "a blocked plaintext write must not outlive the deadline"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "the write must be abandoned by the deadline, not fail instantly ({elapsed:?})"
+        );
+        assert!(
+            elapsed < DEFAULT_PLAINTEXT_WRITE_TIMEOUT,
+            "the write must not wait for the full write timeout ({elapsed:?})"
+        );
+    }
+
+    // ---------------------------------------------------------------------------------
+    // F-04: short provisional M1 lease, per-peer-IP cooldown, no immediate re-acquisition
+    // ---------------------------------------------------------------------------------
+
+    #[test]
+    fn pair_setup_request_kind_reads_the_state_byte() {
+        let m1 = TlvList::new().push_u8(TlvTag::STATE, 0x01).encode();
+        let m3 = TlvList::new().push_u8(TlvTag::STATE, 0x03).encode();
+        let m5 = TlvList::new().push_u8(TlvTag::STATE, 0x05).encode();
+        assert_eq!(
+            PairSetupRequestKind::from_body(&m1),
+            PairSetupRequestKind::M1
+        );
+        assert_eq!(
+            PairSetupRequestKind::from_body(&m3),
+            PairSetupRequestKind::M3
+        );
+        assert_eq!(
+            PairSetupRequestKind::from_body(&m5),
+            PairSetupRequestKind::M5
+        );
+        assert_eq!(
+            PairSetupRequestKind::from_body(b"not tlv8"),
+            PairSetupRequestKind::Other
+        );
+        assert!(PairSetupRequestKind::M1.starts_handshake());
+        assert!(PairSetupRequestKind::Other.starts_handshake());
+        assert!(!PairSetupRequestKind::M3.starts_handshake());
+        assert!(!PairSetupRequestKind::M5.starts_handshake());
+    }
+
+    #[test]
+    fn m1_cooldown_doubles_per_strike_and_is_capped() {
+        assert_eq!(
+            pair_setup_m1_cooldown_for(1),
+            DEFAULT_PAIR_SETUP_M1_PEER_COOLDOWN
+        );
+        assert_eq!(
+            pair_setup_m1_cooldown_for(2),
+            DEFAULT_PAIR_SETUP_M1_PEER_COOLDOWN * 2
+        );
+        assert_eq!(
+            pair_setup_m1_cooldown_for(99),
+            MAX_PAIR_SETUP_M1_PEER_COOLDOWN
+        );
+    }
+
+    #[tokio::test]
+    async fn bare_m1_only_gets_a_short_lease_and_arms_a_per_peer_cooldown() {
+        let h = harness().await;
+        let ttl = h.state.config.pair_setup_lease_ttl;
+        let provisional = ttl.min(DEFAULT_PAIR_SETUP_M1_LEASE_TTL);
+        let t0 = Instant::now();
+        let owner_a = Uuid::now_v7();
+        let owner_b = Uuid::now_v7();
+
+        assert!(h.state.try_acquire_pair_setup_lease_at(
+            owner_a,
+            test_ip(1),
+            PairSetupRequestKind::M1,
+            t0
+        ));
+        assert!(
+            !h.state.try_acquire_pair_setup_lease_at(
+                owner_b,
+                test_ip(2),
+                PairSetupRequestKind::M1,
+                t0 + Duration::from_millis(1)
+            ),
+            "a concurrent pairer still gets Busy"
+        );
+        // The provisional grant is much shorter than the configured TTL.
+        assert!(provisional < ttl);
+        assert!(
+            !h.state.try_acquire_pair_setup_lease_at(
+                owner_b,
+                test_ip(2),
+                PairSetupRequestKind::M1,
+                t0 + provisional - Duration::from_millis(1)
+            ),
+            "a bare M1 must not hold the lease for the full TTL"
+        );
+
+        // After expiry the stale owner's peer is put on cooldown, and that same peer cannot
+        // immediately re-acquire — not even on a brand-new connection.
+        let after_expiry = t0 + provisional + Duration::from_millis(1);
+        assert!(h.state.try_acquire_pair_setup_lease_at(
+            owner_b,
+            test_ip(2),
+            PairSetupRequestKind::M1,
+            after_expiry
+        ));
+        assert!(
+            !h.state.try_acquire_pair_setup_lease_at(
+                Uuid::now_v7(),
+                test_ip(1),
+                PairSetupRequestKind::M1,
+                after_expiry
+            ),
+            "a peer whose M1 never progressed must not re-pin the lease immediately"
+        );
+        assert!(h.state.try_acquire_pair_setup_lease_at(
+            Uuid::now_v7(),
+            test_ip(1),
+            PairSetupRequestKind::M1,
+            after_expiry + DEFAULT_PAIR_SETUP_M1_PEER_COOLDOWN + Duration::from_millis(1)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_valid_m3_extends_the_lease_and_clears_the_peer_cooldown() {
+        let h = harness().await;
+        let ttl = h.state.config.pair_setup_lease_ttl;
+        let t0 = Instant::now();
+        let owner = Uuid::now_v7();
+
+        assert!(h.state.try_acquire_pair_setup_lease_at(
+            owner,
+            test_ip(3),
+            PairSetupRequestKind::M1,
+            t0
+        ));
+        // An unprogressed grant arms the cooldown for this peer...
+        h.state.arm_pair_setup_m1_cooldown_at(test_ip(3), t0);
+        // ...and a valid M3 proof proves possession of the setup code, clearing it.
+        h.state
+            .extend_pair_setup_lease_at(owner, test_ip(3), t0 + Duration::from_secs(1));
+
+        let later = t0 + DEFAULT_PAIR_SETUP_M1_LEASE_TTL + Duration::from_secs(1);
+        assert!(
+            !h.state.try_acquire_pair_setup_lease_at(
+                Uuid::now_v7(),
+                test_ip(4),
+                PairSetupRequestKind::M1,
+                later
+            ),
+            "a valid M3 proof extends the grant to the full TTL"
+        );
+        assert!(
+            h.state.try_acquire_pair_setup_lease_at(
+                owner,
+                test_ip(3),
+                PairSetupRequestKind::M3,
+                later
+            ),
+            "the owner keeps its extended grant"
+        );
+        assert!(
+            h.state.allow_pair_setup_m1_at(test_ip(3), later),
+            "the peer cooldown was cleared by the valid M3"
+        );
+        assert!(ttl > DEFAULT_PAIR_SETUP_M1_LEASE_TTL);
+    }
+
+    #[tokio::test]
+    async fn an_m3_without_a_lease_is_refused_instead_of_minting_a_full_ttl_grant() {
+        let h = harness().await;
+        let t0 = Instant::now();
+        assert!(!h.state.try_acquire_pair_setup_lease_at(
+            Uuid::now_v7(),
+            test_ip(5),
+            PairSetupRequestKind::M3,
+            t0
+        ));
+        assert!(!h.state.try_acquire_pair_setup_lease_at(
+            Uuid::now_v7(),
+            test_ip(5),
+            PairSetupRequestKind::M5,
+            t0
+        ));
+    }
+
+    // ---------------------------------------------------------------------------------
+    // F-05: a removed controller cannot keep dispatching Totem Requests
+    // ---------------------------------------------------------------------------------
+
+    /// Owner adapter that removes a pairing the first time it receives a Request, then answers.
+    struct RevokingOwnerAdapter {
+        manifest: AdapterManifest,
+        store: Arc<dyn PairingStore>,
+        victim: Vec<u8>,
+        requests: Arc<AtomicU32>,
+        ready: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Adapter for RevokingOwnerAdapter {
+        fn manifest(&self) -> &AdapterManifest {
+            &self.manifest
+        }
+
+        async fn run(
+            &self,
+            ctx: AdapterContext,
+            mut shutdown: watch::Receiver<bool>,
+        ) -> Result<(), CoreError> {
+            let filter = RouteFilter::new(
+                GrantTarget::PathGlob(PathGlob::new("/rooms/**").expect("static scope valid")),
+                SchemaPattern::Exact(schema("switch.request@1")),
+            );
+            let sub = ctx.subscribe(filter, DeliveryClass::Latest { capacity: 32 });
+            self.ready.store(true, Ordering::SeqCst);
+            loop {
+                tokio::select! {
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    maybe_delivery = sub.recv() => {
+                        let Some(delivery) = maybe_delivery else {
+                            break;
+                        };
+                        if matches!(delivery.event.kind, EventKind::Request { .. }) {
+                            self.requests.fetch_add(1, Ordering::SeqCst);
+                            let _ = self.store.remove_pairing(&self.victim);
+                            let response = Event::response_to(
+                                &delivery.event,
+                                schema("switch@1"),
+                                json!({ "on": true }),
+                                ctx.principal().clone(),
+                                Origin::Adapter,
+                            );
+                            let _ = ctx.emit(response);
+                        }
+                        if let Some(ack) = delivery.ack {
+                            ack.ack();
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn put_stops_dispatching_requests_once_the_pairing_is_removed_mid_request() {
+        let h = harness().await;
+        let _ = h
+            .bus
+            .schemas()
+            .register(Schema::new(schema("switch@1"), json!({ "type": "object" })));
+
+        let requests = Arc::new(AtomicU32::new(0));
+        let ready = Arc::new(AtomicBool::new(false));
+        let owner = Arc::new(RevokingOwnerAdapter {
+            manifest: scripted_owner_manifest(),
+            store: Arc::clone(&h.store) as Arc<dyn PairingStore>,
+            victim: b"ios-iphone".to_vec(),
+            requests: Arc::clone(&requests),
+            ready: Arc::clone(&ready),
+        });
+        h.supervisor
+            .start_root_adapter(Arc::clone(&owner) as Arc<dyn Adapter>)
+            .expect("start revoking owner adapter");
+        for _ in 0..400 {
+            if ready.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(ready.load(Ordering::SeqCst), "owner must subscribe first");
+
+        let lamp_tid = h
+            .bus
+            .paths()
+            .register(
+                Path::new("/rooms/living/lamp").expect("static path valid"),
+                vec![schema("switch@1")],
+                vec![schema("switch.request@1")],
+            )
+            .expect("register lamp thing");
+        h.state.refresh_accessories().await;
+        let (aid, iid) = h
+            .state
+            .mapper
+            .read()
+            .find_characteristic(lamp_tid, crate::mapper::hap_uuid::ON)
+            .expect("On characteristic projected");
+
+        h.store
+            .put_pairing(admin_controller(b"ios-iphone", 0x11))
+            .expect("persist writing controller pairing");
+
+        // Three writes to the same characteristic: the owner revokes the pairing while
+        // answering the first one.
+        let body = serde_json::to_vec(&json!({
+            "characteristics": [
+                { "aid": aid, "iid": iid, "value": true },
+                { "aid": aid, "iid": iid, "value": false },
+                { "aid": aid, "iid": iid, "value": true },
+            ]
+        }))
+        .expect("serialize put body");
+        let resp = handle_put_characteristics(
+            &put_request(body),
+            Uuid::now_v7(),
+            &verified_admin(b"ios-iphone"),
+            &h.state,
+            &CancellationToken::new(),
+        )
+        .await;
+
+        assert_eq!(
+            resp.status, 207,
+            "a partially refused write is Multi-Status"
+        );
+        let parsed: Value = serde_json::from_slice(&resp.body).expect("multi-status body");
+        let statuses: Vec<i64> = parsed["characteristics"]
+            .as_array()
+            .expect("characteristics array")
+            .iter()
+            .map(|c| c["status"].as_i64().expect("per-item status"))
+            .collect();
+        assert_eq!(statuses.len(), 3, "every item must still be answered");
+        assert_eq!(
+            statuses[0],
+            HapStatus::Success.as_i32() as i64,
+            "the item that was already dispatched succeeds"
+        );
+        assert_eq!(
+            statuses[1],
+            HapStatus::InsufficientPrivileges.as_i32() as i64
+        );
+        assert_eq!(
+            statuses[2],
+            HapStatus::InsufficientPrivileges.as_i32() as i64
+        );
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "a removed controller must not keep dispatching Totem Requests"
+        );
+    }
+
+    #[tokio::test]
+    async fn put_refuses_every_item_when_the_session_is_already_revoked() {
+        let h = harness().await;
+        let lamp_tid = h
+            .bus
+            .paths()
+            .register(
+                Path::new("/rooms/living/lamp").expect("static path valid"),
+                vec![schema("switch@1")],
+                vec![schema("switch.request@1")],
+            )
+            .expect("register lamp thing");
+        h.state.refresh_accessories().await;
+        let (aid, iid) = h
+            .state
+            .mapper
+            .read()
+            .find_characteristic(lamp_tid, crate::mapper::hap_uuid::ON)
+            .expect("On characteristic projected");
+        h.store
+            .put_pairing(admin_controller(b"ios-iphone", 0x11))
+            .expect("persist writing controller pairing");
+
+        let body = serde_json::to_vec(&json!({
+            "characteristics": [
+                { "aid": aid, "iid": iid, "value": true },
+                { "aid": aid, "iid": iid, "value": false },
+            ]
+        }))
+        .expect("serialize put body");
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let resp = handle_put_characteristics(
+            &put_request(body.clone()),
+            Uuid::now_v7(),
+            &verified_admin(b"ios-iphone"),
+            &h.state,
+            &cancel,
+        )
+        .await;
+        assert_eq!(resp.status, 207);
+        let parsed: Value = serde_json::from_slice(&resp.body).expect("multi-status body");
+        for item in parsed["characteristics"]
+            .as_array()
+            .expect("characteristics array")
+        {
+            assert_eq!(
+                item["status"].as_i64(),
+                Some(HapStatus::InsufficientPrivileges.as_i32() as i64),
+                "a cancelled session must not dispatch anything"
+            );
+        }
+
+        // The same holds when the pairing disappeared out of band.
+        h.store
+            .remove_pairing(b"ios-iphone")
+            .expect("remove pairing out of band");
+        let resp = handle_put_characteristics(
+            &put_request(body),
+            Uuid::now_v7(),
+            &verified_admin(b"ios-iphone"),
+            &h.state,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(resp.status, 207);
+        let parsed: Value = serde_json::from_slice(&resp.body).expect("multi-status body");
+        for item in parsed["characteristics"]
+            .as_array()
+            .expect("characteristics array")
+        {
+            assert_eq!(
+                item["status"].as_i64(),
+                Some(HapStatus::InsufficientPrivileges.as_i32() as i64)
+            );
+        }
+    }
+
+    // ---------------------------------------------------------------------------------
+    // F-06: inbound silence never closes a verified session; only cap pressure evicts one
+    // ---------------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn eviction_only_picks_a_verified_session_that_is_idle_past_the_threshold() {
+        let h = harness().await;
+        let (tx_a, _rx_a) = mpsc::channel::<OutboundCommand>(OUTBOUND_QUEUE_CAPACITY);
+        let (tx_b, _rx_b) = mpsc::channel::<OutboundCommand>(OUTBOUND_QUEUE_CAPACITY);
+        let conn_a = Uuid::now_v7();
+        let conn_b = Uuid::now_v7();
+        let cancel_a = CancellationToken::new();
+        let cancel_b = CancellationToken::new();
+        h.state
+            .register_subscriber(conn_a, b"homepod".to_vec(), tx_a, cancel_a.clone());
+        h.state
+            .register_subscriber(conn_b, b"iphone".to_vec(), tx_b, cancel_b.clone());
+
+        let now = Instant::now();
+        assert!(
+            !h.state.evict_longest_idle_verified_at(now),
+            "inbound silence alone must never close a verified session"
+        );
+        assert!(!cancel_a.is_cancelled() && !cancel_b.is_cancelled());
+
+        // Connection B keeps talking; A stays silent past the threshold.
+        h.state.touch_subscriber(conn_b);
+        let later = now + h.state.config.idle_timeout + Duration::from_secs(1);
+        assert!(h.state.evict_longest_idle_verified_at(later));
+        assert!(
+            cancel_a.is_cancelled(),
+            "the longest-idle session is evicted"
+        );
+        assert!(!cancel_b.is_cancelled(), "the active session is kept");
+        assert!(
+            h.state.subscribers.read().get(&conn_a).is_none(),
+            "the evicted session is unregistered so its permit is released"
+        );
+    }
+
+    // ---------------------------------------------------------------------------------
+    // F-07 / F-08: single-flight refresh, unmapped-event debounce, batched blocking flush
+    // ---------------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn concurrent_refreshes_bump_the_config_number_exactly_once() {
+        let h = harness().await;
+        h.state.refresh_accessories().await;
+        h.state.publish_advertisement().await;
+        assert_eq!(h.advertiser.latest().expect("boot ad").config_number, 1);
+
+        h.bus
+            .paths()
+            .register(
+                Path::new("/rooms/study/lamp").expect("static path valid"),
+                vec![schema("switch@1")],
+                vec![schema("switch.request@1")],
+            )
+            .expect("register lamp thing");
+
+        // Four concurrent callers observe one topology change: `c#` must move by exactly one.
+        let state = Arc::clone(&h.state);
+        let results = tokio::join!(
+            state.refresh_accessories(),
+            state.refresh_accessories(),
+            state.refresh_accessories(),
+            state.refresh_accessories(),
+        );
+        let _ = results;
+        assert_eq!(
+            h.advertiser
+                .latest()
+                .expect("advertisement published")
+                .config_number,
+            2,
+            "one topology change must bump c# exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn unmapped_thing_event_refreshes_are_debounced() {
+        let h = harness().await;
+        let t0 = Instant::now();
+        assert!(h.state.allow_unmapped_refresh_at(t0));
+        assert!(
+            !h.state
+                .allow_unmapped_refresh_at(t0 + Duration::from_millis(10)),
+            "a burst of events from one unmapped Thing must not force a rebuild per event"
+        );
+        assert!(h.state.allow_unmapped_refresh_at(
+            t0 + DEFAULT_UNMAPPED_REFRESH_COOLDOWN + Duration::from_millis(1)
+        ));
+    }
+
+    #[tokio::test]
+    async fn pending_aid_writes_and_the_config_bump_share_one_blocking_flush() {
+        let h = harness().await;
+        let lamp_tid = h
+            .bus
+            .paths()
+            .register(
+                Path::new("/rooms/attic/lamp").expect("static path valid"),
+                vec![schema("switch@1")],
+                vec![schema("switch.request@1")],
+            )
+            .expect("register lamp thing");
+
+        let before = h.store.bridge_identity().config_number;
+        h.state
+            .flush_store_writes(
+                vec![PendingAidWrite::Assign {
+                    thing_id: lamp_tid,
+                    aid: 7,
+                }],
+                true,
+            )
+            .await;
+
+        assert_eq!(
+            h.store.load_aid_assignments().get(&lamp_tid),
+            Some(&7),
+            "the pending AID assignment must be persisted"
+        );
+        assert_eq!(
+            h.store.bridge_identity().config_number,
+            before + 1,
+            "the c# bump must be applied in the same flush"
+        );
+
+        // A no-op flush touches nothing at all.
+        h.state.flush_store_writes(Vec::new(), false).await;
+        assert_eq!(h.store.bridge_identity().config_number, before + 1);
+    }
+
+    // ---------------------------------------------------------------------------------
+    // F-11: attacker bytes never reach a log record
+    // ---------------------------------------------------------------------------------
+
+    #[test]
+    fn malformed_request_log_fields_are_escaped_truncated_and_typed() {
+        let hostile = format!("GET /x HTTP/1.1\n\u{1b}[31mred\r\n{}", "A".repeat(4096));
+        let safe = http_error_log_fields(&HttpError::MalformedHeader(hostile.clone()));
+
+        assert_eq!(safe.kind, "malformed_header");
+        assert_eq!(safe.text_len, hostile.len());
+        assert!(
+            !safe.prefix.contains('\n') && !safe.prefix.contains('\r'),
+            "a log record must never contain an attacker newline"
+        );
+        assert!(
+            !safe.prefix.contains('\u{1b}'),
+            "a log record must never contain a terminal escape sequence"
+        );
+        assert!(
+            safe.prefix.len() <= MAX_LOGGED_REQUEST_TEXT_BYTES * 4,
+            "only a short escaped prefix may be logged, got {} bytes",
+            safe.prefix.len()
+        );
+        assert!(safe.prefix.starts_with("GET /x HTTP/1.1\\n"));
+
+        let plain = http_error_log_fields(&HttpError::HeadersTooLarge);
+        assert_eq!(plain.kind, "headers_too_large");
+        assert_eq!(plain.text_len, 0);
+        assert!(plain.prefix.is_empty());
+    }
+
+    #[tokio::test]
+    async fn malformed_request_warnings_are_rate_limited_per_peer() {
+        let h = harness().await;
+        let t0 = Instant::now();
+        assert!(h.state.allow_malformed_warn_at(test_ip(1), t0));
+        assert!(!h
+            .state
+            .allow_malformed_warn_at(test_ip(1), t0 + Duration::from_millis(1)));
+        assert!(
+            h.state
+                .allow_malformed_warn_at(test_ip(2), t0 + Duration::from_millis(1)),
+            "the limit is per peer, not global"
+        );
+        assert!(h.state.allow_malformed_warn_at(
+            test_ip(1),
+            t0 + DEFAULT_MALFORMED_WARN_COOLDOWN + Duration::from_millis(1)
+        ));
+    }
+
+    // ---------------------------------------------------------------------------------
+    // F-16: a closed shutdown channel must not spin the loops
+    // ---------------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn a_closed_shutdown_channel_stops_the_accept_loop() {
+        let h = harness().await;
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let (tx, rx) = watch::channel(false);
+        drop(tx);
+
+        let joined = tokio::time::timeout(
+            Duration::from_secs(10),
+            serve_hap_listener(listener, Arc::clone(&h.state), rx),
+        )
+        .await;
+        assert!(
+            joined.is_ok(),
+            "a dropped shutdown sender must stop the accept loop instead of spinning"
+        );
     }
 }

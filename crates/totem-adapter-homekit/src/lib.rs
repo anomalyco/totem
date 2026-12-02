@@ -10,6 +10,7 @@
 //! - mDNS `_hap._tcp` TXT builder + pluggable [`Advertiser`] trait ([`mdns`])
 //! - Dynamic Totem Thing <-> HAP Bridge Mapper with extensible [`ProjectionRegistry`] ([`mapper`])
 //! - HAP HTTP/1.1 + `EVENT/1.0` server & [`HomeKitBridgeAdapter`] ([`http`], [`server`], [`adapter`])
+//! - `X-HM://` setup payload encode/decode, setup code and setup hash helpers ([`setup_uri`])
 //! - Simulated Apple Home controller client for E2E verification ([`client`])
 
 pub mod adapter;
@@ -21,6 +22,7 @@ pub mod mdns;
 pub mod pairing;
 pub mod server;
 pub mod session;
+pub mod setup_uri;
 pub mod store;
 pub mod tlv8;
 
@@ -28,13 +30,17 @@ pub use adapter::HomeKitBridgeAdapter;
 pub use client::{ClientError, ControllerIdentity, HapControllerClient};
 pub use mapper::{
     hap_uuid, BridgeMapper, BridgeMetadata, CharacteristicRule, HapFormat, HapStatus, HapUnit,
-    ProjectionRegistry, SchemaProjectionRule, BRIDGE_ROOT_AID, MAX_BRIDGED_AID, MIN_BRIDGED_AID,
+    PendingAidWrite, ProjectionRegistry, SchemaProjectionRule, BRIDGE_ROOT_AID, MAX_BRIDGED_AID,
+    MIN_BRIDGED_AID,
 };
 pub use mdns::{
     Advertiser, AdvertiserError, HapServiceAdvertisement, InMemoryAdvertiser, MdnsSdAdvertiser,
     MockAdvertiser, UdpMdnsAdvertiser, HAP_CATEGORY_BRIDGE, HAP_MDNS_SERVICE_TYPE,
 };
 pub use server::{map_rejection_to_hap_status, HomeKitBridgeConfig};
+pub use setup_uri::{
+    decode_uri, format_setup_code, parse_setup_code, setup_hash, SetupPayload, SetupUriError,
+};
 pub use store::{
     generate_pairing_id, validate_setup_code, BridgeIdentity, FilePairingStore,
     InMemoryPairingStore, PairedController, PairingStore, PairingStoreError,

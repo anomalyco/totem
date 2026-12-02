@@ -11,6 +11,7 @@ use std::net::SocketAddr;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde_json::Value;
+use subtle::ConstantTimeEq;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -65,6 +66,11 @@ pub struct ControllerIdentity {
     pub signing_key: SigningKey,
     pub accessory_id: Option<Vec<u8>>,
     pub accessory_ltpk: Option<[u8; 32]>,
+    /// Set only by [`ControllerIdentity::accept_unverified_accessory_for_testing`].
+    ///
+    /// Private on purpose: the opt-out must be a deliberate, explicitly named call and
+    /// can never be flipped by assigning a struct field.
+    accept_unverified_accessory_for_testing: bool,
 }
 
 impl ControllerIdentity {
@@ -74,7 +80,28 @@ impl ControllerIdentity {
             signing_key: SigningKey::generate(&mut rand_core::OsRng),
             accessory_id: None,
             accessory_ltpk: None,
+            accept_unverified_accessory_for_testing: false,
         }
+    }
+
+    /// **Testing only.** Disables accessory authentication during
+    /// [`HapControllerClient::pair_verify`], so a Pair-Verify completes with whoever
+    /// answers on the socket.
+    ///
+    /// This exists solely so a test can drive the plaintext/encrypted transport against
+    /// a stub accessory. Never call it in production code: with this flag set, a
+    /// man-in-the-middle on the LAN is accepted silently. The default is `false` and
+    /// the flag can only be set through this method.
+    #[must_use]
+    pub fn accept_unverified_accessory_for_testing(mut self) -> Self {
+        self.accept_unverified_accessory_for_testing = true;
+        self
+    }
+
+    /// Returns `true` when accessory authentication was explicitly disabled through
+    /// [`ControllerIdentity::accept_unverified_accessory_for_testing`].
+    pub fn accepts_unverified_accessory(&self) -> bool {
+        self.accept_unverified_accessory_for_testing
     }
 
     pub fn ltpk(&self) -> [u8; 32] {
@@ -176,8 +203,7 @@ impl HapControllerClient {
             .push(TlvTag::SIGNATURE, ctrl_sig.to_bytes().to_vec());
 
         let nonce_m5 = hap_label_nonce(b"PS-Msg05");
-        let encrypted_m5 =
-            chacha20_encrypt(enc_key.as_bytes(), &nonce_m5, &[], &sub_m5.encode())?;
+        let encrypted_m5 = chacha20_encrypt(enc_key.as_bytes(), &nonce_m5, &[], &sub_m5.encode())?;
 
         let mut m5 = TlvList::new();
         m5.push_u8(TlvTag::STATE, 0x05)
@@ -196,12 +222,13 @@ impl HapControllerClient {
         let acc_id = sub_m6.require(TlvTag::IDENTIFIER)?.to_vec();
         let acc_ltpk_slice = sub_m6.require(TlvTag::PUBLIC_KEY)?;
         let acc_sig_slice = sub_m6.require(TlvTag::SIGNATURE)?;
-        let acc_ltpk: [u8; 32] = acc_ltpk_slice
-            .try_into()
-            .map_err(|_| CryptoError::InvalidKeyLength {
-                expected: 32,
-                actual: acc_ltpk_slice.len(),
-            })?;
+        let acc_ltpk: [u8; 32] =
+            acc_ltpk_slice
+                .try_into()
+                .map_err(|_| CryptoError::InvalidKeyLength {
+                    expected: 32,
+                    actual: acc_ltpk_slice.len(),
+                })?;
         let acc_vk =
             VerifyingKey::from_bytes(&acc_ltpk).map_err(|_| CryptoError::SignatureInvalid)?;
         let acc_sig =
@@ -226,6 +253,14 @@ impl HapControllerClient {
     }
 
     /// Executes full HAP Pair-Verify (M1 -> M4) and upgrades this connection to ChaCha20-Poly1305.
+    ///
+    /// Fails closed unless this identity carries the pairing pinned by
+    /// [`HapControllerClient::pair_setup`]: both `accessory_ltpk` and `accessory_id`
+    /// must be present, the accessory identifier must match the pinned one, and the
+    /// accessory's M2 signature must verify under the pinned key. Without them the
+    /// peer cannot be authenticated, so any LAN man-in-the-middle would be accepted.
+    /// The only way to skip that is the explicit
+    /// [`ControllerIdentity::accept_unverified_accessory_for_testing`] opt-out.
     pub async fn pair_verify(&mut self) -> Result<(), ClientError> {
         let client_sk = EphemeralSecret::random_from_rng(rand_core::OsRng);
         let client_pk = X25519PublicKey::from(&client_sk);
@@ -235,18 +270,24 @@ impl HapControllerClient {
         m1.push_u8(TlvTag::STATE, 0x01)
             .push(TlvTag::PUBLIC_KEY, client_pk.as_bytes().to_vec());
         let resp_m2 = self
-            .send_request("POST", "/pair-verify", Some(CONTENT_TYPE_TLV8), &m1.encode())
+            .send_request(
+                "POST",
+                "/pair-verify",
+                Some(CONTENT_TYPE_TLV8),
+                &m1.encode(),
+            )
             .await?;
         let tlv_m2 = decode_tlv_checking_error(&resp_m2.body)?;
         expect_state(&tlv_m2, 0x02)?;
 
         let acc_pk_slice = tlv_m2.require(TlvTag::PUBLIC_KEY)?;
-        let acc_pk_bytes: [u8; 32] = acc_pk_slice
-            .try_into()
-            .map_err(|_| CryptoError::InvalidKeyLength {
-                expected: 32,
-                actual: acc_pk_slice.len(),
-            })?;
+        let acc_pk_bytes: [u8; 32] =
+            acc_pk_slice
+                .try_into()
+                .map_err(|_| CryptoError::InvalidKeyLength {
+                    expected: 32,
+                    actual: acc_pk_slice.len(),
+                })?;
         let acc_pk = X25519PublicKey::from(acc_pk_bytes);
         let encrypted_m2 = tlv_m2.require(TlvTag::ENCRYPTED_DATA)?;
 
@@ -262,25 +303,19 @@ impl HapControllerClient {
             b"Pair-Verify-Encrypt-Info",
         )?;
         let nonce_m2 = hap_label_nonce(b"PV-Msg02");
-        let plaintext_m2 =
-            chacha20_decrypt(session_key.as_bytes(), &nonce_m2, &[], encrypted_m2)?;
+        let plaintext_m2 = chacha20_decrypt(session_key.as_bytes(), &nonce_m2, &[], encrypted_m2)?;
         let sub_m2 = TlvList::decode(&plaintext_m2)?;
 
         let acc_id = sub_m2.require(TlvTag::IDENTIFIER)?;
         let acc_sig_slice = sub_m2.require(TlvTag::SIGNATURE)?;
-        if let Some(expected_ltpk) = self.identity.accessory_ltpk {
-            let acc_vk = VerifyingKey::from_bytes(&expected_ltpk)
-                .map_err(|_| CryptoError::SignatureInvalid)?;
-            let acc_sig =
-                Signature::from_slice(acc_sig_slice).map_err(|_| CryptoError::SignatureInvalid)?;
-            let mut acc_info = Vec::with_capacity(32 + acc_id.len() + 32);
-            acc_info.extend_from_slice(&acc_pk_bytes);
-            acc_info.extend_from_slice(acc_id);
-            acc_info.extend_from_slice(client_pk.as_bytes());
-            acc_vk
-                .verify(&acc_info, &acc_sig)
-                .map_err(|_| CryptoError::SignatureInvalid)?;
-        }
+        // Fail closed: an identity with nothing pinned cannot authenticate the peer.
+        verify_pair_verify_m2(
+            &self.identity,
+            &acc_pk_bytes,
+            client_pk.as_bytes(),
+            acc_id,
+            acc_sig_slice,
+        )?;
 
         // M3 -> M4
         let mut ctrl_info = Vec::with_capacity(32 + self.identity.id.len() + 32);
@@ -303,7 +338,12 @@ impl HapControllerClient {
             .push(TlvTag::ENCRYPTED_DATA, encrypted_m3);
 
         let resp_m4 = self
-            .send_request("POST", "/pair-verify", Some(CONTENT_TYPE_TLV8), &m3.encode())
+            .send_request(
+                "POST",
+                "/pair-verify",
+                Some(CONTENT_TYPE_TLV8),
+                &m3.encode(),
+            )
             .await?;
         let tlv_m4 = decode_tlv_checking_error(&resp_m4.body)?;
         expect_state(&tlv_m4, 0x04)?;
@@ -516,6 +556,72 @@ fn decode_tlv_checking_error(body: &[u8]) -> Result<TlvList, ClientError> {
     Ok(tlv)
 }
 
+/// Authenticates the accessory's Pair-Verify M2 proof against the pinned pairing.
+///
+/// HAP R2 Section 6.7 signs `accessory_public || accessory_id || controller_public`
+/// with the accessory's long-term Ed25519 key, so verifying that signature with the
+/// `AccessoryLTPK` pinned by Pair-Setup is what binds the peer to the paired
+/// accessory. This function therefore **fails closed**:
+///
+/// - no pinned `accessory_ltpk` — nothing can authenticate the peer, so Pair-Verify
+///   must not continue (otherwise any LAN man-in-the-middle is accepted silently);
+/// - no pinned `accessory_id`, or an identifier that differs from the pinned one —
+///   the answering accessory is not the one this controller paired with;
+/// - a weak (small-order) pinned key, a malformed signature, or a signature that
+///   does not verify under [`VerifyingKey::verify_strict`].
+///
+/// The only way to skip all of this is the explicit
+/// [`ControllerIdentity::accept_unverified_accessory_for_testing`] opt-out.
+fn verify_pair_verify_m2(
+    identity: &ControllerIdentity,
+    accessory_public: &[u8; 32],
+    controller_public: &[u8; 32],
+    accessory_id: &[u8],
+    signature: &[u8],
+) -> Result<(), ClientError> {
+    if identity.accepts_unverified_accessory() {
+        tracing::warn!(
+            "Pair-Verify is running with accessory authentication disabled \
+             (accept_unverified_accessory_for_testing); the peer is NOT authenticated"
+        );
+        return Ok(());
+    }
+
+    let Some(expected_ltpk) = identity.accessory_ltpk else {
+        return Err(ClientError::Protocol(
+            "pair-verify requires a pinned accessory LTPK; run pair_setup first (an \
+             unpinned controller would accept any LAN man-in-the-middle)"
+                .to_string(),
+        ));
+    };
+    let Some(expected_id) = identity.accessory_id.as_deref() else {
+        return Err(ClientError::Protocol(
+            "pair-verify requires a pinned accessory identifier; run pair_setup first".to_string(),
+        ));
+    };
+    // Constant-time comparison of the identifiers (HAP R2 Section 6.7).
+    if accessory_id.len() != expected_id.len() || accessory_id.ct_eq(expected_id).unwrap_u8() != 1 {
+        return Err(ClientError::Protocol(
+            "pair-verify accessory identifier does not match the pinned pairing".to_string(),
+        ));
+    }
+
+    let verifying_key =
+        VerifyingKey::from_bytes(&expected_ltpk).map_err(|_| CryptoError::SignatureInvalid)?;
+    if verifying_key.is_weak() {
+        return Err(CryptoError::SignatureInvalid.into());
+    }
+    let accessory_signature =
+        Signature::from_slice(signature).map_err(|_| CryptoError::SignatureInvalid)?;
+    let mut accessory_info = Vec::with_capacity(32 + accessory_id.len() + 32);
+    accessory_info.extend_from_slice(accessory_public);
+    accessory_info.extend_from_slice(accessory_id);
+    accessory_info.extend_from_slice(controller_public);
+    verifying_key
+        .verify_strict(&accessory_info, &accessory_signature)
+        .map_err(|_| CryptoError::SignatureInvalid.into())
+}
+
 fn expect_state(tlv: &TlvList, expected: u8) -> Result<(), ClientError> {
     let actual = tlv.require_u8(TlvTag::STATE)?;
     if actual != expected {
@@ -524,4 +630,180 @@ fn expect_state(tlv: &TlvList, expected: u8) -> Result<(), ClientError> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ACCESSORY_PUBLIC: [u8; 32] = [9u8; 32];
+    const CONTROLLER_PUBLIC: [u8; 32] = [4u8; 32];
+    const ACCESSORY_ID: &[u8] = b"02:AA:BB:CC:DD:EE";
+
+    /// Signs the HAP R2 Section 6.7 Pair-Verify M2 proof with a fresh accessory key.
+    fn accessory_proof(accessory_id: &[u8]) -> (SigningKey, Vec<u8>) {
+        let signing_key = SigningKey::generate(&mut rand_core::OsRng);
+        let mut info = Vec::new();
+        info.extend_from_slice(&ACCESSORY_PUBLIC);
+        info.extend_from_slice(accessory_id);
+        info.extend_from_slice(&CONTROLLER_PUBLIC);
+        let signature = signing_key.sign(&info).to_bytes().to_vec();
+        (signing_key, signature)
+    }
+
+    fn pinned_identity(signing_key: &SigningKey, accessory_id: &[u8]) -> ControllerIdentity {
+        let mut identity = ControllerIdentity::generate(b"controller");
+        identity.accessory_ltpk = Some(signing_key.verifying_key().to_bytes());
+        identity.accessory_id = Some(accessory_id.to_vec());
+        identity
+    }
+
+    #[test]
+    fn pair_verify_fails_closed_without_a_pinned_ltpk() {
+        // A freshly generated identity (or one restored without an LTPK) must never
+        // complete Pair-Verify: whoever answers would be accepted silently.
+        let identity = ControllerIdentity::generate(b"unpinned-controller");
+        assert!(identity.accessory_ltpk.is_none());
+        let (_key, signature) = accessory_proof(ACCESSORY_ID);
+        let error = verify_pair_verify_m2(
+            &identity,
+            &ACCESSORY_PUBLIC,
+            &CONTROLLER_PUBLIC,
+            ACCESSORY_ID,
+            &signature,
+        )
+        .expect_err("an unpinned controller must not authenticate an accessory");
+        assert!(
+            matches!(&error, ClientError::Protocol(message) if message.contains("LTPK")),
+            "expected a pinned-LTPK protocol error, got {error}"
+        );
+    }
+
+    #[test]
+    fn pair_verify_fails_closed_without_a_pinned_accessory_identifier() {
+        let (accessory_key, signature) = accessory_proof(ACCESSORY_ID);
+        let mut identity = ControllerIdentity::generate(b"half-pinned-controller");
+        identity.accessory_ltpk = Some(accessory_key.verifying_key().to_bytes());
+        let error = verify_pair_verify_m2(
+            &identity,
+            &ACCESSORY_PUBLIC,
+            &CONTROLLER_PUBLIC,
+            ACCESSORY_ID,
+            &signature,
+        )
+        .expect_err("a controller without a pinned identifier must fail closed");
+        assert!(
+            matches!(&error, ClientError::Protocol(message) if message.contains("identifier")),
+            "expected a pinned-identifier protocol error, got {error}"
+        );
+    }
+
+    #[test]
+    fn pair_verify_rejects_an_accessory_identifier_that_is_not_the_pinned_one() {
+        let (accessory_key, signature) = accessory_proof(b"02:11:22:33:44:55");
+        let identity = pinned_identity(&accessory_key, ACCESSORY_ID);
+        let error = verify_pair_verify_m2(
+            &identity,
+            &ACCESSORY_PUBLIC,
+            &CONTROLLER_PUBLIC,
+            b"02:11:22:33:44:55",
+            &signature,
+        )
+        .expect_err("a different accessory identifier must be rejected");
+        assert!(
+            matches!(&error, ClientError::Protocol(message) if message.contains("does not match")),
+            "expected an identifier-mismatch protocol error, got {error}"
+        );
+    }
+
+    #[test]
+    fn pair_verify_accepts_a_proof_signed_by_the_pinned_accessory_key() {
+        let (accessory_key, signature) = accessory_proof(ACCESSORY_ID);
+        let identity = pinned_identity(&accessory_key, ACCESSORY_ID);
+        verify_pair_verify_m2(
+            &identity,
+            &ACCESSORY_PUBLIC,
+            &CONTROLLER_PUBLIC,
+            ACCESSORY_ID,
+            &signature,
+        )
+        .expect("the pinned accessory's own proof must verify");
+    }
+
+    #[test]
+    fn pair_verify_rejects_a_proof_from_an_unpinned_key() {
+        // A man-in-the-middle signs a perfectly well-formed proof with its own key:
+        // only the pinned LTPK may accept it.
+        let (pinned_key, _pinned_signature) = accessory_proof(ACCESSORY_ID);
+        let (_attacker_key, attacker_signature) = accessory_proof(ACCESSORY_ID);
+        let identity = pinned_identity(&pinned_key, ACCESSORY_ID);
+        let error = verify_pair_verify_m2(
+            &identity,
+            &ACCESSORY_PUBLIC,
+            &CONTROLLER_PUBLIC,
+            ACCESSORY_ID,
+            &attacker_signature,
+        )
+        .expect_err("a proof signed by another key must be rejected");
+        assert!(
+            matches!(error, ClientError::Crypto(CryptoError::SignatureInvalid)),
+            "expected SignatureInvalid, got {error}"
+        );
+    }
+
+    #[test]
+    fn pair_verify_rejects_a_malformed_signature_and_a_weak_pinned_key() {
+        let (accessory_key, signature) = accessory_proof(ACCESSORY_ID);
+        let identity = pinned_identity(&accessory_key, ACCESSORY_ID);
+        let error = verify_pair_verify_m2(
+            &identity,
+            &ACCESSORY_PUBLIC,
+            &CONTROLLER_PUBLIC,
+            ACCESSORY_ID,
+            &signature[..32],
+        )
+        .expect_err("a truncated signature must be rejected");
+        assert!(matches!(
+            error,
+            ClientError::Crypto(CryptoError::SignatureInvalid)
+        ));
+
+        // The Ed25519 identity point (y = 1, x = 0) is a small-order key.
+        let mut weak = [0u8; 32];
+        weak[0] = 1;
+        let mut weak_identity = ControllerIdentity::generate(b"weak-pin");
+        weak_identity.accessory_ltpk = Some(weak);
+        weak_identity.accessory_id = Some(ACCESSORY_ID.to_vec());
+        let error = verify_pair_verify_m2(
+            &weak_identity,
+            &ACCESSORY_PUBLIC,
+            &CONTROLLER_PUBLIC,
+            ACCESSORY_ID,
+            &signature,
+        )
+        .expect_err("a weak pinned LTPK must be rejected before any signature is trusted");
+        assert!(matches!(
+            error,
+            ClientError::Crypto(CryptoError::SignatureInvalid)
+        ));
+    }
+
+    #[test]
+    fn the_testing_opt_out_is_off_by_default_and_explicitly_named() {
+        let identity = ControllerIdentity::generate(b"controller");
+        assert!(!identity.accepts_unverified_accessory());
+        let opted_out = identity.accept_unverified_accessory_for_testing();
+        assert!(opted_out.accepts_unverified_accessory());
+
+        // Only with the explicit opt-out may an unauthenticated peer be accepted.
+        let (_key, signature) = accessory_proof(ACCESSORY_ID);
+        verify_pair_verify_m2(
+            &opted_out,
+            &ACCESSORY_PUBLIC,
+            &CONTROLLER_PUBLIC,
+            ACCESSORY_ID,
+            &signature,
+        )
+        .expect("the explicit testing opt-out skips accessory authentication");
+    }
 }

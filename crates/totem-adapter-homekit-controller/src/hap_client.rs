@@ -20,6 +20,9 @@
 //!   same hard per-request timeout as the exchange; a timeout poisons the session,
 //!   shuts the write half down before releasing the lock and makes queued callers
 //!   fail fast. Dropping a request future mid-flight poisons the session too.
+//! - Every plaintext (pre-Pair-Verify) exchange has one overall deadline
+//!   ([`PLAINTEXT_EXCHANGE_TIMEOUT`]) covering the write *and* the whole read loop,
+//!   so a device that dribbles bytes can never keep pairing in flight forever.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -66,6 +69,14 @@ pub const EVENT_CHANNEL_CAPACITY: usize = 256;
 
 /// Hard per-request timeout for writes, reads and pairing round-trips.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Overall deadline for one plaintext (pre-Pair-Verify) request/response exchange.
+///
+/// Unlike [`REQUEST_TIMEOUT`], which is applied per read, this bounds the *whole*
+/// exchange — the write plus every read needed to reassemble one response — so a
+/// hostile device that dribbles one byte at a time can never keep Pair-Setup or
+/// Pair-Verify (and the `plain` mutex they hold) in flight indefinitely.
+pub const PLAINTEXT_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// TCP connect timeout.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -143,6 +154,12 @@ pub enum ControllerError {
 
     #[error("accessory is not paired: {0}")]
     NotPaired(String),
+
+    #[error(
+        "refusing to mount {attempted} Things: this controller instance may mount at most \
+         {limit} distinct Thing paths in total"
+    )]
+    MountLimitExceeded { limit: usize, attempted: usize },
 }
 
 impl ControllerError {
@@ -161,6 +178,7 @@ impl ControllerError {
             Self::Closed => "disconnected",
             Self::Timeout(_) => "timeout",
             Self::NotPaired(_) => "not_paired",
+            Self::MountLimitExceeded { .. } => "mount_limit_exceeded",
         }
     }
 }
@@ -349,6 +367,8 @@ struct ClientInner {
     policy: EgressPolicy,
     identity: Arc<ControllerIdentity>,
     plain: tokio::sync::Mutex<Option<PlainTransport>>,
+    /// Overall deadline for one plaintext pairing exchange.
+    plain_deadline: Duration,
     session: SyncMutex<Option<Arc<HapSession>>>,
     event_tx: mpsc::Sender<Value>,
     event_rx: tokio::sync::Mutex<Option<mpsc::Receiver<Value>>>,
@@ -383,6 +403,7 @@ impl HapClient {
                     stream,
                     read_buf: Vec::with_capacity(4096),
                 })),
+                plain_deadline: PLAINTEXT_EXCHANGE_TIMEOUT,
                 session: SyncMutex::new(None),
                 event_tx,
                 event_rx: tokio::sync::Mutex::new(Some(event_rx)),
@@ -787,6 +808,13 @@ impl HapClient {
     }
 
     /// Sends one request over the plaintext (pre-Pair-Verify) transport.
+    ///
+    /// The whole exchange — the write *and* every read needed to reassemble one
+    /// response — runs under a single [`PLAINTEXT_EXCHANGE_TIMEOUT`] deadline, so a
+    /// device that trickles bytes can never hold the `plain` mutex (and therefore
+    /// Pair-Setup / Pair-Verify) open indefinitely. A timeout closes the plaintext
+    /// transport instead of leaving a socket whose request/response pairing is now
+    /// unknown.
     async fn plaintext_request(
         &self,
         method: &str,
@@ -796,42 +824,50 @@ impl HapClient {
     ) -> Result<HapClientMessage, ControllerError> {
         let wire = encode_hap_request(method, target, content_type, body);
         let mut guard = self.inner.plain.lock().await;
+        let deadline = self.inner.plain_deadline;
         let Some(plain) = guard.as_mut() else {
             return Err(ControllerError::Protocol(
                 "plaintext pairing phase already completed".to_string(),
             ));
         };
 
-        tokio::time::timeout(REQUEST_TIMEOUT, async {
+        let exchange = tokio::time::timeout(deadline, async {
             plain.stream.write_all(&wire).await?;
-            plain.stream.flush().await
-        })
-        .await
-        .map_err(|_| ControllerError::Timeout("HAP pairing request timed out".to_string()))??;
+            plain.stream.flush().await?;
 
-        loop {
-            if let Some(message) = try_parse_client_message(&mut plain.read_buf)? {
-                if message.is_event() {
-                    continue;
+            loop {
+                if let Some(message) = try_parse_client_message(&mut plain.read_buf)? {
+                    if message.is_event() {
+                        continue;
+                    }
+                    return Ok(message);
                 }
-                return Ok(message);
-            }
-            if plain.read_buf.len() > MAX_READ_BUF_BYTES {
-                return Err(ControllerError::Protocol(
-                    "HAP response exceeded the bounded read buffer".to_string(),
-                ));
-            }
+                if plain.read_buf.len() > MAX_READ_BUF_BYTES {
+                    return Err(ControllerError::Protocol(
+                        "HAP response exceeded the bounded read buffer".to_string(),
+                    ));
+                }
 
-            let mut chunk = [0u8; 4096];
-            let read = tokio::time::timeout(REQUEST_TIMEOUT, plain.stream.read(&mut chunk))
-                .await
-                .map_err(|_| {
-                    ControllerError::Timeout("HAP pairing response timed out".to_string())
-                })??;
-            if read == 0 {
-                return Err(ControllerError::Closed);
+                let mut chunk = [0u8; 4096];
+                let read = plain.stream.read(&mut chunk).await?;
+                if read == 0 {
+                    return Err(ControllerError::Closed);
+                }
+                plain.read_buf.extend_from_slice(&chunk[..read]);
             }
-            plain.read_buf.extend_from_slice(&chunk[..read]);
+        })
+        .await;
+
+        match exchange {
+            Ok(result) => result,
+            Err(_) => {
+                // The socket may hold a partial response for a request that will never
+                // be completed: drop it so no later exchange can read a stale frame.
+                *guard = None;
+                Err(ControllerError::Timeout(format!(
+                    "HAP pairing exchange exceeded the overall {deadline:?} deadline"
+                )))
+            }
         }
     }
 
@@ -985,6 +1021,7 @@ fn join_ids(ids: &[(u64, u64)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use totem_adapter_homekit::http::HapHttpResponse;
 
     #[test]
     fn read_buffer_cap_covers_header_and_body_limits() {
@@ -1034,6 +1071,14 @@ mod tests {
         assert_eq!(
             ControllerError::NotPaired("x".to_string()).code(),
             "not_paired"
+        );
+        assert_eq!(
+            ControllerError::MountLimitExceeded {
+                limit: 4,
+                attempted: 5
+            }
+            .code(),
+            "mount_limit_exceeded"
         );
     }
 
@@ -1151,5 +1196,106 @@ mod tests {
             cleaned_up,
             "a cancelled request must poison the session and clear pending"
         );
+    }
+
+    /// Builds a `HapClient` over a real loopback TCP pair with a short plaintext
+    /// deadline, returning the accepted peer end.
+    async fn plaintext_client_with_peer(deadline: Duration) -> (HapClient, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("bound address");
+        let stream = TcpStream::connect(addr).await.expect("connect");
+        let (peer, _) = listener.accept().await.expect("accept peer");
+        let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+        let identity =
+            Arc::new(ControllerIdentity::generate("plaintext-deadline").expect("identity"));
+        let client = HapClient {
+            inner: Arc::new(ClientInner {
+                addr,
+                policy: local_only_policy(),
+                identity,
+                plain: tokio::sync::Mutex::new(Some(PlainTransport {
+                    stream,
+                    read_buf: Vec::with_capacity(4096),
+                })),
+                plain_deadline: deadline,
+                session: SyncMutex::new(None),
+                event_tx,
+                event_rx: tokio::sync::Mutex::new(Some(event_rx)),
+            }),
+        };
+        (client, peer)
+    }
+
+    #[tokio::test]
+    async fn a_dribbling_peer_cannot_hold_a_plaintext_exchange_open_forever() {
+        // A hostile device that answers one byte at a time used to get a fresh
+        // per-read timeout forever; the whole exchange must now hit one deadline.
+        let (client, mut peer) = plaintext_client_with_peer(Duration::from_millis(300)).await;
+        let dribble = tokio::spawn(async move {
+            // Never a complete HTTP response: one byte per tick, forever.
+            loop {
+                if peer.write_all(b"H").await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.plaintext_request(
+                "POST",
+                "/pair-verify",
+                Some(CONTENT_TYPE_TLV8),
+                b"\x06\x01\x01",
+            ),
+        )
+        .await
+        .expect("a dribbling peer must not hang the plaintext exchange")
+        .expect_err("the exchange must time out");
+        assert!(
+            matches!(error, ControllerError::Timeout(_)),
+            "expected a timeout, got {error}"
+        );
+        assert_eq!(error.code(), "timeout");
+
+        // The half-read socket is closed, so no later exchange can pick up a stale
+        // or partial response: every further plaintext request fails immediately.
+        let second = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.plaintext_request("POST", "/pair-verify", Some(CONTENT_TYPE_TLV8), b""),
+        )
+        .await
+        .expect("a closed plaintext transport must not hang")
+        .expect_err("a closed plaintext transport must refuse the request");
+        assert!(
+            matches!(second, ControllerError::Protocol(_)),
+            "got {second}"
+        );
+        dribble.abort();
+    }
+
+    #[tokio::test]
+    async fn a_plaintext_response_within_the_deadline_still_completes() {
+        let (client, mut peer) = plaintext_client_with_peer(Duration::from_secs(5)).await;
+        let responder = tokio::spawn(async move {
+            let mut request = [0u8; 1024];
+            let _ = peer.read(&mut request).await;
+            let response = HapHttpResponse::ok_tlv8(vec![0x06, 0x01, 0x02]).encode();
+            let _ = peer.write_all(&response).await;
+        });
+
+        let message = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.plaintext_request("POST", "/pair-setup", Some(CONTENT_TYPE_TLV8), b""),
+        )
+        .await
+        .expect("a prompt peer must not hang")
+        .expect("a complete response must be parsed");
+        assert_eq!(message.status, 200);
+        assert_eq!(message.body, vec![0x06, 0x01, 0x02]);
+        responder.await.expect("responder task");
     }
 }

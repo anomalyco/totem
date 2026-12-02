@@ -1,0 +1,27 @@
+[package]
+name = "simulated-home"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Local simulated Totem house with a live HomeKit Bridge, printed setup payload and HTTP/SSE API."
+publish = false
+
+[lib]
+name = "simulated_home"
+path = "src/lib.rs"
+
+[[bin]]
+name = "simulated-home"
+path = "src/main.rs"
+
+[dependencies]
+async-trait.workspace = true
+getrandom.workspace = true
+parking_lot.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+totem-adapter-homekit = { path = "../../crates/totem-adapter-homekit" }
+totem-core = { path = "../../crates/totem-core" }
+totem-server = { path = "../../crates/totem-server" }
+tracing.workspace = true
