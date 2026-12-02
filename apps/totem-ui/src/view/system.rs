@@ -8,7 +8,8 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, Switch, TextInpu
 use rune_theme_opencode::icons;
 
 use crate::state::{
-    AdapterHealthKind, DiscoveredBridge, DiscoveryKind, Msg, State, SystemTab, dispatch,
+    AdapterHealthKind, AdapterSummary, DiscoveredBridge, DiscoveryKind, Msg, State, SystemTab,
+    dispatch,
 };
 use crate::view::controls::{pill_action_button, pill_action_button_compact};
 use crate::view::{
@@ -556,80 +557,225 @@ fn adapters_table(s: &State, k: &Kit, dark: bool) -> El {
         .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden());
 
     for (idx, ad) in s.adapters.iter().enumerate() {
-        let dot = match ad.health {
-            AdapterHealthKind::Running => signal_ok(k),
-            AdapterHealthKind::Degraded => signal_warn(k, dark),
-            AdapterHealthKind::Stopped => signal_danger(k),
-        };
-        table = table.child(
+        let expanded = s.expanded_adapters.contains(&ad.principal);
+        table = table.child(adapter_row(k, dark, ad, expanded));
+        if expanded {
+            table = table.child(hairline(k, &format!("adapter-sep-{}", ad.principal)));
+            table = table.child(adapter_paths_panel(s, k, &ad.principal));
+        }
+        if idx + 1 < s.adapters.len() {
+            let sep_key = if expanded {
+                format!("adapter-panel-sep-{}", ad.principal)
+            } else {
+                format!("adapter-sep-{}", ad.principal)
+            };
+            table = table.child(hairline(k, &sep_key));
+        }
+    }
+    table
+}
+
+/// One adapter row: a real button that opens the mounted-paths inspector beneath it.
+fn adapter_row(k: &Kit, dark: bool, ad: &AdapterSummary, expanded: bool) -> El {
+    let dot = match ad.health {
+        AdapterHealthKind::Running => signal_ok(k),
+        AdapterHealthKind::Degraded => signal_warn(k, dark),
+        AdapterHealthKind::Stopped => signal_danger(k),
+    };
+    let principal = ad.principal.clone();
+
+    row()
+        .key(format!("adapter-row-{}", ad.principal))
+        .role("button")
+        .label(format!("Inspect {}", ad.name))
+        .expanded(expanded)
+        .focusable(true)
+        .w_full()
+        .h(46.0)
+        .px(18.0)
+        .center_y()
+        .gap(12.0)
+        .fill(if expanded {
+            k.c.layer_02
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(k.c.hover)
+        .press(k.c.pressed)
+        .on_press_tx(move |s: &mut State, tx| {
+            dispatch(s, Msg::ToggleAdapterExpanded(principal.clone()), tx);
+        })
+        .child(
+            text(&ad.name)
+                .w(160.0)
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .truncate(),
+        )
+        .child(
+            text(&ad.principal)
+                .font(ty_mono())
+                .color(k.c.text_muted)
+                .grow(1.1)
+                .min_w(0.0)
+                .truncate()
+                .shrink(),
+        )
+        .child(
+            text(&ad.sandbox)
+                .font(ty_mono())
+                .color(k.c.text_muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .shrink(),
+        )
+        .child(
+            text(ad.mounted_paths.to_string())
+                .w(60.0)
+                .font(ty_mono_strong())
+                .color(k.c.text_base)
+                .align(Align::End),
+        )
+        .child(
+            text(ad.grants.to_string())
+                .w(60.0)
+                .font(ty_mono_strong())
+                .color(k.c.text_muted)
+                .align(Align::End),
+        )
+        .child(
             row()
-                .key(format!("adapter-row-{}", ad.principal))
-                .w_full()
-                .h(46.0)
-                .px(18.0)
+                .w(88.0)
                 .center_y()
-                .gap(12.0)
+                .justify_between()
+                .gap(6.0)
                 .child(
-                    text(&ad.name)
-                        .w(160.0)
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base)
-                        .truncate(),
-                )
-                .child(
-                    text(&ad.principal)
-                        .font(ty_mono())
-                        .color(k.c.text_muted)
-                        .grow(1.1)
-                        .min_w(0.0)
-                        .truncate()
-                        .shrink(),
-                )
-                .child(
-                    text(&ad.sandbox)
-                        .font(ty_mono())
-                        .color(k.c.text_muted)
+                    text(ad.health.label())
+                        .font(k.ty.text_xsmall_medium)
+                        .color(if ad.health == AdapterHealthKind::Running {
+                            k.c.text_base
+                        } else {
+                            dot
+                        })
                         .grow(1.0)
                         .min_w(0.0)
                         .truncate()
                         .shrink(),
                 )
                 .child(
-                    text(ad.mounted_paths.to_string())
-                        .w(60.0)
+                    icon(
+                        if expanded {
+                            &icons::CHEVRON_DOWN
+                        } else {
+                            &icons::CHEVRON_RIGHT
+                        },
+                        13.0,
+                    )
+                    .color(if expanded {
+                        k.c.icon_base
+                    } else {
+                        k.c.icon_faint
+                    })
+                    .a11y_hidden(),
+                ),
+        )
+}
+
+/// Inspector panel under an expanded adapter row: the exact paths and schemas it owns.
+fn adapter_paths_panel(s: &State, k: &Kit, principal: &str) -> El {
+    let rows = s.adapter_paths(principal);
+    let count_label = if rows.len() == 1 {
+        "1 path".to_owned()
+    } else {
+        format!("{} paths", rows.len())
+    };
+
+    let mut list = col().key(format!("adapter-paths-list-{principal}")).w_full();
+    for (idx, path_row) in rows.iter().enumerate() {
+        if idx > 0 {
+            list = list.child(hairline(
+                k,
+                &format!("adapter-path-sep-{principal}-{idx}"),
+            ));
+        }
+        list = list.child(
+            row()
+                .w_full()
+                .py(7.0)
+                .items_start()
+                .justify_between()
+                .gap(12.0)
+                .child(
+                    text(&path_row.path)
                         .font(ty_mono_strong())
                         .color(k.c.text_base)
-                        .align(Align::End),
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
                 )
                 .child(
-                    text(ad.grants.to_string())
-                        .w(60.0)
-                        .font(ty_mono_strong())
+                    text(path_row.schemas.join(", "))
+                        .font(ty_mono())
                         .color(k.c.text_muted)
-                        .align(Align::End),
-                )
-                .child(
-                    text(ad.health.label())
-                        .w(88.0)
-                        .font(k.ty.text_xsmall_medium)
-                        .color(if ad.health == AdapterHealthKind::Running {
-                            k.c.text_base
-                        } else {
-                            dot
-                        }),
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
                 ),
         );
-        if idx + 1 < s.adapters.len() {
-            table = table.child(
-                el().key(format!("adapter-sep-{}", ad.principal))
-                    .w_full()
-                    .h(1.0)
-                    .fill(k.c.border_muted)
-                    .a11y_hidden(),
-            );
-        }
     }
-    table
+
+    let body = if rows.is_empty() {
+        text("This adapter mounts no paths of its own.")
+            .font(k.ty.text_xsmall)
+            .color(k.c.text_muted)
+            .w_full()
+            .wrap()
+    } else {
+        list
+    };
+
+    col()
+        .key(format!("adapter-paths-{principal}"))
+        .w_full()
+        .px(18.0)
+        .py(14.0)
+        .gap(10.0)
+        .fill(k.c.layer_02)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(12.0)
+                .child(
+                    text("MOUNTED PATHS")
+                        .font(ty_overline())
+                        .color(k.c.text_muted),
+                )
+                .child(text(count_label).font(ty_mono_sm()).color(k.c.text_muted)),
+        )
+        .child(body)
+        .child(
+            row().w_full().center_y().justify_end().child(
+                Button::new("View paths & schemas")
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(|s: &mut State, tx| {
+                        dispatch(s, Msg::SelectSystemTab(SystemTab::Paths), tx);
+                    })
+                    .build(k)
+                    .key(format!("adapter-paths-link-{principal}")),
+            ),
+        )
+}
+
+fn hairline(k: &Kit, key: &str) -> El {
+    el().key(key)
+        .w_full()
+        .h(1.0)
+        .fill(k.c.border_muted)
+        .a11y_hidden()
 }
 
 fn paths_table(s: &State, k: &Kit) -> El {

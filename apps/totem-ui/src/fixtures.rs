@@ -662,9 +662,12 @@ pub fn build_preview_bundle() -> FixtureBundle {
         vacant_minutes: 5,
         action_kind: ActionKind::Light,
         target: "Exterior Lights".to_owned(),
+        target_path: None,
         turn_on: true,
         brightness_pct: 80,
         notify_message: String::new(),
+        then_more: Vec::new(),
+        conditions: Vec::new(),
     };
     let exterior_off_spec = RoutineSpec {
         trigger_kind: TriggerKind::TimeOfDay,
@@ -675,9 +678,12 @@ pub fn build_preview_bundle() -> FixtureBundle {
         vacant_minutes: 5,
         action_kind: ActionKind::Light,
         target: "Exterior Lights".to_owned(),
+        target_path: None,
         turn_on: false,
         brightness_pct: 80,
         notify_message: String::new(),
+        then_more: Vec::new(),
+        conditions: Vec::new(),
     };
     let garage_motion_spec = RoutineSpec {
         trigger_kind: TriggerKind::Motion,
@@ -688,9 +694,12 @@ pub fn build_preview_bundle() -> FixtureBundle {
         vacant_minutes: 5,
         action_kind: ActionKind::Light,
         target: "Garage Lights".to_owned(),
+        target_path: None,
         turn_on: true,
         brightness_pct: 100,
         notify_message: String::new(),
+        then_more: Vec::new(),
+        conditions: Vec::new(),
     };
     let garage_vacant_spec = RoutineSpec {
         trigger_kind: TriggerKind::VacantFor,
@@ -701,9 +710,12 @@ pub fn build_preview_bundle() -> FixtureBundle {
         vacant_minutes: 5,
         action_kind: ActionKind::Light,
         target: "Garage Lights".to_owned(),
+        target_path: None,
         turn_on: false,
         brightness_pct: 100,
         notify_message: String::new(),
+        then_more: Vec::new(),
+        conditions: Vec::new(),
     };
     let lock_night_spec = RoutineSpec {
         trigger_kind: TriggerKind::TimeOfDay,
@@ -714,9 +726,12 @@ pub fn build_preview_bundle() -> FixtureBundle {
         vacant_minutes: 10,
         action_kind: ActionKind::Lock,
         target: "Front Lock".to_owned(),
+        target_path: Some("/home/entry/front-lock".to_owned()),
         turn_on: true,
         brightness_pct: 100,
         notify_message: String::new(),
+        then_more: Vec::new(),
+        conditions: Vec::new(),
     };
 
     let flows = vec![

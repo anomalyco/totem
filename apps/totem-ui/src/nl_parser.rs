@@ -1,0 +1,4067 @@
+//! Deterministic, local natural-language parser for household routines.
+//!
+//! [`parse`] reads one plain-English sentence plus the real discovered [`ThingRecord`]s and
+//! returns a structured candidate routine together with a clause-by-clause description of how
+//! every phrase was understood.
+//!
+//! The parser is pure and total: no network, no clock, no randomness, no panics, and no mutation
+//! of its inputs. It never guesses silently — any phrase it cannot resolve against the real
+//! things becomes a question in [`ParseOutcome::unresolved`] and never reaches the routine.
+//!
+//! Vocabulary is deliberately small and schema-driven: what a verb is allowed to do is decided by
+//! the schemas a Thing accepts, never by a hardcoded device taxonomy. Targets are resolved only
+//! against eligible household things, so nothing is ever invented.
+//!
+//! Two behaviours are worth calling out because they are deliberate:
+//!
+//! * A routine has at most one trigger. A second trigger phrase is reported as a question rather
+//!   than silently dropped or silently kept.
+//! * A clause with no verb of its own inherits the previous action's verb (so
+//!   `"lock Front Lock and Main Door"` produces two lock actions). The inherited verb is still
+//!   checked against the target's accepted schemas, so an incompatible inheritance becomes a
+//!   question.
+
+use serde_json::{Value, json};
+
+use crate::protocol::ThingRecord;
+use crate::state::{
+    format_time_12h, human_room_name, human_thing_name, is_home_thing, parent_prefix,
+};
+
+/// Longest sentence accepted, in characters. Longer input is rejected, never truncated silently.
+pub const MAX_SENTENCE_CHARS: usize = 280;
+
+/// Longest single clause/phrase recorded in `unresolved`, in characters.
+pub const MAX_PHRASE_CHARS: usize = 96;
+
+/// Hard cap on actions produced from one sentence.
+pub const MAX_PARSED_ACTIONS: usize = 8;
+
+/// Hard cap on conditions produced from one sentence.
+pub const MAX_PARSED_CONDITIONS: usize = 4;
+
+/// What starts a routine (exactly one per routine; a `FlowSpec` has one trigger route).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedTrigger {
+    /// Sun goes below the horizon, optionally offset in minutes (negative = before).
+    Sunset {
+        /// Minutes relative to sunset; negative means before sunset.
+        offset_min: i16,
+    },
+    /// A daily wall-clock instant in 24-hour time.
+    TimeOfDay {
+        /// Hour in 24-hour time (`0..=23`).
+        hour: u8,
+        /// Minute (`0..=59`).
+        minute: u8,
+    },
+    /// Motion is detected in a named room.
+    Motion {
+        /// Human room name derived from the real things.
+        room: String,
+    },
+    /// A named room has been vacant for `minutes`.
+    VacantFor {
+        /// Human room name derived from the real things.
+        room: String,
+        /// Minutes of vacancy before the routine runs.
+        minutes: u16,
+    },
+}
+
+/// One combinable `ONLY IF` condition.
+///
+/// `DeviceState` maps a plain-English state onto one schema field: `on`, `locked` and `open`
+/// carry a boolean, while `level` carries `{"op": "gt"|"lt", "threshold": N}` where `N` is a
+/// percentage, so `"above 50%"` and `"below 20%"` stay distinguishable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedCondition {
+    /// Local wall-clock window, `from` inclusive to `to` exclusive; `to` may wrap past midnight.
+    TimeWindow {
+        /// Window start hour in 24-hour time.
+        from_hour: u8,
+        /// Window start minute.
+        from_minute: u8,
+        /// Window end hour in 24-hour time.
+        to_hour: u8,
+        /// Window end minute.
+        to_minute: u8,
+    },
+    /// Sun is below the horizon.
+    AfterSunset,
+    /// Sun is above the horizon.
+    Daytime,
+    /// Another Thing is in a known state.
+    DeviceState {
+        /// `primary_path` of the resolved Thing.
+        target: String,
+        /// Schema the state is read from.
+        schema: String,
+        /// Field inside that schema (`on`, `locked`, `open` or `level`).
+        field: String,
+        /// Expected value: a boolean, or `{"op", "threshold"}` for a level comparison.
+        value: Value,
+    },
+}
+
+/// Verb for one `THEN` action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParsedVerb {
+    /// Switch a thing on.
+    TurnOn,
+    /// Switch a thing off.
+    TurnOff,
+    /// Set a brightness percentage.
+    SetLevel,
+    /// Lock a lock.
+    Lock,
+    /// Unlock a lock.
+    Unlock,
+    /// Open a cover.
+    Open,
+    /// Close a cover.
+    Close,
+    /// Send a notification.
+    Notify,
+}
+
+/// One `THEN` action in the cascade.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedAction {
+    /// Verb to perform.
+    pub verb: ParsedVerb,
+    /// Resolved Thing path when the phrase matched exactly one real Thing; `None` otherwise.
+    pub target_path: Option<String>,
+    /// Human label for the preview, e.g. `"Living Ceiling"`. Empty only for `Notify` with no
+    /// target.
+    pub target_label: String,
+    /// `Some(1..=100)` for `SetLevel`; `None` otherwise.
+    pub level_pct: Option<u8>,
+    /// Notification body for `Notify`; `None` otherwise.
+    pub message: Option<String>,
+}
+
+/// Which clause a description line belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClauseKind {
+    /// The trigger clause.
+    When,
+    /// One `ONLY IF` condition.
+    OnlyIf,
+    /// One `THEN` action.
+    Then,
+}
+
+/// One human-readable clause line for the proposal preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedClause {
+    /// Which part of the routine this line describes.
+    pub kind: ClauseKind,
+    /// Plain-English clause, e.g. `"Motion is detected in Living Room"`.
+    pub label: String,
+    /// Honest resolution note, e.g. `"matched 1 of 1 dimmable things"`, or `None`.
+    pub detail: Option<String>,
+}
+
+/// Structured candidate routine produced from a sentence.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ParsedRoutine {
+    /// The single trigger, when the sentence gave one.
+    pub trigger: Option<ParsedTrigger>,
+    /// Combinable conditions in source order.
+    pub conditions: Vec<ParsedCondition>,
+    /// Actions in source order.
+    pub actions: Vec<ParsedAction>,
+    /// Suggested routine name, or `None` when the sentence gives no usable name.
+    pub name_hint: Option<String>,
+}
+
+/// Complete, transparent result of parsing one sentence.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ParseOutcome {
+    /// The candidate routine; never contains anything the parser could not resolve.
+    pub routine: ParsedRoutine,
+    /// Clause lines in reading order: WHEN, then each ONLY IF, then each THEN.
+    pub clauses: Vec<ParsedClause>,
+    /// Phrases the parser could not resolve, phrased as questions. Never guessed.
+    pub unresolved: Vec<String>,
+    /// `true` when the input was rejected outright (empty or over `MAX_SENTENCE_CHARS`).
+    pub rejected: bool,
+}
+
+/// Parses `sentence` against the real discovered `things`.
+///
+/// Deterministic and total: never panics, never mutates its inputs, and always returns a
+/// `ParseOutcome`. `unresolved` is the only place ambiguity is allowed to go.
+///
+/// A sentence with no trigger phrase produces `trigger: None` and no question about it; the
+/// caller decides whether a trigger-less routine is acceptable.
+pub fn parse(sentence: &str, things: &[ThingRecord]) -> ParseOutcome {
+    let count = sentence.chars().count();
+    if count > MAX_SENTENCE_CHARS {
+        return ParseOutcome {
+            routine: ParsedRoutine::default(),
+            clauses: Vec::new(),
+            unresolved: vec![clip(
+                &format!(
+                    "That sentence is {count} characters long — please keep it under {MAX_SENTENCE_CHARS} characters."
+                ),
+                MAX_PHRASE_CHARS,
+            )],
+            rejected: true,
+        };
+    }
+
+    let raw: Vec<char> = sentence.chars().collect();
+    let cleaned = clean_chars(&raw);
+    if cleaned.is_empty() {
+        return ParseOutcome {
+            routine: ParsedRoutine::default(),
+            clauses: Vec::new(),
+            unresolved: vec!["What should this routine do, and when should it run?".to_owned()],
+            rejected: true,
+        };
+    }
+
+    let cleaned_text: String = cleaned.iter().collect();
+    let lex = Lex::new(cleaned);
+    let index = Index::build(things);
+    let mut parser = Parser {
+        lex: &lex,
+        index: &index,
+        things,
+        trigger: None,
+        trigger_detail: None,
+        conditions: Vec::new(),
+        cond_details: Vec::new(),
+        actions: Vec::new(),
+        act_details: Vec::new(),
+        questions: Vec::new(),
+        last_verb: None,
+    };
+
+    for clause in build_clauses(&lex) {
+        parser.process(&clause);
+    }
+
+    let routine = ParsedRoutine {
+        trigger: parser.trigger.clone(),
+        conditions: parser.conditions.clone(),
+        actions: parser.actions.clone(),
+        name_hint: parser.name_hint(&cleaned_text),
+    };
+    let clauses = parser.clauses();
+    let unresolved = parser.questions;
+
+    ParseOutcome {
+        routine,
+        clauses,
+        unresolved,
+        rejected: false,
+    }
+}
+
+/// Plain-English label for one trigger, matching the wording `parse` emits.
+pub fn describe_trigger(trigger: &ParsedTrigger) -> String {
+    match trigger {
+        ParsedTrigger::Sunset { offset_min } => {
+            let minutes = i32::from(*offset_min).abs();
+            if minutes == 0 {
+                "At sunset".to_owned()
+            } else if *offset_min > 0 {
+                format!("{minutes} {} after sunset", plural_minutes(minutes))
+            } else {
+                format!("{minutes} {} before sunset", plural_minutes(minutes))
+            }
+        }
+        ParsedTrigger::TimeOfDay { hour, minute } => {
+            format!("Every day at {}", format_time_12h(*hour, *minute))
+        }
+        ParsedTrigger::Motion { room } => {
+            format!("Motion is detected in {}", room_display(room))
+        }
+        ParsedTrigger::VacantFor { room, minutes } => {
+            let count = i32::from(*minutes);
+            format!("{room} is vacant for {count} {}", plural_minutes(count))
+        }
+    }
+}
+
+/// Plain-English label for one condition, matching the wording `parse` emits.
+pub fn describe_condition(condition: &ParsedCondition, things: &[ThingRecord]) -> String {
+    match condition {
+        ParsedCondition::TimeWindow {
+            from_hour,
+            from_minute,
+            to_hour,
+            to_minute,
+        } => format!(
+            "The time is between {} and {}",
+            format_time_12h(*from_hour, *from_minute),
+            format_time_12h(*to_hour, *to_minute)
+        ),
+        ParsedCondition::AfterSunset => "It's after sunset".to_owned(),
+        ParsedCondition::Daytime => "It's daytime".to_owned(),
+        ParsedCondition::DeviceState {
+            target,
+            field,
+            value,
+            ..
+        } => {
+            let label = label_for_path(target, things);
+            format!("{label} is {}", describe_state(field, value))
+        }
+    }
+}
+
+/// Plain-English label for one action, matching the wording `parse` emits.
+pub fn describe_action(action: &ParsedAction) -> String {
+    match action.verb {
+        ParsedVerb::TurnOn => format!("Turn on {}", action.target_label),
+        ParsedVerb::TurnOff => format!("Turn off {}", action.target_label),
+        ParsedVerb::SetLevel => match action.level_pct {
+            Some(pct) => format!("Set {} to {pct}%", action.target_label),
+            None => format!("Set {}", action.target_label),
+        },
+        ParsedVerb::Lock => format!("Lock {}", action.target_label),
+        ParsedVerb::Unlock => format!("Unlock {}", action.target_label),
+        ParsedVerb::Open => format!("Open {}", action.target_label),
+        ParsedVerb::Close => format!("Close {}", action.target_label),
+        ParsedVerb::Notify => {
+            if action.target_label.is_empty() {
+                return "Send a notification".to_owned();
+            }
+            match action.message.as_deref() {
+                Some(body) if !body.is_empty() => format!("Notify \"{body}\""),
+                _ => "Send a notification".to_owned(),
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vocabulary tables
+// ---------------------------------------------------------------------------
+
+/// Path namespaces that never hold household things. Checked against the first and second path
+/// segments so `/home/energy/grid-power` and `/energy/grid-power` are both rejected.
+const NOISE_NAMESPACES: &[&str] = &[
+    "adapters",
+    "adapter",
+    "system",
+    "clock",
+    "principals",
+    "net",
+    "vault",
+    "recorder",
+    "flow",
+    "flows",
+    "internal",
+    "diagnostics",
+    "astronomy",
+    "energy",
+    "weather",
+    "simulated",
+    "unassigned",
+    "hassio",
+    "backup",
+    "update",
+    "updates",
+    "tts",
+    "automation",
+    "automations",
+];
+
+/// Schemas that make a thing switchable on and off.
+const ON_OFF_SCHEMAS: &[&str] = &[
+    "switch@1",
+    "switch.request@1",
+    "brightness@1",
+    "brightness.request@1",
+    "outlet@1",
+    "outlet.request@1",
+    "fan@1",
+    "fan.request@1",
+];
+
+/// Schemas that make a thing dimmable.
+const LEVEL_SCHEMAS: &[&str] = &["brightness@1", "brightness.request@1"];
+
+/// Schemas that make a thing lockable.
+const LOCK_SCHEMAS: &[&str] = &["lock@1", "lock.request@1"];
+
+/// Schemas that make a thing openable.
+const COVER_SCHEMAS: &[&str] = &["cover@1", "cover.request@1", "blind@1", "blind.request@1"];
+
+/// Schema a thing must accept before it can send a notification.
+const NOTIFY_SCHEMA: &str = "notify.send.request@1";
+
+/// Leading words that never help identify a thing.
+const DETERMINERS: &[&str] = &[
+    "the", "my", "our", "a", "an", "all", "every", "any", "some", "its", "this", "that", "those",
+    "these",
+];
+
+/// Trailing words that never help identify a thing.
+const TRAILERS: &[&str] = &["please", "too", "now", "then", "as", "well"];
+
+/// Words allowed to surround a thing name inside a longer phrase.
+const REVERSE_FILLER: &[&str] = &[
+    "the", "my", "our", "a", "an", "all", "every", "some", "its", "this", "that", "light",
+    "lights", "lamp", "lamps", "lighting", "fixture", "fixtures", "device", "sensor", "unit", "in",
+    "of",
+];
+
+/// Words that end a room or target phrase.
+const STOP_WORDS: &[&str] = &[
+    "and", "then", "but", "also", "if", "when", "whenever", "only", "at", "to", "for", "is", "are",
+    "was", "turn", "switch", "set", "dim", "lock", "unlock", "open", "close", "notify", "send",
+    "tell", "please", "as", "soon", "provided", "that", "while", "during", "between", "from",
+    "until", "on", "off",
+];
+
+/// Words stripped from the front of an action chunk.
+const LEAD_FILLERS: &[&str] = &[
+    "please", "also", "and", "then", "but", "just", "now", "if", "when",
+];
+
+/// Words stripped from the end of an action chunk.
+const TRAIL_FILLERS: &[&str] = &["please", "too", "now", "as", "well", "then"];
+
+/// Words stripped from the front of a condition phrase.
+const CONDITION_FILLERS: &[&str] = &[
+    "only", "if", "when", "but", "and", "also", "please", "provided", "that", "then", "it's", "it",
+    "is", "are", "the", "a", "an", "my", "our", "time",
+];
+
+/// Clause-leading conjunctions recognised inside a clause.
+const CONJUNCTIONS: &[&[&str]] = &[
+    &["if", "and", "only", "if"],
+    &["but", "only", "if"],
+    &["and", "only", "if"],
+    &["only", "if"],
+    &["only", "when"],
+    &["only", "during"],
+    &["only", "between"],
+    &["only", "while"],
+    &["as", "soon", "as"],
+    &["whenever"],
+    &["provided", "that"],
+    &["when"],
+    &["if"],
+];
+
+/// Clause-splitting markers, longest first so `only if` wins over `if`.
+const MARKERS: &[(&[&str], Marker)] = &[
+    (&["if", "and", "only", "if"], Marker::OnlyIf),
+    (&["but", "only", "if"], Marker::OnlyIf),
+    (&["and", "only", "if"], Marker::OnlyIf),
+    (&["only", "if"], Marker::OnlyIf),
+    (&["only", "when"], Marker::OnlyIf),
+    (&["only", "during"], Marker::OnlyIf),
+    (&["only", "between"], Marker::OnlyIf),
+    (&["only", "while"], Marker::OnlyIf),
+    (&["and", "then"], Marker::Then),
+    (&["then"], Marker::Then),
+    (&["as", "soon", "as"], Marker::Soft),
+    (&["whenever"], Marker::Soft),
+    (&["provided", "that"], Marker::Soft),
+    (&["when"], Marker::Soft),
+    (&["if"], Marker::Soft),
+];
+
+/// Notification phrasings, longest first.
+const NOTIFY_PREFIXES: &[&[&str]] = &[
+    &["notify", "me", "that"],
+    &["notify", "that"],
+    &["notify", "me"],
+    &["notify"],
+    &["send", "me", "a", "notification", "that"],
+    &["send", "me", "a", "notification"],
+    &["send", "a", "notification", "that"],
+    &["send", "a", "notification"],
+    &["send", "me", "a", "message", "that"],
+    &["send", "me", "a", "message"],
+    &["send", "a", "message", "that"],
+    &["send", "a", "message"],
+    &["send", "me", "an", "alert"],
+    &["send", "an", "alert"],
+    &["send", "a", "note"],
+    &["send", "notification"],
+    &["send", "message"],
+    &["tell", "me", "that"],
+    &["tell", "me"],
+];
+
+/// Action verb prefixes, longest first.
+const VERB_PREFIXES: &[(&[&str], ParsedVerb)] = &[
+    (&["turn", "on"], ParsedVerb::TurnOn),
+    (&["switch", "on"], ParsedVerb::TurnOn),
+    (&["turn", "off"], ParsedVerb::TurnOff),
+    (&["switch", "off"], ParsedVerb::TurnOff),
+    (&["set"], ParsedVerb::SetLevel),
+    (&["dim"], ParsedVerb::SetLevel),
+    (&["lock"], ParsedVerb::Lock),
+    (&["unlock"], ParsedVerb::Unlock),
+    (&["open"], ParsedVerb::Open),
+    (&["close"], ParsedVerb::Close),
+];
+
+/// Time phrases that name a part of the day instead of an instant.
+const VAGUE_TIMES: &[&[&str]] = &[
+    &["at", "night"],
+    &["at", "dawn"],
+    &["at", "dusk"],
+    &["at", "sunrise"],
+    &["at", "midday"],
+    &["at", "sunup"],
+    &["after", "sunrise"],
+    &["before", "sunrise"],
+    &["in", "the", "morning"],
+    &["in", "the", "evening"],
+    &["in", "the", "afternoon"],
+];
+
+/// Target phrases that name no device at all; they get a clearer question than "no match".
+const VAGUE_TARGETS: &[&str] = &[
+    "up",
+    "everything",
+    "it",
+    "them",
+    "that",
+    "this",
+    "things",
+    "stuff",
+    "everywhere",
+    "house",
+    "home",
+    "room",
+    "rooms",
+];
+
+/// Separator words between the two ends of a time window.
+const WINDOW_SEPARATORS: &[&str] = &["and", "to", "until", "till", "til", "through"];
+
+/// Two-word schedule prefixes absorbed into a time trigger (`every day at 7pm`).
+const SCHEDULE_PAIRS: &[&[&str]] = &[
+    &["every", "day"],
+    &["each", "day"],
+    &["every", "night"],
+    &["each", "night"],
+    &["every", "evening"],
+    &["each", "evening"],
+    &["every", "morning"],
+    &["each", "morning"],
+];
+
+// ---------------------------------------------------------------------------
+// Small text helpers
+// ---------------------------------------------------------------------------
+
+fn is_namespace_noise(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let mut segments = lower.split('/').filter(|s| !s.is_empty());
+    let first = segments.next().unwrap_or("");
+    let second = segments.next().unwrap_or("");
+    NOISE_NAMESPACES.iter().any(|n| *n == first || *n == second)
+}
+
+fn is_noise_room(room: &str) -> bool {
+    let lower = room.to_lowercase();
+    NOISE_NAMESPACES.iter().any(|n| *n == lower) || lower == "external"
+}
+
+/// Lower-cases `s` and turns every non-alphanumeric character into a single space.
+fn norm(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut space = true;
+    for c in s.chars() {
+        if !(c.is_alphanumeric() || c == '\'') {
+            if !space {
+                out.push(' ');
+                space = true;
+            }
+            continue;
+        }
+        for lower in c.to_lowercase() {
+            out.push(lower);
+        }
+        space = false;
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn strip_leading(s: &str, words: &[&str]) -> String {
+    let mut parts: Vec<&str> = s.split(' ').filter(|p| !p.is_empty()).collect();
+    while let Some(first) = parts.first().copied() {
+        if words.contains(&first) {
+            parts.remove(0);
+        } else {
+            break;
+        }
+    }
+    parts.join(" ")
+}
+
+fn strip_trailing(s: &str, words: &[&str]) -> String {
+    let mut parts: Vec<&str> = s.split(' ').filter(|p| !p.is_empty()).collect();
+    while let Some(last) = parts.last().copied() {
+        if words.contains(&last) {
+            parts.pop();
+        } else {
+            break;
+        }
+    }
+    parts.join(" ")
+}
+
+/// Normalised form used for matching a phrase against labels, names and paths.
+fn clean_phrase(s: &str) -> String {
+    let n = norm(s);
+    let n = strip_leading(&n, DETERMINERS);
+    strip_trailing(&n, TRAILERS)
+}
+
+/// The user's own words, with leading determiners and edge punctuation removed, for questions.
+fn display_phrase(raw: &str) -> String {
+    let mut parts: Vec<&str> = raw.split_whitespace().collect();
+    while let Some(first) = parts.first().copied() {
+        if DETERMINERS.contains(&first.to_lowercase().as_str()) {
+            parts.remove(0);
+        } else {
+            break;
+        }
+    }
+    let joined = parts.join(" ");
+    let trimmed = joined.trim_matches(|c: char| !c.is_alphanumeric());
+    if trimmed.is_empty() {
+        joined
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_owned();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('\u{2026}');
+    out
+}
+
+fn plural_minutes(minutes: i32) -> &'static str {
+    if minutes == 1 { "minute" } else { "minutes" }
+}
+
+fn contains_words(haystack: &str, needle: &str) -> bool {
+    let hay: Vec<&str> = haystack.split(' ').filter(|w| !w.is_empty()).collect();
+    let nee: Vec<&str> = needle.split(' ').filter(|w| !w.is_empty()).collect();
+    if nee.is_empty() || nee.len() > hay.len() {
+        return false;
+    }
+    hay.windows(nee.len()).any(|w| w == nee.as_slice())
+}
+
+fn is_reverse_filler(word: &str, rooms: &[String]) -> bool {
+    REVERSE_FILLER.contains(&word) || rooms.iter().any(|r| norm(r) == word)
+}
+
+fn reverse_contains(phrase: &str, name: &str, rooms: &[String]) -> bool {
+    let words: Vec<&str> = phrase.split(' ').filter(|w| !w.is_empty()).collect();
+    let target: Vec<&str> = name.split(' ').filter(|w| !w.is_empty()).collect();
+    if target.is_empty() || target.len() > words.len() {
+        return false;
+    }
+    for start in 0..=(words.len() - target.len()) {
+        if words[start..start + target.len()] != target[..] {
+            continue;
+        }
+        let leftovers_ok = words
+            .iter()
+            .enumerate()
+            .all(|(i, w)| (i >= start && i < start + target.len()) || is_reverse_filler(w, rooms));
+        if leftovers_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn room_display(room: &str) -> String {
+    let lower = room.to_lowercase();
+    if lower.ends_with("room") || lower.ends_with("area") || lower.ends_with("zone") {
+        room.to_owned()
+    } else {
+        format!("{room} Room")
+    }
+}
+
+fn label_for_path(path: &str, things: &[ThingRecord]) -> String {
+    let name = human_thing_name(path);
+    if !things.iter().any(|t| t.primary_path == path) {
+        return name;
+    }
+    let room = human_room_name(&parent_prefix(path));
+    if room.is_empty() {
+        name
+    } else {
+        format!("{room} {name}")
+    }
+}
+
+fn describe_state(field: &str, value: &Value) -> String {
+    match (field, value) {
+        ("on", Value::Bool(true)) => "on".to_owned(),
+        ("on", Value::Bool(false)) => "off".to_owned(),
+        ("locked", Value::Bool(true)) => "locked".to_owned(),
+        ("locked", Value::Bool(false)) => "unlocked".to_owned(),
+        ("open", Value::Bool(true)) => "open".to_owned(),
+        ("open", Value::Bool(false)) => "closed".to_owned(),
+        ("level", v) => {
+            let op = v.get("op").and_then(Value::as_str).unwrap_or("");
+            let threshold = v.get("threshold").and_then(Value::as_u64);
+            match (op, threshold) {
+                ("gt", Some(n)) => format!("above {n}%"),
+                ("lt", Some(n)) => format!("below {n}%"),
+                _ => format!("at level {}", v),
+            }
+        }
+        _ => format!("{field} {value}"),
+    }
+}
+
+fn verb_schemas(verb: ParsedVerb) -> &'static [&'static str] {
+    match verb {
+        ParsedVerb::TurnOn | ParsedVerb::TurnOff => ON_OFF_SCHEMAS,
+        ParsedVerb::SetLevel => LEVEL_SCHEMAS,
+        ParsedVerb::Lock | ParsedVerb::Unlock => LOCK_SCHEMAS,
+        ParsedVerb::Open | ParsedVerb::Close => COVER_SCHEMAS,
+        ParsedVerb::Notify => &["notify.send.request@1"],
+    }
+}
+
+fn verb_imperative(verb: ParsedVerb) -> &'static str {
+    match verb {
+        ParsedVerb::TurnOn => "turn on",
+        ParsedVerb::TurnOff => "turn off",
+        ParsedVerb::SetLevel => "set a level on",
+        ParsedVerb::Lock => "lock",
+        ParsedVerb::Unlock => "unlock",
+        ParsedVerb::Open => "open",
+        ParsedVerb::Close => "close",
+        ParsedVerb::Notify => "notify",
+    }
+}
+
+fn verb_past(verb: ParsedVerb) -> &'static str {
+    match verb {
+        ParsedVerb::TurnOn => "turned on",
+        ParsedVerb::TurnOff => "turned off",
+        ParsedVerb::SetLevel => "set to a level",
+        ParsedVerb::Lock => "locked",
+        ParsedVerb::Unlock => "unlocked",
+        ParsedVerb::Open => "opened",
+        ParsedVerb::Close => "closed",
+        ParsedVerb::Notify => "notified",
+    }
+}
+
+fn state_word(field: &str) -> &'static str {
+    match field {
+        "on" => "on/off",
+        "locked" => "locked/unlocked",
+        "open" => "open/closed",
+        _ => "brightness",
+    }
+}
+
+fn list_schemas(items: &[String]) -> String {
+    let shown: Vec<&str> = items.iter().take(4).map(String::as_str).collect();
+    let mut out = shown.join(", ");
+    if items.len() > 4 {
+        out.push_str(", \u{2026}");
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tokeniser
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokKind {
+    Word,
+    Num,
+    Punct,
+}
+
+#[derive(Debug, Clone)]
+struct Tok {
+    start: usize,
+    end: usize,
+    raw: String,
+    lower: String,
+    kind: TokKind,
+    quoted: bool,
+    is_quote: bool,
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '\''
+}
+
+fn is_quote_char(c: char) -> bool {
+    c == '"' || c == '\u{201c}' || c == '\u{201d}'
+}
+
+fn closing_quote(c: char) -> char {
+    if c == '\u{201c}' { '\u{201d}' } else { c }
+}
+
+fn make_tok(
+    chars: &[char],
+    start: usize,
+    end: usize,
+    kind: TokKind,
+    quoted: bool,
+    is_quote: bool,
+) -> Tok {
+    let raw: String = chars
+        .get(start..end)
+        .map(|s| s.iter().collect())
+        .unwrap_or_default();
+    let lower = raw.to_lowercase();
+    Tok {
+        start,
+        end,
+        raw,
+        lower,
+        kind,
+        quoted,
+        is_quote,
+    }
+}
+
+fn tokenize(chars: &[char]) -> Vec<Tok> {
+    let mut toks: Vec<Tok> = Vec::new();
+    let mut open: Option<char> = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(close) = open {
+            if c == close {
+                open = None;
+                toks.push(make_tok(chars, i, i + 1, TokKind::Punct, false, true));
+                i += 1;
+                continue;
+            }
+        } else if is_quote_char(c) {
+            open = Some(closing_quote(c));
+            toks.push(make_tok(chars, i, i + 1, TokKind::Punct, false, true));
+            i += 1;
+            continue;
+        }
+        let quoted = open.is_some();
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if is_word_char(c) && !is_quote_char(c) {
+            let mut j = i;
+            while j < chars.len() && is_word_char(chars[j]) && !is_quote_char(chars[j]) {
+                j += 1;
+            }
+            let all_digits = chars[i..j].iter().all(|c| c.is_ascii_digit());
+            let kind = if all_digits {
+                TokKind::Num
+            } else {
+                TokKind::Word
+            };
+            toks.push(make_tok(chars, i, j, kind, quoted, false));
+            i = j;
+            continue;
+        }
+        toks.push(make_tok(chars, i, i + 1, TokKind::Punct, quoted, false));
+        i += 1;
+    }
+    toks
+}
+
+struct Lex {
+    chars: Vec<char>,
+    toks: Vec<Tok>,
+}
+
+impl Lex {
+    fn new(chars: Vec<char>) -> Self {
+        let toks = tokenize(&chars);
+        Self { chars, toks }
+    }
+
+    fn tok_is(&self, gi: usize, word: &str) -> bool {
+        match self.toks.get(gi) {
+            Some(tok) => {
+                !tok.quoted && !tok.is_quote && tok.kind != TokKind::Punct && tok.lower == word
+            }
+            None => false,
+        }
+    }
+
+    /// Matches `words` against the clause-local token list starting at `i`.
+    fn seq(&self, t: &[usize], i: usize, words: &[&str]) -> bool {
+        for (k, w) in words.iter().enumerate() {
+            match t.get(i + k) {
+                Some(gi) => {
+                    if !self.tok_is(*gi, w) {
+                        return false;
+                    }
+                }
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// Matches `words` against global token indices starting at `i`.
+    fn seq_global(&self, i: usize, words: &[&str]) -> bool {
+        words.iter().enumerate().all(|(k, w)| self.tok_is(i + k, w))
+    }
+
+    fn word(&self, gi: usize) -> &str {
+        self.toks.get(gi).map_or("", |t| t.lower.as_str())
+    }
+
+    fn kind(&self, gi: usize) -> TokKind {
+        self.toks.get(gi).map_or(TokKind::Punct, |t| t.kind)
+    }
+
+    fn quoted(&self, gi: usize) -> bool {
+        self.toks.get(gi).is_some_and(|t| t.quoted)
+    }
+
+    fn is_quote_tok(&self, gi: usize) -> bool {
+        self.toks.get(gi).is_some_and(|t| t.is_quote)
+    }
+
+    fn tok_start(&self, gi: usize) -> usize {
+        self.toks.get(gi).map_or(0, |t| t.start)
+    }
+
+    fn tok_end(&self, gi: usize) -> usize {
+        self.toks.get(gi).map_or(0, |t| t.end)
+    }
+
+    fn is_punct(&self, gi: usize, c: char) -> bool {
+        self.toks.get(gi).is_some_and(|t| {
+            t.kind == TokKind::Punct && !t.quoted && !t.is_quote && t.raw == c.to_string()
+        })
+    }
+
+    fn raw(&self, a: usize, b: usize) -> String {
+        self.chars
+            .get(a..b)
+            .map(|s| s.iter().collect())
+            .unwrap_or_default()
+    }
+
+    /// Joins the original text of `t` with single spaces.
+    fn text(&self, t: &[usize]) -> String {
+        let parts: Vec<&str> = t
+            .iter()
+            .filter_map(|gi| self.toks.get(*gi))
+            .map(|tok| tok.raw.as_str())
+            .collect();
+        parts.join(" ")
+    }
+}
+
+fn clean_chars(chars: &[char]) -> Vec<char> {
+    let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    let mut space = true;
+    for c in chars {
+        if c.is_whitespace() {
+            if !space {
+                out.push(' ');
+                space = true;
+            }
+            continue;
+        }
+        if c.is_control() {
+            continue;
+        }
+        out.push(*c);
+        space = false;
+    }
+    while out.last() == Some(&' ') {
+        out.pop();
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Thing index
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cat {
+    Light,
+    Lock,
+    Cover,
+    Switch,
+}
+
+fn category_of(word: &str) -> Option<Cat> {
+    match word {
+        "light" | "lights" | "lighting" | "lamp" | "lamps" | "bulb" | "bulbs" => Some(Cat::Light),
+        "lock" | "locks" => Some(Cat::Lock),
+        "cover" | "covers" | "blind" | "blinds" | "shade" | "shades" | "door" | "doors" => {
+            Some(Cat::Cover)
+        }
+        "switch" | "switches" | "outlet" | "outlets" | "plug" | "plugs" | "socket" | "sockets"
+        | "fan" | "fans" => Some(Cat::Switch),
+        _ => None,
+    }
+}
+
+fn category_schemas(cat: Cat) -> &'static [&'static str] {
+    match cat {
+        Cat::Light => LEVEL_SCHEMAS,
+        Cat::Lock => LOCK_SCHEMAS,
+        Cat::Cover => COVER_SCHEMAS,
+        Cat::Switch => ON_OFF_SCHEMAS,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Indexed {
+    path: String,
+    path_norm: String,
+    label: String,
+    label_norm: String,
+    name_norm: String,
+    room: String,
+    accepted: Vec<String>,
+    emitted: Vec<String>,
+    aliases: Vec<String>,
+}
+
+impl Indexed {
+    fn accepts_any(&self, names: &[&str]) -> Option<String> {
+        for name in names {
+            if self.accepted.iter().any(|s| s == name) {
+                return Some((*name).to_owned());
+            }
+        }
+        None
+    }
+
+    fn reports_any(&self, names: &[&str]) -> Option<String> {
+        for name in names {
+            if self.emitted.iter().any(|s| s == name) {
+                return Some((*name).to_owned());
+            }
+        }
+        None
+    }
+
+    fn schemas_summary(&self) -> String {
+        if !self.accepted.is_empty() {
+            list_schemas(&self.accepted)
+        } else if !self.emitted.is_empty() {
+            list_schemas(&self.emitted)
+        } else {
+            "nothing".to_owned()
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Pick {
+    One(usize),
+    Many(Vec<usize>),
+    None,
+}
+
+fn collapse(list: Vec<usize>) -> Pick {
+    let mut out: Vec<usize> = Vec::new();
+    for i in list {
+        if !out.contains(&i) {
+            out.push(i);
+        }
+    }
+    let single = if out.len() == 1 {
+        out.first().copied()
+    } else {
+        None
+    };
+    match single {
+        Some(i) => Pick::One(i),
+        None if out.is_empty() => Pick::None,
+        None => Pick::Many(out),
+    }
+}
+
+struct Index {
+    things: Vec<Indexed>,
+    rooms: Vec<String>,
+    root_room: Option<String>,
+}
+
+fn root_room_of(things: &[Indexed]) -> Option<String> {
+    let mut root: Option<String> = None;
+    for thing in things {
+        let segment = thing.path.split('/').find(|s| !s.is_empty()).unwrap_or("");
+        if segment.is_empty() {
+            return None;
+        }
+        let human = human_room_name(&format!("/{segment}"));
+        match &root {
+            None => root = Some(human),
+            Some(existing) => {
+                if *existing != human {
+                    return None;
+                }
+            }
+        }
+    }
+    root
+}
+
+impl Index {
+    fn build(things: &[ThingRecord]) -> Self {
+        let mut out: Vec<Indexed> = Vec::new();
+        let mut rooms: Vec<String> = Vec::new();
+        for thing in things {
+            if !is_home_thing(thing) {
+                continue;
+            }
+            if is_namespace_noise(&thing.primary_path) {
+                continue;
+            }
+            let room = human_room_name(&parent_prefix(&thing.primary_path));
+            if room.is_empty() || is_noise_room(&room) {
+                continue;
+            }
+            let name = human_thing_name(&thing.primary_path);
+            if name.is_empty() {
+                continue;
+            }
+            let label = format!("{room} {name}");
+            if !rooms.contains(&room) {
+                rooms.push(room.clone());
+            }
+            out.push(Indexed {
+                path: thing.primary_path.clone(),
+                path_norm: norm(&thing.primary_path),
+                label_norm: norm(&label),
+                label,
+                name_norm: norm(&name),
+                room,
+                accepted: thing.schemas_accepted.clone(),
+                emitted: thing.schemas_emitted.clone(),
+                aliases: thing.aliases.iter().map(|a| norm(a)).collect(),
+            });
+        }
+        let root_room = root_room_of(&out);
+        Self {
+            things: out,
+            rooms,
+            root_room,
+        }
+    }
+
+    fn resolve(&self, phrase: &str) -> Pick {
+        let p = clean_phrase(phrase);
+        if p.is_empty() {
+            return Pick::None;
+        }
+
+        let mut exact: Vec<usize> = Vec::new();
+        for (i, thing) in self.things.iter().enumerate() {
+            if thing.label_norm == p
+                || thing.name_norm == p
+                || thing.path_norm == p
+                || thing.aliases.contains(&p)
+            {
+                exact.push(i);
+            }
+        }
+        if !exact.is_empty() {
+            return collapse(exact);
+        }
+
+        if let Some(pick) = self.resolve_category(&p) {
+            return pick;
+        }
+
+        let mut forward: Vec<usize> = Vec::new();
+        for (i, thing) in self.things.iter().enumerate() {
+            if contains_words(&thing.label_norm, &p)
+                || contains_words(&thing.name_norm, &p)
+                || contains_words(&thing.path_norm, &p)
+            {
+                forward.push(i);
+            }
+        }
+        if !forward.is_empty() {
+            return collapse(forward);
+        }
+
+        let mut reverse: Vec<usize> = Vec::new();
+        for (i, thing) in self.things.iter().enumerate() {
+            if reverse_contains(&p, &thing.name_norm, &self.rooms)
+                || reverse_contains(&p, &thing.label_norm, &self.rooms)
+            {
+                reverse.push(i);
+            }
+        }
+        if !reverse.is_empty() {
+            return collapse(reverse);
+        }
+
+        Pick::None
+    }
+
+    fn resolve_category(&self, p: &str) -> Option<Pick> {
+        let words: Vec<&str> = p.split(' ').filter(|w| !w.is_empty()).collect();
+        if words.is_empty() {
+            return None;
+        }
+
+        if words.len() >= 3 && words[1] == "in" {
+            let cat = category_of(words[0])?;
+            let room_text = words[2..].join(" ");
+            if let Pick::One(room) = self.resolve_room(&room_text) {
+                let list = self.category_in_room(cat, room);
+                if !list.is_empty() {
+                    return Some(collapse(list));
+                }
+            }
+            return None;
+        }
+
+        let last = words[words.len() - 1];
+        let cat = category_of(last)?;
+        if words.len() == 1 {
+            let list = self.category_all(cat);
+            if list.is_empty() {
+                return None;
+            }
+            return Some(collapse(list));
+        }
+        let room_text = words[..words.len() - 1].join(" ");
+        if let Pick::One(room) = self.resolve_room(&room_text) {
+            let list = self.category_in_room(cat, room);
+            if !list.is_empty() {
+                return Some(collapse(list));
+            }
+        }
+        None
+    }
+
+    fn category_all(&self, cat: Cat) -> Vec<usize> {
+        let names = category_schemas(cat);
+        (0..self.things.len())
+            .filter(|i| self.things[*i].accepts_any(names).is_some())
+            .collect()
+    }
+
+    fn category_in_room(&self, cat: Cat, room: usize) -> Vec<usize> {
+        let names = category_schemas(cat);
+        let room_name = self.rooms.get(room).cloned().unwrap_or_default();
+        (0..self.things.len())
+            .filter(|i| {
+                self.things[*i].room == room_name && self.things[*i].accepts_any(names).is_some()
+            })
+            .collect()
+    }
+
+    fn resolve_room(&self, phrase: &str) -> Pick {
+        let p = clean_phrase(phrase);
+        if p.is_empty() {
+            return Pick::None;
+        }
+        let mut exact: Vec<usize> = Vec::new();
+        for (i, room) in self.rooms.iter().enumerate() {
+            if norm(room) == p {
+                exact.push(i);
+            }
+        }
+        if !exact.is_empty() {
+            return collapse(exact);
+        }
+        let mut reverse: Vec<usize> = Vec::new();
+        for (i, room) in self.rooms.iter().enumerate() {
+            if contains_words(&p, &norm(room)) {
+                reverse.push(i);
+            }
+        }
+        if !reverse.is_empty() {
+            return collapse(reverse);
+        }
+        let mut forward: Vec<usize> = Vec::new();
+        for (i, room) in self.rooms.iter().enumerate() {
+            if contains_words(&norm(room), &p) {
+                forward.push(i);
+            }
+        }
+        if !forward.is_empty() {
+            return collapse(forward);
+        }
+        Pick::None
+    }
+
+    fn first_notify(&self) -> Option<usize> {
+        (0..self.things.len()).find(|i| self.things[*i].accepted.iter().any(|s| s == NOTIFY_SCHEMA))
+    }
+
+    fn count_dimmable(&self) -> usize {
+        (0..self.things.len())
+            .filter(|i| self.things[*i].accepts_any(LEVEL_SCHEMAS).is_some())
+            .count()
+    }
+
+    fn count_switchable(&self) -> usize {
+        (0..self.things.len())
+            .filter(|i| self.things[*i].accepts_any(ON_OFF_SCHEMAS).is_some())
+            .count()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clause splitting
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Marker {
+    None,
+    OnlyIf,
+    Then,
+    Soft,
+}
+
+#[derive(Debug, Clone)]
+struct Clause {
+    marker: Marker,
+    toks: Vec<usize>,
+}
+
+fn match_marker(lex: &Lex, i: usize) -> Option<(usize, Marker)> {
+    for (words, marker) in MARKERS {
+        if lex.seq_global(i, words) {
+            return Some((words.len(), *marker));
+        }
+    }
+    None
+}
+
+fn build_clauses(lex: &Lex) -> Vec<Clause> {
+    let mut out: Vec<Clause> = Vec::new();
+    let mut marker = Marker::None;
+    let mut toks: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < lex.toks.len() {
+        let tok = &lex.toks[i];
+        if tok.quoted || tok.is_quote {
+            toks.push(i);
+            i += 1;
+            continue;
+        }
+        if tok.kind == TokKind::Punct && (tok.raw == "," || tok.raw == ";") {
+            if !toks.is_empty() {
+                out.push(Clause {
+                    marker,
+                    toks: std::mem::take(&mut toks),
+                });
+            }
+            marker = Marker::None;
+            i += 1;
+            continue;
+        }
+        if let Some((len, found)) = match_marker(lex, i) {
+            if !toks.is_empty() {
+                out.push(Clause {
+                    marker,
+                    toks: std::mem::take(&mut toks),
+                });
+            }
+            marker = found;
+            i += len;
+            continue;
+        }
+        toks.push(i);
+        i += 1;
+    }
+    if !toks.is_empty() {
+        out.push(Clause { marker, toks });
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Parser
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClockRead {
+    Missing,
+    Ok(u8, u8),
+    Ambiguous(u32),
+    Invalid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LevelRead {
+    Missing,
+    Pct(u32),
+    Bare(u32),
+}
+
+#[derive(Debug, Default)]
+struct ChunkOut {
+    action: Option<ParsedAction>,
+    detail: Option<String>,
+    questions: Vec<String>,
+    bare: Option<usize>,
+    verb: Option<ParsedVerb>,
+    level: Option<u8>,
+}
+
+#[derive(Debug)]
+struct DeviceTry {
+    end: usize,
+    outcome: Result<(ParsedCondition, Option<String>), String>,
+}
+
+struct Parser<'a> {
+    lex: &'a Lex,
+    index: &'a Index,
+    things: &'a [ThingRecord],
+    trigger: Option<ParsedTrigger>,
+    trigger_detail: Option<String>,
+    conditions: Vec<ParsedCondition>,
+    cond_details: Vec<Option<String>>,
+    actions: Vec<ParsedAction>,
+    act_details: Vec<Option<String>>,
+    questions: Vec<String>,
+    last_verb: Option<ParsedVerb>,
+}
+
+impl Parser<'_> {
+    // -- recording -------------------------------------------------------
+
+    fn ask(&mut self, question: String) {
+        let clipped = clip(&question, MAX_PHRASE_CHARS);
+        if !self.questions.contains(&clipped) {
+            self.questions.push(clipped);
+        }
+    }
+
+    fn record_trigger(&mut self, trigger: ParsedTrigger, detail: Option<String>, _source: &str) {
+        if let Some(existing) = &self.trigger {
+            let question = format!(
+                "A routine can only have one trigger — should I keep \"{}\" or use \"{}\"?",
+                describe_trigger(existing),
+                describe_trigger(&trigger)
+            );
+            self.ask(question);
+            return;
+        }
+        self.trigger = Some(trigger);
+        self.trigger_detail = detail;
+    }
+
+    fn push_condition(&mut self, condition: ParsedCondition, detail: Option<String>, source: &str) {
+        if self.conditions.len() >= MAX_PARSED_CONDITIONS {
+            let question = format!(
+                "I can only combine {MAX_PARSED_CONDITIONS} conditions — what should I do with \"{}\"?",
+                clip(&display_phrase(source), 32)
+            );
+            self.ask(question);
+            return;
+        }
+        self.conditions.push(condition);
+        self.cond_details.push(detail);
+    }
+
+    fn push_action(
+        &mut self,
+        action: ParsedAction,
+        detail: Option<String>,
+        verb: Option<ParsedVerb>,
+        source: &str,
+    ) {
+        if self.actions.len() >= MAX_PARSED_ACTIONS {
+            let question = format!(
+                "I can only keep {MAX_PARSED_ACTIONS} actions — what should I do with \"{}\"?",
+                clip(&display_phrase(source), 32)
+            );
+            self.ask(question);
+            return;
+        }
+        self.actions.push(action);
+        self.act_details.push(detail);
+        self.last_verb = match verb {
+            Some(ParsedVerb::Notify) | None => None,
+            Some(v) => Some(v),
+        };
+    }
+
+    fn clauses(&self) -> Vec<ParsedClause> {
+        let mut out: Vec<ParsedClause> = Vec::new();
+        if let Some(trigger) = &self.trigger {
+            out.push(ParsedClause {
+                kind: ClauseKind::When,
+                label: describe_trigger(trigger),
+                detail: self.trigger_detail.clone(),
+            });
+        }
+        for (condition, detail) in self.conditions.iter().zip(self.cond_details.iter()) {
+            out.push(ParsedClause {
+                kind: ClauseKind::OnlyIf,
+                label: describe_condition(condition, self.things),
+                detail: detail.clone(),
+            });
+        }
+        for (action, detail) in self.actions.iter().zip(self.act_details.iter()) {
+            out.push(ParsedClause {
+                kind: ClauseKind::Then,
+                label: describe_action(action),
+                detail: detail.clone(),
+            });
+        }
+        out
+    }
+
+    fn name_hint(&self, cleaned: &str) -> Option<String> {
+        if !self.questions.is_empty() || self.actions.is_empty() {
+            return None;
+        }
+        if cleaned.ends_with('?') {
+            return None;
+        }
+        let words: Vec<&str> = cleaned.split(' ').filter(|w| !w.is_empty()).collect();
+        if words.len() > 9 {
+            return None;
+        }
+        let titled: Vec<String> = words
+            .iter()
+            .map(|w| title_word(w))
+            .filter(|w| !w.is_empty())
+            .collect();
+        if titled.is_empty() {
+            return None;
+        }
+        let joined = titled.join(" ");
+        if joined.chars().count() > 48 {
+            return None;
+        }
+        Some(joined)
+    }
+
+    // -- token helpers ---------------------------------------------------
+
+    fn w(&self, t: &[usize], k: usize) -> &str {
+        match t.get(k) {
+            Some(gi) => self.lex.word(*gi),
+            None => "",
+        }
+    }
+
+    fn text_range(&self, t: &[usize], a: usize, b: usize) -> String {
+        if a >= b || a >= t.len() {
+            return String::new();
+        }
+        let end = b.min(t.len());
+        self.lex.text(&t[a..end])
+    }
+
+    fn is_sep_tok(&self, gi: usize) -> bool {
+        if self.lex.quoted(gi) || self.lex.is_quote_tok(gi) {
+            return false;
+        }
+        if self.lex.kind(gi) == TokKind::Punct {
+            return self.lex.word(gi) == "," || self.lex.word(gi) == ";";
+        }
+        matches!(self.lex.word(gi), "and" | "then" | "but" | "also")
+    }
+
+    fn is_action_sep(&self, gi: usize) -> bool {
+        if self.lex.quoted(gi) || self.lex.is_quote_tok(gi) {
+            return false;
+        }
+        if self.lex.kind(gi) == TokKind::Punct {
+            return matches!(self.lex.word(gi), "," | ";" | "+");
+        }
+        matches!(self.lex.word(gi), "and" | "then" | "but" | "also")
+    }
+
+    fn is_lead_filler(&self, gi: usize) -> bool {
+        if self.lex.quoted(gi) || self.lex.is_quote_tok(gi) {
+            return false;
+        }
+        if self.lex.kind(gi) == TokKind::Punct {
+            return true;
+        }
+        LEAD_FILLERS.contains(&self.lex.word(gi))
+    }
+
+    fn is_trail_filler(&self, gi: usize) -> bool {
+        if self.lex.quoted(gi) || self.lex.is_quote_tok(gi) {
+            return false;
+        }
+        if self.lex.kind(gi) == TokKind::Punct {
+            return false;
+        }
+        TRAIL_FILLERS.contains(&self.lex.word(gi))
+    }
+
+    fn trim_chunk(&self, chunk: &[usize]) -> Vec<usize> {
+        let mut a = 0;
+        let mut b = chunk.len();
+        while a < b && self.is_lead_filler(chunk[a]) {
+            a += 1;
+        }
+        while b > a && self.is_trail_filler(chunk[b - 1]) {
+            b -= 1;
+        }
+        chunk[a..b].to_vec()
+    }
+
+    fn phrase_end(&self, t: &[usize], k: usize, max: usize) -> usize {
+        let mut j = k;
+        while j < t.len() && j - k < max {
+            let gi = t[j];
+            if self.lex.quoted(gi) || self.lex.is_quote_tok(gi) {
+                break;
+            }
+            if self.lex.kind(gi) == TokKind::Punct {
+                break;
+            }
+            if STOP_WORDS.contains(&self.lex.word(gi)) {
+                break;
+            }
+            j += 1;
+        }
+        j
+    }
+
+    fn phrase_start(&self, t: &[usize], k: usize) -> usize {
+        let mut s = k;
+        while s > 0 && k - s < 3 {
+            let prev = t[s - 1];
+            if self.lex.quoted(prev) || self.lex.is_quote_tok(prev) {
+                break;
+            }
+            if self.lex.kind(prev) == TokKind::Punct {
+                break;
+            }
+            if STOP_WORDS.contains(&self.lex.word(prev)) {
+                break;
+            }
+            s -= 1;
+        }
+        s
+    }
+
+    fn conj_len(&self, t: &[usize], i: usize) -> Option<usize> {
+        for words in CONJUNCTIONS {
+            if self.lex.seq(t, i, words) {
+                return Some(words.len());
+            }
+        }
+        None
+    }
+
+    fn unit_minutes(&self, word: &str) -> Option<u32> {
+        match word {
+            "minute" | "minutes" | "min" | "mins" => Some(1),
+            "hour" | "hours" | "hr" | "hrs" => Some(60),
+            _ => None,
+        }
+    }
+
+    fn num_at(&self, t: &[usize], i: usize) -> Option<u32> {
+        let word = self.w(t, i);
+        if word.is_empty() || !word.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        word.parse().ok()
+    }
+
+    fn read_duration(&self, t: &[usize], i: usize) -> Option<(u32, usize)> {
+        if i >= t.len() {
+            return None;
+        }
+        let word = self.w(t, i).to_owned();
+        if word == "half" {
+            let w1 = self.w(t, i + 1).to_owned();
+            if w1 == "an" || w1 == "a" {
+                let mult = self.unit_minutes(self.w(t, i + 2))?;
+                let half = mult / 2;
+                if half == 0 {
+                    return None;
+                }
+                return Some((half, i + 3));
+            }
+            let mult = self.unit_minutes(&w1)?;
+            let half = mult / 2;
+            if half == 0 {
+                return None;
+            }
+            return Some((half, i + 2));
+        }
+        if word == "an" || word == "a" {
+            let mult = self.unit_minutes(self.w(t, i + 1))?;
+            return Some((mult, i + 2));
+        }
+        let digits: String = word.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            return None;
+        }
+        let value: u32 = digits.parse().ok()?;
+        let rest: String = word.chars().skip(digits.len()).collect();
+        if !rest.is_empty() {
+            let mult = self.unit_minutes(&rest)?;
+            return value.checked_mul(mult).map(|v| (v, i + 1));
+        }
+        if i + 1 < t.len()
+            && let Some(mult) = self.unit_minutes(self.w(t, i + 1))
+        {
+            return value.checked_mul(mult).map(|v| (v, i + 2));
+        }
+        None
+    }
+
+    fn read_duration_back(&self, t: &[usize], k: usize) -> Option<(usize, u32)> {
+        if k == 0 {
+            return None;
+        }
+        let unit = self.w(t, k - 1).to_owned();
+        let mult = self.unit_minutes(&unit)?;
+        if k < 2 {
+            return None;
+        }
+        let p2 = self.w(t, k - 2).to_owned();
+        if p2.chars().all(|c| c.is_ascii_digit()) && !p2.is_empty() {
+            let value: u32 = p2.parse().ok()?;
+            return value.checked_mul(mult).map(|v| (k - 2, v));
+        }
+        if p2 == "an" || p2 == "a" {
+            if k >= 3 && self.w(t, k - 3) == "half" {
+                let half = mult / 2;
+                if half == 0 {
+                    return None;
+                }
+                return Some((k - 3, half));
+            }
+            return Some((k - 2, mult));
+        }
+        if p2 == "half" {
+            let half = mult / 2;
+            if half == 0 {
+                return None;
+            }
+            return Some((k - 2, half));
+        }
+        None
+    }
+
+    fn read_level(&self, t: &[usize], i: usize) -> (LevelRead, usize) {
+        if i >= t.len() {
+            return (LevelRead::Missing, i);
+        }
+        let gi = t[i];
+        if self.lex.quoted(gi) || self.lex.is_quote_tok(gi) || self.lex.kind(gi) == TokKind::Punct {
+            return (LevelRead::Missing, i);
+        }
+        let word = self.lex.word(gi).to_owned();
+        let digits: String = word.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            return (LevelRead::Missing, i);
+        }
+        let Ok(value) = digits.parse::<u32>() else {
+            return (LevelRead::Missing, i);
+        };
+        let rest: String = word.chars().skip(digits.len()).collect();
+        if rest == "%" || rest == "percent" || rest == "pct" {
+            return (LevelRead::Pct(value), i + 1);
+        }
+        if !rest.is_empty() {
+            return (LevelRead::Missing, i);
+        }
+        if i + 1 < t.len() {
+            let next = self.lex.word(t[i + 1]);
+            if next == "%" || next == "percent" || next == "pct" {
+                return (LevelRead::Pct(value), i + 2);
+            }
+        }
+        (LevelRead::Bare(value), i + 1)
+    }
+
+    fn read_clock(&self, t: &[usize], i: usize) -> (ClockRead, usize) {
+        if i >= t.len() {
+            return (ClockRead::Missing, i);
+        }
+        let gi = t[i];
+        if self.lex.quoted(gi) || self.lex.is_quote_tok(gi) || self.lex.kind(gi) == TokKind::Punct {
+            return (ClockRead::Missing, i);
+        }
+        let word = self.lex.word(gi).to_owned();
+        match word.as_str() {
+            "noon" => return (ClockRead::Ok(12, 0), i + 1),
+            "midnight" => return (ClockRead::Ok(0, 0), i + 1),
+            _ => {}
+        }
+        let digits: String = word.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() || digits.len() > 4 {
+            return (ClockRead::Missing, i);
+        }
+        let rest: String = word.chars().skip(digits.len()).collect();
+        let mut suffix: Option<bool> = None;
+        if rest == "am" || rest == "a.m." {
+            suffix = Some(false);
+        } else if rest == "pm" || rest == "p.m." {
+            suffix = Some(true);
+        } else if !rest.is_empty() {
+            return (ClockRead::Invalid, i + 1);
+        }
+
+        let Ok(hour) = digits.parse::<u32>() else {
+            return (ClockRead::Invalid, i + 1);
+        };
+
+        let mut end = i + 1;
+        let mut minute: Option<u32> = None;
+        if end + 1 < t.len() && self.lex.is_punct(t[end], ':') {
+            let candidate = self.lex.word(t[end + 1]).to_owned();
+            if !candidate.is_empty()
+                && candidate.len() <= 2
+                && candidate.chars().all(|c| c.is_ascii_digit())
+            {
+                match candidate.parse::<u32>() {
+                    Ok(value) => {
+                        minute = Some(value);
+                        end += 2;
+                    }
+                    Err(_) => return (ClockRead::Invalid, end + 2),
+                }
+            } else {
+                return (ClockRead::Invalid, end + 2);
+            }
+        }
+
+        if suffix.is_none() && end < t.len() {
+            match self.lex.word(t[end]) {
+                "am" | "a.m." => {
+                    suffix = Some(false);
+                    end += 1;
+                }
+                "pm" | "p.m." => {
+                    suffix = Some(true);
+                    end += 1;
+                }
+                _ => {}
+            }
+        }
+
+        if minute.is_none() && suffix.is_none() && end < t.len() {
+            let next = self.lex.word(t[end]);
+            if next == "%" || next == "percent" || next == "pct" {
+                return (ClockRead::Missing, i);
+            }
+        }
+
+        match (suffix, minute) {
+            (Some(pm), m) => {
+                if hour == 0 || hour > 12 {
+                    return (ClockRead::Invalid, end);
+                }
+                if let Some(m) = m
+                    && m > 59
+                {
+                    return (ClockRead::Invalid, end);
+                }
+                let converted = if pm {
+                    if hour == 12 { 12 } else { hour + 12 }
+                } else if hour == 12 {
+                    0
+                } else {
+                    hour
+                };
+                (ClockRead::Ok(converted as u8, m.unwrap_or(0) as u8), end)
+            }
+            (None, Some(m)) => {
+                if hour > 23 || m > 59 {
+                    return (ClockRead::Invalid, end);
+                }
+                (ClockRead::Ok(hour as u8, m as u8), end)
+            }
+            (None, None) => {
+                if hour > 23 {
+                    return (ClockRead::Invalid, end);
+                }
+                if hour == 0 || hour > 12 {
+                    return (ClockRead::Ok(hour as u8, 0), end);
+                }
+                (ClockRead::Ambiguous(hour), end)
+            }
+        }
+    }
+
+    fn looks_conditional(&self, t: &[usize], j: usize) -> bool {
+        let p1 = self.w(t, j.wrapping_sub(1)).to_owned();
+        let p2 = self.w(t, j.wrapping_sub(2)).to_owned();
+        let p3 = self.w(t, j.wrapping_sub(3)).to_owned();
+        if matches!(
+            p1.as_str(),
+            "is" | "was" | "it's" | "gets" | "becomes" | "be"
+        ) {
+            return true;
+        }
+        if matches!(p1.as_str(), "after" | "before" | "at")
+            && matches!(p2.as_str(), "it's" | "is" | "it" | "sun" | "the" | "not")
+        {
+            return true;
+        }
+        p1 == "the" && p2 == "sun" && matches!(p3.as_str(), "is" | "was")
+    }
+
+    fn absorb_schedule(&self, t: &[usize], start: usize) -> usize {
+        let mut s = start;
+        loop {
+            if s >= 2 && SCHEDULE_PAIRS.iter().any(|w| self.lex.seq(t, s - 2, w)) {
+                s -= 2;
+                continue;
+            }
+            if s >= 1 && matches!(self.lex.word(t[s - 1]), "daily" | "nightly") {
+                s -= 1;
+                continue;
+            }
+            break;
+        }
+        s
+    }
+
+    fn pick_room(&self, text: &str) -> Result<String, String> {
+        let cleaned = clean_phrase(text);
+        if matches!(
+            cleaned.as_str(),
+            "home" | "house" | "nobody" | "no one" | "anyone"
+        ) {
+            return match &self.index.root_room {
+                Some(room) => Ok(room.clone()),
+                None => Err(
+                    "Which room should I watch? I couldn't find a \"Home\" zone in your things."
+                        .to_owned(),
+                ),
+            };
+        }
+        match self.index.resolve_room(text) {
+            Pick::One(i) => Ok(self.index.rooms[i].clone()),
+            Pick::Many(list) => {
+                let names: Vec<String> = list
+                    .iter()
+                    .take(4)
+                    .map(|i| self.index.rooms[*i].clone())
+                    .collect();
+                Err(format!(
+                    "\"{}\" matched {} rooms — which one? ({})",
+                    clip(&display_phrase(text), 24),
+                    list.len(),
+                    names.join(", ")
+                ))
+            }
+            Pick::None => Err(format!(
+                "Which room is \"{}\"? I found no matching room.",
+                clip(&display_phrase(text), 32)
+            )),
+        }
+    }
+
+    fn lone_room(&self) -> Option<String> {
+        let n = self.lex.toks.len();
+        let mut found: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < n {
+            for room in &self.index.rooms {
+                let words: Vec<String> = norm(room).split(' ').map(str::to_owned).collect();
+                if words.is_empty() || i + words.len() > n {
+                    continue;
+                }
+                let hit = words
+                    .iter()
+                    .enumerate()
+                    .all(|(k, w)| self.lex.word(i + k) == w.as_str());
+                if hit && !found.contains(room) {
+                    found.push(room.clone());
+                }
+            }
+            i += 1;
+        }
+        if found.len() == 1 {
+            found.first().cloned()
+        } else {
+            None
+        }
+    }
+
+    // -- trigger detectors ------------------------------------------------
+
+    fn try_trigger_at(&mut self, t: &[usize], j: usize) -> Option<(usize, usize)> {
+        if j >= t.len() {
+            return None;
+        }
+        if let Some(end) = self.try_motion(t, j) {
+            return Some((j, end));
+        }
+        if let Some((start, end)) = self.try_vacancy(t, j) {
+            return Some((start, end));
+        }
+        if let Some(end) = self.try_nobody_home(t, j) {
+            return Some((j, end));
+        }
+        if let Some((start, end)) = self.try_sunset(t, j) {
+            return Some((start, end));
+        }
+        self.try_clock(t, j)
+    }
+
+    fn try_motion(&mut self, t: &[usize], j: usize) -> Option<usize> {
+        let gi = t[j];
+        if self.lex.quoted(gi) || self.lex.is_quote_tok(gi) || self.lex.kind(gi) == TokKind::Punct {
+            return None;
+        }
+        let word = self.lex.word(gi).to_owned();
+        if !matches!(word.as_str(), "motion" | "movement") {
+            return None;
+        }
+        let mut k = j + 1;
+        if matches!(self.w(t, k), "is" | "was" | "gets") {
+            k += 1;
+        }
+        if matches!(
+            self.w(t, k),
+            "detected" | "sensed" | "seen" | "triggered" | "present"
+        ) {
+            k += 1;
+        }
+        let mut has_in = false;
+        if matches!(self.w(t, k), "in" | "inside") {
+            has_in = true;
+            k += 1;
+        }
+        let end = self.phrase_end(t, k, 4);
+        if !has_in && end == k {
+            self.ask("In which room should I watch for motion?".to_owned());
+            return Some(k.max(j + 1));
+        }
+        let source = self.text_range(t, j, end);
+        let room = if end > k {
+            let mut chosen: Option<String> = None;
+            let mut len = end - k;
+            while len > 0 {
+                let text = self.text_range(t, k, k + len);
+                if let Ok(room) = self.pick_room(&text) {
+                    chosen = Some(room);
+                    break;
+                }
+                len -= 1;
+            }
+            match chosen {
+                Some(room) => Ok(room),
+                None => Err(format!(
+                    "Which room is \"{}\"? I found no matching room.",
+                    clip(&display_phrase(&source), 32)
+                )),
+            }
+        } else {
+            match self.lone_room() {
+                Some(room) => Ok(room),
+                None => Err("In which room should I watch for motion?".to_owned()),
+            }
+        };
+        match room {
+            Ok(room) => {
+                let detail = Some(format!("matched room {room}"));
+                self.record_trigger(ParsedTrigger::Motion { room }, detail, &source);
+            }
+            Err(question) => self.ask(question),
+        }
+        Some(end.max(j + 1))
+    }
+
+    fn try_vacancy(&mut self, t: &[usize], j: usize) -> Option<(usize, usize)> {
+        let gi = t[j];
+        if self.lex.quoted(gi) || self.lex.is_quote_tok(gi) || self.lex.kind(gi) == TokKind::Punct {
+            return None;
+        }
+        let state = self.lex.word(gi).to_owned();
+        if !matches!(state.as_str(), "vacant" | "empty" | "unoccupied") {
+            return None;
+        }
+        let n = t.len();
+        let p1 = self.w(t, j.wrapping_sub(1)).to_owned();
+        let mut room_range: Option<(usize, usize)> = None;
+        let start;
+        if j >= 1 && matches!(p1.as_str(), "is" | "are") {
+            let s = self.phrase_start(t, j - 1);
+            room_range = Some((s, j - 1));
+            start = s;
+        } else if j >= 2 && p1 == "been" && self.w(t, j - 2) == "has" {
+            let s = self.phrase_start(t, j - 2);
+            room_range = Some((s, j - 2));
+            start = s;
+        } else if j >= 3
+            && self.unit_minutes(&p1).is_some()
+            && self.num_at(t, j - 2).is_some()
+            && self.w(t, j - 3) == "after"
+        {
+            start = j - 3;
+        } else {
+            return None;
+        }
+
+        let mut end = j + 1;
+        let mut minutes: Option<u32> = None;
+        if end < n && self.w(t, end) == "for" {
+            match self.read_duration(t, end + 1) {
+                Some((value, next)) => {
+                    minutes = Some(value);
+                    end = next;
+                }
+                None => {
+                    if self.num_at(t, end + 1).is_some() {
+                        let phrase = self.text_range(t, end, end + 3);
+                        self.ask(format!(
+                            "Is \"{}\" in minutes or hours? I need a duration in minutes.",
+                            clip(&display_phrase(&phrase), 24)
+                        ));
+                        end += 2;
+                    }
+                }
+            }
+        }
+
+        let source = self.text_range(t, start, end);
+        let room = match room_range {
+            Some((a, b)) => {
+                let text = self.text_range(t, a, b);
+                self.pick_room(&text)
+            }
+            None => match self.lone_room() {
+                Some(room) => Ok(room),
+                None => Err(format!(
+                    "Which room should I watch for vacancy? I couldn't tell from \"{}\".",
+                    clip(&display_phrase(&source), 32)
+                )),
+            },
+        };
+        let room = match room {
+            Ok(room) => room,
+            Err(question) => {
+                self.ask(question);
+                return Some((start, end.max(j + 1)));
+            }
+        };
+        let minutes = match minutes.and_then(|m| u16::try_from(m).ok()) {
+            Some(m) if m >= 1 => m,
+            _ => {
+                self.ask(format!("For how many minutes should {room} be vacant?"));
+                return Some((start, end.max(j + 1)));
+            }
+        };
+        let detail = Some(format!("matched room {room}"));
+        self.record_trigger(ParsedTrigger::VacantFor { room, minutes }, detail, &source);
+        Some((start, end.max(j + 1)))
+    }
+
+    fn try_nobody_home(&mut self, t: &[usize], j: usize) -> Option<usize> {
+        let gi = t[j];
+        if self.lex.quoted(gi) || self.lex.is_quote_tok(gi) || self.lex.kind(gi) == TokKind::Punct {
+            return None;
+        }
+        let word = self.lex.word(gi).to_owned();
+        let n = t.len();
+        let end = if word == "nobody" && self.w(t, j + 1) == "is" && self.w(t, j + 2) == "home" {
+            j + 3
+        } else if (word == "nobody" || word == "nobody's") && self.w(t, j + 1) == "home" {
+            j + 2
+        } else if word == "no"
+            && self.w(t, j + 1) == "one"
+            && self.w(t, j + 2) == "is"
+            && self.w(t, j + 3) == "home"
+        {
+            j + 4
+        } else {
+            return None;
+        };
+
+        let mut end = end;
+        let mut minutes: Option<u32> = None;
+        if end < n
+            && self.w(t, end) == "for"
+            && let Some((value, next)) = self.read_duration(t, end + 1)
+        {
+            minutes = Some(value);
+            end = next;
+        }
+
+        let source = self.text_range(t, j, end);
+        let room = match &self.index.root_room {
+            Some(room) => room.clone(),
+            None => {
+                self.ask(
+                    "Which room should I watch for vacancy? I couldn't find a \"Home\" zone in your things."
+                        .to_owned(),
+                );
+                return Some(end.max(j + 1));
+            }
+        };
+        let minutes = match minutes.and_then(|m| u16::try_from(m).ok()) {
+            Some(m) if m >= 1 => m,
+            _ => {
+                self.ask(format!("For how many minutes should {room} be vacant?"));
+                return Some(end.max(j + 1));
+            }
+        };
+        let detail = Some("matched the Home zone".to_owned());
+        self.record_trigger(ParsedTrigger::VacantFor { room, minutes }, detail, &source);
+        Some(end.max(j + 1))
+    }
+
+    fn try_sunset(&mut self, t: &[usize], j: usize) -> Option<(usize, usize)> {
+        let gi = t[j];
+        if self.lex.quoted(gi) || self.lex.is_quote_tok(gi) || self.lex.kind(gi) == TokKind::Punct {
+            return None;
+        }
+        let word = self.lex.word(gi).to_owned();
+        let mut start;
+        let end;
+        let mut offset: i64 = 0;
+        let mut note: Option<&'static str> = None;
+
+        if word == "sunset" {
+            if self.looks_conditional(t, j) {
+                return None;
+            }
+            let prev = self.w(t, j.wrapping_sub(1)).to_owned();
+            match prev.as_str() {
+                "at" => {
+                    start = j - 1;
+                }
+                "after" | "before" => {
+                    let negative = prev == "before";
+                    match self.read_duration_back(t, j - 1) {
+                        Some((ds, value)) => {
+                            start = ds;
+                            offset = if negative {
+                                -i64::from(value)
+                            } else {
+                                i64::from(value)
+                            };
+                        }
+                        None => {
+                            start = j - 1;
+                            note = Some("no offset given — runs exactly at sunset");
+                        }
+                    }
+                }
+                _ => return None,
+            }
+            end = j + 1;
+        } else if word == "sun" && self.w(t, j + 1) == "sets" {
+            start = j;
+            end = j + 2;
+        } else if word == "sun" && self.w(t, j + 1) == "goes" && self.w(t, j + 2) == "down" {
+            start = j;
+            end = j + 3;
+        } else {
+            return None;
+        }
+
+        start = self.absorb_schedule(t, start);
+        let source = self.text_range(t, start, end);
+
+        let Ok(offset_min) = i16::try_from(offset) else {
+            self.ask(
+                "That sunset offset is too large — how many minutes from sunset should I use?"
+                    .to_owned(),
+            );
+            return Some((start, end.max(j + 1)));
+        };
+        let detail = match note {
+            Some(text) => Some(text.to_owned()),
+            None if offset_min != 0 => Some(format!("offset {offset_min} minutes")),
+            None => None,
+        };
+        self.record_trigger(ParsedTrigger::Sunset { offset_min }, detail, &source);
+        Some((start, end.max(j + 1)))
+    }
+
+    fn try_clock(&mut self, t: &[usize], j: usize) -> Option<(usize, usize)> {
+        let gi = t[j];
+        if self.lex.quoted(gi) || self.lex.is_quote_tok(gi) {
+            return None;
+        }
+        if self.lex.word(gi) != "at" {
+            return None;
+        }
+        let (read, end) = self.read_clock(t, j + 1);
+        match read {
+            ClockRead::Missing => None,
+            ClockRead::Ok(hour, minute) => {
+                let start = self.absorb_schedule(t, j);
+                let source = self.text_range(t, start, end);
+                self.record_trigger(ParsedTrigger::TimeOfDay { hour, minute }, None, &source);
+                Some((start, end.max(j + 1)))
+            }
+            ClockRead::Ambiguous(hour) => {
+                let start = self.absorb_schedule(t, j);
+                let source = self.text_range(t, start, end);
+                let morning = format_time_12h(hour as u8, 0);
+                let evening = format_time_12h(((hour + 12) % 24) as u8, 0);
+                self.ask(format!(
+                    "Do you mean {morning} or {evening}? \"{}\" is ambiguous.",
+                    clip(&display_phrase(&source), 24)
+                ));
+                Some((start, end.max(j + 1)))
+            }
+            ClockRead::Invalid => {
+                let start = self.absorb_schedule(t, j);
+                let source = self.text_range(t, start, end);
+                self.ask(format!(
+                    "What time does \"{}\" mean? I need a time like 7:30 PM or 19:30.",
+                    clip(&display_phrase(&source), 24)
+                ));
+                Some((start, end.max(j + 1)))
+            }
+        }
+    }
+
+    fn try_vague_time(&mut self, t: &[usize], j: usize) -> Option<usize> {
+        for words in VAGUE_TIMES {
+            if self.lex.seq(t, j, words) {
+                let end = j + words.len();
+                let phrase = self.text_range(t, j, end);
+                self.ask(format!(
+                    "What time should this run? I can't tell what \"{}\" means.",
+                    clip(&display_phrase(&phrase), 24)
+                ));
+                return Some(end);
+            }
+        }
+        None
+    }
+
+    // -- condition detectors ---------------------------------------------
+
+    fn try_bare_condition(&mut self, t: &[usize], j: usize) -> Option<usize> {
+        let gi = t[j];
+        if self.lex.quoted(gi) || self.lex.is_quote_tok(gi) || self.lex.kind(gi) == TokKind::Punct {
+            return None;
+        }
+        let w0 = self.lex.word(gi).to_owned();
+        let w1 = self.w(t, j + 1).to_owned();
+        let w2 = self.w(t, j + 2).to_owned();
+        let w3 = self.w(t, j + 3).to_owned();
+
+        let found: Option<(ParsedCondition, usize)> = if w0 == "after"
+            && (w1 == "dark" || (w1 == "sunset" && self.looks_conditional(t, j + 1)))
+        {
+            Some((ParsedCondition::AfterSunset, j + 2))
+        } else if (w0 == "during" || w0 == "in") && w1 == "the" && (w2 == "day" || w2 == "daytime")
+        {
+            Some((ParsedCondition::Daytime, j + 3))
+        } else if w0 == "during" && (w1 == "day" || w1 == "daytime") {
+            Some((ParsedCondition::Daytime, j + 2))
+        } else if w0 == "it's" && w1 == "dark" {
+            Some((ParsedCondition::AfterSunset, j + 2))
+        } else if w0 == "it's" && (w1 == "daytime" || w1 == "daylight") {
+            Some((ParsedCondition::Daytime, j + 2))
+        } else if w0 == "it's" && w1 == "after" && (w2 == "sunset" || w2 == "dark") {
+            Some((ParsedCondition::AfterSunset, j + 3))
+        } else if w0 == "it"
+            && w1 == "is"
+            && (w2 == "dark" || (w2 == "after" && (w3 == "sunset" || w3 == "dark")))
+        {
+            let end = if w2 == "dark" { j + 3 } else { j + 4 };
+            Some((ParsedCondition::AfterSunset, end))
+        } else if w0 == "it" && w1 == "is" && (w2 == "daytime" || w2 == "daylight") {
+            Some((ParsedCondition::Daytime, j + 3))
+        } else {
+            None
+        };
+
+        let (condition, end) = found?;
+        let source = self.text_range(t, j, end);
+        self.push_condition(condition, None, &source);
+        Some(end)
+    }
+
+    fn strip_filler(&self, t: &[usize], p: usize, n: usize) -> usize {
+        let mut k = p;
+        while k < n {
+            let gi = t[k];
+            if self.lex.quoted(gi) || self.lex.is_quote_tok(gi) {
+                break;
+            }
+            if self.lex.kind(gi) == TokKind::Punct {
+                break;
+            }
+            if !CONDITION_FILLERS.contains(&self.lex.word(gi)) {
+                break;
+            }
+            k += 1;
+        }
+        k
+    }
+
+    fn try_window(
+        &self,
+        t: &[usize],
+        k: usize,
+        n: usize,
+    ) -> Option<Result<(ParsedCondition, usize), (String, usize)>> {
+        if k >= n {
+            return None;
+        }
+        let word = self.w(t, k).to_owned();
+        let keyword = word == "between" || word == "from";
+        let first = if keyword { k + 1 } else { k };
+        let (r1, e1) = self.read_clock(t, first);
+        let (h1, m1) = match r1 {
+            ClockRead::Ok(h, m) => (h, m),
+            ClockRead::Missing => return None,
+            ClockRead::Ambiguous(hour) => {
+                if !keyword {
+                    return None;
+                }
+                let morning = format_time_12h(hour as u8, 0);
+                let evening = format_time_12h(((hour + 12) % 24) as u8, 0);
+                return Some(Err((
+                    format!(
+                        "Do you mean {morning} or {evening}? I need a start time for the window."
+                    ),
+                    e1.max(first + 1),
+                )));
+            }
+            ClockRead::Invalid => {
+                if !keyword {
+                    return None;
+                }
+                return Some(Err((
+                    "What start time should the window use? I need a time like 7:30 PM.".to_owned(),
+                    e1.max(first + 1),
+                )));
+            }
+        };
+        if e1 >= n {
+            return None;
+        }
+        let sep = self.w(t, e1).to_owned();
+        if !WINDOW_SEPARATORS.contains(&sep.as_str()) {
+            return None;
+        }
+        let (r2, e2) = self.read_clock(t, e1 + 1);
+        let (h2, m2) = match r2 {
+            ClockRead::Ok(h, m) => (h, m),
+            ClockRead::Missing => return None,
+            ClockRead::Ambiguous(hour) => {
+                let morning = format_time_12h(hour as u8, 0);
+                let evening = format_time_12h(((hour + 12) % 24) as u8, 0);
+                return Some(Err((
+                    format!(
+                        "Do you mean {morning} or {evening}? I need an end time for the window."
+                    ),
+                    e2.max(e1 + 2),
+                )));
+            }
+            ClockRead::Invalid => {
+                return Some(Err((
+                    "What end time should the window use? I need a time like 7:30 PM.".to_owned(),
+                    e2.max(e1 + 2),
+                )));
+            }
+        };
+        Some(Ok((
+            ParsedCondition::TimeWindow {
+                from_hour: h1,
+                from_minute: m1,
+                to_hour: h2,
+                to_minute: m2,
+            },
+            e2,
+        )))
+    }
+
+    fn try_device(&self, t: &[usize], k: usize, n: usize) -> Option<DeviceTry> {
+        let mut m = k;
+        while m < n {
+            let gi = t[m];
+            if !self.lex.quoted(gi)
+                && !self.lex.is_quote_tok(gi)
+                && self.lex.kind(gi) != TokKind::Punct
+                && matches!(self.lex.word(gi), "is" | "are")
+            {
+                break;
+            }
+            m += 1;
+        }
+        if m >= n || m == k {
+            return None;
+        }
+        let target_text = self.text_range(t, k, m);
+        let s = m + 1;
+        if s >= n {
+            return None;
+        }
+        let word = self.w(t, s).to_owned();
+        let (field, value, end): (&str, Value, usize) = match word.as_str() {
+            "on" => ("on", json!(true), s + 1),
+            "off" => ("on", json!(false), s + 1),
+            "locked" => ("locked", json!(true), s + 1),
+            "unlocked" => ("locked", json!(false), s + 1),
+            "open" | "opened" => ("open", json!(true), s + 1),
+            "closed" => ("open", json!(false), s + 1),
+            "above" | "over" | "brighter" | "more" | "below" | "under" | "dimmer" | "less" => {
+                let op = if matches!(word.as_str(), "above" | "over" | "brighter" | "more") {
+                    "gt"
+                } else {
+                    "lt"
+                };
+                let mut p = s + 1;
+                if self.w(t, p) == "than" {
+                    p += 1;
+                }
+                let (read, next) = self.read_level(t, p);
+                match read {
+                    LevelRead::Pct(v) => ("level", json!({ "op": op, "threshold": v }), next),
+                    LevelRead::Bare(v) => {
+                        return Some(DeviceTry {
+                            end: next.max(p + 1),
+                            outcome: Err(format!(
+                                "What percentage should \"{}\" be compared with? \"{v}\" has no % sign.",
+                                clip(&display_phrase(&target_text), 24)
+                            )),
+                        });
+                    }
+                    LevelRead::Missing => {
+                        return Some(DeviceTry {
+                            end: p.max(s + 1),
+                            outcome: Err(format!(
+                                "What percentage should \"{}\" be compared with?",
+                                clip(&display_phrase(&target_text), 24)
+                            )),
+                        });
+                    }
+                }
+            }
+            "not" => {
+                return Some(DeviceTry {
+                    end: s + 1,
+                    outcome: Err(
+                        "I can't express \"not\" yet — what should the condition be?".to_owned(),
+                    ),
+                });
+            }
+            _ => return None,
+        };
+
+        let candidates: &[&str] = match field {
+            "on" => &["switch@1", "brightness@1", "outlet@1", "fan@1"],
+            "locked" => &["lock@1"],
+            "open" => &["cover@1", "blind@1", "contact@1"],
+            _ => &["brightness@1"],
+        };
+
+        let outcome = match self.index.resolve(&target_text) {
+            Pick::One(i) => {
+                let thing = &self.index.things[i];
+                match thing.reports_any(candidates) {
+                    Some(schema) => Ok((
+                        ParsedCondition::DeviceState {
+                            target: thing.path.clone(),
+                            schema: schema.clone(),
+                            field: field.to_owned(),
+                            value,
+                        },
+                        Some(format!("{schema} on {}", thing.path)),
+                    )),
+                    None => Err(format!(
+                        "{} has no {} state I can check — it accepts {}.",
+                        thing.label,
+                        state_word(field),
+                        thing.schemas_summary()
+                    )),
+                }
+            }
+            Pick::Many(list) => Err(self.ambiguous_question(&target_text, &list)),
+            Pick::None => Err(self.unknown_question(&target_text)),
+        };
+        Some(DeviceTry { end, outcome })
+    }
+
+    fn try_sun_day(&self, t: &[usize], k: usize, n: usize) -> Option<(ParsedCondition, usize)> {
+        let mut i = k;
+        while i < n {
+            let gi = t[i];
+            if self.lex.quoted(gi) || self.lex.is_quote_tok(gi) {
+                i += 1;
+                continue;
+            }
+            let word = self.lex.word(gi).to_owned();
+            if word == "dark" {
+                return Some((ParsedCondition::AfterSunset, i + 1));
+            }
+            if word == "daytime" || word == "daylight" {
+                return Some((ParsedCondition::Daytime, i + 1));
+            }
+            if word == "day" {
+                let preceded = (k..i).any(|j| matches!(self.w(t, j), "during" | "in" | "the"));
+                if preceded {
+                    return Some((ParsedCondition::Daytime, i + 1));
+                }
+            }
+            if word == "sunset" {
+                if i > k && self.w(t, i - 1) == "after" {
+                    return Some((ParsedCondition::AfterSunset, i + 1));
+                }
+                return None;
+            }
+            if word == "sun" && self.w(t, i + 1) == "is" {
+                match self.w(t, i + 2) {
+                    "up" | "above" => return Some((ParsedCondition::Daytime, i + 3)),
+                    "down" | "below" => return Some((ParsedCondition::AfterSunset, i + 3)),
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn try_condition_prefix(&mut self, t: &[usize], p: usize, n: usize) -> Option<usize> {
+        let k = self.strip_filler(t, p, n);
+        if k >= n {
+            return None;
+        }
+
+        if let Some(result) = self.try_window(t, k, n) {
+            return Some(match result {
+                Ok((condition, end)) => {
+                    let source = self.text_range(t, p, end);
+                    self.push_condition(condition, None, &source);
+                    end.max(p + 1)
+                }
+                Err((question, end)) => {
+                    self.ask(question);
+                    end.max(p + 1)
+                }
+            });
+        }
+
+        if let Some(device) = self.try_device(t, k, n) {
+            match device.outcome {
+                Ok((condition, detail)) => {
+                    let source = self.text_range(t, p, device.end);
+                    self.push_condition(condition, detail, &source);
+                    return Some(device.end.max(p + 1));
+                }
+                Err(question) => {
+                    if let Some((condition, end)) = self.try_sun_day(t, k, n) {
+                        let source = self.text_range(t, p, end);
+                        self.push_condition(condition, None, &source);
+                        return Some(end.max(p + 1));
+                    }
+                    self.ask(question);
+                    return Some(device.end.max(p + 1));
+                }
+            }
+        }
+
+        if let Some((condition, end)) = self.try_sun_day(t, k, n) {
+            let source = self.text_range(t, p, end);
+            self.push_condition(condition, None, &source);
+            return Some(end.max(p + 1));
+        }
+
+        None
+    }
+
+    fn parse_conditions(&mut self, t: &[usize]) {
+        let n = t.len();
+        let mut p = 0;
+        let mut leftovers: Vec<usize> = Vec::new();
+        while p < n {
+            let gi = t[p];
+            if self.is_sep_tok(gi) {
+                p += 1;
+                continue;
+            }
+            match self.try_condition_prefix(t, p, n) {
+                Some(end) if end > p => p = end,
+                _ => {
+                    leftovers.push(gi);
+                    p += 1;
+                }
+            }
+        }
+        if !leftovers.is_empty() {
+            for chunk in self.split_actions(&leftovers) {
+                self.handle_chunk(&chunk, false);
+            }
+        }
+    }
+
+    // -- action parsing ---------------------------------------------------
+
+    fn unknown_question(&self, phrase: &str) -> String {
+        format!(
+            "Which device is \"{}\"? I found no matching thing.",
+            clip(&display_phrase(phrase), 32)
+        )
+    }
+
+    fn ambiguous_question(&self, phrase: &str, list: &[usize]) -> String {
+        let names: Vec<String> = list
+            .iter()
+            .take(4)
+            .map(|i| self.index.things[*i].label.clone())
+            .collect();
+        let mut joined = names.join(", ");
+        if list.len() > 4 {
+            joined.push_str(", \u{2026}");
+        }
+        format!(
+            "\"{}\" matched {} things — which one? ({joined})",
+            clip(&display_phrase(phrase), 24),
+            list.len()
+        )
+    }
+
+    fn incompatible_question(&self, thing: &Indexed, verb: ParsedVerb) -> String {
+        format!(
+            "{} cannot be {} — it accepts {}.",
+            thing.label,
+            verb_past(verb),
+            thing.schemas_summary()
+        )
+    }
+
+    fn action_detail(&self, verb: ParsedVerb, thing: &Indexed, schema: &str) -> Option<String> {
+        match verb {
+            ParsedVerb::SetLevel => Some(format!(
+                "matched 1 of {} dimmable things — {schema} on {}",
+                self.index.count_dimmable(),
+                thing.path
+            )),
+            ParsedVerb::TurnOn | ParsedVerb::TurnOff => Some(format!(
+                "matched 1 of {} switchable things",
+                self.index.count_switchable()
+            )),
+            ParsedVerb::Lock | ParsedVerb::Unlock | ParsedVerb::Open | ParsedVerb::Close => {
+                Some(format!("{} accepts {schema}", thing.label))
+            }
+            ParsedVerb::Notify => Some(format!("{NOTIFY_SCHEMA} on {}", thing.path)),
+        }
+    }
+
+    fn finish_action(&self, idx: usize, verb: ParsedVerb, level: Option<u8>) -> ChunkOut {
+        let thing = &self.index.things[idx];
+        if verb == ParsedVerb::SetLevel && level.is_none() {
+            return ChunkOut {
+                questions: vec![format!("What percentage should {} be set to?", thing.label)],
+                ..ChunkOut::default()
+            };
+        }
+        match thing.accepts_any(verb_schemas(verb)) {
+            Some(schema) => {
+                let action = ParsedAction {
+                    verb,
+                    target_path: Some(thing.path.clone()),
+                    target_label: thing.label.clone(),
+                    level_pct: level,
+                    message: None,
+                };
+                let detail = self.action_detail(verb, thing, &schema);
+                ChunkOut {
+                    action: Some(action),
+                    detail,
+                    verb: Some(verb),
+                    level,
+                    ..ChunkOut::default()
+                }
+            }
+            None => ChunkOut {
+                questions: vec![self.incompatible_question(thing, verb)],
+                ..ChunkOut::default()
+            },
+        }
+    }
+
+    fn split_level(&self, toks: &[usize]) -> (Option<LevelRead>, Vec<usize>) {
+        let mut found: Option<(usize, LevelRead)> = None;
+        for p in 0..toks.len() {
+            let gi = toks[p];
+            if self.lex.quoted(gi) || self.lex.is_quote_tok(gi) {
+                continue;
+            }
+            if !matches!(self.lex.word(gi), "to" | "at") {
+                continue;
+            }
+            let (read, _) = self.read_level(toks, p + 1);
+            if read == LevelRead::Missing {
+                continue;
+            }
+            found = Some((p, read));
+        }
+        match found {
+            Some((p, read)) => (Some(read), toks[..p].to_vec()),
+            None => (None, toks.to_vec()),
+        }
+    }
+
+    fn strip_of_phrase(&self, rest: &[usize]) -> Vec<usize> {
+        const OF_FORMS: &[&[&str]] = &[
+            &["the", "brightness", "of"],
+            &["the", "level", "of"],
+            &["brightness", "of"],
+            &["level", "of"],
+        ];
+        for words in OF_FORMS {
+            if self.lex.seq(rest, 0, words) {
+                return rest[words.len()..].to_vec();
+            }
+        }
+        rest.to_vec()
+    }
+
+    fn split_verb(&self, body: &[usize]) -> (Option<ParsedVerb>, Vec<usize>) {
+        for (words, verb) in VERB_PREFIXES {
+            if self.lex.seq(body, 0, words) {
+                let rest = self.strip_of_phrase(&body[words.len()..]);
+                return (Some(*verb), rest);
+            }
+        }
+        if body.len() >= 2 {
+            let last = self.lex.word(body[body.len() - 1]);
+            if last == "on" {
+                return (Some(ParsedVerb::TurnOn), body[..body.len() - 1].to_vec());
+            }
+            if last == "off" {
+                return (Some(ParsedVerb::TurnOff), body[..body.len() - 1].to_vec());
+            }
+        }
+        (None, body.to_vec())
+    }
+
+    fn try_notify(&self, toks: &[usize]) -> Option<ChunkOut> {
+        let mut body_start: Option<usize> = None;
+        for words in NOTIFY_PREFIXES {
+            if self.lex.seq(toks, 0, words) {
+                body_start = Some(words.len());
+                break;
+            }
+        }
+        let k = body_start?;
+        let body = &toks[k..];
+        if body.is_empty() {
+            return Some(ChunkOut {
+                questions: vec!["What should the notification say?".to_owned()],
+                ..ChunkOut::default()
+            });
+        }
+
+        let mut questions: Vec<String> = Vec::new();
+        let raw = if self.lex.is_quote_tok(body[0]) {
+            let open_end = self.lex.tok_end(body[0]);
+            let close = body
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find(|(_, gi)| self.lex.is_quote_tok(**gi))
+                .map(|(n, _)| n);
+            match close {
+                Some(n) => {
+                    let tail = self.trim_chunk(&body[n + 1..]);
+                    if !tail.is_empty() {
+                        questions.push(format!(
+                            "I ignored \"{}\" after the notification text — should I do something with it?",
+                            clip(&display_phrase(&self.lex.text(&tail)), 24)
+                        ));
+                    }
+                    self.lex.raw(open_end, self.lex.tok_start(body[n]))
+                }
+                None => {
+                    questions.push(
+                        "The notification text is missing its closing quote — is that right?"
+                            .to_owned(),
+                    );
+                    self.lex
+                        .raw(open_end, self.lex.tok_end(body[body.len() - 1]))
+                }
+            }
+        } else {
+            self.lex.raw(
+                self.lex.tok_start(body[0]),
+                self.lex.tok_end(body[body.len() - 1]),
+            )
+        };
+
+        let text = raw.trim();
+        if text.is_empty() {
+            questions.push("What should the notification say?".to_owned());
+            return Some(ChunkOut {
+                questions,
+                ..ChunkOut::default()
+            });
+        }
+
+        let mut message = text.to_owned();
+        if message.chars().count() > MAX_PHRASE_CHARS {
+            message = clip(&message, MAX_PHRASE_CHARS);
+            questions.push(format!(
+                "The notification text was longer than {MAX_PHRASE_CHARS} characters, so I shortened it — is that OK?"
+            ));
+        }
+
+        match self.index.first_notify() {
+            Some(i) => {
+                let thing = &self.index.things[i];
+                let action = ParsedAction {
+                    verb: ParsedVerb::Notify,
+                    target_path: Some(thing.path.clone()),
+                    target_label: thing.label.clone(),
+                    level_pct: None,
+                    message: Some(message),
+                };
+                let detail = Some(format!("{NOTIFY_SCHEMA} on {}", thing.path));
+                Some(ChunkOut {
+                    action: Some(action),
+                    detail,
+                    questions,
+                    verb: Some(ParsedVerb::Notify),
+                    ..ChunkOut::default()
+                })
+            }
+            None => {
+                questions.push(format!(
+                    "Which device should send the notification? I found no thing that accepts {NOTIFY_SCHEMA}."
+                ));
+                Some(ChunkOut {
+                    questions,
+                    ..ChunkOut::default()
+                })
+            }
+        }
+    }
+
+    fn parse_chunk(&self, toks: &[usize]) -> ChunkOut {
+        if let Some(out) = self.try_notify(toks) {
+            return out;
+        }
+
+        let (level, body) = self.split_level(toks);
+        let (verb, target) = self.split_verb(&body);
+        let source = self.lex.text(toks);
+
+        if target.is_empty() {
+            let question = match verb {
+                Some(v) => format!(
+                    "What should I {}? I couldn't tell from \"{}\".",
+                    verb_imperative(v),
+                    clip(&display_phrase(&source), 32)
+                ),
+                None => format!(
+                    "What should I do with \"{}\"?",
+                    clip(&display_phrase(&source), 32)
+                ),
+            };
+            return ChunkOut {
+                questions: vec![question],
+                ..ChunkOut::default()
+            };
+        }
+
+        let mut pct: Option<u8> = None;
+        if let Some(read) = level {
+            match read {
+                LevelRead::Pct(value) => {
+                    if !(1..=100).contains(&value) {
+                        return ChunkOut {
+                            questions: vec![format!(
+                                "What level should \"{}\" be set to? {value}% is outside 1–100%.",
+                                clip(&display_phrase(&source), 32)
+                            )],
+                            ..ChunkOut::default()
+                        };
+                    }
+                    pct = u8::try_from(value).ok();
+                }
+                LevelRead::Bare(value) => {
+                    return ChunkOut {
+                        questions: vec![format!(
+                            "What percentage should \"{}\" be set to? \"{value}\" has no % sign.",
+                            clip(&display_phrase(&source), 32)
+                        )],
+                        ..ChunkOut::default()
+                    };
+                }
+                LevelRead::Missing => {}
+            }
+        }
+
+        let verb = match (verb, pct) {
+            (Some(v), Some(_)) => {
+                if !matches!(
+                    v,
+                    ParsedVerb::TurnOn | ParsedVerb::TurnOff | ParsedVerb::SetLevel
+                ) {
+                    return ChunkOut {
+                        questions: vec![format!(
+                            "I can't combine \"{}\" with a level — what should I do with \"{}\"?",
+                            verb_imperative(v),
+                            clip(&display_phrase(&source), 32)
+                        )],
+                        ..ChunkOut::default()
+                    };
+                }
+                Some(ParsedVerb::SetLevel)
+            }
+            (Some(v), None) => Some(v),
+            (None, Some(_)) => Some(ParsedVerb::SetLevel),
+            (None, None) => None,
+        };
+
+        if verb.is_none() && pct.is_none() {
+            let looks_like_state = target.iter().any(|gi| {
+                !self.lex.quoted(*gi)
+                    && !self.lex.is_quote_tok(*gi)
+                    && matches!(self.lex.word(*gi), "is" | "are")
+            });
+            if looks_like_state {
+                return ChunkOut::default();
+            }
+        }
+
+        let text = self.lex.text(&target);
+        let idx = match self.index.resolve(&text) {
+            Pick::One(i) => i,
+            Pick::Many(list) => {
+                return ChunkOut {
+                    questions: vec![self.ambiguous_question(&text, &list)],
+                    ..ChunkOut::default()
+                };
+            }
+            Pick::None => {
+                let cleaned = clean_phrase(&text);
+                if cleaned.is_empty() {
+                    return ChunkOut {
+                        questions: vec![format!(
+                            "What should I do with \"{}\"?",
+                            clip(&display_phrase(&source), 32)
+                        )],
+                        ..ChunkOut::default()
+                    };
+                }
+                if VAGUE_TARGETS.contains(&cleaned.as_str()) {
+                    let what = verb.map_or("act on", verb_imperative);
+                    return ChunkOut {
+                        questions: vec![format!(
+                            "Which device should I {what}? \"{}\" doesn't name one.",
+                            clip(&display_phrase(&text), 24)
+                        )],
+                        ..ChunkOut::default()
+                    };
+                }
+                return ChunkOut {
+                    questions: vec![self.unknown_question(&text)],
+                    ..ChunkOut::default()
+                };
+            }
+        };
+
+        match verb {
+            Some(v) => self.finish_action(idx, v, pct),
+            None => ChunkOut {
+                bare: Some(idx),
+                level: pct,
+                ..ChunkOut::default()
+            },
+        }
+    }
+
+    fn chunk_parses(&self, chunk: &[usize]) -> bool {
+        let trimmed = self.trim_chunk(chunk);
+        if trimmed.is_empty() {
+            return false;
+        }
+        let out = self.parse_chunk(&trimmed);
+        out.action.is_some() || out.bare.is_some()
+    }
+
+    fn split_actions(&self, run: &[usize]) -> Vec<Vec<usize>> {
+        let seps: Vec<usize> = (0..run.len())
+            .filter(|i| self.is_action_sep(run[*i]))
+            .collect();
+        let mut out: Vec<Vec<usize>> = Vec::new();
+        let mut start = 0usize;
+        for (idx, p) in seps.iter().enumerate() {
+            let p = *p;
+            if p < start {
+                continue;
+            }
+            if p == start {
+                start = p + 1;
+                continue;
+            }
+            let left = &run[start..p];
+            if self.chunk_parses(left) {
+                out.push(left.to_vec());
+                start = p + 1;
+                continue;
+            }
+            let extends = seps
+                .get(idx + 1..)
+                .map(|rest| rest.iter().any(|q| self.chunk_parses(&run[start..*q])))
+                .unwrap_or(false);
+            if extends {
+                continue;
+            }
+            out.push(left.to_vec());
+            start = p + 1;
+        }
+        if start < run.len() {
+            out.push(run[start..].to_vec());
+        }
+        out
+    }
+
+    fn handle_chunk(&mut self, chunk: &[usize], allow_condition: bool) {
+        let trimmed = self.trim_chunk(chunk);
+        if trimmed.is_empty() {
+            return;
+        }
+        let source = self.lex.text(&trimmed);
+        let out = self.parse_chunk(&trimmed);
+        for question in out.questions {
+            self.ask(question);
+        }
+        if let Some(action) = out.action {
+            self.push_action(action, out.detail, out.verb, &source);
+            return;
+        }
+        if let Some(idx) = out.bare {
+            match self.last_verb {
+                Some(v) if v != ParsedVerb::Notify => {
+                    let fin = self.finish_action(idx, v, out.level);
+                    for question in fin.questions {
+                        self.ask(question);
+                    }
+                    if let Some(action) = fin.action {
+                        self.push_action(action, fin.detail, fin.verb, &source);
+                    }
+                }
+                _ => self.ask(format!(
+                    "What should I do with \"{}\"?",
+                    clip(&display_phrase(&source), 32)
+                )),
+            }
+            return;
+        }
+        if allow_condition {
+            self.parse_conditions(&trimmed);
+        }
+    }
+
+    // -- clause processing ------------------------------------------------
+
+    fn runs(&self, t: &[usize], spans: &[(usize, usize)]) -> Vec<Vec<usize>> {
+        let mut out: Vec<Vec<usize>> = Vec::new();
+        let mut cur: Vec<usize> = Vec::new();
+        let mut i = 0;
+        let mut si = 0;
+        while i < t.len() {
+            while si < spans.len() && spans[si].1 <= i {
+                si += 1;
+            }
+            if si < spans.len() && spans[si].0 <= i {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                i = spans[si].1.max(i + 1);
+                si += 1;
+                continue;
+            }
+            cur.push(t[i]);
+            i += 1;
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+        out
+    }
+
+    fn scan(&mut self, t: &[usize]) -> Vec<(usize, usize)> {
+        let n = t.len();
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i < n {
+            let gi = t[i];
+            if self.lex.quoted(gi) || self.lex.is_quote_tok(gi) {
+                i += 1;
+                continue;
+            }
+            let floor = spans.last().map_or(0, |s| s.1);
+            if let Some(len) = self.conj_len(t, i) {
+                let mut k = i + len;
+                let mut guard = 0;
+                while k < n && guard < 2 && DETERMINERS.contains(&self.w(t, k)) {
+                    k += 1;
+                    guard += 1;
+                }
+                if let Some((start, end)) = self.try_trigger_at(t, k) {
+                    let s = start.max(floor).min(i);
+                    let e = end.max(s + 1);
+                    spans.push((s, e));
+                    i = e;
+                    continue;
+                }
+                if let Some(end) = self.try_condition_prefix(t, i, n) {
+                    let e = end.max(i + 1);
+                    spans.push((i, e));
+                    i = e;
+                    continue;
+                }
+                spans.push((i, k));
+                i = k;
+                continue;
+            }
+            if let Some((start, end)) = self.try_trigger_at(t, i) {
+                let s = start.max(floor).min(i);
+                let e = end.max(s + 1);
+                spans.push((s, e));
+                i = e;
+                continue;
+            }
+            if let Some(end) = self.try_bare_condition(t, i) {
+                let e = end.max(i + 1);
+                spans.push((i, e));
+                i = e;
+                continue;
+            }
+            if let Some(end) = self.try_vague_time(t, i) {
+                let e = end.max(i + 1);
+                spans.push((i, e));
+                i = e;
+                continue;
+            }
+            i += 1;
+        }
+        spans
+    }
+
+    fn process(&mut self, clause: &Clause) {
+        if clause.toks.is_empty() {
+            return;
+        }
+        if clause.marker == Marker::OnlyIf {
+            self.parse_conditions(&clause.toks);
+            return;
+        }
+        let spans = self.scan(&clause.toks);
+        for run in self.runs(&clause.toks, &spans) {
+            for chunk in self.split_actions(&run) {
+                self.handle_chunk(&chunk, true);
+            }
+        }
+    }
+}
+
+fn title_word(word: &str) -> String {
+    let filtered: String = word
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '\'' || *c == '-')
+        .collect();
+    let mut chars = filtered.chars();
+    match chars.next() {
+        Some(first) => {
+            let mut out = String::new();
+            for upper in first.to_uppercase() {
+                out.push(upper);
+            }
+            out.push_str(chars.as_str());
+            out
+        }
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::ThingId;
+    use std::collections::BTreeMap;
+
+    fn thing(n: u32, path: &str, emitted: &[&str], accepted: &[&str]) -> ThingRecord {
+        ThingRecord {
+            thing_id: ThingId {
+                id: format!("0196a100-0000-7000-8000-{n:012x}"),
+                generation: 1,
+            },
+            primary_path: path.to_owned(),
+            aliases: Vec::new(),
+            schemas_emitted: emitted.iter().map(|s| (*s).to_owned()).collect(),
+            schemas_accepted: accepted.iter().map(|s| (*s).to_owned()).collect(),
+            owner: Some("/adapters/homekit-controller".to_owned()),
+            created_at: "2026-12-01T08:00:00Z".to_owned(),
+            mount_timestamps: BTreeMap::new(),
+        }
+    }
+
+    fn fixtures() -> Vec<ThingRecord> {
+        vec![
+            thing(
+                1,
+                "/home/living/ceiling",
+                &["switch@1", "brightness@1"],
+                &["switch@1", "brightness@1"],
+            ),
+            thing(
+                2,
+                "/home/living/thermostat",
+                &["thermostat@1"],
+                &["thermostat@1"],
+            ),
+            thing(
+                3,
+                "/home/living/ambient",
+                &["temperature@1", "humidity@1"],
+                &["notify.send.request@1"],
+            ),
+            thing(4, "/home/entry/front-lock", &["lock@1"], &["lock@1"]),
+            thing(5, "/home/entry/front-door", &["contact@1"], &[]),
+            thing(
+                6,
+                "/home/kitchen/pendants",
+                &["switch@1", "brightness@1"],
+                &["switch@1", "brightness@1"],
+            ),
+            thing(7, "/home/kitchen/counter", &["switch@1"], &["switch@1"]),
+            thing(8, "/home/garage/main-door", &["cover@1"], &["cover@1"]),
+            thing(
+                9,
+                "/home/studio/desk-lamp",
+                &["switch@1", "brightness@1"],
+                &["switch@1", "brightness@1"],
+            ),
+            thing(10, "/home/studio/motion", &["motion@1"], &[]),
+            thing(11, "/home/energy/grid-power", &["energy@1"], &[]),
+            thing(12, "/home/weather/outdoor", &["weather@1"], &[]),
+        ]
+    }
+
+    #[test]
+    fn rejects_empty_and_over_long_input() {
+        let things = fixtures();
+        for input in ["", "   ", "\t\n "] {
+            let out = parse(input, &things);
+            assert!(out.rejected, "expected rejection for {input:?}");
+            assert!(out.routine == ParsedRoutine::default());
+            assert!(out.clauses.is_empty());
+            assert_eq!(out.unresolved.len(), 1);
+            assert!(out.unresolved[0].ends_with('?'));
+        }
+
+        let long = "x".repeat(MAX_SENTENCE_CHARS + 1);
+        let out = parse(&long, &things);
+        assert!(out.rejected);
+        assert!(out.routine == ParsedRoutine::default());
+        assert!(out.unresolved[0].contains("characters"));
+
+        let exact = format!(
+            "turn on living ceiling{}",
+            " ".repeat(MAX_SENTENCE_CHARS - 22)
+        );
+        assert_eq!(exact.chars().count(), MAX_SENTENCE_CHARS);
+        assert!(!parse(&exact, &things).rejected);
+    }
+
+    #[test]
+    fn parses_motion_trigger_and_dimmable_action_with_level() {
+        let things = fixtures();
+        let out = parse(
+            "When motion is detected in Studio, turn on Desk Lamp to 80%",
+            &things,
+        );
+        assert_eq!(out.unresolved, Vec::<String>::new());
+        assert!(!out.rejected);
+        assert_eq!(
+            out.routine.trigger,
+            Some(ParsedTrigger::Motion {
+                room: "Studio".to_owned()
+            })
+        );
+        assert_eq!(out.routine.actions.len(), 1);
+        let action = &out.routine.actions[0];
+        assert_eq!(action.verb, ParsedVerb::SetLevel);
+        assert_eq!(action.level_pct, Some(80));
+        assert_eq!(
+            action.target_path.as_deref(),
+            Some("/home/studio/desk-lamp")
+        );
+        assert_eq!(action.target_label, "Studio Desk Lamp");
+        assert_eq!(action.message, None);
+        assert_eq!(out.clauses.len(), 2);
+        assert_eq!(out.clauses[0].kind, ClauseKind::When);
+        assert_eq!(out.clauses[0].label, "Motion is detected in Studio Room");
+        assert_eq!(out.clauses[1].kind, ClauseKind::Then);
+        assert_eq!(out.clauses[1].label, "Set Studio Desk Lamp to 80%");
+        assert!(
+            out.clauses[1]
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("dimmable") && d.contains("brightness@1"))
+        );
+    }
+
+    #[test]
+    fn parses_multiple_actions_in_one_sentence_in_source_order() {
+        let things = fixtures();
+        let out = parse(
+            "At sunset, turn on Living Ceiling and lock Front Lock then close Main Door",
+            &things,
+        );
+        assert_eq!(out.unresolved, Vec::<String>::new());
+        assert_eq!(
+            out.routine.trigger,
+            Some(ParsedTrigger::Sunset { offset_min: 0 })
+        );
+        let verbs: Vec<ParsedVerb> = out.routine.actions.iter().map(|a| a.verb).collect();
+        assert_eq!(
+            verbs,
+            vec![ParsedVerb::TurnOn, ParsedVerb::Lock, ParsedVerb::Close]
+        );
+        let labels: Vec<&str> = out
+            .routine
+            .actions
+            .iter()
+            .map(|a| a.target_label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            vec!["Living Ceiling", "Entry Front Lock", "Garage Main Door"]
+        );
+        assert_eq!(out.clauses.len(), 4);
+    }
+
+    #[test]
+    fn parses_time_trigger_hoisted_from_the_end() {
+        let things = fixtures();
+        let out = parse("Turn off Kitchen Pendants at 11pm", &things);
+        assert_eq!(out.unresolved, Vec::<String>::new());
+        assert_eq!(
+            out.routine.trigger,
+            Some(ParsedTrigger::TimeOfDay {
+                hour: 23,
+                minute: 0
+            })
+        );
+        assert_eq!(out.routine.actions.len(), 1);
+        assert_eq!(out.routine.actions[0].verb, ParsedVerb::TurnOff);
+        assert_eq!(out.routine.actions[0].target_label, "Kitchen Pendants");
+        assert_eq!(out.clauses[0].label, "Every day at 11:00 PM");
+    }
+
+    #[test]
+    fn parses_combined_only_if_conditions() {
+        let things = fixtures();
+        let out = parse(
+            "When motion is detected in Studio, only if it's after sunset and only if Front Lock is locked, turn on Desk Lamp to 60%",
+            &things,
+        );
+        assert_eq!(out.unresolved, Vec::<String>::new());
+        assert_eq!(out.routine.conditions.len(), 2);
+        assert_eq!(out.routine.conditions[0], ParsedCondition::AfterSunset);
+        match &out.routine.conditions[1] {
+            ParsedCondition::DeviceState {
+                target,
+                schema,
+                field,
+                value,
+            } => {
+                assert_eq!(target, "/home/entry/front-lock");
+                assert_eq!(schema, "lock@1");
+                assert_eq!(field, "locked");
+                assert_eq!(value, &json!(true));
+            }
+            other => panic!("unexpected condition {other:?}"),
+        }
+        assert_eq!(out.routine.actions.len(), 1);
+        assert_eq!(out.routine.actions[0].level_pct, Some(60));
+        assert_eq!(out.clauses.len(), 4);
+        assert_eq!(out.clauses[1].kind, ClauseKind::OnlyIf);
+        assert_eq!(out.clauses[1].label, "It's after sunset");
+        assert_eq!(out.clauses[2].label, "Entry Front Lock is locked");
+
+        let window = parse(
+            "At sunset, turn on Living Ceiling only between 10pm and 6am",
+            &things,
+        );
+        assert_eq!(window.unresolved, Vec::<String>::new());
+        assert_eq!(
+            window.routine.conditions,
+            vec![ParsedCondition::TimeWindow {
+                from_hour: 22,
+                from_minute: 0,
+                to_hour: 6,
+                to_minute: 0
+            }]
+        );
+        assert_eq!(
+            window.clauses[1].label,
+            "The time is between 10:00 PM and 6:00 AM"
+        );
+    }
+
+    #[test]
+    fn unresolved_device_becomes_a_question_not_a_guess() {
+        let things = fixtures();
+        let out = parse("At sunset, turn on the patio light", &things);
+        assert_eq!(
+            out.routine.trigger,
+            Some(ParsedTrigger::Sunset { offset_min: 0 })
+        );
+        assert!(out.routine.actions.is_empty());
+        assert_eq!(out.unresolved.len(), 1);
+        assert!(out.unresolved[0].contains("patio light"));
+        assert!(out.unresolved[0].contains("no matching thing"));
+        assert!(out.clauses.iter().all(|c| c.kind != ClauseKind::Then));
+    }
+
+    #[test]
+    fn ambiguous_phrase_lists_candidates_and_emits_no_action() {
+        let things = fixtures();
+        let out = parse("At sunset, turn on the lights", &things);
+        assert!(out.routine.actions.is_empty());
+        assert_eq!(out.unresolved.len(), 1);
+        let question = &out.unresolved[0];
+        assert!(question.contains("matched 3 things"));
+        assert!(question.contains("which one"));
+        assert!(question.contains("Living Ceiling"));
+        assert!(question.contains("Kitchen Pendants"));
+        assert!(question.contains("Studio Desk Lamp"));
+    }
+
+    #[test]
+    fn energy_and_weather_namespaces_never_become_rooms_or_motion_sources() {
+        let things = fixtures();
+        assert!(is_namespace_noise("/home/energy/grid-power"));
+        assert!(is_namespace_noise("/home/weather/outdoor"));
+        assert!(is_namespace_noise("/energy/grid-power"));
+        assert!(is_namespace_noise("/weather/outdoor"));
+        assert!(!is_namespace_noise("/home/living/ceiling"));
+
+        for sentence in [
+            "When motion is detected in Energy, turn on Living Ceiling",
+            "When motion is detected in Weather, turn on Living Ceiling",
+            "When Energy is vacant for 5 minutes, turn on Living Ceiling",
+        ] {
+            let out = parse(sentence, &things);
+            assert!(
+                out.routine.trigger.is_none(),
+                "unexpected trigger for {sentence:?}"
+            );
+            assert!(!out.unresolved.is_empty());
+            assert!(
+                out.unresolved[0].to_lowercase().contains("energy")
+                    || out.unresolved[0].to_lowercase().contains("weather")
+            );
+        }
+
+        let out = parse("At sunset, turn on Grid Power", &things);
+        assert!(out.routine.actions.is_empty());
+        assert!(out.unresolved[0].contains("no matching thing"));
+    }
+
+    #[test]
+    fn verb_incompatible_with_accepted_schemas_is_unresolved() {
+        let things = fixtures();
+        let out = parse("At sunset, turn on Front Door", &things);
+        assert!(out.routine.actions.is_empty());
+        assert_eq!(out.unresolved.len(), 1);
+        assert!(out.unresolved[0].contains("cannot be turned on"));
+        assert!(out.unresolved[0].contains("contact@1"));
+
+        let level = parse("At sunset, set Front Lock to 50%", &things);
+        assert!(level.routine.actions.is_empty());
+        assert!(level.unresolved[0].contains("cannot be set to a level"));
+    }
+
+    #[test]
+    fn parses_sunset_offset_both_directions() {
+        let things = fixtures();
+        let after = parse("Turn on Living Ceiling 15 minutes after sunset", &things);
+        assert_eq!(after.unresolved, Vec::<String>::new());
+        assert_eq!(
+            after.routine.trigger,
+            Some(ParsedTrigger::Sunset { offset_min: 15 })
+        );
+        assert_eq!(after.clauses[0].label, "15 minutes after sunset");
+        assert_eq!(after.routine.actions.len(), 1);
+
+        let before = parse("Turn on Living Ceiling 10 minutes before sunset", &things);
+        assert_eq!(before.unresolved, Vec::<String>::new());
+        assert_eq!(
+            before.routine.trigger,
+            Some(ParsedTrigger::Sunset { offset_min: -10 })
+        );
+        assert_eq!(before.clauses[0].label, "10 minutes before sunset");
+
+        let half = parse("Turn on Living Ceiling half an hour after sunset", &things);
+        assert_eq!(
+            half.routine.trigger,
+            Some(ParsedTrigger::Sunset { offset_min: 30 })
+        );
+    }
+
+    #[test]
+    fn notify_body_keeps_quoted_text_with_and_inside() {
+        let things = fixtures();
+        let out = parse(
+            "At sunset, notify \"Front door was left unlocked and the alarm is off\"",
+            &things,
+        );
+        assert_eq!(out.unresolved, Vec::<String>::new());
+        assert_eq!(out.routine.actions.len(), 1);
+        let action = &out.routine.actions[0];
+        assert_eq!(action.verb, ParsedVerb::Notify);
+        assert_eq!(
+            action.message.as_deref(),
+            Some("Front door was left unlocked and the alarm is off")
+        );
+        assert_eq!(action.target_path.as_deref(), Some("/home/living/ambient"));
+        assert_eq!(
+            out.clauses[1].label,
+            "Notify \"Front door was left unlocked and the alarm is off\""
+        );
+
+        let that = parse("At 9am, notify me that \"Dinner is ready\"", &things);
+        assert_eq!(that.unresolved, Vec::<String>::new());
+        assert_eq!(that.routine.actions.len(), 1);
+        assert_eq!(
+            that.routine.actions[0].message.as_deref(),
+            Some("Dinner is ready")
+        );
+        assert_eq!(
+            that.routine.trigger,
+            Some(ParsedTrigger::TimeOfDay { hour: 9, minute: 0 })
+        );
+    }
+
+    #[test]
+    fn parse_is_deterministic_for_repeated_calls() {
+        let things = fixtures();
+        let sentence = "When motion is detected in Studio, only if it's after sunset, turn on Desk Lamp to 80% and lock Front Lock";
+        let first = parse(sentence, &things);
+        for _ in 0..5 {
+            assert_eq!(parse(sentence, &things), first);
+        }
+    }
+
+    #[test]
+    fn never_panics_on_hostile_input() {
+        let things = fixtures();
+        let long_token = "x".repeat(10_000);
+        let hostile = [
+            "\u{1f305} turn on the lights \u{1f305}".to_owned(),
+            "turn on \u{0}\u{1}\u{7} Living Ceiling".to_owned(),
+            long_token,
+            "!!!???...".to_owned(),
+            "TURn ON the KITCHEN lights".to_owned(),
+            "\u{645}\u{631}\u{62d}\u{628}\u{627} \u{634}\u{63a}\u{644} \u{627}\u{644}\u{623}\u{636}\u{648}\u{627}\u{621}".to_owned(),
+            "turn on \"unterminated".to_owned(),
+            "   \t\n  ".to_owned(),
+            "at 99:99 turn on Living Ceiling".to_owned(),
+            "notify \"\"".to_owned(),
+            "set Living Ceiling to %".to_owned(),
+            "only if the the the is is is".to_owned(),
+            "when motion is detected in".to_owned(),
+            "at".to_owned(),
+            ",".to_owned(),
+            "and and and".to_owned(),
+            "lock".to_owned(),
+            "to 100%".to_owned(),
+        ];
+        for input in hostile {
+            let out = parse(&input, &things);
+            assert!(out.clauses.len() <= MAX_PARSED_ACTIONS + MAX_PARSED_CONDITIONS + 1);
+            for question in &out.unresolved {
+                assert!(question.chars().count() <= MAX_PHRASE_CHARS);
+            }
+        }
+        assert!(parse("   \t\n  ", &things).rejected);
+        assert!(parse(&"x".repeat(10_000), &things).rejected);
+    }
+
+    #[test]
+    fn describe_helpers_match_the_clauses_parse_emits() {
+        let things = fixtures();
+        let out = parse(
+            "When motion is detected in Studio, only if it's after sunset, turn on Desk Lamp to 80% and lock Front Lock",
+            &things,
+        );
+        assert_eq!(out.unresolved, Vec::<String>::new());
+        assert_eq!(out.clauses.len(), 4);
+        assert_eq!(
+            out.clauses[0].label,
+            describe_trigger(out.routine.trigger.as_ref().expect("trigger"))
+        );
+        assert_eq!(
+            out.clauses[1].label,
+            describe_condition(&out.routine.conditions[0], &things)
+        );
+        assert_eq!(
+            out.clauses[2].label,
+            describe_action(&out.routine.actions[0])
+        );
+        assert_eq!(
+            out.clauses[3].label,
+            describe_action(&out.routine.actions[1])
+        );
+
+        assert_eq!(
+            describe_trigger(&ParsedTrigger::Sunset { offset_min: 0 }),
+            "At sunset"
+        );
+        assert_eq!(
+            describe_trigger(&ParsedTrigger::Sunset { offset_min: 15 }),
+            "15 minutes after sunset"
+        );
+        assert_eq!(
+            describe_trigger(&ParsedTrigger::Sunset { offset_min: -10 }),
+            "10 minutes before sunset"
+        );
+        assert_eq!(
+            describe_trigger(&ParsedTrigger::TimeOfDay {
+                hour: 22,
+                minute: 0
+            }),
+            "Every day at 10:00 PM"
+        );
+        assert_eq!(
+            describe_trigger(&ParsedTrigger::Motion {
+                room: "Living".to_owned()
+            }),
+            "Motion is detected in Living Room"
+        );
+        assert_eq!(
+            describe_trigger(&ParsedTrigger::VacantFor {
+                room: "Garage".to_owned(),
+                minutes: 5
+            }),
+            "Garage is vacant for 5 minutes"
+        );
+
+        assert_eq!(
+            describe_condition(&ParsedCondition::AfterSunset, &things),
+            "It's after sunset"
+        );
+        assert_eq!(
+            describe_condition(&ParsedCondition::Daytime, &things),
+            "It's daytime"
+        );
+        assert_eq!(
+            describe_condition(
+                &ParsedCondition::TimeWindow {
+                    from_hour: 22,
+                    from_minute: 0,
+                    to_hour: 6,
+                    to_minute: 0
+                },
+                &things
+            ),
+            "The time is between 10:00 PM and 6:00 AM"
+        );
+        assert_eq!(
+            describe_condition(
+                &ParsedCondition::DeviceState {
+                    target: "/home/entry/front-lock".to_owned(),
+                    schema: "lock@1".to_owned(),
+                    field: "locked".to_owned(),
+                    value: json!(true),
+                },
+                &things
+            ),
+            "Entry Front Lock is locked"
+        );
+        assert_eq!(
+            describe_condition(
+                &ParsedCondition::DeviceState {
+                    target: "/home/living/ceiling".to_owned(),
+                    schema: "brightness@1".to_owned(),
+                    field: "level".to_owned(),
+                    value: json!({ "op": "gt", "threshold": 50 }),
+                },
+                &things
+            ),
+            "Living Ceiling is above 50%"
+        );
+
+        let mk = |verb: ParsedVerb, label: &str, level: Option<u8>, message: Option<&str>| {
+            ParsedAction {
+                verb,
+                target_path: Some("/home/living/ceiling".to_owned()),
+                target_label: label.to_owned(),
+                level_pct: level,
+                message: message.map(str::to_owned),
+            }
+        };
+        assert_eq!(
+            describe_action(&mk(ParsedVerb::TurnOn, "Living Ceiling", None, None)),
+            "Turn on Living Ceiling"
+        );
+        assert_eq!(
+            describe_action(&mk(ParsedVerb::TurnOff, "Kitchen Pendants", None, None)),
+            "Turn off Kitchen Pendants"
+        );
+        assert_eq!(
+            describe_action(&mk(ParsedVerb::SetLevel, "Living Ceiling", Some(80), None)),
+            "Set Living Ceiling to 80%"
+        );
+        assert_eq!(
+            describe_action(&mk(ParsedVerb::Lock, "Front Lock", None, None)),
+            "Lock Front Lock"
+        );
+        assert_eq!(
+            describe_action(&mk(ParsedVerb::Unlock, "Front Lock", None, None)),
+            "Unlock Front Lock"
+        );
+        assert_eq!(
+            describe_action(&mk(ParsedVerb::Open, "Main Door", None, None)),
+            "Open Main Door"
+        );
+        assert_eq!(
+            describe_action(&mk(ParsedVerb::Close, "Main Door", None, None)),
+            "Close Main Door"
+        );
+        assert_eq!(
+            describe_action(&mk(
+                ParsedVerb::Notify,
+                "Living Ambient",
+                None,
+                Some("Front door was left unlocked")
+            )),
+            "Notify \"Front door was left unlocked\""
+        );
+        assert_eq!(
+            describe_action(&mk(
+                ParsedVerb::Notify,
+                "",
+                None,
+                Some("Front door was left unlocked")
+            )),
+            "Send a notification"
+        );
+    }
+
+    #[test]
+    fn action_and_condition_caps_are_enforced() {
+        let things = fixtures();
+        let mut sentence = String::from("At sunset");
+        for _ in 0..10 {
+            sentence.push_str(", turn on Living Ceiling");
+        }
+        let out = parse(&sentence, &things);
+        assert_eq!(out.routine.actions.len(), MAX_PARSED_ACTIONS);
+        assert!(
+            out.unresolved
+                .iter()
+                .any(|q| q.contains("only keep 8 actions"))
+        );
+
+        let mut sentence = String::from("At sunset, turn on Living Ceiling");
+        for state in [
+            "Front Lock is locked",
+            "Living Ceiling is on",
+            "Kitchen Counter is off",
+            "Studio Desk Lamp is on",
+            "Front Lock is unlocked",
+            "Main Door is closed",
+        ] {
+            sentence.push_str(" only if ");
+            sentence.push_str(state);
+        }
+        let out = parse(&sentence, &things);
+        assert_eq!(out.routine.conditions.len(), MAX_PARSED_CONDITIONS);
+        assert!(
+            out.unresolved
+                .iter()
+                .any(|q| q.contains("only combine 4 conditions"))
+        );
+        assert_eq!(out.routine.actions.len(), 1);
+    }
+
+    #[test]
+    fn parses_vacancy_triggers() {
+        let things = fixtures();
+        let out = parse(
+            "When Garage is vacant for 5 minutes, turn off Kitchen Pendants",
+            &things,
+        );
+        assert_eq!(out.unresolved, Vec::<String>::new());
+        assert_eq!(
+            out.routine.trigger,
+            Some(ParsedTrigger::VacantFor {
+                room: "Garage".to_owned(),
+                minutes: 5
+            })
+        );
+        assert_eq!(out.clauses[0].label, "Garage is vacant for 5 minutes");
+
+        let home = parse(
+            "When nobody is home for 10 minutes, turn off Kitchen Pendants",
+            &things,
+        );
+        assert_eq!(home.unresolved, Vec::<String>::new());
+        assert_eq!(
+            home.routine.trigger,
+            Some(ParsedTrigger::VacantFor {
+                room: "Home".to_owned(),
+                minutes: 10
+            })
+        );
+
+        let no_duration = parse("When Garage is vacant, turn off Kitchen Pendants", &things);
+        assert!(no_duration.routine.trigger.is_none());
+        assert!(
+            no_duration
+                .unresolved
+                .iter()
+                .any(|q| q.contains("how many minutes"))
+        );
+    }
+
+    #[test]
+    fn unsupported_time_phrases_become_questions() {
+        let things = fixtures();
+        let sunrise = parse("Turn on Living Ceiling at sunrise", &things);
+        assert!(sunrise.routine.trigger.is_none());
+        assert!(sunrise.unresolved[0].contains("sunrise"));
+
+        let ambiguous = parse("Turn on Living Ceiling at 7", &things);
+        assert!(ambiguous.routine.trigger.is_none());
+        assert!(ambiguous.unresolved[0].contains("7:00 AM"));
+        assert!(ambiguous.unresolved[0].contains("7:00 PM"));
+
+        let invalid = parse("Turn on Living Ceiling at 25:00", &things);
+        assert!(invalid.routine.trigger.is_none());
+        assert!(invalid.unresolved[0].contains("What time"));
+
+        let night = parse("Lock Front Lock at night", &things);
+        assert!(night.routine.trigger.is_none());
+        assert!(night.unresolved.iter().any(|q| q.contains("at night")));
+    }
+
+    #[test]
+    fn levels_outside_the_range_are_questions() {
+        let things = fixtures();
+        let high = parse("At sunset, set Living Ceiling to 150%", &things);
+        assert!(high.routine.actions.is_empty());
+        assert!(high.unresolved[0].contains("150%"));
+
+        let zero = parse("At sunset, dim Living Ceiling to 0%", &things);
+        assert!(zero.routine.actions.is_empty());
+        assert!(zero.unresolved[0].contains("0%"));
+
+        let bare = parse("At sunset, set Living Ceiling to 50", &things);
+        assert!(bare.routine.actions.is_empty());
+        assert!(bare.unresolved[0].contains("no % sign"));
+
+        let ok = parse("At sunset, dim Living Ceiling to 35%", &things);
+        assert_eq!(ok.unresolved, Vec::<String>::new());
+        assert_eq!(ok.routine.actions[0].verb, ParsedVerb::SetLevel);
+        assert_eq!(ok.routine.actions[0].level_pct, Some(35));
+    }
+
+    #[test]
+    fn second_trigger_is_reported_never_merged() {
+        let things = fixtures();
+        let out = parse(
+            "When motion is detected in Studio, turn on Desk Lamp at 11pm",
+            &things,
+        );
+        assert_eq!(
+            out.routine.trigger,
+            Some(ParsedTrigger::Motion {
+                room: "Studio".to_owned()
+            })
+        );
+        assert_eq!(out.routine.actions.len(), 1);
+        assert!(
+            out.unresolved
+                .iter()
+                .any(|q| q.contains("only have one trigger"))
+        );
+    }
+
+    #[test]
+    fn name_hint_is_title_case_only_when_nothing_is_unresolved() {
+        let things = fixtures();
+        let clean = parse("Turn on Living Ceiling at sunset", &things);
+        assert_eq!(clean.unresolved, Vec::<String>::new());
+        assert_eq!(
+            clean.routine.name_hint.as_deref(),
+            Some("Turn On Living Ceiling At Sunset")
+        );
+
+        let unclear = parse("At sunset, turn on the lights", &things);
+        assert_eq!(unclear.routine.name_hint, None);
+
+        let no_action = parse("At sunset", &things);
+        assert_eq!(no_action.routine.name_hint, None);
+    }
+
+    #[test]
+    fn device_state_conditions_resolve_real_things() {
+        let things = fixtures();
+        let out = parse(
+            "At sunset, turn on Living Ceiling only if Front Lock is locked and only if Living Ceiling is above 50%",
+            &things,
+        );
+        assert_eq!(out.unresolved, Vec::<String>::new());
+        assert_eq!(out.routine.conditions.len(), 2);
+        match &out.routine.conditions[1] {
+            ParsedCondition::DeviceState {
+                target,
+                schema,
+                field,
+                value,
+            } => {
+                assert_eq!(target, "/home/living/ceiling");
+                assert_eq!(schema, "brightness@1");
+                assert_eq!(field, "level");
+                assert_eq!(value, &json!({ "op": "gt", "threshold": 50 }));
+            }
+            other => panic!("unexpected condition {other:?}"),
+        }
+        assert_eq!(out.clauses[2].label, "Living Ceiling is above 50%");
+
+        let unknown = parse(
+            "At sunset, turn on Living Ceiling only if Patio Light is on",
+            &things,
+        );
+        assert!(unknown.routine.conditions.is_empty());
+        assert!(
+            unknown
+                .unresolved
+                .iter()
+                .any(|q| q.contains("no matching thing"))
+        );
+    }
+}

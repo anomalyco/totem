@@ -22,7 +22,7 @@ use crate::view::{
 
 pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
     let pending = s.filtered_approvals();
-    let active_room = s.selected_room.as_deref().map(human_room_name);
+    let active_room = s.selected_room.clone();
 
     let trailing = row()
         .key("requests-hdr-controls")
@@ -336,7 +336,6 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
     let mut card = col()
         .key(format!("request-card-{id}"))
         .w_full()
-        .max_w(760.0)
         .fill(k.c.layer_01)
         .radius(14.0)
         .border(1.0, k.c.border_base)
@@ -378,7 +377,6 @@ fn tech_line(k: &Kit, label: &str, value: &str) -> El {
 fn resolved_section(k: &Kit, resolved: &[ResolvedApproval]) -> El {
     let mut list = col()
         .w_full()
-        .max_w(760.0)
         .fill(k.c.layer_01)
         .radius(14.0)
         .border(1.0, k.c.border_muted);

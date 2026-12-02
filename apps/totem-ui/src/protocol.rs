@@ -39,6 +39,10 @@ pub const SCENE_CAPTURE_RESPONSE_SCHEMA: &str = "scene.capture.response@1";
 pub const SCENE_ACTIVATE_REQUEST_SCHEMA: &str = "scene.activate.request@1";
 /// Response schema reporting how many scene entries were confirmed, rejected or unresolved.
 pub const SCENE_ACTIVATE_RESPONSE_SCHEMA: &str = "scene.activate.response@1";
+/// Request schema removing one captured scene by id.
+pub const SCENE_REMOVE_REQUEST_SCHEMA: &str = "scene.remove.request@1";
+/// Response schema confirming a scene removal.
+pub const SCENE_REMOVE_RESPONSE_SCHEMA: &str = "scene.remove.response@1";
 
 /// Maximum number of recent events replayed into a dry-run simulation.
 pub const MAX_DRY_RUN_EVENTS: usize = 32;
@@ -709,6 +713,33 @@ pub fn summarize_payload(schema: &str, payload: &Value) -> String {
         }
         "grant.approved@1" => "Approved".to_owned(),
         "grant.denied@1" => "Denied".to_owned(),
+        "power@1" => match payload.get("watts").and_then(Value::as_f64) {
+            Some(watts) => format!("{watts:.0} W"),
+            None => human_fallback_value(payload),
+        },
+        "energy@1" => match payload.get("kwh").and_then(Value::as_f64) {
+            Some(kwh) => format!("{kwh:.1} kWh"),
+            None => human_fallback_value(payload),
+        },
+        "weather@1" => {
+            let mut parts = Vec::new();
+            if let Some(c) = payload.get("temperature_c").and_then(Value::as_f64) {
+                parts.push(format!("{c:.1}°"));
+            }
+            if let Some(condition) = payload.get("condition").and_then(Value::as_str)
+                && !condition.trim().is_empty()
+            {
+                parts.push(title_case_word(condition.trim()));
+            }
+            if let Some(h) = payload.get("humidity_pct").and_then(Value::as_f64) {
+                parts.push(format!("{h:.0}%"));
+            }
+            if parts.is_empty() {
+                human_fallback_value(payload)
+            } else {
+                parts.join(" · ")
+            }
+        }
         "state@1" => human_fallback_value(payload),
         _ => human_fallback_value(payload),
     }

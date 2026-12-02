@@ -11,10 +11,11 @@ use serde_json::Value;
 
 use crate::protocol::{ThingRecord, summarize_payload, title_case_word};
 use crate::state::{
-    HomeLayout, Msg, PendingApproval, Section, State, dispatch, human_room_name, human_thing_name,
+    HomeLayout, Msg, PendingApproval, Section, State, dispatch, human_thing_name,
 };
 use crate::view::controls::{
-    cover_position_pill, dimmer_pill, pill_action_button, thermostat_pill,
+    cover_position_pill, dimmer_pill, pill_action_button, pill_action_button_compact,
+    thermostat_pill,
 };
 use crate::view::{
     GUTTER, error_banner, signal_danger, signal_warn, ty_device_title, ty_mono_strong,
@@ -27,7 +28,8 @@ const CONTROL_SLOT_LIST: f32 = 224.0;
 pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
     let groups = s.grouped_things();
     let pending = s.filtered_approvals();
-    let active_room = s.selected_room.as_deref().map(human_room_name);
+    // `selected_room` already holds a human room label, so merged rooms title correctly.
+    let active_room = s.selected_room.clone();
     let use_grid =
         s.home_layout == HomeLayout::Grid && s.selected_room.is_none() && groups.len() > 1;
 
@@ -310,7 +312,9 @@ fn room_section(
     items: &[&ThingRecord],
     control_slot_w: f32,
 ) -> El {
-    let room_name = human_room_name(prefix);
+    // `grouped_things` keys groups by human room name, so rooms merged across adapters
+    // render one heading.
+    let room_name = prefix.to_owned();
     let mut card = col()
         .key(format!("room-card-{prefix}"))
         .w_full()
@@ -353,48 +357,80 @@ fn device_row(
     let path = &thing.primary_path;
     let name = human_thing_name(path);
     let subtitle = human_state_subtitle(s, thing);
+    let energy = energy_weather_readout(s, thing);
+    // A read-only Thing already shows its live power / energy / weather reading in the control
+    // slot, so never print the same string twice; next to a real control the reading is appended.
+    let subtitle = match (subtitle, energy) {
+        (Some(base), Some(extra)) if base == extra => None,
+        (Some(base), Some(extra)) => Some(format!("{base} · {extra}")),
+        (Some(base), None) => Some(base),
+        (None, Some(extra)) => Some(extra),
+        (None, None) => None,
+    };
     let control = project_consumer_control(s, k, dark, thing, &name, control_slot_w);
+    // An armed lock change renders as a full-width strip beneath the row rather than inside the
+    // fixed control slot: the slot is narrower than the two actions, and clipping a safety
+    // confirmation is never acceptable.
+    let confirm = s
+        .lock_confirm
+        .as_ref()
+        .filter(|confirm| confirm.path.as_str() == path.as_str())
+        .map(|confirm| lock_confirm_strip(k, dark, path, &name, confirm.target_locked))
+        .or_else(|| {
+            s.cover_confirm
+                .as_ref()
+                .filter(|confirm| confirm.path.as_str() == path.as_str())
+                .map(|confirm| {
+                    cover_confirm_strip(k, dark, path, &name, confirm.target_position)
+                })
+        });
 
-    row()
+    col()
         .key(format!("device-row-{path}"))
         .w_full()
-        .min_h(58.0)
-        .px(16.0)
-        .py(11.0)
-        .center_y()
-        .justify_between()
-        .gap(14.0)
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    text(&name)
-                        .font(ty_device_title())
-                        .color(k.c.text_base)
-                        .truncate()
-                        .shrink(),
-                )
-                .children(subtitle.map(|sub| {
-                    text(sub)
-                        .font(k.ty.text_xsmall)
-                        .color(k.c.text_muted)
-                        .truncate()
-                        .shrink()
-                })),
-        )
-        // Strict uniform control slot so every slider, stepper, button, toggle, and readout shares one spine.
         .child(
             row()
-                .w(control_slot_w)
-                .max_w(control_slot_w)
-                .min_w(0.0)
-                .clip_rounded(0.0)
+                .key(format!("device-row-main-{path}"))
+                .w_full()
+                .min_h(58.0)
+                .px(16.0)
+                .py(11.0)
                 .center_y()
-                .justify_end()
-                .child(control),
+                .justify_between()
+                .gap(14.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(&name)
+                                .font(ty_device_title())
+                                .color(k.c.text_base)
+                                .truncate()
+                                .shrink(),
+                        )
+                        .children(subtitle.map(|sub| {
+                            text(sub)
+                                .font(k.ty.text_xsmall)
+                                .color(k.c.text_muted)
+                                .truncate()
+                                .shrink()
+                        })),
+                )
+                // Strict uniform control slot so every slider, stepper, button, toggle, and readout shares one spine.
+                .child(
+                    row()
+                        .w(control_slot_w)
+                        .max_w(control_slot_w)
+                        .min_w(0.0)
+                        .clip_rounded(0.0)
+                        .center_y()
+                        .justify_end()
+                        .child(control),
+                ),
         )
+        .children(confirm)
 }
 
 /// Matches a Thing accepting either the canonical schema (`"switch@1"`) or its explicit
@@ -418,10 +454,12 @@ pub(super) fn human_state_subtitle(s: &State, thing: &ThingRecord) -> Option<Str
             .and_then(|v| v.get("on"))
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let lvl = s
+        let stored = s
             .latest_value(path, "brightness@1")
             .and_then(|v| v.get("level"))
             .and_then(Value::as_f64);
+        // An in-flight compare-and-set wins, so this line never disagrees with the slider thumb.
+        let lvl = s.effective_dimmer_level(path).map(f64::from).or(stored);
         return match (on, lvl) {
             (false, _) => Some("Off".to_owned()),
             (true, Some(l)) if (crate::state::normalize_brightness_unit(l) * 100.0).round() as u32 == 0 => {
@@ -460,7 +498,13 @@ pub(super) fn human_state_subtitle(s: &State, thing: &ThingRecord) -> Option<Str
     }
     if accepts_schema(thing, "cover") || accepts_schema(thing, "blind") {
         let (state, base_pos) = cover_state_and_position(s, path);
-        let pos = s.cover_drag.get(path).map(|p| f64::from(*p)).or(base_pos);
+        // An in-flight compare-and-set wins, then a live drag, then the stored position, so this
+        // line never disagrees with the slider thumb.
+        let pos = s
+            .effective_cover_position(path)
+            .map(f64::from)
+            .or_else(|| s.cover_drag.get(path).map(|p| f64::from(*p)))
+            .or(base_pos);
         return match (state, pos) {
             (_, Some(p)) if (p * 100.0).round() as u32 == 0 => Some("Closed · 0%".to_owned()),
             (_, Some(p)) => Some(format!("Open · {:.0}%", (p.clamp(0.0, 1.0) * 100.0).round())),
@@ -501,7 +545,70 @@ pub(super) fn human_state_subtitle(s: &State, thing: &ThingRecord) -> Option<Str
             (None, None) => Some("Standby".to_owned()),
         };
     }
-    None
+    // Live energy and weather readings instead of a blank line under the title.
+    energy_weather_readout(s, thing)
+}
+
+/// Live `power@1`, `energy@1` and `weather@1` readings as plain-text parts, power first.
+///
+/// Any field the Thing does not emit (or has not reported yet) is left out entirely.
+fn energy_weather_parts(s: &State, thing: &ThingRecord) -> Vec<String> {
+    let path = &thing.primary_path;
+    let emits = |sc: &str| thing.schemas_emitted.iter().any(|x| x == sc);
+    let mut parts: Vec<String> = Vec::new();
+
+    if emits("power@1")
+        && let Some(watts) = s
+            .latest_value(path, "power@1")
+            .and_then(|v| v.get("watts"))
+            .and_then(Value::as_f64)
+    {
+        parts.push(format!("{watts:.0} W"));
+    }
+    if emits("energy@1")
+        && let Some(kwh) = s
+            .latest_value(path, "energy@1")
+            .and_then(|v| v.get("kwh"))
+            .and_then(Value::as_f64)
+    {
+        parts.push(format!("{kwh:.1} kWh"));
+    }
+    if emits("weather@1")
+        && let Some(val) = s.latest_value(path, "weather@1")
+    {
+        if let Some(c) = val.get("temperature_c").and_then(Value::as_f64) {
+            parts.push(format!("{c:.1}°"));
+        }
+        if let Some(condition) = val
+            .get("condition")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|condition| !condition.is_empty())
+        {
+            parts.push(title_case_word(condition));
+        }
+        if let Some(h) = val.get("humidity_pct").and_then(Value::as_f64) {
+            parts.push(format!("{h:.0}%"));
+        }
+    }
+
+    parts
+}
+
+/// The energy and weather line for a Thing, or `None` when it emits neither.
+fn energy_weather_readout(s: &State, thing: &ThingRecord) -> Option<String> {
+    let parts = energy_weather_parts(s, thing);
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// `true` when this Thing's `weather@1` reading already carries `field`, so a separate
+/// `temperature@1` / `humidity@1` number is never printed twice.
+fn weather_supplies(s: &State, thing: &ThingRecord, field: &str) -> bool {
+    thing.schemas_emitted.iter().any(|x| x == "weather@1")
+        && s.latest_value(&thing.primary_path, "weather@1")
+            .and_then(|v| v.get(field))
+            .and_then(Value::as_f64)
+            .is_some()
 }
 
 /// Projects ONE tactile, modern control per Thing from its Schemas.
@@ -529,7 +636,15 @@ fn project_consumer_control(
             .and_then(Value::as_f64)
             .map(crate::state::normalize_brightness_unit)
             .unwrap_or(0.0) as f32;
-        let effective = if on { raw_level } else { 0.0 };
+        // An in-flight compare-and-set always wins, so the thumb never snaps back mid-drag or
+        // while the server is still settling a committed change. An off light still renders 0%:
+        // turning off leaves the last `brightness@1` hold in place, and that remembered level
+        // must not light the thumb back up.
+        let effective = if on {
+            s.effective_dimmer_level(path).unwrap_or(raw_level)
+        } else {
+            0.0
+        };
         return dimmer_pill(k, dark, path, name, effective, slot_w);
     }
 
@@ -560,7 +675,8 @@ fn project_consumer_control(
             .key(format!("switch-{path}"));
     }
 
-    // 3. Lock: clean tactile Unlock / Lock pill button.
+    // 3. Lock: a deliberate two-step. The first press only arms an inline confirm strip; nothing
+    //    is sent until the person confirms.
     if accepts_schema(thing, "lock") {
         let locked = s
             .latest_value(path, "lock@1")
@@ -580,7 +696,7 @@ fn project_consumer_control(
             move |s, tx| {
                 dispatch(
                     s,
-                    Msg::RequestLock {
+                    Msg::ArmLockConfirm {
                         path: path_lock.clone(),
                         locked: !locked,
                     },
@@ -597,7 +713,11 @@ fn project_consumer_control(
             Some("open" | "opening") => 1.0,
             _ => 0.0,
         });
-        let pos = s.cover_drag.get(path).copied().unwrap_or(base_pos);
+        // An in-flight compare-and-set wins, then a live drag, then the stored position.
+        let pos = s
+            .effective_cover_position(path)
+            .or_else(|| s.cover_drag.get(path).copied())
+            .unwrap_or(base_pos);
         return cover_position_pill(k, dark, path, name, pos, slot_w);
     }
 
@@ -611,8 +731,9 @@ fn project_consumer_control(
     }
 
     // 6. Read-only sensors: crisp tabular readout.
-    let mut parts: Vec<String> = Vec::new();
-    if emits("temperature@1")
+    let mut parts: Vec<String> = energy_weather_parts(s, thing);
+    if !weather_supplies(s, thing, "temperature_c")
+        && emits("temperature@1")
         && let Some(c) = s
             .latest_value(path, "temperature@1")
             .and_then(|v| v.get("celsius"))
@@ -620,7 +741,8 @@ fn project_consumer_control(
     {
         parts.push(format!("{c:.1}°"));
     }
-    if emits("humidity@1")
+    if !weather_supplies(s, thing, "humidity_pct")
+        && emits("humidity@1")
         && let Some(p) = s
             .latest_value(path, "humidity@1")
             .and_then(|v| v.get("percent"))
@@ -668,6 +790,160 @@ fn project_consumer_control(
         .min_w(0.0)
         .shrink()
         .truncate()
+}
+
+/// HomeKit-style second step for a lock change: says what will happen, then asks for one
+/// deliberate confirm. Renders full width beneath the device row while this Thing's change is
+/// armed, so neither action is ever clipped by the fixed control slot.
+fn lock_confirm_strip(k: &Kit, dark: bool, path: &str, name: &str, target_locked: bool) -> El {
+    let question = if target_locked {
+        format!("Lock {name}?")
+    } else {
+        format!("Unlock {name}?")
+    };
+    let confirm_label = if target_locked {
+        "Confirm Lock"
+    } else {
+        "Confirm Unlock"
+    };
+    let confirm_path = path.to_owned();
+    let confirm_locked = target_locked;
+
+    col()
+        .key(format!("lock-confirm-{path}"))
+        .role("group")
+        .label(question.clone())
+        .w_full()
+        .px(16.0)
+        .pb(12.0)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(12.0)
+                .child(
+                    text(question)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .shrink(),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .flex_wrap()
+                .child(pill_action_button_compact(
+                    k,
+                    dark,
+                    format!("lock-confirm-cancel-{path}"),
+                    "Cancel",
+                    None,
+                    false,
+                    false,
+                    |s: &mut State, tx| dispatch(s, Msg::CancelLockConfirm, tx),
+                ))
+                .child(pill_action_button_compact(
+                    k,
+                    dark,
+                    format!("lock-confirm-yes-{path}"),
+                    confirm_label,
+                    Some(&icons::CHEVRON_RIGHT),
+                    true,
+                    false,
+                    move |s: &mut State, tx| {
+                        dispatch(
+                            s,
+                            Msg::ConfirmLock {
+                                path: confirm_path.clone(),
+                                locked: confirm_locked,
+                            },
+                            tx,
+                        )
+                    },
+                )),
+        )
+}
+
+/// HomeKit-style second step for a cover move.
+///
+/// `cover@1` is `SafetyClass::Critical`, so a garage door gets the same deliberate confirm a
+/// lock does rather than opening on one stray click.
+fn cover_confirm_strip(k: &Kit, dark: bool, path: &str, name: &str, position: f32) -> El {
+    let pct = (position.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let question = if pct == 0 {
+        format!("Close {name}?")
+    } else if pct >= 100 {
+        format!("Open {name}?")
+    } else {
+        format!("Move {name} to {pct}%?")
+    };
+    let confirm_path = path.to_owned();
+
+    col()
+        .key(format!("cover-confirm-{path}"))
+        .role("group")
+        .label(question.clone())
+        .w_full()
+        .px(16.0)
+        .pb(12.0)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(12.0)
+                .child(
+                    text(question)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .shrink(),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .flex_wrap()
+                .child(pill_action_button_compact(
+                    k,
+                    dark,
+                    format!("cover-confirm-cancel-{path}"),
+                    "Cancel",
+                    None,
+                    false,
+                    false,
+                    |s: &mut State, tx| dispatch(s, Msg::CancelCoverConfirm, tx),
+                ))
+                .child(pill_action_button_compact(
+                    k,
+                    dark,
+                    format!("cover-confirm-yes-{path}"),
+                    "Confirm move",
+                    Some(&icons::CHEVRON_RIGHT),
+                    true,
+                    false,
+                    move |s: &mut State, tx| {
+                        dispatch(
+                            s,
+                            Msg::ConfirmCover {
+                                path: confirm_path.clone(),
+                                position,
+                            },
+                            tx,
+                        )
+                    },
+                )),
+        )
 }
 
 /// Resolves `(state, position)` for a `cover@1` Thing, falling back gracefully to `state@1`

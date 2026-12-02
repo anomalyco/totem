@@ -29,7 +29,6 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
     let mut pane = col()
         .key("dryrun-pane")
         .w_full()
-        .max_w(860.0)
         .gap(16.0)
         .child(intro(k))
         .child(picker(s, k, dark))

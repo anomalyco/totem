@@ -8,16 +8,20 @@ use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant
 use rune_theme_opencode::icons;
 
 use crate::protocol::{
-    Event, EventKind, format_wrapped_json, human_time_12h, human_time_12h_secs, short_id,
+    Event, EventKind, format_wrapped_json, human_schema_label, human_time_12h, human_time_12h_secs,
 };
 use crate::state::{
     EventFilter, Msg, State, dispatch, human_actor_name, human_event_context, human_event_headline,
     human_room_name, human_thing_name, parent_prefix,
 };
 use crate::view::{
-    GUTTER, HEADER_HEIGHT, INSPECTOR_WIDTH, error_banner, signal_danger, signal_warn,
+    GUTTER, HEADER_HEIGHT, INSPECTOR_WIDTH, TITLEBAR_INSET, error_banner, signal_danger,
+    signal_warn,
     ty_device_title, ty_mono, ty_mono_sm, ty_overline, ty_section_title, workspace_header,
 };
+
+/// Fixed label column shared by every row of the technical details block.
+const TECH_LABEL_WIDTH: f32 = 96.0;
 
 pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
     let filtered = s.filtered_events();
@@ -25,7 +29,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         .selected_event_id
         .as_deref()
         .and_then(|id| s.find_event(id));
-    let active_room = s.selected_room.as_deref().map(human_room_name);
+    let active_room = s.selected_room.clone();
 
     let filter_pills = EventFilter::ALL.into_iter().fold(
         row()
@@ -369,7 +373,8 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
     let hdr = row()
         .key("why-hdr")
         .w_full()
-        .h(HEADER_HEIGHT)
+        .h(HEADER_HEIGHT + TITLEBAR_INSET)
+        .pt(TITLEBAR_INSET)
         .px(18.0)
         .center_y()
         .justify_between()
@@ -647,6 +652,15 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
             serde_json::to_string_pretty(&ev.payload).unwrap_or_else(|_| ev.payload.to_string());
         let wrapped_payload = format_wrapped_json(&ev.payload, 42);
         let copy_payload = raw_payload;
+        // The whole trace id, never middle-truncated: it is what support asks for.
+        let trace_id = ev.causality.trace_id.clone();
+        let copy_trace_id = trace_id.clone();
+        let hops_left = if ev.causality.hop_count == 1 {
+            "1 hop left".to_owned()
+        } else {
+            format!("{} hops left", ev.causality.hop_count)
+        };
+        let schema_value = format!("{} · {}", ev.schema, human_schema_label(&ev.schema));
 
         col()
             .key("why-tech-body")
@@ -658,13 +672,19 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
             .border(1.0, k.c.border_muted)
             .clip_rounded(12.0)
             .child(tech_kv(k, "Path", &ev.path))
-            .child(tech_kv(k, "Schema", &ev.schema))
-            .child(tech_kv(k, "Trace", &short_id(&ev.causality.trace_id)))
-            .child(tech_kv(
+            .child(tech_kv_wrap(k, "Message schema", &schema_value))
+            .child(tech_kv_wrap_action(
                 k,
-                "Hops",
-                &format!("{} remaining", ev.causality.hop_count),
+                "Trace ID",
+                &trace_id,
+                Button::new("Copy")
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |_: &mut State, tx| tx.copy(copy_trace_id.clone()))
+                    .build(k)
+                    .key("why-copy-trace"),
             ))
+            .child(tech_kv(k, "Loop guard", &hops_left))
             .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
             .child(
                 row()
@@ -751,7 +771,12 @@ fn tech_kv(k: &Kit, label: &str, value: &str) -> El {
         .w_full()
         .center_y()
         .gap(8.0)
-        .child(text(label).w(64.0).font(k.ty.small).color(k.c.text_muted))
+        .child(
+            text(label)
+                .w(TECH_LABEL_WIDTH)
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        )
         .child(
             text(value)
                 .font(ty_mono())
@@ -761,4 +786,49 @@ fn tech_kv(k: &Kit, label: &str, value: &str) -> El {
                 .truncate()
                 .shrink(),
         )
+}
+
+/// Same fixed label column, but the value wraps across lines instead of truncating.
+fn tech_kv_wrap(k: &Kit, label: &str, value: &str) -> El {
+    row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(
+            text(label)
+                .w(TECH_LABEL_WIDTH)
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        )
+        .child(
+            text(value)
+                .font(ty_mono())
+                .color(k.c.text_base)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        )
+}
+
+/// A wrapping technical row with a small action beside the value.
+fn tech_kv_wrap_action(k: &Kit, label: &str, value: &str, action: El) -> El {
+    row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(
+            text(label)
+                .w(TECH_LABEL_WIDTH)
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        )
+        .child(
+            text(value)
+                .font(ty_mono())
+                .color(k.c.text_base)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(action)
 }

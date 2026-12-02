@@ -17,7 +17,8 @@ use crate::protocol::{
     FLOW_UPSERT_REQUEST_SCHEMA, FLOW_UPSERT_RESPONSE_SCHEMA, Grant, GrantApprovalPayload,
     GrantAskPayload, MAX_DRY_RUN_EVENTS, Origin, Provenance, SCENE_ACTIVATE_REQUEST_SCHEMA,
     SCENE_ACTIVATE_RESPONSE_SCHEMA, SCENE_CAPTURE_REQUEST_SCHEMA, SCENE_CAPTURE_RESPONSE_SCHEMA,
-    SCENE_LIST_REQUEST_SCHEMA, SCENE_LIST_RESPONSE_SCHEMA, SafetyClass, SchemaDescriptor,
+    SCENE_LIST_REQUEST_SCHEMA, SCENE_LIST_RESPONSE_SCHEMA, SCENE_REMOVE_REQUEST_SCHEMA,
+    SCENE_REMOVE_RESPONSE_SCHEMA, SafetyClass, SchemaDescriptor,
     StreamControl, SubmitRequestBody, ThingId, ThingRecord, human_schema_label,
     is_management_traffic,
 };
@@ -34,6 +35,17 @@ const LOCAL_ONLY_STATUS: &str = "Saved on this computer only — no matching liv
 pub const THERMOSTAT_MIN_C: f64 = 10.0;
 pub const THERMOSTAT_MAX_C: f64 = 30.0;
 pub const THERMOSTAT_STEP_C: f64 = 0.5;
+/// State updates a committed compare-and-set stays authoritative for before the server wins
+/// again. At ~60 updates/second this is roughly a 1.5 s settle window.
+pub const CAS_SETTLE_TICKS: u32 = 90;
+/// How close a server-reported level must be to the committed target to count as confirmation.
+pub const CAS_TOLERANCE: f32 = 0.02;
+/// State updates an armed lock confirmation stays valid for before it disarms itself.
+pub const LOCK_CONFIRM_TICKS: u32 = 300;
+/// Hard cap on `THEN` actions in one routine, matching the engine's `emit_actions` bound.
+pub const MAX_ROUTINE_ACTIONS: usize = 64;
+/// Hard cap on `ONLY IF` conditions in one routine, matching the engine's predicate bound.
+pub const MAX_ROUTINE_CONDITIONS: usize = 64;
 
 /// Spatial layout mode for the Home view (`Grid` default, or single-column `List`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -209,6 +221,9 @@ pub struct OptimisticRollback {
     pub path: String,
     pub schema: String,
     pub previous: Option<Value>,
+    /// The value this client wrote optimistically, so a rollback can be skipped when the server
+    /// has already reported something newer.
+    pub optimistic: Option<Value>,
 }
 
 /// Pending human approval (`grant.ask@1`) enriched with plain-English headline and payload.
@@ -281,7 +296,192 @@ impl ActionKind {
     }
 }
 
-/// Structured trigger + action recipe edited in the visual Routine builder.
+/// One `THEN` action in a routine's action cascade.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutineAction {
+    pub kind: ActionKind,
+    /// Display label of the target Thing (`"Living Ceiling"`), or `"Household"` for notifications.
+    ///
+    /// Labels are not unique: two adapters can mount the same room and device name. The path is
+    /// authoritative and the label is only ever shown.
+    pub target: String,
+    /// Authoritative Thing path when known. Resolution prefers this over the label, so a
+    /// round trip can never silently re-target an action at a different Thing.
+    pub target_path: Option<String>,
+    pub turn_on: bool,
+    pub brightness_pct: u8,
+    pub notify_message: String,
+}
+
+impl RoutineAction {
+    /// Builds an action with sensible per-kind defaults.
+    pub fn new(kind: ActionKind, target: impl Into<String>) -> Self {
+        Self {
+            kind,
+            target: target.into(),
+            target_path: None,
+            turn_on: matches!(kind, ActionKind::Light | ActionKind::Lock),
+            brightness_pct: 80,
+            notify_message: String::new(),
+        }
+    }
+
+    /// Builds an action already bound to an authoritative Thing path.
+    pub fn at_path(kind: ActionKind, label: impl Into<String>, path: impl Into<String>) -> Self {
+        Self {
+            target_path: Some(path.into()),
+            ..Self::new(kind, label)
+        }
+    }
+
+    /// Short action clause for routine rows, cascades and summaries.
+    pub fn summary(&self) -> String {
+        match self.kind {
+            ActionKind::Light => {
+                if self.turn_on {
+                    if self.brightness_pct >= 100 {
+                        format!("Turn on {}", self.target)
+                    } else {
+                        format!("Turn on {} to {}%", self.target, self.brightness_pct)
+                    }
+                } else {
+                    format!("Turn off {}", self.target)
+                }
+            }
+            // These describe what the routine *sends*. Whether the hub pauses for approval is a
+            // grant decision this client cannot verify, so it is never asserted here.
+            ActionKind::Lock => {
+                if self.turn_on {
+                    format!("Lock {}", self.target)
+                } else {
+                    format!("Unlock {}", self.target)
+                }
+            }
+            ActionKind::Cover => {
+                if self.turn_on {
+                    format!("Open {}", self.target)
+                } else {
+                    format!("Close {}", self.target)
+                }
+            }
+            ActionKind::Notify => {
+                let msg = self.notify_message.trim();
+                if msg.is_empty() {
+                    "Send notification".to_owned()
+                } else {
+                    format!("Notify \"{msg}\"")
+                }
+            }
+        }
+    }
+}
+
+/// One combinable `ONLY IF` condition on a routine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoutineCondition {
+    /// Local wall-clock window, `from` inclusive to `to` exclusive; `to` may wrap past midnight.
+    TimeWindow {
+        from_hour: u8,
+        from_minute: u8,
+        to_hour: u8,
+        to_minute: u8,
+    },
+    /// Sun is below the horizon.
+    AfterSunset,
+    /// Sun is above the horizon.
+    Daytime,
+    /// Another Thing is in a known state.
+    DeviceState {
+        target: String,
+        schema: String,
+        field: String,
+        value: Value,
+    },
+}
+
+impl RoutineCondition {
+    /// `true` when the flow engine can evaluate this condition against `trigger`'s events.
+    ///
+    /// The engine evaluates predicates against the trigger event's own payload, so it cannot
+    /// read another Thing's retained state, and a sun test is meaningless on a trigger that
+    /// carries no `above_horizon` field. Offering an unevaluable condition would produce a
+    /// routine that saves cleanly and never fires.
+    pub fn is_supported_for(&self, trigger: TriggerKind) -> bool {
+        match self {
+            Self::TimeWindow { .. } => true,
+            // A Sunset trigger already tests `above_horizon == false`, so `Daytime` would
+            // contradict it and the routine could never fire.
+            Self::AfterSunset => matches!(trigger, TriggerKind::Sunset),
+            Self::Daytime => false,
+            Self::DeviceState { .. } => false,
+        }
+    }
+
+    /// Plain-English label rendered in the sentence card and the proposal preview.
+    pub fn label(&self) -> String {
+        match self {
+            Self::TimeWindow {
+                from_hour,
+                from_minute,
+                to_hour,
+                to_minute,
+            } => format!(
+                "The time is between {} and {}",
+                format_time_12h(*from_hour, *from_minute),
+                format_time_12h(*to_hour, *to_minute)
+            ),
+            Self::AfterSunset => "It's after sunset".to_owned(),
+            Self::Daytime => "It's daytime".to_owned(),
+            Self::DeviceState {
+                target,
+                field,
+                value,
+                ..
+            } => match (field.as_str(), value) {
+                ("on", Value::Bool(true)) => format!("{target} is on"),
+                ("on", Value::Bool(false)) => format!("{target} is off"),
+                ("locked", Value::Bool(true)) => format!("{target} is locked"),
+                ("locked", Value::Bool(false)) => format!("{target} is unlocked"),
+                ("open", Value::Bool(true)) => format!("{target} is open"),
+                ("open", Value::Bool(false)) => format!("{target} is closed"),
+                ("level", Value::Object(obj)) => {
+                    let threshold = obj.get("threshold").and_then(Value::as_f64).unwrap_or(0.0);
+                    match obj.get("op").and_then(Value::as_str) {
+                        Some("lt") => format!("{target} is below {threshold:.0}%"),
+                        _ => format!("{target} is above {threshold:.0}%"),
+                    }
+                }
+                _ => format!("{target} matches {field}"),
+            },
+        }
+    }
+
+    /// Short machine-stable key used to compare two conditions for equality in diffs.
+    pub fn key(&self) -> String {
+        match self {
+            Self::TimeWindow {
+                from_hour,
+                from_minute,
+                to_hour,
+                to_minute,
+            } => format!("window:{from_hour:02}:{from_minute:02}-{to_hour:02}:{to_minute:02}"),
+            Self::AfterSunset => "after-sunset".to_owned(),
+            Self::Daytime => "daytime".to_owned(),
+            Self::DeviceState {
+                target,
+                schema,
+                field,
+                value,
+            } => format!("device:{target}|{schema}|{field}|{value}"),
+        }
+    }
+}
+
+/// Structured trigger + condition + action recipe edited in the visual Routine builder.
+///
+/// The trigger and the first action are kept as flat fields for backwards compatibility with
+/// existing fixtures and tests; [`RoutineSpec::actions`] returns the whole cascade (the flat
+/// action first, then [`RoutineSpec::then_more`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutineSpec {
     pub trigger_kind: TriggerKind,
@@ -292,9 +492,15 @@ pub struct RoutineSpec {
     pub vacant_minutes: u16,
     pub action_kind: ActionKind,
     pub target: String,
+    /// Authoritative Thing path for the primary action, when known.
+    pub target_path: Option<String>,
     pub turn_on: bool,
     pub brightness_pct: u8,
     pub notify_message: String,
+    /// Every `THEN` action after the first, in cascade order.
+    pub then_more: Vec<RoutineAction>,
+    /// Every `ONLY IF` condition, all of which must hold.
+    pub conditions: Vec<RoutineCondition>,
 }
 
 impl Default for RoutineSpec {
@@ -307,15 +513,43 @@ impl Default for RoutineSpec {
             room: "Garage".to_owned(),
             vacant_minutes: 5,
             action_kind: ActionKind::Light,
-            target: "Garage Lights".to_owned(),
+            target: String::new(),
+            target_path: None,
             turn_on: false,
             brightness_pct: 80,
-            notify_message: "Front door was left unlocked".to_owned(),
+            notify_message: String::new(),
+            then_more: Vec::new(),
+            conditions: Vec::new(),
         }
     }
 }
 
 impl RoutineSpec {
+    /// The first `THEN` action, projected from the flat fields.
+    pub fn primary_action(&self) -> RoutineAction {
+        RoutineAction {
+            kind: self.action_kind,
+            target: self.target.clone(),
+            target_path: self.target_path.clone(),
+            turn_on: self.turn_on,
+            brightness_pct: self.brightness_pct,
+            notify_message: self.notify_message.clone(),
+        }
+    }
+
+    /// The whole `THEN` cascade: the primary action followed by every extra action.
+    pub fn actions(&self) -> Vec<RoutineAction> {
+        let mut all = Vec::with_capacity(1 + self.then_more.len());
+        all.push(self.primary_action());
+        all.extend(self.then_more.iter().cloned());
+        all
+    }
+
+    /// Number of `THEN` actions in the cascade.
+    pub fn action_count(&self) -> usize {
+        1 + self.then_more.len()
+    }
+
     /// Short trigger clause for routine rows and summaries.
     pub fn trigger_summary(&self) -> String {
         match self.trigger_kind {
@@ -332,43 +566,24 @@ impl RoutineSpec {
         }
     }
 
-    /// Short action clause for routine rows and summaries.
+    /// Short action clause for routine rows and summaries (the whole cascade, comma-joined).
     pub fn action_summary(&self) -> String {
-        match self.action_kind {
-            ActionKind::Light => {
-                if self.turn_on {
-                    if self.brightness_pct >= 100 {
-                        format!("Turn on {}", self.target)
-                    } else {
-                        format!("Turn on {} to {}%", self.target, self.brightness_pct)
-                    }
-                } else {
-                    format!("Turn off {}", self.target)
-                }
-            }
-            ActionKind::Lock => {
-                if self.turn_on {
-                    format!("Lock {}", self.target)
-                } else {
-                    format!("Ask to unlock {}", self.target)
-                }
-            }
-            ActionKind::Cover => {
-                if self.turn_on {
-                    format!("Ask to open {}", self.target)
-                } else {
-                    format!("Close {}", self.target)
-                }
-            }
-            ActionKind::Notify => {
-                let msg = self.notify_message.trim();
-                if msg.is_empty() {
-                    "Send notification".to_owned()
-                } else {
-                    format!("Notify \"{msg}\"")
-                }
-            }
+        let mut parts: Vec<String> = self
+            .actions()
+            .iter()
+            .take(MAX_DESCRIBED_ACTIONS)
+            .map(RoutineAction::summary)
+            .collect();
+        let remaining = self.action_count().saturating_sub(MAX_DESCRIBED_ACTIONS);
+        if remaining > 0 {
+            parts.push(format!("{remaining} more"));
         }
+        parts.join(", then ")
+    }
+
+    /// Every `ONLY IF` condition label, in order.
+    pub fn condition_summaries(&self) -> Vec<String> {
+        self.conditions.iter().map(RoutineCondition::label).collect()
     }
 
     /// Complete natural-language preview sentence rendered inside the step builder.
@@ -387,8 +602,21 @@ impl RoutineSpec {
                 format!("When {} is vacant for {} min", self.room, self.vacant_minutes)
             }
         };
-        let then = lowercase_first(&self.action_summary());
-        format!("{when}, {then}.")
+        let mut sentence = when;
+        for condition in &self.conditions {
+            sentence.push_str(", only if ");
+            sentence.push_str(&lowercase_first(&condition.label()));
+        }
+        sentence.push_str(", then ");
+        let then = self
+            .actions()
+            .iter()
+            .map(|action| lowercase_first(&action.summary()))
+            .collect::<Vec<_>>()
+            .join(", then ");
+        sentence.push_str(&then);
+        sentence.push('.');
+        sentence
     }
 
     /// Auto-suggested routine title when the user leaves the name blank.
@@ -415,13 +643,132 @@ impl RoutineSpec {
     }
 }
 
+/// One real, discovered Thing offered as a routine target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutineTargetOption {
+    /// `"{Room} {Name}"` display label.
+    pub label: String,
+    /// Authoritative Thing path.
+    pub path: String,
+    /// Accepted schemas that justify offering this target for the chosen action kind.
+    pub schemas: Vec<String>,
+}
+
 /// Interactive Routine builder panel state.
 pub struct RoutineBuilderState {
     pub open: bool,
     pub editing_id: Option<String>,
     pub name: TextEdit,
+    /// Message body for the primary action, kept for callers that only edit one notification.
     pub notify_text: TextEdit,
+    /// One message body per `THEN` action, so every row in the cascade owns its own text.
+    pub notify_texts: Vec<TextEdit>,
     pub spec: RoutineSpec,
+    /// Natural-language prompt bar contents.
+    pub prompt: TextEdit,
+    /// The live `FlowSpec` this draft was derived from, when editing a hub routine.
+    pub base_raw: Option<Value>,
+    /// The spec derived from [`Self::base_raw`] at open time. Saving compares against it and
+    /// re-emits every clause the person did not change byte-for-byte.
+    pub base_spec: Option<RoutineSpec>,
+}
+
+impl RoutineBuilderState {
+    /// Rebuilds [`Self::notify_texts`] from the cascade, one editor per action.
+    ///
+    /// Editor text is copied into the spec first, so a reseed never discards what the person
+    /// typed; the reseed itself is unconditional, so text can never leak between routines.
+    pub fn sync_notify_texts(&mut self) {
+        self.flush_notify_texts();
+        self.notify_texts = self
+            .spec
+            .actions()
+            .iter()
+            .map(|action| TextEdit::new(&action.notify_message))
+            .collect();
+        self.notify_text = self
+            .notify_texts
+            .first()
+            .cloned()
+            .unwrap_or_else(|| TextEdit::new(""));
+    }
+
+    /// Drops the editor that belonged to the removed cascade row, keeping every other row's text.
+    pub fn remove_notify_text(&mut self, index: usize) {
+        self.flush_notify_texts();
+        if index < self.notify_texts.len() {
+            self.notify_texts.remove(index);
+        }
+        self.notify_text = self
+            .notify_texts
+            .first()
+            .cloned()
+            .unwrap_or_else(|| TextEdit::new(""));
+    }
+
+    /// Copies every edited message body back into its action.
+    pub fn flush_notify_texts(&mut self) {
+        for (index, message) in self.notify_texts.iter().enumerate() {
+            let trimmed = message.text.trim().to_owned();
+            if index == 0 {
+                self.spec.notify_message = trimmed;
+            } else if let Some(action) = self.spec.then_more.get_mut(index - 1) {
+                action.notify_message = trimmed;
+            }
+        }
+        self.notify_text = self
+            .notify_texts
+            .first()
+            .cloned()
+            .unwrap_or_else(|| TextEdit::new(""));
+    }
+}
+
+/// A clause in a natural-language proposal preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProposalClauseKind {
+    When,
+    OnlyIf,
+    Then,
+}
+
+/// How a proposed clause differs from the current draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProposalChange {
+    Add,
+    Change,
+    Unchanged,
+    /// A clause the sentence would remove.
+    Remove,
+}
+
+/// One line in the proposal preview diff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposalItem {
+    pub kind: ProposalClauseKind,
+    pub change: ProposalChange,
+    pub label: String,
+    pub detail: Option<String>,
+}
+
+/// A pending natural-language proposal.
+///
+/// Nothing is mutated while a proposal is on screen: the candidate is a separate value, and
+/// applying it is an explicit act. A proposal goes stale the moment the draft changes, and a
+/// stale proposal can be discarded but never applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutineProposal {
+    /// The sentence the proposal came from.
+    pub sentence: String,
+    /// The full routine this proposal would produce if applied.
+    pub candidate: RoutineSpec,
+    pub name_hint: Option<String>,
+    /// Clause-by-clause diff against the pinned draft.
+    pub items: Vec<ProposalItem>,
+    /// Phrases the parser could not resolve, phrased as questions.
+    pub unresolved: Vec<String>,
+    /// `true` when the draft changed after this proposal was built.
+    pub stale: bool,
 }
 
 impl Default for RoutineBuilderState {
@@ -433,7 +780,11 @@ impl Default for RoutineBuilderState {
             editing_id: None,
             name: TextEdit::new(""),
             notify_text,
+            notify_texts: vec![TextEdit::new(&spec.notify_message)],
             spec,
+            prompt: TextEdit::new(""),
+            base_raw: None,
+            base_spec: None,
         }
     }
 }
@@ -467,6 +818,129 @@ pub struct SceneSummary {
     pub entries: usize,
     pub captured_at: Option<String>,
     pub raw: Value,
+}
+
+/// One captured `(path, schema, payload)` entry inside a Scene.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SceneEntryView {
+    pub target_path: String,
+    pub schema: String,
+    pub payload: Value,
+}
+
+impl SceneEntryView {
+    /// `"{Room} {Name}"` label for the entry's Thing.
+    pub fn label(&self) -> String {
+        thing_label_for_path(&self.target_path)
+    }
+
+    /// Plain-English target state this entry would restore (`"On"`, `"72%"`, `"Locked"`).
+    pub fn state_label(&self) -> String {
+        crate::protocol::summarize_payload(&self.schema, &self.payload)
+    }
+}
+
+/// A scene removed optimistically, retained so a failed removal can restore it in place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedScene {
+    pub index: usize,
+    pub summary: SceneSummary,
+}
+
+/// Open Scene Inspector / Editor state.
+///
+/// The editable name lives on [`State::scene_name`] rather than here, because a `TextInput`
+/// binds to a `&mut TextEdit` reachable from `&mut State` and an `Option` field cannot be
+/// projected through.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SceneInspector {
+    /// Scene id being inspected; empty when the inspector is closed.
+    pub id: String,
+    /// Every entry the hub reported for this scene, in hub order.
+    pub entries: Vec<SceneEntryView>,
+    /// Indices the person has unchecked, so they are left out of the next capture.
+    pub excluded: BTreeSet<usize>,
+    /// `true` once Delete has been armed and is waiting for the confirming tap.
+    pub delete_armed: bool,
+}
+
+impl SceneInspector {
+    /// `true` when the inspector is showing a scene.
+    pub fn is_open(&self) -> bool {
+        !self.id.is_empty()
+    }
+}
+
+/// The exact `scene.capture.request@1` payload an inspector edit would send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SceneEditPlan {
+    pub id: String,
+    pub name: String,
+    /// Serialized `GrantTarget` scoping the re-capture.
+    pub target: Value,
+    /// Serialized `SchemaPattern` list scoping the re-capture.
+    pub schemas: Vec<Value>,
+    /// How many entries stay in the scene.
+    pub kept: usize,
+}
+
+/// One `(path, schemas)` row owned by an adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterPathRow {
+    pub path: String,
+    pub schemas: Vec<String>,
+}
+
+/// In-flight compare-and-set tracking for one `(path, schema)`.
+///
+/// While an entry exists, incoming `Fact` events for that key are treated as stale
+/// intermediates and ignored, so a slider never snaps back mid-drag or while the server is
+/// still settling a committed change. An entry clears as soon as the server confirms the
+/// target within [`CAS_TOLERANCE`], rejects the change, or the settle window runs out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingSet {
+    /// The level or position this client asked for, in `[0.0, 1.0]`.
+    pub target: f32,
+    /// `true` while the person still holds the slider.
+    pub dragging: bool,
+    /// Remaining state updates the entry stays authoritative for once committed.
+    pub settle_ticks: u32,
+    /// The newest server payload that was suppressed while this hold was open.
+    ///
+    /// A suppressed fact is the server's real answer, so it is applied the moment the hold ends
+    /// rather than discarded. Without this a device that clamps or stops short would leave the
+    /// control pinned to a value the hub never reported.
+    pub last_suppressed: Option<Value>,
+    /// The value this client wrote optimistically, so a rollback can tell whether the server has
+    /// since spoken.
+    pub optimistic: Option<Value>,
+}
+
+/// Armed two-step confirmation for a lock change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockConfirm {
+    pub path: String,
+    /// The `locked` value that will be requested if the person confirms.
+    pub target_locked: bool,
+    /// The lock state observed when the strip opened; a change since then cancels the request.
+    pub observed_locked: Option<bool>,
+    /// Remaining state updates before the strip disarms itself.
+    pub ticks_left: u32,
+}
+
+/// Armed two-step confirmation for a cover move.
+///
+/// `cover@1` is a `SafetyClass::Critical` schema just like `lock@1`, so a garage door gets the
+/// same deliberate second step rather than opening on one stray click.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CoverConfirm {
+    pub path: String,
+    /// The position that will be requested if the person confirms, in `[0.0, 1.0]`.
+    pub target_position: f32,
+    /// The position observed when the strip opened; a change since then cancels the request.
+    pub observed_position: Option<f32>,
+    /// Remaining state updates before the strip disarms itself.
+    pub ticks_left: u32,
 }
 
 /// One action a dry-run would have emitted.
@@ -630,9 +1104,14 @@ impl std::fmt::Debug for HomeProfile {
 }
 
 /// One room entry in the left-rail ROOMS list.
+///
+/// Two adapters that mount the same human room under different path prefixes (`/home/insteon/
+/// kitchen` and `/home/lutron/kitchen`) collapse into one entry, so a multi-protocol house never
+/// shows the same room heading twice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoomNode {
-    pub prefix: String,
+    /// Every path prefix that maps to this display label, sorted.
+    pub prefixes: Vec<String>,
     pub label: String,
     pub count: usize,
 }
@@ -689,6 +1168,42 @@ pub enum Msg {
         path: String,
         locked: bool,
     },
+    /// Opens the inline confirm strip for a lock change instead of firing it on one stray click.
+    ArmLockConfirm {
+        path: String,
+        locked: bool,
+    },
+    /// Dismisses the inline lock confirm strip without sending anything.
+    CancelLockConfirm,
+    /// Sends the armed lock change after re-checking its precondition.
+    ConfirmLock {
+        /// The path the strip was opened for; a mismatch is refused.
+        path: String,
+        /// The `locked` value the strip offered; a mismatch is refused.
+        locked: bool,
+    },
+    /// Opens the inline confirm strip for a cover move instead of firing it on one stray click.
+    ArmCoverConfirm {
+        path: String,
+        position: f32,
+    },
+    /// Dismisses the inline cover confirm strip without sending anything.
+    CancelCoverConfirm,
+    /// Sends the armed cover move after re-checking its precondition.
+    ConfirmCover {
+        /// The path the strip was opened for; a mismatch is refused.
+        path: String,
+        /// The position the strip offered; a mismatch is refused.
+        position: f32,
+    },
+    /// Abandons a cover drag without sending anything (Escape, focus loss, lost pointer).
+    CancelCoverDrag {
+        path: String,
+    },
+    /// Abandons a dimmer drag without sending anything (Escape, focus loss, lost pointer).
+    CancelDimmerDrag {
+        path: String,
+    },
     SetCoverPosition {
         path: String,
         position: f32,
@@ -711,6 +1226,22 @@ pub enum Msg {
     ActivateScene {
         id: String,
     },
+    /// Opens the Scene Inspector for one captured scene.
+    InspectScene(String),
+    /// Closes the Scene Inspector.
+    CloseSceneInspector,
+    /// Includes or excludes one entry from the next capture of the inspected scene.
+    ToggleSceneEntry(usize),
+    /// Arms the two-step Delete inside the Scene Inspector.
+    ArmSceneDelete,
+    /// Disarms the two-step Delete inside the Scene Inspector.
+    CancelSceneDelete,
+    /// Removes one scene, optimistically, with rollback if the hub rejects it.
+    DeleteScene(String),
+    /// Re-captures the inspected scene under its edited name and kept devices.
+    SaveSceneEdits,
+    /// Expands or collapses one adapter row in System -> Adapters.
+    ToggleAdapterExpanded(String),
     SelectDryRunFlow(String),
     RunDryRun,
     ClearDryRun,
@@ -732,6 +1263,30 @@ pub enum Msg {
     SetRoutineTarget(String),
     SetRoutineTurnOn(bool),
     SetRoutineBrightness(u8),
+    /// Adds one `ONLY IF` condition to the draft.
+    AddRoutineCondition(RoutineCondition),
+    /// Removes the `ONLY IF` condition at `index`.
+    RemoveRoutineCondition(usize),
+    /// Replaces the `ONLY IF` condition at `index`.
+    SetRoutineCondition {
+        index: usize,
+        condition: RoutineCondition,
+    },
+    /// Appends one more `THEN` action to the cascade.
+    AddRoutineAction(RoutineAction),
+    /// Removes the `THEN` action at `index` (index 0 is the primary action).
+    RemoveRoutineAction(usize),
+    /// Replaces the `THEN` action at `index`.
+    SetRoutineAction {
+        index: usize,
+        action: RoutineAction,
+    },
+    /// Parses the natural-language prompt bar into a reviewable proposal. Mutates nothing.
+    SubmitRoutinePrompt,
+    /// Applies the pending proposal to the draft.
+    ApplyRoutineProposal,
+    /// Throws the pending proposal away.
+    DiscardRoutineProposal,
     SaveRoutine,
     DeleteRoutine(String),
     // Guided device discovery & setup sheet
@@ -785,6 +1340,17 @@ pub struct State {
     pub cover_drag: BTreeMap<String, f32>,
     /// Pre-drag values stashed during continuous dimmer drags so failed commits roll back accurately.
     pub drag_origin: BTreeMap<(String, String), Option<Value>>,
+    /// In-flight compare-and-set tracking per `(path, schema)`; see [`PendingSet`].
+    pub pending_sets: BTreeMap<(String, String), PendingSet>,
+    /// Rollbacks for optimistic writes still awaiting an answer, keyed by Thing path.
+    ///
+    /// The bus answers a denied request with a synthetic rejection event whose schema is
+    /// `request.rejected@1`, not the schema that was requested, so the key is the path alone.
+    pub inflight_rollbacks: BTreeMap<String, Vec<OptimisticRollback>>,
+    /// Armed two-step lock confirmation, if any.
+    pub lock_confirm: Option<LockConfirm>,
+    /// Armed two-step cover confirmation, if any.
+    pub cover_confirm: Option<CoverConfirm>,
     pub things: Vec<ThingRecord>,
     pub schemas: BTreeMap<String, SchemaDescriptor>,
     /// Latest retained/observed payload per `(path, schema)`.
@@ -798,11 +1364,24 @@ pub struct State {
     pub discovered: Vec<DiscoveredBridge>,
     pub setup_modal: SetupModalState,
     pub routine_builder: RoutineBuilderState,
+    /// The natural-language proposal awaiting review, if any.
+    pub routine_proposal: Option<RoutineProposal>,
     pub next_flow_seq: u64,
     /// Active Routines sub-view.
     pub routines_tab: RoutinesTab,
     /// Captured scenes reported by the hub.
     pub scenes: Vec<SceneSummary>,
+    /// Open Scene Inspector / Editor; `id` is empty when it is closed.
+    pub scene_inspector: SceneInspector,
+    /// Editable name of the inspected scene; committed only by [`Msg::SaveSceneEdits`].
+    pub scene_name: TextEdit,
+    /// Scenes removed optimistically, restored in place if the hub rejects the removal.
+    pub scene_removed: BTreeMap<String, RemovedScene>,
+    /// Principals whose adapter row is expanded in System -> Adapters.
+    pub expanded_adapters: BTreeSet<String>,
+    /// Scene id awaiting a second tap because activating it touches a `SafetyClass::Critical`
+    /// schema.
+    pub scene_activate_armed: Option<String>,
     /// Dry-run sub-view state.
     pub dry_run: DryRunState,
     /// Quiet, non-blocking status line for the Routines view (never the global error banner).
@@ -871,6 +1450,10 @@ impl State {
             expanded_request_traces: BTreeSet::new(),
             cover_drag: BTreeMap::new(),
             drag_origin: BTreeMap::new(),
+            pending_sets: BTreeMap::new(),
+            inflight_rollbacks: BTreeMap::new(),
+            lock_confirm: None,
+            cover_confirm: None,
             things: bundle.things,
             schemas: bundle.schemas,
             values: bundle.values,
@@ -883,9 +1466,15 @@ impl State {
             discovered: bundle.discovered,
             setup_modal: SetupModalState::default(),
             routine_builder: RoutineBuilderState::default(),
+            routine_proposal: None,
             next_flow_seq: 1,
             routines_tab: RoutinesTab::Routines,
             scenes: Vec::new(),
+            scene_inspector: SceneInspector::default(),
+            scene_name: TextEdit::new(""),
+            scene_removed: BTreeMap::new(),
+            expanded_adapters: BTreeSet::new(),
+            scene_activate_armed: None,
             dry_run: DryRunState::default(),
             routines_status: None,
             routines_live: false,
@@ -929,23 +1518,42 @@ impl State {
     }
 
     /// Builds the clean human ROOMS list for the left rail (excluding system/adapter/utility paths).
+    ///
+    /// Rooms are keyed by their human display name, not by path prefix, so the same room reached
+    /// through two adapters appears once with the combined device count.
     pub fn rooms(&self) -> Vec<RoomNode> {
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut by_label: BTreeMap<String, (Vec<String>, usize)> = BTreeMap::new();
         for thing in &self.things {
             if !is_home_thing(thing) {
                 continue;
             }
             let prefix = parent_prefix(&thing.primary_path);
-            *counts.entry(prefix).or_insert(0) += 1;
+            let label = human_room_name(&prefix);
+            let entry = by_label.entry(label).or_insert_with(|| (Vec::new(), 0));
+            if !entry.0.contains(&prefix) {
+                entry.0.push(prefix);
+            }
+            entry.1 += 1;
         }
-        counts
+        by_label
             .into_iter()
-            .map(|(prefix, count)| RoomNode {
-                label: human_room_name(&prefix),
-                prefix,
-                count,
+            .map(|(label, (mut prefixes, count))| {
+                prefixes.sort();
+                RoomNode {
+                    prefixes,
+                    label,
+                    count,
+                }
             })
             .collect()
+    }
+
+    /// `true` when `path` belongs to the room displayed as `label`.
+    ///
+    /// Matching is on the human room name, so selecting a merged room covers every adapter
+    /// prefix that shares its name.
+    pub fn path_in_room(&self, path: &str, label: &str) -> bool {
+        human_room_name(&parent_prefix(path)).eq_ignore_ascii_case(label)
     }
 
     /// Count of consumer household Things displayed in Home.
@@ -961,8 +1569,8 @@ impl State {
             if !is_home_thing(thing) {
                 continue;
             }
-            if let Some(room_prefix) = &self.selected_room
-                && !path_matches_prefix(&thing.primary_path, room_prefix)
+            if let Some(room) = &self.selected_room
+                && !self.path_in_room(&thing.primary_path, room)
             {
                 continue;
             }
@@ -983,7 +1591,8 @@ impl State {
                     continue;
                 }
             }
-            let group = parent_prefix(&thing.primary_path);
+            // Group by human room name so the same room reached through two adapters renders once.
+            let group = human_room_name(&parent_prefix(&thing.primary_path));
             groups.entry(group).or_default().push(thing);
         }
         groups.into_iter().collect()
@@ -996,7 +1605,7 @@ impl State {
             .filter(|a| {
                 self.selected_room
                     .as_deref()
-                    .is_none_or(|p| path_matches_prefix(&a.ask.path, p))
+                    .is_none_or(|room| self.path_in_room(&a.ask.path, room))
             })
             .collect()
     }
@@ -1079,8 +1688,8 @@ impl State {
                 true
             })
             .filter(|ev| {
-                if let Some(room_prefix) = &self.selected_room
-                    && !path_matches_prefix(&ev.path, room_prefix)
+                if let Some(room) = &self.selected_room
+                    && !self.path_in_room(&ev.path, room)
                 {
                     return false;
                 }
@@ -1153,10 +1762,222 @@ impl State {
 
         ancestors
     }
+
+    /// Real household rooms offered as motion / vacancy trigger sources.
+    ///
+    /// Derived only from discovered Things, so adapter namespaces (`Energy`, `Weather`,
+    /// `Simulated`, …) can never be offered as a room.
+    pub fn routine_room_options(&self) -> Vec<String> {
+        let mut rooms: Vec<String> = self
+            .rooms()
+            .into_iter()
+            .map(|room| room.label)
+            .filter(|label| !is_namespace_noise_label(label))
+            .collect();
+        rooms.sort();
+        rooms.dedup();
+        rooms
+    }
+
+    /// Real discovered Things that can be the target of `kind`, never a hardcoded group name.
+    ///
+    /// Every returned option resolves to a live Thing path, so a save can never degrade to
+    /// "local only" because the target matched nothing.
+    pub fn routine_target_options(&self, kind: ActionKind) -> Vec<RoutineTargetOption> {
+        let wanted = compilable_schemas(kind);
+
+        let mut options: Vec<RoutineTargetOption> = Vec::new();
+        for thing in &self.things {
+            if !is_home_thing(thing) || is_namespace_noise(&thing.primary_path) {
+                continue;
+            }
+            let schemas: Vec<String> = thing
+                .schemas_accepted
+                .iter()
+                .filter(|schema| wanted.contains(&schema.as_str()))
+                .cloned()
+                .collect();
+            if schemas.is_empty() {
+                continue;
+            }
+            if options
+                .iter()
+                .any(|existing| existing.path == thing.primary_path)
+            {
+                continue;
+            }
+            options.push(RoutineTargetOption {
+                label: thing_label(thing),
+                path: thing.primary_path.clone(),
+                schemas,
+            });
+        }
+        options.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.path.cmp(&b.path)));
+        options
+    }
+
+    /// Every accepted schema family a routine target of `kind` could use, for verb derivation.
+    pub fn routine_target_schemas(&self, kind: ActionKind) -> Vec<String> {
+        let mut schemas: Vec<String> = self
+            .routine_target_options(kind)
+            .into_iter()
+            .flat_map(|option| option.schemas)
+            .collect();
+        schemas.sort();
+        schemas.dedup();
+        schemas
+    }
+
+    /// The level a dimmer slider should render right now, honouring an in-flight compare-and-set.
+    pub fn effective_dimmer_level(&self, path: &str) -> Option<f32> {
+        self.pending_sets
+            .get(&(path.to_owned(), "brightness@1".to_owned()))
+            .map(|pending| pending.target)
+    }
+
+    /// The position a cover slider should render right now, honouring an in-flight compare-and-set.
+    pub fn effective_cover_position(&self, path: &str) -> Option<f32> {
+        self.pending_sets
+            .get(&(path.to_owned(), "cover@1".to_owned()))
+            .or_else(|| self.pending_sets.get(&(path.to_owned(), "blind@1".to_owned())))
+            .map(|pending| pending.target)
+    }
+
+    /// `true` while `(path, schema)` has an in-flight compare-and-set the server has not settled.
+    pub fn is_settling(&self, path: &str, schema: &str) -> bool {
+        self.pending_sets
+            .contains_key(&(path.to_owned(), schema.to_owned()))
+    }
+
+    /// Every mounted path and schema family owned by `principal`, for the adapter inspector.
+    pub fn adapter_paths(&self, principal: &str) -> Vec<AdapterPathRow> {
+        let mut rows: Vec<AdapterPathRow> = self
+            .things
+            .iter()
+            .filter(|thing| thing.owner.as_deref() == Some(principal))
+            .map(|thing| {
+                let mut schemas: Vec<String> = thing
+                    .schemas_emitted
+                    .iter()
+                    .chain(thing.schemas_accepted.iter())
+                    .cloned()
+                    .collect();
+                schemas.sort();
+                schemas.dedup();
+                AdapterPathRow {
+                    path: thing.primary_path.clone(),
+                    schemas,
+                }
+            })
+            .collect();
+        rows.sort_by(|a, b| a.path.cmp(&b.path));
+        rows
+    }
+
+    /// The exact capture request an inspector edit would send, or the reason it cannot.
+    ///
+    /// The hub scopes a capture to one `GrantTarget`, so leaving devices out is only possible
+    /// when every kept device shares a prefix that provably excludes every unchecked one. When
+    /// that does not hold this returns the reason instead of silently re-capturing a device the
+    /// person unchecked.
+    pub fn scene_edit_plan(&self) -> Result<SceneEditPlan, String> {
+        let inspector = &self.scene_inspector;
+        if !inspector.is_open() {
+            return Err("No scene is open".to_owned());
+        }
+        let name = self.scene_name.text.trim().to_owned();
+        if name.is_empty() {
+            return Err("Give the scene a name first".to_owned());
+        }
+
+        let kept: Vec<&SceneEntryView> = inspector
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !inspector.excluded.contains(index))
+            .map(|(_, entry)| entry)
+            .collect();
+        if kept.is_empty() {
+            return Err("Keep at least one device, or delete this scene instead".to_owned());
+        }
+
+        // The hub scopes a capture to exactly one GrantTarget, so one kept device can be named
+        // exactly and several can only share a glob. Either way the scope must provably exclude
+        // every unchecked device before anything is sent.
+        let kept_paths: Vec<&str> = kept.iter().map(|entry| entry.target_path.as_str()).collect();
+        let scope = capture_scope(&kept_paths);
+        let Some(target) = scope.to_grant_target() else {
+            return Err(
+                "These devices share no common path, so they cannot be re-captured as one \
+                 scene. Delete this scene and capture a new one instead."
+                    .to_owned(),
+            );
+        };
+        let covers = |path: &str| scope.covers(path);
+
+        for (index, entry) in inspector.entries.iter().enumerate() {
+            if !inspector.excluded.contains(&index) {
+                continue;
+            }
+            if covers(&entry.target_path) {
+                return Err(format!(
+                    "{} sits under the same path as the devices you are keeping, so it cannot be \
+                     left out by re-capturing. Delete this scene and capture a new one instead.",
+                    entry.label()
+                ));
+            }
+        }
+
+        let mut schema_names: Vec<String> = kept.iter().map(|entry| entry.schema.clone()).collect();
+        schema_names.sort();
+        schema_names.dedup();
+
+        // The hub snapshots *every* cached state matching the scope and schemas, not just the
+        // devices already in this scene. Refuse unless the scope would match exactly the kept
+        // set, so a re-capture can never quietly pull in a device the person never chose.
+        for thing in &self.things {
+            if !covers(&thing.primary_path) {
+                continue;
+            }
+            for schema in thing
+                .schemas_emitted
+                .iter()
+                .chain(thing.schemas_accepted.iter())
+            {
+                if !schema_names.contains(schema) {
+                    continue;
+                }
+                let already_kept = kept
+                    .iter()
+                    .any(|entry| entry.target_path == thing.primary_path && &entry.schema == schema);
+                if !already_kept {
+                    return Err(format!(
+                        "{} also matches this scene's path and schema, so re-capturing would add \
+                         it. Delete this scene and capture a new one instead.",
+                        thing_label(thing)
+                    ));
+                }
+            }
+        }
+
+        Ok(SceneEditPlan {
+            id: inspector.id.clone(),
+            name,
+            target,
+            schemas: schema_names
+                .into_iter()
+                .map(|schema| json!({ "kind": "exact", "value": schema }))
+                .collect(),
+            kept: kept.len(),
+        })
+    }
 }
 
 /// Pure state transition function: mutates `state` and returns any transport [`Effect`]s to run.
 pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
+    tick_pending(state);
+    tick_lock_confirm(state);
+    tick_cover_confirm(state);
     match msg {
         Msg::SelectSection(sec) => {
             state.section = sec;
@@ -1166,7 +1987,13 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::SelectRoom(room) => {
-            state.selected_room = room;
+            // Accept either a path prefix or an already-resolved room label, so callers can pass
+            // whichever they hold and a merged room is always selected as one.
+            state.selected_room =
+                room.map(|value| match value.strip_prefix('/') {
+                    Some(_) => human_room_name(&value),
+                    None => value,
+                });
             if matches!(state.section, Section::Routines | Section::System) {
                 state.section = Section::Home;
             }
@@ -1268,6 +2095,17 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             let key = (path.clone(), target_schema.to_owned());
             let previous = state.values.insert(key, payload.clone());
             if state.connection.is_connected() {
+                let rollback = OptimisticRollback {
+                    path: path.clone(),
+                    schema: target_schema.to_owned(),
+                    previous,
+                    optimistic: Some(json!({ "on": on })),
+                };
+                state
+                    .inflight_rollbacks
+                    .entry(path.clone())
+                    .or_default()
+                    .push(rollback.clone());
                 vec![Effect::SendRequest {
                     body: SubmitRequestBody {
                         path: path.clone(),
@@ -1276,11 +2114,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                         deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
                         caused_by: None,
                     },
-                    rollback: Some(OptimisticRollback {
-                        path,
-                        schema: target_schema.to_owned(),
-                        previous,
-                    }),
+                    rollback: Some(rollback),
                 }]
             } else {
                 push_local_preview_event(state, &path, target_schema, payload);
@@ -1313,6 +2147,31 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 .entry(switch_key.clone())
                 .or_insert_with(|| state.values.get(&switch_key).cloned());
 
+            // Hold the compare-and-set open so stale intermediate Facts cannot bounce the thumb.
+            // Brightness is held for the whole drag, including a drag down to off, so the thumb
+            // tracks the finger; an off commit deliberately drops the brightness hold because
+            // `brightness@1` is left untouched when a light is switched off.
+            let pending = |target: f32, optimistic: Value| PendingSet {
+                target,
+                dragging: !commit,
+                settle_ticks: CAS_SETTLE_TICKS,
+                last_suppressed: None,
+                optimistic: Some(optimistic),
+            };
+            state.pending_sets.insert(
+                bright_key.clone(),
+                pending(clamped as f32, json!({ "level": clamped })),
+            );
+            // `switch@1` is a boolean, so its hold compares 1.0 / 0.0 — never a dimmer level,
+            // which could never confirm and would drop every real switch fact for the window.
+            state.pending_sets.insert(
+                switch_key.clone(),
+                pending(
+                    if is_on { 1.0 } else { 0.0 },
+                    json!({ "on": is_on }),
+                ),
+            );
+
             let bright_payload = json!({ "level": clamped });
             let switch_payload = json!({ "on": is_on });
 
@@ -1323,41 +2182,71 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.values.insert(switch_key.clone(), switch_payload.clone());
 
             if commit {
+                if !is_on {
+                    state.pending_sets.remove(&bright_key);
+                }
                 let prev_bright = state.drag_origin.remove(&bright_key).flatten();
                 let prev_switch = state.drag_origin.remove(&switch_key).flatten();
                 if state.connection.is_connected() {
                     // When dimming on (level > 0), send ONLY brightness@1 — never send a parallel
                     // switch@1 { on: true }, which causes dimmers (e.g. Insteon via HA) to revert
                     // to their hardware default preset level.
+                    // Both keys are rolled back: a dimmer write touches `switch@1` as well, and
+                    // restoring only brightness would leave an off light reading "On".
+                    let rollback = if is_on {
+                        OptimisticRollback {
+                            path: path.clone(),
+                            schema: "brightness@1".to_owned(),
+                            previous: prev_bright,
+                            optimistic: Some(bright_payload.clone()),
+                        }
+                    } else {
+                        OptimisticRollback {
+                            path: path.clone(),
+                            schema: "switch@1".to_owned(),
+                            previous: prev_switch.clone(),
+                            optimistic: Some(switch_payload.clone()),
+                        }
+                    };
+                    let switch_rollback = OptimisticRollback {
+                        path: path.clone(),
+                        schema: "switch@1".to_owned(),
+                        previous: prev_switch,
+                        optimistic: Some(switch_payload.clone()),
+                    };
+                    state
+                        .inflight_rollbacks
+                        .entry(path.clone())
+                        .or_default()
+                        .push(rollback.clone());
+                    if is_on {
+                        state
+                            .inflight_rollbacks
+                            .entry(path.clone())
+                            .or_default()
+                            .push(switch_rollback.clone());
+                    }
                     if is_on {
                         return vec![Effect::SendRequest {
                             body: SubmitRequestBody {
-                                path: path.clone(),
+                                path,
                                 schema: "brightness@1".to_owned(),
                                 payload: bright_payload,
                                 deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
                                 caused_by: None,
                             },
-                            rollback: Some(OptimisticRollback {
-                                path,
-                                schema: "brightness@1".to_owned(),
-                                previous: prev_bright,
-                            }),
+                            rollback: Some(rollback),
                         }];
                     }
                     return vec![Effect::SendRequest {
                         body: SubmitRequestBody {
-                            path: path.clone(),
+                            path,
                             schema: "switch@1".to_owned(),
                             payload: switch_payload,
                             deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
                             caused_by: None,
                         },
-                        rollback: Some(OptimisticRollback {
-                            path,
-                            schema: "switch@1".to_owned(),
-                            previous: prev_switch,
-                        }),
+                        rollback: Some(rollback),
                     }];
                 }
                 if is_on {
@@ -1365,6 +2254,9 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 } else {
                     push_local_preview_event(state, &path, "switch@1", switch_payload);
                 }
+                // Preview mode has no server to settle against, so drop the hold immediately.
+                state.pending_sets.remove(&bright_key);
+                state.pending_sets.remove(&switch_key);
             }
             Vec::new()
         }
@@ -1388,52 +2280,165 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             if let Some(obj) = next.as_object_mut() {
                 obj.insert("target_celsius".to_owned(), json!(updated_target));
             }
-            state.values.insert(key, next);
+            state.values.insert(key, next.clone());
             let req_payload = json!({ "target_celsius": updated_target });
             if state.connection.is_connected() {
+                let rollback = OptimisticRollback {
+                    path: path.clone(),
+                    schema: "thermostat@1".to_owned(),
+                    previous,
+                    optimistic: Some(next),
+                };
+                state
+                    .inflight_rollbacks
+                    .entry(path.clone())
+                    .or_default()
+                    .push(rollback.clone());
                 vec![Effect::SendRequest {
                     body: SubmitRequestBody {
-                        path: path.clone(),
+                        path,
                         schema: "thermostat@1".to_owned(),
                         payload: req_payload,
                         deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
                         caused_by: None,
                     },
-                    rollback: Some(OptimisticRollback {
-                        path,
-                        schema: "thermostat@1".to_owned(),
-                        previous,
-                    }),
+                    rollback: Some(rollback),
                 }]
             } else {
                 push_local_preview_event(state, &path, "thermostat@1", req_payload);
                 Vec::new()
             }
         }
-        Msg::RequestLock { path, locked } => {
+        Msg::RequestLock { path, locked } => send_lock_request(state, path, locked),
+        Msg::ArmLockConfirm { path, locked } => {
             if !state.preview_mode && !state.connection.is_connected() {
                 state.last_error = Some("Offline — unable to update lock".to_owned());
                 return Vec::new();
             }
-            let payload = json!({ "locked": locked });
-            if state.connection.is_connected() {
-                vec![Effect::SendRequest {
-                    body: SubmitRequestBody {
-                        path,
-                        schema: "lock@1".to_owned(),
-                        payload,
-                        deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
-                        caused_by: None,
-                    },
-                    rollback: None,
-                }]
-            } else {
-                state
-                    .values
-                    .insert((path.clone(), "lock@1".to_owned()), payload.clone());
-                push_local_preview_event(state, &path, "lock@1", payload);
-                Vec::new()
+            let observed_locked = state
+                .latest_value(&path, "lock@1")
+                .and_then(|v| v.get("locked"))
+                .and_then(Value::as_bool);
+            if observed_locked.is_none() {
+                state.last_error = Some(
+                    "This lock's state is unknown — nothing was sent".to_owned(),
+                );
+                return Vec::new();
             }
+            state.lock_confirm = Some(LockConfirm {
+                observed_locked,
+                path,
+                target_locked: locked,
+                ticks_left: LOCK_CONFIRM_TICKS,
+            });
+            Vec::new()
+        }
+        Msg::CancelLockConfirm => {
+            state.lock_confirm = None;
+            Vec::new()
+        }
+        Msg::ConfirmLock { path, locked } => {
+            let Some(confirm) = state.lock_confirm.take() else {
+                return Vec::new();
+            };
+            // The confirm names its own path and target, so a strip left on screen can never
+            // actuate a different lock or the opposite direction.
+            if confirm.path != path || confirm.target_locked != locked {
+                state.last_error = Some("That confirmation no longer matches — nothing was sent".to_owned());
+                return Vec::new();
+            }
+            if confirm.ticks_left == 0 {
+                state.last_error = Some("That confirmation expired — nothing was sent".to_owned());
+                return Vec::new();
+            }
+            // Fire-time precondition re-check: the lock must still be where it was when armed.
+            // An unknown state cannot be confirmed either, so nothing is sent.
+            let current = state
+                .latest_value(&confirm.path, "lock@1")
+                .and_then(|v| v.get("locked"))
+                .and_then(Value::as_bool);
+            if current.is_none() || current != confirm.observed_locked {
+                state.last_error =
+                    Some("The lock changed since you asked — nothing was sent".to_owned());
+                return Vec::new();
+            }
+            send_lock_request(state, confirm.path, confirm.target_locked)
+        }
+        Msg::ArmCoverConfirm { path, position } => {
+            if !state.preview_mode && !state.connection.is_connected() {
+                state.last_error = Some("Offline — unable to move door".to_owned());
+                return Vec::new();
+            }
+            let observed_position = state
+                .latest_value(&path, "cover@1")
+                .or_else(|| state.latest_value(&path, "blind@1"))
+                .and_then(|value| {
+                    value
+                        .get("position")
+                        .or_else(|| value.get("target_position"))
+                        .and_then(Value::as_f64)
+                })
+                .map(|raw| raw.clamp(0.0, 1.0) as f32);
+            state.cover_confirm = Some(CoverConfirm {
+                path,
+                target_position: position.clamp(0.0, 1.0),
+                observed_position,
+                ticks_left: LOCK_CONFIRM_TICKS,
+            });
+            Vec::new()
+        }
+        Msg::CancelCoverConfirm => {
+            // Cancelling must release the optimistic thumb, not leave it pinned until some
+            // later update happens to expire the hold.
+            if let Some(confirm) = state.cover_confirm.take() {
+                state.cover_drag.remove(&confirm.path);
+                clear_pending_for_path(state, &confirm.path);
+                restore_drag_origin(state, &confirm.path);
+            }
+            Vec::new()
+        }
+        Msg::ConfirmCover { path, position } => {
+            let Some(confirm) = state.cover_confirm.take() else {
+                return Vec::new();
+            };
+            if confirm.path != path
+                || (confirm.target_position - position.clamp(0.0, 1.0)).abs() > CAS_TOLERANCE
+            {
+                state.last_error =
+                    Some("That confirmation no longer matches — nothing was sent".to_owned());
+                return Vec::new();
+            }
+            let current = state
+                .latest_value(&confirm.path, "cover@1")
+                .or_else(|| state.latest_value(&confirm.path, "blind@1"))
+                .and_then(|value| {
+                    value
+                        .get("position")
+                        .or_else(|| value.get("target_position"))
+                        .and_then(Value::as_f64)
+                })
+                .map(|raw| raw.clamp(0.0, 1.0) as f32);
+            if confirm.observed_position.is_some() && current != confirm.observed_position {
+                state.last_error =
+                    Some("The door moved since you asked — nothing was sent".to_owned());
+                return Vec::new();
+            }
+            state.cover_drag.remove(&confirm.path);
+            send_cover_request(state, confirm.path, confirm.target_position)
+        }
+        Msg::CancelDimmerDrag { path } => {
+            clear_pending_for_path(state, &path);
+            restore_drag_origin(state, &path);
+            Vec::new()
+        }
+        Msg::CancelCoverDrag { path } => {
+            // A cancelled gesture must never actuate a Critical device: drop the hold, restore
+            // the pre-drag values and send nothing.
+            clear_pending_for_path(state, &path);
+            restore_drag_origin(state, &path);
+            state.cover_drag.remove(&path);
+            state.cover_confirm = None;
+            Vec::new()
         }
         Msg::SetCoverPosition {
             path,
@@ -1452,18 +2457,18 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             } else {
                 state.cover_drag.insert(path.clone(), clamped as f32);
             }
-            let is_blind = state.things.iter().any(|t| {
-                t.primary_path == path
-                    && t.schemas_accepted
-                        .iter()
-                        .any(|s| s == "blind@1" || s == "blind.request@1")
-            });
-            let (target_schema, req_payload) = if is_blind {
-                ("blind@1", json!({ "target_position": (clamped * 100.0).round() as u8 }))
-            } else {
-                ("cover@1", json!({ "position": clamped }))
-            };
+            let (target_schema, req_payload) = cover_request_payload(state, &path, clamped);
+            // `cover@1` / `blind@1` are safety-critical: a committed write is refused here so the
+            // only sender is `Msg::ConfirmCover`, behind the inline confirm strip.
+            if commit && state.is_critical_schema(target_schema) {
+                state.cover_confirm = None;
+                state.last_error = Some(
+                    "Confirm the move first — nothing was sent".to_owned(),
+                );
+                return Vec::new();
+            }
             let label = if clamped <= 0.01 { "closed" } else { "open" };
+            let set_key = (path.clone(), target_schema.to_owned());
             if !state.connection.is_connected() {
                 state.values.insert(
                     (path.clone(), target_schema.to_owned()),
@@ -1474,6 +2479,17 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 }
                 return Vec::new();
             }
+            // Hold the compare-and-set open across the drag and the server's settle window.
+            state.pending_sets.insert(
+                set_key,
+                PendingSet {
+                    target: clamped as f32,
+                    dragging: !commit,
+                    settle_ticks: CAS_SETTLE_TICKS,
+                    last_suppressed: None,
+                    optimistic: None,
+                },
+            );
             if commit {
                 vec![Effect::SendRequest {
                     body: SubmitRequestBody {
@@ -1565,6 +2581,9 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             if let Some(obj) = spec.as_object_mut() {
                 obj.insert("enabled".to_owned(), json!(!previous));
             }
+            // Keep the cached spec in step with the switch, so a later edit merges onto the
+            // enabled state the person can actually see.
+            state.flows[pos].raw_spec = Some(spec.clone());
             state.flow_rollback.insert(flow_id, previous);
             vec![management_effect(
                 FLOW_UPSERT_REQUEST_SCHEMA,
@@ -1620,10 +2639,122 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             if scene_id.is_empty() {
                 return Vec::new();
             }
+            let armed = state.scene_activate_armed.as_deref() == Some(scene_id.as_str());
+            if !armed && scene_touches_critical(state, &scene_id) {
+                state.scene_activate_armed = Some(scene_id);
+                state.routines_status = Some(
+                    "This scene changes a lock or door — confirm to activate it".to_owned(),
+                );
+                return Vec::new();
+            }
+            state.scene_activate_armed = None;
+            state.routines_status = None;
             vec![management_effect(
                 SCENE_ACTIVATE_REQUEST_SCHEMA,
                 json!({ "id": scene_id }),
             )]
+        }
+        Msg::InspectScene(id) => {
+            let Some(scene) = state.scenes.iter().find(|scene| scene.id == id) else {
+                return Vec::new();
+            };
+            if state.scene_inspector.id == id {
+                return Vec::new();
+            }
+            state.scene_name = TextEdit::new(&scene.name);
+            state.scene_inspector = SceneInspector {
+                id: scene.id.clone(),
+                entries: scene_entry_views(&scene.raw),
+                excluded: BTreeSet::new(),
+                delete_armed: false,
+            };
+            Vec::new()
+        }
+        Msg::CloseSceneInspector => {
+            state.scene_inspector = SceneInspector::default();
+            state.scene_name = TextEdit::new("");
+            Vec::new()
+        }
+        Msg::ToggleSceneEntry(index) => {
+            let inspector = &mut state.scene_inspector;
+            if index < inspector.entries.len() && !inspector.excluded.remove(&index) {
+                inspector.excluded.insert(index);
+            }
+            Vec::new()
+        }
+        Msg::ArmSceneDelete => {
+            if state.scene_inspector.is_open() {
+                state.scene_inspector.delete_armed = true;
+            }
+            Vec::new()
+        }
+        Msg::CancelSceneDelete => {
+            state.scene_inspector.delete_armed = false;
+            Vec::new()
+        }
+        Msg::DeleteScene(id) => {
+            // The two-step is enforced here, not only by which control the view offers.
+            if !state.scene_inspector.delete_armed || state.scene_inspector.id != id {
+                state.routines_status =
+                    Some("Confirm the delete first — nothing was removed".to_owned());
+                return Vec::new();
+            }
+            let removed = state
+                .scenes
+                .iter()
+                .position(|scene| scene.id == id)
+                .map(|index| (index, state.scenes.remove(index)));
+            if state.scene_inspector.id == id {
+                state.scene_inspector = SceneInspector::default();
+                state.scene_name = TextEdit::new("");
+            }
+            if !state.connection.is_connected() {
+                state.routines_status = Some("Connect to a hub to delete a scene".to_owned());
+                if let Some((index, summary)) = removed {
+                    state.scenes.insert(index.min(state.scenes.len()), summary);
+                }
+                return Vec::new();
+            }
+            let Some((index, summary)) = removed else {
+                return Vec::new();
+            };
+            state
+                .scene_removed
+                .insert(id.clone(), RemovedScene { index, summary });
+            state.routines_status = None;
+            vec![management_effect(
+                SCENE_REMOVE_REQUEST_SCHEMA,
+                json!({ "id": id }),
+            )]
+        }
+        Msg::SaveSceneEdits => {
+            let plan = match state.scene_edit_plan() {
+                Ok(plan) => plan,
+                Err(reason) => {
+                    state.routines_status = Some(reason);
+                    return Vec::new();
+                }
+            };
+            if !state.connection.is_connected() {
+                state.routines_status = Some("Connect to a hub to save this scene".to_owned());
+                return Vec::new();
+            }
+            state.routines_status = None;
+            vec![management_effect(
+                SCENE_CAPTURE_REQUEST_SCHEMA,
+                json!({
+                    "id": plan.id,
+                    "name": plan.name,
+                    "target": plan.target,
+                    "schemas": plan.schemas,
+                }),
+            )]
+        }
+        Msg::ToggleAdapterExpanded(principal) => {
+            if !state.expanded_adapters.remove(&principal) {
+                state.expanded_adapters.insert(principal);
+            }
+            Vec::new()
         }
         Msg::SelectDryRunFlow(flow_id) => {
             state.dry_run.selected_flow_id = Some(flow_id);
@@ -1663,7 +2794,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 Some(raw) => Some(raw),
                 None => routine_spec
                     .as_ref()
-                    .and_then(|spec| synthesise_flow_spec(state, spec, &flow_id)),
+                    .and_then(|spec| synthesise_flow_spec(state, spec, &flow_id, None, None)),
             };
             let Some(spec_json) = spec_json else {
                 state.dry_run.running = false;
@@ -1704,49 +2835,80 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::OpenNewRoutine => {
+            let target = state
+                .routine_target_options(ActionKind::Light)
+                .into_iter()
+                .next()
+                .map(|option| option.label)
+                .unwrap_or_default();
+            let room = state
+                .routine_room_options()
+                .into_iter()
+                .next()
+                .unwrap_or_default();
             let spec = RoutineSpec {
                 trigger_kind: TriggerKind::Sunset,
                 sunset_offset_min: 0,
                 time_hour: 22,
                 time_minute: 0,
-                room: "Garage".to_owned(),
+                room,
                 vacant_minutes: 5,
                 action_kind: ActionKind::Light,
-                target: "Exterior Lights".to_owned(),
+                target,
+                target_path: None,
                 turn_on: true,
                 brightness_pct: 80,
-                notify_message: "Front door left unlocked".to_owned(),
+                notify_message: String::new(),
+                then_more: Vec::new(),
+                conditions: Vec::new(),
             };
             state.routine_builder.open = true;
             state.routine_builder.editing_id = None;
             state.routine_builder.name = TextEdit::new("");
             state.routine_builder.notify_text = TextEdit::new(&spec.notify_message);
+            state.routine_builder.prompt = TextEdit::new("");
             state.routine_builder.spec = spec;
+            state.routine_builder.base_raw = None;
+            state.routine_builder.base_spec = None;
+            state.routine_builder.sync_notify_texts();
+            state.routine_proposal = None;
             Vec::new()
         }
         Msg::EditRoutine(flow_id) => {
             if let Some(flow) = state.flows.iter().find(|f| f.id == flow_id) {
+                // A hub routine always carries a spec derived losslessly from its live FlowSpec,
+                // so editing never falls back to defaults and never drops engine-only fields.
                 let spec = flow.spec.clone().unwrap_or_default();
                 state.routine_builder.open = true;
                 state.routine_builder.editing_id = Some(flow.id.clone());
                 state.routine_builder.name = TextEdit::new(&flow.name);
                 state.routine_builder.notify_text = TextEdit::new(&spec.notify_message);
+                state.routine_builder.prompt = TextEdit::new("");
+                state.routine_builder.base_raw = flow.raw_spec.clone();
+                state.routine_builder.base_spec = flow.raw_spec.as_ref().map(routine_spec_from_raw);
                 state.routine_builder.spec = spec;
+                state.routine_builder.sync_notify_texts();
+                state.routine_proposal = None;
             }
             Vec::new()
         }
         Msg::CloseRoutineBuilder => {
             state.routine_builder.open = false;
             state.routine_builder.editing_id = None;
+            state.routine_builder.base_raw = None;
+            state.routine_builder.base_spec = None;
+            state.routine_proposal = None;
             Vec::new()
         }
         Msg::SetRoutineTriggerKind(kind) => {
             state.routine_builder.spec.trigger_kind = kind;
+            mark_proposal_stale(state);
             Vec::new()
         }
         Msg::StepRoutineSunsetOffset(delta) => {
             state.routine_builder.spec.sunset_offset_min =
                 (state.routine_builder.spec.sunset_offset_min + delta).clamp(-60, 60);
+            mark_proposal_stale(state);
             Vec::new()
         }
         Msg::StepRoutineTime { delta_minutes } => {
@@ -1756,72 +2918,162 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             let wrapped = total.rem_euclid(24 * 60);
             state.routine_builder.spec.time_hour = (wrapped / 60) as u8;
             state.routine_builder.spec.time_minute = (wrapped % 60) as u8;
+            mark_proposal_stale(state);
             Vec::new()
         }
         Msg::SetRoutineRoom(room) => {
             state.routine_builder.spec.room = room;
+            mark_proposal_stale(state);
             Vec::new()
         }
         Msg::StepRoutineVacantMinutes(delta) => {
             let next = i32::from(state.routine_builder.spec.vacant_minutes) + i32::from(delta);
             state.routine_builder.spec.vacant_minutes = next.clamp(1, 120) as u16;
+            mark_proposal_stale(state);
             Vec::new()
         }
         Msg::SetRoutineActionKind(kind) => {
             if state.routine_builder.spec.action_kind == kind {
                 return Vec::new();
             }
+            let option = state.routine_target_options(kind).into_iter().next();
             state.routine_builder.spec.action_kind = kind;
-            state.routine_builder.spec.target = match kind {
-                ActionKind::Light => state
-                    .things
-                    .iter()
-                    .find(|t| {
-                        t.schemas_accepted
-                            .iter()
-                            .any(|sc| sc == "brightness@1" || sc == "switch@1")
-                    })
-                    .map(|t| {
-                        format!(
-                            "{} {}",
-                            human_room_name(&parent_prefix(&t.primary_path)),
-                            human_thing_name(&t.primary_path)
-                        )
-                    })
-                    .unwrap_or_else(|| "Exterior Lights".to_owned()),
-                ActionKind::Lock => state
-                    .things
-                    .iter()
-                    .find(|t| t.schemas_accepted.iter().any(|sc| sc == "lock@1"))
-                    .map(|t| human_thing_name(&t.primary_path))
-                    .unwrap_or_else(|| "Front Lock".to_owned()),
-                ActionKind::Cover => state
-                    .things
-                    .iter()
-                    .find(|t| t.schemas_accepted.iter().any(|sc| sc == "cover@1"))
-                    .map(|t| human_thing_name(&t.primary_path))
-                    .unwrap_or_else(|| "Main Door".to_owned()),
-                ActionKind::Notify => "Household".to_owned(),
-            };
+            state.routine_builder.spec.target = option
+                .as_ref()
+                .map(|option| option.label.clone())
+                .unwrap_or_else(|| match kind {
+                    ActionKind::Notify => "Household".to_owned(),
+                    _ => String::new(),
+                });
+            state.routine_builder.spec.target_path = option.map(|option| option.path);
             state.routine_builder.spec.turn_on = matches!(kind, ActionKind::Light | ActionKind::Lock);
+            mark_proposal_stale(state);
             Vec::new()
         }
         Msg::SetRoutineTarget(target) => {
+            // Bind the authoritative path alongside the label so a label collision can never
+            // re-target this action at a different Thing.
+            state.routine_builder.spec.target_path = state
+                .routine_target_options(state.routine_builder.spec.action_kind)
+                .into_iter()
+                .find(|option| option.label.eq_ignore_ascii_case(target.trim()))
+                .map(|option| option.path);
             state.routine_builder.spec.target = target;
+            mark_proposal_stale(state);
             Vec::new()
         }
         Msg::SetRoutineTurnOn(turn_on) => {
             state.routine_builder.spec.turn_on = turn_on;
+            mark_proposal_stale(state);
             Vec::new()
         }
         Msg::SetRoutineBrightness(pct) => {
             state.routine_builder.spec.brightness_pct = pct.clamp(10, 100);
             state.routine_builder.spec.turn_on = true;
+            mark_proposal_stale(state);
+            Vec::new()
+        }
+        Msg::AddRoutineCondition(condition) => {
+            if state.routine_builder.spec.conditions.len() < MAX_ROUTINE_CONDITIONS {
+                state.routine_builder.spec.conditions.push(condition);
+                mark_proposal_stale(state);
+            }
+            Vec::new()
+        }
+        Msg::RemoveRoutineCondition(index) => {
+            if index < state.routine_builder.spec.conditions.len() {
+                state.routine_builder.spec.conditions.remove(index);
+                mark_proposal_stale(state);
+            }
+            Vec::new()
+        }
+        Msg::SetRoutineCondition { index, condition } => {
+            if let Some(slot) = state.routine_builder.spec.conditions.get_mut(index) {
+                *slot = condition;
+                mark_proposal_stale(state);
+            }
+            Vec::new()
+        }
+        Msg::AddRoutineAction(action) => {
+            if state.routine_builder.spec.action_count() < MAX_ROUTINE_ACTIONS {
+                state.routine_builder.spec.then_more.push(action);
+                state.routine_builder.sync_notify_texts();
+                mark_proposal_stale(state);
+            }
+            Vec::new()
+        }
+        Msg::RemoveRoutineAction(index) => {
+            if index == 0 {
+                // Removing the primary action promotes the next one into its place.
+                if !state.routine_builder.spec.then_more.is_empty() {
+                    let next = state.routine_builder.spec.then_more.remove(0);
+                    let spec = &mut state.routine_builder.spec;
+                    spec.action_kind = next.kind;
+                    spec.target = next.target;
+                    spec.turn_on = next.turn_on;
+                    spec.brightness_pct = next.brightness_pct;
+                    spec.notify_message = next.notify_message;
+                    spec.target_path = next.target_path;
+                    state.routine_builder.remove_notify_text(0);
+                    mark_proposal_stale(state);
+                }
+            } else if index - 1 < state.routine_builder.spec.then_more.len() {
+                state.routine_builder.spec.then_more.remove(index - 1);
+                state.routine_builder.remove_notify_text(index);
+                mark_proposal_stale(state);
+            }
+            Vec::new()
+        }
+        Msg::SetRoutineAction { index, action } => {
+            if index == 0 {
+                let spec = &mut state.routine_builder.spec;
+                spec.action_kind = action.kind;
+                spec.target = action.target;
+                spec.target_path = action.target_path;
+                spec.turn_on = action.turn_on;
+                spec.brightness_pct = action.brightness_pct;
+                spec.notify_message = action.notify_message;
+                state.routine_builder.sync_notify_texts();
+                mark_proposal_stale(state);
+            } else if let Some(slot) = state.routine_builder.spec.then_more.get_mut(index - 1) {
+                *slot = action;
+                mark_proposal_stale(state);
+            }
+            Vec::new()
+        }
+        Msg::SubmitRoutinePrompt => {
+            state.routine_proposal = build_routine_proposal(state);
+            Vec::new()
+        }
+        Msg::ApplyRoutineProposal => {
+            let Some(proposal) = state.routine_proposal.take() else {
+                return Vec::new();
+            };
+            if proposal.stale {
+                // A stale proposal fails closed: it may be discarded, never applied.
+                state.routine_proposal = Some(proposal);
+                state.routines_status = Some(
+                    "That proposal is out of date — describe the routine again".to_owned(),
+                );
+                return Vec::new();
+            }
+            state.routine_builder.spec = proposal.candidate;
+            state.routine_builder.sync_notify_texts();
+            if state.routine_builder.name.text.trim().is_empty()
+                && let Some(name) = proposal.name_hint
+            {
+                state.routine_builder.name = TextEdit::new(&name);
+            }
+            state.routine_builder.prompt = TextEdit::new("");
+            state.routines_status = None;
+            Vec::new()
+        }
+        Msg::DiscardRoutineProposal => {
+            state.routine_proposal = None;
             Vec::new()
         }
         Msg::SaveRoutine => {
-            state.routine_builder.spec.notify_message =
-                state.routine_builder.notify_text.text.trim().to_owned();
+            state.routine_builder.flush_notify_texts();
             let spec = state.routine_builder.spec.clone();
             let custom_name = state.routine_builder.name.text.trim();
             let name = if custom_name.is_empty() {
@@ -1835,9 +3087,19 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             let id = match state.routine_builder.editing_id.clone() {
                 Some(existing) => existing,
                 None => {
-                    let seq = state.next_flow_seq;
+                    // Pick the first free id so a new routine can never collide with a flow
+                    // already on the hub and silently overwrite it.
+                    let taken: HashSet<&str> =
+                        state.flows.iter().map(|flow| flow.id.as_str()).collect();
+                    let slug = slugify(&name);
+                    let mut seq = state.next_flow_seq.max(1);
+                    let mut candidate = format!("flow-{slug}-{seq}");
+                    while taken.contains(candidate.as_str()) {
+                        seq = seq.saturating_add(1);
+                        candidate = format!("flow-{slug}-{seq}");
+                    }
                     state.next_flow_seq = seq.saturating_add(1);
-                    format!("flow-{}-{seq}", slugify(&name))
+                    candidate
                 }
             };
             let previous_active = state
@@ -1846,6 +3108,27 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 .find(|f| f.id == id)
                 .map(|f| f.active)
                 .unwrap_or(true);
+            // The live FlowSpec this edit started from. Everything the editor cannot express
+            // (scripts, extra predicates, delivery, execution mode, idempotency keys, `enabled`)
+            // is preserved by merging rather than re-synthesising.
+
+            // Resolve the spec first: a refusal must not leave an optimistic row behind that
+            // the hub never accepted.
+            let merged = synthesise_flow_spec(
+                state,
+                &spec,
+                &id,
+                state.routine_builder.base_raw.as_ref(),
+                state.routine_builder.base_spec.as_ref(),
+            );
+            if merged.is_none() && state.connection.is_connected() {
+                state.routines_status = Some(
+                    "This routine could not be saved: one of its clauses cannot be expressed \
+                     for the devices it names. Nothing was changed."
+                        .to_owned(),
+                );
+                return Vec::new();
+            }
 
             // Optimistic local result: the routine list always reflects the edit immediately.
             if let Some(existing) = state.flows.iter_mut().find(|f| f.id == id) {
@@ -1866,9 +3149,11 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             }
             state.routine_builder.open = false;
             state.routine_builder.editing_id = None;
+            state.routine_builder.base_raw = None;
+            state.routine_builder.base_spec = None;
+            state.routine_proposal = None;
 
-            let synthesised = synthesise_flow_spec(state, &spec, &id);
-            match synthesised {
+            match merged {
                 Some(spec_json) if state.connection.is_connected() => {
                     if let Some(flow) = state.flows.iter_mut().find(|f| f.id == id) {
                         flow.raw_spec = Some(spec_json.clone());
@@ -2023,11 +3308,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 state.add_home_token.clear();
                 state.last_error = None;
                 if switching_hub {
-                    state.things.clear();
-                    state.values.clear();
-                    state.events.clear();
-                    state.approvals.clear();
-                    state.selected_room = None;
+                    clear_hub_derived_state(state);
                 }
                 state.connection = ConnectionStatus::Connecting;
                 return vec![Effect::Bootstrap];
@@ -2073,11 +3354,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.add_home_url.clear();
             state.add_home_token.clear();
             state.last_error = None;
-            state.things.clear();
-            state.values.clear();
-            state.events.clear();
-            state.approvals.clear();
-            state.selected_room = None;
+            clear_hub_derived_state(state);
             state.connection = ConnectionStatus::Connecting;
             vec![Effect::Bootstrap]
         }
@@ -2104,6 +3381,27 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.resolved_approvals.clear();
             state.flows.clear();
             state.scenes.clear();
+            state.scene_inspector = SceneInspector::default();
+            state.scene_name = TextEdit::new("");
+            // The draft belonged to the previous hub, so keeping it open would let a save
+            // re-synthesise a routine from nothing under the old id.
+            state.routine_builder.open = false;
+            state.routine_builder.editing_id = None;
+            state.routine_builder.base_raw = None;
+            state.routine_builder.base_spec = None;
+            state.drag_origin.clear();
+            state.cover_drag.clear();
+            state.expanded_request_traces.clear();
+            state.timeline_frozen_head_id = None;
+            state.adapters.clear();
+            state.scene_removed.clear();
+            state.expanded_adapters.clear();
+    state.scene_activate_armed = None;
+            state.pending_sets.clear();
+            state.inflight_rollbacks.clear();
+            state.lock_confirm = None;
+            state.cover_confirm = None;
+            state.routine_proposal = None;
             state.dry_run = DryRunState::default();
             state.routines_status = None;
             state.routines_live = false;
@@ -2115,7 +3413,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.setup_modal.pairing_code.clear();
             state.selected_event_id = None;
             if let Some(selected) = state.selected_room.as_deref()
-                && !state.rooms().iter().any(|r| r.prefix == selected)
+                && !state.rooms().iter().any(|r| r.label == selected)
             {
                 state.selected_room = None;
             }
@@ -2191,15 +3489,32 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
         } => {
             state.last_error = Some(message);
             if let Some(rb) = rollback {
+                let is_dimmer = rb.schema == "brightness@1";
+                let rb_path = rb.path.clone();
                 let key = (rb.path, rb.schema);
-                match rb.previous {
-                    Some(prev) => {
-                        state.values.insert(key, prev);
-                    }
-                    None => {
-                        state.values.remove(&key);
+                state.inflight_rollbacks.remove(&key.0);
+                // A rejected write ends the compare-and-set hold so the restored value sticks.
+                clear_pending_for_path(state, &key.0);
+                // Only restore if the server has not already spoken: a newer real fact must
+                // never be overwritten by an older optimistic value.
+                let superseded = state
+                    .values
+                    .get(&key)
+                    .is_some_and(|current| Some(current) != rb.optimistic.as_ref());
+                if !superseded {
+                    match rb.previous {
+                        Some(prev) => {
+                            state.values.insert(key, prev);
+                        }
+                        None => {
+                            state.values.remove(&key);
+                        }
                     }
                 }
+                // Every key this request touched was registered in `inflight_rollbacks`, so a
+                // dimmer write restores `switch@1` as well. Nothing reads `drag_origin` here: it
+                // was already consumed at commit and may belong to a newer gesture.
+                let _ = (is_dimmer, rb_path);
             }
             if let Some(id) = approval_id
                 && let Some(item) = state.approvals.iter_mut().find(|a| a.ask.approval_id == id)
@@ -2242,16 +3557,43 @@ fn apply_incoming_event(state: &mut State, event: Event) -> Vec<Effect> {
                 "{} could not be updated: {reason}",
                 human_thing_name(&event.path)
             ));
+            // A rejection ends any compare-and-set hold on this Thing so the real state wins.
+            clear_pending_for_path(state, &event.path);
+            // The bus answers a denied request with a synthetic rejection rather than an HTTP
+            // error, so this is the only place the optimistic value can be rolled back.
+            if let Some(rollbacks) = state.inflight_rollbacks.remove(&event.path) {
+                for rb in rollbacks {
+                    let key = (rb.path.clone(), rb.schema.clone());
+                    let superseded = state
+                        .values
+                        .get(&key)
+                        .is_some_and(|current| Some(current) != rb.optimistic.as_ref());
+                    if !superseded {
+                        match rb.previous {
+                            Some(prev) => {
+                                state.values.insert(key, prev);
+                            }
+                            None => {
+                                state.values.remove(&key);
+                            }
+                        }
+                    }
+                }
+            }
         } else if matches!(event.kind, EventKind::Fact)
             && !event.schema.starts_with("grant.")
             && event.schema != "request.rejected@1"
         {
-            let prev = state.values.insert(
-                (event.path.clone(), event.schema.clone()),
-                event.payload.clone(),
-            );
-            if prev.as_ref() == Some(&event.payload) {
-                skip_timeline_dup = true;
+            if fact_confirms_pending(state, &event) {
+                state.inflight_rollbacks.remove(&event.path);
+                let key = (event.path.clone(), event.schema.clone());
+                let prev = state.values.insert(key, event.payload.clone());
+                if prev.as_ref() == Some(&event.payload) {
+                    skip_timeline_dup = true;
+                }
+            } else {
+                // A stale intermediate while a compare-and-set is in flight: recorded in the
+                // Timeline, but never allowed to bounce the control the person is holding.
             }
         }
 
@@ -2331,9 +3673,519 @@ fn apply_incoming_event(state: &mut State, event: Event) -> Vec<Effect> {
     effects
 }
 
+/// Drops everything derived from the hub the client was previously connected to.
+///
+/// A switch that fails to reach the new hub must not keep showing the old hub's routines,
+/// scenes, grants or adapter list under the new hub's name, and no stale fact may satisfy a
+/// lock precondition or a compare-and-set confirmation on the new hub.
+fn clear_hub_derived_state(state: &mut State) {
+    state.things.clear();
+    state.values.clear();
+    state.events.clear();
+    state.approvals.clear();
+    state.resolved_approvals.clear();
+    state.grants.clear();
+    state.adapters.clear();
+    state.schemas.clear();
+    state.flows.clear();
+    state.scenes.clear();
+    state.scene_inspector = SceneInspector::default();
+    state.scene_name = TextEdit::new("");
+    state.scene_removed.clear();
+    state.flow_rollback.clear();
+    state.flow_removed.clear();
+    state.dry_run = DryRunState::default();
+    state.routine_proposal = None;
+    state.routine_builder.open = false;
+    state.routine_builder.editing_id = None;
+    state.routine_builder.base_raw = None;
+    state.routine_builder.base_spec = None;
+    state.pending_sets.clear();
+    state.inflight_rollbacks.clear();
+    state.lock_confirm = None;
+    state.cover_confirm = None;
+    state.drag_origin.clear();
+    state.cover_drag.clear();
+    state.expanded_adapters.clear();
+    state.scene_activate_armed = None;
+    state.expanded_request_traces.clear();
+    state.timeline_frozen_head_id = None;
+    state.selected_event_id = None;
+    state.selected_room = None;
+    state.routines_status = None;
+    state.routines_live = false;
+}
+
+/// Advances every compare-and-set hold by one state update.
+///
+/// Each drag message re-arms its entry, so an active drag never expires, while a drag the
+/// runtime dropped (lost pointer, unmounted control) releases the control after
+/// [`CAS_SETTLE_TICKS`] instead of pinning it forever. Committed entries expire the same way,
+/// which is what bounds the settle window when the server simply never answers.
+fn tick_pending(state: &mut State) {
+    let expired: Vec<(String, String)> = state
+        .pending_sets
+        .iter_mut()
+        .filter_map(|(key, pending)| {
+            pending.settle_ticks = pending.settle_ticks.saturating_sub(1);
+            (pending.settle_ticks == 0).then(|| key.clone())
+        })
+        .collect();
+
+    for key in expired {
+        let Some(pending) = state.pending_sets.remove(&key) else {
+            continue;
+        };
+        if pending.dragging {
+            // The gesture was lost without a release: undo the uncommitted optimistic write so
+            // the control never stays pinned to a value the hub was never asked for.
+            restore_drag_origin(state, &key.0);
+            state.cover_drag.remove(&key.0);
+            continue;
+        }
+        if let Some(suppressed) = pending.last_suppressed {
+            state.values.insert(key, suppressed);
+        }
+    }
+}
+
+/// Restores the pre-drag values stashed for `path`, if any remain.
+fn restore_drag_origin(state: &mut State, path: &str) {
+    let keys: Vec<(String, String)> = state
+        .drag_origin
+        .keys()
+        .filter(|(pending_path, _)| pending_path == path)
+        .cloned()
+        .collect();
+    for key in keys {
+        match state.drag_origin.remove(&key) {
+            Some(Some(previous)) => {
+                state.values.insert(key, previous);
+            }
+            Some(None) => {
+                state.values.remove(&key);
+            }
+            None => {}
+        }
+    }
+}
+
+/// Counts an armed lock confirmation down so an unanswered strip disarms itself.
+fn tick_cover_confirm(state: &mut State) {
+    let expired = state.cover_confirm.as_mut().is_some_and(|confirm| {
+        confirm.ticks_left = confirm.ticks_left.saturating_sub(1);
+        confirm.ticks_left == 0
+    });
+    if expired && let Some(confirm) = state.cover_confirm.take() {
+        state.cover_drag.remove(&confirm.path);
+        clear_pending_for_path(state, &confirm.path);
+        restore_drag_origin(state, &confirm.path);
+    }
+}
+
+fn tick_lock_confirm(state: &mut State) {
+    let expired = state
+        .lock_confirm
+        .as_mut()
+        .is_some_and(|confirm| {
+            confirm.ticks_left = confirm.ticks_left.saturating_sub(1);
+            confirm.ticks_left == 0
+        });
+    if expired {
+        state.lock_confirm = None;
+    }
+}
+
+/// Drops every compare-and-set hold on `path`, whatever schema it was for.
+fn clear_pending_for_path(state: &mut State, path: &str) {
+    state.pending_sets.retain(|(pending_path, _), _| pending_path != path);
+}
+
+/// Decides whether an incoming `Fact` may overwrite the value a control is showing.
+///
+/// Returns `true` when there is no hold on the key, or when the fact confirms the committed
+/// target within [`CAS_TOLERANCE`] (which also clears the hold). Returns `false` for a stale
+/// intermediate, so a slider never snaps backwards mid-drag or while the server settles.
+fn fact_confirms_pending(state: &mut State, event: &Event) -> bool {
+    let key = (event.path.clone(), event.schema.clone());
+    let Some(pending) = state.pending_sets.get(&key).cloned() else {
+        return true;
+    };
+    if pending.dragging {
+        if let Some(slot) = state.pending_sets.get_mut(&key) {
+            slot.last_suppressed = Some(event.payload.clone());
+        }
+        return false;
+    }
+    let Some(observed) = pending_numeric_value(&event.schema, &event.payload) else {
+        // A non-numeric fact cannot confirm a numeric target; let it through rather than
+        // pinning the control forever.
+        state.pending_sets.remove(&key);
+        return true;
+    };
+    if (observed - pending.target).abs() <= CAS_TOLERANCE {
+        state.pending_sets.remove(&key);
+        return true;
+    }
+    if let Some(slot) = state.pending_sets.get_mut(&key) {
+        slot.last_suppressed = Some(event.payload.clone());
+    }
+    false
+}
+
+/// Extracts the comparable `[0.0, 1.0]` value from a dimmer, cover or blind payload.
+fn pending_numeric_value(schema: &str, payload: &Value) -> Option<f32> {
+    let raw = match schema {
+        "brightness@1" => payload.get("level").and_then(Value::as_f64)?,
+        "cover@1" | "blind@1" => payload
+            .get("position")
+            .or_else(|| payload.get("target_position"))
+            .and_then(Value::as_f64)?,
+        "switch@1" => {
+            let on = payload.get("on").and_then(Value::as_bool)?;
+            return Some(if on { 1.0 } else { 0.0 });
+        }
+        _ => return None,
+    };
+    let normalised = if schema == "brightness@1" {
+        normalize_brightness_unit(raw)
+    } else if raw > 1.0 {
+        (raw / 100.0).clamp(0.0, 1.0)
+    } else {
+        raw.clamp(0.0, 1.0)
+    };
+    Some(normalised as f32)
+}
+
+/// Sends one `lock@1` request, or applies it locally in preview mode.
+fn send_lock_request(state: &mut State, path: String, locked: bool) -> Vec<Effect> {
+    if !state.preview_mode && !state.connection.is_connected() {
+        state.last_error = Some("Offline — unable to update lock".to_owned());
+        return Vec::new();
+    }
+    let payload = json!({ "locked": locked });
+    if state.connection.is_connected() {
+        vec![Effect::SendRequest {
+            body: SubmitRequestBody {
+                path,
+                schema: "lock@1".to_owned(),
+                payload,
+                deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
+                caused_by: None,
+            },
+            rollback: None,
+        }]
+    } else {
+        state
+            .values
+            .insert((path.clone(), "lock@1".to_owned()), payload.clone());
+        push_local_preview_event(state, &path, "lock@1", payload);
+        Vec::new()
+    }
+}
+
+/// Marks any pending proposal stale, because the draft it was diffed against just changed.
+fn mark_proposal_stale(state: &mut State) {
+    if let Some(proposal) = &mut state.routine_proposal {
+        proposal.stale = true;
+    }
+}
+
+/// Parses the prompt bar into a reviewable proposal. Mutates nothing but the proposal itself.
+fn build_routine_proposal(state: &State) -> Option<RoutineProposal> {
+    let sentence = state.routine_builder.prompt.text.trim().to_owned();
+    if sentence.is_empty() {
+        return None;
+    }
+    let outcome = crate::nl_parser::parse(&sentence, &state.things);
+    let draft = state.routine_builder.spec.clone();
+    let candidate = overlay_parsed_routine(&draft, &outcome.routine);
+
+    let mut details: BTreeMap<String, String> = BTreeMap::new();
+    for clause in &outcome.clauses {
+        if let Some(detail) = &clause.detail {
+            details.insert(clause.label.clone(), detail.clone());
+        }
+    }
+
+    Some(RoutineProposal {
+        items: diff_routine(&draft, &candidate, &details),
+        candidate,
+        name_hint: outcome.routine.name_hint.clone(),
+        unresolved: outcome.unresolved,
+        stale: false,
+        sentence,
+    })
+}
+
+/// Overlays a parsed routine onto the current draft.
+///
+/// A parsed trigger replaces the draft's trigger; parsed conditions are added to whatever the
+/// draft already requires; a parsed action cascade replaces the draft's cascade outright,
+/// because that is the thing the sentence actually asked for.
+fn overlay_parsed_routine(
+    draft: &RoutineSpec,
+    parsed: &crate::nl_parser::ParsedRoutine,
+) -> RoutineSpec {
+    let mut next = draft.clone();
+
+    match &parsed.trigger {
+        Some(crate::nl_parser::ParsedTrigger::Sunset { offset_min }) => {
+            next.trigger_kind = TriggerKind::Sunset;
+            next.sunset_offset_min = (*offset_min).clamp(-60, 60);
+        }
+        Some(crate::nl_parser::ParsedTrigger::TimeOfDay { hour, minute }) => {
+            next.trigger_kind = TriggerKind::TimeOfDay;
+            next.time_hour = (*hour).min(23);
+            next.time_minute = (*minute).min(59);
+        }
+        Some(crate::nl_parser::ParsedTrigger::Motion { room }) => {
+            next.trigger_kind = TriggerKind::Motion;
+            next.room = room.clone();
+        }
+        Some(crate::nl_parser::ParsedTrigger::VacantFor { room, minutes }) => {
+            next.trigger_kind = TriggerKind::VacantFor;
+            next.room = room.clone();
+            next.vacant_minutes = (*minutes).clamp(1, 120);
+        }
+        None => {}
+    }
+
+    for condition in &parsed.conditions {
+        let mapped = match condition {
+            crate::nl_parser::ParsedCondition::TimeWindow {
+                from_hour,
+                from_minute,
+                to_hour,
+                to_minute,
+            } => RoutineCondition::TimeWindow {
+                from_hour: *from_hour,
+                from_minute: *from_minute,
+                to_hour: *to_hour,
+                to_minute: *to_minute,
+            },
+            crate::nl_parser::ParsedCondition::AfterSunset => RoutineCondition::AfterSunset,
+            crate::nl_parser::ParsedCondition::Daytime => RoutineCondition::Daytime,
+            crate::nl_parser::ParsedCondition::DeviceState {
+                target,
+                schema,
+                field,
+                value,
+            } => RoutineCondition::DeviceState {
+                target: target.clone(),
+                schema: schema.clone(),
+                field: field.clone(),
+                value: value.clone(),
+            },
+        };
+        if next.conditions.len() < MAX_ROUTINE_CONDITIONS
+            && !next.conditions.iter().any(|existing| existing.key() == mapped.key())
+        {
+            next.conditions.push(mapped);
+        }
+    }
+
+    if !parsed.actions.is_empty() {
+        let mut actions: Vec<RoutineAction> = parsed
+            .actions
+            .iter()
+            .take(MAX_ROUTINE_ACTIONS)
+            .map(routine_action_from_parsed)
+            .collect();
+        let primary = actions.remove(0);
+        next.action_kind = primary.kind;
+        next.target = primary.target;
+        next.target_path = primary.target_path;
+        next.turn_on = primary.turn_on;
+        next.brightness_pct = primary.brightness_pct;
+        next.notify_message = primary.notify_message;
+        next.then_more = actions;
+    }
+
+    next
+}
+
+/// Projects one parsed action onto an editable [`RoutineAction`].
+fn routine_action_from_parsed(action: &crate::nl_parser::ParsedAction) -> RoutineAction {
+    use crate::nl_parser::ParsedVerb;
+
+    let target = action.target_label.trim().to_owned();
+    let target_path = action.target_path.clone();
+    match action.verb {
+        ParsedVerb::TurnOn => RoutineAction {
+            kind: ActionKind::Light,
+            target,
+            target_path: target_path.clone(),
+            turn_on: true,
+            brightness_pct: 100,
+            notify_message: String::new(),
+        },
+        ParsedVerb::TurnOff => RoutineAction {
+            kind: ActionKind::Light,
+            target,
+            target_path: target_path.clone(),
+            turn_on: false,
+            brightness_pct: 100,
+            notify_message: String::new(),
+        },
+        ParsedVerb::SetLevel => RoutineAction {
+            kind: ActionKind::Light,
+            target,
+            target_path: target_path.clone(),
+            turn_on: true,
+            brightness_pct: action.level_pct.unwrap_or(100).clamp(1, 100),
+            notify_message: String::new(),
+        },
+        ParsedVerb::Lock => RoutineAction {
+            kind: ActionKind::Lock,
+            target,
+            target_path: target_path.clone(),
+            turn_on: true,
+            brightness_pct: 100,
+            notify_message: String::new(),
+        },
+        ParsedVerb::Unlock => RoutineAction {
+            kind: ActionKind::Lock,
+            target,
+            target_path: target_path.clone(),
+            turn_on: false,
+            brightness_pct: 100,
+            notify_message: String::new(),
+        },
+        ParsedVerb::Open => RoutineAction {
+            kind: ActionKind::Cover,
+            target,
+            target_path: target_path.clone(),
+            turn_on: true,
+            brightness_pct: 100,
+            notify_message: String::new(),
+        },
+        ParsedVerb::Close => RoutineAction {
+            kind: ActionKind::Cover,
+            target,
+            target_path: target_path.clone(),
+            turn_on: false,
+            brightness_pct: 100,
+            notify_message: String::new(),
+        },
+        ParsedVerb::Notify => RoutineAction {
+            kind: ActionKind::Notify,
+            target: if target.is_empty() {
+                "Household".to_owned()
+            } else {
+                target
+            },
+            target_path,
+            turn_on: true,
+            brightness_pct: 100,
+            notify_message: action.message.clone().unwrap_or_default(),
+        },
+    }
+}
+
+/// Builds the clause-by-clause diff a proposal review shows against the pinned draft.
+fn diff_routine(
+    draft: &RoutineSpec,
+    candidate: &RoutineSpec,
+    details: &BTreeMap<String, String>,
+) -> Vec<ProposalItem> {
+    let mut items = Vec::new();
+
+    let when_label = candidate.trigger_summary();
+    items.push(ProposalItem {
+        kind: ProposalClauseKind::When,
+        change: if draft.trigger_summary() == when_label {
+            ProposalChange::Unchanged
+        } else {
+            ProposalChange::Change
+        },
+        detail: details.get(&when_label).cloned(),
+        label: when_label,
+    });
+
+    for condition in &candidate.conditions {
+        let label = condition.label();
+        let present = draft
+            .conditions
+            .iter()
+            .any(|existing| existing.key() == condition.key());
+        items.push(ProposalItem {
+            kind: ProposalClauseKind::OnlyIf,
+            change: if present {
+                ProposalChange::Unchanged
+            } else {
+                ProposalChange::Add
+            },
+            detail: details.get(&label).cloned(),
+            label,
+        });
+    }
+
+    let draft_actions = draft.actions();
+    let candidate_actions = candidate.actions();
+    for (index, action) in candidate_actions.iter().enumerate() {
+        let label = action.summary();
+        let change = match draft_actions.get(index) {
+            Some(existing) if existing == action => ProposalChange::Unchanged,
+            Some(_) => ProposalChange::Change,
+            None => ProposalChange::Add,
+        };
+        items.push(ProposalItem {
+            kind: ProposalClauseKind::Then,
+            change,
+            detail: details.get(&label).cloned(),
+            label,
+        });
+    }
+    // A sentence that yields fewer actions than the draft would drop the rest, so say so
+    // rather than letting Apply remove them unseen.
+    for action in draft_actions.iter().skip(candidate_actions.len()) {
+        let label = action.summary();
+        items.push(ProposalItem {
+            kind: ProposalClauseKind::Then,
+            change: ProposalChange::Remove,
+            detail: Some("this action would be removed".to_owned()),
+            label,
+        });
+    }
+
+    items
+}
+
+/// `true` when activating `scene_id` would request a `SafetyClass::Critical` schema.
+fn scene_touches_critical(state: &State, scene_id: &str) -> bool {
+    state
+        .scenes
+        .iter()
+        .find(|scene| scene.id == scene_id)
+        .map(|scene| {
+            scene_entry_views(&scene.raw)
+                .iter()
+                .any(|entry| state.is_critical_schema(&entry.schema))
+        })
+        .unwrap_or(false)
+}
+
+/// Reads the `(path, schema, payload)` entries out of a raw scene document.
+fn scene_entry_views(raw: &Value) -> Vec<SceneEntryView> {
+    array_field(raw, "entries")
+        .iter()
+        .filter_map(|entry| {
+            let target_path = str_field(entry, "target_path")?.trim().to_owned();
+            if target_path.is_empty() {
+                return None;
+            }
+            Some(SceneEntryView {
+                target_path,
+                schema: str_field(entry, "schema").unwrap_or_default().to_owned(),
+                payload: entry.get("payload").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect()
+}
+
 /// Builds one management request effect aimed at the Flow adapter's management Thing.
-fn management_effect(schema: &str, payload: Value) -> Effect {
-    Effect::SendManagementRequest {
+fn management_effect(schema: &str, payload: Value) -> Effect {    Effect::SendManagementRequest {
         body: SubmitRequestBody {
             path: FLOW_MANAGEMENT_PATH.to_owned(),
             schema: schema.to_owned(),
@@ -2447,9 +4299,45 @@ fn apply_management_response(state: &mut State, event: &Event) -> Vec<Effect> {
                     .iter()
                     .filter_map(scene_summary_from_value)
                     .collect();
+                state.scene_removed.clear();
+                // Rebuild the open inspector from the refreshed document, so a re-capture never
+                // leaves the panel showing payloads or exclusion indices the scene no longer has.
+                if state.scene_inspector.is_open() {
+                    let open_id = state.scene_inspector.id.clone();
+                    match state.scenes.iter().find(|scene| scene.id == open_id) {
+                        Some(scene) => {
+                            state.scene_inspector = SceneInspector {
+                                id: scene.id.clone(),
+                                entries: scene_entry_views(&scene.raw),
+                                excluded: BTreeSet::new(),
+                                delete_armed: false,
+                            };
+                            state.scene_name = TextEdit::new(&scene.name);
+                        }
+                        None => {
+                            state.scene_inspector = SceneInspector::default();
+                            state.scene_name = TextEdit::new("");
+                        }
+                    }
+                }
             } else {
                 state.routines_status =
                     Some(error.unwrap_or_else(|| "Scenes are unavailable on this hub".to_owned()));
+            }
+            Vec::new()
+        }
+        SCENE_REMOVE_RESPONSE_SCHEMA => {
+            let id = str_field(payload, "id").unwrap_or_default().to_owned();
+            if ok {
+                state.scene_removed.remove(&id);
+                state.routines_status = Some("Scene deleted".to_owned());
+            } else {
+                if let Some(removed) = state.scene_removed.remove(&id) {
+                    let index = removed.index.min(state.scenes.len());
+                    state.scenes.insert(index, removed.summary);
+                }
+                state.routines_status =
+                    Some(error.unwrap_or_else(|| "That scene could not be deleted".to_owned()));
             }
             Vec::new()
         }
@@ -2499,20 +4387,273 @@ fn apply_management_response(state: &mut State, event: &Event) -> Vec<Effect> {
 }
 
 /// Builds a routine row from a server-provided flow specification JSON document.
+///
+/// The editable [`RoutineSpec`] is derived from the live `FlowSpec` rather than left `None`, so
+/// opening a hub routine for editing never falls back to defaults.
 fn flow_summary_from_spec(spec: &Value) -> Option<FlowSummary> {
     let id = str_field(spec, "id")?.trim().to_owned();
     if id.is_empty() {
         return None;
     }
     Some(FlowSummary {
-        name: humanise_id(&id),
+        name: str_field(spec, "name")
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| humanise_id(&id)),
         active: bool_field(spec, "enabled").unwrap_or(true),
         trigger_summary: describe_trigger_spec(spec),
         action_summary: describe_emit_actions(spec),
-        spec: None,
+        spec: Some(routine_spec_from_raw(spec)),
         raw_spec: Some(spec.clone()),
         id,
     })
+}
+
+/// Derives an editable [`RoutineSpec`] from a live `FlowSpec` without losing what it can express.
+///
+/// Anything the editor cannot express (scripts, unknown predicate operators, `emit_fact`
+/// actions, per-action deadlines and idempotency keys) stays in `raw_spec` and is preserved by
+/// [`synthesise_flow_spec`] when the routine is saved again.
+fn routine_spec_from_raw(raw: &Value) -> RoutineSpec {
+    let mut spec = RoutineSpec {
+        notify_message: String::new(),
+        ..RoutineSpec::default()
+    };
+
+    let filter = raw.get("trigger_route").and_then(|route| route.get("filter"));
+    let schema_value = filter
+        .and_then(|f| f.get("schema"))
+        .and_then(|s| s.get("value"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let target_value = filter
+        .and_then(|f| f.get("target"))
+        .and_then(|t| t.get("value"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let predicates = array_field(raw, "filter_predicates");
+    let room = room_clause(target_value).unwrap_or_default();
+
+    match schema_value {
+        "sun@1" => {
+            spec.trigger_kind = TriggerKind::Sunset;
+            spec.sunset_offset_min = 0;
+        }
+        "clock.tick@1" => {
+            spec.trigger_kind = TriggerKind::TimeOfDay;
+            if let Some((hour, minute)) = find_time_of_day(predicates) {
+                spec.time_hour = hour;
+                spec.time_minute = minute;
+            }
+        }
+        "motion@1" => {
+            spec.trigger_kind = TriggerKind::Motion;
+            spec.room = room;
+        }
+        "occupancy@1" => {
+            spec.trigger_kind = TriggerKind::VacantFor;
+            spec.room = room;
+            if let Some(duration_ms) = raw
+                .get("transform")
+                .filter(|t| str_field(t, "kind") == Some("hold"))
+                .and_then(|t| t.get("duration_ms"))
+                .and_then(Value::as_u64)
+            {
+                spec.vacant_minutes =
+                    u16::try_from((duration_ms / 60_000).clamp(1, 120)).unwrap_or(1);
+            }
+        }
+        _ => {
+            spec.trigger_kind = TriggerKind::TimeOfDay;
+        }
+    }
+
+    // Any predicate the editor does not own becomes an explicit, editable condition where it
+    // can be expressed; anything else is preserved verbatim on save. Only the *first* predicate
+    // matching the trigger's own shape is treated as the trigger's; a repeat of the same shape is
+    // a real `ONLY IF` condition and must survive the round trip.
+    let mut trigger_predicate_seen = false;
+    for predicate in predicates {
+        if is_editor_owned_predicate(predicate, schema_value) && !trigger_predicate_seen {
+            trigger_predicate_seen = true;
+            continue;
+        }
+        if let Some(condition) = condition_from_predicate(predicate) {
+            spec.conditions.push(condition);
+        }
+    }
+
+    let mut actions: Vec<RoutineAction> = array_field(raw, "emit_actions")
+        .iter()
+        .filter_map(routine_action_from_emit)
+        .collect();
+    if actions.is_empty() {
+        actions.push(RoutineAction::new(ActionKind::Light, String::new()));
+    }
+    let primary = actions.remove(0);
+    spec.action_kind = primary.kind;
+    spec.target = primary.target;
+    spec.target_path = primary.target_path;
+    spec.turn_on = primary.turn_on;
+    spec.brightness_pct = primary.brightness_pct;
+    spec.notify_message = primary.notify_message;
+    spec.then_more = actions;
+
+    spec
+}
+
+/// `true` when the editor regenerates this predicate itself from the chosen trigger.
+///
+/// The value must match what the editor would emit: a sunrise predicate (`above_horizon: true`)
+/// or a motion-cleared predicate is a different trigger, and owning it would silently rewrite
+/// the routine to the opposite meaning.
+fn is_editor_owned_predicate(predicate: &Value, trigger_schema: &str) -> bool {
+    let op = str_field(predicate, "op").unwrap_or_default();
+    let pointer = str_field(predicate, "pointer").unwrap_or_default();
+    let value = predicate.get("value");
+    match (trigger_schema, op, pointer) {
+        ("sun@1", "field_equals", "above_horizon") => value.and_then(Value::as_bool) == Some(false),
+        ("motion@1", "field_equals", "detected") => value.and_then(Value::as_bool) == Some(true),
+        ("occupancy@1", "field_equals", "occupied") => {
+            value.and_then(Value::as_bool) == Some(false)
+        }
+        ("clock.tick@1", "time_of_day", _) => {
+            predicate.get("end_hour").is_none() && predicate.get("end_minute").is_none()
+        }
+        _ => false,
+    }
+}
+
+/// Projects one predicate onto an editable condition, or `None` when it cannot be expressed.
+fn condition_from_predicate(predicate: &Value) -> Option<RoutineCondition> {
+    let op = str_field(predicate, "op")?;
+    match op {
+        "time_of_day" => {
+            let hour = predicate.get("hour").and_then(Value::as_u64).unwrap_or(0).min(23) as u8;
+            let minute = predicate
+                .get("minute")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(59) as u8;
+            let end_hour = predicate
+                .get("end_hour")
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::from(hour))
+                .min(23) as u8;
+            let end_minute = predicate
+                .get("end_minute")
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::from(minute))
+                .min(59) as u8;
+            Some(RoutineCondition::TimeWindow {
+                from_hour: hour,
+                from_minute: minute,
+                to_hour: end_hour,
+                to_minute: end_minute,
+            })
+        }
+        "field_equals" => {
+            let pointer = str_field(predicate, "pointer")?;
+            let value = predicate.get("value")?.clone();
+            if pointer == "above_horizon" {
+                return Some(match value.as_bool() {
+                    Some(true) => RoutineCondition::Daytime,
+                    _ => RoutineCondition::AfterSunset,
+                });
+            }
+            let (schema, field) = match pointer {
+                "on" => ("switch@1", "on"),
+                "locked" => ("lock@1", "locked"),
+                "open" => ("cover@1", "open"),
+                "level" => ("brightness@1", "level"),
+                _ => return None,
+            };
+            Some(RoutineCondition::DeviceState {
+                target: String::new(),
+                schema: schema.to_owned(),
+                field: field.to_owned(),
+                value,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Projects one `emit_actions` entry onto an editable action, or `None` when it cannot be.
+fn routine_action_from_emit(action: &Value) -> Option<RoutineAction> {
+    let schema = str_field(action, "schema")?;
+    let target = str_field(action, "target_path").unwrap_or_default();
+    let label = if target.trim().is_empty() {
+        String::new()
+    } else {
+        thing_label_for_path(target)
+    };
+    // An `emit_fact` is not an editable request: re-emitting it as one would change what the
+    // routine does, so it is preserved verbatim instead.
+    if str_field(action, "kind") != Some("emit_request") {
+        return None;
+    }
+    let target_path = (!target.trim().is_empty()).then(|| target.to_owned());
+    let payload = action.get("payload_override");
+    let field = |key: &str| payload.and_then(|p| p.get(key));
+
+    let built = match schema {
+        "switch@1" | "outlet@1" | "fan@1" => RoutineAction {
+            kind: ActionKind::Light,
+            target: label,
+            target_path: target_path.clone(),
+            turn_on: field("on").and_then(Value::as_bool).unwrap_or(true),
+            brightness_pct: 100,
+            notify_message: String::new(),
+        },
+        "brightness@1" => {
+            let level = field("level").and_then(Value::as_f64).unwrap_or(1.0);
+            RoutineAction {
+                kind: ActionKind::Light,
+                target: label,
+                target_path: target_path.clone(),
+                turn_on: level > 0.0,
+                brightness_pct: ((normalize_brightness_unit(level) * 100.0).round() as u16)
+                    .clamp(1, 100) as u8,
+                notify_message: String::new(),
+            }
+        }
+        "lock@1" => RoutineAction {
+            kind: ActionKind::Lock,
+            target: label,
+            target_path: target_path.clone(),
+            turn_on: field("locked").and_then(Value::as_bool).unwrap_or(true),
+            brightness_pct: 100,
+            notify_message: String::new(),
+        },
+        "cover@1" | "blind@1" => RoutineAction {
+            kind: ActionKind::Cover,
+            target: label,
+            target_path: target_path.clone(),
+            turn_on: field("position").and_then(Value::as_f64).unwrap_or(0.0) >= 0.5,
+            brightness_pct: 100,
+            notify_message: String::new(),
+        },
+        "notify.send.request@1" => RoutineAction {
+            kind: ActionKind::Notify,
+            target: if label.is_empty() {
+                "Household".to_owned()
+            } else {
+                label
+            },
+            target_path: target_path.clone(),
+            turn_on: true,
+            brightness_pct: 100,
+            notify_message: field("body")
+                .or_else(|| field("message"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        },
+        _ => return None,
+    };
+    Some(built)
 }
 
 /// Turns a routine/scene id into a calm title (`flow-garage-motion` -> `"Garage Motion"`).
@@ -2641,11 +4782,11 @@ fn describe_emit_action(action: &Value) -> String {
             None => format!("Dim {name}"),
         },
         "lock@1" => match field("locked").and_then(Value::as_bool) {
-            Some(false) => format!("Ask to unlock {name}"),
+            Some(false) => format!("Unlock {name}"),
             _ => format!("Lock {name}"),
         },
         "cover@1" => match field("position").and_then(Value::as_f64) {
-            Some(position) if position >= 0.5 => format!("Ask to open {name}"),
+            Some(position) if position >= 0.5 => format!("Open {name}"),
             Some(_) => format!("Close {name}"),
             None => format!("Move {name}"),
         },
@@ -2875,13 +5016,38 @@ struct TriggerWire {
     target_kind: &'static str,
     target_value: String,
     schema: &'static str,
-    predicates: Vec<Value>,
     transform: Value,
+}
+
+/// The predicates a regenerated trigger needs for its own schema.
+fn trigger_predicates(spec: &RoutineSpec) -> Vec<Value> {
+    match spec.trigger_kind {
+        TriggerKind::Sunset => vec![json!({
+            "op": "field_equals",
+            "pointer": "above_horizon",
+            "value": false
+        })],
+        TriggerKind::TimeOfDay => vec![json!({
+            "op": "time_of_day",
+            "hour": spec.time_hour.min(23),
+            "minute": spec.time_minute.min(59),
+            "timezone": { "kind": "local" }
+        })],
+        TriggerKind::Motion => vec![json!({
+            "op": "field_equals",
+            "pointer": "detected",
+            "value": true
+        })],
+        TriggerKind::VacantFor => vec![json!({
+            "op": "field_equals",
+            "pointer": "occupied",
+            "value": false
+        })],
+    }
 }
 
 /// Resolves the builder's trigger against the live snapshot, falling back to a path glob.
 fn resolve_trigger(state: &State, spec: &RoutineSpec) -> TriggerWire {
-    let identity = json!({ "kind": "identity" });
     match spec.trigger_kind {
         TriggerKind::Sunset => {
             let (target_kind, target_value) = trigger_target(state, "sun@1", None, "/astronomy/**");
@@ -2889,12 +5055,9 @@ fn resolve_trigger(state: &State, spec: &RoutineSpec) -> TriggerWire {
                 target_kind,
                 target_value,
                 schema: "sun@1",
-                predicates: vec![json!({
-                    "op": "field_equals",
-                    "pointer": "above_horizon",
-                    "value": false
-                })],
-                transform: identity,
+                transform: json!({
+                    "kind": "identity"
+                }),
             }
         }
         TriggerKind::TimeOfDay => {
@@ -2904,13 +5067,9 @@ fn resolve_trigger(state: &State, spec: &RoutineSpec) -> TriggerWire {
                 target_kind,
                 target_value,
                 schema: "clock.tick@1",
-                predicates: vec![json!({
-                    "op": "time_of_day",
-                    "hour": spec.time_hour.min(23),
-                    "minute": spec.time_minute.min(59),
-                    "timezone": { "kind": "utc" }
-                })],
-                transform: identity,
+                transform: json!({
+                    "kind": "identity"
+                }),
             }
         }
         TriggerKind::Motion => {
@@ -2920,17 +5079,15 @@ fn resolve_trigger(state: &State, spec: &RoutineSpec) -> TriggerWire {
                 target_kind,
                 target_value,
                 schema: "motion@1",
-                predicates: vec![json!({
-                    "op": "field_equals",
-                    "pointer": "detected",
-                    "value": true
-                })],
-                transform: identity,
+                transform: json!({
+                    "kind": "identity"
+                }),
             }
         }
         TriggerKind::VacantFor => {
+            let room = (!spec.room.trim().is_empty()).then_some(spec.room.as_str());
             let (target_kind, target_value) =
-                trigger_target(state, "occupancy@1", None, "/home/**");
+                trigger_target(state, "occupancy@1", room, "/home/**");
             let vacant = json!({
                 "op": "field_equals",
                 "pointer": "occupied",
@@ -2941,7 +5098,6 @@ fn resolve_trigger(state: &State, spec: &RoutineSpec) -> TriggerWire {
                 target_kind,
                 target_value,
                 schema: "occupancy@1",
-                predicates: vec![vacant.clone()],
                 transform: json!({
                     "kind": "hold",
                     "predicate": vacant,
@@ -2968,29 +5124,42 @@ fn trigger_target(
     });
     match found {
         Some(thing) => ("exact_path", thing.primary_path.clone()),
+        // A named room with no matching sensor must never fall back to a house-wide glob: that
+        // would silently widen "motion in the bedroom" to "motion anywhere".
+        None if room.is_some() => ("exact_path", format!("/nonexistent/{schema}")),
         None => ("path_glob", fallback_glob.to_owned()),
     }
 }
 
 /// Resolves the builder's action to one live Thing and its request schema + payload.
-fn resolve_action(state: &State, spec: &RoutineSpec) -> Option<Value> {
-    let (path, schema, payload) = match spec.action_kind {
+fn resolve_action(state: &State, action: &RoutineAction) -> Option<Value> {
+    // An authoritative path wins over the label, so two adapters that share a room and device
+    // name can never be confused for one another.
+    let bound = action.target_path.as_deref().and_then(|path| {
+        state
+            .things
+            .iter()
+            .find(|thing| thing.primary_path == path)
+    });
+    let (path, schema, payload) = match action.kind {
         ActionKind::Light => {
-            let thing = find_target_thing(state, &spec.target, &["brightness@1", "switch@1"])?;
+            let thing = bound
+                .or_else(|| find_target_thing(state, &action.target, compilable_schemas(action.kind)))?;
             let accepts_brightness = thing.schemas_accepted.iter().any(|s| s == "brightness@1");
-            let accepts_switch = thing.schemas_accepted.iter().any(|s| s == "switch@1");
+            // An outlet or fan takes the same `{ on }` payload as a switch, under its own schema.
+            let on_schema = ["switch@1", "outlet@1", "fan@1"]
+                .into_iter()
+                .find(|schema| thing.schemas_accepted.iter().any(|s| s == schema));
             let path = thing.primary_path.clone();
-            if spec.turn_on {
+            if action.turn_on {
                 if accepts_brightness {
-                    let level = f64::from(spec.brightness_pct.min(100)) / 100.0;
+                    let level = f64::from(action.brightness_pct.min(100)) / 100.0;
                     (path, "brightness@1", json!({ "level": level }))
-                } else if accepts_switch {
-                    (path, "switch@1", json!({ "on": true }))
                 } else {
-                    return None;
+                    (path, on_schema?, json!({ "on": true }))
                 }
-            } else if accepts_switch {
-                (path, "switch@1", json!({ "on": false }))
+            } else if let Some(schema) = on_schema {
+                (path, schema, json!({ "on": false }))
             } else if accepts_brightness {
                 (path, "brightness@1", json!({ "level": 0.0 }))
             } else {
@@ -2998,21 +5167,24 @@ fn resolve_action(state: &State, spec: &RoutineSpec) -> Option<Value> {
             }
         }
         ActionKind::Lock => {
-            let thing = find_target_thing(state, &spec.target, &["lock@1"])?;
+            let thing = bound
+                .or_else(|| find_target_thing(state, &action.target, compilable_schemas(action.kind)))?;
             (
                 thing.primary_path.clone(),
                 "lock@1",
-                json!({ "locked": spec.turn_on }),
+                json!({ "locked": action.turn_on }),
             )
         }
         ActionKind::Cover => {
-            let thing = find_target_thing(state, &spec.target, &["cover@1"])?;
-            let position = if spec.turn_on { 1.0 } else { 0.0 };
-            (
-                thing.primary_path.clone(),
-                "cover@1",
-                json!({ "position": position }),
-            )
+            let thing = bound
+                .or_else(|| find_target_thing(state, &action.target, compilable_schemas(action.kind)))?;
+            let position = if action.turn_on { 1.0 } else { 0.0 };
+            let schema = if thing.schemas_accepted.iter().any(|s| s == "blind@1") {
+                "blind@1"
+            } else {
+                "cover@1"
+            };
+            (thing.primary_path.clone(), schema, json!({ "position": position }))
         }
         ActionKind::Notify => {
             let thing = state.things.iter().find(|t| {
@@ -3024,7 +5196,7 @@ fn resolve_action(state: &State, spec: &RoutineSpec) -> Option<Value> {
                 thing.primary_path.clone(),
                 "notify.send.request@1",
                 // `notify.send.request@1` requires a non-empty `body` field.
-                json!({ "body": spec.notify_message }),
+                json!({ "body": action.notify_message }),
             )
         }
     };
@@ -3038,6 +5210,297 @@ fn resolve_action(state: &State, spec: &RoutineSpec) -> Option<Value> {
     }))
 }
 
+/// Serializes one `ONLY IF` condition into a FlowSpec predicate, or `None` when unresolved.
+///
+/// The engine evaluates predicates against the trigger event's own payload, so only conditions
+/// that read that payload are emitted. `RoutineCondition::is_supported_for` is the gate.
+fn condition_predicate(_state: &State, condition: &RoutineCondition) -> Option<Value> {
+    match condition {
+        RoutineCondition::AfterSunset => Some(json!({
+            "op": "field_equals",
+            "pointer": "above_horizon",
+            "value": false
+        })),
+        RoutineCondition::Daytime => Some(json!({
+            "op": "field_equals",
+            "pointer": "above_horizon",
+            "value": true
+        })),
+        RoutineCondition::TimeWindow {
+            from_hour,
+            from_minute,
+            to_hour,
+            to_minute,
+        } => Some(json!({
+            "op": "time_of_day",
+            "hour": (*from_hour).min(23),
+            "minute": (*from_minute).min(59),
+            "end_hour": (*to_hour).min(23),
+            "end_minute": (*to_minute).min(59),
+            "timezone": { "kind": "local" }
+        })),
+        // The engine cannot read another Thing's retained state from a trigger event, so a
+        // cross-Thing condition is refused rather than compiled into something that never fires.
+        RoutineCondition::DeviceState { .. } => None,
+    }
+}
+
+/// Merges an edited [`RoutineSpec`] into the live `FlowSpec` it came from.
+///
+/// The rule is **only replace what the person actually changed**. `base_spec` is what
+/// [`routine_spec_from_raw`] derived from `base` when the editor opened, so any clause whose
+/// derived form still equals the base is re-emitted byte-for-byte from `base` rather than
+/// regenerated. That is what keeps a no-op edit a no-op: script and hold transforms, unknown
+/// predicate operators, per-action deadlines and idempotency templates, `emit_fact` actions,
+/// delivery, execution mode, `enabled` and any unknown top-level field all survive.
+///
+/// Returns `None` when an edited clause cannot be resolved to a live Thing, so the caller can
+/// refuse the save instead of inventing a path.
+fn synthesise_flow_spec(
+    state: &State,
+    spec: &RoutineSpec,
+    id: &str,
+    base: Option<&Value>,
+    base_spec: Option<&RoutineSpec>,
+) -> Option<Value> {
+    let base_predicates = array_field(base.unwrap_or(&Value::Null), "filter_predicates");
+    let base_actions = array_field(base.unwrap_or(&Value::Null), "emit_actions");
+
+    // ---- WHEN -------------------------------------------------------------------------
+    // A trigger the editor could not read (`base_spec` is None for an unknown schema) is left
+    // exactly as the hub has it; the same holds for a trigger the person did not touch.
+    let trigger_unchanged = base_spec.is_some_and(|original| {
+        original.trigger_kind == spec.trigger_kind
+            && original.sunset_offset_min == spec.sunset_offset_min
+            && original.time_hour == spec.time_hour
+            && original.time_minute == spec.time_minute
+            && original.room == spec.room
+            && original.vacant_minutes == spec.vacant_minutes
+    });
+    let keep_base_trigger = base.is_some() && (base_spec.is_none() || trigger_unchanged);
+
+    let trigger = resolve_trigger(state, spec);
+    if !keep_base_trigger && spec.trigger_kind == TriggerKind::Sunset && spec.sunset_offset_min != 0 {
+        // The engine's sun trigger is a level test on `above_horizon`; it cannot express an
+        // offset, so refusing beats silently saving "at sunset".
+        return None;
+    }
+
+    // ---- ONLY IF ----------------------------------------------------------------------
+    // Conditions the person added become predicates; conditions that came from the hub are
+    // already in `base_predicates` and are preserved verbatim.
+    let mut predicates: Vec<Value> = Vec::new();
+    for condition in &spec.conditions {
+        // A condition that came from the hub is already in `base_predicates` and is preserved
+        // verbatim, so it is never re-checked against what the editor can express.
+        let from_base = base_spec
+            .is_some_and(|original| original.conditions.iter().any(|c| c.key() == condition.key()));
+        if from_base {
+            continue;
+        }
+        if !condition.is_supported_for(spec.trigger_kind) {
+            return None;
+        }
+        predicates.push(condition_predicate(state, condition)?);
+    }
+
+    // ---- THEN -------------------------------------------------------------------------
+    // Draft rows map onto the *editable* subset of the hub's actions, in order. Indexing the
+    // raw `emit_actions` array instead would misalign every row after an unexpressible action
+    // and could silently drop one.
+    let editable_base: Vec<&Value> = base_actions
+        .iter()
+        .filter(|original| routine_action_from_emit(original).is_some())
+        .collect();
+    let draft_actions = spec.actions();
+    let mut actions: Vec<Value> = Vec::with_capacity(base_actions.len().max(draft_actions.len()));
+    let mut base_cursor = 0usize;
+    for action in &draft_actions {
+        // Skip any unexpressible hub action that sat before this row, keeping it in place.
+        while base_cursor < base_actions.len()
+            && routine_action_from_emit(&base_actions[base_cursor]).is_none()
+        {
+            actions.push(base_actions[base_cursor].clone());
+            base_cursor += 1;
+        }
+        let untouched = editable_base
+            .iter()
+            .find(|original| routine_action_from_emit(original).as_ref() == Some(action));
+        match untouched {
+            // Re-emit the hub's own action so deadline, idempotency template and any extra
+            // payload fields survive untouched.
+            Some(original) => actions.push((*original).clone()),
+            None => actions.push(resolve_action(state, action)?),
+        }
+        if base_cursor < base_actions.len()
+            && routine_action_from_emit(&base_actions[base_cursor]).is_some()
+        {
+            base_cursor += 1;
+        }
+    }
+    // Anything the editor dropped or could not express stays, in its original position.
+    while base_cursor < base_actions.len() {
+        let original = &base_actions[base_cursor];
+        if routine_action_from_emit(original).is_none()
+            || !actions.iter().any(|action| action == original)
+        {
+            actions.push(original.clone());
+        }
+        base_cursor += 1;
+    }
+    if actions.len() > MAX_ROUTINE_ACTIONS {
+        return None;
+    }
+
+    // ---- Assemble ---------------------------------------------------------------------
+    let mut merged = base.cloned().unwrap_or_else(|| json!({}));
+    if !merged.is_object() {
+        merged = json!({});
+    }
+    let obj = merged.as_object_mut()?;
+
+    obj.insert("id".to_owned(), json!(id));
+    // `enabled` follows the switch the person can see, never a stale base value.
+    obj.insert(
+        "enabled".to_owned(),
+        json!(state.flows.iter().any(|f| f.id == id && f.active) || !base.is_some()),
+    );
+
+    if !keep_base_trigger {
+        let mut route = obj
+            .get("trigger_route")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        if !route.is_object() {
+            route = json!({});
+        }
+        if let Some(route_obj) = route.as_object_mut() {
+            route_obj.insert(
+                "filter".to_owned(),
+                json!({
+                    "target": {
+                        "kind": trigger.target_kind,
+                        "value": trigger.target_value
+                    },
+                    "schema": { "kind": "exact", "value": trigger.schema },
+                    "include_retained": true
+                }),
+            );
+            route_obj
+                .entry("delivery".to_owned())
+                .or_insert_with(|| json!({ "class": "latest", "capacity": 64 }));
+            route_obj
+                .entry("execution_mode".to_owned())
+                .or_insert_with(|| json!({ "mode": "single" }));
+        }
+        obj.insert("trigger_route".to_owned(), route);
+
+        // A regenerated trigger needs its own predicate; the old one no longer applies.
+        predicates.splice(0..0, trigger_predicates(spec));
+        // The old trigger's own predicate no longer applies to the new trigger schema.
+        let old_schema = base
+            .and_then(|b| b.get("trigger_route"))
+            .and_then(|route| route.get("filter"))
+            .and_then(|filter| filter.get("schema"))
+            .and_then(|schema| schema.get("value"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let mut trigger_predicate_seen = false;
+        let mut kept: Vec<Value> = Vec::new();
+        for predicate in base_predicates {
+            if is_editor_owned_predicate(predicate, old_schema) && !trigger_predicate_seen {
+                trigger_predicate_seen = true;
+                continue;
+            }
+            kept.push(predicate.clone());
+        }
+        kept.extend(predicates);
+        obj.insert("filter_predicates".to_owned(), Value::Array(kept));
+        obj.insert("transform".to_owned(), trigger.transform.clone());
+    } else {
+        let mut kept: Vec<Value> = base_predicates.to_vec();
+        kept.extend(predicates);
+        obj.insert("filter_predicates".to_owned(), Value::Array(kept));
+    }
+
+    obj.insert("emit_actions".to_owned(), Value::Array(actions));
+
+    Some(merged)
+}
+
+/// The accepted schemas a routine action of `kind` can actually be compiled against.
+///
+/// Offering and compiling share this one table, so a target that appears in the picker can
+/// always be saved — an outlet-only or fan-only Thing is no longer offered and then silently
+/// degraded to "local only".
+pub fn compilable_schemas(kind: ActionKind) -> &'static [&'static str] {
+    match kind {
+        ActionKind::Light => &["brightness@1", "switch@1", "outlet@1", "fan@1"],
+        ActionKind::Lock => &["lock@1"],
+        ActionKind::Cover => &["cover@1", "blind@1"],
+        ActionKind::Notify => &["notify.send.request@1"],
+    }
+}
+
+/// Resolves the request schema and payload for one cover or blind position.
+fn cover_request_payload(state: &State, path: &str, clamped: f64) -> (&'static str, Value) {
+    let is_blind = state.things.iter().any(|t| {
+        t.primary_path == path
+            && t.schemas_accepted
+                .iter()
+                .any(|s| s == "blind@1" || s == "blind.request@1")
+    });
+    if is_blind {
+        (
+            "blind@1",
+            json!({ "target_position": (clamped * 100.0).round() as u8 }),
+        )
+    } else {
+        ("cover@1", json!({ "position": clamped }))
+    }
+}
+
+/// Sends one cover or blind position request.
+fn send_cover_request(state: &mut State, path: String, position: f32) -> Vec<Effect> {
+    if !state.preview_mode && !state.connection.is_connected() {
+        state.last_error = Some("Offline — unable to move door".to_owned());
+        return Vec::new();
+    }
+    let clamped = (f64::from(position.clamp(0.0, 1.0)) * 100.0).round() / 100.0;
+    let (target_schema, req_payload) = cover_request_payload(state, &path, clamped);
+    if !state.connection.is_connected() {
+        let label = if clamped <= 0.01 { "closed" } else { "open" };
+        state.values.insert(
+            (path.clone(), target_schema.to_owned()),
+            json!({ "position": clamped, "state": label }),
+        );
+        push_local_preview_event(state, &path, target_schema, req_payload);
+        return Vec::new();
+    }
+    let set_key = (path.clone(), target_schema.to_owned());
+    state.pending_sets.insert(
+        set_key,
+        PendingSet {
+            target: clamped as f32,
+            dragging: false,
+            settle_ticks: CAS_SETTLE_TICKS,
+            last_suppressed: None,
+            optimistic: None,
+        },
+    );
+    vec![Effect::SendRequest {
+        body: SubmitRequestBody {
+            path,
+            schema: target_schema.to_owned(),
+            payload: req_payload,
+            deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
+            caused_by: None,
+        },
+        rollback: None,
+    }]
+}
+
+/// Finds the live Thing an action or condition refers to.
 fn find_target_thing<'a>(
     state: &'a State,
     target: &str,
@@ -3058,41 +5521,13 @@ fn find_target_thing<'a>(
     })
 }
 
-/// `"{Room} {Name}"` label used by the routine builder's target chips.
+/// `"{Room} {Name}"` label used by the routine builder's target lists.
 fn thing_label(thing: &ThingRecord) -> String {
     format!(
         "{} {}",
         human_room_name(&parent_prefix(&thing.primary_path)),
         human_thing_name(&thing.primary_path)
     )
-}
-
-/// Synthesises a flow specification JSON document from the visual builder.
-///
-/// Returns `None` when the action target cannot be resolved to a live Thing, so the caller
-/// keeps the routine local-only instead of inventing a path.
-fn synthesise_flow_spec(state: &State, spec: &RoutineSpec, id: &str) -> Option<Value> {
-    let trigger = resolve_trigger(state, spec);
-    let action = resolve_action(state, spec)?;
-    Some(json!({
-        "id": id,
-        "enabled": true,
-        "trigger_route": {
-            "filter": {
-                "target": {
-                    "kind": trigger.target_kind,
-                    "value": trigger.target_value
-                },
-                "schema": { "kind": "exact", "value": trigger.schema },
-                "include_retained": true
-            },
-            "delivery": { "class": "latest", "capacity": 64 },
-            "execution_mode": { "mode": "single" }
-        },
-        "filter_predicates": trigger.predicates,
-        "transform": trigger.transform,
-        "emit_actions": [action]
-    }))
 }
 
 fn push_local_preview_event(state: &mut State, path: &str, schema: &str, payload: Value) {
@@ -3680,6 +6115,145 @@ pub fn path_matches_prefix(path: &str, prefix: &str) -> bool {
         || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
 }
 
+/// Returns `true` when `path` sits under an adapter, system or utility namespace.
+///
+/// Used to keep adapter namespaces (`Energy`, `Weather`, `Simulated`, …) out of routine rooms
+/// and targets. Matching is on whole path segments, never on substrings.
+pub fn is_namespace_noise(path: &str) -> bool {
+    const NOISE: &[&str] = &[
+        "adapters",
+        "adapter",
+        "system",
+        "clock",
+        "principals",
+        "net",
+        "vault",
+        "recorder",
+        "flow",
+        "flows",
+        "internal",
+        "diagnostics",
+        "astronomy",
+        "energy",
+        "weather",
+        "simulated",
+        "unassigned",
+        "hassio",
+        "backup",
+        "update",
+        "updates",
+        "tts",
+        "automation",
+        "automations",
+    ];
+    path.split('/')
+        .filter(|segment| !segment.is_empty())
+        .take(2)
+        .any(|segment| NOISE.contains(&segment.to_ascii_lowercase().as_str()))
+}
+
+/// Returns `true` when a human room label is an adapter namespace rather than a real room.
+pub fn is_namespace_noise_label(label: &str) -> bool {
+    const NOISE_LABELS: &[&str] = &[
+        "adapters",
+        "adapter",
+        "system",
+        "clock",
+        "principals",
+        "external",
+        "vault",
+        "recorder",
+        "flow",
+        "flows",
+        "internal",
+        "diagnostics",
+        "astronomy",
+        "energy",
+        "weather",
+        "simulated",
+        "unassigned",
+        "hassio",
+        "backup",
+        "update",
+        "updates",
+        "tts",
+        "automation",
+        "automations",
+    ];
+    NOISE_LABELS.contains(&label.trim().to_ascii_lowercase().as_str())
+}
+
+/// The single `GrantTarget` a scene re-capture can be scoped to.
+enum CaptureScope {
+    /// One kept device: named exactly, so nothing else can be swept in.
+    Exact(String),
+    /// Several kept devices: the deepest shared prefix, as a glob.
+    Glob(String),
+}
+
+impl CaptureScope {
+    /// Serialized `GrantTarget` for `scene.capture.request@1`, or `None` when the scope would
+    /// be a root glob (`//**`), which the hub rejects.
+    fn to_grant_target(&self) -> Option<Value> {
+        match self {
+            Self::Exact(path) => Some(json!({ "kind": "exact_path", "value": path })),
+            Self::Glob(prefix) if prefix == "/" => None,
+            Self::Glob(prefix) => {
+                Some(json!({ "kind": "path_glob", "value": format!("{prefix}/**") }))
+            }
+        }
+    }
+
+    /// Whether a re-capture scoped to this target would also pick up `path`.
+    fn covers(&self, path: &str) -> bool {
+        match self {
+            Self::Exact(only) => path == only,
+            Self::Glob(prefix) => path_matches_prefix(path, prefix),
+        }
+    }
+}
+
+/// Chooses the tightest capture scope that still covers every kept path.
+fn capture_scope(kept_paths: &[&str]) -> CaptureScope {
+    match kept_paths {
+        [only] => CaptureScope::Exact((*only).to_owned()),
+        _ => CaptureScope::Glob(deepest_common_prefix(kept_paths)),
+    }
+}
+
+/// Deepest path prefix shared by every path in `paths` (`"/home"` when they all live under it).
+pub fn deepest_common_prefix(paths: &[&str]) -> String {
+    let Some(first) = paths.first() else {
+        return "/".to_owned();
+    };
+    let mut segments: Vec<&str> = first.split('/').filter(|s| !s.is_empty()).collect();
+    for path in &paths[1..] {
+        let other: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        let shared = segments
+            .iter()
+            .zip(other.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        segments.truncate(shared);
+    }
+    if segments.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{}", segments.join("/"))
+    }
+}
+
+/// `"{Room} {Name}"` label for a raw Thing path.
+pub fn thing_label_for_path(path: &str) -> String {
+    let room = human_room_name(&parent_prefix(path));
+    let name = human_thing_name(path);
+    if room.is_empty() || room == "Home" {
+        name
+    } else {
+        format!("{room} {name}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4232,19 +6806,662 @@ mod tests {
     }
 
     #[test]
-    fn saving_a_routine_without_a_live_target_stays_local_only() {
+    fn saving_a_routine_without_a_live_target_is_refused_with_a_reason() {
         let mut s = connected_state();
         s.things.clear();
         let before = s.flows.len();
         let _ = update(&mut s, Msg::OpenNewRoutine);
+        // With no discovered Things there is no hardcoded fallback group to offer, so the
+        // target stays empty.
+        assert!(s.routine_builder.spec.target.is_empty());
+
+        // An unresolvable target blocks the save with a reason rather than degrading to a
+        // local-only routine the hub never accepted.
         let effects = update(&mut s, Msg::SaveRoutine);
         assert!(effects.is_empty());
-        assert_eq!(s.routines_status.as_deref(), Some(LOCAL_ONLY_STATUS));
+        assert_eq!(s.flows.len(), before, "nothing may be added optimistically");
+        assert!(
+            s.routine_builder.open,
+            "the builder stays open so the reason is visible"
+        );
+        assert!(
+            s.routines_status
+                .as_deref()
+                .is_some_and(|status| status.contains("Nothing was changed")),
+            "{:?}",
+            s.routines_status
+        );
         assert!(s.last_error.is_none());
-        assert_eq!(s.flows.len(), before + 1);
-        let created = s.flows.last().expect("created routine");
-        assert!(created.id.starts_with("flow-exterior-lights"));
-        assert!(created.raw_spec.is_none());
+    }
+
+    #[test]
+    fn routine_target_options_come_only_from_real_discovered_things() {
+        let mut s = State::default();
+        let lights = s.routine_target_options(ActionKind::Light);
+        assert!(!lights.is_empty(), "preview fixtures expose dimmable things");
+        for option in &lights {
+            assert!(
+                s.things
+                    .iter()
+                    .any(|thing| thing.primary_path == option.path),
+                "every offered target must resolve to a live Thing: {option:?}"
+            );
+            assert!(
+                !option.label.contains("Exterior Lights")
+                    && !option.label.contains("Garage Lights"),
+                "hardcoded household light groups must not be offered"
+            );
+        }
+
+        // Adapter namespaces never become rooms or motion sources.
+        s.things.push(ThingRecord {
+            thing_id: ThingId {
+                id: "0196a100-0000-7000-8000-00000000e001".to_owned(),
+                generation: 1,
+            },
+            primary_path: "/energy/meter".to_owned(),
+            aliases: Vec::new(),
+            schemas_emitted: vec!["energy@1".to_owned()],
+            schemas_accepted: vec!["switch@1".to_owned()],
+            owner: Some("/adapters/energy".to_owned()),
+            created_at: String::new(),
+            mount_timestamps: BTreeMap::new(),
+        });
+        s.things.push(ThingRecord {
+            thing_id: ThingId {
+                id: "0196a100-0000-7000-8000-00000000e002".to_owned(),
+                generation: 1,
+            },
+            primary_path: "/weather/forecast".to_owned(),
+            aliases: Vec::new(),
+            schemas_emitted: vec!["weather@1".to_owned()],
+            schemas_accepted: vec!["switch@1".to_owned()],
+            owner: Some("/adapters/weather".to_owned()),
+            created_at: String::new(),
+            mount_timestamps: BTreeMap::new(),
+        });
+        assert!(!s.routine_room_options().iter().any(|r| r == "Energy"));
+        assert!(!s.routine_room_options().iter().any(|r| r == "Weather"));
+        assert!(
+            !s.routine_target_options(ActionKind::Light)
+                .iter()
+                .any(|option| option.path.starts_with("/energy/")
+                    || option.path.starts_with("/weather/")),
+            "adapter namespaces must never be offered as routine targets"
+        );
+    }
+
+    #[test]
+    fn editing_a_hub_routine_preserves_fields_the_editor_cannot_express() {
+        let mut s = connected_state();
+        let hub_spec = json!({
+            "id": "flow-hub",
+            "enabled": false,
+            "trigger_route": {
+                "filter": {
+                    "target": { "kind": "exact_path", "value": "/home/studio/motion" },
+                    "schema": { "kind": "exact", "value": "motion@1" },
+                    "include_retained": true
+                },
+                "delivery": { "class": "reliable", "capacity": 8 },
+                "execution_mode": { "mode": "restart" }
+            },
+            "filter_predicates": [
+                { "op": "field_equals", "pointer": "detected", "value": true },
+                { "op": "origin_is", "value": "human" }
+            ],
+            "transform": {
+                "kind": "script",
+                "steps": [{ "kind": "delay", "duration_ms": 500 }]
+            },
+            "emit_actions": [
+                {
+                    "kind": "emit_request",
+                    "target_path": "/home/studio/desk-lamp",
+                    "schema": "brightness@1",
+                    "deadline_ms": 9000,
+                    "idempotency_key": "key-1",
+                    "payload_override": { "level": 0.4 }
+                },
+                {
+                    "kind": "emit_fact",
+                    "target_path": "/home/studio/motion",
+                    "schema": "state@1",
+                    "payload_override": { "state": "on" }
+                }
+            ]
+        });
+        install_live_flow(&mut s, "ev-list-hub", hub_spec);
+
+        let flow = s.flows.first().expect("hub flow").clone();
+        assert!(flow.spec.is_some(), "a hub flow must carry an editable spec");
+        assert!(!flow.active, "enabled: false must survive the list parse");
+
+        let _ = update(&mut s, Msg::EditRoutine("flow-hub".to_owned()));
+        let effects = update(&mut s, Msg::SaveRoutine);
+        assert_eq!(effects.len(), 1);
+        let Effect::SendManagementRequest { body } = &effects[0] else {
+            panic!("expected an upsert");
+        };
+        let saved = &body.payload["spec"];
+        assert_eq!(saved["enabled"], json!(false), "enabled must not be reset");
+        assert_eq!(saved["trigger_route"]["delivery"]["class"], json!("reliable"));
+        assert_eq!(
+            saved["trigger_route"]["execution_mode"]["mode"],
+            json!("restart")
+        );
+        assert_eq!(saved["transform"]["kind"], json!("script"));
+        assert_eq!(saved["transform"]["steps"][0]["duration_ms"], json!(500));
+        assert!(
+            saved["filter_predicates"]
+                .as_array()
+                .is_some_and(|p| p.iter().any(|pred| pred["op"] == json!("origin_is"))),
+            "predicates the editor cannot express must survive"
+        );
+        assert_eq!(saved["emit_actions"][0]["deadline_ms"], json!(9000));
+        assert_eq!(saved["emit_actions"][0]["idempotency_key"], json!("key-1"));
+        assert!(
+            saved["emit_actions"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|action| action["kind"] == json!("emit_fact"))),
+            "unexpressible actions must survive"
+        );
+    }
+
+    #[test]
+    fn multi_action_then_cascade_round_trips_through_the_flow_spec() {
+        let mut s = connected_state();
+        let _ = update(&mut s, Msg::OpenNewRoutine);
+        s.routine_builder.spec.target = "Living Ceiling".to_owned();
+        s.routine_builder.spec.turn_on = true;
+        s.routine_builder.spec.brightness_pct = 80;
+        let _ = update(
+            &mut s,
+            Msg::AddRoutineAction(RoutineAction {
+                kind: ActionKind::Light,
+                target: "Kitchen Pendants".to_owned(),
+                target_path: Some("/home/kitchen/pendants".to_owned()),
+                turn_on: false,
+                brightness_pct: 100,
+                notify_message: String::new(),
+            }),
+        );
+        let _ = update(
+            &mut s,
+            Msg::AddRoutineAction(RoutineAction::new(ActionKind::Lock, "Entry Front Lock")),
+        );
+        let _ = update(
+            &mut s,
+            Msg::AddRoutineCondition(RoutineCondition::AfterSunset),
+        );
+        assert_eq!(s.routine_builder.spec.action_count(), 3);
+
+        let effects = update(&mut s, Msg::SaveRoutine);
+        let Effect::SendManagementRequest { body } = &effects[0] else {
+            panic!("expected an upsert");
+        };
+        let actions = body.payload["spec"]["emit_actions"]
+            .as_array()
+            .expect("emit_actions");
+        assert_eq!(actions.len(), 3, "every cascade action must be emitted");
+        assert_eq!(actions[0]["target_path"], json!("/home/living/ceiling"));
+        assert_eq!(actions[0]["schema"], json!("brightness@1"));
+        assert_eq!(actions[1]["target_path"], json!("/home/kitchen/pendants"));
+        assert_eq!(actions[1]["payload_override"]["on"], json!(false));
+        assert_eq!(actions[2]["target_path"], json!("/home/entry/front-lock"));
+        assert_eq!(actions[2]["schema"], json!("lock@1"));
+        assert!(
+            body.payload["spec"]["filter_predicates"]
+                .as_array()
+                .is_some_and(|p| p.len() >= 2),
+            "the ONLY IF condition must become a predicate"
+        );
+
+        // Reading the saved spec back must rebuild the same cascade.
+        let saved = body.payload["spec"].clone();
+        let rebuilt = routine_spec_from_raw(&saved);
+        assert_eq!(rebuilt.action_count(), 3);
+        assert_eq!(rebuilt.actions()[1].target, "Kitchen Pendants");
+        assert!(!rebuilt.actions()[1].turn_on);
+        assert_eq!(rebuilt.actions()[2].kind, ActionKind::Lock);
+        assert!(!rebuilt.conditions.is_empty());
+    }
+
+    #[test]
+    fn natural_language_prompt_builds_a_proposal_without_mutating_the_draft() {
+        let mut s = State::default();
+        let _ = update(&mut s, Msg::OpenNewRoutine);
+        let draft_before = s.routine_builder.spec.clone();
+        s.routine_builder.prompt = TextEdit::new(
+            "When motion is detected in Studio, turn on Studio Desk Lamp to 80%",
+        );
+
+        let _ = update(&mut s, Msg::SubmitRoutinePrompt);
+        let proposal = s.routine_proposal.clone().expect("a proposal");
+        assert!(!proposal.stale);
+        assert!(proposal.unresolved.is_empty(), "{:?}", proposal.unresolved);
+        assert_eq!(
+            s.routine_builder.spec, draft_before,
+            "a proposal must never mutate the draft"
+        );
+        assert!(
+            proposal
+                .items
+                .iter()
+                .any(|item| item.kind == ProposalClauseKind::When)
+        );
+        assert!(
+            proposal
+                .items
+                .iter()
+                .any(|item| item.kind == ProposalClauseKind::Then)
+        );
+        assert_eq!(proposal.candidate.trigger_kind, TriggerKind::Motion);
+        assert_eq!(proposal.candidate.room, "Studio");
+
+        let _ = update(&mut s, Msg::ApplyRoutineProposal);
+        assert!(s.routine_proposal.is_none());
+        assert_eq!(s.routine_builder.spec.trigger_kind, TriggerKind::Motion);
+        assert_eq!(s.routine_builder.spec.target, "Studio Desk Lamp");
+        assert_eq!(s.routine_builder.spec.brightness_pct, 80);
+    }
+
+    #[test]
+    fn a_stale_proposal_can_be_discarded_but_never_applied() {
+        let mut s = State::default();
+        let _ = update(&mut s, Msg::OpenNewRoutine);
+        s.routine_builder.prompt =
+            TextEdit::new("When motion is detected in Studio, turn on Studio Desk Lamp");
+        let _ = update(&mut s, Msg::SubmitRoutinePrompt);
+        assert!(s.routine_proposal.is_some());
+
+        // Editing the draft after the proposal was built pins it to an older draft.
+        let _ = update(&mut s, Msg::SetRoutineTriggerKind(TriggerKind::TimeOfDay));
+        assert!(s.routine_proposal.as_ref().is_some_and(|p| p.stale));
+
+        let before = s.routine_builder.spec.clone();
+        let _ = update(&mut s, Msg::ApplyRoutineProposal);
+        assert_eq!(s.routine_builder.spec, before, "a stale proposal must not apply");
+        assert!(s.routine_proposal.is_some(), "it stays visible so it can be read");
+        assert!(s.routines_status.is_some());
+
+        let _ = update(&mut s, Msg::DiscardRoutineProposal);
+        assert!(s.routine_proposal.is_none());
+    }
+
+    #[test]
+    fn cas_slider_ignores_stale_facts_until_the_server_confirms_the_target() {
+        let mut s = connected_state();
+        let fact = |id: &str, level: f64| Event {
+            id: id.to_owned(),
+            thing_id: ThingId {
+                id: "0196a100-0000-7000-8000-000000000001".to_owned(),
+                generation: 1,
+            },
+            path: "/home/living/ceiling".to_owned(),
+            schema: "brightness@1".to_owned(),
+            timestamp: "2026-12-01T19:00:00Z".to_owned(),
+            payload: json!({ "level": level }),
+            kind: EventKind::Fact,
+            causality: Causality {
+                trace_id: "0196a1dd-0000-7000-8000-0000000000aa".to_owned(),
+                caused_by: None,
+                hop_count: 16,
+                visited_buses: vec!["totem-local".to_owned()],
+            },
+            provenance: Provenance {
+                origin: Origin::Adapter,
+                tainted_by_external: false,
+                llm_derived: false,
+            },
+            emitter: "/adapters/homekit-controller".to_owned(),
+            idempotency_key: None,
+        };
+
+        // Dragging: intermediate facts must not move the thumb.
+        let _ = update(
+            &mut s,
+            Msg::SetDimmer {
+                path: "/home/living/ceiling".to_owned(),
+                level: 0.4,
+                commit: false,
+            },
+        );
+        let _ = update(&mut s, Msg::EventReceived(Box::new(fact("ev-stale-1", 0.72))));
+        assert_eq!(
+            s.latest_value("/home/living/ceiling", "brightness@1"),
+            Some(&json!({ "level": 0.4 })),
+            "a stale fact must not bounce a dragged slider"
+        );
+        assert_eq!(s.effective_dimmer_level("/home/living/ceiling"), Some(0.4));
+
+        // Committed: stale facts are still ignored while the server settles.
+        let _ = update(
+            &mut s,
+            Msg::SetDimmer {
+                path: "/home/living/ceiling".to_owned(),
+                level: 0.4,
+                commit: true,
+            },
+        );
+        let _ = update(&mut s, Msg::EventReceived(Box::new(fact("ev-stale-2", 0.72))));
+        assert_eq!(
+            s.latest_value("/home/living/ceiling", "brightness@1"),
+            Some(&json!({ "level": 0.4 }))
+        );
+        assert!(s.is_settling("/home/living/ceiling", "brightness@1"));
+
+        // Confirmation within tolerance ends the hold and lets the server win.
+        let _ = update(&mut s, Msg::EventReceived(Box::new(fact("ev-confirm", 0.41))));
+        assert_eq!(
+            s.latest_value("/home/living/ceiling", "brightness@1"),
+            Some(&json!({ "level": 0.41 }))
+        );
+        assert!(!s.is_settling("/home/living/ceiling", "brightness@1"));
+
+        // A later, genuinely different fact is accepted again.
+        let _ = update(&mut s, Msg::EventReceived(Box::new(fact("ev-after", 0.1))));
+        assert_eq!(
+            s.latest_value("/home/living/ceiling", "brightness@1"),
+            Some(&json!({ "level": 0.1 }))
+        );
+    }
+
+    #[test]
+    fn cas_hold_expires_and_a_rejection_clears_it_immediately() {
+        let mut s = connected_state();
+        let _ = update(
+            &mut s,
+            Msg::SetDimmer {
+                path: "/home/living/ceiling".to_owned(),
+                level: 0.3,
+                commit: true,
+            },
+        );
+        assert!(s.is_settling("/home/living/ceiling", "brightness@1"));
+        for _ in 0..=CAS_SETTLE_TICKS {
+            let _ = update(&mut s, Msg::DismissError);
+        }
+        assert!(
+            !s.is_settling("/home/living/ceiling", "brightness@1"),
+            "a committed hold must expire so the server eventually wins"
+        );
+
+        let _ = update(
+            &mut s,
+            Msg::SetDimmer {
+                path: "/home/living/ceiling".to_owned(),
+                level: 0.6,
+                commit: true,
+            },
+        );
+        let rejection = Event {
+            id: "ev-reject".to_owned(),
+            thing_id: ThingId {
+                id: "0196a100-0000-7000-8000-000000000001".to_owned(),
+                generation: 1,
+            },
+            path: "/home/living/ceiling".to_owned(),
+            schema: "brightness@1".to_owned(),
+            timestamp: "2026-12-01T19:00:00Z".to_owned(),
+            payload: json!({ "level": 0.6 }),
+            kind: EventKind::Rejection {
+                correlation_id: "0196a1ee-0000-7000-8000-0000000000bb".to_owned(),
+                reason: json!("busy"),
+            },
+            causality: Causality {
+                trace_id: "0196a1dd-0000-7000-8000-0000000000bb".to_owned(),
+                caused_by: None,
+                hop_count: 16,
+                visited_buses: vec!["totem-local".to_owned()],
+            },
+            provenance: Provenance {
+                origin: Origin::Adapter,
+                tainted_by_external: false,
+                llm_derived: false,
+            },
+            emitter: "/adapters/homekit-controller".to_owned(),
+            idempotency_key: None,
+        };
+        let _ = update(&mut s, Msg::EventReceived(Box::new(rejection)));
+        assert!(!s.is_settling("/home/living/ceiling", "brightness@1"));
+        assert!(s.last_error.is_some());
+    }
+
+    #[test]
+    fn lock_change_needs_an_armed_confirmation_and_rechecks_its_precondition() {
+        let mut s = connected_state();
+
+        // A bare click only arms the inline strip; nothing is sent.
+        let effects = update(
+            &mut s,
+            Msg::ArmLockConfirm {
+                path: "/home/entry/front-lock".to_owned(),
+                locked: false,
+            },
+        );
+        assert!(effects.is_empty(), "arming must not send a request");
+        assert!(s.lock_confirm.is_some());
+
+        let effects = update(
+            &mut s,
+            Msg::ConfirmLock {
+                path: "/home/entry/front-lock".to_owned(),
+                locked: false,
+            },
+        );
+        assert_eq!(effects.len(), 1, "confirming sends exactly one request");
+        match &effects[0] {
+            Effect::SendRequest { body, .. } => {
+                assert_eq!(body.schema, "lock@1");
+                assert_eq!(body.payload, json!({ "locked": false }));
+            }
+            other => panic!("expected SendRequest, got {other:?}"),
+        }
+        assert!(s.lock_confirm.is_none());
+
+        // Cancelling sends nothing.
+        let _ = update(
+            &mut s,
+            Msg::ArmLockConfirm {
+                path: "/home/entry/front-lock".to_owned(),
+                locked: false,
+            },
+        );
+        let effects = update(&mut s, Msg::CancelLockConfirm);
+        assert!(effects.is_empty());
+        assert!(s.lock_confirm.is_none());
+
+        // If the lock moved while the strip was open, confirming sends nothing.
+        let _ = update(
+            &mut s,
+            Msg::ArmLockConfirm {
+                path: "/home/entry/front-lock".to_owned(),
+                locked: false,
+            },
+        );
+        s.values.insert(
+            ("/home/entry/front-lock".to_owned(), "lock@1".to_owned()),
+            json!({ "locked": false, "state": 0 }),
+        );
+        let effects = update(
+            &mut s,
+            Msg::ConfirmLock {
+                path: "/home/entry/front-lock".to_owned(),
+                locked: false,
+            },
+        );
+        assert!(
+            effects.is_empty(),
+            "a changed precondition must cancel the request"
+        );
+        assert!(s.last_error.is_some());
+
+        // An unanswered strip disarms itself.
+        let _ = update(
+            &mut s,
+            Msg::ArmLockConfirm {
+                path: "/home/entry/front-lock".to_owned(),
+                locked: true,
+            },
+        );
+        for _ in 0..=LOCK_CONFIRM_TICKS {
+            let _ = update(&mut s, Msg::DismissError);
+        }
+        let effects = update(
+            &mut s,
+            Msg::ConfirmLock {
+                path: "/home/entry/front-lock".to_owned(),
+                locked: false,
+            },
+        );
+        assert!(effects.is_empty(), "an expired confirmation must send nothing");
+    }
+
+    #[test]
+    fn scene_inspector_lists_every_entry_and_delete_rolls_back_on_rejection() {
+        let mut s = connected_state();
+        let _ = update(
+            &mut s,
+            Msg::EventReceived(Box::new(management_event(
+                "ev-scene-inspect",
+                SCENE_LIST_RESPONSE_SCHEMA,
+                json!({
+                    "ok": true,
+                    "scenes": [{
+                        "id": "scene-movie-night",
+                        "name": "Movie Night",
+                        "entries": [
+                            {
+                                "target_path": "/home/living/ceiling",
+                                "schema": "brightness@1",
+                                "payload": { "level": 0.2 }
+                            },
+                            {
+                                "target_path": "/home/kitchen/pendants",
+                                "schema": "switch@1",
+                                "payload": { "on": false }
+                            }
+                        ],
+                        "captured_at": "2026-12-01T19:00:00Z"
+                    }]
+                }),
+            ))),
+        );
+
+        let _ = update(&mut s, Msg::InspectScene("scene-movie-night".to_owned()));
+        let inspector = &s.scene_inspector;
+        assert!(inspector.is_open());
+        assert_eq!(inspector.entries.len(), 2, "every entry must be inspectable");
+        assert_eq!(inspector.entries[0].label(), "Living Ceiling");
+        assert_eq!(inspector.entries[0].state_label(), "20%");
+        assert_eq!(inspector.entries[1].state_label(), "Off");
+
+        let _ = update(&mut s, Msg::ToggleSceneEntry(1));
+        assert_eq!(s.scene_inspector.excluded.len(), 1);
+        let _ = update(&mut s, Msg::ToggleSceneEntry(1));
+        assert!(s.scene_inspector.excluded.is_empty());
+
+        // Delete is two-step, enforced in the reducer rather than only by the view.
+        let refused = update(&mut s, Msg::DeleteScene("scene-movie-night".to_owned()));
+        assert!(refused.is_empty(), "an unarmed delete must send nothing");
+        assert_eq!(s.scenes.len(), 1);
+        assert!(s.routines_status.is_some());
+
+        let _ = update(&mut s, Msg::ArmSceneDelete);
+        let effects = update(&mut s, Msg::DeleteScene("scene-movie-night".to_owned()));
+        assert!(s.scenes.is_empty());
+        assert!(!s.scene_inspector.is_open());
+        assert_eq!(effects.len(), 1);
+        match &effects[0] {
+            Effect::SendManagementRequest { body } => {
+                assert_eq!(body.schema, SCENE_REMOVE_REQUEST_SCHEMA);
+                assert_eq!(body.payload, json!({ "id": "scene-movie-night" }));
+            }
+            other => panic!("expected SendManagementRequest, got {other:?}"),
+        }
+        let _ = update(
+            &mut s,
+            Msg::EventReceived(Box::new(management_event(
+                "ev-scene-remove-fail",
+                SCENE_REMOVE_RESPONSE_SCHEMA,
+                json!({
+                    "ok": false,
+                    "id": "scene-movie-night",
+                    "removed": false,
+                    "scenes": 1,
+                    "error": "scene is in use"
+                }),
+            ))),
+        );
+        assert_eq!(s.scenes.len(), 1, "a rejected delete must restore the scene");
+        assert_eq!(s.scenes[0].id, "scene-movie-night");
+        assert_eq!(s.routines_status.as_deref(), Some("scene is in use"));
+    }
+
+    #[test]
+    fn scene_edit_plan_refuses_to_silently_recapture_an_unchecked_device() {
+        let mut s = connected_state();
+        let _ = update(
+            &mut s,
+            Msg::EventReceived(Box::new(management_event(
+                "ev-scene-plan",
+                SCENE_LIST_RESPONSE_SCHEMA,
+                json!({
+                    "ok": true,
+                    "scenes": [{
+                        "id": "scene-evening",
+                        "name": "Evening",
+                        "entries": [
+                            {
+                                "target_path": "/home/living/ceiling",
+                                "schema": "brightness@1",
+                                "payload": { "level": 0.3 }
+                            },
+                            {
+                                "target_path": "/home/living/ambient",
+                                "schema": "switch@1",
+                                "payload": { "on": true }
+                            },
+                            {
+                                "target_path": "/home/kitchen/pendants",
+                                "schema": "switch@1",
+                                "payload": { "on": true }
+                            }
+                        ]
+                    }]
+                }),
+            ))),
+        );
+        let _ = update(&mut s, Msg::InspectScene("scene-evening".to_owned()));
+
+        // A single kept device is named exactly, so every other device can be left out and the
+        // scope matches the kept set and nothing else.
+        let _ = update(&mut s, Msg::ToggleSceneEntry(0));
+        let _ = update(&mut s, Msg::ToggleSceneEntry(1));
+        let plan = s.scene_edit_plan().expect("an exact plan");
+        assert_eq!(plan.kept, 1);
+        assert_eq!(plan.target["kind"], json!("exact_path"));
+        assert_eq!(plan.target["value"], json!("/home/kitchen/pendants"));
+
+        // Keeping two devices in one room needs a glob. The hub snapshots every cached state
+        // matching that glob and the schema union, so a device that is not in the scene but
+        // matches both would be pulled in. That is refused, never silently re-captured.
+        let _ = update(&mut s, Msg::ToggleSceneEntry(0));
+        let _ = update(&mut s, Msg::ToggleSceneEntry(1));
+        let _ = update(&mut s, Msg::ToggleSceneEntry(2));
+        let err = s
+            .scene_edit_plan()
+            .expect_err("a scope that would add a device must be refused");
+        assert!(err.contains("Living Ceiling"), "{err}");
+
+        // Leaving out a device that shares the kept scope is equally refused.
+        let _ = update(&mut s, Msg::ToggleSceneEntry(2));
+        let _ = update(&mut s, Msg::ToggleSceneEntry(1));
+        let err = s
+            .scene_edit_plan()
+            .expect_err("an unexpressible exclusion must be refused");
+        assert!(err.contains("Living Ambient"), "{err}");
     }
 
     #[test]

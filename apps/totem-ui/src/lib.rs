@@ -6,6 +6,7 @@
 
 pub mod client;
 pub mod fixtures;
+pub mod nl_parser;
 pub mod protocol;
 pub mod sse;
 pub mod state;
@@ -45,6 +46,85 @@ pub const SCENES: &[SceneEntry] = &[
         s.color_scheme = ColorScheme::Dark;
         s.section = Section::Routines;
         let _ = update(s, Msg::EditRoutine("flow-garage-vacant-5m".to_owned()));
+    }),
+    ("routines-prompt-dark", |s| {
+        s.color_scheme = ColorScheme::Dark;
+        s.section = Section::Routines;
+        let _ = update(s, Msg::OpenNewRoutine);
+        s.routine_builder.prompt = rune::TextEdit::new(
+            "When motion is detected in Studio, turn on Studio Desk Lamp to 80%",
+        );
+        let _ = update(s, Msg::SubmitRoutinePrompt);
+    }),
+    ("routines-cascade-dark", |s| {
+        s.color_scheme = ColorScheme::Dark;
+        s.section = Section::Routines;
+        let _ = update(s, Msg::OpenNewRoutine);
+        let _ = update(
+            s,
+            Msg::AddRoutineAction(crate::state::RoutineAction::new(
+                crate::state::ActionKind::Lock,
+                "Entry Front Lock",
+            )),
+        );
+        let _ = update(
+            s,
+            Msg::AddRoutineCondition(crate::state::RoutineCondition::AfterSunset),
+        );
+    }),
+    ("scenes-dark", |s| {
+        s.color_scheme = ColorScheme::Dark;
+        s.section = Section::Routines;
+        s.routines_tab = crate::state::RoutinesTab::Scenes;
+        s.scenes = vec![crate::state::SceneSummary {
+            id: "scene-movie-night".to_owned(),
+            name: "Movie Night".to_owned(),
+            entries: 2,
+            captured_at: Some("2026-12-01T19:00:00Z".to_owned()),
+            raw: serde_json::json!({
+                "id": "scene-movie-night",
+                "name": "Movie Night",
+                "entries": [
+                    {
+                        "target_path": "/home/living/ceiling",
+                        "schema": "brightness@1",
+                        "payload": { "level": 0.2 }
+                    },
+                    {
+                        "target_path": "/home/kitchen/pendants",
+                        "schema": "switch@1",
+                        "payload": { "on": false }
+                    }
+                ],
+                "captured_at": "2026-12-01T19:00:00Z"
+            }),
+        }];
+        let _ = update(s, Msg::InspectScene("scene-movie-night".to_owned()));
+    }),
+    ("scenes-empty-dark", |s| {
+        s.color_scheme = ColorScheme::Dark;
+        s.section = Section::Routines;
+        s.routines_tab = crate::state::RoutinesTab::Scenes;
+        s.scenes.clear();
+    }),
+    ("home-lock-confirm-dark", |s| {
+        s.color_scheme = ColorScheme::Dark;
+        s.section = Section::Home;
+        let _ = update(
+            s,
+            Msg::ArmLockConfirm {
+                path: "/home/entry/front-lock".to_owned(),
+                locked: false,
+            },
+        );
+    }),
+    ("system-adapters-expanded-dark", |s| {
+        s.color_scheme = ColorScheme::Dark;
+        s.section = Section::System;
+        let _ = update(
+            s,
+            Msg::ToggleAdapterExpanded("/adapters/homekit-controller".to_owned()),
+        );
     }),
     ("system-dark", |s| {
         s.color_scheme = ColorScheme::Dark;
@@ -489,6 +569,655 @@ mod tests {
         assert!(!rt.state.home_switcher_open);
     }
 
+    /// Presses an element by key, twice.
+    ///
+    /// Rune's headless runtime swallows the first press on a control that appeared, or became
+    /// enabled, since the previous pointer interaction: the press is consumed rebuilding the hit
+    /// tree. The helper therefore primes with one press and then presses for real.
+    ///
+    /// Only use this on **idempotent** controls (Parse, Apply, Cancel, Confirm, Arm, Inspect):
+    /// a toggle would fire twice. Toggles are driven through `update` instead.
+    fn click(rt: &mut rune::Runtime<State>, key: &str) {
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("control {key} should render"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    }
+
+    /// Marks the runtime dirty and renders, so a message dispatched straight onto `rt.state`
+    /// (rather than through a press) is reflected in the element tree.
+    fn settle(rt: &mut rune::Runtime<State>) {
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn lock_control_opens_a_confirm_strip_instead_of_unlocking_on_one_click() {
+        let mut rt = make_runtime(true);
+        // A bare click must not send anything; it only opens the inline strip.
+        click(&mut rt, "lock-btn-/home/entry/front-lock");
+        assert!(rt.state.lock_confirm.is_some(), "the strip must arm");
+        assert!(
+            rt.find("lock-confirm-/home/entry/front-lock").is_some(),
+            "the confirm strip must render"
+        );
+
+        // The strip is full width, so neither action is clipped by the fixed control slot.
+        let slot = rt
+            .presented("lock-confirm-/home/entry/front-lock")
+            .expect("strip rect")
+            .0;
+        assert!(slot[2] > 300.0, "the strip must not be clipped: {slot:?}");
+
+        // Cancelling closes the strip and sends nothing.
+        click(&mut rt, "lock-confirm-cancel-/home/entry/front-lock");
+        assert!(rt.state.lock_confirm.is_none());
+        assert!(rt.find("lock-confirm-/home/entry/front-lock").is_none());
+
+        // Re-arming and confirming actually requests the change.
+        click(&mut rt, "lock-btn-/home/entry/front-lock");
+        click(&mut rt, "lock-confirm-yes-/home/entry/front-lock");
+        assert!(rt.state.lock_confirm.is_none());
+    }
+
+    #[test]
+    fn routine_prompt_bar_produces_a_reviewable_proposal_and_applies_it() {
+        let mut rt = make_runtime(true);
+        let (nx, ny) = rt.find("nav-routines").expect("routines nav");
+        rt.pointer_down(nx, ny);
+        rt.pointer_up(nx, ny);
+        rt.frame(1.0 / 60.0);
+        let (bx, by) = rt.find("routine-new-btn").expect("new routine");
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("routine-prompt-input").is_some());
+
+        rt.state.routine_builder.prompt = rune::TextEdit::new(
+            "When motion is detected in Studio, turn on Studio Desk Lamp to 80%",
+        );
+        click(&mut rt, "routine-prompt-parse");
+
+        assert!(rt.state.routine_proposal.is_some());
+        assert!(
+            rt.find("routine-proposal").is_some(),
+            "the proposal preview must render before anything changes"
+        );
+        assert_ne!(
+            rt.state.routine_builder.spec.trigger_kind,
+            crate::state::TriggerKind::Motion,
+            "parsing must not mutate the draft"
+        );
+
+        click(&mut rt, "routine-proposal-apply");
+        assert!(rt.state.routine_proposal.is_none());
+        assert_eq!(
+            rt.state.routine_builder.spec.trigger_kind,
+            crate::state::TriggerKind::Motion
+        );
+    }
+
+    #[test]
+    fn routine_builder_offers_conditions_and_a_multi_action_cascade() {
+        let mut rt = make_runtime(true);
+        let (nx, ny) = rt.find("nav-routines").expect("routines nav");
+        rt.pointer_down(nx, ny);
+        rt.pointer_up(nx, ny);
+        rt.frame(1.0 / 60.0);
+        let (bx, by) = rt.find("routine-new-btn").expect("new routine");
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.find("routine-only-if-card").is_some());
+        assert!(rt.find("routine-then-card").is_some());
+        assert_eq!(rt.state.routine_builder.spec.action_count(), 1);
+
+        // Adding a condition is not idempotent, so it is driven through the state machine.
+        assert!(rt.find("routine-condition-add-sunset").is_some());
+        let _ = update(
+            &mut rt.state,
+            Msg::AddRoutineCondition(crate::state::RoutineCondition::AfterSunset),
+        );
+        settle(&mut rt);
+        assert_eq!(rt.state.routine_builder.spec.conditions.len(), 1);
+        assert!(rt.find("routine-condition-0").is_some());
+
+        // `Add action` sits at the bottom of the scrolling clause stack, so drive it through the
+        // state machine rather than a click that would land outside the clipped scroll viewport.
+        assert!(rt.find("routine-action-add-btn").is_some());
+        let _ = update(
+            &mut rt.state,
+            Msg::AddRoutineAction(crate::state::RoutineAction::new(
+                crate::state::ActionKind::Notify,
+                "Household",
+            )),
+        );
+        settle(&mut rt);
+        assert_eq!(rt.state.routine_builder.spec.action_count(), 2);
+        // Each action owns its own message slot, so a cascade of notifications stays editable.
+        assert_eq!(rt.state.routine_builder.notify_texts.len(), 2);
+
+        // Saving folds each editor back into its own action.
+        rt.state.routine_builder.notify_texts[1] = rune::TextEdit::new("Front door was left open");
+        let _ = update(&mut rt.state, Msg::SaveRoutine);
+        let saved = rt.state.flows.last().expect("saved routine");
+        let spec = saved.spec.as_ref().expect("spec");
+        assert_eq!(spec.then_more[0].notify_message, "Front door was left open");
+    }
+
+    #[test]
+    fn scene_row_opens_the_inspector_and_delete_is_two_step() {
+        let s = State {
+            // Deleting a scene is a hub operation, so the test runs against a connected hub.
+            connection: crate::state::ConnectionStatus::Connected {
+                bus_id: "bus-1".to_owned(),
+                principal: "/principals/root".to_owned(),
+                grant_epoch: 1,
+            },
+            preview_mode: false,
+            section: Section::Routines,
+            routines_tab: crate::state::RoutinesTab::Scenes,
+            scenes: vec![crate::state::SceneSummary {
+                id: "scene-movie-night".to_owned(),
+                name: "Movie Night".to_owned(),
+                entries: 2,
+                captured_at: Some("2026-12-01T19:00:00Z".to_owned()),
+                raw: serde_json::json!({
+                    "id": "scene-movie-night",
+                    "name": "Movie Night",
+                    "entries": [
+                        {
+                            "target_path": "/home/living/ceiling",
+                            "schema": "brightness@1",
+                            "payload": { "level": 0.2 }
+                        },
+                        {
+                            "target_path": "/home/kitchen/pendants",
+                            "schema": "switch@1",
+                            "payload": { "on": false }
+                        }
+                    ]
+                }),
+            }],
+            ..State::default()
+        };
+        let mut rt = rune::Runtime::new(s, view::view, (1280.0, 800.0), rune::Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        click(&mut rt, "scene-row-scene-movie-night");
+        assert!(rt.state.scene_inspector.is_open());
+        assert!(rt.find("scene-inspector").is_some());
+        assert!(
+            rt.find("scene-entry-0").is_some() && rt.find("scene-entry-1").is_some(),
+            "every entry must be inspectable"
+        );
+
+        // The first Delete press only arms; nothing is removed.
+        assert!(rt.find("scene-delete-idle").is_some());
+        let _ = update(&mut rt.state, Msg::ArmSceneDelete);
+        settle(&mut rt);
+        assert_eq!(rt.state.scenes.len(), 1, "arming must not delete");
+        assert!(rt.state.scene_inspector.delete_armed);
+        assert!(
+            rt.find("scene-delete-confirm-btn").is_some(),
+            "the confirming control only appears once Delete is armed"
+        );
+
+        let _ = update(
+            &mut rt.state,
+            Msg::DeleteScene("scene-movie-night".to_owned()),
+        );
+        settle(&mut rt);
+        assert!(rt.state.scenes.is_empty());
+        assert!(!rt.state.scene_inspector.is_open());
+    }
+
+    #[test]
+    fn empty_scenes_state_is_centred_in_its_card() {
+        let s = State {
+            section: Section::Routines,
+            routines_tab: crate::state::RoutinesTab::Scenes,
+            scenes: Vec::new(),
+            ..State::default()
+        };
+        let mut rt = rune::Runtime::new(s, view::view, (1280.0, 800.0), rune::Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        let card = rt.presented("scenes-card").expect("scenes card").0;
+        let title = rt.presented("scenes-empty-title").expect("empty title").0;
+        let card_cx = card[0] + card[2] / 2.0;
+        let title_cx = title[0] + title[2] / 2.0;
+        assert!(
+            (card_cx - title_cx).abs() < 2.0,
+            "the empty-state title must be horizontally centred: card {card:?} title {title:?}"
+        );
+        let card_cy = card[1] + card[3] / 2.0;
+        let title_cy = title[1] + title[3] / 2.0;
+        assert!(
+            (card_cy - title_cy).abs() < 40.0,
+            "the empty-state title must sit near the vertical centre: card {card:?} title {title:?}"
+        );
+    }
+
+    #[test]
+    fn adapter_rows_expand_to_show_their_mounted_paths_and_schemas() {
+        let mut rt = make_runtime(true);
+        let (nx, ny) = rt.find("nav-system").expect("system nav");
+        rt.pointer_down(nx, ny);
+        rt.pointer_up(nx, ny);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("adapter-row-/adapters/homekit-controller").is_some());
+        assert!(rt.find("adapter-paths-/adapters/homekit-controller").is_none());
+
+        // Expanding is a toggle, so it is driven through the state machine.
+        let _ = update(
+            &mut rt.state,
+            Msg::ToggleAdapterExpanded("/adapters/homekit-controller".to_owned()),
+        );
+        settle(&mut rt);
+        assert!(
+            rt.find("adapter-paths-/adapters/homekit-controller").is_some(),
+            "expanding an adapter must reveal its mounted paths and schemas"
+        );
+    }
+
+    #[test]
+    fn timeline_technical_details_are_human_readable() {
+        let mut rt = make_runtime(true);
+        let (nx, ny) = rt.find("nav-timeline").expect("timeline nav");
+        rt.pointer_down(nx, ny);
+        rt.pointer_up(nx, ny);
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "tl-row-0196a1c2-0003-7000-8000-00000000b012");
+        assert!(rt.find("trace-inspector").is_some());
+        // The disclosure is a toggle, so it is driven through the state machine.
+        assert!(rt.find("why-tech-toggle").is_some());
+        let _ = update(&mut rt.state, Msg::ToggleInspectorRawJson);
+        settle(&mut rt);
+        assert!(rt.find("why-tech-body").is_some());
+        assert!(
+            rt.find("why-copy-trace").is_some(),
+            "the full trace id must be copyable"
+        );
+    }
+
+    #[test]
+    fn the_rail_and_workspace_header_rules_meet_on_one_line() {
+        for dark in [true, false] {
+            let rt = make_runtime(dark);
+            let rail_sep = rt.presented("rail-hdr-sep").expect("rail header rule").0;
+            let header = rt.presented("workspace-header").expect("workspace header").0;
+            let header_bottom = header[1] + header[3];
+            assert!(
+                (rail_sep[1] - header_bottom).abs() < 1.5,
+                "the header rule must not step at the rail edge (dark={dark}): \
+                 rail rule y={} workspace header bottom y={header_bottom}",
+                rail_sep[1]
+            );
+        }
+    }
+
+    #[test]
+    fn no_card_stops_halfway_across_a_wide_window() {
+        for (nav, pane, card) in [
+            ("nav-routines", "routines-pane", "routines-card"),
+            ("nav-system", "system-pane", "adapters-table"),
+        ] {
+            let mut rt = make_runtime(true);
+            let (x, y) = rt.find(nav).expect("nav row");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+            let pane_rect = rt.presented(pane).expect("pane").0;
+            let card_rect = rt.presented(card).expect("card").0;
+            assert!(
+                card_rect[2] > pane_rect[2] - 80.0,
+                "{card} must fill the pane rather than stopping halfway: \
+                 card {card_rect:?} pane {pane_rect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rooms_with_the_same_display_name_merge_across_adapters() {
+        let mk = |id: &str, path: &str, owner: &str| crate::protocol::ThingRecord {
+            thing_id: crate::protocol::ThingId {
+                id: id.to_owned(),
+                generation: 1,
+            },
+            primary_path: path.to_owned(),
+            aliases: Vec::new(),
+            schemas_emitted: vec!["switch@1".to_owned()],
+            schemas_accepted: vec!["switch@1".to_owned()],
+            owner: Some(owner.to_owned()),
+            created_at: String::new(),
+            mount_timestamps: std::collections::BTreeMap::new(),
+        };
+
+        let mut s = State::default();
+        s.things.extend([
+            mk("m1", "/home/insteon/kitchen/pendants", "/adapters/insteon"),
+            mk("m2", "/home/lutron/kitchen/pendants", "/adapters/lutron"),
+            mk("m3", "/home/insteon/garage/lamp", "/adapters/insteon"),
+            mk("m4", "/home/lutron/garage/lamp", "/adapters/lutron"),
+            mk("m5", "/home/insteon/office/desk", "/adapters/insteon"),
+            mk("m6", "/home/hue/rooms/office/desk", "/adapters/hue"),
+        ]);
+
+        let rooms = s.rooms();
+        let kitchen = rooms
+            .iter()
+            .find(|r| r.label == "Kitchen")
+            .expect("one merged Kitchen room");
+        assert_eq!(
+            kitchen.count, 4,
+            "the fixture Kitchen plus both adapter Kitchens must merge"
+        );
+        assert_eq!(kitchen.prefixes.len(), 3, "{:?}", kitchen.prefixes);
+        assert_eq!(
+            rooms.iter().filter(|r| r.label == "Kitchen").count(),
+            1,
+            "a multi-protocol house must never show the same room twice"
+        );
+        assert_eq!(
+            rooms.iter().filter(|r| r.label == "Office").count(),
+            1,
+            "Office must merge across the Insteon and Hue prefixes"
+        );
+
+        // Selecting the merged room covers every adapter prefix that shares its name.
+        let _ = update(&mut s, Msg::SelectRoom(Some("Kitchen".to_owned())));
+        let groups = s.grouped_things();
+        assert_eq!(groups.len(), 1, "one merged Kitchen group");
+        assert_eq!(groups[0].0, "Kitchen");
+        assert_eq!(groups[0].1.len(), 4);
+        for thing in &groups[0].1 {
+            assert!(s.path_in_room(&thing.primary_path, "Kitchen"));
+        }
+
+        // A path prefix is still accepted and normalised to its label.
+        let _ = update(&mut s, Msg::SelectRoom(Some("/home/lutron/garage".to_owned())));
+        assert_eq!(s.selected_room.as_deref(), Some("Garage"));
+        let groups = s.grouped_things();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].1.len(), 3, "fixture Garage plus both adapter Garages");
+    }
+
+    #[test]
+    fn a_cover_never_moves_without_the_two_step_confirm() {
+        let mut s = connected();
+        // A committed cover write is refused outright: only `ConfirmCover` may send.
+        let effects = update(
+            &mut s,
+            Msg::SetCoverPosition {
+                path: "/home/garage/main-door".to_owned(),
+                position: 1.0,
+                commit: true,
+            },
+        );
+        assert!(effects.is_empty(), "a stray release must not actuate a cover");
+        assert!(s.last_error.is_some());
+
+        // Arming sends nothing; confirming sends exactly one request.
+        assert!(
+            update(
+                &mut s,
+                Msg::ArmCoverConfirm {
+                    path: "/home/garage/main-door".to_owned(),
+                    position: 1.0,
+                },
+            )
+            .is_empty(),
+            "arming must not send"
+        );
+        assert!(s.cover_confirm.is_some());
+
+        let effects = update(
+            &mut s,
+            Msg::ConfirmCover {
+                path: "/home/garage/main-door".to_owned(),
+                position: 1.0,
+            },
+        );
+        assert_eq!(effects.len(), 1);
+        assert!(s.cover_confirm.is_none());
+        assert!(
+            !s.cover_drag.contains_key("/home/garage/main-door"),
+            "a confirmed move must release the optimistic thumb"
+        );
+
+        // A confirm naming a different position is refused.
+        let _ = update(
+            &mut s,
+            Msg::ArmCoverConfirm {
+                path: "/home/garage/main-door".to_owned(),
+                position: 1.0,
+            },
+        );
+        assert!(
+            update(
+                &mut s,
+                Msg::ConfirmCover {
+                    path: "/home/garage/main-door".to_owned(),
+                    position: 0.0,
+                },
+            )
+            .is_empty(),
+            "a mismatched confirm must send nothing"
+        );
+
+        // Cancelling releases the thumb and sends nothing.
+        let _ = update(
+            &mut s,
+            Msg::ArmCoverConfirm {
+                path: "/home/garage/main-door".to_owned(),
+                position: 1.0,
+            },
+        );
+        assert!(update(&mut s, Msg::CancelCoverConfirm).is_empty());
+        assert!(s.cover_confirm.is_none());
+    }
+
+    #[test]
+    fn a_rejection_restores_the_optimistic_value_the_bus_refused() {
+        let mut s = connected();
+        let _ = update(
+            &mut s,
+            Msg::ToggleSwitch {
+                path: "/home/kitchen/counter".to_owned(),
+                on: true,
+            },
+        );
+        assert_eq!(
+            s.latest_value("/home/kitchen/counter", "switch@1"),
+            Some(&serde_json::json!({ "on": true }))
+        );
+
+        // The bus answers a denial with a synthetic rejection whose schema is
+        // `request.rejected@1`, not the schema that was requested.
+        let mut rejection = s.events.back().expect("event").clone();
+        rejection.id = "0196a1ff-0050-7000-8000-00000000cc01".to_owned();
+        rejection.path = "/home/kitchen/counter".to_owned();
+        rejection.schema = "request.rejected@1".to_owned();
+        rejection.kind = crate::protocol::EventKind::Rejection {
+            correlation_id: "0196a1ee-0000-7000-8000-0000000000cc".to_owned(),
+            reason: serde_json::json!("not permitted"),
+        };
+        let _ = update(&mut s, Msg::EventReceived(Box::new(rejection)));
+        assert_eq!(
+            s.latest_value("/home/kitchen/counter", "switch@1"),
+            Some(&serde_json::json!({ "on": false })),
+            "a refused write must not keep showing the value the bus denied"
+        );
+        assert!(
+            s.inflight_rollbacks.is_empty(),
+            "the rollback must be consumed, not left to misfire"
+        );
+    }
+
+    #[test]
+    fn a_no_op_edit_of_a_hub_routine_keeps_every_action_in_place() {
+        let mut s = connected();
+        // An unexpressible action sits *before* an editable one — the order that used to
+        // misalign the two lists and silently drop the editable action.
+        let spec = serde_json::json!({
+            "id": "flow-mixed",
+            "enabled": true,
+            "trigger_route": {
+                "filter": {
+                    "target": { "kind": "exact_path", "value": "/home/studio/motion" },
+                    "schema": { "kind": "exact", "value": "motion@1" },
+                    "include_retained": true
+                },
+                "delivery": { "class": "latest", "capacity": 64 },
+                "execution_mode": { "mode": "single" }
+            },
+            "filter_predicates": [
+                { "op": "field_equals", "pointer": "detected", "value": true }
+            ],
+            "transform": { "kind": "identity" },
+            "emit_actions": [
+                {
+                    "kind": "emit_fact",
+                    "target_path": "/home/studio/motion",
+                    "schema": "state@1",
+                    "payload_override": { "state": "on" }
+                },
+                {
+                    "kind": "emit_request",
+                    "target_path": "/home/studio/desk-lamp",
+                    "schema": "brightness@1",
+                    "deadline_ms": 9000,
+                    "payload_override": { "level": 0.4 }
+                }
+            ]
+        });
+        let mut list = s.events.back().expect("event").clone();
+        list.id = "0196a1ff-0060-7000-8000-00000000dd01".to_owned();
+        list.path = crate::protocol::FLOW_MANAGEMENT_PATH.to_owned();
+        list.schema = crate::protocol::FLOW_LIST_RESPONSE_SCHEMA.to_owned();
+        list.payload = serde_json::json!({ "ok": true, "flows": [spec] });
+        let _ = update(&mut s, Msg::EventReceived(Box::new(list)));
+
+        let _ = update(&mut s, Msg::EditRoutine("flow-mixed".to_owned()));
+        let effects = update(&mut s, Msg::SaveRoutine);
+        let Effect::SendManagementRequest { body } = &effects[0] else {
+            panic!("expected an upsert");
+        };
+        let actions = body.payload["spec"]["emit_actions"]
+            .as_array()
+            .expect("emit_actions");
+        assert_eq!(actions.len(), 2, "both actions must survive a no-op edit");
+        assert_eq!(actions[0]["kind"], serde_json::json!("emit_fact"));
+        assert_eq!(actions[1]["kind"], serde_json::json!("emit_request"));
+        assert_eq!(
+            actions[1]["target_path"],
+            serde_json::json!("/home/studio/desk-lamp")
+        );
+        assert_eq!(actions[1]["deadline_ms"], serde_json::json!(9000));
+    }
+
+    #[test]
+    fn grants_survive_a_live_snapshot() {
+        let mut s = State::default();
+        let _ = update(
+            &mut s,
+            Msg::SnapshotLoaded(Box::new(crate::client::ServerSnapshot {
+                health: crate::protocol::HealthResponse {
+                    status: "ok".to_owned(),
+                    bus_id: "bus-live".to_owned(),
+                    adapters_running: 1,
+                },
+                paths: crate::protocol::PathsResponse { paths: Vec::new() },
+                schemas: crate::protocol::SchemasResponse {
+                    schemas: Vec::new(),
+                },
+                grants: crate::protocol::GrantsResponse {
+                    principal: "/principals/root".to_owned(),
+                    grant_epoch: 4,
+                    grants: vec![crate::protocol::Grant {
+                        id: "0196a101-0001-7000-8000-000000000001".to_owned(),
+                        principal: "/adapters/homekit-controller".to_owned(),
+                        action: "request".to_owned(),
+                        target: crate::protocol::GrantTarget::PathGlob("/**".to_owned()),
+                        schema: crate::protocol::SchemaPattern::Any,
+                        effect: crate::protocol::GrantEffect::Allow,
+                        created_at: String::new(),
+                        issued_by: "/principals/root".to_owned(),
+                    }],
+                },
+            })),
+        );
+        assert_eq!(
+            s.grants.len(),
+            1,
+            "a snapshot must not wipe the grants it just loaded"
+        );
+        assert!(
+            s.adapters
+                .iter()
+                .any(|adapter| adapter.principal == "/adapters/homekit-controller"),
+            "an adapter that holds grants but mounts no paths must still be listed"
+        );
+    }
+
+    #[test]
+    fn a_scene_scope_spanning_two_roots_is_refused() {
+        let mut s = connected();
+        let mut list = s.events.back().expect("event").clone();
+        list.id = "0196a1ff-0070-7000-8000-00000000ee01".to_owned();
+        list.path = crate::protocol::FLOW_MANAGEMENT_PATH.to_owned();
+        list.schema = crate::protocol::SCENE_LIST_RESPONSE_SCHEMA.to_owned();
+        list.payload = serde_json::json!({
+            "ok": true,
+            "scenes": [{
+                "id": "scene-wide",
+                "name": "Wide",
+                "entries": [
+                    {
+                        "target_path": "/home/living/ceiling",
+                        "schema": "brightness@1",
+                        "payload": { "level": 0.3 }
+                    },
+                    {
+                        "target_path": "/net/webhook/relay",
+                        "schema": "switch@1",
+                        "payload": { "on": true }
+                    }
+                ]
+            }]
+        });
+        let _ = update(&mut s, Msg::EventReceived(Box::new(list)));
+        let _ = update(&mut s, Msg::InspectScene("scene-wide".to_owned()));
+        // Two top-level roots share no common path, so a root glob (`//**`) must never be built.
+        let err = s
+            .scene_edit_plan()
+            .expect_err("a root glob must be refused");
+        assert!(err.contains("share no common path"), "{err}");
+    }
+
+    /// A connected, non-preview state used by the state-machine tests below.
+    fn connected() -> State {
+        State {
+            connection: crate::state::ConnectionStatus::Connected {
+                bus_id: "bus-1".to_owned(),
+                principal: "/principals/root".to_owned(),
+                grant_epoch: 1,
+            },
+            preview_mode: false,
+            ..State::default()
+        }
+    }
+
     #[test]
     fn incoming_request_events_never_flip_lock_state_until_fact_arrives() {
         let mut s = State::default();
@@ -527,3 +1256,6 @@ mod tests {
         );
     }
 }
+
+
+

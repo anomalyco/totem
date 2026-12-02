@@ -52,6 +52,10 @@ pub fn dimmer_pill(k: &Kit, dark: bool, path: &str, name: &str, level: f32, widt
     let path_drag = path.to_owned();
     let path_key = path.to_owned();
 
+    // `d.data` is the level this pill rendered when the press landed: the escape hatch that puts
+    // the thumb back if the gesture is cancelled. Rune keeps it in the pointer's drag state for
+    // the whole gesture and hands it back on every later phase, so a re-render mid-drag cannot
+    // reset it — only `Phase::Down` writes it, and only from the level drawn right now.
     let mut track = el()
         .key(format!("dimmer-{path}"))
         .role("slider")
@@ -95,7 +99,9 @@ pub fn dimmer_pill(k: &Kit, dark: bool, path: &str, name: &str, level: f32, widt
                     );
                 }
                 Phase::Up => {
-                    let final_level = if d.escaped() { d.data } else { snapped };
+                    // Escape, or anything else that took the gesture away, puts the light back
+                    // where it was instead of committing where the pointer happened to be.
+                    let final_level = if d.cancelled() { d.data } else { snapped };
                     dispatch(
                         s,
                         Msg::SetDimmer {
@@ -215,6 +221,10 @@ pub fn cover_position_pill(
     let path_drag = path.to_owned();
     let path_key = path.to_owned();
 
+    // `d.data` is the position this pill rendered when the press landed: the escape hatch that
+    // puts the door back if the gesture is cancelled. Rune keeps it in the pointer's drag state
+    // for the whole gesture and hands it back on every later phase, so a re-render mid-drag
+    // cannot reset it — only `Phase::Down` writes it, and only from the position drawn right now.
     let mut track = el()
         .key(format!("cover-slider-{path}"))
         .role("slider")
@@ -258,7 +268,9 @@ pub fn cover_position_pill(
                     );
                 }
                 Phase::Up => {
-                    let final_pos = if d.escaped() { d.data } else { snapped };
+                    // Escape, or anything else that took the gesture away, puts the door back
+                    // where it was instead of committing where the pointer happened to be.
+                    let final_pos = if d.cancelled() { d.data } else { snapped };
                     dispatch(
                         s,
                         Msg::SetCoverPosition {
@@ -279,12 +291,22 @@ pub fn cover_position_pill(
                 _ => None,
             };
             if let Some(target) = next {
+                // Keyboard moves arm the same confirm strip as a pointer release, so Enter or an
+                // arrow key can never open a garage door without the second step.
                 dispatch(
                     s,
                     Msg::SetCoverPosition {
                         path: path_key.clone(),
                         position: target,
-                        commit: true,
+                        commit: false,
+                    },
+                    tx,
+                );
+                dispatch(
+                    s,
+                    Msg::ArmCoverConfirm {
+                        path: path_key.clone(),
+                        position: target,
                     },
                     tx,
                 );

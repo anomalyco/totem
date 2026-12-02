@@ -27,6 +27,16 @@ pub(super) const HEADER_HEIGHT: f32 = 52.0;
 pub(super) const INSPECTOR_WIDTH: f32 = 388.0;
 pub(super) const GUTTER: f32 = 28.0;
 
+/// Top inset reserved for the macOS window controls.
+///
+/// Both the left rail and every workspace header reserve it, so their bottom rules land on one
+/// continuous line across the window instead of stepping at the rail edge.
+#[cfg(target_os = "macos")]
+pub(super) const TITLEBAR_INSET: f32 = 36.0;
+/// Top inset reserved for the macOS window controls (zero off macOS).
+#[cfg(not(target_os = "macos"))]
+pub(super) const TITLEBAR_INSET: f32 = 0.0;
+
 /// Resolves whether the current appearance is dark.
 pub fn is_dark(s: &State, cx: &Cx<State>) -> bool {
     match s.color_scheme {
@@ -76,7 +86,8 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
     let header = row()
         .key("rail-header")
         .w_full()
-        .h(HEADER_HEIGHT)
+        .h(HEADER_HEIGHT + TITLEBAR_INSET)
+        .pt(TITLEBAR_INSET)
         .px(16.0)
         .center_y()
         .justify_between()
@@ -171,14 +182,14 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
 
     for room in s.rooms() {
         let selected =
-            room_filter_active && s.selected_room.as_deref() == Some(room.prefix.as_str());
+            room_filter_active && s.selected_room.as_deref() == Some(room.label.as_str());
         rooms = rooms.child(room_row(
             k,
-            &format!("room-{}", room.prefix),
+            &format!("room-{}", room.label),
             &room.label,
             room.count,
             selected,
-            Some(room.prefix),
+            Some(room.label.clone()),
         ));
     }
 
@@ -241,28 +252,15 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
                 ),
         );
 
-    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-    let mut rail = col()
+    col()
         .key("left-rail")
         .role("navigation")
         .label("Primary navigation")
         .w(RAIL_WIDTH)
         .h_full()
-        .fill(k.c.bg_deep);
-
-    // Reserve top-left titlebar safe zone for macOS window controls (traffic lights).
-    #[cfg(target_os = "macos")]
-    {
-        rail = rail.child(
-            el().key("macos-traffic-light-spacer")
-                .w_full()
-                .h(36.0)
-                .window_drag()
-                .a11y_hidden(),
-        );
-    }
-
-    rail.child(header)
+        .fill(k.c.bg_deep)
+        .child(header)
+        // Same total height as every workspace header, so this rule continues across the window.
         .child(el().key("rail-hdr-sep").w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
         .child(nav)
         .child(el().key("rail-nav-sep").w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
@@ -629,7 +627,8 @@ fn room_row(
         )
 }
 
-/// Shared 52 pt top header bar aligned cleanly with the left rail header.
+/// Shared top header bar, the same total height as the left rail header so both bottom rules
+/// meet on one continuous line.
 pub(super) fn workspace_header(k: &Kit, title: &str, trailing: El) -> El {
     let left = row()
         .key("hdr-left")
@@ -649,7 +648,8 @@ pub(super) fn workspace_header(k: &Kit, title: &str, trailing: El) -> El {
         .child(
             row()
                 .w_full()
-                .h(HEADER_HEIGHT)
+                .h(HEADER_HEIGHT + TITLEBAR_INSET)
+                .pt(TITLEBAR_INSET)
                 .px(GUTTER)
                 .center_y()
                 .justify_between()
