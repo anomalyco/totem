@@ -19,6 +19,7 @@ chrono.workspace = true
 futures-util.workspace = true
 parking_lot.workspace = true
 reqwest = { workspace = true, features = ["json", "stream"] }
+ring = "0.17"
 rustls.workspace = true
 rustls-pemfile = "2"
 rustls-pki-types = "1"

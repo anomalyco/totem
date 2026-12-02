@@ -3422,6 +3422,7 @@ dependencies = [
  "parking_lot",
  "rcgen",
  "reqwest",
+ "ring",
  "rustls",
  "rustls-pemfile",
  "rustls-pki-types",
