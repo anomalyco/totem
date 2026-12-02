@@ -268,13 +268,18 @@ impl SimulatedHouse {
     }
 
     /// Advances the simulation by one tick and returns only state Facts whose payload
-    /// actually changed since the last published value (prevents 1-second heartbeat spam).
+    /// changed meaningfully since the last published value (deadband for noisy analog
+    /// sensors so temperature/humidity/power jitter does not flood the Timeline every second).
     pub fn tick_changed(&mut self) -> Vec<Emission> {
         let all = self.tick();
         let mut changed = Vec::new();
         for emission in all {
             let key = (emission.thing_id, emission.schema.clone());
-            if self.last_emitted.get(&key) != Some(&emission.payload) {
+            let should_emit = match self.last_emitted.get(&key) {
+                None => true,
+                Some(prev) => payload_changed_meaningfully(&emission.schema, prev, &emission.payload),
+            };
+            if should_emit {
                 self.last_emitted.insert(key, emission.payload.clone());
                 changed.push(emission);
             }
@@ -333,6 +338,40 @@ impl SimulatedHouse {
             schema: state_schema,
             payload,
         })
+    }
+}
+
+fn payload_changed_meaningfully(schema: &SchemaName, prev: &Value, next: &Value) -> bool {
+    if prev == next {
+        return false;
+    }
+    let delta_exceeds = |key: &str, threshold: f64| -> bool {
+        match (
+            prev.get(key).and_then(Value::as_f64),
+            next.get(key).and_then(Value::as_f64),
+        ) {
+            (Some(a), Some(b)) => (a - b).abs() >= threshold,
+            _ => prev.get(key) != next.get(key),
+        }
+    };
+    match schema.as_str() {
+        "temperature@1" => delta_exceeds("celsius", 0.3),
+        "humidity@1" => delta_exceeds("percent", 2.0),
+        "thermostat@1" => {
+            prev.get("current_mode") != next.get("current_mode")
+                || prev.get("target_mode") != next.get("target_mode")
+                || prev.get("target_temp") != next.get("target_temp")
+                || prev.get("display_units") != next.get("display_units")
+                || delta_exceeds("current_temp", 0.3)
+        }
+        "weather@1" => {
+            prev.get("condition") != next.get("condition")
+                || delta_exceeds("temperature_celsius", 0.5)
+                || delta_exceeds("humidity_percent", 3.0)
+                || delta_exceeds("wind_kph", 2.0)
+        }
+        "energy@1" => delta_exceeds("power_watts", 40.0) || delta_exceeds("energy_kwh", 0.1),
+        _ => true,
     }
 }
 

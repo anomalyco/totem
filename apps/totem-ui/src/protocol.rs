@@ -529,6 +529,33 @@ fn parse_local_hms(ts: &str) -> Option<(u32, u32, u32)> {
     Some(((total_mins / 60) as u32, (total_mins % 60) as u32, sec))
 }
 
+/// Normalizes an RFC 3339 timestamp into a strictly comparable `(YYYY-MM-DDTHH:MM:SS, nanos)`
+/// key so variable fractional precision (`...13Z` vs `...13.5Z` vs `...13.500000Z`) never
+/// mis-sorts events lexicographically.
+pub fn timestamp_sort_key(ts: &str) -> (&str, u32) {
+    let trimmed = ts.trim_end_matches(['Z', 'z']);
+    let without_tz = if let Some(idx) = trimmed.rfind(['+', '-']) {
+        if idx > 10 { &trimmed[..idx] } else { trimmed }
+    } else {
+        trimmed
+    };
+    match without_tz.split_once('.') {
+        Some((base, frac)) => {
+            let mut nanos: u32 = 0;
+            let mut mult: u32 = 100_000_000;
+            for b in frac.bytes().take(9) {
+                if !b.is_ascii_digit() {
+                    break;
+                }
+                nanos += u32::from(b - b'0') * mult;
+                mult /= 10;
+            }
+            (base, nanos)
+        }
+        None => (without_tz, 0),
+    }
+}
+
 /// Formats an RFC 3339 timestamp into calm 12-hour local human time (e.g. `"8:36 AM"`).
 pub fn human_time_12h(ts: &str) -> String {
     let Some((hour24, min, _)) = parse_local_hms(ts) else {

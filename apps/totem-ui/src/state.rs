@@ -2222,16 +2222,22 @@ fn apply_incoming_event(state: &mut State, event: Event) -> Vec<Effect> {
         if state.events.len() >= MAX_EVENTS {
             state.events.pop_front();
         }
-        // Maintain chronological oldest->newest order even when retained replays arrive in bursts.
-        if state
+        // Maintain strict monotonic chronological order using normalized (second, nanos, id)
+        // so variable fractional-second precision never re-sorts events randomly.
+        fn event_sort_key(ev: &Event) -> (&str, u32, &str) {
+            let (base, nanos) = crate::protocol::timestamp_sort_key(&ev.timestamp);
+            (base, nanos, ev.id.as_str())
+        }
+        let needs_insert = state
             .events
             .back()
-            .is_some_and(|last| last.timestamp > event.timestamp)
-        {
+            .is_some_and(|last| event_sort_key(last) > event_sort_key(&event));
+        if needs_insert {
+            let new_key = event_sort_key(&event);
             let pos = state
                 .events
                 .iter()
-                .position(|existing| existing.timestamp > event.timestamp)
+                .position(|existing| event_sort_key(existing) > new_key)
                 .unwrap_or(state.events.len());
             state.events.insert(pos, event);
         } else {

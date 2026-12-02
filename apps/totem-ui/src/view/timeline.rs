@@ -420,23 +420,32 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
         .border(1.0, k.c.border_muted)
         .child(
             col()
+                .w_full()
                 .gap(2.0)
-                .child(text(&subject).font(ty_device_title()).color(k.c.text_base))
+                .child(
+                    text(&subject)
+                        .font(ty_device_title())
+                        .color(k.c.text_base)
+                        .w_full()
+                        .truncate()
+                        .shrink(),
+                )
                 .child(
                     text(&headline)
                         .font(k.ty.ui)
                         .color(k.c.text_muted)
                         .w_full()
-                        .wrap(),
+                        .truncate()
+                        .shrink(),
                 ),
         )
         .child(
             row()
                 .w_full()
-                .gap(16.0)
-                .child(summary_stat(k, "Room", &room))
-                .child(summary_stat(k, "Time", &time))
-                .child(summary_stat(k, "Source", &actor)),
+                .gap(12.0)
+                .child(summary_stat_fixed(k, "Room", &room, 92.0))
+                .child(summary_stat_fixed(k, "Time", &time, 88.0))
+                .child(summary_stat_flex(k, "Source", &actor)),
         )
         .children(trust_callout);
 
@@ -681,11 +690,35 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
         .child(body)
 }
 
-fn summary_stat(k: &Kit, label: &str, value: &str) -> El {
+fn summary_stat_fixed(k: &Kit, label: &str, value: &str, width: f32) -> El {
     col()
+        .w(width)
         .gap(2.0)
         .child(text(label).font(k.ty.small).color(k.c.text_muted))
-        .child(text(value).font(k.ty.text_xsmall_medium).color(k.c.text_base))
+        .child(
+            text(value)
+                .font(k.ty.text_xsmall_medium)
+                .color(k.c.text_base)
+                .w_full()
+                .truncate()
+                .shrink(),
+        )
+}
+
+fn summary_stat_flex(k: &Kit, label: &str, value: &str) -> El {
+    col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(text(label).font(k.ty.small).color(k.c.text_muted))
+        .child(
+            text(value)
+                .font(k.ty.text_xsmall_medium)
+                .color(k.c.text_base)
+                .w_full()
+                .truncate()
+                .shrink(),
+        )
 }
 
 fn tech_kv(k: &Kit, label: &str, value: &str) -> El {
