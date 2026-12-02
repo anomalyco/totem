@@ -13,6 +13,7 @@ use crate::protocol::{ThingRecord, summarize_payload, title_case_word};
 use crate::state::{
     HomeLayout, Msg, PendingApproval, Section, State, dispatch, human_thing_name,
 };
+use crate::theme;
 use crate::view::controls::{
     cover_position_pill, dimmer_pill, pill_action_button, pill_action_button_compact,
     thermostat_pill,
@@ -34,33 +35,35 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         s.home_layout == HomeLayout::Grid && s.selected_room.is_none() && groups.len() > 1;
 
     let layout_toggle = HomeLayout::ALL.into_iter().fold(
-        row()
-            .key("home-layout-toggle")
-            .role("radiogroup")
-            .label("Home layout")
-            .center_y()
-            .gap(2.0)
-            .padding(2.0)
-            .radius(14.0)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_muted),
+        theme::glass_well(
+            row()
+                .key("home-layout-toggle")
+                .role("radiogroup")
+                .label("Home layout")
+                .center_y()
+                .gap(2.0)
+                .padding(2.0),
+            dark,
+            14.0,
+        ),
         |r, mode| {
             let active = s.home_layout == mode;
+            let tab_base = el()
+                .key(format!("home-layout-{}", mode.label()))
+                .role("radio")
+                .label(mode.label())
+                .checked(active)
+                .focusable(true)
+                .h(24.0)
+                .px(11.0)
+                .center();
+            let styled = if active {
+                theme::glass_active_lens(tab_base, dark, 12.0)
+            } else {
+                tab_base.radius(12.0).fill(Color::TRANSPARENT)
+            };
             r.child(
-                el().key(format!("home-layout-{}", mode.label()))
-                    .role("radio")
-                    .label(mode.label())
-                    .checked(active)
-                    .focusable(true)
-                    .h(24.0)
-                    .px(11.0)
-                    .center()
-                    .radius(12.0)
-                    .fill(if active {
-                        k.c.layer_03
-                    } else {
-                        Color::TRANSPARENT
-                    })
+                styled
                     .hover(if active {
                         Color::TRANSPARENT
                     } else {
@@ -207,17 +210,18 @@ fn inline_request_banner(
         "Details".to_owned()
     };
 
-    row()
-        .key(format!("home-req-banner-{id}"))
-        .w_full()
-        .px(18.0)
-        .py(14.0)
-        .center_y()
-        .justify_between()
-        .gap(18.0)
-        .fill(k.c.layer_01)
-        .radius(14.0)
-        .border(1.0, k.c.border_base)
+    theme::glass_slab(
+        row()
+            .key(format!("home-req-banner-{id}"))
+            .w_full()
+            .px(18.0)
+            .py(14.0)
+            .center_y()
+            .justify_between()
+            .gap(18.0),
+        dark,
+        16.0,
+    )
         .child(
             col()
                 .grow(1.0)
@@ -315,12 +319,11 @@ fn room_section(
     // `grouped_things` keys groups by human room name, so rooms merged across adapters
     // render one heading.
     let room_name = prefix.to_owned();
-    let mut card = col()
-        .key(format!("room-card-{prefix}"))
-        .w_full()
-        .fill(k.c.layer_01)
-        .radius(14.0)
-        .border(1.0, k.c.border_muted);
+    let mut card = theme::glass_slab(
+        col().key(format!("room-card-{prefix}")).w_full(),
+        dark,
+        16.0,
+    );
 
     for (idx, thing) in items.iter().enumerate() {
         card = card.child(device_row(s, k, dark, thing, control_slot_w));
@@ -329,7 +332,7 @@ fn room_section(
                 el().key(format!("room-sep-{}", thing.thing_id.id))
                     .w_full()
                     .h(1.0)
-                    .fill(k.c.border_muted)
+                    .fill(theme::glass_hairline(dark))
                     .a11y_hidden(),
             );
         }
@@ -411,9 +414,14 @@ fn device_row(
                                 .shrink(),
                         )
                         .children(subtitle.map(|sub| {
+                            let is_active_state = sub.starts_with("On") || sub.starts_with("Open");
                             text(sub)
                                 .font(k.ty.text_xsmall)
-                                .color(k.c.text_muted)
+                                .color(if is_active_state {
+                                    theme::aqua_text(dark)
+                                } else {
+                                    k.c.text_muted
+                                })
                                 .truncate()
                                 .shrink()
                         })),

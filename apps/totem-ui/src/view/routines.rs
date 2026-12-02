@@ -21,6 +21,7 @@ use crate::state::{
     ProposalClauseKind, ProposalItem, RoutineAction, RoutineCondition, RoutineProposal,
     RoutineSpec, RoutineTargetOption, RoutinesTab, State, TriggerKind, dispatch, format_time_12h,
 };
+use crate::theme;
 use crate::view::controls::pill_action_button_compact;
 use crate::view::{
     GUTTER, error_banner, ty_device_title, ty_mono_sm, ty_mono_strong, ty_overline,
@@ -83,7 +84,7 @@ fn header_controls(s: &State, k: &Kit, dark: bool) -> El {
         .key("routines-hdr-controls")
         .center_y()
         .gap(8.0)
-        .child(routines_tabs(s, k))
+        .child(routines_tabs(s, k, dark))
         .child(
             IconButton::new(&icons::REFRESH)
                 .label("Refresh routines")
@@ -111,35 +112,37 @@ fn header_controls(s: &State, k: &Kit, dark: bool) -> El {
 }
 
 /// Quiet segmented control switching between Routines, Scenes and Dry-run.
-fn routines_tabs(s: &State, k: &Kit) -> El {
-    let mut tabs = row()
-        .key("routines-tabs")
-        .role("tablist")
-        .label("Routines views")
-        .center_y()
-        .gap(2.0)
-        .padding(2.0)
-        .radius(14.0)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted);
+fn routines_tabs(s: &State, k: &Kit, dark: bool) -> El {
+    let mut tabs = theme::glass_well(
+        row()
+            .key("routines-tabs")
+            .role("tablist")
+            .label("Routines views")
+            .center_y()
+            .gap(2.0)
+            .padding(2.0),
+        dark,
+        14.0,
+    );
 
     for tab in RoutinesTab::ALL {
         let active = s.routines_tab == tab;
+        let tab_base = el()
+            .key(tab.key())
+            .role("tab")
+            .label(tab.label())
+            .checked(active)
+            .focusable(true)
+            .h(24.0)
+            .px(10.0)
+            .center();
+        let styled = if active {
+            theme::glass_active_lens(tab_base, dark, 12.0)
+        } else {
+            tab_base.radius(12.0).fill(Color::TRANSPARENT)
+        };
         tabs = tabs.child(
-            el().key(tab.key())
-                .role("tab")
-                .label(tab.label())
-                .checked(active)
-                .focusable(true)
-                .h(24.0)
-                .px(10.0)
-                .center()
-                .radius(12.0)
-                .fill(if active {
-                    k.c.layer_03
-                } else {
-                    Color::TRANSPARENT
-                })
+            styled
                 .hover(if active {
                     Color::TRANSPARENT
                 } else {
@@ -228,7 +231,7 @@ fn routines_workspace(s: &State, k: &Kit, dark: bool) -> El {
                     .min_h(0.0)
                     .scroll(ScrollSpec::default())
                     .clip_fade(0.0, 0.0, 0.0, 16.0)
-                    .child(routines_card(s, k, true)),
+                    .child(routines_card(s, k, dark, true)),
             )
             .child(
                 col()
@@ -243,19 +246,18 @@ fn routines_workspace(s: &State, k: &Kit, dark: bool) -> El {
         col()
             .key("routines-workspace")
             .w_full()
-            .child(routines_card(s, k, false))
+            .child(routines_card(s, k, dark, false))
     }
 }
 
 /// Routines list card: full width, growing beside the builder when it is open.
-fn routines_card(s: &State, k: &Kit, beside_builder: bool) -> El {
-    let mut card = col()
-        .key("routines-card")
-        .w_full()
-        .fill(k.c.layer_01)
-        .radius(14.0)
-        .border(1.0, k.c.border_muted)
-        .clip_rounded(14.0);
+fn routines_card(s: &State, k: &Kit, dark: bool, beside_builder: bool) -> El {
+    let mut card = theme::glass_slab(
+        col().key("routines-card").w_full(),
+        dark,
+        16.0,
+    )
+    .clip_rounded(16.0);
 
     if beside_builder {
         card = card.grow(1.0).min_w(0.0);
@@ -410,15 +412,16 @@ fn builder_card(s: &State, k: &Kit, dark: bool) -> El {
 
     // The clause stack scrolls inside the card while the header and the footer stay pinned, so
     // Cancel / Save are always reachable however many conditions and actions a routine grows.
-    col()
-        .key("routine-builder-card")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .fill(k.c.layer_01)
-        .radius(14.0)
-        .border(1.0, k.c.border_base)
-        .clip_rounded(14.0)
+    theme::glass_slab(
+        col()
+            .key("routine-builder-card")
+            .w_full()
+            .h_full()
+            .min_h(0.0),
+        dark,
+        16.0,
+    )
+    .clip_rounded(16.0)
         .child(
             col()
                 .key("routine-builder-header-wrap")
