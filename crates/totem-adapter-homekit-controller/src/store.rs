@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use ed25519_dalek::{Signature, Signer, SigningKey};
 use parking_lot::RwLock;
-use rand::RngCore;
+use rand_core::RngCore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -79,7 +79,7 @@ impl ControllerIdentity {
     pub fn generate(controller_id: impl Into<Vec<u8>>) -> Result<Self, ControllerStoreError> {
         let controller_id = controller_id.into();
         validate_controller_id(&controller_id)?;
-        let signing_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let signing_key = SigningKey::generate(&mut rand_core::OsRng);
         Ok(Self {
             controller_id,
             secret_key: Zeroizing::new(signing_key.to_bytes()),
@@ -101,7 +101,7 @@ impl ControllerIdentity {
     /// Generates a random, URL-safe controller pairing identifier.
     pub fn random_id() -> Vec<u8> {
         let mut bytes = [0u8; 16];
-        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        rand_core::OsRng.fill_bytes(&mut bytes);
         let mut id = String::with_capacity(16 + 32);
         id.push_str("totem-homekit-controller-");
         for byte in bytes {

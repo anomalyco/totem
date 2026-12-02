@@ -367,7 +367,7 @@ impl PairVerifyState {
         };
         let client_pk = X25519PublicKey::from(client_pk_bytes);
 
-        let accessory_sk = EphemeralSecret::random_from_rng(rand::rngs::OsRng);
+        let accessory_sk = EphemeralSecret::random_from_rng(rand_core::OsRng);
         let accessory_pk = X25519PublicKey::from(&accessory_sk);
         let shared = accessory_sk.diffie_hellman(&client_pk);
         if !shared.was_contributory() {

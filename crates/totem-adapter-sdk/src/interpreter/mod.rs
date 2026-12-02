@@ -1,17 +1,18 @@
-//! `totem-runtime`: the capability-injecting effect interpreter.
+//! The capability-injecting effect interpreter.
 //!
-//! Totem adapters are written as pure functions. A [`PollAdapter`](totem_algebra::PollAdapter)
-//! turns an HTTP response into deltas, a [`StreamAdapter`](totem_algebra::StreamAdapter) turns
-//! a frame into deltas, and a [`PureReducer`](totem_algebra::PureReducer) turns an event into
+//! Totem adapters are written as pure functions. A [`PollAdapter`](crate::pure::PollAdapter)
+//! turns an HTTP response into deltas, a [`StreamAdapter`](crate::pure::StreamAdapter) turns
+//! a frame into deltas, and a [`PureReducer`](crate::pure::PureReducer) turns an event into
 //! outputs. None of them may open a socket, read a clock, hold a credential, spawn a task or
 //! talk to the bus.
 //!
-//! This crate is the other half. It takes one pure adapter plus host-owned
-//! [`HostBindings`](crate::HostBindings) and produces a standard [`totem_core::Adapter`]:
+//! This module is the other half. It takes one pure adapter plus host-owned
+//! [`HostBindings`](crate::interpreter::HostBindings) and produces a standard
+//! [`totem_core::Adapter`]:
 //!
 //! ```text
-//!   pure adapter            totem-runtime                     totem-core bus
-//!   ------------            -------------                     --------------
+//!   pure adapter            interpreter                       totem-core bus
+//!   ------------            -----------                       --------------
 //!   poll_spec()      ->  origin-locked EgressRequest   ->  EgressBroker
 //!   decode_poll()    ->  ThingDelta -> Fact events      ->  ctx.emit
 //!   encode_command() ->  EgressRequest / Frame          ->  host transport
@@ -23,24 +24,26 @@
 //! - **Identity and authority.** The manifest names the principal, owned prefix, schemas the
 //!   adapter may emit, schemas it may receive commands on, and the sandbox capabilities it
 //!   holds. Every grant comes from here, never from the adapter.
-//! - **Credentials.** [`AuthInjection`](crate::AuthInjection) adds a `secret://<name>` header
-//!   the egress broker expands out-of-band. A raw token is rejected at construction.
-//! - **Transport.** [`PollInterpreter`](crate::PollInterpreter) uses the egress broker;
-//!   [`StreamInterpreter`](crate::StreamInterpreter) uses a host-owned
-//!   [`FrameTransport`](crate::FrameTransport); [`ReducerInterpreter`](crate::ReducerInterpreter)
-//!   uses only the bus.
+//! - **Credentials.** [`AuthInjection`](crate::interpreter::AuthInjection) adds a
+//!   `secret://<name>` header the egress broker expands out-of-band. A raw token is rejected
+//!   at construction.
+//! - **Transport.** [`PollInterpreter`](crate::interpreter::PollInterpreter) uses the egress
+//!   broker; [`StreamInterpreter`](crate::interpreter::StreamInterpreter) uses a host-owned
+//!   [`FrameTransport`](crate::interpreter::FrameTransport);
+//!   [`ReducerInterpreter`](crate::interpreter::ReducerInterpreter) uses only the bus.
 //! - **State ownership.** Adapter state lives in a local variable inside one event loop. The
 //!   pure adapter struct itself never holds a lock or spawns a task, so replay and reasoning
 //!   stay simple.
 //!
 //! # What the host guarantees
 //!
-//! Every request an adapter describes is validated by [`HttpSpec::validate`](totem_algebra::HttpSpec::validate)
-//! and then origin-locked: scheme, host and port must match the base URL exactly, and the path
-//! must stay under the base path prefix. Inbound commands are answered with a correlated
-//! [`Event::response_to`], including a structured `adapter.error@1` response on failure. Facts
-//! keep a stable [`ThingId`](totem_core::ThingId) across removal and re-appearance, unchanged
-//! state is suppressed, and an optional heartbeat re-emits it for liveness.
+//! Every request an adapter describes is validated by
+//! [`HttpSpec::validate`](crate::pure::HttpSpec::validate) and then origin-locked: scheme,
+//! host and port must match the base URL exactly, and the path must stay under the base path
+//! prefix. Inbound commands are answered with a correlated [`Event::response_to`], including
+//! a structured `adapter.error@1` response on failure. Facts keep a stable
+//! [`ThingId`](totem_core::ThingId) across removal and re-appearance, unchanged state is
+//! suppressed, and an optional heartbeat re-emits it for liveness.
 //!
 //! # Example
 //!
@@ -48,10 +51,10 @@
 //! use std::sync::Arc;
 //! use std::time::Duration;
 //!
-//! use totem_algebra::{AlgebraError, HttpSpec, PollAdapter, ThingDelta};
+//! use totem_adapter_sdk::{AlgebraError, HttpSpec, PollAdapter, ThingDelta};
+//! use totem_adapter_sdk::{HostBindings, PollInterpreter, PollSchedule};
 //! use totem_adapter_vault::{EgressBroker, VaultStore};
 //! use totem_core::EgressRule;
-//! use totem_runtime::{HostBindings, PollInterpreter, PollSchedule};
 //!
 //! struct Ping;
 //!
@@ -75,7 +78,7 @@
 //!     fn encode_command(
 //!         &self,
 //!         _state: &Self::State,
-//!         _key: &totem_algebra::ThingKey,
+//!         _key: &totem_adapter_sdk::ThingKey,
 //!         cmd: Self::Command,
 //!     ) -> Result<HttpSpec, AlgebraError> {
 //!         HttpSpec::post_json("/command", &cmd).map_err(|err| AlgebraError::Encode {
@@ -99,11 +102,8 @@
 //! let request = interpreter.build_egress_request(&HttpSpec::get("/ping"))?;
 //! assert_eq!(request.url, "https://api.example.com/ping");
 //! assert_eq!(request.timeout_ms, Some(Duration::from_secs(10).as_millis() as u64));
-//! # Ok::<(), totem_runtime::RuntimeError>(())
+//! # Ok::<(), totem_adapter_sdk::RuntimeError>(())
 //! ```
-
-#![forbid(unsafe_code)]
-#![deny(missing_docs)]
 
 pub mod bindings;
 pub mod diff;

@@ -1,10 +1,18 @@
-//! `totem-adapter-sdk`: Ergonomic SDK and reusable protocol helpers for building Totem Adapters.
+//! `totem-adapter-sdk`: Ergonomic SDK, pure adapter algebra, capability-injecting interpreter
+//! and reusable protocol helpers for building Totem Adapters.
 //!
 //! Strictly consumes only the public API of `totem-core` (`Adapter`, `AdapterContext`,
 //! `AdapterManifest`, `Event`, `Path`, `Schema`, `Route`, `Grant`). Never bypasses
 //! `totem-core` Grants, causality, or monotonic provenance.
 //!
 //! # Modules
+//! - [`pure`]: The pure `A -> B` adapter algebra ([`PollAdapter`], [`StreamAdapter`],
+//!   [`PureReducer`], [`HttpSpec`], [`ThingKey`], [`SchemaTag`], [`ThingDelta`],
+//!   [`AlgebraError`]) with zero I/O, enforced by `tests/pure_boundary_rules.rs`.
+//! - [`interpreter`] (default `interpreter` feature): the capability-injecting effect
+//!   interpreter ([`PollInterpreter`], [`StreamInterpreter`], [`ReducerInterpreter`],
+//!   [`HostBindings`], [`StreamBindings`], [`ReducerBindings`]) that runs a pure adapter as a
+//!   standard `totem_core` `Adapter` through host-owned grants, egress and vault handles.
 //! - [`schemas`]: Standard reusable versioned schemas (`switch@1`, `brightness@1`, `color_temp@1`,
 //!   `temperature@1`, `humidity@1`, `occupancy@1`, `cover@1` [`totem_core::SafetyClass::Critical`],
 //!   `thermostat@1`, `sun@1`, `clock.tick@1`) and typed payload structs.
@@ -24,9 +32,16 @@
 //! - [`testing`]: [`TestHarness`] booting a real hardened `totem-core` `EventBus` + `Supervisor`
 //!   for fast, deterministic Adapter integration tests, including Critical-Thing pinning helpers.
 
+#![forbid(unsafe_code)]
+
 pub mod app;
 pub mod error;
 pub mod http;
+#[cfg(feature = "interpreter")]
+#[deny(missing_docs)]
+pub mod interpreter;
+#[deny(missing_docs)]
+pub mod pure;
 pub mod schemas;
 pub mod serial;
 pub mod tcp_json;
@@ -38,8 +53,19 @@ pub use app::{
 };
 pub use error::{SdkError, SdkResult};
 pub use http::{
-    run_clock_poller, validate_ca_pem_bundle, EgressPolicy, HttpClient, HttpClientConfig, SseConfig,
-    SseDecoder, SseEvent,
+    run_clock_poller, validate_ca_pem_bundle, EgressPolicy, HttpClient, HttpClientConfig,
+    SseConfig, SseDecoder, SseEvent,
+};
+#[cfg(feature = "interpreter")]
+pub use interpreter::{
+    adapter_ack_name, adapter_ack_schema, adapter_error_name, adapter_error_schema, AuthInjection,
+    ChannelFrameTransport, FrameTransport, HostBindings, PollInterpreter, PollSchedule,
+    ReducerBindings, ReducerDelta, ReducerInputMapper, ReducerInterpreter, ReducerOutputMapper,
+    RuntimeError, StreamBindings, StreamInterpreter, ADAPTER_ACK_SCHEMA, ADAPTER_ERROR_SCHEMA,
+};
+pub use pure::{
+    AlgebraError, HttpMethod, HttpSpec, PollAdapter, PureReducer, SchemaTag, StreamAdapter,
+    ThingDelta, ThingKey,
 };
 pub use schemas::{
     AdapterErrorPayload, BrightnessState, ClockTick, ColorTempState, CoverState, HumidityReading,

@@ -2,27 +2,27 @@
 //!
 //! A pure adapter knows nothing about grants, credentials, schedules or transports. Every
 //! capability it runs with is declared here by the host and turned into a validated
-//! [`totem_core::AdapterManifest`] by [`crate::manifest`]:
+//! [`totem_core::AdapterManifest`] by [`super::manifest`]:
 //!
 //! - [`HostBindings`] for a polled adapter: base URL, egress rule, auth injection, schedule.
 //! - [`StreamBindings`] for a pushed adapter: owned prefix, schemas and command shape.
 //! - [`ReducerBindings`] for a pure reducer: input route, output destination and mapping.
 //!
 //! All identifiers are validated here (prefixes through [`totem_core::Path`], keys through
-//! [`totem_algebra::ThingKey`], schema tags through [`totem_core::SchemaName`]) so an
+//! [`crate::pure::ThingKey`], schema tags through [`totem_core::SchemaName`]) so an
 //! interpreter never has to re-check them on the hot path.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::pure::ThingKey;
 use serde_json::Value;
-use totem_algebra::ThingKey;
 use totem_core::{
     DeliveryClass, EgressRule, Event, GrantTarget, Origin, Path, PathGlob, Schema, SchemaName,
     SchemaPattern,
 };
 
-use crate::error::RuntimeError;
+use super::error::RuntimeError;
 
 /// How the host attaches a credential to an outbound request.
 ///
@@ -75,7 +75,7 @@ impl Default for PollSchedule {
     }
 }
 
-/// Everything the host grants a [`PollAdapter`](totem_algebra::PollAdapter).
+/// Everything the host grants a [`PollAdapter`](crate::pure::PollAdapter).
 #[derive(Debug, Clone, PartialEq)]
 pub struct HostBindings {
     /// Adapter name, also the last segment of the derived principal.
@@ -97,7 +97,7 @@ pub struct HostBindings {
     /// Schema of inbound command requests, if the adapter accepts any.
     pub command_schema: Option<SchemaName>,
     /// Things mounted before the interpreter signals readiness.
-    pub initial_things: Vec<(ThingKey, Vec<totem_algebra::SchemaTag>)>,
+    pub initial_things: Vec<(ThingKey, Vec<crate::pure::SchemaTag>)>,
     /// Per-request timeout passed to the egress broker.
     pub request_timeout: Duration,
     /// If set, an unchanged primary state is re-emitted after this interval.
@@ -124,7 +124,7 @@ impl HostBindings {
         validate_adapter_name(&name)?;
         let owned_prefix = validate_owned_prefix(owned_prefix.as_ref())?;
         let base_url = base_url.into();
-        crate::egress::BaseUrl::parse(&base_url)?;
+        super::egress::BaseUrl::parse(&base_url)?;
 
         Ok(Self {
             name,
@@ -178,7 +178,7 @@ impl HostBindings {
     pub fn with_initial_thing(
         mut self,
         key: ThingKey,
-        schemas: Vec<totem_algebra::SchemaTag>,
+        schemas: Vec<crate::pure::SchemaTag>,
     ) -> Self {
         self.initial_things.push((key, schemas));
         self
@@ -220,7 +220,7 @@ impl HostBindings {
     }
 }
 
-/// Everything the host grants a [`StreamAdapter`](totem_algebra::StreamAdapter).
+/// Everything the host grants a [`StreamAdapter`](crate::pure::StreamAdapter).
 #[derive(Debug, Clone, PartialEq)]
 pub struct StreamBindings {
     /// Adapter name, also the last segment of the derived principal.
@@ -234,7 +234,7 @@ pub struct StreamBindings {
     /// Schema of inbound command requests.
     pub command_schema: Option<SchemaName>,
     /// Things mounted before the interpreter signals readiness.
-    pub initial_things: Vec<(ThingKey, Vec<totem_algebra::SchemaTag>)>,
+    pub initial_things: Vec<(ThingKey, Vec<crate::pure::SchemaTag>)>,
     /// Provenance origin attached to facts produced by this adapter.
     pub origin: Origin,
 }
@@ -288,7 +288,7 @@ impl StreamBindings {
     pub fn with_initial_thing(
         mut self,
         key: ThingKey,
-        schemas: Vec<totem_algebra::SchemaTag>,
+        schemas: Vec<crate::pure::SchemaTag>,
     ) -> Self {
         self.initial_things.push((key, schemas));
         self
@@ -301,7 +301,7 @@ impl StreamBindings {
     }
 }
 
-/// One value a [`PureReducer`](totem_algebra::PureReducer) output is mounted as.
+/// One value a [`PureReducer`](crate::pure::PureReducer) output is mounted as.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReducerDelta {
     /// Key relative to the reducer's owned prefix.
@@ -319,7 +319,7 @@ pub type ReducerInputMapper<I> = Arc<dyn Fn(&Event) -> Option<I> + Send + Sync>;
 pub type ReducerOutputMapper<O> =
     Arc<dyn Fn(&O) -> Result<Vec<ReducerDelta>, RuntimeError> + Send + Sync>;
 
-/// Everything the host grants a [`PureReducer`](totem_algebra::PureReducer).
+/// Everything the host grants a [`PureReducer`](crate::pure::PureReducer).
 pub struct ReducerBindings<I, O>
 where
     I: Send + Sync + 'static,

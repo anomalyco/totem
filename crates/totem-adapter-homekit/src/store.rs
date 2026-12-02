@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use parking_lot::RwLock;
-use rand::RngCore;
+use rand_core::RngCore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use totem_core::ThingId;
@@ -55,7 +55,7 @@ pub fn validate_setup_code(code: &str) -> Result<(), PairingStoreError> {
 /// Generates a random valid MAC-formatted HAP bridge Device ID (`XX:XX:XX:XX:XX:XX`).
 pub fn generate_pairing_id() -> String {
     let mut bytes = [0u8; 6];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    rand_core::OsRng.fill_bytes(&mut bytes);
     // Set locally administered unicast bit for clean virtual MAC semantics.
     bytes[0] = (bytes[0] | 0x02) & 0xFE;
     format!(
@@ -144,7 +144,7 @@ struct PersistedState {
 impl PersistedState {
     fn new(pairing_id: String, setup_code: String) -> Result<Self, PairingStoreError> {
         validate_setup_code(&setup_code)?;
-        let signing_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let signing_key = SigningKey::generate(&mut rand_core::OsRng);
         Ok(Self {
             pairing_id,
             secret_key_bytes: signing_key.to_bytes(),

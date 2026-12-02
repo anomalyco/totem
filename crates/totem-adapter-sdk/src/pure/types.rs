@@ -11,7 +11,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::AlgebraError;
+use super::error::AlgebraError;
 
 /// Bytes allowed inside a single path segment of a [`ThingKey`].
 #[inline]
@@ -35,7 +35,7 @@ fn is_schema_name_byte(byte: u8) -> bool {
 /// it is safe for any adapter to pick any names it likes.
 ///
 /// ```
-/// use totem_algebra::ThingKey;
+/// use totem_adapter_sdk::ThingKey;
 ///
 /// let key = ThingKey::new("zones/unit-1").expect("valid key");
 /// assert_eq!(key.as_str(), "zones/unit-1");
@@ -155,7 +155,7 @@ impl From<ThingKey> for String {
 /// written without leading zeros (matching the core schema grammar).
 ///
 /// ```
-/// use totem_algebra::SchemaTag;
+/// use totem_adapter_sdk::SchemaTag;
 ///
 /// assert_eq!(SchemaTag::new("reading@1").unwrap().as_str(), "reading@1");
 /// assert_eq!(SchemaTag::new("clock.tick@12").unwrap().as_str(), "clock.tick@12");
@@ -330,7 +330,7 @@ impl ThingDelta {
 
 #[cfg(test)]
 mod tests {
-    use super::{SchemaTag, ThingDelta, ThingKey};
+    use super::{AlgebraError, SchemaTag, ThingDelta, ThingKey};
 
     fn key(raw: &str) -> ThingKey {
         ThingKey::new(raw).expect("test key should be valid")
@@ -368,7 +368,7 @@ mod tests {
     #[test]
     fn thing_key_rejects_empty() {
         let err = ThingKey::new("").unwrap_err();
-        assert!(matches!(err, crate::AlgebraError::InvalidKey { .. }));
+        assert!(matches!(err, AlgebraError::InvalidKey { .. }));
     }
 
     #[test]

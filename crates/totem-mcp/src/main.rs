@@ -34,7 +34,13 @@ async fn main() -> ExitCode {
         )
         .init();
 
-    let server = Arc::new(McpServer::new(args.url, args.token));
+    let server = match McpServer::try_new(args.url.as_str(), args.token.as_str()) {
+        Ok(server) => Arc::new(server),
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "totem-mcp error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let stdin = BufReader::new(tokio::io::stdin());
     let stdout = tokio::io::stdout();
 

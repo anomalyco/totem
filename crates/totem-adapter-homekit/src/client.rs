@@ -71,7 +71,7 @@ impl ControllerIdentity {
     pub fn generate(id: impl Into<Vec<u8>>) -> Self {
         Self {
             id: id.into(),
-            signing_key: SigningKey::generate(&mut rand::rngs::OsRng),
+            signing_key: SigningKey::generate(&mut rand_core::OsRng),
             accessory_id: None,
             accessory_ltpk: None,
         }
@@ -227,7 +227,7 @@ impl HapControllerClient {
 
     /// Executes full HAP Pair-Verify (M1 -> M4) and upgrades this connection to ChaCha20-Poly1305.
     pub async fn pair_verify(&mut self) -> Result<(), ClientError> {
-        let client_sk = EphemeralSecret::random_from_rng(rand::rngs::OsRng);
+        let client_sk = EphemeralSecret::random_from_rng(rand_core::OsRng);
         let client_pk = X25519PublicKey::from(&client_sk);
 
         // M1 -> M2

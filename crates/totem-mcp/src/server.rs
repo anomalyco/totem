@@ -10,7 +10,10 @@
 //!   `payload_hash`, or copy-paste approval commands).
 //! - Sticky session taint: once any returned event/response carries `tainted_by_external`,
 //!   the server latches `sticky_tainted_event_id` and forces it as `caused_by` on all
-//!   subsequent emits and requests so the model can never opt out of taint.
+//!   subsequent emits and requests so the model can never opt out of taint. The latched id
+//!   is always the tainted event/outcome id, never a caller-supplied `caused_by`.
+//! - The `grant.ask@1` watcher mutex is never held across network awaits, so one slow
+//!   stream connect cannot stall unrelated tool calls.
 //! - Concurrent JSON-RPC handling with bounded stdin line length and safe invalid-UTF-8 handling.
 
 use std::collections::{HashSet, VecDeque};
@@ -22,14 +25,14 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Semaphore};
 use tokio::task::JoinSet;
+use totem_client::{clamp_deadline_ms, ClientError, SseMessage, TotemClient};
 use totem_core::compute_request_payload_hash;
 use totem_protocol::{
-    EmitEventRequest, Event, EventId, EventKind, GrantAskPayload, Path, PrincipalId,
-    RejectionReason, SchemaName, StreamControl, SubmitRequestBody,
+    EmitEventRequest, Event, EventId, EventKind, EventStreamQuery, GrantAskPayload, Path,
+    PrincipalId, RejectionReason, SchemaName, StreamControl, SubmitRequestBody,
 };
 use uuid::Uuid;
 
-use crate::client::{clamp_deadline_ms, AgentClient, McpClientError, SseMessage};
 use crate::jsonrpc::{
     JsonRpcRequest, JsonRpcResponse, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST,
     ERR_METHOD_NOT_FOUND, ERR_PARSE, JSONRPC_VERSION,
@@ -43,6 +46,9 @@ pub const MAX_JSONRPC_LINE_BYTES: usize = 1024 * 1024;
 const MAX_CONCURRENT_REQUESTS: usize = 64;
 /// Maximum number of claimed `approval_id` entries retained for Ask deduplication.
 const MAX_CLAIMED_ASK_IDS: usize = 1024;
+/// How long `totem_send_request` waits for the SSE `connected` frame naming our principal
+/// before falling back to `GET /v1/grants`.
+const ASK_WATCHER_PRINCIPAL_TIMEOUT: Duration = Duration::from_millis(500);
 
 struct AskWatcherState {
     active: bool,
@@ -129,7 +135,7 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
 /// Model Context Protocol server connecting as an authenticated `Agent` principal
 /// to `totem-server` via `totem-protocol`.
 pub struct McpServer {
-    client: AgentClient,
+    client: TotemClient,
     ask_tx: broadcast::Sender<GrantAskPayload>,
     ask_watcher: Arc<Mutex<AskWatcherState>>,
     claimed_asks: Arc<Mutex<ClaimedAsks>>,
@@ -140,10 +146,31 @@ pub struct McpServer {
 
 impl McpServer {
     /// Creates a new MCP server targeting `base_url` with the given Agent capability token.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `base_url` is not a valid `http`/`https` URL or the token contains
+    /// control characters. Use [`McpServer::try_new`] to handle those cases instead.
     pub fn new(base_url: impl Into<String>, token: impl Into<String>) -> Self {
+        Self::try_new(base_url, token)
+            .expect("invalid Totem server base URL or Agent capability token")
+    }
+
+    /// Creates a new MCP server, validating the base URL and Agent capability token.
+    ///
+    /// An empty or whitespace-only token is rejected eagerly: starting without a
+    /// credential would otherwise surface as a confusing per-tool error to the model.
+    pub fn try_new(
+        base_url: impl Into<String>,
+        token: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        let token = token.into();
+        if token.trim().is_empty() {
+            return Err(ClientError::MissingToken);
+        }
         let (ask_tx, _) = broadcast::channel(64);
-        Self {
-            client: AgentClient::new(base_url, token),
+        Ok(Self {
+            client: TotemClient::new(base_url.into(), Some(token))?,
             ask_tx,
             ask_watcher: Arc::new(Mutex::new(AskWatcherState {
                 active: false,
@@ -151,7 +178,7 @@ impl McpServer {
             })),
             claimed_asks: Arc::new(Mutex::new(ClaimedAsks::default())),
             sticky_tainted_event_id: Arc::new(Mutex::new(None)),
-        }
+        })
     }
 
     /// Runs the concurrent JSON-RPC 2.0 newline-delimited message loop over `reader` and `writer`.
@@ -295,13 +322,16 @@ impl McpServer {
     }
 
     /// Latches sticky session taint if `event` is marked `tainted_by_external`.
-    async fn latch_taint_if_external(&self, event: &Event, preferred_source: Option<EventId>) {
+    ///
+    /// The latched id is ALWAYS `event.id` — never a caller-supplied `caused_by`, which a
+    /// model could otherwise pass as a clean event to defeat the latch.
+    async fn latch_taint_if_external(&self, event: &Event) {
         if event.provenance.tainted_by_external {
             let mut guard = self.sticky_tainted_event_id.lock().await;
             if guard.is_none() {
                 // Pin to the first tainted event ID so hop_count stays healthy while
                 // keeping `tainted_by_external = true` sticky for the entire session.
-                *guard = Some(preferred_source.unwrap_or(event.id));
+                *guard = Some(event.id);
             }
         }
     }
@@ -486,7 +516,7 @@ impl McpServer {
                 Ok(resp) => JsonRpcResponse::ok(id, tool_ok(&resp)),
                 Err(err) => JsonRpcResponse::ok(id, tool_client_err(&err)),
             },
-            "totem_get_grants" => match self.client.get_grants().await {
+            "totem_get_grants" => match self.client.list_grants().await {
                 Ok(resp) => JsonRpcResponse::ok(id, tool_ok(&resp)),
                 Err(err) => JsonRpcResponse::ok(id, tool_client_err(&err)),
             },
@@ -603,7 +633,9 @@ impl McpServer {
                 if reply.outcome.provenance.tainted_by_external {
                     let mut guard = sticky_taint.lock().await;
                     if guard.is_none() {
-                        *guard = Some(caused_by.unwrap_or(reply.outcome.id));
+                        // Latch the tainted outcome itself; a caller-supplied `caused_by`
+                        // must never be able to stand in for it.
+                        *guard = Some(reply.outcome.id);
                     }
                 }
             }
@@ -615,7 +647,7 @@ impl McpServer {
                 res = &mut done_rx => {
                     return match res {
                         Ok(Ok(reply)) => {
-                            self.latch_taint_if_external(&reply.outcome, caused_by).await;
+                            self.latch_taint_if_external(&reply.outcome).await;
                             match &reply.outcome.kind {
                                 EventKind::Response { .. } => JsonRpcResponse::ok(
                                     id,
@@ -701,7 +733,7 @@ impl McpServer {
                         Err(broadcast::error::RecvError::Closed) => {
                             match done_rx.await {
                                 Ok(Ok(reply)) => {
-                                    self.latch_taint_if_external(&reply.outcome, caused_by).await;
+                                    self.latch_taint_if_external(&reply.outcome).await;
                                     return JsonRpcResponse::ok(id, tool_ok(&reply));
                                 }
                                 Ok(Err(err)) => return JsonRpcResponse::ok(id, tool_client_err(&err)),
@@ -722,77 +754,114 @@ impl McpServer {
         }
     }
 
+    /// Connects (once) the `grant.ask@1` SSE watcher and returns this session's principal.
+    ///
+    /// The watcher mutex is **never** held across a network await: a slow or hung server
+    /// would otherwise serialize every in-flight `totem_send_request` behind it. Losing a
+    /// concurrent start race simply drops the redundant stream.
     async fn ensure_ask_watcher(&self) -> Option<PrincipalId> {
-        let mut guard = self.ask_watcher.lock().await;
-        if guard.active && guard.principal.is_some() {
+        // Fast path: an active watcher with a known principal needs no I/O at all.
+        {
+            let guard = self.ask_watcher.lock().await;
+            if guard.active && guard.principal.is_some() {
+                return guard.principal.clone();
+            }
+        }
+
+        let ask_query = EventStreamQuery {
+            path_glob: Some("/system/bus".to_string()),
+            schema: Some("grant.ask@1".to_string()),
+            delivery: Some("latest".to_string()),
+            capacity: Some(64),
+            include_retained: Some(false),
+        };
+
+        // Connect and read the `connected` control frame with no lock held.
+        let opened = match self.client.watch_events(&ask_query).await {
+            Ok(mut stream) => {
+                let discovered_principal = match tokio::time::timeout(
+                    ASK_WATCHER_PRINCIPAL_TIMEOUT,
+                    stream.next_message(),
+                )
+                .await
+                {
+                    Ok(Some(Ok(SseMessage::Control(StreamControl::Connected {
+                        principal,
+                        ..
+                    })))) => Some(principal),
+                    _ => None,
+                };
+                Some((stream, discovered_principal))
+            }
+            Err(_) => None,
+        };
+
+        let mut stream_to_spawn = None;
+        let principal = {
+            let mut guard = self.ask_watcher.lock().await;
+            if let Some((stream, discovered_principal)) = opened {
+                if guard.active {
+                    // Another concurrent caller already started a watcher while we were
+                    // connecting: drop the duplicate subscription and reuse theirs.
+                    drop(stream);
+                } else {
+                    guard.active = true;
+                    if discovered_principal.is_some() {
+                        guard.principal = discovered_principal;
+                    }
+                    stream_to_spawn = Some(stream);
+                }
+            }
+            guard.principal.clone()
+        };
+
+        if let Some(mut stream) = stream_to_spawn {
+            let ask_tx = self.ask_tx.clone();
+            let watcher_state = Arc::clone(&self.ask_watcher);
+            let sticky_taint = Arc::clone(&self.sticky_tainted_event_id);
+            tokio::spawn(async move {
+                while let Some(item) = stream.next_message().await {
+                    match item {
+                        Ok(SseMessage::Event(frame)) => {
+                            if frame.event.provenance.tainted_by_external {
+                                let mut taint_guard = sticky_taint.lock().await;
+                                if taint_guard.is_none() {
+                                    *taint_guard = Some(frame.event.id);
+                                }
+                            }
+                            if frame.event.schema == SchemaName::grant_ask() {
+                                if let Ok(ask) =
+                                    serde_json::from_value::<GrantAskPayload>(frame.event.payload)
+                                {
+                                    let _ = ask_tx.send(ask);
+                                }
+                            }
+                        }
+                        Ok(SseMessage::Control(StreamControl::Revoked { .. })) | Err(_) => {
+                            break;
+                        }
+                        Ok(SseMessage::Control(_)) => {}
+                    }
+                }
+                let mut st = watcher_state.lock().await;
+                st.active = false;
+            });
+        }
+
+        if principal.is_some() {
+            return principal;
+        }
+
+        // If the principal was not learned from SSE Connected, resolve it authoritatively
+        // from /v1/grants — again with no lock held across the request.
+        if let Ok(grants) = self.client.list_grants().await {
+            let mut guard = self.ask_watcher.lock().await;
+            if guard.principal.is_none() {
+                guard.principal = Some(grants.principal.clone());
+            }
             return guard.principal.clone();
         }
-
-        if !guard.active {
-            if let Ok(mut stream) = self
-                .client
-                .watch_agent_events("/system/bus", "grant.ask@1", false)
-                .await
-            {
-                let mut discovered_principal = None;
-                if let Ok(Some(Ok(SseMessage::Control(StreamControl::Connected {
-                    principal,
-                    ..
-                })))) = tokio::time::timeout(Duration::from_millis(500), stream.next_message()).await
-                {
-                    discovered_principal = Some(principal);
-                }
-
-                guard.active = true;
-                if discovered_principal.is_some() {
-                    guard.principal = discovered_principal;
-                }
-
-                let ask_tx = self.ask_tx.clone();
-                let watcher_state = Arc::clone(&self.ask_watcher);
-                let sticky_taint = Arc::clone(&self.sticky_tainted_event_id);
-                tokio::spawn(async move {
-                    while let Some(item) = stream.next_message().await {
-                        match item {
-                            Ok(SseMessage::Event(frame)) => {
-                                if frame.event.provenance.tainted_by_external {
-                                    let mut taint_guard = sticky_taint.lock().await;
-                                    if taint_guard.is_none() {
-                                        *taint_guard = Some(frame.event.id);
-                                    }
-                                }
-                                if frame.event.schema == SchemaName::grant_ask() {
-                                    if let Ok(ask) = serde_json::from_value::<GrantAskPayload>(
-                                        frame.event.payload,
-                                    ) {
-                                        let _ = ask_tx.send(ask);
-                                    }
-                                }
-                            }
-                            Ok(SseMessage::Control(StreamControl::Revoked { .. })) | Err(_) => {
-                                break;
-                            }
-                            Ok(SseMessage::Control(_)) => {}
-                        }
-                    }
-                    let mut st = watcher_state.lock().await;
-                    st.active = false;
-                });
-            }
-        }
-
-        // If principal was not learned from SSE Connected, resolve authoritatively from /v1/grants.
-        if guard.principal.is_none() {
-            drop(guard);
-            if let Ok(grants) = self.client.get_grants().await {
-                let mut guard = self.ask_watcher.lock().await;
-                guard.principal = Some(grants.principal.clone());
-                return Some(grants.principal);
-            }
-            return None;
-        }
-
-        guard.principal.clone()
+        None
     }
 
     fn handle_resources_list(&self, id: Value) -> JsonRpcResponse {
@@ -846,13 +915,13 @@ impl McpServer {
 
         let result_json = match req.uri.as_str() {
             "totem://paths" => self.client.list_paths().await.and_then(|v| {
-                serde_json::to_string_pretty(&v).map_err(|e| McpClientError::Decode(e.to_string()))
+                serde_json::to_string_pretty(&v).map_err(|e| ClientError::Decode(e.to_string()))
             }),
             "totem://schemas" => self.client.list_schemas().await.and_then(|v| {
-                serde_json::to_string_pretty(&v).map_err(|e| McpClientError::Decode(e.to_string()))
+                serde_json::to_string_pretty(&v).map_err(|e| ClientError::Decode(e.to_string()))
             }),
-            "totem://grants" => self.client.get_grants().await.and_then(|v| {
-                serde_json::to_string_pretty(&v).map_err(|e| McpClientError::Decode(e.to_string()))
+            "totem://grants" => self.client.list_grants().await.and_then(|v| {
+                serde_json::to_string_pretty(&v).map_err(|e| ClientError::Decode(e.to_string()))
             }),
             unknown => {
                 return JsonRpcResponse::err(
@@ -943,9 +1012,9 @@ fn tool_error<T: serde::Serialize>(value: &T) -> Value {
     })
 }
 
-fn tool_client_err(err: &McpClientError) -> Value {
+fn tool_client_err(err: &ClientError) -> Value {
     match err {
-        McpClientError::Api {
+        ClientError::Api {
             status,
             code,
             message,

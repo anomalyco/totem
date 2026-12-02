@@ -20,15 +20,15 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use crate::pure::{SchemaTag, ThingDelta, ThingKey};
 use serde_json::Value;
-use totem_algebra::{SchemaTag, ThingDelta, ThingKey};
 use totem_core::{
     AdapterContext, CoreError, Event, EventId, EventKind, GrantTarget, Origin, Path, PrincipalId,
     Provenance, SchemaName, SchemaPattern, ThingId,
 };
 
-use crate::egress::schema_name_from_tag;
-use crate::error::RuntimeError;
+use super::egress::schema_name_from_tag;
+use super::error::RuntimeError;
 
 /// A thing the interpreter has mounted and is tracking.
 #[derive(Debug, Clone)]
@@ -379,8 +379,8 @@ fn make_event(
 
 #[cfg(test)]
 mod tests {
+    use crate::pure::SchemaTag;
     use serde_json::json;
-    use totem_algebra::SchemaTag;
 
     use super::*;
 

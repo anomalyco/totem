@@ -1,0 +1,25 @@
+[package]
+name = "totem-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared typed HTTP + SSE client for the Totem public totem-protocol API used by the CLI, MCP server and other clients."
+
+[dependencies]
+totem-protocol = { path = "../totem-protocol" }
+bytes.workspace = true
+futures-util.workspace = true
+reqwest = { workspace = true, features = ["json", "stream"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+# Only the timer facilities are needed outside tests (SSE handshake timeout); tests use
+# the full workspace feature set via [dev-dependencies].
+tokio = { version = "1", features = ["time"] }
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tokio.workspace = true

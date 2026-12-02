@@ -556,7 +556,7 @@ impl HapClient {
             ));
         }
 
-        let client_secret = EphemeralSecret::random_from_rng(rand::rngs::OsRng);
+        let client_secret = EphemeralSecret::random_from_rng(rand_core::OsRng);
         let client_public = X25519PublicKey::from(&client_secret);
 
         // M1 -> M2

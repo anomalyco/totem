@@ -11,7 +11,11 @@ totem-core = { path = "../totem-core" }
 async-trait = { workspace = true }
 chrono = { workspace = true }
 parking_lot = { workspace = true }
-rumqttc = "0.25"
+# Plain TCP today: `RumqttcTransport` dials `host:port` over TCP and nothing in this crate uses
+# rumqttc's TLS stack. Keeping rumqttc on its no-default-features build stops its legacy
+# `rustls-webpki 0.102` / `rustls-native-certs` (and, through `use-rustls`, `aws-lc-rs`) from
+# entering the workspace graph at all.
+rumqttc = { version = "0.25", default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

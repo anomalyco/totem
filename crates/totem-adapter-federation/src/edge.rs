@@ -7,7 +7,7 @@
 //! retained Thing states on every reconnect.
 
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -20,7 +20,9 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{HeaderValue, AUTHORIZATION};
 use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{
+    connect_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream,
+};
 use totem_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, BusId, CoreError, DeliveryClass,
     EgressRule, Grant, GrantEffect, GrantEpoch, GrantTarget, Path, PrincipalId, PrincipalKind,
@@ -221,6 +223,31 @@ pub fn validate_federation_ws_url(
     )))
 }
 
+/// The cached `wss://` client configuration for the edge's outbound Hub link.
+///
+/// `ring` supplies the crypto and `webpki-roots` the trust anchors, both injected explicitly.
+/// `ClientConfig::builder()` would instead read the *process-global* default provider and panic
+/// when the embedding host never installed one, so an edge binary that links only this crate
+/// would fail at the first `wss://` connect. This helper removes that dependency.
+fn tls_client_config() -> Arc<rustls::ClientConfig> {
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+
+    Arc::clone(CONFIG.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("the ring provider supports the default TLS 1.2/1.3 versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+
+        Arc::new(config)
+    }))
+}
+
 /// Outbound WebSocket connector using `tokio-tungstenite` (with rustls TLS) and
 /// Bearer `StreamCapabilityToken` authentication.
 ///
@@ -332,9 +359,14 @@ impl PeerConnector for TungsteniteWsConnector {
             .map_err(|e| FederationError::Auth(format!("invalid bearer token header: {e}")))?;
         request.headers_mut().insert(AUTHORIZATION, header_val);
 
-        let (ws_stream, _resp) = tokio_tungstenite::connect_async(request)
-            .await
-            .map_err(|e| FederationError::Transport(format!("ws connect failed: {e}")))?;
+        let (ws_stream, _resp) = connect_async_tls_with_config(
+            request,
+            None,
+            false,
+            Some(Connector::Rustls(tls_client_config())),
+        )
+        .await
+        .map_err(|e| FederationError::Transport(format!("ws connect failed: {e}")))?;
         let (sink, stream) = ws_stream.split();
         Ok(PeerTransport::new(
             TungsteniteWsSender { sink },
@@ -635,5 +667,29 @@ mod tests {
 
         // Explicit test-only flag allows non-loopback ws:// when intentionally enabled.
         assert!(validate_federation_ws_url("ws://192.168.1.50:9000/v1/federation/ws", true).is_ok());
+    }
+
+    #[test]
+    fn ring_tls_config_builds_without_a_process_global_provider() {
+        let config = tls_client_config();
+
+        // The provider is the explicitly supplied `ring` one, never a process default: an edge
+        // binary that links only this crate must still be able to dial `wss://`.
+        let expected: Vec<u16> = rustls::crypto::ring::default_provider()
+            .cipher_suites
+            .iter()
+            .map(|suite| u16::from(suite.suite()))
+            .collect();
+        let actual: Vec<u16> = config
+            .crypto_provider()
+            .cipher_suites
+            .iter()
+            .map(|suite| u16::from(suite.suite()))
+            .collect();
+        assert!(!expected.is_empty(), "the ring provider must offer suites");
+        assert_eq!(actual, expected);
+
+        // Cached behind a `OnceLock`, so every reconnect reuses one configuration.
+        assert!(Arc::ptr_eq(&config, &tls_client_config()));
     }
 }

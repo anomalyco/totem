@@ -1,4 +1,4 @@
-//! `totem-algebra`: the pure functional `A -> B` adapter algebra.
+//! The pure functional `A -> B` adapter algebra.
 //!
 //! An adapter in Totem is a *function*, not a task. It is handed the world's input — an HTTP
 //! response, a decoded frame, an event — and it returns the next state together with the
@@ -35,8 +35,8 @@
 //! # What is deliberately absent
 //!
 //! No async runtime, no HTTP client, no URL parser, no core crate, no filesystem or network
-//! access. The crate depends only on serialization and the error derive, and
-//! `tests/purity_rules.rs` enforces that so the boundary cannot erode by accident.
+//! access. This module depends only on serialization and the error derive, and
+//! `tests/pure_boundary_rules.rs` enforces that so the boundary cannot erode by accident.
 //!
 //! No domain vocabulary either. Keys and schema names are opaque text an adapter chooses:
 //! nothing here knows what a thing *is*, only where it lives and what shape its payload has,
@@ -45,7 +45,7 @@
 //! # Example
 //!
 //! ```
-//! use totem_algebra::{HttpSpec, SchemaTag, ThingKey};
+//! use totem_adapter_sdk::{HttpSpec, SchemaTag, ThingKey};
 //!
 //! // Identifiers validate on the way in.
 //! let key = ThingKey::new("zones/unit-1")?;
@@ -56,18 +56,18 @@
 //! // Requests are described, checked, then handed to the host.
 //! let spec = HttpSpec::get("/v1/items").with_query("limit", "100");
 //! spec.validate()?;
-//! # Ok::<(), totem_algebra::AlgebraError>(())
+//! # Ok::<(), totem_adapter_sdk::AlgebraError>(())
 //! ```
-
-#![forbid(unsafe_code)]
-#![deny(missing_docs)]
 
 pub mod error;
 pub mod http;
 pub mod traits;
 pub mod types;
 
-pub use error::AlgebraError;
-pub use http::{HttpMethod, HttpSpec};
-pub use traits::{PollAdapter, PureReducer, StreamAdapter};
-pub use types::{SchemaTag, ThingDelta, ThingKey};
+// Re-exports are spelled with `self::` so every import names its root explicitly: the boundary
+// test (`tests/pure_boundary_rules.rs`) only lets `super`, `self`, the three declared crates and
+// a small slice of `std`/`core` through, and a bare sibling name would fail that check.
+pub use self::error::AlgebraError;
+pub use self::http::{HttpMethod, HttpSpec};
+pub use self::traits::{PollAdapter, PureReducer, StreamAdapter};
+pub use self::types::{SchemaTag, ThingDelta, ThingKey};

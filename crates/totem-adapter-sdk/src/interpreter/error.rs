@@ -5,9 +5,9 @@
 //! that rejected an adapter's request (`InvalidBinding`, `HttpSpecViolation`, `Transport`),
 //! so a caller can tell "the bus said no" from "the adapter asked for something unsafe".
 
+use crate::pure::AlgebraError;
 use thiserror::Error;
 use totem_adapter_vault::VaultError;
-use totem_algebra::AlgebraError;
 use totem_core::{CoreError, ManifestError};
 
 /// Failure returned while binding, validating or running a pure adapter.

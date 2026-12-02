@@ -4,19 +4,20 @@
 non-device crates on the same boundary (`totem-adapter-sdk`, `totem-adapter-vault`).
 **Method:** every claim was read out of the crate's own `Cargo.toml` and `src/**/*.rs`. Line
 numbers are from the current tree. The question per axis is: *does this crate contain logic that
-belongs to the `totem-algebra` / `totem-runtime` layer, or that can only be exercised by standing
-up a network, a clock, a filesystem or a secret store?*
+belongs to the pure algebra / capability-injecting interpreter layer (now
+`totem-adapter-sdk::pure` / `totem-adapter-sdk::interpreter`), or that can only be exercised by
+standing up a network, a clock, a filesystem or a secret store?*
 
 **State of the target crates:**
 
 | Crate | State |
 | --- | --- |
-| `crates/totem-algebra` | Workspace member (`src/{lib,traits,types,http,error}.rs`, `tests/purity_rules.rs`); depends strictly on `serde`, `serde_json`, `thiserror`. |
-| `crates/totem-runtime` | Workspace member (`src/{lib,bindings,diff,egress,error,manifest,poll,stream,reducer}.rs`, `tests/pure_aladdin_e2e.rs`); implements `PollInterpreter`, `StreamInterpreter`, and `ReducerInterpreter` backed by `totem-adapter-vault::EgressBroker`. |
+| `crates/totem-adapter-sdk` (`src/pure/`) | **Pure layer only.** Formerly `crates/totem-algebra` (`src/{mod,traits,types,http,error}.rs`, `tests/purity_rules.rs`). Contains the pure `A -> B` types and traits (`PollAdapter`, `StreamAdapter`, `PureReducer`, `HttpSpec`, `ThingKey`/`SchemaTag`/`ThingDelta`, `AlgebraError`) and nothing else: no I/O, no runtime, no `totem-core`, and no `crate::` reach into `src/{http,tcp_json,serial,app,interpreter}`. `tests/pure_boundary_rules.rs` audits it three ways: a denylist of I/O/runtime/core symbols and crates, an **allowlist** of `use` roots (`super`, `self`, `serde`, `serde_json`, `thiserror` plus a fixed `std`/`core` slice — no `std::fs`, `std::net`, `std::io`, `std::time`, `std::sync`, ...) applied to every production import and qualified path, and `RULES.md` rule 9's device-word ban. |
+| `crates/totem-adapter-sdk` (`src/interpreter/`, default `interpreter` feature) | **Host layer.** Formerly `crates/totem-runtime` (`src/{mod,bindings,diff,egress,error,manifest,poll,stream,reducer}.rs`, `tests/pure_aladdin_e2e.rs`). Audited capability-injecting interpreters — `PollInterpreter`, `StreamInterpreter`, `ReducerInterpreter` — that run the pure values above, backed by `totem-adapter-vault::EgressBroker` for egress, DNS/CIDR checks, `secret://` resolution and response recording. Only hosts (the daemon, test harnesses, a federation hub) link this layer. |
 
-The traits below are live in `crates/totem-algebra/src/traits.rs`
-(`PollAdapter`, `StreamAdapter`, `PureReducer`) and `crates/totem-algebra/src/http.rs`
-(`HttpSpec`), proven end-to-end by `crates/totem-runtime/tests/pure_aladdin_e2e.rs`. All 14
+The traits below are live in `crates/totem-adapter-sdk/src/pure/traits.rs`
+(`PollAdapter`, `StreamAdapter`, `PureReducer`) and `crates/totem-adapter-sdk/src/pure/http.rs`
+(`HttpSpec`), proven end-to-end by `crates/totem-adapter-sdk/tests/pure_aladdin_e2e.rs`. All 14
 existing adapter crates under `crates/totem-adapter-*` are still written against `totem-core`'s
 `Adapter` / `AdapterContext` (directly, or through `totem-adapter-sdk`'s `AdapterApp`) and are
 audited below for migration.
@@ -39,7 +40,7 @@ Scores: `✔` = present, `◐` = partial / declaration-only / delegated-but-owne
 
 ### 0.2 Target traits
 
-| Trait | Contract (`crates/totem-algebra/src/traits.rs`) | Runtime owns |
+| Trait | Contract (`crates/totem-adapter-sdk/src/pure/traits.rs`) | Interpreter owns |
 | --- | --- | --- |
 | `PollAdapter` | `poll_spec() -> HttpSpec`, `decode_poll(&State, status, body) -> (State, Vec<ThingDelta>)`, `encode_command(...) -> HttpSpec`, `decode_command_response(...) -> (State, Vec<ThingDelta>, Option<Value>)` | clock subscription (`PollSchedule`), `EgressBroker`, DNS/SSRF, `AuthInjection`, Thing diffing & causality |
 | `StreamAdapter` | `decode_frame(&State, Frame) -> (State, Vec<ThingDelta>)`, `encode_command(...) -> Frame` | connection, TLS, reconnect, keepalive, framing |
@@ -119,8 +120,8 @@ Non-device crates:
 
 | Crate | Role | Boundary verdict | Target |
 | --- | --- | --- | --- |
-| `totem-adapter-sdk` | Ergonomic builder + reusable protocol helpers (`HttpClient`, SSE, TCP/TLS-JSON, serial, `TestHarness`) | **This is where the leaks are concentrated.** It re-exports `totem_core`, owns `EgressPolicy` + a custom DNS resolver, `rustls` TLS/mTLS, reconnect loops and causality stamping. Any adapter built on it inherits axes 1, 2, 3 and 5. | Split: pure helpers stay (schemas, codecs); transport + policy move to `totem-runtime` as the single host capability. |
-| `totem-adapter-vault` | Secret store, OAuth broker, **`EgressBroker`** | **Correctly host-only.** It is the only crate that should resolve `secret://`, choose TLS roots, follow redirects, inject `Authorization`, and redact responses. Its `network.rs` is the SSRF core the other crates duplicate. | Host/Infrastructure; becomes the `EgressCapability` + `SecretCapability` implementation `totem-runtime` calls. |
+| `totem-adapter-sdk` | Ergonomic builder + reusable protocol helpers (`HttpClient`, SSE, TCP/TLS-JSON, serial, `TestHarness`) | **This is where the leaks are concentrated.** It re-exports `totem_core`, owns `EgressPolicy` + a custom DNS resolver, `rustls` TLS/mTLS, reconnect loops and causality stamping. Any adapter built on it inherits axes 1, 2, 3 and 5. | Split: pure helpers stay (schemas, codecs); transport + policy move into the `interpreter` module as the single host capability. |
+| `totem-adapter-vault` | Secret store, OAuth broker, **`EgressBroker`** | **Correctly host-only.** It is the only crate that should resolve `secret://`, choose TLS roots, follow redirects, inject `Authorization`, and redact responses. Its `network.rs` is the SSRF core the other crates duplicate. | Host/Infrastructure; becomes the `EgressCapability` + `SecretCapability` implementation the `interpreter` calls. |
 
 ---
 
@@ -384,7 +385,7 @@ The dedupe/expiry `ActiveState` is a reducer state with a TTL, not a lock.
 | 5 | `use totem_core::{Adapter, monotonic_utc_now, EventId, …}` (`:21-26`); `tokio::sync::{mpsc, oneshot, watch, Mutex}`. |
 
 **Verdict:** Host/Infrastructure — the one adapter that *should* own a clock, emitting
-`clock.tick@1` events on the bus that `totem-runtime`'s `PollInterpreter` observes via
+`clock.tick@1` events on the bus that `totem_adapter_sdk::interpreter`'s `PollInterpreter` observes via
 `PollSchedule::ClockBus { clock_glob }` so individual poll adapters never subscribe to clocks
 or spawn timers themselves.
 
@@ -436,10 +437,14 @@ request/response wiring is a `PureReducer` over a query AST, but the store stays
 
 ## 5. Remediation & Migration Plan
 
-### Phase 0 — Land the algebra and capability-injecting runtime (completed)
+### Phase 0 — Land the algebra and capability-injecting interpreter (completed)
 
-1. `crates/totem-algebra` and `crates/totem-runtime` are workspace members in root `Cargo.toml`.
-2. `totem-runtime` provides the three audited capability-injecting interpreters:
+1. The algebra and the interpreter are consolidated into `crates/totem-adapter-sdk`:
+   `src/pure/` (formerly `crates/totem-algebra`) and `src/interpreter/` (formerly
+   `crates/totem-runtime`, behind the default `interpreter` feature). Both former crates and
+   their workspace members are gone.
+2. `totem_adapter_sdk::interpreter` provides the three audited capability-injecting
+   interpreters:
    - `PollInterpreter` — validates `HttpSpec`, locks origin/base-path, injects host-owned
      `AuthInjection` (`secret://<name>`), routes through `totem-adapter-vault::EgressBroker`,
      and owns `PollSchedule` (`ClockBus`, `Interval`, `ManualOnly`).
@@ -449,21 +454,36 @@ request/response wiring is a `PureReducer` over a query AST, but the store stays
      causal `Event::derived_from` output emission.
 3. Thing mounting, stable `ThingId` tracking, change-only diffing, heartbeat, causality, and
    correlated `Event::response_to` / `adapter.ack@1` / `adapter.error@1` routing all live inside
-   `totem-runtime`.
+   `src/interpreter/`.
 
-**Exit criteria (met):** `cargo test -p totem-algebra --test purity_rules` and
-`cargo test -p totem-runtime --test pure_aladdin_e2e` pass cleanly.
+**Exit criteria (met):** `cargo test -p totem-adapter-sdk --test pure_boundary_rules` and
+`cargo test -p totem-adapter-sdk --test pure_aladdin_e2e` pass cleanly.
 
 ### Phase 1 — Prove the shape on two adapters (1 sprint)
 
 | Crate | Work | Why first |
 | --- | --- | --- |
-| `sun` | `noaa.rs` unchanged; replace the `AdapterApp` shell with `PollAdapter::decode_poll(state, status, body)` over `ClockTick`. Delete `clock_glob`, `run_clock_poller`, `mount_thing`, the `tokio` dependency and the `totem-adapter-sdk` dependency. | Zero network, zero secrets, pure math already injectable. Smallest possible diff; proves the trait signatures. |
-| `aladdin` | `poll_and_emit_doors` becomes `decode_poll`; `door_status_to_cover` already pure; command path becomes `encode_command -> HttpSpec`. Delete `SECRET_HANDLE_HEADER`, `last_states`, the `select!` loop; the runtime supplies the secret header and diffs. | Exercises all three `PollAdapter` methods, a secret handle, and change-only diffing. |
+| `sun` | `noaa.rs` unchanged; replace the `AdapterApp` shell with `PollAdapter::decode_poll(state, status, body)` over `ClockTick`. Delete `clock_glob`, `run_clock_poller`, `mount_thing`, the `tokio` dependency and the SDK's I/O shell (`AdapterApp`, `HttpClient`, scheduling helpers); the crate keeps `totem-adapter-sdk` as a dependency but names only `totem_adapter_sdk::pure`. | Zero network, zero secrets, pure math already injectable. Smallest possible diff; proves the trait signatures. |
+| `aladdin` | `poll_and_emit_doors` becomes `decode_poll`; `door_status_to_cover` already pure; command path becomes `encode_command -> HttpSpec`. Delete `SECRET_HANDLE_HEADER`, `last_states`, the `select!` loop; the host interpreter supplies the secret header and diffs. | Exercises all three `PollAdapter` methods, a secret handle, and change-only diffing. |
 
-**Exit criteria:** both crates compile with only `totem-algebra` + `serde` + `serde_json` +
-`thiserror` + `chrono` (sun), and their old integration tests are rewritten as fixture-replay
-tests with no `axum` server.
+**Exit criteria:** each crate depends on `totem-adapter-sdk` for exactly one thing — the `pure`
+module — plus `serde`, `serde_json`, `thiserror` (and `chrono` for `sun`); it imports no
+`tokio`, no `totem-core` and no SDK I/O helper. The host runs these values through
+`totem-adapter-sdk::interpreter` (default `interpreter` feature), so the adapters' old
+integration tests are rewritten as fixture-replay tests with no `axum` server.
+
+**Two layers, one crate — there is no contradiction with the dependency list.** A migrated adapter
+does not delete `totem-adapter-sdk`; it deletes the SDK's *effectful* half from its import surface.
+Concretely:
+
+- the adapter implements `totem_adapter_sdk::pure::{PollAdapter, StreamAdapter, PureReducer}` and
+  is only ever compiled against `pure`;
+- the host enables `interpreter` (on by default) and drives the same values through
+  `totem_adapter_sdk::interpreter`, which owns egress, `secret://` resolution via
+  `totem-adapter-vault::EgressBroker`, scheduling, diffing and causality;
+- an adapter that wants the guarantee at the dependency-graph level as well sets
+  `default-features = false` on its `totem-adapter-sdk` dependency, so `interpreter` (and with it
+  `totem-adapter-vault`) is not linked at all.
 
 ### Phase 2 — Extract the pure cores that already exist (no behaviour change)
 
@@ -535,19 +555,38 @@ Concretely for `http`:
 | `totem-adapter-homekit` (server half) | HAP framing, SRP, TLV8 | key storage, `TcpListener` ownership |
 | `totem-adapter-federation` (hub half) | wire protocol, remap | axum router, TLS, backoff |
 
-`totem-adapter-sdk` shrinks to: standard schema structs, the `TypedSchema` trait, the
-`TestHarness`, and pure codecs. `HttpClient`, `EgressPolicy`, `SseConfig`, `TcpJsonClient`,
-`SerialFrameClient`, `TlsConnectorConfig` move to `totem-runtime` and are no longer re-exported
-to adapters.
+`totem-adapter-sdk` keeps both layers, and only one of them is reachable from a migrated adapter:
+
+- `totem_adapter_sdk::pure` — the `A -> B` types and traits. This is the entire dependency surface
+  of a migrated adapter, and `tests/pure_boundary_rules.rs` is what keeps it that way.
+- `totem_adapter_sdk::interpreter` (default `interpreter` feature) — the host-only half. The legacy
+  effectful helpers retire here rather than disappearing: `HttpClient`, `EgressPolicy`,
+  `SseConfig`, `TcpJsonClient`, `SerialFrameClient` and `TlsConnectorConfig` become host
+  capabilities behind `PollInterpreter` / `StreamInterpreter`, with egress, DNS/CIDR checks,
+  redirect policy and `secret://` resolution delegated to `totem-adapter-vault::EgressBroker`.
+  They remain constructible by hosts, but are no longer re-exported to adapters, which name only
+  `pure`.
+
+An adapter that wants the separation at link time as well depends on `totem-adapter-sdk` with
+`default-features = false`; that drops `interpreter` (and `totem-adapter-vault`) from its
+dependency graph, while the source-level rule — no `totem_adapter_sdk::interpreter` import — is
+enforced by the per-crate boundary test below.
 
 ### Phase 6 — Make the boundary un-regressable in CI
 
-1. **Per-crate purity test, modelled on `crates/totem-algebra/tests/purity_rules.rs`.** That test
-   already reads its own `Cargo.toml` and walks `src/` with explicit `ALLOWED_DEPENDENCIES`,
-   `FORBIDDEN_MANIFEST_ENTRIES` and `FORBIDDEN_SOURCE_SYMBOLS`, and fails with `file:line`. Add
-   an `adapter_boundary` test to `totem-runtime` (or a `tests/` crate) that, for each migrated
+1. **Per-crate purity test, modelled on `crates/totem-adapter-sdk/tests/pure_boundary_rules.rs`.**
+   That test walks `src/pure/` with an exact module layout, `FORBIDDEN_SOURCE_SYMBOLS`,
+   `FORBIDDEN_SOURCE_CRATES`, `FORBIDDEN_DEVICE_WORDS`, a zero-`unsafe` check **and an allowlist**
+   (`ALLOWED_USE_ROOTS` + `FORBIDDEN_STD_MODULES` + `FORBIDDEN_PURE_PATH_CRATES`) that rejects any
+   `use` root or qualified path outside `super`, `self`, `serde`, `serde_json`, `thiserror` and a
+   fixed `std`/`core` slice, and additionally rejects any `crate::` path in production code, so
+   `src/pure/` cannot reach `src/{http,tcp_json,interpreter,app}`. It fails with `file:line`. Add an
+   `adapter_boundary` test to the interpreter module (or a `tests/` crate) that, for each migrated
    adapter, asserts:
-   - `[dependencies]` == `{ totem-algebra, serde, serde_json, thiserror }` (+ `chrono` for sun);
+   - `[dependencies]` == `{ totem-adapter-sdk, serde, serde_json, thiserror }` (+ `chrono` for
+     sun), where the SDK is imported only as `totem_adapter_sdk::pure` and — if the graph-level
+     guarantee is wanted too — declared with `default-features = false` so `interpreter` /
+     `totem-adapter-vault` are not linked;
    - no `[dev-dependencies]` on `axum`, `tokio-tungstenite`, `rumqttc`, `reqwest`, `rusqlite`;
    - `src/` contains none of: `tokio`, `reqwest`, `hyper`, `axum`, `rustls`, `rumqttc`,
      `rusqlite`, `mdns`, `socket2`, `tokio_tungstenite`, `totem_core`, `EgressPolicy`,
@@ -565,8 +604,8 @@ to adapters.
    `tokio-tungstenite`. Cheaper than the textual scan and catches transitive drift.
 5. **A golden-fixture rule**: every `decode_poll`/`decode_frame` test must be driven by a
    checked-in byte fixture, and the fixture must be replayable twice with identical output
-   (the invariant `totem-algebra` already demonstrates in
-   `crates/totem-algebra/src/traits.rs` `poll_adapter_is_pure_and_replayable`).
+   (the invariant the pure algebra already demonstrates in
+   `crates/totem-adapter-sdk/src/pure/traits.rs` `poll_adapter_is_pure_and_replayable`).
 
 **Migration order summary** (effort, not calendar):
 
@@ -589,6 +628,7 @@ to adapters.
 - **Plumbing hits:** `mount_thing` / `register_thing` (21 production sites in the 14 crates, 22 including `sun`'s test), `tokio::spawn` (20 production, 23 including mock/test modules), `tokio::select!` (28 production, 30 including mock/test modules), `Event::derived_from` / `Event::response_to` (4 crates wire them in-crate — `mqtt`, `ha-bridge`, `flow`, `recorder` — plus the SDK's central helper and `vault`).
 - **Coupling:** `Cargo.toml` `[dependencies]` tables read directly; `totem-core` present in `[dependencies]` for 11 crates, `[dev-dependencies]` only for `lutron`, absent for `aladdin` and `sun`; `tokio` in all 14; direct network protocol crate in 6 (`mqtt`, `http`, `discovery`, `homekit`, `ha-bridge`, `federation`).
 
-**Caveats.** Line numbers move; the symbols named are the stable identifiers. Both
-`totem-algebra` and `totem-runtime` are now live workspace crates; the 14 existing adapter
-crates remain to be migrated in Waves 1–6 above.
+**Caveats.** Line numbers move; the symbols named are the stable identifiers. The former
+`totem-algebra` and `totem-runtime` crates are now `totem-adapter-sdk::pure` and
+`totem-adapter-sdk::interpreter` (default `interpreter` feature) and are no longer separate
+workspace members; the 14 existing adapter crates remain to be migrated in Waves 1–6 above.

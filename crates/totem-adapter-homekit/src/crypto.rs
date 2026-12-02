@@ -7,7 +7,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use hkdf::Hkdf;
 use num_bigint::BigUint;
-use rand::RngCore;
+use rand_core::RngCore;
 use sha2::{Digest, Sha512};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
@@ -240,7 +240,7 @@ pub struct SrpServerProof {
 impl SrpServer {
     /// Initializes a fresh SRP-6a server challenge using `setup_code` (`XXX-XX-XXX`).
     pub fn start(setup_code: &str) -> Self {
-        let mut rng = rand::rngs::OsRng;
+        let mut rng = rand_core::OsRng;
         let mut salt = [0u8; 16];
         rng.fill_bytes(&mut salt);
 
@@ -351,7 +351,7 @@ impl SrpClient {
             return Err(CryptoError::InvalidSrpPublicKey);
         }
 
-        let mut rng = rand::rngs::OsRng;
+        let mut rng = rand_core::OsRng;
         let (a_priv, a_pub) = loop {
             let mut a_bytes = [0u8; 32];
             rng.fill_bytes(&mut a_bytes);

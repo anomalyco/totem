@@ -1,0 +1,40 @@
+# Build-context exclusions for the `totemd` image (see `Dockerfile`).
+#
+# The builder needs exactly four things from the context: `Cargo.toml`, `Cargo.lock`,
+# `crates/` and `wit/`. Everything else only inflates the context, slows the daemon build
+# and risks baking local state into a layer, so it is excluded here.
+
+# Build output and per-crate build directories.
+target/
+**/target/
+
+# Version control and CI metadata.
+.git/
+.gitignore
+.gitattributes
+.github/
+
+# Local secrets and daemon runtime state.
+.env
+*.env
+*.env.*
+totem.env
+totem.toml
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.pem
+*.key
+*.p12
+
+# Not needed to compile the daemon.
+research/
+docs/
+examples/
+ui/
+
+# Editor and OS noise.
+.idea/
+.vscode/
+.DS_Store

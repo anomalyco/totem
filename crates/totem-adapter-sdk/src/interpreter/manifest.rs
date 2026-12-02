@@ -22,8 +22,8 @@ use totem_core::{
     SecretMode, SubscriberClass,
 };
 
-use crate::bindings::AuthInjection;
-use crate::error::RuntimeError;
+use super::bindings::AuthInjection;
+use super::error::RuntimeError;
 
 /// Canonical name of the correlated error response schema.
 pub const ADAPTER_ERROR_SCHEMA: &str = "adapter.error@1";
@@ -96,7 +96,7 @@ pub(crate) struct ManifestSpec<'a> {
 
 /// Builds and validates the manifest for a set of host bindings.
 pub(crate) fn build_manifest(spec: ManifestSpec<'_>) -> Result<AdapterManifest, RuntimeError> {
-    crate::bindings::validate_owned_prefix(spec.owned_prefix.as_str())?;
+    super::bindings::validate_owned_prefix(spec.owned_prefix.as_str())?;
     let principal =
         PrincipalId::new(format!("/adapters/{}", spec.name)).map_err(RuntimeError::Core)?;
     let owned_glob = owned_glob(spec.owned_prefix)?;
@@ -390,7 +390,14 @@ mod tests {
 
     #[test]
     fn root_and_reserved_prefixes_are_rejected() {
-        for raw in ["/", "/system", "/system/bus", "/adapters/x", "/principals/a", "/agents/b"] {
+        for raw in [
+            "/",
+            "/system",
+            "/system/bus",
+            "/adapters/x",
+            "/principals/a",
+            "/agents/b",
+        ] {
             let prefix = Path::new(raw).expect("valid path");
             let schemas = vec![schema("reading@1")];
             let err = build_manifest(spec(&prefix, &schemas, None))

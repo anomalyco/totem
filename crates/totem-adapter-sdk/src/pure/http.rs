@@ -23,7 +23,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::AlgebraError;
+use super::error::AlgebraError;
 
 /// Methods an adapter may ask the host to perform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -116,14 +116,14 @@ const SECRET_SCHEME: &str = "secret://";
 /// step so a spec can be assembled and then checked as a whole.
 ///
 /// ```
-/// use totem_algebra::{HttpMethod, HttpSpec};
+/// use totem_adapter_sdk::{HttpMethod, HttpSpec};
 ///
 /// let spec = HttpSpec::get("/v1/items").with_query("page", "2");
 /// assert_eq!(spec.method, HttpMethod::Get);
 /// spec.validate().expect("safe spec");
 ///
-/// let unsafe_spec = HttpSpec::get("/v1/items").with_header("Authorization", "Bearer x");
-/// assert!(unsafe_spec.validate().is_err());
+/// let rejected_spec = HttpSpec::get("/v1/items").with_header("Authorization", "Bearer x");
+/// assert!(rejected_spec.validate().is_err());
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpSpec {
@@ -387,8 +387,7 @@ fn invalid_spec(reason: String) -> AlgebraError {
 
 #[cfg(test)]
 mod tests {
-    use super::{HttpMethod, HttpSpec};
-    use crate::AlgebraError;
+    use super::{AlgebraError, HttpMethod, HttpSpec};
 
     fn assert_valid(spec: &HttpSpec) {
         if let Err(err) = spec.validate() {

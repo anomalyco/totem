@@ -1,14 +1,16 @@
+#![cfg(feature = "interpreter")]
+
 //! End-to-end proof that a *pure* adapter codec can be run by the host runtime with every
 //! effect supplied by the host.
 //!
 //! The file has two halves:
 //!
 //! 1. [`pure_aladdin`] is a ~50-line, dependency-free implementation of
-//!    [`totem_algebra::PollAdapter`]. It never touches a network, a clock, a vault, a mutex or
+//!    [`totem_adapter_sdk::PollAdapter`]. It never touches a network, a clock, a vault, a mutex or
 //!    `totem-core`. Its only inputs are the values the trait hands it and its only outputs are
 //!    values.
 //! 2. The tests below drive that exact codec twice: once as a plain synchronous function, and
-//!    once through `totem_runtime::PollInterpreter` + `totem_adapter_vault::EgressBroker` +
+//!    once through `totem_adapter_sdk::PollInterpreter` + `totem_adapter_vault::EgressBroker` +
 //!    `totem_core::EventBus`, against a real local axum cloud that demands a bearer token.
 //!
 //! The second half proves the split is real: token injection, clock scheduling, change-only
@@ -28,17 +30,17 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use totem_adapter_sdk::{schemas, TestHarness};
+use totem_adapter_sdk::{AlgebraError, HttpSpec, PollAdapter, SchemaTag, ThingDelta, ThingKey};
+use totem_adapter_sdk::{AuthInjection, HostBindings, PollInterpreter};
 use totem_adapter_vault::{
     EgressBroker, EgressBrokerConfig, InMemoryVault, OAuthBroker, SecretEntry, SecretKind,
     SecretValue, StaticDnsResolver, VaultError, VaultStore,
 };
-use totem_algebra::{AlgebraError, HttpSpec, PollAdapter, SchemaTag, ThingDelta, ThingKey};
 use totem_core::{
     Adapter, BusAction, CoreError, EgressRule, Event, EventKind, Grant, GrantConstraints,
     GrantEffect, GrantTarget, Origin, Path, PathGlob, PrincipalId, PrincipalKind, SchemaPattern,
     SubscriberClass,
 };
-use totem_runtime::{AuthInjection, HostBindings, PollInterpreter};
 
 /// The bearer token the mock cloud demands. It exists only in the host vault and in this
 /// test; the codec never sees it.
@@ -54,7 +56,9 @@ const DOOR_PATH: &str = "/aladdin/doors/bay-1";
 /// `(state, key, command) -> HttpSpec`. Zero I/O, secrets, clocks, locks, or `totem-core`.
 mod pure_aladdin {
     use serde::{Deserialize, Serialize};
-    use totem_algebra::{AlgebraError, HttpSpec, PollAdapter, SchemaTag, ThingDelta, ThingKey};
+    use totem_adapter_sdk::pure::{
+        AlgebraError, HttpSpec, PollAdapter, SchemaTag, ThingDelta, ThingKey,
+    };
 
     #[derive(Debug, Clone, Deserialize)]
     pub struct CoverCmd {
@@ -83,8 +87,11 @@ mod pure_aladdin {
     }
 
     fn safe_id(raw: &str) -> Option<&str> {
-        (!raw.is_empty() && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
-            .then_some(raw)
+        (!raw.is_empty()
+            && raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+        .then_some(raw)
     }
 
     fn cover_json(raw: &str) -> serde_json::Value {
@@ -99,7 +106,9 @@ mod pure_aladdin {
     }
 
     fn bad_cmd(msg: impl Into<String>) -> AlgebraError {
-        AlgebraError::UnsupportedCommand { message: msg.into() }
+        AlgebraError::UnsupportedCommand {
+            message: msg.into(),
+        }
     }
 
     pub struct AladdinCodec;
@@ -112,32 +121,55 @@ mod pure_aladdin {
             HttpSpec::get("/v1/doors")
         }
 
-        fn decode_poll(&self, _: &(), status: u16, body: &[u8]) -> Result<((), Vec<ThingDelta>), AlgebraError> {
+        fn decode_poll(
+            &self,
+            _: &(),
+            status: u16,
+            body: &[u8],
+        ) -> Result<((), Vec<ThingDelta>), AlgebraError> {
             if !(200..300).contains(&status) {
-                return Err(AlgebraError::UnexpectedStatus { status, message: format!("HTTP {status}") });
+                return Err(AlgebraError::UnexpectedStatus {
+                    status,
+                    message: format!("HTTP {status}"),
+                });
             }
-            let list: DoorList = serde_json::from_slice(body)
-                .map_err(|e| AlgebraError::Decode { message: e.to_string() })?;
-            let deltas = list.doors.into_iter().filter_map(|d| {
-                Some(ThingDelta::Upsert {
-                    key: ThingKey::new(format!("doors/{}", safe_id(&d.id)?)).ok()?,
-                    schemas: vec![SchemaTag::new("cover@1").ok()?],
-                    state: cover_json(&d.state),
+            let list: DoorList =
+                serde_json::from_slice(body).map_err(|e| AlgebraError::Decode {
+                    message: e.to_string(),
+                })?;
+            let deltas = list
+                .doors
+                .into_iter()
+                .filter_map(|d| {
+                    Some(ThingDelta::Upsert {
+                        key: ThingKey::new(format!("doors/{}", safe_id(&d.id)?)).ok()?,
+                        schemas: vec![SchemaTag::new("cover@1").ok()?],
+                        state: cover_json(&d.state),
+                    })
                 })
-            }).collect();
+                .collect();
             Ok(((), deltas))
         }
 
-        fn encode_command(&self, _: &(), key: &ThingKey, cmd: CoverCmd) -> Result<HttpSpec, AlgebraError> {
+        fn encode_command(
+            &self,
+            _: &(),
+            key: &ThingKey,
+            cmd: CoverCmd,
+        ) -> Result<HttpSpec, AlgebraError> {
             let id = match key.segments().as_slice() {
-                ["doors", id] => safe_id(id).ok_or_else(|| AlgebraError::UnknownThing { key: key.clone() })?,
+                ["doors", id] => {
+                    safe_id(id).ok_or_else(|| AlgebraError::UnknownThing { key: key.clone() })?
+                }
                 _ => return Err(AlgebraError::UnknownThing { key: key.clone() }),
             };
             if cmd.tilt.is_some_and(|t| !(0.0..=1.0).contains(&t)) {
                 return Err(bad_cmd("tilt must be within 0.0..=1.0"));
             }
             let action = match (cmd.action.as_deref(), cmd.position) {
-                (Some(a), _) if matches!(a.to_ascii_lowercase().as_str(), "open" | "close" | "stop") => {
+                (Some(a), _)
+                    if matches!(a.to_ascii_lowercase().as_str(), "open" | "close" | "stop") =>
+                {
                     a.to_ascii_lowercase()
                 }
                 (Some(other), _) => return Err(bad_cmd(format!("unsupported action '{other}'"))),
@@ -145,7 +177,12 @@ mod pure_aladdin {
                     if p >= 0.5 { "open" } else { "close" }.to_string()
                 }
                 (None, Some(p)) => return Err(bad_cmd(format!("invalid position {p}"))),
-                (None, None) => return Err(bad_cmd(format!("missing action/position (state: {:?})", cmd.state))),
+                (None, None) => {
+                    return Err(bad_cmd(format!(
+                        "missing action/position (state: {:?})",
+                        cmd.state
+                    )))
+                }
             };
             HttpSpec::post_json(format!("/v1/doors/{id}/command"), &DoorCmd { action })
         }
@@ -158,11 +195,19 @@ mod pure_aladdin {
             body: &[u8],
         ) -> Result<((), Vec<ThingDelta>, Option<serde_json::Value>), AlgebraError> {
             if !(200..300).contains(&status) {
-                return Err(AlgebraError::UnexpectedStatus { status, message: format!("HTTP {status}") });
+                return Err(AlgebraError::UnexpectedStatus {
+                    status,
+                    message: format!("HTTP {status}"),
+                });
             }
-            let door: Door = serde_json::from_slice(body)
-                .map_err(|e| AlgebraError::Decode { message: e.to_string() })?;
-            if safe_id(&door.id).and_then(|id| ThingKey::new(format!("doors/{id}")).ok()).as_ref() != Some(key) {
+            let door: Door = serde_json::from_slice(body).map_err(|e| AlgebraError::Decode {
+                message: e.to_string(),
+            })?;
+            if safe_id(&door.id)
+                .and_then(|id| ThingKey::new(format!("doors/{id}")).ok())
+                .as_ref()
+                != Some(key)
+            {
                 return Err(AlgebraError::UnknownThing { key: key.clone() });
             }
             let cover = cover_json(&door.state);
@@ -406,7 +451,7 @@ async fn boot_fixture() -> Fixture {
             &operator,
             BusAction::Receive,
             "/aladdin/**",
-            SchemaPattern::Exact(totem_runtime::adapter_error_name()),
+            SchemaPattern::Exact(totem_adapter_sdk::adapter_error_name()),
         )
         .expect("operator error receive grant");
 
@@ -837,7 +882,7 @@ async fn blocks_tainted_llm_and_enforces_critical_ask_before_commands() {
         .approve()
         .await
         .expect("correlated error response");
-    assert_eq!(bad_err.schema, totem_runtime::adapter_error_name());
+    assert_eq!(bad_err.schema, totem_adapter_sdk::adapter_error_name());
     assert!(
         bad_err.provenance.tainted_by_external,
         "C1: error responses from external adapters must also preserve external taint"

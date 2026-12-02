@@ -2,9 +2,7 @@
 //! over the public `totem-protocol` HTTP and SSE API.
 
 pub mod cli;
-pub mod client;
 pub mod format;
-pub mod sse;
 
 use std::io::{BufRead, Write};
 
@@ -16,8 +14,7 @@ use totem_protocol::{
 };
 
 use crate::cli::{Cli, Command};
-use crate::client::{clamp_deadline_ms, ClientError, TotemClient};
-use crate::sse::SseMessage;
+use totem_client::{clamp_deadline_ms, ClientError, SseMessage, TotemClient};
 
 /// Top-level CLI execution errors.
 #[derive(Debug, Error)]
@@ -42,7 +39,7 @@ pub async fn run_cli<R: BufRead, W: Write, E: Write>(
     out: &mut W,
     err: &mut E,
 ) -> Result<(), CliError> {
-    let client = TotemClient::new(cli.url, cli.token);
+    let client = TotemClient::new(&cli.url, cli.token)?;
     let json = cli.json;
 
     match cli.command {
@@ -55,15 +52,15 @@ pub async fn run_cli<R: BufRead, W: Write, E: Write>(
             format::write_json(out, &spec)?;
         }
         Command::Paths => {
-            let resp = client.paths().await?;
+            let resp = client.list_paths().await?;
             format::write_paths(out, &resp, json)?;
         }
         Command::Schemas => {
-            let resp = client.schemas().await?;
+            let resp = client.list_schemas().await?;
             format::write_schemas(out, &resp, json)?;
         }
         Command::Grants => {
-            let resp = client.grants().await?;
+            let resp = client.list_grants().await?;
             format::write_grants(out, &resp, json)?;
         }
         Command::Watch(args) => {
@@ -171,7 +168,7 @@ pub async fn run_cli<R: BufRead, W: Write, E: Write>(
                 approved,
                 reason: args.reason,
             };
-            let resp = client.submit_approval(args.approval_id, &body).await?;
+            let resp = client.approve(args.approval_id, &body).await?;
             format::write_approval_response(out, &resp, json)?;
         }
     }

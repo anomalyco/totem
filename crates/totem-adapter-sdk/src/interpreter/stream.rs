@@ -1,7 +1,7 @@
 //! Capability-injecting interpreter for a pushed (stream) adapter.
 //!
 //! The host owns the transport: it connects, reconnects, frames and authenticates. The pure
-//! [`StreamAdapter`](totem_algebra::StreamAdapter) only turns one decoded frame into the next
+//! [`StreamAdapter`](crate::pure::StreamAdapter) only turns one decoded frame into the next
 //! state plus deltas, and turns a command into a frame. This interpreter supplies the bus
 //! side of that contract: manifest, principal, subscriptions, Thing registry, diffing,
 //! causality and correlated responses.
@@ -17,20 +17,20 @@ use async_trait::async_trait;
 use serde_json::json;
 use tokio::sync::{mpsc, watch, Mutex};
 
-use totem_algebra::{AlgebraError, StreamAdapter};
+use crate::pure::{AlgebraError, StreamAdapter};
 use totem_core::{
     Adapter, AdapterContext, AdapterManifest, CoreError, DeliveryClass, EgressRule, Event,
     EventKind, GrantTarget, PrincipalId, RouteFilter, SchemaName, SchemaPattern, Subscription,
 };
 
-use crate::bindings::StreamBindings;
-use crate::diff::{key_from_path, DiffEngine};
-use crate::error::RuntimeError;
-use crate::manifest::{
+use super::bindings::StreamBindings;
+use super::diff::{key_from_path, DiffEngine};
+use super::error::RuntimeError;
+use super::manifest::{
     adapter_ack_name, adapter_ack_schema, adapter_error_name, adapter_error_schema, build_manifest,
     owned_glob, ManifestSpec,
 };
-use crate::poll::remaining_request_budget;
+use super::poll::remaining_request_budget;
 
 const FRAME_QUEUE: usize = 64;
 const COMMAND_QUEUE: usize = 64;
@@ -516,10 +516,10 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use crate::pure::{AlgebraError, SchemaTag, StreamAdapter, ThingDelta, ThingKey};
+    use crate::testing::TestHarness;
     use serde::Deserialize;
     use serde_json::json;
-    use totem_adapter_sdk::TestHarness;
-    use totem_algebra::{AlgebraError, SchemaTag, StreamAdapter, ThingDelta, ThingKey};
     use totem_core::{EventKind, Schema, SchemaName};
 
     use super::*;

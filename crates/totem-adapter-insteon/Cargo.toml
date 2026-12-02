@@ -10,7 +10,7 @@ description = "Clean-room Insteon 2413S Serial PLM binary protocol Adapter built
 totem-adapter-sdk = { path = "../totem-adapter-sdk" }
 totem-core = { path = "../totem-core" }
 async-trait.workspace = true
-bytes = "1"
+bytes.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true

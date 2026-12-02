@@ -932,20 +932,22 @@ async fn mcp_ask_returns_only_approval_id_and_summary_and_executes_when_approved
     let real_ask: GrantAskPayload = serde_json::from_value(ask_ev.event.payload).unwrap();
     assert_eq!(real_ask.approval_id, approval_id);
 
-    let approve_resp = reqwest::Client::new()
-        .post(format!("{base_url}/v1/approvals/{approval_id}"))
-        .header(reqwest::header::AUTHORIZATION, format!("Bearer {root_tok}"))
-        .json(&ApprovalDecisionRequest {
-            correlation_id: real_ask.correlation_id,
-            payload_hash: real_ask.payload_hash,
-            expires_at: real_ask.expires_at,
-            approved: true,
-            reason: Some("human operator reviewed out-of-band".to_string()),
-        })
-        .send()
+    let approve_resp = totem_client::TotemClient::new(&base_url, Some(root_tok))
+        .unwrap()
+        .approve(
+            approval_id,
+            &ApprovalDecisionRequest {
+                correlation_id: real_ask.correlation_id,
+                payload_hash: real_ask.payload_hash,
+                expires_at: real_ask.expires_at,
+                approved: true,
+                reason: Some("human operator reviewed out-of-band".to_string()),
+            },
+        )
         .await
         .unwrap();
-    assert_eq!(approve_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(approve_resp.approval_id, approval_id);
+    assert!(approve_resp.approved);
 
     // 3. Owning adapter receives and executes the approved request!
     let executed_payload = tokio::time::timeout(Duration::from_secs(2), executed_rx)

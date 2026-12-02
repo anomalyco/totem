@@ -1,6 +1,6 @@
 //! Capability-injecting interpreter for a pure reducer.
 //!
-//! A [`PureReducer`](totem_algebra::PureReducer) is the smallest adapter shape: an input and a
+//! A [`PureReducer`](crate::pure::PureReducer) is the smallest adapter shape: an input and a
 //! state go in, a new state and zero or more outputs come out. Everything else is host work,
 //! and this type does it: it subscribes to a route, turns each delivered [`Event`] into the
 //! reducer's input, mounts the output Thing, converts outputs into deltas, emits them causally
@@ -18,16 +18,16 @@ use async_trait::async_trait;
 use serde::Serialize;
 use tokio::sync::watch;
 
-use totem_algebra::{AlgebraError, PureReducer, SchemaTag, ThingDelta};
+use crate::pure::{AlgebraError, PureReducer, SchemaTag, ThingDelta};
 use totem_core::{
     Adapter, AdapterContext, AdapterManifest, CoreError, EgressRule, Event, PrincipalId,
     Provenance, RouteFilter,
 };
 
-use crate::bindings::{ReducerBindings, ReducerDelta};
-use crate::diff::DiffEngine;
-use crate::error::RuntimeError;
-use crate::manifest::{adapter_ack_schema, adapter_error_schema, build_manifest, ManifestSpec};
+use super::bindings::{ReducerBindings, ReducerDelta};
+use super::diff::DiffEngine;
+use super::error::RuntimeError;
+use super::manifest::{adapter_ack_schema, adapter_error_schema, build_manifest, ManifestSpec};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -315,8 +315,8 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use crate::testing::TestHarness;
     use serde_json::json;
-    use totem_adapter_sdk::TestHarness;
     use totem_core::{Origin, SchemaName, ThingId};
 
     use super::*;
@@ -399,7 +399,11 @@ mod tests {
         // Register a clock path and emit an LLM-derived + externally-tainted event into the reducer.
         let tick_path = totem_core::Path::new("/adapters/clock/sticky").expect("path");
         let tick_tid = harness
-            .register_thing("/adapters/clock/sticky", vec![input_schema.clone()], Vec::new())
+            .register_thing(
+                "/adapters/clock/sticky",
+                vec![input_schema.clone()],
+                Vec::new(),
+            )
             .expect("register");
         let mut llm_event = Event::fact(
             tick_tid,
@@ -418,7 +422,11 @@ mod tests {
         harness.bus().emit(llm_event).expect("emit llm event");
 
         let first = harness
-            .next_fact_matching("/sticky/state", output_schema.clone(), Duration::from_secs(5))
+            .next_fact_matching(
+                "/sticky/state",
+                output_schema.clone(),
+                Duration::from_secs(5),
+            )
             .await
             .expect("first output");
         assert!(first.provenance.llm_derived);

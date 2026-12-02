@@ -9,7 +9,7 @@ description = "Clean-room Apple HomeKit HAP-IP Controller (client) Adapter proje
 [dependencies]
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 parking_lot.workspace = true
-rand = "0.8"
+rand_core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true

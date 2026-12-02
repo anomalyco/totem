@@ -18,9 +18,9 @@
 
 use serde::de::DeserializeOwned;
 
-use crate::error::AlgebraError;
-use crate::http::HttpSpec;
-use crate::types::{ThingDelta, ThingKey};
+use super::error::AlgebraError;
+use super::http::HttpSpec;
+use super::types::{ThingDelta, ThingKey};
 
 /// An adapter the host pulls on a schedule.
 ///
@@ -170,8 +170,10 @@ mod tests {
     use serde::Deserialize;
     use serde_json::json;
 
+    use super::super::error::AlgebraError;
+    use super::super::http::{HttpMethod, HttpSpec};
+    use super::super::types::{SchemaTag, ThingDelta, ThingKey};
     use super::{PollAdapter, PureReducer, StreamAdapter};
-    use crate::{AlgebraError, HttpSpec, SchemaTag, ThingDelta, ThingKey};
 
     fn key(raw: &str) -> ThingKey {
         ThingKey::new(raw).expect("valid test key")
@@ -331,7 +333,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(spec.method, crate::HttpMethod::Post);
+        assert_eq!(spec.method, HttpMethod::Post);
         assert_eq!(spec.relative_path, "/v1/items/doors/bay-1/commands");
         assert_eq!(
             spec.body.as_deref(),

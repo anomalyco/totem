@@ -18,16 +18,15 @@
 # ---------------------------------------------------------------------------
 # Builder
 # ---------------------------------------------------------------------------
-FROM rust:1.85-slim-bookworm AS builder
+FROM rust:1.90-slim-bookworm AS builder
 
-# The Rust slim image already carries gcc and libc6-dev. rustls pulls in
-# aws-lc-sys (and some Adapters use ring); aws-lc-sys compiles its C sources
-# through CMake and its CMake project requires Perl. `make` is the generator
-# CMake drives. No libssl-dev or pkg-config is needed because nothing links
-# OpenSSL.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends cmake make perl \
-    && rm -rf /var/lib/apt/lists/*
+# `rust:1.90-slim-bookworm` satisfies the MSRV of every crate in the locked graph
+# (`uuid` 1.29.3 needs 1.89+, `time` 0.3.55 / `icu_*` 2.4.0 need 1.88+), and it already
+# carries `gcc` and `libc6-dev`, which is all the builder needs: `ring` compiles a little
+# assembly/C and `libsqlite3-sys` builds the bundled SQLite from C sources. Nothing else
+# is installed here because `rustls` uses `ring` exclusively — there is no `aws-lc-sys`
+# (which would need CMake, Make and Perl) and no OpenSSL (`libssl-dev` / `pkg-config` are
+# not needed either).
 
 WORKDIR /build
 

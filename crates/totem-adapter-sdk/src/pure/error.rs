@@ -5,7 +5,7 @@
 
 use thiserror::Error;
 
-use crate::types::ThingKey;
+use super::types::ThingKey;
 
 /// Everything that can go wrong while *describing* work, never while doing it.
 ///
@@ -39,7 +39,7 @@ pub enum AlgebraError {
         reason: String,
     },
 
-    /// An [`HttpSpec`](crate::HttpSpec) is not safe to hand to the egress broker.
+    /// An [`HttpSpec`](super::HttpSpec) is not safe to hand to the egress broker.
     #[error("invalid http spec: {reason}")]
     InvalidHttpSpec {
         /// Which rule was broken.

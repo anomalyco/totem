@@ -11,15 +11,13 @@ name = "totem"
 path = "src/main.rs"
 
 [dependencies]
-bytes = "1"
 chrono.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
-futures-util.workspace = true
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+totem-client = { path = "../totem-client" }
 totem-protocol = { path = "../totem-protocol" }
 uuid.workspace = true
 

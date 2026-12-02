@@ -1,7 +1,7 @@
 //! Origin-locked URL construction and host-owned auth header injection.
 //!
 //! An adapter never holds a base URL, a credential or a socket. It returns an
-//! [`HttpSpec`](totem_algebra::HttpSpec) describing a request relative to its own prefix.
+//! [`HttpSpec`](crate::pure::HttpSpec) describing a request relative to its own prefix.
 //! This module is the one place where that description becomes a concrete URL, and every
 //! step is checked against the origin the host accepted at construction time:
 //!
@@ -16,12 +16,12 @@
 //! which independently re-validates the manifest, egress rule, DNS-pinned address and secret
 //! placeholders before any bytes leave the process.
 
+use crate::pure::{HttpSpec, SchemaTag};
 use totem_adapter_vault::EgressRequest;
-use totem_algebra::{HttpSpec, SchemaTag};
 use url::Url;
 
-use crate::bindings::{AuthInjection, HostBindings};
-use crate::error::RuntimeError;
+use super::bindings::{AuthInjection, HostBindings};
+use super::error::RuntimeError;
 
 /// A base URL parsed once, at interpreter construction, and reused for every request.
 #[derive(Debug, Clone)]
@@ -229,9 +229,9 @@ fn auth_header(
             validate_auth_header_name(header_name)?;
 
             let folded_host = header_name.to_ascii_lowercase().replace('_', "-");
-            let collision = adapter_headers.iter().any(|(name, _)| {
-                name.trim().to_ascii_lowercase().replace('_', "-") == folded_host
-            });
+            let collision = adapter_headers
+                .iter()
+                .any(|(name, _)| name.trim().to_ascii_lowercase().replace('_', "-") == folded_host);
             if collision {
                 return Err(RuntimeError::spec_violation(format!(
                     "adapter must not set host-owned auth header '{header_name}'"
@@ -303,8 +303,8 @@ pub(crate) fn schema_name_from_tag(
 mod tests {
     use std::time::Duration;
 
+    use crate::pure::{HttpSpec, SchemaTag, ThingKey};
     use serde_json::json;
-    use totem_algebra::{HttpSpec, SchemaTag, ThingKey};
     use totem_core::{EgressRule, Schema, SchemaName};
 
     use super::*;

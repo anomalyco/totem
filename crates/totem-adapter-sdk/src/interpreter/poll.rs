@@ -1,6 +1,6 @@
 //! Capability-injecting interpreter for a polled adapter.
 //!
-//! [`PollAdapter`](totem_algebra::PollAdapter) describes the world as a pure function of
+//! [`PollAdapter`](crate::pure::PollAdapter) describes the world as a pure function of
 //! `(state, HTTP response)` and `(state, command)`. This type supplies everything the pure
 //! function is not allowed to have: a schedule, an egress broker, a manifest, a principal,
 //! bus subscriptions, a Thing registry and the single event loop that owns adapter state.
@@ -16,18 +16,18 @@ use async_trait::async_trait;
 use serde_json::json;
 use tokio::sync::watch;
 
+use crate::pure::{AlgebraError, HttpSpec, PollAdapter};
 use totem_adapter_vault::{EgressBroker, EgressRequest, EgressResponse, VaultError};
-use totem_algebra::{AlgebraError, HttpSpec, PollAdapter};
 use totem_core::{
     monotonic_utc_now, Adapter, AdapterContext, AdapterManifest, CoreError, Event, EventKind,
     GrantTarget, PathGlob, PrincipalId, RouteFilter, SchemaName, Subscription,
 };
 
-use crate::bindings::{HostBindings, PollSchedule};
-use crate::diff::{key_from_path, DiffEngine};
-use crate::egress::{build_egress_request as build_request, BaseUrl};
-use crate::error::RuntimeError;
-use crate::manifest::{
+use super::bindings::{HostBindings, PollSchedule};
+use super::diff::{key_from_path, DiffEngine};
+use super::egress::{build_egress_request as build_request, BaseUrl};
+use super::error::RuntimeError;
+use super::manifest::{
     adapter_ack_name, adapter_ack_schema, adapter_error_name, adapter_error_schema, build_manifest,
     owned_glob, ManifestSpec,
 };
@@ -59,7 +59,7 @@ impl<A: PollAdapter> PollInterpreter<A> {
         egress: Arc<EgressBroker>,
     ) -> Result<Self, RuntimeError> {
         let base = BaseUrl::parse(&bindings.base_url)?;
-        crate::egress::validate_auth_injection(&bindings.auth)?;
+        super::egress::validate_auth_injection(&bindings.auth)?;
 
         let clock_glob = match &bindings.schedule {
             PollSchedule::ClockBus { clock_glob } => Some(clock_glob.as_str()),
@@ -127,7 +127,7 @@ impl<A: PollAdapter> PollInterpreter<A> {
     /// Turns an adapter's [`HttpSpec`] into the host-side [`EgressRequest`].
     ///
     /// This is public so a host can pre-flight a spec without starting the interpreter. It
-    /// performs the full validation and origin lock described in [`crate::egress`].
+    /// performs the full validation and origin lock described in [`super::egress`].
     pub fn build_egress_request(&self, spec: &HttpSpec) -> Result<EgressRequest, RuntimeError> {
         build_request(&self.base, &self.bindings, spec)
     }
@@ -446,7 +446,9 @@ impl<A: PollAdapter> PollInterpreter<A> {
         };
 
         // Clamp egress timeout strictly to the remaining request deadline budget.
-        let remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX).max(1);
+        let remaining_ms = u64::try_from(remaining.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
         let bounded_ms = request_egress
             .timeout_ms
             .map(|ms| ms.min(remaining_ms))
@@ -652,14 +654,14 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use crate::pure::{AlgebraError, HttpSpec, PollAdapter, SchemaTag, ThingDelta, ThingKey};
+    use crate::testing::TestHarness;
     use axum::extract::State;
     use axum::routing::{get, post};
     use axum::{Json, Router};
     use serde::Deserialize;
     use serde_json::{json, Value};
-    use totem_adapter_sdk::TestHarness;
     use totem_adapter_vault::{EgressBroker, VaultStore};
-    use totem_algebra::{AlgebraError, HttpSpec, PollAdapter, SchemaTag, ThingDelta, ThingKey};
     use totem_core::{EgressRule, EventKind, Schema, SchemaName};
 
     use super::*;

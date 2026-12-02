@@ -11,16 +11,16 @@ totem-adapter-sdk = { path = "../totem-adapter-sdk" }
 async-trait.workspace = true
 futures-util.workspace = true
 parking_lot.workspace = true
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite.workspace = true
 tracing.workspace = true
-url = "2"
+url.workspace = true
 uuid.workspace = true
-webpki-roots = "1"
+webpki-roots.workspace = true
 
 [dev-dependencies]
 totem-core = { path = "../totem-core" }
