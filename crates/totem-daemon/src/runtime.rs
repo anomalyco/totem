@@ -33,10 +33,10 @@ use totem_adapter_flow::{FlowEngineAdapter, FlowEngineConfig, FlowSpec};
 use totem_adapter_ha_bridge::{HaBridgeAdapter, HaBridgeConfig, SecretToken};
 use totem_adapter_homekit::{
     Advertiser, FilePairingStore, HomeKitBridgeAdapter, HomeKitBridgeConfig, InMemoryAdvertiser,
-    PairingStore, UdpMdnsAdvertiser,
+    MdnsSdAdvertiser, PairingStore, UdpMdnsAdvertiser,
 };
 use totem_adapter_hue::{HueAdapter, HueAdapterConfig};
-use totem_adapter_insteon::{InsteonAdapter, InsteonConfig};
+use totem_adapter_insteon::{InsteonAdapter, InsteonConfig, SerialPortTransport};
 use totem_adapter_lutron::{build_lutron_tls_adapter, leap_tls_config, LutronConfig};
 use totem_adapter_mqtt::{
     MqttAdapter, MqttAdapterConfig, MqttTransport, RumqttcConfig, RumqttcTransport,
@@ -44,7 +44,6 @@ use totem_adapter_mqtt::{
 use totem_adapter_recorder::{
     start_recorder, RecorderConfig, RecorderHandle, RecorderStorage, RetentionPolicy,
 };
-use totem_adapter_sdk::AsyncIoByteTransport;
 use totem_adapter_state::{
     restore_state_into_bus, StartupRestoreReport, StateAdapter, StateConfig, StateStorage,
     StateStore,
@@ -629,12 +628,8 @@ async fn start_insteon_adapter(
     supervisor: &Arc<Supervisor>,
     insteon: &crate::config::InsteonSection,
 ) -> Result<(), DaemonError> {
-    let serial_stream = tokio::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&insteon.serial_port)
-        .await?;
-    let transport = AsyncIoByteTransport::new(serial_stream);
+    let transport = SerialPortTransport::open_plm(&insteon.serial_port)
+        .map_err(|err| adapter_failed("insteon", err))?;
     let config = InsteonConfig {
         owned_prefix: insteon.owned_prefix.clone(),
         hardware_spec: format!("serial:{}", insteon.serial_port),
@@ -659,7 +654,13 @@ fn start_homekit_adapter(
     let pairing_store: Arc<dyn PairingStore> = Arc::new(pairing_store);
 
     let advertiser: Arc<dyn Advertiser> = if homekit.advertise_mdns {
-        Arc::new(UdpMdnsAdvertiser::multicast_v4())
+        match MdnsSdAdvertiser::new() {
+            Ok(mdns) => Arc::new(mdns),
+            Err(err) => {
+                tracing::warn!(error = %err, "mdns-sd init failed; falling back to UDP mDNS advertiser");
+                Arc::new(UdpMdnsAdvertiser::multicast_v4())
+            }
+        }
     } else {
         Arc::new(InMemoryAdvertiser::new())
     };
