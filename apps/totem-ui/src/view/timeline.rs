@@ -1,0 +1,696 @@
+//! Visual vertical Timeline and right-hand "Why did this happen?" causal trace inspector.
+//!
+//! Replaces spreadsheet tables with a scannable vertical timeline rail (time column,
+//! continuous vertical line, colored circular nodes, plain-English event cards).
+
+use rune::{Align, Color, El, ScrollSpec, col, el, icon, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, TextInput};
+use rune_theme_opencode::icons;
+
+use crate::protocol::{
+    Event, EventKind, format_wrapped_json, human_time_12h, short_id,
+};
+use crate::state::{
+    EventFilter, Msg, State, dispatch, human_actor_name, human_event_context, human_event_headline,
+    human_room_name, human_thing_name, parent_prefix,
+};
+use crate::view::{
+    GUTTER, HEADER_HEIGHT, INSPECTOR_WIDTH, error_banner, signal_danger, signal_ok, signal_warn,
+    ty_device_title, ty_mono, ty_mono_sm, ty_overline, ty_section_title, workspace_header,
+};
+
+pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
+    let filtered = s.filtered_events();
+    let selected_event = s
+        .selected_event_id
+        .as_deref()
+        .and_then(|id| s.find_event(id));
+    let active_room = s.selected_room.as_deref().map(human_room_name);
+
+    let filter_pills = EventFilter::ALL.into_iter().fold(
+        row()
+            .key("timeline-filters")
+            .role("radiogroup")
+            .label("Timeline filter")
+            .center_y()
+            .gap(2.0)
+            .padding(2.0)
+            .radius(14.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_muted),
+        |r, f| {
+            let active = s.event_filter == f;
+            r.child(
+                el().key(format!("tl-filter-{}", f.label()))
+                    .role("radio")
+                    .label(f.label())
+                    .checked(active)
+                    .focusable(true)
+                    .h(24.0)
+                    .px(11.0)
+                    .center()
+                    .radius(12.0)
+                    .fill(if active {
+                        k.c.layer_03
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover(if active {
+                        Color::TRANSPARENT
+                    } else {
+                        k.c.hover
+                    })
+                    .on_press_tx(move |s: &mut State, tx| dispatch(s, Msg::SetEventFilter(f), tx))
+                    .child(
+                        text(f.label())
+                            .font(k.ty.text_xsmall)
+                            .color(if active { k.c.text_base } else { k.c.text_muted })
+                            .a11y_hidden(),
+                    ),
+            )
+        },
+    );
+
+    let trailing = row()
+        .key("timeline-hdr-controls")
+        .center_y()
+        .gap(10.0)
+        .child(filter_pills)
+        .child(
+            TextInput::new(&s.event_search)
+                .label("Search timeline")
+                .placeholder("Search activity…")
+                .width(Some(190.0))
+                .on_edit(|s: &mut State| &mut s.event_search)
+                .build(k)
+                .key("timeline-search"),
+        );
+
+    let mut rail_list = col()
+        .key("timeline-list")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .clip_fade(0.0, 0.0, 0.0, 16.0)
+        .px(GUTTER)
+        .py(22.0);
+
+    if filtered.is_empty() {
+        rail_list = rail_list.child(
+            col()
+                .key("timeline-empty")
+                .w_full()
+                .py(56.0)
+                .center()
+                .child(
+                    text("No matching activity")
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_muted),
+                ),
+        );
+    } else {
+        rail_list = rail_list.child(
+            row()
+                .key("timeline-day-hdr")
+                .w_full()
+                .pb(14.0)
+                .pl(94.0)
+                .child(
+                    text("TODAY")
+                        .font(ty_overline())
+                        .color(k.c.text_muted),
+                ),
+        );
+
+        let total = filtered.len();
+        for (idx, ev) in filtered.iter().enumerate() {
+            let is_selected = s.selected_event_id.as_deref() == Some(ev.id.as_str());
+            rail_list = rail_list.child(timeline_node_row(
+                k,
+                dark,
+                ev,
+                is_selected,
+                idx == 0,
+                idx + 1 == total,
+            ));
+        }
+    }
+
+    let main_col = col()
+        .key("timeline-main")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .child(workspace_header(
+            k,
+            "Timeline",
+            active_room.as_deref(),
+            trailing,
+        ))
+        .children(error_banner(s, k))
+        .child(rail_list);
+
+    let mut split = row()
+        .key("timeline-split")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .child(main_col);
+
+    if let Some(ev) = selected_event {
+        split = split
+            .child(
+                el().key("why-sep")
+                    .w(1.0)
+                    .h_full()
+                    .fill(k.c.border_muted)
+                    .a11y_hidden(),
+            )
+            .child(why_inspector(s, k, dark, ev));
+    }
+
+    split
+}
+
+fn node_color(k: &Kit, dark: bool, ev: &Event) -> Color {
+    if ev.provenance.is_tainted_llm() || matches!(ev.kind, EventKind::Rejection { .. }) {
+        signal_danger(k)
+    } else if ev.schema == "grant.ask@1" || ev.provenance.tainted_by_external {
+        signal_warn(k, dark)
+    } else if matches!(ev.provenance.origin, crate::protocol::Origin::Human) {
+        k.c.bg_accent
+    } else {
+        signal_ok(k)
+    }
+}
+
+fn timeline_node_row(
+    k: &Kit,
+    dark: bool,
+    ev: &Event,
+    selected: bool,
+    is_first: bool,
+    is_last: bool,
+) -> El {
+    let id = ev.id.clone();
+    let dot_col = node_color(k, dark, ev);
+    let time_label = human_time_12h(&ev.timestamp);
+    let subject = human_thing_name(&ev.path);
+    let action = human_event_headline(ev);
+    let context = human_event_context(ev);
+
+    // Continuous vertical spine aligned optically with row title center (19.5 pt from row top).
+    let spine = col()
+        .w(24.0)
+        .h_full()
+        .center_y()
+        .child(
+            el().w(1.5)
+                .h(14.0)
+                .fill(if is_first {
+                    Color::TRANSPARENT
+                } else {
+                    k.c.border_strong
+                })
+                .a11y_hidden(),
+        )
+        .child(
+            el().size(11.0, 11.0)
+                .radius(5.5)
+                .center()
+                .fill(k.c.bg_base)
+                .child(el().size(7.0, 7.0).radius(3.5).fill(dot_col))
+                .a11y_hidden(),
+        )
+        .child(
+            el().w(1.5)
+                .grow(1.0)
+                .min_h(26.0)
+                .fill(if is_last {
+                    Color::TRANSPARENT
+                } else {
+                    k.c.border_strong
+                })
+                .a11y_hidden(),
+        );
+
+    let card = row()
+        .key(format!("tl-row-{}", ev.id))
+        .role("button")
+        .label(format!("{subject}, {action}, {time_label}"))
+        .checked(selected)
+        .focusable(true)
+        .grow(1.0)
+        .min_w(0.0)
+        .px(14.0)
+        .py(10.0)
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .radius(12.0)
+        .fill(if selected {
+            k.c.layer_02
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if selected {
+                k.c.border_base
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .hover(k.c.hover)
+        .on_press_tx(move |s: &mut State, tx| dispatch(s, Msg::SelectEvent(Some(id.clone())), tx))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(6.0)
+                        .child(
+                            text(subject)
+                                .font(ty_device_title())
+                                .color(k.c.text_base),
+                        )
+                        .child(
+                            text("·")
+                                .font(k.ty.ui)
+                                .color(k.c.text_faint)
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            text(action)
+                                .font(k.ty.ui)
+                                .color(k.c.text_muted)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate()
+                                .shrink(),
+                        ),
+                )
+                .child(
+                    text(context)
+                        .font(k.ty.text_xsmall)
+                        .color(if ev.provenance.is_tainted_llm() {
+                            signal_danger(k)
+                        } else {
+                            k.c.text_muted
+                        })
+                        .truncate()
+                        .shrink(),
+                ),
+        )
+        .child(
+            icon(&icons::CHEVRON_RIGHT, 13.0)
+                .color(if selected {
+                    k.c.icon_base
+                } else {
+                    k.c.icon_faint
+                })
+                .a11y_hidden(),
+        );
+
+    row()
+        .key(format!("tl-wrap-{}", ev.id))
+        .w_full()
+        .min_h(58.0)
+        .gap(6.0)
+        .child(
+            text(time_label)
+                .w(64.0)
+                .pt(12.0)
+                .font(ty_mono_sm())
+                .color(k.c.text_muted)
+                .align(Align::End),
+        )
+        .child(spine)
+        .child(col().grow(1.0).min_w(0.0).pb(6.0).child(card))
+}
+
+fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
+    let chain = s.causal_chain(&ev.id);
+    let subject = human_thing_name(&ev.path);
+    let room = human_room_name(&parent_prefix(&ev.path));
+    let headline = human_event_headline(ev);
+    let actor = human_actor_name(&ev.emitter);
+    let time = human_time_12h(&ev.timestamp);
+
+    let hdr = row()
+        .key("why-hdr")
+        .w_full()
+        .h(HEADER_HEIGHT)
+        .px(18.0)
+        .center_y()
+        .justify_between()
+        .child(
+            text("Why did this happen?")
+                .font(ty_section_title())
+                .color(k.c.text_base),
+        )
+        .child(
+            IconButton::new(&icons::CLOSE)
+                .label("Close details")
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::SelectEvent(None), tx))
+                .build(k)
+                .key("why-close"),
+        );
+
+    let trust_callout = ev.provenance.tainted_by_external.then(|| {
+        let fg = if ev.provenance.is_tainted_llm() {
+            signal_danger(k)
+        } else {
+            signal_warn(k, dark)
+        };
+        let bg = if ev.provenance.is_tainted_llm() {
+            k.c.danger.bg
+        } else {
+            k.c.warning.bg
+        };
+        let border = if ev.provenance.is_tainted_llm() {
+            k.c.danger.border
+        } else {
+            k.c.warning.border
+        };
+        col()
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .radius(10.0)
+            .fill(bg)
+            .border(1.0, border)
+            .child(
+                text(if ev.provenance.is_tainted_llm() {
+                    "Started from an external message, then requested by Assistant — held for your confirmation."
+                } else {
+                    "Originated from an external untrusted source."
+                })
+                .font(k.ty.text_xsmall)
+                .color(fg)
+                .w_full()
+                .wrap(),
+            )
+    });
+
+    let summary_card = col()
+        .key("why-summary")
+        .w_full()
+        .padding(14.0)
+        .gap(10.0)
+        .fill(k.c.layer_01)
+        .radius(12.0)
+        .border(1.0, k.c.border_muted)
+        .child(
+            col()
+                .gap(2.0)
+                .child(text(&subject).font(ty_device_title()).color(k.c.text_base))
+                .child(
+                    text(&headline)
+                        .font(k.ty.ui)
+                        .color(k.c.text_muted)
+                        .w_full()
+                        .wrap(),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(16.0)
+                .child(summary_stat(k, "Room", &room))
+                .child(summary_stat(k, "Time", &time))
+                .child(summary_stat(k, "Source", &actor)),
+        )
+        .children(trust_callout);
+
+    // Visual 3-step causal node chain in plain English with unbroken vertical connector.
+    let mut chain_card = col()
+        .key("why-chain-card")
+        .w_full()
+        .padding(10.0)
+        .fill(k.c.layer_01)
+        .radius(12.0)
+        .border(1.0, k.c.border_muted);
+
+    let chain_len = chain.len();
+    for (idx, hop) in chain.iter().enumerate() {
+        let is_current = hop.id == ev.id;
+        let hop_id = hop.id.clone();
+        let dot = node_color(k, dark, hop);
+        let hop_title = human_event_headline(hop);
+        let hop_sub = format!(
+            "{} · {}",
+            human_thing_name(&hop.path),
+            human_actor_name(&hop.emitter)
+        );
+        let hop_time = human_time_12h(&hop.timestamp);
+        let is_first = idx == 0;
+        let is_last = idx + 1 == chain_len;
+
+        let step = row()
+            .key(format!("why-step-{}", hop.id))
+            .role("button")
+            .label(format!("Step {} {hop_title}", idx + 1))
+            .checked(is_current)
+            .focusable(true)
+            .w_full()
+            .px(8.0)
+            .gap(10.0)
+            .radius(10.0)
+            .fill(if is_current {
+                k.c.layer_02
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(k.c.hover)
+            .on_press_tx(move |s: &mut State, tx| {
+                dispatch(s, Msg::SelectEvent(Some(hop_id.clone())), tx);
+            })
+            .child(
+                col()
+                    .w(14.0)
+                    .h_full()
+                    .center_y()
+                    .child(
+                        el().w(1.5)
+                            .h(12.0)
+                            .fill(if is_first {
+                                Color::TRANSPARENT
+                            } else {
+                                k.c.border_strong
+                            })
+                            .a11y_hidden(),
+                    )
+                    .child(el().size(8.0, 8.0).radius(4.0).fill(dot).a11y_hidden())
+                    .child(
+                        el().w(1.5)
+                            .grow(1.0)
+                            .min_h(26.0)
+                            .fill(if is_last {
+                                Color::TRANSPARENT
+                            } else {
+                                k.c.border_strong
+                            })
+                            .a11y_hidden(),
+                    ),
+            )
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .py(8.0)
+                    .gap(2.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .justify_between()
+                            .gap(6.0)
+                            .child(
+                                text(hop_title)
+                                    .font(k.ty.ui_medium)
+                                    .color(k.c.text_base)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .truncate()
+                                    .shrink(),
+                            )
+                            .child(
+                                text(hop_time)
+                                    .font(ty_mono_sm())
+                                    .color(k.c.text_muted),
+                            ),
+                    )
+                    .child(
+                        text(hop_sub)
+                            .font(k.ty.text_xsmall)
+                            .color(k.c.text_muted)
+                            .truncate()
+                            .shrink(),
+                    ),
+            );
+        chain_card = chain_card.child(step);
+    }
+
+    let chain_section = col()
+        .key("why-chain")
+        .w_full()
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(
+                    text("CAUSAL CHAIN")
+                        .font(ty_overline())
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    text(if chain_len == 1 {
+                        "1 step".to_owned()
+                    } else {
+                        format!("{chain_len} steps")
+                    })
+                    .font(ty_mono_sm())
+                    .color(k.c.text_muted),
+                ),
+        )
+        .child(chain_card);
+
+    // Collapsible technical details + lazily formatted JSON (aligned flush with CAUSAL CHAIN).
+    let disclosure_hdr = row()
+        .key("why-tech-toggle")
+        .role("button")
+        .label("Technical details")
+        .expanded(s.inspector_raw_json_open)
+        .focusable(true)
+        .w_full()
+        .h(30.0)
+        .center_y()
+        .gap(6.0)
+        .radius(8.0)
+        .hover(k.c.hover)
+        .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::ToggleInspectorRawJson, tx))
+        .child(
+            icon(
+                if s.inspector_raw_json_open {
+                    &icons::CHEVRON_DOWN
+                } else {
+                    &icons::CHEVRON_RIGHT
+                },
+                12.0,
+            )
+            .color(k.c.icon_muted)
+            .a11y_hidden(),
+        )
+        .child(
+            text("Technical details")
+                .font(k.ty.text_xsmall_medium)
+                .color(k.c.text_muted)
+                .a11y_hidden(),
+        );
+
+    let tech_body = s.inspector_raw_json_open.then(|| {
+        let raw_payload =
+            serde_json::to_string_pretty(&ev.payload).unwrap_or_else(|_| ev.payload.to_string());
+        let wrapped_payload = format_wrapped_json(&ev.payload, 42);
+        let copy_payload = raw_payload;
+
+        col()
+            .key("why-tech-body")
+            .w_full()
+            .padding(12.0)
+            .gap(10.0)
+            .fill(k.c.layer_01)
+            .radius(12.0)
+            .border(1.0, k.c.border_muted)
+            .clip_rounded(12.0)
+            .child(tech_kv(k, "Path", &ev.path))
+            .child(tech_kv(k, "Schema", &ev.schema))
+            .child(tech_kv(k, "Trace", &short_id(&ev.causality.trace_id)))
+            .child(tech_kv(
+                k,
+                "Hops",
+                &format!("{} remaining", ev.causality.hop_count),
+            ))
+            .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .child(text("RAW JSON").font(ty_overline()).color(k.c.text_muted))
+                    .child(
+                        Button::new("Copy")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |_: &mut State, tx| tx.copy(copy_payload.clone()))
+                            .build(k)
+                            .key("why-copy-json"),
+                    ),
+            )
+            .child(
+                text(wrapped_payload)
+                    .font(ty_mono_sm())
+                    .color(k.c.text_base)
+                    .w_full()
+                    .wrap(),
+            )
+    });
+
+    let body = col()
+        .key("why-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .clip_fade(0.0, 0.0, 0.0, 14.0)
+        .padding(18.0)
+        .gap(16.0)
+        .child(summary_card)
+        .child(chain_section)
+        .child(col().w_full().gap(6.0).child(disclosure_hdr).children(tech_body));
+
+    col()
+        .key("trace-inspector")
+        .role("complementary")
+        .label("Why did this happen")
+        .w(INSPECTOR_WIDTH)
+        .h_full()
+        .fill(k.c.bg_deep)
+        .child(hdr)
+        .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
+        .child(body)
+}
+
+fn summary_stat(k: &Kit, label: &str, value: &str) -> El {
+    col()
+        .gap(2.0)
+        .child(text(label).font(k.ty.small).color(k.c.text_muted))
+        .child(text(value).font(k.ty.text_xsmall_medium).color(k.c.text_base))
+}
+
+fn tech_kv(k: &Kit, label: &str, value: &str) -> El {
+    row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(text(label).w(64.0).font(k.ty.small).color(k.c.text_muted))
+        .child(
+            text(value)
+                .font(ty_mono())
+                .color(k.c.text_base)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .shrink(),
+        )
+}

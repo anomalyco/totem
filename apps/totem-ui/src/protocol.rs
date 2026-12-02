@@ -1,0 +1,577 @@
+//! Public client-side DTO shapes matching Totem's `/v1/*` HTTP and SSE OpenAPI 3.1 contract.
+//!
+//! Per PRINCIPLES.md Principle 9 ("No UI in the core"), this client never depends on
+//! `totem-core`; it communicates strictly over Totem's public `/v1/*` HTTP + SSE wire shapes.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Immutable Thing identity (`UUIDv7` + monotonic `generation`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ThingId {
+    pub id: String,
+    pub generation: u64,
+}
+
+/// Snapshot of a mounted Thing returned by `GET /v1/paths`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThingRecord {
+    pub thing_id: ThingId,
+    pub primary_path: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub schemas_emitted: Vec<String>,
+    #[serde(default)]
+    pub schemas_accepted: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub mount_timestamps: BTreeMap<String, String>,
+}
+
+/// Response returned by `GET /v1/paths`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathsResponse {
+    pub paths: Vec<ThingRecord>,
+}
+
+/// Safety classification of a versioned Schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SafetyClass {
+    #[default]
+    Standard,
+    Critical,
+}
+
+/// Schema descriptor returned by `GET /v1/schemas`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemaDescriptor {
+    pub name: String,
+    #[serde(default)]
+    pub retained: bool,
+    #[serde(default)]
+    pub ephemeral: bool,
+    #[serde(default)]
+    pub safety: SafetyClass,
+    #[serde(default)]
+    pub json_schema: Value,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// Response returned by `GET /v1/schemas`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemasResponse {
+    pub schemas: Vec<SchemaDescriptor>,
+}
+
+/// Response returned by `GET /v1/health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub status: String,
+    pub bus_id: String,
+    pub adapters_running: usize,
+}
+
+/// Origin actor classification carried in [`Provenance`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    Human,
+    #[default]
+    Adapter,
+    ExternalUntrusted,
+    LlmDerived,
+}
+
+impl Origin {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::Adapter => "adapter",
+            Self::ExternalUntrusted => "external",
+            Self::LlmDerived => "llm",
+        }
+    }
+}
+
+/// Monotonically inherited provenance metadata on every Event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct Provenance {
+    pub origin: Origin,
+    #[serde(default)]
+    pub tainted_by_external: bool,
+    #[serde(default)]
+    pub llm_derived: bool,
+}
+
+impl Provenance {
+    pub fn is_tainted_llm(self) -> bool {
+        self.llm_derived && self.tainted_by_external
+    }
+
+    pub fn summary(self) -> &'static str {
+        if self.is_tainted_llm() {
+            "llm · tainted"
+        } else if self.tainted_by_external {
+            "external · tainted"
+        } else if self.llm_derived {
+            "llm"
+        } else {
+            self.origin.short_label()
+        }
+    }
+}
+
+/// Causality envelope linking an Event to its causal chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Causality {
+    pub trace_id: String,
+    #[serde(default)]
+    pub caused_by: Option<String>,
+    pub hop_count: u8,
+    #[serde(default)]
+    pub visited_buses: Vec<String>,
+}
+
+/// Event kind discriminator matching `totem-core`'s tagged JSON wire shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EventKind {
+    Fact,
+    Request {
+        correlation_id: String,
+        deadline_ms: u64,
+    },
+    Response {
+        correlation_id: String,
+    },
+    Rejection {
+        correlation_id: String,
+        reason: Value,
+    },
+}
+
+impl EventKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Fact => "Fact",
+            Self::Request { .. } => "Request",
+            Self::Response { .. } => "Response",
+            Self::Rejection { .. } => "Rejection",
+        }
+    }
+
+    pub fn correlation_id(&self) -> Option<&str> {
+        match self {
+            Self::Fact => None,
+            Self::Request { correlation_id, .. }
+            | Self::Response { correlation_id }
+            | Self::Rejection { correlation_id, .. } => Some(correlation_id.as_str()),
+        }
+    }
+}
+
+/// Wire representation of a Totem Event delivered over `/v1/events` or `/v1/requests`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Event {
+    pub id: String,
+    pub thing_id: ThingId,
+    pub path: String,
+    pub schema: String,
+    pub timestamp: String,
+    pub payload: Value,
+    pub kind: EventKind,
+    pub causality: Causality,
+    pub provenance: Provenance,
+    pub emitter: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+}
+
+/// SSE data frame emitted under `event: totem`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventFrame {
+    pub id: String,
+    pub event: Event,
+}
+
+/// SSE lifecycle control frame emitted under `event: control`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum StreamControl {
+    Connected {
+        principal: String,
+        grant_epoch: u64,
+    },
+    Heartbeat {
+        timestamp: String,
+    },
+    Revoked {
+        reason: String,
+    },
+    Lagged {
+        dropped: u64,
+    },
+}
+
+/// Request body for `POST /v1/requests`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmitRequestBody {
+    pub path: String,
+    pub schema: String,
+    pub payload: Value,
+    pub deadline_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caused_by: Option<String>,
+}
+
+/// Response body for `POST /v1/requests`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestResponse {
+    pub correlation_id: String,
+    pub outcome: Event,
+}
+
+/// Payload carried by `grant.ask@1` events when a request suspends for human approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantAskPayload {
+    pub approval_id: String,
+    pub correlation_id: String,
+    pub payload_hash: String,
+    pub expires_at: String,
+    pub principal: String,
+    pub thing_id: ThingId,
+    pub path: String,
+    pub schema: String,
+    pub request_event_id: String,
+    pub reason: String,
+}
+
+/// Payload carried by `grant.approved@1` and `grant.denied@1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantApprovalPayload {
+    pub approval_id: String,
+    pub correlation_id: String,
+    pub payload_hash: String,
+    pub expires_at: String,
+    pub approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Request body for `POST /v1/approvals/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalDecisionRequest {
+    pub correlation_id: String,
+    pub payload_hash: String,
+    pub expires_at: String,
+    pub approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Response body for `POST /v1/approvals/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalDecisionResponse {
+    pub approval_id: String,
+    pub event_id: String,
+    pub approved: bool,
+}
+
+/// Grant effect matching `GET /v1/grants`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantEffect {
+    Allow,
+    Ask,
+    Deny,
+}
+
+impl GrantEffect {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Allow => "Allow",
+            Self::Ask => "Ask",
+            Self::Deny => "Deny",
+        }
+    }
+}
+
+/// Grant target selector returned by `GET /v1/grants`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum GrantTarget {
+    Thing(ThingId),
+    ExactPath(String),
+    PathGlob(String),
+}
+
+impl GrantTarget {
+    pub fn display(&self) -> String {
+        match self {
+            Self::Thing(tid) => format!("thing:{}#{}", short_id(&tid.id), tid.generation),
+            Self::ExactPath(p) | Self::PathGlob(p) => p.clone(),
+        }
+    }
+}
+
+/// Schema pattern returned by `GET /v1/grants`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum SchemaPattern {
+    Any,
+    Family(String),
+    Exact(String),
+}
+
+impl SchemaPattern {
+    pub fn display(&self) -> &str {
+        match self {
+            Self::Any => "*",
+            Self::Family(f) => f.as_str(),
+            Self::Exact(e) => e.as_str(),
+        }
+    }
+}
+
+/// Grant record returned by `GET /v1/grants`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Grant {
+    pub id: String,
+    pub principal: String,
+    pub action: String,
+    pub target: GrantTarget,
+    pub schema: SchemaPattern,
+    pub effect: GrantEffect,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub issued_by: String,
+}
+
+/// Response returned by `GET /v1/grants`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantsResponse {
+    pub principal: String,
+    pub grant_epoch: u64,
+    pub grants: Vec<Grant>,
+}
+
+/// Uniform API error envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiErrorResponse {
+    pub code: String,
+    pub message: String,
+}
+
+/// Validates that an `approval_id` contains only safe ASCII hex/hyphen characters before URL interpolation.
+pub fn is_safe_path_segment(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Returns a distinct, char-boundary-safe short display form for UUIDv7 identifiers.
+///
+/// UUIDv7 shares its leading 8 hex characters within a ~65 s window, so we keep the
+/// leading 4 and trailing 6 characters (`0196…0090c1`) to preserve identity at a glance.
+pub fn short_id(id: &str) -> String {
+    let chars: Vec<char> = id.chars().collect();
+    if chars.len() <= 12 {
+        return id.to_owned();
+    }
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 6..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// Formats a SHA-256 hex digest safely across char boundaries (`7f9c2a1b…8e408d31`).
+pub fn short_digest(hex: &str) -> String {
+    let chars: Vec<char> = hex.chars().collect();
+    if chars.len() <= 20 {
+        return hex.to_owned();
+    }
+    let head: String = chars[..10].iter().collect();
+    let tail: String = chars[chars.len() - 8..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// Extracts `HH:MM:SS` (UTC) from an RFC 3339 timestamp string safely across char boundaries.
+pub fn short_timestamp(ts: &str) -> String {
+    if let Some((_, time_part)) = ts.split_once('T') {
+        let hms: String = time_part.chars().take(8).collect();
+        if !hms.is_empty() {
+            return hms;
+        }
+    }
+    ts.chars().take(16).collect()
+}
+
+/// Formats an RFC 3339 timestamp into calm 12-hour human time (e.g. `"6:45 PM"`).
+pub fn human_time_12h(ts: &str) -> String {
+    let hms = short_timestamp(ts);
+    let mut parts = hms.split(':');
+    let (Some(h_str), Some(m_str)) = (parts.next(), parts.next()) else {
+        return hms;
+    };
+    let (Ok(hour24), Ok(min)) = (h_str.parse::<u32>(), m_str.parse::<u32>()) else {
+        return hms;
+    };
+    let suffix = if hour24 >= 12 { "PM" } else { "AM" };
+    let hour12 = match hour24 % 12 {
+        0 => 12,
+        h => h,
+    };
+    format!("{hour12}:{min:02} {suffix}")
+}
+
+/// Capitalizes the first ASCII letter of a state word (`"heat"` -> `"Heat"`, `"closed"` -> `"Closed"`).
+pub fn title_case_word(raw: &str) -> String {
+    let mut chars = raw.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+/// Pretty-prints JSON and wraps unbroken string runs (like 64-char SHA-256 hashes)
+/// at `max_cols` so rendered text never overflows a fixed-width inspector card.
+pub fn format_wrapped_json(value: &Value, max_cols: usize) -> String {
+    let raw = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+    let limit = max_cols.max(16);
+    let mut out = String::with_capacity(raw.len() + 32);
+    for (line_idx, line) in raw.lines().enumerate() {
+        if line_idx > 0 {
+            out.push('\n');
+        }
+        let chars: Vec<char> = line.chars().collect();
+        if chars.len() <= limit {
+            out.push_str(line);
+            continue;
+        }
+        let indent_len = chars.iter().take_while(|c| **c == ' ').count();
+        let cont_indent: String = " ".repeat((indent_len + 2).min(12));
+        let mut pos = 0;
+        let mut first_chunk = true;
+        while pos < chars.len() {
+            let chunk_limit = if first_chunk {
+                limit
+            } else {
+                limit.saturating_sub(cont_indent.len()).max(12)
+            };
+            let end = (pos + chunk_limit).min(chars.len());
+            if !first_chunk {
+                out.push('\n');
+                out.push_str(&cont_indent);
+            }
+            for &ch in &chars[pos..end] {
+                out.push(ch);
+            }
+            pos = end;
+            first_chunk = false;
+        }
+    }
+    out
+}
+
+/// Human-readable one-line summary of a JSON payload for event rows and generic schemas.
+pub fn summarize_payload(schema: &str, payload: &Value) -> String {
+    match schema {
+        "switch@1" => match payload.get("on").and_then(Value::as_bool) {
+            Some(true) => "On".to_owned(),
+            Some(false) => "Off".to_owned(),
+            None => compact_json(payload),
+        },
+        "brightness@1" => match payload.get("level").and_then(Value::as_f64) {
+            Some(level) => format!("{:.0}%", (level.clamp(0.0, 1.0) * 100.0).round()),
+            None => compact_json(payload),
+        },
+        "temperature@1" => match payload.get("celsius").and_then(Value::as_f64) {
+            Some(c) => format!("{c:.1} °C"),
+            None => compact_json(payload),
+        },
+        "humidity@1" => match payload.get("percent").and_then(Value::as_f64) {
+            Some(p) => format!("{p:.0}% RH"),
+            None => compact_json(payload),
+        },
+        "thermostat@1" => {
+            let mut parts = Vec::new();
+            if let Some(mode) = payload.get("mode").and_then(Value::as_str) {
+                parts.push(title_case_word(mode));
+            }
+            if let Some(target) = payload.get("target_celsius").and_then(Value::as_f64) {
+                parts.push(format!("set {target:.1} °C"));
+            }
+            if let Some(current) = payload.get("current_celsius").and_then(Value::as_f64) {
+                parts.push(format!("now {current:.1} °C"));
+            }
+            if parts.is_empty() {
+                compact_json(payload)
+            } else {
+                parts.join(" · ")
+            }
+        }
+        "lock@1" => match payload.get("locked").and_then(Value::as_bool) {
+            Some(true) => "Locked".to_owned(),
+            Some(false) => "Unlock".to_owned(),
+            None => compact_json(payload),
+        },
+        "cover@1" => {
+            let state = payload.get("state").and_then(Value::as_str);
+            let pos = payload.get("position").and_then(Value::as_f64);
+            match (state, pos) {
+                (Some(s), Some(p)) => format!(
+                    "{} · {:.0}%",
+                    title_case_word(s),
+                    (p.clamp(0.0, 1.0) * 100.0).round()
+                ),
+                (Some(s), None) => title_case_word(s),
+                (None, Some(p)) => format!("{:.0}%", (p.clamp(0.0, 1.0) * 100.0).round()),
+                (None, None) => compact_json(payload),
+            }
+        }
+        "motion@1" => match payload.get("detected").and_then(Value::as_bool) {
+            Some(true) => "Motion".to_owned(),
+            Some(false) => "Clear".to_owned(),
+            None => compact_json(payload),
+        },
+        "occupancy@1" => match payload.get("occupied").and_then(Value::as_bool) {
+            Some(true) => "Occupied".to_owned(),
+            Some(false) => "Vacant".to_owned(),
+            None => compact_json(payload),
+        },
+        "contact@1" => match payload.get("open").and_then(Value::as_bool) {
+            Some(true) => "Open".to_owned(),
+            Some(false) => "Closed".to_owned(),
+            None => compact_json(payload),
+        },
+        "grant.ask@1" => {
+            let path = payload.get("path").and_then(Value::as_str).unwrap_or("?");
+            let sch = payload.get("schema").and_then(Value::as_str).unwrap_or("?");
+            format!("Ask {sch} on {path}")
+        }
+        "grant.approved@1" => "Approved".to_owned(),
+        "grant.denied@1" => "Denied".to_owned(),
+        _ => compact_json(payload),
+    }
+}
+
+pub fn compact_json(v: &Value) -> String {
+    let raw = serde_json::to_string(v).unwrap_or_default();
+    let chars: Vec<char> = raw.chars().collect();
+    if chars.len() > 64 {
+        let prefix: String = chars[..61].iter().collect();
+        format!("{prefix}…")
+    } else {
+        raw
+    }
+}
