@@ -165,6 +165,27 @@ pub fn request_schema_names() -> Vec<SchemaName> {
     ]
 }
 
+/// All command schema names handled by the simulated house: both the HomeKit bridge's
+/// `*.request@1` forms and the canonical state-named request forms (`switch@1`,
+/// `brightness@1`, etc.) sent by `totem-ui`, `totem-adapter-flow`, and `totem-cli`.
+pub fn command_schema_names() -> Vec<SchemaName> {
+    let mut out = request_schema_names();
+    out.extend([
+        name("switch@1"),
+        name("brightness@1"),
+        name("color@1"),
+        name("color_temp@1"),
+        name("lock@1"),
+        name("thermostat@1"),
+        name("cover@1"),
+        name("blind@1"),
+        name("fan@1"),
+        name("outlet@1"),
+        name("security_system@1"),
+    ]);
+    out
+}
+
 fn state(name: SchemaName, json_schema: Value, description: &str) -> Schema {
     Schema::new(name, json_schema)
         .with_retained(true)
