@@ -466,3 +466,377 @@ allow_self_declared_roles = false
 # [[energy.bindings]]
 # glob = "/meters/solar/**"
 # role = "solar"
+
+# =============================================================================
+# Newer built-in Adapters
+# =============================================================================
+#
+# Safety profile at a glance for the nine sections below:
+#
+#   Passive / read-only, so they MAY be enabled under
+#   daemon.safety_profile = "side_by_side_readonly":
+#     [diagnostics]  only observes the bus and answers a redacted bundle export
+#     [calendar]     only polls a feed and accepts no command schema
+#
+#   Write-capable, so they are REFUSED under "side_by_side_readonly"
+#   (validation fails closed when any of them is enabled):
+#     [config] [backup] [helpers] [shelly] [media] [camera] [voice]
+#
+# All nine ship enabled = false. Secrets are never literal here: passphrase and
+# password lines are ${ENV_VAR} placeholders (export the variable, then
+# uncomment), and every *_secret_handle is an opaque secret:// Vault reference.
+
+# -----------------------------------------------------------------------------
+# [config] — modular configuration tree (home.toml / rooms.toml / flows/*.toml)
+# -----------------------------------------------------------------------------
+# WRITE-CAPABLE: it edits files under `root`, so it must stay disabled under
+# daemon.safety_profile = "side_by_side_readonly".
+[config]
+enabled = false
+# Directory holding home.toml, rooms.toml and flows/*.toml. Must be an absolute
+# path and must not be daemon.data_dir itself. Defaults to <data_dir>/config.
+# Keep it at <data_dir>/config when [backup] is enabled: the backup Adapter
+# archives the `config` entry of its source root by name.
+root = "/var/lib/totem/config"
+
+# -----------------------------------------------------------------------------
+# [backup] — AEAD-encrypted .totembak archives of the daemon's state
+# -----------------------------------------------------------------------------
+# WRITE-CAPABLE: it writes archives and restores files, so it must stay
+# disabled under daemon.safety_profile = "side_by_side_readonly".
+[backup]
+enabled = false
+# Archive directory: absolute, and never daemon.data_dir itself. Defaults to
+# <data_dir>/backups.
+archive_dir = "/var/lib/totem-backups"
+# Public key id accepted in backup requests: [a-z0-9_-]{1,64}. Never secret.
+key_id = "backup-main"
+# Archive passphrase, at least 12 characters, and only ever an ${ENV_VAR}
+# placeholder: a literal is rejected at startup.
+passphrase = "${TOTEM_BACKUP_PASSPHRASE}"
+# Newest archives kept by retention pruning.
+retention_keep = 5
+# Whether recorder.db is part of the default bundle. A live Recorder writes
+# continuously and the archive refuses a database that changes while it is being
+# read (and any single file over 512 MiB), so leave this off unless the Recorder
+# is quiescent or snapshotted.
+include_recorder = false
+# Directories a restore target must lie inside; empty keeps restore refused. A
+# root may never lie inside daemon.data_dir or archive_dir.
+restore_roots = ["/srv/totem-restore"]
+owned_prefix = "/adapters/backup"
+
+# -----------------------------------------------------------------------------
+# [diagnostics] — passive liveness watchdog and redacted bundle export
+# -----------------------------------------------------------------------------
+# PASSIVE: it only observes the bus, emits health Facts on its own prefix and
+# answers a redacted bundle export. It never writes to another Adapter and
+# declares no egress, so it may be enabled under
+# daemon.safety_profile = "side_by_side_readonly".
+[diagnostics]
+enabled = false
+owned_prefix = "/adapters/diagnostics"
+# A subject with no Fact for stale_after_ms is `stale`; offline_after_ms must be
+# greater. Both in milliseconds.
+stale_after_ms = 300000
+offline_after_ms = 1800000
+# Expected reporting interval used to count missed intervals, in milliseconds.
+expected_interval_ms = 60000
+# Maximum number of tracked subjects, in 1..=65536.
+max_tracked = 4096
+# Liveness evaluation cadence in milliseconds, and how many ticks pass between
+# system-health Facts.
+evaluate_interval_ms = 1000
+system_health_every_ticks = 1
+# Exported bundle size cap in bytes, in 1..=16777216.
+max_bundle_bytes = 524288
+# An offline subject is forgotten after this multiple of offline_after_ms,
+# in 1..=4096.
+offline_expiry_multiple = 24
+
+# -----------------------------------------------------------------------------
+# [helpers] — input helpers, counters, timers, groups, meters and aggregates
+# -----------------------------------------------------------------------------
+# WRITE-CAPABLE: helpers answer set / increment / reset Requests and groups
+# forward Requests to their members, so the Adapter must stay disabled under
+# daemon.safety_profile = "side_by_side_readonly".
+[helpers]
+enabled = false
+# Adapter name; also the last segment of its principal (/adapters/<name>).
+adapter_name = "helpers"
+# Every helper Thing must live strictly under this prefix, which may not be '/'
+# and may not lie under /system or /adapters.
+owned_prefix = "/helpers"
+# Tolerated difference, in seconds, between a clock tick and wall-clock time,
+# in 1..=3888000.
+max_clock_skew_secs = 300
+
+[[helpers.input_booleans]]
+path = "/helpers/inputs/boolean/quiet-hours"
+name = "Quiet hours"
+initial = false
+
+[[helpers.input_numbers]]
+path = "/helpers/inputs/number/target-temperature"
+name = "Target temperature"
+min = 5.0
+max = 30.0
+step = 0.5
+initial = 20.0
+unit = "degC"
+
+[[helpers.input_selects]]
+path = "/helpers/inputs/select/house-mode"
+name = "House mode"
+options = ["away", "home", "night"]
+initial = "home"
+
+[[helpers.counters]]
+path = "/helpers/counters/door-openings"
+name = "Door openings"
+initial = 0
+step = 1
+min = 0
+max = 1000
+
+[[helpers.timers]]
+path = "/helpers/timers/entry-light-off"
+name = "Entry light off delay"
+duration_secs = 120.0
+
+# Group kind is one of: light, switch, binary_sensor. A member reports on/off
+# under switch@1 or occupancy@1 (or a group schema) and an optional 0.0..=1.0
+# level under brightness@1. Set commandable = false for a member that may only
+# be observed.
+[[helpers.groups]]
+path = "/helpers/groups/entry-lights"
+name = "Entry lights"
+kind = "light"
+
+[[helpers.groups.members]]
+path = "/rooms/entry/lamp"
+state_schema = "switch@1"
+level_schema = "brightness@1"
+commandable = true
+
+[[helpers.groups.members]]
+path = "/rooms/entry/sconce"
+state_schema = "switch@1"
+commandable = false
+
+# Meter source is one of: energy_kwh, power_watts, energy, power. Reset cycle is
+# one of: daily, weekly, monthly.
+[[helpers.utility_meters]]
+path = "/helpers/meters/daily-import"
+name = "Daily grid import"
+source_path = "/meters/grid/import"
+source = "energy_kwh"
+cycle = "daily"
+
+[[helpers.aggregates]]
+path = "/helpers/aggregates/total-load"
+name = "Total load"
+unit = "kWh"
+
+[[helpers.aggregates.sources]]
+path = "/meters/grid/import"
+schema = "energy.kwh@1"
+field = "kwh"
+
+# -----------------------------------------------------------------------------
+# [shelly] — Shelly Gen2/3 devices over local JSON-RPC (one Adapter per device)
+# -----------------------------------------------------------------------------
+# WRITE-CAPABLE: it switches relays, dims lights and drives covers, so it must
+# stay disabled under daemon.safety_profile = "side_by_side_readonly".
+[shelly]
+enabled = false
+
+[[shelly.devices]]
+# Adapter name; also the last segment of its principal. One path segment.
+name = "entry-relay"
+# One of: switch, light, cover.
+family = "switch"
+# Local device origin: http:// or https://, no userinfo and no query string. A
+# secret_handle may not be combined with a plaintext http:// origin.
+device_base_url = "https://10.0.0.21"
+owned_prefix = "/shelly/entry-relay"
+# Channel indices declared up front; the highest index may be 64. Needed for
+# cover@1, which is Critical.
+initial_channels = [0, 1]
+secret_handle = "secret://shelly_entry_relay"
+clock_glob = "/adapters/clock/**"
+request_timeout_secs = 5
+# Strictly local CIDRs only: loopback, RFC 1918, link-local, IPv6 ULA.
+allowed_cidrs = ["10.0.0.0/8"]
+
+# A cover without a credential may use a plaintext local origin.
+# [[shelly.devices]]
+# name = "entry-shade"
+# family = "cover"
+# device_base_url = "http://10.0.0.22"
+# owned_prefix = "/shelly/entry-shade"
+# initial_channels = [0]
+# clock_glob = "/adapters/clock/**"
+# request_timeout_secs = 5
+# allowed_cidrs = ["10.0.0.0/8"]
+
+# -----------------------------------------------------------------------------
+# [media] — HTTP/JSON media-player Adapter
+# -----------------------------------------------------------------------------
+# WRITE-CAPABLE: it sends transport commands to players, so it must stay
+# disabled under daemon.safety_profile = "side_by_side_readonly".
+[media]
+enabled = false
+name = "media"
+owned_prefix = "/media"
+# Media server origin: https://, or http:// only when restricted by
+# allowed_cidrs. Never userinfo or a query string.
+base_url = "https://media.example.com"
+secret_handle = "secret://media_credential"
+# Egress allow-list: set allowed_hosts OR allowed_cidrs, never both.
+allowed_hosts = ["media.example.com"]
+snapshot_period_secs = 30
+initial_players = ["player-1"]
+
+# -----------------------------------------------------------------------------
+# [calendar] — read-only .ics / CalDAV feed Adapter
+# -----------------------------------------------------------------------------
+# PASSIVE: it polls a feed and accepts no command schema at all, so it may be
+# enabled under daemon.safety_profile = "side_by_side_readonly".
+[calendar]
+enabled = false
+name = "calendar"
+owned_prefix = "/calendar"
+# Feed origin: https://, or http:// only when restricted by allowed_cidrs.
+# Never userinfo or a query string.
+api_base_url = "https://calendar.example.com"
+# Absolute path on the origin, without a query string or fragment.
+feed_path = "/calendar.ics"
+secret_handle = "secret://calendar_credential"
+# Egress allow-list: set allowed_hosts OR allowed_cidrs, never both.
+allowed_hosts = ["calendar.example.com"]
+clock_glob = "/adapters/clock/**"
+request_timeout_secs = 10
+
+# -----------------------------------------------------------------------------
+# [camera] — ONVIF/RTSP camera Adapter (exactly one camera)
+# -----------------------------------------------------------------------------
+# WRITE-CAPABLE: it mints stream offers and can actuate PTZ, so it must stay
+# disabled under daemon.safety_profile = "side_by_side_readonly".
+[camera]
+enabled = false
+
+[[camera.cameras]]
+# Thing path of this camera: 2 to 16 segments. Exactly one camera may be
+# declared: the Adapter runs as the fixed principal
+# /adapters/totem-adapter-camera, so a second instance could never be registered.
+path = "/cameras/entry"
+# Media-proxy source id: at most 64 characters of [A-Za-z0-9_-].
+source_id = "entry-cam"
+# MUST be a loopback origin served by a `totem-media-proxy` instance: the daemon
+# never serves media itself, it only hands out offers from that proxy.
+proxy_base = "http://127.0.0.1:8081"
+# ONVIF device-service URL. It must use https whenever a credential is set.
+device_service_url = "https://10.0.0.31/onvif/device_service"
+# Credentials are optional and must be set together: `password` is only ever an
+# ${ENV_VAR} placeholder (a literal is rejected at startup) and it must be
+# paired with the secret:// handle below, which declares the same direct local
+# credential to the Vault. Delete both lines for a credential-free camera.
+username = "totem-camera"
+password = "${TOTEM_CAMERA_PASSWORD}"
+secret_handle = "secret://camera_entry"
+# Optional ONVIF media profile token.
+profile_token = "Profile_1"
+# Optional local bridge that turns RTSP into HTTP for the proxy.
+stream_bridge_url = "http://127.0.0.1:8554"
+rtsp_probe = true
+# Poll interval in ms (50..=60000) and startup probe timeout in s (1..=120).
+poll_interval_ms = 5000
+startup_timeout_secs = 45
+# Stream-offer lifetime in s (5..=300). max_offers_per_principal may be at most
+# half of max_offers.
+offer_ttl_secs = 60
+max_offers = 32
+max_offers_per_principal = 4
+# Strictly local CIDRs the camera and its bridge may be reached on.
+allowed_cidrs = ["127.0.0.1/32", "10.0.0.0/8"]
+# Register detection@1 and doorbell.ring@1 as ephemeral (live-only).
+ephemeral_analytics = true
+
+# -----------------------------------------------------------------------------
+# [voice] — four-stage voice pipeline (satellite, speech-to-text, intent, TTS)
+# -----------------------------------------------------------------------------
+# WRITE-CAPABLE: the intent stage submits Requests to its targets, so the whole
+# pipeline must stay disabled under daemon.safety_profile =
+# "side_by_side_readonly".
+#
+# No microphone wake source ships in the daemon yet, so the satellite stage
+# starts with an inert scripted source: the pipeline is wired end to end, but
+# nothing wakes it until a real wake source is supplied.
+[voice]
+enabled = false
+
+# Stage 1 — satellite. clip_ttl_secs 5..=300, max_clips 1..=32,
+# max_clip_bytes 1..=16777216, min_wake_interval_ms at most 60000.
+[[voice.satellites]]
+path = "/voice/satellites/entry"
+room = "entry"
+wake_word = "totem"
+clip_ttl_secs = 30
+max_clips = 8
+max_clip_bytes = 4194304
+min_wake_interval_ms = 250
+
+# Stage 2 — speech to text. Local endpoint, no userinfo, no query string;
+# timeout_secs 1..=120.
+[voice.stt]
+owned_prefix = "/voice/stt"
+subscribe_glob = "/voice/**"
+endpoint = "http://127.0.0.1:9000/v1/transcribe"
+# The non-ephemeral retained transcript needs a separate Grant; off by default.
+retain_transcripts = false
+timeout_secs = 15
+model = "whisper-small"
+language = "en"
+# Egress allow-list: a speech endpoint may ONLY be reached over strictly local
+# CIDRs, so allowed_hosts must stay empty — room audio must never leave the house.
+allowed_cidrs = ["127.0.0.1/32"]
+
+# Stage 3 — offline intent matcher. critical_policy is "refuse" or "ask";
+# request_deadline_ms 1..=60000.
+[voice.intent]
+owned_prefix = "/voice/intent"
+subscribe_glob = "/voice/**"
+emit_glob = "/voice/**"
+critical_policy = "refuse"
+request_deadline_ms = 5000
+allow_unverified_queries = false
+
+# kind is one of: switch, brightness, cover, lock, state. safety is standard or
+# critical; a critical target is refused unless critical_policy = "ask".
+[[voice.intent.targets]]
+path = "/rooms/entry/lamp"
+kind = "switch"
+aliases = ["entry lamp", "hall lamp"]
+request_schema = "switch.request@1"
+safety = "standard"
+
+[[voice.intent.targets]]
+path = "/doors/entry/lock"
+kind = "lock"
+aliases = ["entry lock", "door lock"]
+request_schema = "lock.request@1"
+safety = "critical"
+
+# Stage 4 — text to speech. timeout_secs 1..=120, max_clips 1..=32,
+# max_clip_bytes 1..=16777216, voice label [A-Za-z0-9_.-]{1,64}.
+[voice.tts]
+owned_prefix = "/voice/tts"
+subscribe_glob = "/voice/**"
+emit_glob = "/voice/**"
+endpoint = "http://127.0.0.1:9001/v1/synthesize"
+voice = "en-us-neutral"
+timeout_secs = 15
+max_clips = 8
+max_clip_bytes = 4194304
+allowed_cidrs = ["127.0.0.1/32"]

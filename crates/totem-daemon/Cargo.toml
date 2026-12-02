@@ -64,6 +64,16 @@ totem-adapter-weather = { path = "../totem-adapter-weather" }
 totem-adapter-discovery = { path = "../totem-adapter-discovery" }
 totem-adapter-setup = { path = "../totem-adapter-setup" }
 totem-adapter-federation = { path = "../totem-adapter-federation" }
+totem-adapter-config = { path = "../totem-adapter-config" }
+totem-adapter-backup = { path = "../totem-adapter-backup" }
+totem-adapter-diagnostics = { path = "../totem-adapter-diagnostics" }
+totem-adapter-helpers = { path = "../totem-adapter-helpers" }
+totem-adapter-shelly = { path = "../totem-adapter-shelly" }
+totem-adapter-media = { path = "../totem-adapter-media" }
+totem-adapter-calendar = { path = "../totem-adapter-calendar" }
+totem-adapter-camera = { path = "../totem-adapter-camera" }
+totem-adapter-voice = { path = "../totem-adapter-voice" }
+url.workspace = true
 
 [dev-dependencies]
 reqwest = { workspace = true, features = ["json"] }

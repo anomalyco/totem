@@ -6,12 +6,17 @@
 //! - Every field in [`SECRET_FIELDS`] — `daemon.root_token`, `vault.passphrase`,
 //!   `ha_bridge.token`, `hue.application_key`, `mqtt.password`,
 //!   `federation.edge.bearer_token`, `homekit.setup_code`,
-//!   `homekit_controller.setup_code` and `esphome.encryption_key` — must be an
-//!   `${ENV_VAR}` placeholder expanded from the process environment. A literal
-//!   value, or a `secret://` handle, is rejected before deserialization.
+//!   `homekit_controller.setup_code`, `esphome.encryption_key` and
+//!   `backup.passphrase` — must be an `${ENV_VAR}` placeholder expanded from the
+//!   process environment. A literal value, or a `secret://` handle, is rejected
+//!   before deserialization. `presence.webhook_secrets.*` and
+//!   `camera.cameras[].password` are tables/arrays, so they are checked by
+//!   dedicated passes with the same rule.
 //! - The dedicated handle fields `aladdin.secret_handle`,
-//!   `notify.channels[].secret_handle` and
-//!   `notify.channels[].user_secret_handle` must instead be opaque `secret://`
+//!   `notify.channels[].secret_handle`,
+//!   `notify.channels[].user_secret_handle`, `shelly.devices[].secret_handle`,
+//!   `media.secret_handle`, `calendar.secret_handle` and
+//!   `camera.cameras[].secret_handle` must instead be opaque `secret://`
 //!   Vault references: the cleartext stays in the sealed Vault and only the
 //!   reference is written here.
 //!
@@ -60,6 +65,7 @@ const SECRET_FIELDS: &[&[&str]] = &[
     &["homekit", "setup_code"],
     &["homekit_controller", "setup_code"],
     &["esphome", "encryption_key"],
+    &["backup", "passphrase"],
 ];
 
 const REDACTED: &str = "[REDACTED]";
@@ -76,7 +82,8 @@ const REDACTED: &str = "[REDACTED]";
 /// is enabled under this profile. The only sections allowed to be enabled are:
 ///
 /// - passive / read-only / onboarding Adapters: `vault`, `recorder`, `clock`,
-///   `sun`, `discovery`, `setup`, `presence`, `energy` and `notify`;
+///   `sun`, `weather`, `discovery`, `setup`, `presence`, `energy`, `notify`,
+///   `diagnostics` and `calendar`;
 /// - `ha_bridge` with `read_only = true`.
 ///
 /// `setup` is optional in this mode. Its steps only contact strictly local
@@ -84,10 +91,15 @@ const REDACTED: &str = "[REDACTED]";
 /// bridge's pairing button and stores the local bridge key it hands back, so
 /// leave it disabled when the house system must stay completely untouched.
 ///
+/// `diagnostics` only observes the bus and answers a redacted bundle export on
+/// its own prefix; `calendar` only polls a feed and never accepts a command.
+/// Neither can write to the house.
+///
 /// Everything that can write to, or actuate, the house is refused: `flows`,
 /// `hue`, `lutron`, `insteon`, `homekit`, `homekit_controller`, `mqtt`,
-/// `esphome`, `zwave`, `matter`, `aladdin`, `federation.hub` and
-/// `federation.edge`.
+/// `esphome`, `zwave`, `matter`, `aladdin`, `federation.hub`,
+/// `federation.edge`, `config`, `backup`, `helpers`, `shelly`, `media`,
+/// `camera` and `voice`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SafetyProfile {
@@ -267,6 +279,46 @@ fn reject_plaintext_secrets(root: &toml::Value) -> Result<(), ConfigError> {
     }
 
     reject_plaintext_presence_webhook_secrets(root)?;
+    reject_plaintext_camera_passwords(root)?;
+
+    Ok(())
+}
+
+/// Rejects literal per-camera ONVIF passwords.
+///
+/// `camera.cameras` is an array of tables, so the generic typed-path check cannot
+/// enumerate it. Every non-empty `password` MUST be a strict `${ENV_VAR}`
+/// placeholder: a camera credential in the file would be unrecoverable from
+/// history, and the ONVIF backend needs the cleartext in-process.
+fn reject_plaintext_camera_passwords(root: &toml::Value) -> Result<(), ConfigError> {
+    let Some(value) = lookup_path(root, &["camera", "cameras"]) else {
+        return Ok(());
+    };
+    let Some(cameras) = value.as_array() else {
+        // A non-array is rejected by typed deserialization.
+        return Ok(());
+    };
+
+    for (index, camera) in cameras.iter().enumerate() {
+        let Some(table) = camera.as_table() else {
+            continue;
+        };
+        let Some(password) = table.get("password") else {
+            continue;
+        };
+        let field = format!("camera.cameras[{index}].password");
+        let Some(text) = password.as_str() else {
+            // A non-string value is never a valid `${ENV_VAR}` placeholder.
+            return Err(ConfigError::PlaintextSecretInConfig { field });
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !is_strict_env_placeholder(trimmed) {
+            return Err(ConfigError::PlaintextSecretInConfig { field });
+        }
+    }
 
     Ok(())
 }
@@ -386,6 +438,24 @@ pub struct DaemonConfig {
     pub presence: Option<PresenceSection>,
     /// Optional energy Adapter section.
     pub energy: Option<EnergySection>,
+    /// Optional modular configuration Adapter section (`home.toml` / `rooms.toml` / `flows/`).
+    pub config: Option<ConfigAdapterSection>,
+    /// Optional encrypted-backup Adapter section.
+    pub backup: Option<BackupSection>,
+    /// Optional passive diagnostics Adapter section.
+    pub diagnostics: Option<DiagnosticsSection>,
+    /// Optional helpers Adapter section (input helpers, groups, meters, aggregates).
+    pub helpers: Option<HelpersSection>,
+    /// Optional Shelly Gen2/3 Adapter section.
+    pub shelly: Option<ShellySection>,
+    /// Optional HTTP/JSON media-player Adapter section.
+    pub media: Option<MediaSection>,
+    /// Optional read-only calendar Adapter section.
+    pub calendar: Option<CalendarSection>,
+    /// Optional ONVIF/RTSP camera Adapter section.
+    pub camera: Option<CameraSection>,
+    /// Optional four-stage voice pipeline section.
+    pub voice: Option<VoiceSection>,
 }
 
 impl DaemonConfig {
@@ -454,12 +524,14 @@ log_level = "info"
 #   "standard"              Totem owns the Paths it mounts and may write to them.
 #   "side_by_side_readonly" Mirror an existing controller with zero writes to
 #                           the house. Only passive sections may be enabled:
-#                           vault, recorder, clock, sun, discovery, setup,
-#                           presence, energy, notify, plus ha_bridge with
-#                           read_only = true. Enabling a write Adapter (flows,
-#                           hue, lutron, insteon, homekit, homekit_controller,
-#                           mqtt, esphome, zwave, matter, aladdin,
-#                           federation.hub, federation.edge) fails validation.
+#                           vault, recorder, clock, sun, weather, discovery,
+#                           setup, presence, energy, notify, diagnostics,
+#                           calendar, plus ha_bridge with read_only = true.
+#                           Enabling a write Adapter (flows, hue, lutron,
+#                           insteon, homekit, homekit_controller, mqtt, esphome,
+#                           zwave, matter, aladdin, federation.hub,
+#                           federation.edge, config, backup, helpers, shelly,
+#                           media, camera, voice) fails validation.
 safety_profile = "standard"
 
 [vault]
@@ -658,7 +730,7 @@ max_discovered_candidates = 128
             }
             if let Some(section) = first_write_adapter_section(self) {
                 return Err(ConfigError::Validation(format!(
-                    "[{section}] writes to or actuates the house and must not be enabled when daemon.safety_profile is 'side_by_side_readonly'; allowed sections are vault, recorder, clock, sun, discovery, setup, presence, energy, notify, and [ha_bridge] with read_only = true"
+                    "[{section}] writes to or actuates the house and must not be enabled when daemon.safety_profile is 'side_by_side_readonly'; allowed sections are vault, recorder, clock, sun, weather, discovery, setup, presence, energy, notify, diagnostics, calendar, and [ha_bridge] with read_only = true"
                 )));
             }
         }
@@ -1039,17 +1111,1282 @@ max_discovered_candidates = 128
             }
         }
 
+        // Operator-chosen Adapter names become `/adapters/<name>` principals, so
+        // they must be unique across every section and never reuse a built-in one.
+        let mut adapter_names: HashSet<String> = HashSet::new();
+
+        if let Some(section) = &self.config {
+            validate_config_adapter_section(section, &self.daemon.data_dir)?;
+        }
+
+        if let Some(section) = &self.backup {
+            validate_backup_section(self, section)?;
+        }
+
+        if let Some(section) = &self.diagnostics {
+            validate_diagnostics_section(section)?;
+        }
+
+        if let Some(section) = &self.helpers {
+            validate_helpers_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.shelly {
+            validate_shelly_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.media {
+            validate_media_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.calendar {
+            validate_calendar_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.camera {
+            validate_camera_section(section)?;
+        }
+
+        if let Some(section) = &self.voice {
+            validate_voice_section(section)?;
+        }
+
+        require_vault_for_secret_handles(self)?;
+
         Ok(())
     }
+}
+
+/// Fails closed when an enabled Adapter declares a `secret://` handle but no
+/// Vault is configured to resolve it.
+///
+/// Without a Vault the egress broker falls back to an in-memory store, so the
+/// handle resolves to nothing and every authenticated poll fails at runtime
+/// with `auth_unavailable`. Refusing the configuration is clearer than an
+/// Adapter that silently never works.
+fn require_vault_for_secret_handles(config: &DaemonConfig) -> Result<(), ConfigError> {
+    let vault_enabled = config.vault.as_ref().is_some_and(|vault| vault.enabled);
+    if vault_enabled {
+        return Ok(());
+    }
+    let mut declared: Vec<&'static str> = Vec::new();
+    if let Some(section) = config.shelly.as_ref().filter(|section| section.enabled) {
+        if section
+            .devices
+            .iter()
+            .any(|device| secret_handle_of(device.secret_handle.as_deref()).is_some())
+        {
+            declared.push("shelly.devices[].secret_handle");
+        }
+    }
+    if let Some(section) = config.media.as_ref().filter(|section| section.enabled) {
+        if secret_handle_of(section.secret_handle.as_deref()).is_some() {
+            declared.push("media.secret_handle");
+        }
+    }
+    if let Some(section) = config.calendar.as_ref().filter(|section| section.enabled) {
+        if secret_handle_of(section.secret_handle.as_deref()).is_some() {
+            declared.push("calendar.secret_handle");
+        }
+    }
+    if let Some(section) = config.camera.as_ref().filter(|section| section.enabled) {
+        if section
+            .cameras
+            .iter()
+            .any(|camera| secret_handle_of(camera.secret_handle.as_deref()).is_some())
+        {
+            declared.push("camera.cameras[].secret_handle");
+        }
+    }
+    if declared.is_empty() {
+        return Ok(());
+    }
+    Err(ConfigError::Validation(format!(
+        "{} requires [vault] to be enabled so the secret:// reference can be resolved",
+        declared.join(", ")
+    )))
+}
+
+/// Fails closed unless `path` is an absolute host path without `..` components.
+///
+/// A relative path would resolve against whatever working directory the daemon
+/// happens to have, so it is refused at configuration time instead.
+fn require_absolute_host_path(path: &Path, field: &str) -> Result<(), ConfigError> {
+    if path.as_os_str().is_empty() {
+        return Err(ConfigError::Validation(format!(
+            "{field} must not be empty"
+        )));
+    }
+    let has_parent = path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir));
+    if !path.is_absolute() || has_parent {
+        return Err(ConfigError::Validation(format!(
+            "{field} must be an absolute path without '..' components"
+        )));
+    }
+    Ok(())
+}
+
+/// Returns the trimmed secret handle, treating an empty string as unset.
+fn secret_handle_of(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|handle| !handle.is_empty())
+}
+
+/// Path roots an Adapter may never claim as its `owned_prefix`.
+const RESERVED_PATH_ROOTS: [&str; 4] = ["/system", "/adapters", "/principals", "/agents"];
+
+/// Requires an owned prefix that is neither the root nor inside a reserved tree.
+fn require_owned_prefix_outside_reserved(value: &str, field: &str) -> Result<(), ConfigError> {
+    require_path_prefix(value, field)?;
+    let trimmed = value.trim();
+    if trimmed == "/" {
+        return Err(ConfigError::Validation(format!("{field} must not be '/'")));
+    }
+    for root in RESERVED_PATH_ROOTS {
+        if trimmed == root || trimmed.starts_with(&format!("{root}/")) {
+            return Err(ConfigError::Validation(format!(
+                "{field} must not lie under {root}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Principal segments of the built-in Adapters the daemon starts itself.
+///
+/// An operator-chosen Adapter name becomes the principal `/adapters/<name>`, so
+/// it must never collide with one of these: a collision either aborts the boot
+/// or, worse, takes over a principal another Adapter relies on — including
+/// `/adapters/setup`, which is deliberately exempt from the `setup.flow.step@1`
+/// Receive Deny (S1-21).
+const RESERVED_ADAPTER_NAMES: &[&str] = &[
+    "state",
+    "config",
+    "http-daemon",
+    "http-server",
+    "http-webhook",
+    "http-poller",
+    "insteon-plm",
+    "vault",
+    "recorder",
+    "recorder-query",
+    "clock",
+    "sun",
+    "weather",
+    "flow",
+    "flows",
+    "discovery",
+    "setup",
+    "http",
+    "totem-daemon",
+    "ha-bridge",
+    "hue",
+    "lutron",
+    "insteon",
+    "homekit",
+    "homekit-controller",
+    "totem-adapter-homekit-controller",
+    "mqtt",
+    "esphome",
+    "zwave",
+    "matter",
+    "aladdin",
+    "notify",
+    "presence",
+    "energy",
+    "federation-hub",
+    "federation-edge",
+    "media-proxy",
+    "totem-adapter-config",
+    "totem-adapter-backup",
+    "totem-adapter-diagnostics",
+    "totem-adapter-camera",
+    "totem-adapter-voice-satellite",
+    "totem-adapter-voice-stt",
+    "totem-adapter-voice-intent",
+    "totem-adapter-voice-tts",
+];
+
+/// Requires an operator-chosen Adapter name that is a single path segment, is
+/// not reserved by a built-in Adapter, and is unique across every section.
+fn require_adapter_name(
+    name: &str,
+    field: &str,
+    seen: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    let trimmed = name.trim();
+    require_non_empty(trimmed, field)?;
+    if trimmed.contains('/') {
+        return Err(ConfigError::Validation(format!(
+            "{field} must be a single path segment"
+        )));
+    }
+    if trimmed.len() > 128 {
+        return Err(ConfigError::Validation(format!(
+            "{field} must be at most 128 bytes"
+        )));
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err(ConfigError::Validation(format!(
+            "{field} must not be a relative path segment"
+        )));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(ConfigError::Validation(format!(
+            "{field} must contain only [A-Za-z0-9._-]"
+        )));
+    }
+    if RESERVED_ADAPTER_NAMES.contains(&trimmed) {
+        return Err(ConfigError::Validation(format!(
+            "{field} must not reuse the principal of a built-in Adapter ('{trimmed}')"
+        )));
+    }
+    if !seen.insert(trimmed.to_string()) {
+        return Err(ConfigError::Validation(format!(
+            "{field} duplicates another Adapter name"
+        )));
+    }
+    Ok(())
+}
+
+/// Returns `true` when `candidate` is `other` or an ancestor directory of it.
+fn path_contains(candidate: &Path, other: &Path) -> bool {
+    other.starts_with(candidate)
+}
+
+/// Requires an `http`/`https` URL with no embedded credentials and no query string.
+fn require_endpoint_url(value: &str, field: &str) -> Result<(), ConfigError> {
+    require_non_empty(value, field)?;
+    require_url_hygiene(Some(value), field)?;
+    let trimmed = value.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err(ConfigError::Validation(format!(
+            "{field} must use the http or https scheme"
+        )));
+    }
+    // Parse it here so a malformed authority (a bad port, an unclosed bracket)
+    // is refused at configuration time instead of aborting the boot later.
+    url::Url::parse(trimmed)
+        .map_err(|err| ConfigError::Validation(format!("{field} is not a valid URL: {err}")))?;
+    Ok(())
+}
+
+/// Requires a path that is an absolute Path in the Totem tree.
+///
+/// [`require_path_prefix`] only checks the leading `/`; this additionally parses
+/// the value with `totem_core`, so a path the bus would refuse is caught while
+/// the configuration is still being validated.
+fn require_totem_path(value: &str, field: &str) -> Result<(), ConfigError> {
+    require_path_prefix(value, field)?;
+    totem_core::Path::new(value.trim())
+        .map_err(|err| ConfigError::Validation(format!("{field} is not a valid Path: {err}")))?;
+    Ok(())
+}
+
+/// Requires exactly one of `allowed_hosts` / `allowed_cidrs`, and refuses a
+/// plaintext `http://` endpoint that is not restricted to strictly local CIDRs.
+fn require_egress_allowlist(
+    field_prefix: &str,
+    url: &str,
+    allowed_hosts: &[String],
+    allowed_cidrs: &[String],
+) -> Result<(), ConfigError> {
+    if allowed_hosts.is_empty() == allowed_cidrs.is_empty() {
+        return Err(ConfigError::Validation(format!(
+            "{field_prefix} must set exactly one of allowed_hosts or allowed_cidrs"
+        )));
+    }
+    for cidr in allowed_cidrs {
+        if !is_strictly_local_cidr(cidr) {
+            return Err(ConfigError::Validation(format!(
+                "{field_prefix}.allowed_cidrs entry '{cidr}' is not a strictly local CIDR: only loopback, RFC 1918, link-local and IPv6 ULA ranges are allowed"
+            )));
+        }
+    }
+    for host in allowed_hosts {
+        let trimmed = host.trim();
+        require_non_empty(trimmed, &format!("{field_prefix}.allowed_hosts[]"))?;
+        let wildcard = trimmed.strip_prefix("*.");
+        if trimmed.contains('*')
+            && wildcard.is_none_or(|rest| rest.is_empty() || rest.contains('*'))
+        {
+            return Err(ConfigError::Validation(format!(
+                "{field_prefix}.allowed_hosts may only use a leading '*.' subdomain wildcard; any other wildcard would widen egress to the whole internet"
+            )));
+        }
+    }
+    if url.trim().starts_with("http://") && allowed_cidrs.is_empty() {
+        return Err(ConfigError::Validation(format!(
+            "{field_prefix} uses a plaintext http:// endpoint, so it must restrict egress with allowed_cidrs"
+        )));
+    }
+    Ok(())
+}
+
+/// Requires a strictly local egress allowlist for a speech endpoint.
+///
+/// Room audio and transcripts are the most private data on the bus, so a speech
+/// server may only be reached over a strictly local CIDR: a public host
+/// allowlist would let captured audio leave the house.
+fn require_local_only_egress(
+    field_prefix: &str,
+    allowed_hosts: &[String],
+    allowed_cidrs: &[String],
+) -> Result<(), ConfigError> {
+    if !allowed_hosts.is_empty() {
+        return Err(ConfigError::Validation(format!(
+            "{field_prefix}.allowed_hosts must not be set: a speech endpoint may only be reached over strictly local CIDRs"
+        )));
+    }
+    if allowed_cidrs.is_empty() {
+        return Err(ConfigError::Validation(format!(
+            "{field_prefix}.allowed_cidrs must not be empty"
+        )));
+    }
+    for cidr in allowed_cidrs {
+        if !is_strictly_local_cidr(cidr) {
+            return Err(ConfigError::Validation(format!(
+                "{field_prefix}.allowed_cidrs entry '{cidr}' is not a strictly local CIDR"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Requires a schema identifier of the form `name@major`.
+fn require_schema_name(value: &str, field: &str) -> Result<(), ConfigError> {
+    require_non_empty(value, field)?;
+    totem_core::SchemaName::parse(value.trim()).map_err(|err| {
+        ConfigError::Validation(format!("{field} is not a valid schema name: {err}"))
+    })?;
+    Ok(())
+}
+
+/// Requires `value` to be one of `allowed`, naming the field on failure.
+fn require_one_of(value: &str, allowed: &[&str], field: &str) -> Result<(), ConfigError> {
+    require_non_empty(value, field)?;
+    if allowed.contains(&value.trim()) {
+        return Ok(());
+    }
+    Err(ConfigError::Validation(format!(
+        "{field} must be one of {}",
+        allowed.join(", ")
+    )))
+}
+
+fn validate_config_adapter_section(
+    section: &ConfigAdapterSection,
+    data_dir: &Path,
+) -> Result<(), ConfigError> {
+    if !section.enabled {
+        return Ok(());
+    }
+    if let Some(root) = section.root.as_ref() {
+        require_absolute_host_path(root, "config.root")?;
+        if root == data_dir {
+            return Err(ConfigError::Validation(
+                "config.root must be a dedicated directory, not daemon.data_dir itself".to_string(),
+            ));
+        }
+        if path_contains(root, data_dir) {
+            return Err(ConfigError::Validation(
+                "config.root must not be an ancestor of daemon.data_dir".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates the backup Adapter against the file layout it actually archives.
+///
+/// The backup Adapter collects a fixed set of names relative to its source root
+/// (`state.db`, `vault.bin`, `homekit-pairings.json`, `config` and optionally
+/// `recorder.db`), and refuses to create an archive when a mandatory entry is
+/// missing. The daemon lets every one of those live elsewhere, so this check
+/// fails closed at configuration time instead of letting an operator enable
+/// backups that can never be created.
+fn validate_backup_section(
+    config: &DaemonConfig,
+    section: &BackupSection,
+) -> Result<(), ConfigError> {
+    if !section.enabled {
+        return Ok(());
+    }
+    let data_dir = config.daemon.data_dir.as_path();
+    require_absolute_host_path(data_dir, "daemon.data_dir")?;
+    require_totem_path(&section.owned_prefix, "backup.owned_prefix")?;
+    require_non_empty(&section.key_id, "backup.key_id")?;
+    totem_adapter_backup::adapter::validate_key_id(section.key_id.trim()).map_err(|err| {
+        ConfigError::Validation(format!("backup.key_id is not a valid key id: {err}"))
+    })?;
+    let passphrase = section.passphrase.as_deref().ok_or_else(|| {
+        ConfigError::Validation(
+            "backup.passphrase must be set via ${ENV_VAR} when the backup Adapter is enabled"
+                .to_string(),
+        )
+    })?;
+    totem_adapter_backup::validate_passphrase(passphrase.as_bytes())
+        .map_err(|err| ConfigError::Validation(format!("backup.passphrase is too weak: {err}")))?;
+    if section.retention_keep == 0 {
+        return Err(ConfigError::Validation(
+            "backup.retention_keep must be greater than zero".to_string(),
+        ));
+    }
+
+    // The source root must hold every mandatory bundle entry under the exact name
+    // the backup Adapter looks for.
+    let expected_state_db = data_dir.join("state.db");
+    if config.daemon.state_db != expected_state_db {
+        return Err(ConfigError::Validation(
+            "backup requires daemon.state_db to be <data_dir>/state.db so archives contain the durable state"
+                .to_string(),
+        ));
+    }
+    let vault = config.vault.as_ref().filter(|vault| vault.enabled).ok_or_else(|| {
+        ConfigError::Validation(
+            "backup requires [vault] to be enabled: an archive without <data_dir>/vault.bin is refused"
+                .to_string(),
+        )
+    })?;
+    if vault.path != data_dir.join("vault.bin") {
+        return Err(ConfigError::Validation(
+            "backup requires vault.path to be <data_dir>/vault.bin".to_string(),
+        ));
+    }
+    if section.include_recorder {
+        let recorder = config
+            .recorder
+            .as_ref()
+            .filter(|recorder| recorder.enabled)
+            .ok_or_else(|| {
+                ConfigError::Validation(
+                    "backup.include_recorder requires [recorder] to be enabled".to_string(),
+                )
+            })?;
+        match recorder.db_path.as_ref() {
+            Some(path) if path != &data_dir.join("recorder.db") => {
+                return Err(ConfigError::Validation(
+                    "backup.include_recorder requires recorder.db_path to be <data_dir>/recorder.db"
+                        .to_string(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    if let Some(config_section) = config.config.as_ref().filter(|section| section.enabled) {
+        if let Some(root) = config_section.root.as_ref() {
+            if root != &data_dir.join("config") {
+                return Err(ConfigError::Validation(
+                    "backup requires config.root to be <data_dir>/config so the configuration tree is archived"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    let config_root = config
+        .config
+        .as_ref()
+        .filter(|section| section.enabled)
+        .and_then(|section| section.root.clone())
+        .unwrap_or_else(|| data_dir.join("config"));
+
+    if let Some(homekit) = config.homekit.as_ref().filter(|section| section.enabled) {
+        if homekit.pairing_store_path != data_dir.join("homekit-pairings.json") {
+            return Err(ConfigError::Validation(
+                "backup requires homekit.pairing_store_path to be <data_dir>/homekit-pairings.json so the pairings are archived"
+                    .to_string(),
+            ));
+        }
+    }
+
+    if let Some(archive_dir) = section.archive_dir.as_ref() {
+        require_absolute_host_path(archive_dir, "backup.archive_dir")?;
+        if archive_dir == data_dir {
+            return Err(ConfigError::Validation(
+                "backup.archive_dir must not be daemon.data_dir itself".to_string(),
+            ));
+        }
+        if path_contains(archive_dir, data_dir) {
+            return Err(ConfigError::Validation(
+                "backup.archive_dir must not be an ancestor of daemon.data_dir".to_string(),
+            ));
+        }
+        if path_contains(&config_root, archive_dir) {
+            return Err(ConfigError::Validation(
+                "backup.archive_dir must not lie inside the configuration tree".to_string(),
+            ));
+        }
+    }
+    let store_root = section
+        .archive_dir
+        .clone()
+        .unwrap_or_else(|| data_dir.join("backups"));
+    for (index, root) in section.restore_roots.iter().enumerate() {
+        let field = format!("backup.restore_roots[{index}]");
+        require_absolute_host_path(root, &field)?;
+        if path_contains(data_dir, root) {
+            return Err(ConfigError::Validation(format!(
+                "{field} must not lie inside daemon.data_dir: a restore target may never be inside the live data directory"
+            )));
+        }
+        if path_contains(&store_root, root) {
+            return Err(ConfigError::Validation(format!(
+                "{field} must not lie inside the backup archive directory"
+            )));
+        }
+        if path_contains(root, data_dir) || path_contains(root, &store_root) {
+            return Err(ConfigError::Validation(format!(
+                "{field} must not be an ancestor of daemon.data_dir or the backup archive directory"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_diagnostics_section(section: &DiagnosticsSection) -> Result<(), ConfigError> {
+    if !section.enabled {
+        return Ok(());
+    }
+    require_totem_path(&section.owned_prefix, "diagnostics.owned_prefix")?;
+    if section.owned_prefix.trim() == "/" {
+        return Err(ConfigError::Validation(
+            "diagnostics.owned_prefix must not be '/'".to_string(),
+        ));
+    }
+    if section.stale_after_ms == 0 {
+        return Err(ConfigError::Validation(
+            "diagnostics.stale_after_ms must be greater than zero".to_string(),
+        ));
+    }
+    if section.offline_after_ms <= section.stale_after_ms {
+        return Err(ConfigError::Validation(
+            "diagnostics.offline_after_ms must be greater than diagnostics.stale_after_ms"
+                .to_string(),
+        ));
+    }
+    if section.expected_interval_ms == Some(0) {
+        return Err(ConfigError::Validation(
+            "diagnostics.expected_interval_ms must be greater than zero when set".to_string(),
+        ));
+    }
+    if !(1..=65_536).contains(&section.max_tracked) {
+        return Err(ConfigError::Validation(
+            "diagnostics.max_tracked must be in 1..=65536".to_string(),
+        ));
+    }
+    if !(100..=60_000).contains(&section.evaluate_interval_ms) {
+        return Err(ConfigError::Validation(
+            "diagnostics.evaluate_interval_ms must be in 100..=60000".to_string(),
+        ));
+    }
+    if section.system_health_every_ticks == 0 {
+        return Err(ConfigError::Validation(
+            "diagnostics.system_health_every_ticks must be greater than zero".to_string(),
+        ));
+    }
+    if !(1..=16_777_216).contains(&section.max_bundle_bytes) {
+        return Err(ConfigError::Validation(
+            "diagnostics.max_bundle_bytes must be in 1..=16777216".to_string(),
+        ));
+    }
+    if !(1..=4_096).contains(&section.offline_expiry_multiple) {
+        return Err(ConfigError::Validation(
+            "diagnostics.offline_expiry_multiple must be in 1..=4096".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_helpers_section(
+    section: &HelpersSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    if !section.enabled {
+        return Ok(());
+    }
+    require_adapter_name(&section.adapter_name, "helpers.adapter_name", adapter_names)?;
+    require_owned_prefix_outside_reserved(&section.owned_prefix, "helpers.owned_prefix")?;
+    require_totem_path(&section.owned_prefix, "helpers.owned_prefix")?;
+    let prefix = section.owned_prefix.trim();
+    if !(1..=3_888_000).contains(&section.max_clock_skew_secs) {
+        return Err(ConfigError::Validation(
+            "helpers.max_clock_skew_secs must be in 1..=3888000".to_string(),
+        ));
+    }
+
+    let mut paths: HashSet<String> = HashSet::new();
+    let mut claim = |path: &str, field: &str| -> Result<(), ConfigError> {
+        require_totem_path(path, field)?;
+        if !path.trim().starts_with(&format!("{prefix}/")) {
+            return Err(ConfigError::Validation(format!(
+                "{field} must lie strictly under helpers.owned_prefix"
+            )));
+        }
+        if !paths.insert(path.trim().to_string()) {
+            return Err(ConfigError::Validation(format!(
+                "{field} duplicates another helper path"
+            )));
+        }
+        Ok(())
+    };
+
+    for (index, helper) in section.input_booleans.iter().enumerate() {
+        let field = format!("helpers.input_booleans[{index}]");
+        claim(&helper.path, &format!("{field}.path"))?;
+        require_non_empty(&helper.name, &format!("{field}.name"))?;
+    }
+    for (index, helper) in section.input_numbers.iter().enumerate() {
+        let field = format!("helpers.input_numbers[{index}]");
+        claim(&helper.path, &format!("{field}.path"))?;
+        require_non_empty(&helper.name, &format!("{field}.name"))?;
+        for (name, value) in [
+            ("min", helper.min),
+            ("max", helper.max),
+            ("step", helper.step),
+            ("initial", helper.initial),
+        ] {
+            if !value.is_finite() {
+                return Err(ConfigError::Validation(format!(
+                    "{field}.{name} must be a finite value"
+                )));
+            }
+        }
+        if helper.step <= 0.0 {
+            return Err(ConfigError::Validation(format!(
+                "{field}.step must be greater than zero"
+            )));
+        }
+        if helper.min > helper.max {
+            return Err(ConfigError::Validation(format!(
+                "{field}.min must not be greater than {field}.max"
+            )));
+        }
+    }
+    for (index, helper) in section.input_selects.iter().enumerate() {
+        let field = format!("helpers.input_selects[{index}]");
+        claim(&helper.path, &format!("{field}.path"))?;
+        require_non_empty(&helper.name, &format!("{field}.name"))?;
+        if helper.options.is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "{field}.options must not be empty"
+            )));
+        }
+    }
+    for (index, helper) in section.counters.iter().enumerate() {
+        let field = format!("helpers.counters[{index}]");
+        claim(&helper.path, &format!("{field}.path"))?;
+        require_non_empty(&helper.name, &format!("{field}.name"))?;
+        if helper.step <= 0 {
+            return Err(ConfigError::Validation(format!(
+                "{field}.step must be greater than zero"
+            )));
+        }
+    }
+    for (index, helper) in section.timers.iter().enumerate() {
+        let field = format!("helpers.timers[{index}]");
+        claim(&helper.path, &format!("{field}.path"))?;
+        require_non_empty(&helper.name, &format!("{field}.name"))?;
+        if !helper.duration_secs.is_finite() || helper.duration_secs <= 0.0 {
+            return Err(ConfigError::Validation(format!(
+                "{field}.duration_secs must be a finite value greater than zero"
+            )));
+        }
+    }
+    for (index, helper) in section.groups.iter().enumerate() {
+        let field = format!("helpers.groups[{index}]");
+        claim(&helper.path, &format!("{field}.path"))?;
+        require_non_empty(&helper.name, &format!("{field}.name"))?;
+        require_one_of(
+            &helper.kind,
+            &["light", "switch", "binary_sensor"],
+            &format!("{field}.kind"),
+        )?;
+        if helper.members.is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "{field}.members must not be empty"
+            )));
+        }
+        for (member_index, member) in helper.members.iter().enumerate() {
+            let member_field = format!("{field}.members[{member_index}]");
+            require_totem_path(&member.path, &format!("{member_field}.path"))?;
+            require_schema_name(
+                &member.state_schema,
+                &format!("{member_field}.state_schema"),
+            )?;
+            if let Some(level_schema) = member.level_schema.as_deref() {
+                require_schema_name(level_schema, &format!("{member_field}.level_schema"))?;
+            }
+        }
+    }
+    for (index, helper) in section.utility_meters.iter().enumerate() {
+        let field = format!("helpers.utility_meters[{index}]");
+        claim(&helper.path, &format!("{field}.path"))?;
+        require_non_empty(&helper.name, &format!("{field}.name"))?;
+        require_totem_path(&helper.source_path, &format!("{field}.source_path"))?;
+        require_one_of(
+            &helper.source,
+            &["energy_kwh", "power_watts", "energy", "power"],
+            &format!("{field}.source"),
+        )?;
+        require_one_of(
+            &helper.cycle,
+            &["daily", "weekly", "monthly"],
+            &format!("{field}.cycle"),
+        )?;
+    }
+    for (index, helper) in section.aggregates.iter().enumerate() {
+        let field = format!("helpers.aggregates[{index}]");
+        claim(&helper.path, &format!("{field}.path"))?;
+        require_non_empty(&helper.name, &format!("{field}.name"))?;
+        if helper.sources.is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "{field}.sources must not be empty"
+            )));
+        }
+        for (source_index, source) in helper.sources.iter().enumerate() {
+            let source_field = format!("{field}.sources[{source_index}]");
+            require_totem_path(&source.path, &format!("{source_field}.path"))?;
+            require_schema_name(&source.schema, &format!("{source_field}.schema"))?;
+            require_non_empty(&source.field, &format!("{source_field}.field"))?;
+        }
+    }
+
+    if paths.is_empty() {
+        return Err(ConfigError::Validation(
+            "helpers must declare at least one helper when the Adapter is enabled".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_shelly_section(
+    section: &ShellySection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    let mut prefixes: HashSet<String> = HashSet::new();
+    for (index, device) in section.devices.iter().enumerate() {
+        let field = format!("shelly.devices[{index}]");
+        require_flat_secret_handle(
+            device.secret_handle.as_deref(),
+            &format!("{field}.secret_handle"),
+        )?;
+        require_url_hygiene(
+            Some(device.device_base_url.as_str()),
+            &format!("{field}.device_base_url"),
+        )?;
+        if !section.enabled {
+            continue;
+        }
+        require_adapter_name(&device.name, &format!("{field}.name"), adapter_names)?;
+        require_one_of(
+            &device.family,
+            &["switch", "light", "cover"],
+            &format!("{field}.family"),
+        )?;
+        require_endpoint_url(&device.device_base_url, &format!("{field}.device_base_url"))?;
+        require_owned_prefix_outside_reserved(
+            &device.owned_prefix,
+            &format!("{field}.owned_prefix"),
+        )?;
+        require_totem_path(&device.owned_prefix, &format!("{field}.owned_prefix"))?;
+        if !prefixes.insert(device.owned_prefix.trim().to_string()) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.owned_prefix duplicates another Shelly device prefix"
+            )));
+        }
+        if secret_handle_of(device.secret_handle.as_deref()).is_some()
+            && device.device_base_url.trim().starts_with("http://")
+        {
+            return Err(ConfigError::Validation(format!(
+                "{field}.secret_handle must not be combined with a plaintext http:// device origin"
+            )));
+        }
+        if device.allowed_cidrs.is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "{field}.allowed_cidrs must not be empty: a Shelly device is only reachable on a strictly local network"
+            )));
+        }
+        for cidr in &device.allowed_cidrs {
+            if !is_strictly_local_cidr(cidr) {
+                return Err(ConfigError::Validation(format!(
+                    "{field}.allowed_cidrs entry '{cidr}' is not a strictly local CIDR"
+                )));
+            }
+        }
+        if device.request_timeout_secs == 0 {
+            return Err(ConfigError::Validation(format!(
+                "{field}.request_timeout_secs must be greater than zero"
+            )));
+        }
+        require_glob(&device.clock_glob, &format!("{field}.clock_glob"))?;
+        for channel in &device.initial_channels {
+            if *channel > totem_adapter_shelly::MAX_CHANNEL_INDEX {
+                return Err(ConfigError::Validation(format!(
+                    "{field}.initial_channels entry {channel} exceeds the maximum channel index"
+                )));
+            }
+        }
+    }
+    if section.enabled && section.devices.is_empty() {
+        return Err(ConfigError::Validation(
+            "shelly.devices must not be empty when the Shelly Adapter is enabled".to_string(),
+        ));
+    }
+    if section.devices.len() > MAX_DECLARED_DEVICES {
+        return Err(ConfigError::Validation(format!(
+            "shelly.devices must declare at most {MAX_DECLARED_DEVICES} devices"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_media_section(
+    section: &MediaSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    // Secret handles and URL hygiene are checked even when the Adapter is
+    // disabled: a literal credential must never be able to sit in the file.
+    require_flat_secret_handle(section.secret_handle.as_deref(), "media.secret_handle")?;
+    require_url_hygiene(Some(section.base_url.as_str()), "media.base_url")?;
+    if !section.enabled {
+        return Ok(());
+    }
+    require_adapter_name(&section.name, "media.name", adapter_names)?;
+    require_owned_prefix_outside_reserved(&section.owned_prefix, "media.owned_prefix")?;
+    require_totem_path(&section.owned_prefix, "media.owned_prefix")?;
+    require_endpoint_url(&section.base_url, "media.base_url")?;
+    if secret_handle_of(section.secret_handle.as_deref()).is_some()
+        && section.base_url.trim().starts_with("http://")
+    {
+        return Err(ConfigError::Validation(
+            "media.secret_handle must not be combined with a plaintext http:// media origin"
+                .to_string(),
+        ));
+    }
+    require_egress_allowlist(
+        "media",
+        &section.base_url,
+        &section.allowed_hosts,
+        &section.allowed_cidrs,
+    )?;
+    if !(1..=3_600).contains(&section.snapshot_period_secs) {
+        return Err(ConfigError::Validation(
+            "media.snapshot_period_secs must be in 1..=3600".to_string(),
+        ));
+    }
+    if section.initial_players.len() > MAX_DECLARED_DEVICES {
+        return Err(ConfigError::Validation(format!(
+            "media.initial_players must declare at most {MAX_DECLARED_DEVICES} players"
+        )));
+    }
+    for player in &section.initial_players {
+        require_non_empty(player, "media.initial_players[]")?;
+    }
+    Ok(())
+}
+
+fn validate_calendar_section(
+    section: &CalendarSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    require_flat_secret_handle(section.secret_handle.as_deref(), "calendar.secret_handle")?;
+    require_url_hygiene(Some(section.api_base_url.as_str()), "calendar.api_base_url")?;
+    if !section.enabled {
+        return Ok(());
+    }
+    require_adapter_name(&section.name, "calendar.name", adapter_names)?;
+    require_owned_prefix_outside_reserved(&section.owned_prefix, "calendar.owned_prefix")?;
+    require_totem_path(&section.owned_prefix, "calendar.owned_prefix")?;
+    require_endpoint_url(&section.api_base_url, "calendar.api_base_url")?;
+    if secret_handle_of(section.secret_handle.as_deref()).is_some()
+        && section.api_base_url.trim().starts_with("http://")
+    {
+        return Err(ConfigError::Validation(
+            "calendar.secret_handle must not be combined with a plaintext http:// feed origin"
+                .to_string(),
+        ));
+    }
+    require_egress_allowlist(
+        "calendar",
+        &section.api_base_url,
+        &section.allowed_hosts,
+        &section.allowed_cidrs,
+    )?;
+    require_non_empty(&section.feed_path, "calendar.feed_path")?;
+    if !section.feed_path.trim().starts_with('/') {
+        return Err(ConfigError::Validation(
+            "calendar.feed_path must be an absolute path starting with '/'".to_string(),
+        ));
+    }
+    if section.feed_path.contains('?') || section.feed_path.contains('#') {
+        return Err(ConfigError::Validation(
+            "calendar.feed_path must not carry a query string or fragment".to_string(),
+        ));
+    }
+    require_glob(&section.clock_glob, "calendar.clock_glob")?;
+    if !(1..=60).contains(&section.request_timeout_secs) {
+        return Err(ConfigError::Validation(
+            "calendar.request_timeout_secs must be in 1..=60".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_camera_section(section: &CameraSection) -> Result<(), ConfigError> {
+    let mut paths: HashSet<&str> = HashSet::new();
+    let mut source_ids: HashSet<&str> = HashSet::new();
+    for (index, camera) in section.cameras.iter().enumerate() {
+        let field = format!("camera.cameras[{index}]");
+        require_secret_handle(
+            camera.secret_handle.as_deref(),
+            &format!("{field}.secret_handle"),
+        )?;
+        require_url_hygiene(
+            Some(camera.proxy_base.as_str()),
+            &format!("{field}.proxy_base"),
+        )?;
+        require_url_hygiene(
+            Some(camera.device_service_url.as_str()),
+            &format!("{field}.device_service_url"),
+        )?;
+        require_url_hygiene(
+            camera.stream_bridge_url.as_deref(),
+            &format!("{field}.stream_bridge_url"),
+        )?;
+        if !section.enabled {
+            continue;
+        }
+        require_totem_path(&camera.path, &format!("{field}.path"))?;
+        let segments = camera
+            .path
+            .trim()
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .count();
+        if !(MIN_CAMERA_PATH_SEGMENTS..=MAX_CAMERA_PATH_SEGMENTS).contains(&segments) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.path must have between {MIN_CAMERA_PATH_SEGMENTS} and {MAX_CAMERA_PATH_SEGMENTS} segments"
+            )));
+        }
+        if !paths.insert(camera.path.trim()) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.path duplicates another camera path"
+            )));
+        }
+        require_non_empty(&camera.source_id, &format!("{field}.source_id"))?;
+        if !camera
+            .source_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            || camera.source_id.len() > 64
+        {
+            return Err(ConfigError::Validation(format!(
+                "{field}.source_id must be at most 64 characters of [A-Za-z0-9_-]"
+            )));
+        }
+        if !source_ids.insert(camera.source_id.trim()) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.source_id duplicates another camera source id"
+            )));
+        }
+        require_endpoint_url(&camera.proxy_base, &format!("{field}.proxy_base"))?;
+        require_loopback_url(&camera.proxy_base, &format!("{field}.proxy_base"))?;
+        require_endpoint_url(
+            &camera.device_service_url,
+            &format!("{field}.device_service_url"),
+        )?;
+        if let Some(bridge) = camera.stream_bridge_url.as_deref() {
+            require_endpoint_url(bridge, &format!("{field}.stream_bridge_url"))?;
+            // The bridge turns RTSP into HTTP for the media proxy, so it must be a
+            // local process: a remote bridge would carry camera credentials off-box.
+            require_loopback_url(bridge, &format!("{field}.stream_bridge_url"))?;
+        }
+        match (
+            camera
+                .username
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty()),
+            camera
+                .password
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty()),
+        ) {
+            (Some(_), None) => {
+                return Err(ConfigError::Validation(format!(
+                    "{field}.password must be set via ${{ENV_VAR}} when {field}.username is configured"
+                )));
+            }
+            (None, Some(_)) => {
+                return Err(ConfigError::Validation(format!(
+                    "{field}.username must be set when {field}.password is configured"
+                )));
+            }
+            (Some(_), Some(_)) => {
+                if secret_handle_of(camera.secret_handle.as_deref()).is_none() {
+                    return Err(ConfigError::Validation(format!(
+                        "{field}.secret_handle must be a secret:// reference declaring the direct local camera credential"
+                    )));
+                }
+                if camera.device_service_url.trim().starts_with("http://") {
+                    return Err(ConfigError::Validation(format!(
+                        "{field}.device_service_url must use https when a credential is configured"
+                    )));
+                }
+            }
+            (None, None) => {}
+        }
+        if !(50..=60_000).contains(&camera.poll_interval_ms) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.poll_interval_ms must be in 50..=60000"
+            )));
+        }
+        if !(1..=120).contains(&camera.startup_timeout_secs) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.startup_timeout_secs must be in 1..=120"
+            )));
+        }
+        if !(5..=300).contains(&camera.offer_ttl_secs) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.offer_ttl_secs must be in 5..=300"
+            )));
+        }
+        if !(1..=1_024).contains(&camera.max_offers) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.max_offers must be in 1..=1024"
+            )));
+        }
+        if !(1..=1_024).contains(&camera.max_offers_per_principal)
+            || camera.max_offers_per_principal * 2 > camera.max_offers
+        {
+            return Err(ConfigError::Validation(format!(
+                "{field}.max_offers_per_principal must be in 1..=1024 and at most half of {field}.max_offers"
+            )));
+        }
+        if camera.allowed_cidrs.is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "{field}.allowed_cidrs must not be empty"
+            )));
+        }
+        for cidr in &camera.allowed_cidrs {
+            if !is_strictly_local_cidr(cidr) {
+                return Err(ConfigError::Validation(format!(
+                    "{field}.allowed_cidrs entry '{cidr}' is not a strictly local CIDR"
+                )));
+            }
+        }
+    }
+    if section.enabled && section.cameras.is_empty() {
+        return Err(ConfigError::Validation(
+            "camera.cameras must not be empty when the camera Adapter is enabled".to_string(),
+        ));
+    }
+    if section.enabled && section.cameras.len() != 1 {
+        return Err(ConfigError::Validation(
+            "camera.cameras must declare exactly one camera: the camera Adapter runs as the fixed principal /adapters/totem-adapter-camera, so a second instance could never be registered"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Requires a URL whose host is loopback (`localhost`, `127.0.0.0/8` or `::1`).
+fn require_loopback_url(value: &str, field: &str) -> Result<(), ConfigError> {
+    let trimmed = value.trim();
+    let authority = trimmed
+        .split_once("://")
+        .map_or(trimmed, |(_, rest)| rest)
+        .split(['/', '#', '?'])
+        .next()
+        .unwrap_or_default();
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']').map(|(host, _)| host))
+        .unwrap_or_else(|| host.split(':').next().unwrap_or_default());
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host == "::1"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|addr| addr.is_loopback());
+    if !is_loopback {
+        return Err(ConfigError::Validation(format!(
+            "{field} must point at a loopback host"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_voice_section(section: &VoiceSection) -> Result<(), ConfigError> {
+    if !section.enabled {
+        return Ok(());
+    }
+    if section.satellites.len() != 1 {
+        return Err(ConfigError::Validation(
+            "voice.satellites must declare exactly one satellite: the speech stages share that satellite's in-process audio clip store"
+                .to_string(),
+        ));
+    }
+    for (index, satellite) in section.satellites.iter().enumerate() {
+        let field = format!("voice.satellites[{index}]");
+        require_totem_path(&satellite.path, &format!("{field}.path"))?;
+        require_non_empty(&satellite.room, &format!("{field}.room"))?;
+        if satellite.room.trim().len() > 64
+            || !satellite
+                .room
+                .trim()
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
+        {
+            return Err(ConfigError::Validation(format!(
+                "{field}.room must be at most 64 characters of [a-z0-9_-]"
+            )));
+        }
+        require_non_empty(&satellite.wake_word, &format!("{field}.wake_word"))?;
+        if !(5..=300).contains(&satellite.clip_ttl_secs) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.clip_ttl_secs must be in 5..=300"
+            )));
+        }
+        if !(1..=32).contains(&satellite.max_clips) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.max_clips must be in 1..=32"
+            )));
+        }
+        if !(1..=16 * 1024 * 1024).contains(&satellite.max_clip_bytes) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.max_clip_bytes must be in 1..=16777216"
+            )));
+        }
+        if satellite.min_wake_interval_ms > 60_000 {
+            return Err(ConfigError::Validation(format!(
+                "{field}.min_wake_interval_ms must be at most 60000"
+            )));
+        }
+    }
+
+    let stt = section.stt.as_ref().ok_or_else(|| {
+        ConfigError::Validation(
+            "voice.stt must be configured when the voice pipeline is enabled".to_string(),
+        )
+    })?;
+    require_totem_path(&stt.owned_prefix, "voice.stt.owned_prefix")?;
+    require_glob(&stt.subscribe_glob, "voice.stt.subscribe_glob")?;
+    require_endpoint_url(&stt.endpoint, "voice.stt.endpoint")?;
+    require_local_only_egress("voice.stt", &stt.allowed_hosts, &stt.allowed_cidrs)?;
+    if !(1..=120).contains(&stt.timeout_secs) {
+        return Err(ConfigError::Validation(
+            "voice.stt.timeout_secs must be in 1..=120".to_string(),
+        ));
+    }
+
+    let intent = section.intent.as_ref().ok_or_else(|| {
+        ConfigError::Validation(
+            "voice.intent must be configured when the voice pipeline is enabled".to_string(),
+        )
+    })?;
+    require_totem_path(&intent.owned_prefix, "voice.intent.owned_prefix")?;
+    require_glob(&intent.subscribe_glob, "voice.intent.subscribe_glob")?;
+    require_glob(&intent.emit_glob, "voice.intent.emit_glob")?;
+    require_one_of(
+        &intent.critical_policy,
+        &["refuse", "ask"],
+        "voice.intent.critical_policy",
+    )?;
+    if !(1..=60_000).contains(&intent.request_deadline_ms) {
+        return Err(ConfigError::Validation(
+            "voice.intent.request_deadline_ms must be in 1..=60000".to_string(),
+        ));
+    }
+    if intent.targets.is_empty() {
+        return Err(ConfigError::Validation(
+            "voice.intent.targets must not be empty when the voice pipeline is enabled".to_string(),
+        ));
+    }
+    let mut target_paths: HashSet<&str> = HashSet::new();
+    for (index, target) in intent.targets.iter().enumerate() {
+        let field = format!("voice.intent.targets[{index}]");
+        require_totem_path(&target.path, &format!("{field}.path"))?;
+        if !target_paths.insert(target.path.trim()) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.path duplicates another intent target"
+            )));
+        }
+        require_one_of(
+            &target.kind,
+            &["switch", "brightness", "cover", "lock", "state"],
+            &format!("{field}.kind"),
+        )?;
+        require_schema_name(&target.request_schema, &format!("{field}.request_schema"))?;
+        require_one_of(
+            &target.safety,
+            &["standard", "critical"],
+            &format!("{field}.safety"),
+        )?;
+        if target.aliases.is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "{field}.aliases must not be empty"
+            )));
+        }
+        for alias in &target.aliases {
+            require_non_empty(alias, &format!("{field}.aliases[]"))?;
+        }
+    }
+
+    let tts = section.tts.as_ref().ok_or_else(|| {
+        ConfigError::Validation(
+            "voice.tts must be configured when the voice pipeline is enabled".to_string(),
+        )
+    })?;
+    require_totem_path(&tts.owned_prefix, "voice.tts.owned_prefix")?;
+    require_glob(&tts.subscribe_glob, "voice.tts.subscribe_glob")?;
+    require_glob(&tts.emit_glob, "voice.tts.emit_glob")?;
+    require_endpoint_url(&tts.endpoint, "voice.tts.endpoint")?;
+    require_local_only_egress("voice.tts", &tts.allowed_hosts, &tts.allowed_cidrs)?;
+    if !(1..=120).contains(&tts.timeout_secs) {
+        return Err(ConfigError::Validation(
+            "voice.tts.timeout_secs must be in 1..=120".to_string(),
+        ));
+    }
+    if !(1..=32).contains(&tts.max_clips) {
+        return Err(ConfigError::Validation(
+            "voice.tts.max_clips must be in 1..=32".to_string(),
+        ));
+    }
+    if !(1..=16 * 1024 * 1024).contains(&tts.max_clip_bytes) {
+        return Err(ConfigError::Validation(
+            "voice.tts.max_clip_bytes must be in 1..=16777216".to_string(),
+        ));
+    }
+    if let Some(voice) = tts.voice.as_deref() {
+        require_non_empty(voice, "voice.tts.voice")?;
+        if voice.len() > 64
+            || !voice
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        {
+            return Err(ConfigError::Validation(
+                "voice.tts.voice must be at most 64 characters of [A-Za-z0-9_.-]".to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Name of the first enabled section that can write to, or actuate, the house.
 ///
 /// [`DaemonConfig::validate`] refuses any of these under
 /// [`SafetyProfile::SideBySideReadonly`]. Passive / read-only / onboarding
-/// sections (`vault`, `recorder`, `clock`, `sun`, `discovery`, `setup`,
-/// `presence`, `energy`, `notify`, and `ha_bridge` with `read_only = true`) are
-/// deliberately absent from this list.
+/// sections (`vault`, `recorder`, `clock`, `sun`, `weather`, `discovery`,
+/// `setup`, `presence`, `energy`, `notify`, `diagnostics`, `calendar`, and
+/// `ha_bridge` with `read_only = true`) are deliberately absent from this list.
 fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'static str> {
     let hub_enabled = config
         .federation
@@ -1062,7 +2399,7 @@ fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'static str> {
         .and_then(|federation| federation.edge.as_ref())
         .is_some_and(|edge| edge.enabled);
 
-    let candidates: [(&'static str, bool); 13] = [
+    let candidates: [(&'static str, bool); 20] = [
         ("flows", config.flows.enabled),
         ("hue", config.hue.as_ref().is_some_and(|s| s.enabled)),
         ("lutron", config.lutron.as_ref().is_some_and(|s| s.enabled)),
@@ -1094,6 +2431,16 @@ fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'static str> {
         ),
         ("federation.hub", hub_enabled),
         ("federation.edge", edge_enabled),
+        ("config", config.config.as_ref().is_some_and(|s| s.enabled)),
+        ("backup", config.backup.as_ref().is_some_and(|s| s.enabled)),
+        (
+            "helpers",
+            config.helpers.as_ref().is_some_and(|s| s.enabled),
+        ),
+        ("shelly", config.shelly.as_ref().is_some_and(|s| s.enabled)),
+        ("media", config.media.as_ref().is_some_and(|s| s.enabled)),
+        ("camera", config.camera.as_ref().is_some_and(|s| s.enabled)),
+        ("voice", config.voice.as_ref().is_some_and(|s| s.enabled)),
     ];
 
     candidates
@@ -1142,9 +2489,39 @@ fn require_non_empty_option(value: Option<&str>, field: &str) -> Result<(), Conf
     }
 }
 
+/// Requires an opaque `secret://` reference whose remainder is a flat Vault
+/// secret name.
+///
+/// The Shelly, media and calendar Adapters resolve the handle through the Vault,
+/// which only accepts `[A-Za-z0-9._-]{1,128}` — no path separators. Checking it
+/// here keeps a plausible-looking `secret://adapters/media/token` from passing
+/// validation and then aborting the boot at Adapter build time.
+fn require_flat_secret_handle(value: Option<&str>, field: &str) -> Result<(), ConfigError> {
+    require_secret_handle(value, field)?;
+    if let Some(handle) = value.map(str::trim).filter(|handle| !handle.is_empty()) {
+        let name = handle
+            .strip_prefix(SECRET_REFERENCE_PREFIX)
+            .unwrap_or_default();
+        if !totem_adapter_vault::is_valid_secret_name(name) {
+            return Err(ConfigError::Validation(format!(
+                "{field} must be a flat Vault secret name of [A-Za-z0-9._-]{{1,128}} after the secret:// prefix"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Requires a path glob the bus would accept.
+fn require_glob(value: &str, field: &str) -> Result<(), ConfigError> {
+    require_non_empty(value, field)?;
+    totem_core::PathGlob::new(value.trim())
+        .map_err(|err| ConfigError::Validation(format!("{field} is not a valid glob: {err}")))?;
+    Ok(())
+}
+
 fn require_secret_handle(value: Option<&str>, field: &str) -> Result<(), ConfigError> {
-    if let Some(handle) = value {
-        if !handle.trim().is_empty() && !handle.starts_with(SECRET_REFERENCE_PREFIX) {
+    if let Some(handle) = value.map(str::trim).filter(|handle| !handle.is_empty()) {
+        if !handle.starts_with(SECRET_REFERENCE_PREFIX) {
             return Err(ConfigError::Validation(format!(
                 "{field} must be a secret:// Vault reference, never a raw secret"
             )));
@@ -2291,6 +3668,785 @@ impl Default for EnergySection {
     }
 }
 
+/// Maximum number of upstream endpoints one section may declare.
+///
+/// Every declared endpoint becomes its own Adapter process, mount and
+/// subscription set, so the count is capped rather than left to the operator.
+const MAX_DECLARED_DEVICES: usize = 64;
+
+/// Maximum number of path segments a camera path may have.
+const MAX_CAMERA_PATH_SEGMENTS: usize = 16;
+
+/// Minimum number of path segments a camera path must have.
+const MIN_CAMERA_PATH_SEGMENTS: usize = 2;
+
+/// Modular configuration Adapter settings (`home.toml`, `rooms.toml`, `flows/*.toml`).
+///
+/// The Adapter owns one Thing at `/adapters/config` and answers `config.*.request@1`
+/// requests against a versioned on-disk tree. It writes only inside `root`.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConfigAdapterSection {
+    /// Whether the Adapter is started.
+    pub enabled: bool,
+    /// Directory holding the configuration tree. Defaults to `<data_dir>/config`.
+    pub root: Option<PathBuf>,
+}
+
+/// Encrypted-backup Adapter settings.
+///
+/// `passphrase` must be an `${ENV_VAR}` placeholder (see [`SECRET_FIELDS`]); it is
+/// handed to the Adapter through a zeroizing in-process source and never travels on
+/// the bus. Restore stays refused until `restore_roots` names at least one directory.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct BackupSection {
+    /// Whether the Adapter is started.
+    pub enabled: bool,
+    /// Directory holding the `.totembak` archives. Defaults to `<data_dir>/backups`.
+    pub archive_dir: Option<PathBuf>,
+    /// Opaque key id accepted in backup requests (`[a-z0-9_-]{1,64}`).
+    pub key_id: String,
+    /// Archive passphrase. Must be an `${ENV_VAR}` placeholder when the Adapter is enabled.
+    #[serde(skip_serializing)]
+    pub passphrase: Option<String>,
+    /// Number of newest archives kept by retention pruning.
+    pub retention_keep: usize,
+    /// Whether `recorder.db` is part of the default bundle.
+    pub include_recorder: bool,
+    /// Directories a restore target must lie inside. Empty keeps restore refused.
+    pub restore_roots: Vec<PathBuf>,
+    /// Path prefix this Adapter owns on the Totem tree.
+    pub owned_prefix: String,
+}
+
+impl Default for BackupSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            archive_dir: None,
+            key_id: "backup-main".to_string(),
+            passphrase: None,
+            retention_keep: 5,
+            include_recorder: false,
+            restore_roots: Vec::new(),
+            owned_prefix: "/adapters/backup".to_string(),
+        }
+    }
+}
+
+impl fmt::Debug for BackupSection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BackupSection")
+            .field("enabled", &self.enabled)
+            .field("archive_dir", &self.archive_dir)
+            .field("key_id", &self.key_id)
+            .field("passphrase", &self.passphrase.as_ref().map(|_| REDACTED))
+            .field("retention_keep", &self.retention_keep)
+            .field("include_recorder", &self.include_recorder)
+            .field("restore_roots", &self.restore_roots)
+            .field("owned_prefix", &self.owned_prefix)
+            .finish()
+    }
+}
+
+/// Passive diagnostics Adapter settings.
+///
+/// The Adapter only observes the bus, emits health Facts on its own prefix and
+/// answers a redacted bundle export. It never writes to another Adapter and
+/// declares no egress, so it is safe under
+/// [`SafetyProfile::SideBySideReadonly`].
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct DiagnosticsSection {
+    /// Whether the Adapter is started.
+    pub enabled: bool,
+    /// Path prefix this Adapter owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Milliseconds without a Fact before a subject is `stale`.
+    pub stale_after_ms: u64,
+    /// Milliseconds without a Fact before a subject is `offline`.
+    pub offline_after_ms: u64,
+    /// Expected reporting interval used to count missed intervals.
+    pub expected_interval_ms: Option<u64>,
+    /// Maximum number of tracked subjects.
+    pub max_tracked: usize,
+    /// Liveness evaluation cadence in milliseconds.
+    pub evaluate_interval_ms: u64,
+    /// Emit a system-health Fact every `n` evaluation ticks.
+    pub system_health_every_ticks: u32,
+    /// Maximum size of an exported bundle in bytes.
+    pub max_bundle_bytes: usize,
+    /// Multiple of `offline_after_ms` after which an offline subject is forgotten.
+    pub offline_expiry_multiple: u32,
+}
+
+impl Default for DiagnosticsSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            owned_prefix: "/adapters/diagnostics".to_string(),
+            stale_after_ms: 5 * 60 * 1_000,
+            offline_after_ms: 30 * 60 * 1_000,
+            expected_interval_ms: None,
+            max_tracked: 4_096,
+            evaluate_interval_ms: 1_000,
+            system_health_every_ticks: 1,
+            max_bundle_bytes: 512 * 1024,
+            offline_expiry_multiple: 24,
+        }
+    }
+}
+
+/// One input boolean helper.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct HelperInputBoolean {
+    /// Absolute Thing path of this helper.
+    pub path: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// State held at startup.
+    pub initial: bool,
+}
+
+/// One input number helper.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct HelperInputNumber {
+    /// Absolute Thing path of this helper.
+    pub path: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Inclusive lower bound.
+    pub min: f64,
+    /// Inclusive upper bound.
+    pub max: f64,
+    /// Step granularity; must be finite and greater than zero.
+    pub step: f64,
+    /// Value held at startup.
+    pub initial: f64,
+    /// Optional unit label.
+    pub unit: Option<String>,
+}
+
+/// One input select helper.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct HelperInputSelect {
+    /// Absolute Thing path of this helper.
+    pub path: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Strict allowlist of options.
+    pub options: Vec<String>,
+    /// Option held at startup; defaults to the first option.
+    pub initial: Option<String>,
+}
+
+/// One counter helper.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct HelperCounter {
+    /// Absolute Thing path of this helper.
+    pub path: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Value held at startup and restored by `reset`.
+    pub initial: i64,
+    /// Default step for increment/decrement.
+    pub step: i64,
+    /// Optional inclusive lower bound.
+    pub min: Option<i64>,
+    /// Optional inclusive upper bound.
+    pub max: Option<i64>,
+}
+
+impl Default for HelperCounter {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            name: String::new(),
+            initial: 0,
+            step: 1,
+            min: None,
+            max: None,
+        }
+    }
+}
+
+/// One timer helper.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct HelperTimer {
+    /// Absolute Thing path of this helper.
+    pub path: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Default run duration in seconds.
+    pub duration_secs: f64,
+}
+
+/// One member Thing of a virtual group.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct HelperGroupMember {
+    /// Absolute path of the member Thing.
+    pub path: String,
+    /// Schema this member reports its on/off state under (`name@major`).
+    pub state_schema: String,
+    /// Optional schema this member reports a `0.0..=1.0` level under.
+    pub level_schema: Option<String>,
+    /// Whether this group may ever send a Request to this member. Defaults to
+    /// `true`; set it to `false` for a member that may only be observed.
+    pub commandable: bool,
+}
+
+impl Default for HelperGroupMember {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            state_schema: String::new(),
+            level_schema: None,
+            commandable: true,
+        }
+    }
+}
+
+/// One virtual group helper.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct HelperGroup {
+    /// Absolute Thing path of the group.
+    pub path: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Group kind: `"light"`, `"switch"` or `"binary_sensor"`.
+    pub kind: String,
+    /// Member Things.
+    pub members: Vec<HelperGroupMember>,
+}
+
+/// One utility meter helper.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct HelperUtilityMeter {
+    /// Absolute Thing path of the meter.
+    pub path: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Absolute path of the source Thing.
+    pub source_path: String,
+    /// Source counter: `"energy_kwh"`, `"power_watts"`, `"energy"` or `"power"`.
+    pub source: String,
+    /// Reset cycle: `"daily"`, `"weekly"` or `"monthly"`.
+    pub cycle: String,
+}
+
+/// One numeric source an aggregate sensor tracks.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct HelperAggregateSource {
+    /// Absolute path of the source Thing.
+    pub path: String,
+    /// Schema the source reports under (`name@major`).
+    pub schema: String,
+    /// Payload field holding the numeric value.
+    pub field: String,
+}
+
+/// One aggregate sensor helper.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct HelperAggregate {
+    /// Absolute Thing path of the aggregate sensor.
+    pub path: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Numeric sources to aggregate.
+    pub sources: Vec<HelperAggregateSource>,
+    /// Optional unit label.
+    pub unit: Option<String>,
+}
+
+/// Helpers Adapter settings: input helpers, virtual groups, utility meters and
+/// aggregate sensors, all mounted under one owned prefix.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct HelpersSection {
+    /// Whether the Adapter is started.
+    pub enabled: bool,
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub adapter_name: String,
+    /// Subtree every helper Thing must live under.
+    pub owned_prefix: String,
+    /// Tolerated difference, in seconds, between a clock tick and wall-clock time.
+    pub max_clock_skew_secs: i64,
+    /// Input boolean helpers.
+    pub input_booleans: Vec<HelperInputBoolean>,
+    /// Input number helpers.
+    pub input_numbers: Vec<HelperInputNumber>,
+    /// Input select helpers.
+    pub input_selects: Vec<HelperInputSelect>,
+    /// Counter helpers.
+    pub counters: Vec<HelperCounter>,
+    /// Timer helpers.
+    pub timers: Vec<HelperTimer>,
+    /// Virtual group helpers.
+    pub groups: Vec<HelperGroup>,
+    /// Utility meter helpers.
+    pub utility_meters: Vec<HelperUtilityMeter>,
+    /// Aggregate sensor helpers.
+    pub aggregates: Vec<HelperAggregate>,
+}
+
+impl Default for HelpersSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            adapter_name: "helpers".to_string(),
+            owned_prefix: "/helpers".to_string(),
+            max_clock_skew_secs: 300,
+            input_booleans: Vec::new(),
+            input_numbers: Vec::new(),
+            input_selects: Vec::new(),
+            counters: Vec::new(),
+            timers: Vec::new(),
+            groups: Vec::new(),
+            utility_meters: Vec::new(),
+            aggregates: Vec::new(),
+        }
+    }
+}
+
+/// One Shelly Gen2/3 device.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct ShellyDevice {
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Device family: `"switch"`, `"light"` or `"cover"`.
+    pub family: String,
+    /// Local JSON-RPC origin of the device (`http://` or `https://`, no userinfo, no query).
+    pub device_base_url: String,
+    /// Path prefix this device owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Channel indices declared up front (needed for `cover@1`, which is Critical).
+    pub initial_channels: Vec<u32>,
+    /// Optional opaque `secret://` handle for a device credential.
+    pub secret_handle: Option<String>,
+    /// Clock Event glob that drives polling.
+    pub clock_glob: String,
+    /// Per-request timeout in seconds.
+    pub request_timeout_secs: u64,
+    /// Strictly local CIDRs the device may be reached on.
+    pub allowed_cidrs: Vec<String>,
+}
+
+impl Default for ShellyDevice {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            family: "switch".to_string(),
+            device_base_url: String::new(),
+            owned_prefix: String::new(),
+            initial_channels: Vec::new(),
+            secret_handle: None,
+            clock_glob: "/adapters/clock/**".to_string(),
+            request_timeout_secs: 5,
+            allowed_cidrs: Vec::new(),
+        }
+    }
+}
+
+/// Shelly Adapter settings: one Adapter per declared device.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct ShellySection {
+    /// Whether the Adapters are started.
+    pub enabled: bool,
+    /// Declared devices.
+    pub devices: Vec<ShellyDevice>,
+}
+
+/// HTTP/JSON media-player Adapter settings.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct MediaSection {
+    /// Whether the Adapter is started.
+    pub enabled: bool,
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this Adapter owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Media server origin (`https://` or a strictly local `http://`, no userinfo, no query).
+    pub base_url: String,
+    /// Optional opaque `secret://` handle for the media credential.
+    pub secret_handle: Option<String>,
+    /// Public hosts the Adapter may reach (mutually exclusive with `allowed_cidrs`).
+    pub allowed_hosts: Vec<String>,
+    /// Strictly local CIDRs the Adapter may reach (mutually exclusive with `allowed_hosts`).
+    pub allowed_cidrs: Vec<String>,
+    /// Snapshot poll period in seconds.
+    pub snapshot_period_secs: u64,
+    /// Player ids declared up front.
+    pub initial_players: Vec<String>,
+}
+
+impl Default for MediaSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: "media".to_string(),
+            owned_prefix: "/media".to_string(),
+            base_url: String::new(),
+            secret_handle: None,
+            allowed_hosts: Vec::new(),
+            allowed_cidrs: Vec::new(),
+            snapshot_period_secs: 30,
+            initial_players: Vec::new(),
+        }
+    }
+}
+
+/// Read-only calendar Adapter settings (`.ics` / CalDAV feed).
+///
+/// The Adapter accepts no command schema at all, so it is safe under
+/// [`SafetyProfile::SideBySideReadonly`].
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct CalendarSection {
+    /// Whether the Adapter is started.
+    pub enabled: bool,
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this Adapter owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Feed origin (`https://` or a strictly local `http://`, no userinfo, no query).
+    pub api_base_url: String,
+    /// Feed path relative to `api_base_url`.
+    pub feed_path: String,
+    /// Optional opaque `secret://` handle for a CalDAV credential.
+    pub secret_handle: Option<String>,
+    /// Public hosts the Adapter may reach (mutually exclusive with `allowed_cidrs`).
+    pub allowed_hosts: Vec<String>,
+    /// Strictly local CIDRs the Adapter may reach (mutually exclusive with `allowed_hosts`).
+    pub allowed_cidrs: Vec<String>,
+    /// Clock Event glob that drives polling.
+    pub clock_glob: String,
+    /// Per-request timeout in seconds.
+    pub request_timeout_secs: u64,
+}
+
+impl Default for CalendarSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: "calendar".to_string(),
+            owned_prefix: "/calendar".to_string(),
+            api_base_url: String::new(),
+            feed_path: "/calendar.ics".to_string(),
+            secret_handle: None,
+            allowed_hosts: Vec::new(),
+            allowed_cidrs: Vec::new(),
+            clock_glob: "/adapters/clock/**".to_string(),
+            request_timeout_secs: 10,
+        }
+    }
+}
+
+/// One ONVIF/RTSP camera.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct CameraDevice {
+    /// Absolute Thing path of this camera (2 to 16 segments).
+    pub path: String,
+    /// Media-proxy source id (`[A-Za-z0-9_-]{1,64}`).
+    pub source_id: String,
+    /// Loopback origin a `totem-media-proxy` instance serves offers from.
+    pub proxy_base: String,
+    /// ONVIF device-service URL (`http`/`https`, no userinfo, no query).
+    pub device_service_url: String,
+    /// Optional ONVIF username. Must be paired with `password`.
+    pub username: Option<String>,
+    /// Optional ONVIF password. Must be an `${ENV_VAR}` placeholder.
+    #[serde(skip_serializing)]
+    pub password: Option<String>,
+    /// Opaque `secret://` handle declaring the direct local credential. Required
+    /// whenever a username and password are configured.
+    pub secret_handle: Option<String>,
+    /// Optional ONVIF media profile token.
+    pub profile_token: Option<String>,
+    /// Optional loopback/local bridge URL that turns RTSP into HTTP for the proxy.
+    pub stream_bridge_url: Option<String>,
+    /// Whether to probe the RTSP endpoint for stream options.
+    pub rtsp_probe: bool,
+    /// Event poll interval in milliseconds.
+    pub poll_interval_ms: u64,
+    /// Startup probe timeout in seconds.
+    pub startup_timeout_secs: u64,
+    /// Default stream-offer lifetime in seconds.
+    pub offer_ttl_secs: u64,
+    /// Maximum number of live stream offers.
+    pub max_offers: usize,
+    /// Maximum number of live stream offers per principal.
+    pub max_offers_per_principal: usize,
+    /// Strictly local CIDRs the camera and its bridge may be reached on.
+    pub allowed_cidrs: Vec<String>,
+    /// Register `detection@1` and `doorbell.ring@1` as `ephemeral` (live-only).
+    pub ephemeral_analytics: bool,
+}
+
+impl Default for CameraDevice {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            source_id: String::new(),
+            proxy_base: String::new(),
+            device_service_url: String::new(),
+            username: None,
+            password: None,
+            secret_handle: None,
+            profile_token: None,
+            stream_bridge_url: None,
+            rtsp_probe: false,
+            poll_interval_ms: 5_000,
+            startup_timeout_secs: 45,
+            offer_ttl_secs: 60,
+            max_offers: 32,
+            max_offers_per_principal: 4,
+            allowed_cidrs: vec!["127.0.0.1/32".to_string()],
+            ephemeral_analytics: true,
+        }
+    }
+}
+
+impl fmt::Debug for CameraDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CameraDevice")
+            .field("path", &self.path)
+            .field("source_id", &self.source_id)
+            .field("proxy_base", &self.proxy_base)
+            .field("device_service_url", &self.device_service_url)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| REDACTED))
+            .field("secret_handle", &self.secret_handle)
+            .field("profile_token", &self.profile_token)
+            .field("stream_bridge_url", &self.stream_bridge_url)
+            .field("rtsp_probe", &self.rtsp_probe)
+            .field("poll_interval_ms", &self.poll_interval_ms)
+            .field("startup_timeout_secs", &self.startup_timeout_secs)
+            .field("offer_ttl_secs", &self.offer_ttl_secs)
+            .field("max_offers", &self.max_offers)
+            .field("max_offers_per_principal", &self.max_offers_per_principal)
+            .field("allowed_cidrs", &self.allowed_cidrs)
+            .field("ephemeral_analytics", &self.ephemeral_analytics)
+            .finish()
+    }
+}
+
+/// Camera Adapter settings.
+///
+/// The camera crate builds every instance as the fixed principal
+/// `/adapters/totem-adapter-camera`, so exactly one camera may be declared.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct CameraSection {
+    /// Whether the Adapter is started.
+    pub enabled: bool,
+    /// Declared cameras.
+    pub cameras: Vec<CameraDevice>,
+}
+
+/// One voice satellite (stage 1 of the voice pipeline).
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct VoiceSatelliteEntry {
+    /// Absolute Thing path of this satellite.
+    pub path: String,
+    /// Room slug (`[a-z0-9_-]{1,64}`).
+    pub room: String,
+    /// Wake word label.
+    pub wake_word: String,
+    /// Captured-clip lifetime in seconds.
+    pub clip_ttl_secs: u64,
+    /// Maximum number of retained clips.
+    pub max_clips: usize,
+    /// Maximum bytes per retained clip.
+    pub max_clip_bytes: usize,
+    /// Minimum interval between wakes in milliseconds.
+    pub min_wake_interval_ms: u64,
+}
+
+impl Default for VoiceSatelliteEntry {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            room: String::new(),
+            wake_word: String::new(),
+            clip_ttl_secs: 30,
+            max_clips: 8,
+            max_clip_bytes: 4 * 1024 * 1024,
+            min_wake_interval_ms: 250,
+        }
+    }
+}
+
+/// Speech-to-text stage settings (stage 2).
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct VoiceSttSection {
+    /// Path prefix this Adapter owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Glob the Adapter observes `voice.wake@1` on.
+    pub subscribe_glob: String,
+    /// Local speech-server endpoint (`http`/`https`, no userinfo, no query).
+    pub endpoint: String,
+    /// Opt in to the separately granted non-ephemeral retained transcript.
+    pub retain_transcripts: bool,
+    /// Per-clip transcription timeout in seconds.
+    pub timeout_secs: u64,
+    /// Optional model label sent to the speech server.
+    pub model: Option<String>,
+    /// Optional language label sent to the speech server.
+    pub language: Option<String>,
+    /// Must stay empty: a speech endpoint may only be reached over strictly local
+    /// CIDRs, so room audio can never leave the house.
+    pub allowed_hosts: Vec<String>,
+    /// Strictly local CIDRs the speech endpoint may be reached on.
+    pub allowed_cidrs: Vec<String>,
+}
+
+impl Default for VoiceSttSection {
+    fn default() -> Self {
+        Self {
+            owned_prefix: "/voice/stt".to_string(),
+            subscribe_glob: "/voice/**".to_string(),
+            endpoint: String::new(),
+            retain_transcripts: false,
+            timeout_secs: 15,
+            model: None,
+            language: None,
+            allowed_hosts: Vec::new(),
+            allowed_cidrs: Vec::new(),
+        }
+    }
+}
+
+/// One local intent target (stage 3).
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct VoiceIntentTargetEntry {
+    /// Absolute path of the target Thing.
+    pub path: String,
+    /// Target kind: `"switch"`, `"brightness"`, `"cover"`, `"lock"` or `"state"`.
+    pub kind: String,
+    /// Spoken aliases for this target.
+    pub aliases: Vec<String>,
+    /// Request schema sent to the target (`name@major`).
+    pub request_schema: String,
+    /// Declared safety class: `"standard"` or `"critical"`.
+    pub safety: String,
+}
+
+/// Local intent matcher stage settings (stage 3).
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct VoiceIntentSection {
+    /// Path prefix this Adapter owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Glob the Adapter observes `voice.transcript@1` on.
+    pub subscribe_glob: String,
+    /// Glob the Adapter emits `voice.intent@1` on.
+    pub emit_glob: String,
+    /// Targets the offline matcher may resolve an utterance to.
+    pub targets: Vec<VoiceIntentTargetEntry>,
+    /// Policy for Critical targets: `"refuse"` (default) or `"ask"`.
+    pub critical_policy: String,
+    /// Deadline applied to an actuation request in milliseconds.
+    pub request_deadline_ms: u64,
+    /// Allow read-only queries from an unverified speaker.
+    pub allow_unverified_queries: bool,
+}
+
+impl Default for VoiceIntentSection {
+    fn default() -> Self {
+        Self {
+            owned_prefix: "/voice/intent".to_string(),
+            subscribe_glob: "/voice/**".to_string(),
+            emit_glob: "/voice/**".to_string(),
+            targets: Vec::new(),
+            critical_policy: "refuse".to_string(),
+            request_deadline_ms: 5_000,
+            allow_unverified_queries: false,
+        }
+    }
+}
+
+/// Text-to-speech stage settings (stage 4).
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct VoiceTtsSection {
+    /// Path prefix this Adapter owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Glob the Adapter observes `voice.intent@1` on.
+    pub subscribe_glob: String,
+    /// Glob the Adapter emits `voice.reply@1` on.
+    pub emit_glob: String,
+    /// Local speech-server endpoint (`http`/`https`, no userinfo, no query).
+    pub endpoint: String,
+    /// Optional voice label (`[A-Za-z0-9_.-]{1,64}`).
+    pub voice: Option<String>,
+    /// Per-utterance synthesis timeout in seconds.
+    pub timeout_secs: u64,
+    /// Maximum number of retained reply clips.
+    pub max_clips: usize,
+    /// Maximum bytes per retained reply clip.
+    pub max_clip_bytes: usize,
+    /// Must stay empty: a speech endpoint may only be reached over strictly local
+    /// CIDRs, so synthesised replies can never leave the house.
+    pub allowed_hosts: Vec<String>,
+    /// Strictly local CIDRs the speech endpoint may be reached on.
+    pub allowed_cidrs: Vec<String>,
+}
+
+impl Default for VoiceTtsSection {
+    fn default() -> Self {
+        Self {
+            owned_prefix: "/voice/tts".to_string(),
+            subscribe_glob: "/voice/**".to_string(),
+            emit_glob: "/voice/**".to_string(),
+            endpoint: String::new(),
+            voice: None,
+            timeout_secs: 15,
+            max_clips: 8,
+            max_clip_bytes: 4 * 1024 * 1024,
+            allowed_hosts: Vec::new(),
+            allowed_cidrs: Vec::new(),
+        }
+    }
+}
+
+/// Four-stage voice pipeline settings: satellite, speech-to-text, local intent
+/// matcher and text-to-speech.
+///
+/// The intent stage submits `Request` events to its configured targets, so the
+/// whole pipeline is refused under [`SafetyProfile::SideBySideReadonly`].
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct VoiceSection {
+    /// Whether the pipeline is started.
+    pub enabled: bool,
+    /// Declared satellites (stage 1).
+    pub satellites: Vec<VoiceSatelliteEntry>,
+    /// Speech-to-text stage (stage 2). Required when enabled.
+    pub stt: Option<VoiceSttSection>,
+    /// Local intent stage (stage 3). Required when enabled.
+    pub intent: Option<VoiceIntentSection>,
+    /// Text-to-speech stage (stage 4). Required when enabled.
+    pub tts: Option<VoiceTtsSection>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2711,6 +4867,9 @@ schema = "notification@1"
             "TOTEM_HA_CODE" => Some("482-91-753".to_string()),
             "TOTEM_ESP_KEY" => Some("esphome-encryption-key".to_string()),
             "TOTEM_WEBHOOK_SECRET" => Some("webhook-hmac-secret".to_string()),
+            "TOTEM_BACKUP_PASSPHRASE" => Some("unit-test-backup-passphrase".to_string()),
+            "TOTEM_CAMERA_PASSWORD" => Some("unit-test-camera-password".to_string()),
+            "TOTEM_WEAK_PASSPHRASE" => Some("   ".to_string()),
             _ => None,
         }
     }
@@ -2793,19 +4952,45 @@ owned_prefix = "/adapters/ha-bridge"
             "federation.edge",
             "[federation.edge]\nenabled = true\nhub_url = \"wss://192.0.2.40:8443/v1/federation\"\nbearer_token = \"${TOTEM_ROOT_TOKEN}\"\n",
         ),
+        ("config", "[config]\nenabled = true\n"),
+        (
+            "backup",
+            "[vault]\nenabled = true\npath = \"/var/lib/totem-unit/vault.bin\"\npassphrase = \"${TOTEM_ROOT_TOKEN}\"\n\n[backup]\nenabled = true\nkey_id = \"unit-backup\"\npassphrase = \"${TOTEM_BACKUP_PASSPHRASE}\"\n",
+        ),
+        (
+            "helpers",
+            "[helpers]\nenabled = true\nowned_prefix = \"/helpers\"\n\n[[helpers.input_booleans]]\npath = \"/helpers/inputs/unit\"\nname = \"Unit\"\n",
+        ),
+        (
+            "shelly",
+            "[shelly]\nenabled = true\n\n[[shelly.devices]]\nname = \"unit-relay\"\nfamily = \"switch\"\ndevice_base_url = \"http://192.168.0.20\"\nowned_prefix = \"/shelly/unit-relay\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+        ),
+        (
+            "media",
+            "[media]\nenabled = true\nbase_url = \"https://media.example.com\"\nallowed_hosts = [\"media.example.com\"]\n",
+        ),
+        (
+            "camera",
+            "[camera]\nenabled = true\n\n[[camera.cameras]]\npath = \"/cameras/unit\"\nsource_id = \"unit-cam\"\nproxy_base = \"http://127.0.0.1:8081\"\ndevice_service_url = \"http://192.168.0.30/onvif/device_service\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+        ),
+        (
+            "voice",
+            "[voice]\nenabled = true\n\n[[voice.satellites]]\npath = \"/voice/satellites/unit\"\nroom = \"unit\"\nwake_word = \"totem\"\n\n[voice.stt]\nendpoint = \"http://127.0.0.1:9000/v1/transcribe\"\nallowed_cidrs = [\"127.0.0.1/32\"]\n\n[voice.intent]\n\n[[voice.intent.targets]]\npath = \"/rooms/unit/lamp\"\nkind = \"switch\"\naliases = [\"unit lamp\"]\nrequest_schema = \"switch@1\"\nsafety = \"standard\"\n\n[voice.tts]\nendpoint = \"http://127.0.0.1:9001/v1/synthesize\"\nallowed_cidrs = [\"127.0.0.1/32\"]\n",
+        ),
     ];
 
     #[test]
     fn side_by_side_readonly_rejects_every_write_adapter() {
         for (section, body) in WRITE_ADAPTER_SECTIONS {
             // Control: the same section is accepted under the standard profile.
-            let standard =
-                format!("[daemon]\nbus_id = \"home\"\nsafety_profile = \"standard\"\n{body}");
+            let standard = format!(
+                "[daemon]\nbus_id = \"home\"\nsafety_profile = \"standard\"\ndata_dir = \"/var/lib/totem-unit\"\nstate_db = \"/var/lib/totem-unit/state.db\"\n{body}"
+            );
             DaemonConfig::from_toml_str_with_env(&standard, secret_env_lookup)
                 .unwrap_or_else(|err| panic!("[{section}] must be valid under standard: {err}"));
 
             let readonly = format!(
-                "[daemon]\nbus_id = \"home\"\nsafety_profile = \"side_by_side_readonly\"\n{body}"
+                "[daemon]\nbus_id = \"home\"\nsafety_profile = \"side_by_side_readonly\"\ndata_dir = \"/var/lib/totem-unit\"\nstate_db = \"/var/lib/totem-unit/state.db\"\n{body}"
             );
             let err = DaemonConfig::from_toml_str_with_env(&readonly, secret_env_lookup)
                 .expect_err("a write Adapter must be refused under side_by_side_readonly");
@@ -2870,6 +5055,15 @@ name = "alerts"
 kind = "ntfy"
 url = "http://192.168.1.25"
 topic = "totem-alerts"
+
+[diagnostics]
+enabled = true
+
+[calendar]
+enabled = true
+api_base_url = "https://calendar.example.com"
+feed_path = "/calendar.ics"
+allowed_hosts = ["calendar.example.com"]
 "#;
         let config = DaemonConfig::from_toml_str_with_env(raw, secret_env_lookup)
             .expect("passive sections are allowed under side_by_side_readonly");
@@ -3017,6 +5211,22 @@ webhook_bind = "127.0.0.1:8799"
 
 [presence.webhook_secrets]
 alex = "${TOTEM_WEBHOOK_SECRET}"
+
+[backup]
+enabled = false
+passphrase = "${TOTEM_BACKUP_PASSPHRASE}"
+
+[camera]
+enabled = false
+
+[[camera.cameras]]
+path = "/cameras/unit"
+source_id = "unit-cam"
+proxy_base = "http://127.0.0.1:8081"
+device_service_url = "https://192.168.0.30/onvif/device_service"
+username = "unit-camera"
+password = "${TOTEM_CAMERA_PASSWORD}"
+secret_handle = "secret://camera_unit"
 "#;
         let config = DaemonConfig::from_toml_str_with_env(raw, secret_env_lookup)
             .expect("valid secret-bearing config");
@@ -3025,7 +5235,372 @@ alex = "${TOTEM_WEBHOOK_SECRET}"
         assert!(!rendered.contains("482-91-753"), "{rendered}");
         assert!(!rendered.contains("esphome-encryption-key"), "{rendered}");
         assert!(!rendered.contains("webhook-hmac-secret"), "{rendered}");
+        assert!(
+            !rendered.contains("unit-test-backup-passphrase"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("unit-test-camera-password"),
+            "{rendered}"
+        );
         assert!(rendered.contains(REDACTED), "{rendered}");
+    }
+
+    #[test]
+    fn newer_sections_reject_unsafe_values() {
+        // An egress allow-list must name exactly one of hosts / CIDRs, must not
+        // use a wildcard, and must keep a plaintext endpoint local.
+        for (label, body) in [
+            (
+                "both allowlists",
+                "[media]\nenabled = true\nbase_url = \"https://media.example.com\"\nallowed_hosts = [\"media.example.com\"]\nallowed_cidrs = [\"127.0.0.1/32\"]\n",
+            ),
+            (
+                "no allowlist",
+                "[media]\nenabled = true\nbase_url = \"https://media.example.com\"\n",
+            ),
+            (
+                "wildcard host",
+                "[media]\nenabled = true\nbase_url = \"https://media.example.com\"\nallowed_hosts = [\"*\"]\n",
+            ),
+            (
+                "plaintext with public hosts",
+                "[media]\nenabled = true\nbase_url = \"http://media.example.com\"\nallowed_hosts = [\"media.example.com\"]\n",
+            ),
+            (
+                "public CIDR",
+                "[media]\nenabled = true\nbase_url = \"https://media.example.com\"\nallowed_cidrs = [\"8.8.8.0/24\"]\n",
+            ),
+        ] {
+            let err = DaemonConfig::from_toml_str_with_env(&minimal_toml(body), secret_env_lookup)
+                .expect_err("an unsafe egress allow-list must be refused");
+            assert!(
+                matches!(&err, ConfigError::Validation(message) if message.contains("media")),
+                "unexpected error for {label}: {err}"
+            );
+        }
+
+        // A credential must never travel over a plaintext origin.
+        for (label, body) in [
+            (
+                "media",
+                "[media]\nenabled = true\nbase_url = \"http://192.168.0.40\"\nsecret_handle = \"secret://media_unit\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+            ),
+            (
+                "calendar",
+                "[calendar]\nenabled = true\napi_base_url = \"http://192.168.0.41\"\nsecret_handle = \"secret://calendar_unit\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+            ),
+            (
+                "shelly",
+                "[shelly]\nenabled = true\n\n[[shelly.devices]]\nname = \"unit-relay\"\nfamily = \"switch\"\ndevice_base_url = \"http://192.168.0.20\"\nowned_prefix = \"/shelly/unit-relay\"\nsecret_handle = \"secret://shelly_unit\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+            ),
+        ] {
+            let err = DaemonConfig::from_toml_str_with_env(&minimal_toml(body), secret_env_lookup)
+                .expect_err("a credential over plaintext http must be refused");
+            assert!(
+                matches!(&err, ConfigError::Validation(message) if message.contains("plaintext")),
+                "unexpected error for {label}: {err}"
+            );
+        }
+
+        // A camera proxy origin must be loopback, and a credential needs both halves
+        // plus a declared secret:// handle.
+        for (label, body) in [
+            (
+                "non-loopback proxy",
+                "[camera]\nenabled = true\n\n[[camera.cameras]]\npath = \"/cameras/unit\"\nsource_id = \"unit-cam\"\nproxy_base = \"http://192.168.0.60:8081\"\ndevice_service_url = \"http://192.168.0.30/onvif/device_service\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+            ),
+            (
+                "password without username",
+                "[camera]\nenabled = true\n\n[[camera.cameras]]\npath = \"/cameras/unit\"\nsource_id = \"unit-cam\"\nproxy_base = \"http://127.0.0.1:8081\"\ndevice_service_url = \"https://192.168.0.30/onvif/device_service\"\npassword = \"${TOTEM_CAMERA_PASSWORD}\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+            ),
+            (
+                "credential without declared handle",
+                "[camera]\nenabled = true\n\n[[camera.cameras]]\npath = \"/cameras/unit\"\nsource_id = \"unit-cam\"\nproxy_base = \"http://127.0.0.1:8081\"\ndevice_service_url = \"https://192.168.0.30/onvif/device_service\"\nusername = \"unit-camera\"\npassword = \"${TOTEM_CAMERA_PASSWORD}\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+            ),
+            (
+                "credential over plaintext device URL",
+                "[camera]\nenabled = true\n\n[[camera.cameras]]\npath = \"/cameras/unit\"\nsource_id = \"unit-cam\"\nproxy_base = \"http://127.0.0.1:8081\"\ndevice_service_url = \"http://192.168.0.30/onvif/device_service\"\nusername = \"unit-camera\"\npassword = \"${TOTEM_CAMERA_PASSWORD}\"\nsecret_handle = \"secret://camera_unit\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+            ),
+        ] {
+            let err = DaemonConfig::from_toml_str_with_env(&minimal_toml(body), secret_env_lookup)
+                .expect_err("an unsafe camera declaration must be refused");
+            assert!(
+                matches!(&err, ConfigError::Validation(message) if message.contains("camera")),
+                "unexpected error for {label}: {err}"
+            );
+        }
+
+        // Speech endpoints stay strictly local, and a room slug keeps its charset.
+        for (label, body) in [
+            (
+                "public speech host",
+                "[voice]\nenabled = true\n\n[[voice.satellites]]\npath = \"/voice/satellites/unit\"\nroom = \"unit\"\nwake_word = \"totem\"\n\n[voice.stt]\nendpoint = \"https://speech.example.com/v1/transcribe\"\nallowed_hosts = [\"speech.example.com\"]\n\n[voice.intent]\n\n[[voice.intent.targets]]\npath = \"/rooms/unit/lamp\"\nkind = \"switch\"\naliases = [\"unit lamp\"]\nrequest_schema = \"switch@1\"\nsafety = \"standard\"\n\n[voice.tts]\nendpoint = \"http://127.0.0.1:9001/v1/synthesize\"\nallowed_cidrs = [\"127.0.0.1/32\"]\n",
+            ),
+            (
+                "bad room slug",
+                "[voice]\nenabled = true\n\n[[voice.satellites]]\npath = \"/voice/satellites/unit\"\nroom = \"Unit Room\"\nwake_word = \"totem\"\n\n[voice.stt]\nendpoint = \"http://127.0.0.1:9000/v1/transcribe\"\nallowed_cidrs = [\"127.0.0.1/32\"]\n\n[voice.intent]\n\n[[voice.intent.targets]]\npath = \"/rooms/unit/lamp\"\nkind = \"switch\"\naliases = [\"unit lamp\"]\nrequest_schema = \"switch@1\"\nsafety = \"standard\"\n\n[voice.tts]\nendpoint = \"http://127.0.0.1:9001/v1/synthesize\"\nallowed_cidrs = [\"127.0.0.1/32\"]\n",
+            ),
+        ] {
+            let err = DaemonConfig::from_toml_str_with_env(&minimal_toml(body), secret_env_lookup)
+                .expect_err("an unsafe voice declaration must be refused");
+            assert!(
+                matches!(&err, ConfigError::Validation(message) if message.contains("voice")),
+                "unexpected error for {label}: {err}"
+            );
+        }
+
+        // An Adapter name may never take over a built-in principal.
+        for name in [
+            "setup",
+            "vault",
+            "config",
+            "http-daemon",
+            "insteon-plm",
+            "totem-adapter-camera",
+            "totem-adapter-homekit-controller",
+        ] {
+            let body = format!(
+                "[media]\nenabled = true\nname = \"{name}\"\nbase_url = \"https://media.example.com\"\nallowed_hosts = [\"media.example.com\"]\n"
+            );
+            let err = DaemonConfig::from_toml_str_with_env(&minimal_toml(&body), secret_env_lookup)
+                .expect_err("a reserved Adapter name must be refused");
+            assert!(
+                matches!(&err, ConfigError::Validation(message) if message.contains("built-in")),
+                "unexpected error for {name}: {err}"
+            );
+        }
+
+        // A relative path segment is never a valid Adapter name.
+        for name in [".", ".."] {
+            let body = format!(
+                "[media]\nenabled = true\nname = \"{name}\"\nbase_url = \"https://media.example.com\"\nallowed_hosts = [\"media.example.com\"]\n"
+            );
+            let err = DaemonConfig::from_toml_str_with_env(&minimal_toml(&body), secret_env_lookup)
+                .expect_err("a relative path segment must be refused");
+            assert!(
+                matches!(&err, ConfigError::Validation(message) if message.contains("relative path segment")),
+                "unexpected error for {name}: {err}"
+            );
+        }
+
+        // A secret:// handle needs a Vault to resolve it.
+        let raw = minimal_toml(
+            "[media]\nenabled = true\nbase_url = \"https://media.example.com\"\nsecret_handle = \"secret://media_unit\"\nallowed_hosts = [\"media.example.com\"]\n",
+        );
+        let err = DaemonConfig::from_toml_str_with_env(&raw, secret_env_lookup)
+            .expect_err("a secret handle without a Vault must be refused");
+        assert!(matches!(&err, ConfigError::Validation(message) if message.contains("vault")));
+
+        // Bounded values stay bounded.
+        for (label, body) in [
+            (
+                "media period",
+                "[media]\nenabled = true\nbase_url = \"https://media.example.com\"\nallowed_hosts = [\"media.example.com\"]\nsnapshot_period_secs = 100000\n",
+            ),
+            (
+                "diagnostics cadence",
+                "[diagnostics]\nenabled = true\nevaluate_interval_ms = 1\n",
+            ),
+            (
+                "diagnostics window",
+                "[diagnostics]\nenabled = true\nstale_after_ms = 600000\noffline_after_ms = 60000\n",
+            ),
+        ] {
+            let err = DaemonConfig::from_toml_str_with_env(&minimal_toml(body), secret_env_lookup)
+                .expect_err("an out-of-range value must be refused");
+            assert!(
+                matches!(err, ConfigError::Validation(_)),
+                "unexpected error for {label}: {err}"
+            );
+        }
+
+        // A second camera, a second satellite, a colliding Adapter name, a reserved
+        // owned prefix, an empty secret handle and a non-loopback stream bridge all
+        // fail closed.
+        for (label, body, fragment) in [
+            (
+                "two cameras",
+                "[camera]\nenabled = true\n\n[[camera.cameras]]\npath = \"/cameras/one\"\nsource_id = \"one\"\nproxy_base = \"http://127.0.0.1:8081\"\ndevice_service_url = \"http://192.168.0.30/onvif/device_service\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n\n[[camera.cameras]]\npath = \"/cameras/two\"\nsource_id = \"two\"\nproxy_base = \"http://127.0.0.1:8081\"\ndevice_service_url = \"http://192.168.0.31/onvif/device_service\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+                "exactly one camera",
+            ),
+            (
+                "colliding adapter names",
+                "[media]\nenabled = true\nname = \"unit-media\"\nbase_url = \"https://media.example.com\"\nallowed_hosts = [\"media.example.com\"]\n\n[calendar]\nenabled = true\nname = \"unit-media\"\napi_base_url = \"https://calendar.example.com\"\nallowed_hosts = [\"calendar.example.com\"]\n",
+                "duplicates another Adapter name",
+            ),
+            (
+                "reserved owned prefix",
+                "[media]\nenabled = true\nowned_prefix = \"/adapters/media\"\nbase_url = \"https://media.example.com\"\nallowed_hosts = [\"media.example.com\"]\n",
+                "must not lie under /adapters",
+            ),
+            (
+                "non-loopback stream bridge",
+                "[camera]\nenabled = true\n\n[[camera.cameras]]\npath = \"/cameras/unit\"\nsource_id = \"unit-cam\"\nproxy_base = \"http://127.0.0.1:8081\"\ndevice_service_url = \"http://192.168.0.30/onvif/device_service\"\nstream_bridge_url = \"http://192.168.0.70:8554\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+                "loopback",
+            ),
+            (
+                "invalid adapter name",
+                "[media]\nenabled = true\nname = \"unit media\"\nbase_url = \"https://media.example.com\"\nallowed_hosts = [\"media.example.com\"]\n",
+                "media.name",
+            ),
+            (
+                "invalid totem path",
+                "[diagnostics]\nenabled = true\nowned_prefix = \"/adapters/diag nostics\"\n",
+                "not a valid Path",
+            ),
+        ] {
+            let err = DaemonConfig::from_toml_str_with_env(&minimal_toml(body), secret_env_lookup)
+                .expect_err("an unsafe declaration must be refused");
+            assert!(
+                matches!(&err, ConfigError::Validation(message) if message.contains(fragment)),
+                "unexpected error for {label}: {err}"
+            );
+        }
+
+        // A slash-bearing handle is not a Vault secret name and must be refused
+        // before an Adapter tries to resolve it.
+        for (label, body) in [
+            (
+                "media",
+                "[media]\nenabled = true\nbase_url = \"https://media.example.com\"\nsecret_handle = \"secret://adapters/media/unit\"\nallowed_hosts = [\"media.example.com\"]\n",
+            ),
+            (
+                "calendar",
+                "[calendar]\nenabled = true\napi_base_url = \"https://calendar.example.com\"\nsecret_handle = \"secret://adapters/calendar/unit\"\nallowed_hosts = [\"calendar.example.com\"]\n",
+            ),
+        ] {
+            let err = DaemonConfig::from_toml_str_with_env(&minimal_toml(body), secret_env_lookup)
+                .expect_err("a path-shaped secret handle must be refused");
+            assert!(
+                matches!(&err, ConfigError::Validation(message) if message.contains("flat Vault secret name")),
+                "unexpected error for {label}: {err}"
+            );
+        }
+
+        // A malformed endpoint and a malformed glob are refused while validating.
+        for (label, body, fragment) in [
+            (
+                "malformed url",
+                "[media]\nenabled = true\nbase_url = \"http://media.example.com:99999\"\nallowed_cidrs = [\"127.0.0.1/32\"]\n",
+                "not a valid URL",
+            ),
+            (
+                "malformed glob",
+                "[calendar]\nenabled = true\napi_base_url = \"https://calendar.example.com\"\nallowed_hosts = [\"calendar.example.com\"]\nclock_glob = \"adapters/clock/**\"\n",
+                "not a valid glob",
+            ),
+            (
+                "two satellites",
+                "[voice]\nenabled = true\n\n[[voice.satellites]]\npath = \"/voice/satellites/one\"\nroom = \"one\"\nwake_word = \"totem\"\n\n[[voice.satellites]]\npath = \"/voice/satellites/two\"\nroom = \"two\"\nwake_word = \"totem\"\n\n[voice.stt]\nendpoint = \"http://127.0.0.1:9000/v1/transcribe\"\nallowed_cidrs = [\"127.0.0.1/32\"]\n\n[voice.intent]\n\n[[voice.intent.targets]]\npath = \"/rooms/one/lamp\"\nkind = \"switch\"\naliases = [\"one lamp\"]\nrequest_schema = \"switch@1\"\nsafety = \"standard\"\n\n[voice.tts]\nendpoint = \"http://127.0.0.1:9001/v1/synthesize\"\nallowed_cidrs = [\"127.0.0.1/32\"]\n",
+                "exactly one satellite",
+            ),
+        ] {
+            let err = DaemonConfig::from_toml_str_with_env(&minimal_toml(body), secret_env_lookup)
+                .expect_err("a malformed endpoint, glob or satellite set must be refused");
+            assert!(
+                matches!(&err, ConfigError::Validation(message) if message.contains(fragment)),
+                "unexpected error for {label}: {err}"
+            );
+        }
+
+        // A whitespace-only handle is treated as unset everywhere, so it neither
+        // reaches an Adapter nor demands a Vault.
+        DaemonConfig::from_toml_str_with_env(
+            &minimal_toml(
+                "[media]\nenabled = true\nbase_url = \"https://media.example.com\"\nsecret_handle = \"   \"\nallowed_hosts = [\"media.example.com\"]\n",
+            ),
+            secret_env_lookup,
+        )
+        .expect("a whitespace-only secret handle is treated as unset");
+
+        // The backup Adapter must be able to archive what the daemon actually stores.
+        for (label, body, fragment) in [
+            (
+                "relative data_dir",
+                "[daemon]\ndata_dir = \"totem-data\"\nstate_db = \"totem-data/state.db\"\n\n[vault]\nenabled = true\npath = \"totem-data/vault.bin\"\npassphrase = \"${TOTEM_ROOT_TOKEN}\"\n\n[backup]\nenabled = true\nkey_id = \"unit-backup\"\npassphrase = \"${TOTEM_BACKUP_PASSPHRASE}\"\n",
+                "daemon.data_dir",
+            ),
+            (
+                "state_db elsewhere",
+                "[daemon]\ndata_dir = \"/var/lib/totem-unit\"\nstate_db = \"/var/lib/totem-unit/other.db\"\n\n[vault]\nenabled = true\npath = \"/var/lib/totem-unit/vault.bin\"\npassphrase = \"${TOTEM_ROOT_TOKEN}\"\n\n[backup]\nenabled = true\nkey_id = \"unit-backup\"\npassphrase = \"${TOTEM_BACKUP_PASSPHRASE}\"\n",
+                "daemon.state_db",
+            ),
+            (
+                "config root elsewhere",
+                "[daemon]\ndata_dir = \"/var/lib/totem-unit\"\nstate_db = \"/var/lib/totem-unit/state.db\"\n\n[vault]\nenabled = true\npath = \"/var/lib/totem-unit/vault.bin\"\npassphrase = \"${TOTEM_ROOT_TOKEN}\"\n\n[config]\nenabled = true\nroot = \"/etc/totem-unit\"\n\n[backup]\nenabled = true\nkey_id = \"unit-backup\"\npassphrase = \"${TOTEM_BACKUP_PASSPHRASE}\"\n",
+                "config.root",
+            ),
+            (
+                "restore root inside the data dir",
+                "[daemon]\ndata_dir = \"/var/lib/totem-unit\"\nstate_db = \"/var/lib/totem-unit/state.db\"\n\n[vault]\nenabled = true\npath = \"/var/lib/totem-unit/vault.bin\"\npassphrase = \"${TOTEM_ROOT_TOKEN}\"\n\n[backup]\nenabled = true\nkey_id = \"unit-backup\"\npassphrase = \"${TOTEM_BACKUP_PASSPHRASE}\"\nrestore_roots = [\"/var/lib/totem-unit/restores\"]\n",
+                "restore_roots",
+            ),
+            (
+                "vault disabled",
+                "[daemon]\ndata_dir = \"/var/lib/totem-unit\"\nstate_db = \"/var/lib/totem-unit/state.db\"\n\n[backup]\nenabled = true\nkey_id = \"unit-backup\"\npassphrase = \"${TOTEM_BACKUP_PASSPHRASE}\"\n",
+                "vault",
+            ),
+            (
+                "vault elsewhere",
+                "[daemon]\ndata_dir = \"/var/lib/totem-unit\"\nstate_db = \"/var/lib/totem-unit/state.db\"\n\n[vault]\nenabled = true\npath = \"/var/lib/totem-unit/sealed.bin\"\npassphrase = \"${TOTEM_ROOT_TOKEN}\"\n\n[backup]\nenabled = true\nkey_id = \"unit-backup\"\npassphrase = \"${TOTEM_BACKUP_PASSPHRASE}\"\n",
+                "vault.path",
+            ),
+            (
+                "recorder elsewhere",
+                "[daemon]\ndata_dir = \"/var/lib/totem-unit\"\nstate_db = \"/var/lib/totem-unit/state.db\"\n\n[vault]\nenabled = true\npath = \"/var/lib/totem-unit/vault.bin\"\npassphrase = \"${TOTEM_ROOT_TOKEN}\"\n\n[recorder]\nenabled = true\ndb_path = \"/var/lib/totem-unit/history.db\"\n\n[backup]\nenabled = true\ninclude_recorder = true\nkey_id = \"unit-backup\"\npassphrase = \"${TOTEM_BACKUP_PASSPHRASE}\"\n",
+                "recorder.db_path",
+            ),
+            (
+                "homekit pairings elsewhere",
+                "[daemon]\ndata_dir = \"/var/lib/totem-unit\"\nstate_db = \"/var/lib/totem-unit/state.db\"\n\n[vault]\nenabled = true\npath = \"/var/lib/totem-unit/vault.bin\"\npassphrase = \"${TOTEM_ROOT_TOKEN}\"\n\n[homekit]\nenabled = true\nbridge_name = \"unit\"\nhost_name = \"unit\"\nsetup_code = \"${TOTEM_HA_CODE}\"\npairing_store_path = \"/var/lib/totem-unit/pairings.json\"\n\n[backup]\nenabled = true\nkey_id = \"unit-backup\"\npassphrase = \"${TOTEM_BACKUP_PASSPHRASE}\"\n",
+                "homekit.pairing_store_path",
+            ),
+            (
+                "archive dir inside the config tree",
+                "[daemon]\ndata_dir = \"/var/lib/totem-unit\"\nstate_db = \"/var/lib/totem-unit/state.db\"\n\n[vault]\nenabled = true\npath = \"/var/lib/totem-unit/vault.bin\"\npassphrase = \"${TOTEM_ROOT_TOKEN}\"\n\n[backup]\nenabled = true\narchive_dir = \"/var/lib/totem-unit/config/backups\"\nkey_id = \"unit-backup\"\npassphrase = \"${TOTEM_BACKUP_PASSPHRASE}\"\n",
+                "archive_dir",
+            ),
+            (
+                "weak passphrase",
+                "[daemon]\ndata_dir = \"/var/lib/totem-unit\"\nstate_db = \"/var/lib/totem-unit/state.db\"\n\n[vault]\nenabled = true\npath = \"/var/lib/totem-unit/vault.bin\"\npassphrase = \"${TOTEM_ROOT_TOKEN}\"\n\n[backup]\nenabled = true\nkey_id = \"unit-backup\"\npassphrase = \"${TOTEM_WEAK_PASSPHRASE}\"\n",
+                "backup.passphrase",
+            ),
+        ] {
+            let raw = if body.starts_with("[daemon]") {
+                body.replacen("[daemon]", "[daemon]\nbus_id = \"home\"", 1)
+            } else {
+                minimal_toml(body)
+            };
+            let err = DaemonConfig::from_toml_str_with_env(&raw, secret_env_lookup)
+                .expect_err("an unarchivable layout must be refused");
+            assert!(
+                matches!(&err, ConfigError::Validation(message) if message.contains(fragment)),
+                "unexpected error for {label}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn example_config_all_newer_sections_validate_together() {
+        // Enabling every newer section at once must still validate: the shipped
+        // example is only useful if an operator can turn it all on.
+        let mut value = example_config();
+        for section in [
+            "config",
+            "backup",
+            "diagnostics",
+            "helpers",
+            "shelly",
+            "media",
+            "calendar",
+            "camera",
+            "voice",
+        ] {
+            enable_section(&mut value, section);
+        }
+        parse_value_with_env(value, example_env)
+            .expect("every newer section enabled together must validate");
     }
 
     #[test]
@@ -3366,6 +5941,8 @@ role = "grid_net"
             "TOTEM_NTFY_TOPIC" => "example-ntfy-topic",
             "TOTEM_WEBHOOK_SECRET" => "example-webhook-secret",
             "TOTEM_PRESENCE_WEBHOOK_SECRET" => "example-webhook-secret",
+            "TOTEM_BACKUP_PASSPHRASE" => "example-backup-passphrase",
+            "TOTEM_CAMERA_PASSWORD" => "example-camera-password",
             _ => return None,
         };
         Some(value.to_string())
@@ -3440,6 +6017,15 @@ role = "grid_net"
             "notify",
             "presence",
             "energy",
+            "config",
+            "backup",
+            "diagnostics",
+            "helpers",
+            "shelly",
+            "media",
+            "calendar",
+            "camera",
+            "voice",
         ] {
             let mut value = template.clone();
             enable_section(&mut value, section);

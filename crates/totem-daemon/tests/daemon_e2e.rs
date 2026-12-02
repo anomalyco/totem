@@ -1,6 +1,6 @@
 //! End-to-end tests for the `totemd` daemon.
 //!
-//! Nine scenarios are exercised against the real runtime, SQLite state store,
+//! Sixteen scenarios are exercised against the real runtime, SQLite state store,
 //! Vault, Recorder, Clock, Sun, Flow engine, HTTP API, Home Assistant bridge,
 //! guided setup flows and encrypted backup:
 //!
@@ -20,6 +20,28 @@
 //!    (start/stop) through the supervisor.
 //! 9. Notify Vault secret resolution: a local webhook channel's HMAC key is read
 //!    from the Vault, and startup fails closed when the handle is missing.
+//! 10. Boot with the newer built-in Adapter sections (`diagnostics`, `helpers`,
+//!     `config`, `backup`) enabled together, then a second boot over the same
+//!     data directory.
+//! 11. `side_by_side_readonly` accepts the passive `diagnostics` and `calendar`
+//!     sections and boots with them.
+//! 12. `side_by_side_readonly` refuses every write-capable newer section
+//!     (`config`, `backup`, `helpers`, `shelly`, `media`, `camera`, `voice`),
+//!     each document otherwise valid under the `standard` profile.
+//! 13. Configuration hygiene for the newer secret fields: a literal
+//!     `backup.passphrase` or `camera.cameras[].password` is rejected before
+//!     deserialization, and every newer `secret_handle` must be a `secret://`
+//!     Vault reference.
+//! 14. `side_by_side_readonly` refuses a dynamically started Adapter that accepts
+//!     no Schema at all yet declares a `BusAction::Request` grant, while the
+//!     identical Adapter starts under the `standard` profile.
+//! 15. A real `backup.create.request@1` Request over the bus archives the daemon
+//!     bundle: the correlated Response reports `ok`, the archive lands inside
+//!     `backup.archive_dir`, and the included-entry list carries `state.db` and
+//!     `vault.bin`.
+//! 16. `[backup]` fails closed on a layout it can never archive: the document is
+//!     refused when `[vault]` is disabled or `vault.path` is not
+//!     `<data_dir>/vault.bin`, and accepted when it is.
 //!
 //! All fixtures use RFC 5737 / loopback / RFC 1918 example addresses only, and
 //! every temporary directory is removed by an RAII guard.
@@ -33,6 +55,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::{json, Value};
 use tokio::sync::watch;
+use totem_adapter_backup::{backup_create_request_name, BACKUP_THING_PATH};
 use totem_adapter_discovery::{CatalogMatch, DiscoveryFoundPayload, DiscoveryTransport};
 use totem_adapter_flow::{EmitAction, FlowSpec, TransformSpec, TriggerRoute};
 use totem_adapter_ha_bridge::mock::MockHaServer;
@@ -56,7 +79,7 @@ use totem_daemon::backup::{
     create_encrypted_backup, restore_encrypted_backup, BackupCreateRequest, BackupKdfParams,
     BackupRestoreTargets, BACKUP_ARCHIVE_VERSION,
 };
-use totem_daemon::config::{DaemonConfig, SafetyProfile};
+use totem_daemon::config::{ConfigError, DaemonConfig, SafetyProfile};
 use totem_daemon::runtime::{DaemonRuntime, RunningDaemon};
 use uuid::Uuid;
 
@@ -66,6 +89,9 @@ const ROOT_TOKEN: &str = "totem_e2e_root_token_0123456789abcdef";
 const VAULT_PASSPHRASE: &str = "totem-e2e-vault-passphrase";
 /// Backup archive passphrase (must be at least `MIN_BACKUP_PASSPHRASE_LEN`).
 const BACKUP_PASSPHRASE: &[u8] = b"totem-e2e-backup-passphrase";
+/// Opaque backup key id accepted by the `[backup]` Adapter fixtures. A key id is a
+/// public identifier (`[a-z0-9_-]{1,64}`), never passphrase material.
+const BACKUP_KEY_ID: &str = "e2e-backup-key";
 /// Valid HAP setup code used by the HomeKit pairing store fixture.
 const SETUP_CODE: &str = "123-45-678";
 /// 32-byte Insteon modem key sealed in the Vault fixture.
@@ -142,6 +168,13 @@ fn fixture_env(name: &str) -> Option<String> {
         "TOTEM_MQTT_PASSWORD" => Some("fixture-mqtt-password".to_string()),
         "TOTEM_HOMEKIT_SETUP_CODE" => Some(SETUP_CODE.to_string()),
         "TOTEM_FEDERATION_TOKEN" => Some("fixture-federation-token".to_string()),
+        // Archive passphrase for the `[backup]` Adapter section. It must expand
+        // to at least `MIN_BACKUP_PASSPHRASE_LEN` (12) characters.
+        "TOTEM_BACKUP_PASSPHRASE" => {
+            Some(String::from_utf8(BACKUP_PASSPHRASE.to_vec()).expect("ASCII fixture passphrase"))
+        }
+        // ONVIF credential for a `[camera]` device.
+        "TOTEM_CAMERA_PASSWORD" => Some("totem-e2e-camera-password".to_string()),
         _ => None,
     }
 }
@@ -2350,5 +2383,843 @@ async fn notify_local_webhook_resolves_hmac_key_from_vault_and_fails_closed_when
     assert!(
         error.to_string().contains("not found in Vault"),
         "unexpected fail-closed message: {error}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 10: the newer built-in Adapter sections boot together and restart
+// ---------------------------------------------------------------------------
+
+/// Configuration for Scenario 10: the standard fixture document (Vault, Recorder,
+/// Clock, Sun, Flows) plus the passive `diagnostics` Adapter, the `helpers`
+/// Adapter, the modular `config` Adapter and the encrypted `backup` Adapter, all
+/// enabled at once.
+fn builtin_sections_config_toml(dir: &FsPath) -> String {
+    let base = config_toml(dir);
+    let dir = dir.display();
+    format!(
+        r#"{base}
+[diagnostics]
+enabled = true
+owned_prefix = "/adapters/diagnostics"
+stale_after_ms = 60000
+offline_after_ms = 600000
+evaluate_interval_ms = 1000
+system_health_every_ticks = 1
+max_tracked = 256
+max_bundle_bytes = 262144
+offline_expiry_multiple = 24
+
+[config]
+enabled = true
+root = "{dir}/config"
+
+[backup]
+enabled = true
+archive_dir = "{dir}/backups"
+key_id = "e2e-backup-key"
+passphrase = "${{TOTEM_BACKUP_PASSPHRASE}}"
+retention_keep = 3
+include_recorder = false
+owned_prefix = "/adapters/backup"
+
+[helpers]
+enabled = true
+adapter_name = "helpers"
+owned_prefix = "/helpers"
+max_clock_skew_secs = 300
+
+[[helpers.input_booleans]]
+path = "/helpers/inputs/e2e-guest-mode"
+name = "E2E guest mode"
+initial = false
+
+[[helpers.counters]]
+path = "/helpers/counters/e2e-door-cycles"
+name = "E2E door cycles"
+initial = 0
+step = 1
+"#
+    )
+}
+
+#[tokio::test]
+async fn daemon_boots_diagnostics_helpers_config_and_backup_together_and_restarts() {
+    let dir = TempDir::new();
+
+    // ---- First boot -------------------------------------------------------
+    let config = DaemonConfig::from_toml_str_with_env(
+        &builtin_sections_config_toml(dir.path()),
+        fixture_env,
+    )
+    .expect("the built-in section configuration parses and validates");
+    let daemon = DaemonRuntime::start(config)
+        .await
+        .expect("daemon boots with diagnostics, helpers, config and backup enabled together");
+
+    assert!(
+        daemon.failed_critical_adapters().is_empty(),
+        "startup reported failed critical Adapters: {:?}",
+        daemon.failed_critical_adapters()
+    );
+    for adapter in ["diagnostics", "helpers", "config", "backup"] {
+        assert!(
+            daemon.enabled_adapters().contains(&adapter),
+            "the built-in section boot must enable '{adapter}', got {:?}",
+            daemon.enabled_adapters()
+        );
+    }
+
+    daemon.sync_state().expect("checkpoint durable state");
+    daemon.shutdown().await.expect("clean shutdown");
+
+    // ---- Second boot over the same data directory --------------------------
+    // State must persist cleanly: no duplicate mount, no lingering lock, no
+    // adapter that refuses to start a second time.
+    let restarted_config = DaemonConfig::from_toml_str_with_env(
+        &builtin_sections_config_toml(dir.path()),
+        fixture_env,
+    )
+    .expect("the same configuration still parses and validates");
+    let restarted = DaemonRuntime::start(restarted_config)
+        .await
+        .expect("a second boot over the same data directory must succeed");
+
+    assert!(
+        restarted.failed_critical_adapters().is_empty(),
+        "the second boot reported failed critical Adapters: {:?}",
+        restarted.failed_critical_adapters()
+    );
+    for adapter in ["diagnostics", "helpers", "config", "backup"] {
+        assert!(
+            restarted.enabled_adapters().contains(&adapter),
+            "the second boot must enable '{adapter}', got {:?}",
+            restarted.enabled_adapters()
+        );
+    }
+
+    restarted.shutdown().await.expect("second daemon shutdown");
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 11: side-by-side readonly accepts the passive newer sections
+// ---------------------------------------------------------------------------
+
+/// Configuration for Scenario 11: the passive `diagnostics` and `calendar`
+/// sections under `side_by_side_readonly`. The calendar feed origin is a loopback
+/// documentation endpoint, so no test ever leaves the host.
+fn readonly_passive_sections_config_toml(dir: &FsPath) -> String {
+    let dir = dir.display();
+    format!(
+        r#"
+[daemon]
+bus_id = "totem-e2e-readonly-passive"
+bind_addr = "127.0.0.1:0"
+data_dir = "{dir}"
+state_db = "{dir}/state.db"
+root_token = "${{TOTEM_ROOT_TOKEN}}"
+log_level = "warn"
+safety_profile = "side_by_side_readonly"
+
+[diagnostics]
+enabled = true
+owned_prefix = "/adapters/diagnostics"
+
+[calendar]
+enabled = true
+name = "calendar"
+owned_prefix = "/calendar"
+api_base_url = "https://127.0.0.1:9"
+feed_path = "/calendar.ics"
+allowed_cidrs = ["127.0.0.1/32"]
+clock_glob = "/adapters/clock/**"
+request_timeout_secs = 10
+"#
+    )
+}
+
+#[tokio::test]
+async fn side_by_side_readonly_accepts_diagnostics_and_calendar_and_boots() {
+    let dir = TempDir::new();
+    let config = DaemonConfig::from_toml_str_with_env(
+        &readonly_passive_sections_config_toml(dir.path()),
+        fixture_env,
+    )
+    .expect("diagnostics and calendar are passive, so side_by_side_readonly must accept them");
+    assert_eq!(
+        config.daemon.safety_profile,
+        SafetyProfile::SideBySideReadonly
+    );
+
+    let daemon = DaemonRuntime::start(config)
+        .await
+        .expect("daemon boots read-only with diagnostics and calendar enabled");
+    assert_eq!(daemon.safety_profile(), SafetyProfile::SideBySideReadonly);
+    assert!(
+        daemon.failed_critical_adapters().is_empty(),
+        "startup reported failed critical Adapters: {:?}",
+        daemon.failed_critical_adapters()
+    );
+    for adapter in ["diagnostics", "calendar"] {
+        assert!(
+            daemon.enabled_adapters().contains(&adapter),
+            "the read-only boot must enable '{adapter}', got {:?}",
+            daemon.enabled_adapters()
+        );
+    }
+
+    daemon.shutdown().await.expect("clean shutdown");
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 12: side-by-side readonly refuses every write-capable newer section
+// ---------------------------------------------------------------------------
+
+/// One enabled write/actuating newer section per case. Each document is fully
+/// valid on its own — every `${ENV_VAR}` secret placeholder expands, every
+/// egress allowlist names exactly one of `allowed_hosts` / `allowed_cidrs`, and
+/// every per-section rule is satisfied — so the safety profile is the only thing
+/// that can reject it.
+const NEW_WRITE_ADAPTER_SECTIONS: &[(&str, &str)] = &[
+    ("config", "[config]\nenabled = true\n"),
+    (
+        "backup",
+        // The backup Adapter archives a fixed bundle under daemon.data_dir, so a
+        // valid document must also place state.db and vault.bin where it looks.
+        "[vault]\nenabled = true\npath = \"/var/lib/totem-e2e-readonly/vault.bin\"\npassphrase = \"${TOTEM_VAULT_KEY}\"\n\n[backup]\nenabled = true\nkey_id = \"e2e-backup-key\"\npassphrase = \"${TOTEM_BACKUP_PASSPHRASE}\"\n",
+    ),
+    (
+        "helpers",
+        r#"[helpers]
+enabled = true
+adapter_name = "helpers"
+owned_prefix = "/helpers"
+
+[[helpers.input_booleans]]
+path = "/helpers/inputs/e2e-guest-mode"
+name = "E2E guest mode"
+
+[[helpers.counters]]
+path = "/helpers/counters/e2e-door-cycles"
+name = "E2E door cycles"
+"#,
+    ),
+    (
+        "shelly",
+        r#"[shelly]
+enabled = true
+
+[[shelly.devices]]
+name = "e2e-relay"
+family = "switch"
+device_base_url = "http://192.168.0.20"
+owned_prefix = "/shelly/e2e-relay"
+allowed_cidrs = ["192.168.0.0/16"]
+"#,
+    ),
+    (
+        "media",
+        r#"[media]
+enabled = true
+base_url = "https://media.example.com"
+allowed_hosts = ["media.example.com"]
+"#,
+    ),
+    (
+        "camera",
+        r#"[camera]
+enabled = true
+
+[[camera.cameras]]
+path = "/cameras/e2e/door"
+source_id = "e2e-door"
+proxy_base = "http://127.0.0.1:9"
+device_service_url = "http://192.168.0.30/onvif/device_service"
+allowed_cidrs = ["192.168.0.0/16"]
+"#,
+    ),
+    (
+        "voice",
+        r#"[voice]
+enabled = true
+
+[[voice.satellites]]
+path = "/voice/satellites/e2e-room"
+room = "e2e-room"
+wake_word = "totem"
+
+[voice.stt]
+endpoint = "http://127.0.0.1:9"
+allowed_cidrs = ["127.0.0.1/32"]
+
+[voice.intent]
+
+[[voice.intent.targets]]
+path = "/rooms/e2e-room/lamp"
+kind = "switch"
+aliases = ["e2e lamp"]
+request_schema = "switch@1"
+safety = "standard"
+
+[voice.tts]
+endpoint = "http://127.0.0.1:9"
+allowed_cidrs = ["127.0.0.1/32"]
+"#,
+    ),
+];
+
+/// Wraps one section document in a minimal `[daemon]` header carrying the given
+/// safety profile.
+fn profile_config_toml(section_toml: &str, profile: &str) -> String {
+    format!(
+        r#"
+[daemon]
+bus_id = "totem-e2e-readonly-refusal"
+bind_addr = "127.0.0.1:0"
+data_dir = "/var/lib/totem-e2e-readonly"
+state_db = "/var/lib/totem-e2e-readonly/state.db"
+log_level = "warn"
+safety_profile = "{profile}"
+
+{section_toml}
+"#
+    )
+}
+
+#[test]
+fn side_by_side_readonly_refuses_every_write_capable_newer_section() {
+    for (section, section_toml) in NEW_WRITE_ADAPTER_SECTIONS {
+        // Control: the very same document is accepted under `standard`, so the
+        // section itself is valid and the profile is the only possible reason
+        // for rejection.
+        let standard = DaemonConfig::from_toml_str_with_env(
+            &profile_config_toml(section_toml, "standard"),
+            fixture_env,
+        )
+        .unwrap_or_else(|err| {
+            panic!("[{section}] must be valid under the standard profile, got: {err}")
+        });
+        assert_eq!(standard.daemon.safety_profile, SafetyProfile::Standard);
+
+        let rejected = DaemonConfig::from_toml_str_with_env(
+            &profile_config_toml(section_toml, "side_by_side_readonly"),
+            fixture_env,
+        );
+        let error = match rejected {
+            Ok(_) => panic!("side_by_side_readonly must refuse an enabled [{section}] section"),
+            Err(error) => error,
+        };
+
+        let message = error.to_string();
+        assert!(
+            message.contains("side_by_side_readonly"),
+            "the refusal must name the active safety profile, got: {message}"
+        );
+        assert!(
+            message.contains(&format!("[{section}]")),
+            "the refusal must name the offending section [{section}], got: {message}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 13: configuration hygiene for the newer secret-bearing fields
+// ---------------------------------------------------------------------------
+
+/// A `[backup]` document whose only variable part is the passphrase reference.
+fn backup_hygiene_toml(passphrase: &str) -> String {
+    format!(
+        r#"
+[daemon]
+bus_id = "totem-e2e-backup-hygiene"
+bind_addr = "127.0.0.1:0"
+data_dir = "/var/lib/totem-e2e-backup"
+state_db = "/var/lib/totem-e2e-backup/state.db"
+log_level = "warn"
+
+[vault]
+enabled = true
+path = "/var/lib/totem-e2e-backup/vault.bin"
+passphrase = "${{TOTEM_VAULT_KEY}}"
+
+[backup]
+enabled = true
+key_id = "e2e-backup-key"
+passphrase = "{passphrase}"
+"#
+    )
+}
+
+/// A `[camera]` document whose only variable part is the ONVIF password
+/// reference. Everything else is valid, so a rejection can only come from the
+/// password itself.
+fn camera_hygiene_toml(password: &str) -> String {
+    format!(
+        r#"
+[daemon]
+bus_id = "totem-e2e-camera-hygiene"
+bind_addr = "127.0.0.1:0"
+data_dir = "/var/lib/totem-e2e-camera"
+state_db = "/var/lib/totem-e2e-camera/state.db"
+log_level = "warn"
+
+[vault]
+enabled = true
+path = "/var/lib/totem-e2e-camera/vault.bin"
+passphrase = "${{TOTEM_VAULT_KEY}}"
+
+[camera]
+enabled = true
+
+[[camera.cameras]]
+path = "/cameras/e2e/door"
+source_id = "e2e-door"
+proxy_base = "http://127.0.0.1:9"
+device_service_url = "https://192.168.0.30/onvif/device_service"
+username = "e2e-camera-user"
+password = "{password}"
+secret_handle = "secret://adapters/camera/e2e-door"
+allowed_cidrs = ["192.168.0.0/16"]
+"#
+    )
+}
+
+#[test]
+fn newer_secret_fields_reject_literals_and_require_secret_references() {
+    // ---- Literal `backup.passphrase` --------------------------------------
+    // Control: the `${ENV_VAR}` form of the same document is accepted.
+    DaemonConfig::from_toml_str_with_env(
+        &backup_hygiene_toml("${TOTEM_BACKUP_PASSPHRASE}"),
+        fixture_env,
+    )
+    .expect("a ${ENV_VAR} backup.passphrase is accepted");
+
+    let literal_backup = DaemonConfig::from_toml_str_with_env(
+        &backup_hygiene_toml("literal-archive-passphrase"),
+        fixture_env,
+    )
+    .expect_err("a literal backup.passphrase must never be accepted");
+    match literal_backup {
+        ConfigError::PlaintextSecretInConfig { field } => {
+            assert_eq!(field, "backup.passphrase");
+        }
+        other => {
+            panic!("a literal backup.passphrase must be rejected before deserialization: {other}")
+        }
+    }
+
+    // ---- Literal `camera.cameras[0].password` -----------------------------
+    DaemonConfig::from_toml_str_with_env(
+        &camera_hygiene_toml("${TOTEM_CAMERA_PASSWORD}"),
+        fixture_env,
+    )
+    .expect("a ${ENV_VAR} camera password is accepted");
+
+    let literal_camera = DaemonConfig::from_toml_str_with_env(
+        &camera_hygiene_toml("literal-camera-password"),
+        fixture_env,
+    )
+    .expect_err("a literal camera password must never be accepted");
+    match literal_camera {
+        ConfigError::PlaintextSecretInConfig { field } => {
+            assert_eq!(field, "camera.cameras[0].password");
+        }
+        other => {
+            panic!("a literal camera password must be rejected before deserialization: {other}")
+        }
+    }
+
+    // ---- Non-`secret://` Vault handles ------------------------------------
+    let handle_cases: [(&str, &str, &str); 4] = [
+        (
+            "media.secret_handle",
+            "[media]\nenabled = false\nsecret_handle = \"{handle}\"\n",
+            "vault:media-token",
+        ),
+        (
+            "calendar.secret_handle",
+            "[calendar]\nenabled = false\nsecret_handle = \"{handle}\"\n",
+            "vault:calendar-token",
+        ),
+        (
+            "shelly.devices[0].secret_handle",
+            "[shelly]\nenabled = false\n\n[[shelly.devices]]\nname = \"e2e-relay\"\nsecret_handle = \"{handle}\"\n",
+            "vault:shelly-token",
+        ),
+        (
+            "camera.cameras[0].secret_handle",
+            "[camera]\nenabled = false\n\n[[camera.cameras]]\npath = \"/cameras/e2e/door\"\nsecret_handle = \"{handle}\"\n",
+            "vault:camera-token",
+        ),
+    ];
+
+    for (field, template, raw_handle) in handle_cases {
+        let rejected = format!(
+            "[daemon]\nbus_id = \"totem-e2e-handle-hygiene\"\nlog_level = \"warn\"\n\n{}",
+            template.replace("{handle}", raw_handle)
+        );
+        let error = match DaemonConfig::from_toml_str_with_env(&rejected, fixture_env) {
+            Ok(_) => panic!("{field} must refuse a raw, non-secret:// handle"),
+            Err(error) => error,
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains(field),
+            "the refusal must name {field}, got: {message}"
+        );
+        assert!(
+            message.contains("secret://"),
+            "the refusal must demand a secret:// Vault reference, got: {message}"
+        );
+
+        // Control: the same section with a `secret://` reference is accepted.
+        let accepted = format!(
+            "[daemon]\nbus_id = \"totem-e2e-handle-hygiene\"\nlog_level = \"warn\"\n\n{}",
+            // The Shelly, media and calendar Adapters resolve the handle through the
+            // Vault, which only accepts a flat secret name.
+            template.replace("{handle}", "secret://e2e_fixture_handle")
+        );
+        DaemonConfig::from_toml_str_with_env(&accepted, fixture_env)
+            .unwrap_or_else(|err| panic!("a secret:// {field} must be accepted, got: {err}"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 14: a Request-grant-only Adapter is refused under side_by_side_readonly
+// ---------------------------------------------------------------------------
+
+/// Inert Adapter whose manifest accepts **no** Schema at all yet declares exactly one
+/// `BusAction::Request` grant: the "submits Requests but answers none" shape (a voice
+/// intent matcher, a helpers group fan-out) that a read-only profile must still
+/// refuse. Its `run` only waits for shutdown, so it can never touch the house.
+struct RequestGrantOnlyAdapter {
+    manifest: AdapterManifest,
+}
+
+impl RequestGrantOnlyAdapter {
+    fn new() -> Self {
+        let who = principal("/adapters/mock-request-only");
+        let manifest = AdapterManifest {
+            name: "mock-request-only".to_string(),
+            version: "0.1.0".to_string(),
+            principal: who.clone(),
+            principal_kind: PrincipalKind::Adapter,
+            subscriber_class: SubscriberClass::Standard,
+            owned_prefix: path("/rooms"),
+            is_policy_adapter: false,
+            schemas_emitted: Vec::new(),
+            schemas_accepted: Vec::new(),
+            bus_grants: vec![Grant::new(
+                who,
+                BusAction::Request,
+                GrantTarget::PathGlob(glob("/rooms/**")),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            )],
+            sandbox: vec![SandboxCapability::Egress(EgressRule::None)],
+        };
+        Self { manifest }
+    }
+}
+
+#[async_trait]
+impl Adapter for RequestGrantOnlyAdapter {
+    fn manifest(&self) -> &AdapterManifest {
+        &self.manifest
+    }
+
+    async fn run(
+        &self,
+        _ctx: AdapterContext,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Result<(), CoreError> {
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+        while shutdown.changed().await.is_ok() {
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Configuration for Scenario 14: a bare `[daemon]` document under the read-only
+/// profile, so the safety profile is the only thing that can refuse the Adapter.
+fn readonly_request_grant_config_toml(dir: &FsPath) -> String {
+    let dir = dir.display();
+    format!(
+        r#"
+[daemon]
+bus_id = "totem-e2e-readonly-request-grant"
+bind_addr = "127.0.0.1:0"
+data_dir = "{dir}"
+state_db = "{dir}/state.db"
+root_token = "${{TOTEM_ROOT_TOKEN}}"
+log_level = "warn"
+safety_profile = "side_by_side_readonly"
+"#
+    )
+}
+
+#[tokio::test]
+async fn readonly_refuses_a_request_grant_only_adapter() {
+    // ---- Read-only node: refused before the supervisor ever sees the Adapter.
+    let readonly_dir = TempDir::new();
+    let readonly = DaemonRuntime::start(
+        DaemonConfig::from_toml_str_with_env(
+            &readonly_request_grant_config_toml(readonly_dir.path()),
+            fixture_env,
+        )
+        .expect("the read-only daemon document parses and validates"),
+    )
+    .await
+    .expect("the read-only daemon boots");
+    assert_eq!(readonly.safety_profile(), SafetyProfile::SideBySideReadonly);
+
+    let refused =
+        readonly.start_adapter(Arc::new(RequestGrantOnlyAdapter::new()) as Arc<dyn Adapter>);
+    let error = refused.expect_err(
+        "an Adapter that accepts no schema but declares a BusAction::Request grant \
+         must be refused under side_by_side_readonly",
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("side_by_side_readonly"),
+        "the refusal must name the active safety profile, got: {message}"
+    );
+    assert!(
+        readonly
+            .adapter_status(&principal("/adapters/mock-request-only"))
+            .is_none(),
+        "a refused Adapter must never reach the supervisor"
+    );
+
+    readonly
+        .shutdown()
+        .await
+        .expect("read-only daemon shutdown");
+
+    // ---- Control: the identical Adapter starts fine under `standard`.
+    let standard_dir = TempDir::new();
+    let standard = DaemonRuntime::start(load_config(standard_dir.path()))
+        .await
+        .expect("the standard daemon boots");
+    assert_eq!(standard.safety_profile(), SafetyProfile::Standard);
+    let started = standard
+        .start_adapter(Arc::new(RequestGrantOnlyAdapter::new()) as Arc<dyn Adapter>)
+        .expect("the same Adapter must start under the standard profile");
+    assert_eq!(started, principal("/adapters/mock-request-only"));
+    assert!(
+        standard.stop_adapter(&started),
+        "the control Adapter must stop again"
+    );
+
+    standard.shutdown().await.expect("standard daemon shutdown");
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 15: a real backup.create.request@1 archives the daemon bundle
+// ---------------------------------------------------------------------------
+
+/// Configuration for Scenario 15: the standard fixture document plus an enabled
+/// `[backup]` Adapter whose archive directory lives inside the temporary directory.
+/// `[config]` stays absent, so the optional `config` bundle entry is simply skipped.
+fn backup_create_config_toml(dir: &FsPath) -> String {
+    let base = config_toml(dir);
+    let dir = dir.display();
+    format!(
+        r#"{base}
+[backup]
+enabled = true
+archive_dir = "{dir}/backups"
+key_id = "{BACKUP_KEY_ID}"
+passphrase = "${{TOTEM_BACKUP_PASSPHRASE}}"
+retention_keep = 2
+"#
+    )
+}
+
+#[tokio::test]
+async fn backup_create_request_archives_the_daemon_bundle() {
+    let dir = TempDir::new();
+    let archive_dir = dir.join("backups");
+    let config =
+        DaemonConfig::from_toml_str_with_env(&backup_create_config_toml(dir.path()), fixture_env)
+            .expect("the backup-enabled configuration parses and validates");
+
+    let daemon = DaemonRuntime::start(config)
+        .await
+        .expect("daemon boots with the backup Adapter enabled");
+    assert!(
+        daemon.enabled_adapters().contains(&"backup"),
+        "the backup Adapter must boot, got {:?}",
+        daemon.enabled_adapters()
+    );
+
+    // Checkpoint the WAL so `state.db` and its sidecars hold still while the archive
+    // reads them: the Adapter fails closed on a database that changes underneath it.
+    daemon.sync_state().expect("checkpoint durable state");
+
+    // `backup.create.request@1` is `SafetyClass::Standard`, so a plain root Request
+    // over the bus is enough — no approval and no pinning, unlike the `Critical`
+    // `backup.restore.request@1` (see `crates/totem-adapter-backup/tests/backup_e2e.rs`).
+    // Only the opaque `key_id` travels on the bus; the passphrase never does.
+    //
+    // `totem_adapter_backup::BackupCreateRequest` is the Adapter's on-bus payload and is
+    // a different type from the daemon's own `BackupCreateRequest` backup helper imported
+    // at the top of this file, so it is named explicitly here.
+    let request_payload = serde_json::to_value(totem_adapter_backup::BackupCreateRequest {
+        key_id: BACKUP_KEY_ID.to_string(),
+        label: None,
+        include_recorder: None,
+        retention_keep: None,
+    })
+    .expect("the backup create request payload serializes");
+
+    // The create reads a live SQLite database, which the Adapter refuses to archive if
+    // it changes during the read. Retry a bounded number of times rather than racing the
+    // daemon's own background readers; a genuine failure still fails the assertions below.
+    let client = reqwest::Client::new();
+    let mut body = post_bus_request(
+        &client,
+        daemon.http_addr(),
+        daemon.root_token(),
+        BACKUP_THING_PATH,
+        &backup_create_request_name(),
+        request_payload.clone(),
+        20_000,
+    )
+    .await;
+    for _ in 0..2 {
+        if outcome_kind(&body) == "response" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        body = post_bus_request(
+            &client,
+            daemon.http_addr(),
+            daemon.root_token(),
+            BACKUP_THING_PATH,
+            &backup_create_request_name(),
+            request_payload.clone(),
+            20_000,
+        )
+        .await;
+    }
+    assert_eq!(
+        outcome_kind(&body),
+        "response",
+        "the backup Adapter must answer the create request, got: {body}"
+    );
+
+    let response = outcome_payload(&body);
+    assert_eq!(
+        response["ok"],
+        json!(true),
+        "the create response must report success, got: {response}"
+    );
+
+    let archive_name = response["archive"]
+        .as_str()
+        .expect("the create response names the archive it wrote");
+    let archive_path = archive_dir.join(archive_name);
+    assert!(
+        archive_path.is_file(),
+        "the archive must exist inside backup.archive_dir, expected {archive_path:?}"
+    );
+
+    let included = response["included"]
+        .as_array()
+        .expect("the create response lists the included entries");
+    for mandatory in ["state.db", "vault.bin"] {
+        assert!(
+            included
+                .iter()
+                .any(|entry| entry.as_str() == Some(mandatory)),
+            "the archive must include '{mandatory}', got {included:?}"
+        );
+    }
+
+    daemon.shutdown().await.expect("clean shutdown");
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 16: [backup] fails closed on a layout it cannot archive
+// ---------------------------------------------------------------------------
+
+/// Configuration for Scenario 16: a `[backup]`-enabled document whose only variable
+/// part is the `[vault]` section. The layout rule the backup Adapter actually needs is
+/// `<data_dir>/state.db` plus `<data_dir>/vault.bin`, because it collects a fixed set of
+/// names under its source root and refuses to write an archive without `state.db` and
+/// `vault.bin`.
+fn backup_layout_toml(vault_toml: &str) -> String {
+    format!(
+        r#"
+[daemon]
+bus_id = "totem-e2e-backup-layout"
+bind_addr = "127.0.0.1:0"
+data_dir = "/var/lib/totem-e2e-backup-layout"
+state_db = "/var/lib/totem-e2e-backup-layout/state.db"
+log_level = "warn"
+
+{vault_toml}
+
+[backup]
+enabled = true
+key_id = "{BACKUP_KEY_ID}"
+passphrase = "${{TOTEM_BACKUP_PASSPHRASE}}"
+retention_keep = 2
+"#
+    )
+}
+
+#[test]
+fn backup_refuses_a_layout_it_cannot_archive() {
+    let accepted_vault = r#"[vault]
+enabled = true
+path = "/var/lib/totem-e2e-backup-layout/vault.bin"
+passphrase = "${TOTEM_VAULT_KEY}"
+"#;
+    let disabled_vault = r#"[vault]
+enabled = false
+path = "/var/lib/totem-e2e-backup-layout/vault.bin"
+passphrase = "${TOTEM_VAULT_KEY}"
+"#;
+    let misplaced_vault = r#"[vault]
+enabled = true
+path = "/var/lib/totem-e2e-backup-layout/elsewhere/vault.bin"
+passphrase = "${TOTEM_VAULT_KEY}"
+"#;
+
+    // Control: the layout rule is satisfied, so the document is accepted.
+    let accepted =
+        DaemonConfig::from_toml_str_with_env(&backup_layout_toml(accepted_vault), fixture_env)
+            .expect("a [backup] document with <data_dir>/vault.bin must be accepted");
+    assert!(accepted
+        .backup
+        .as_ref()
+        .is_some_and(|section| section.enabled));
+
+    // A disabled Vault means an archive could never contain `vault.bin`.
+    let disabled =
+        DaemonConfig::from_toml_str_with_env(&backup_layout_toml(disabled_vault), fixture_env)
+            .expect_err("a disabled [vault] must be refused when [backup] is enabled");
+    let disabled_message = disabled.to_string();
+    assert!(
+        disabled_message.contains("vault"),
+        "the refusal must name the Vault as the reason, got: {disabled_message}"
+    );
+
+    // A Vault anywhere but <data_dir>/vault.bin is not where the Adapter looks.
+    let misplaced =
+        DaemonConfig::from_toml_str_with_env(&backup_layout_toml(misplaced_vault), fixture_env)
+            .expect_err("a vault.path outside <data_dir>/vault.bin must be refused");
+    let misplaced_message = misplaced.to_string();
+    assert!(
+        misplaced_message.contains("vault"),
+        "the refusal must name the Vault path as the reason, got: {misplaced_message}"
     );
 }

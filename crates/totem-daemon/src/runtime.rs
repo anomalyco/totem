@@ -22,8 +22,17 @@ use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use totem_adapter_aladdin::{build_aladdin_adapter, AladdinApiMode, AladdinConfig};
-use totem_adapter_weather::{build_weather_adapter, WeatherConfig, WeatherProvider};
+use totem_adapter_backup::{
+    build_backup_app, BackupConfig, BackupError as AdapterBackupError,
+    BackupResult as AdapterBackupResult, PassphraseSource,
+};
+use totem_adapter_calendar::{build_calendar_adapter, CalendarConfig};
+use totem_adapter_camera::{
+    CameraAdapter, CameraAdapterConfig, CameraBackend, OnvifBackend, OnvifConfig,
+};
 use totem_adapter_clock::{build_clock_adapter, ClockConfig, ClockDriver, TickSchedule};
+use totem_adapter_config::{ConfigAdapter, ConfigAdapterConfig};
+use totem_adapter_diagnostics::{build_diagnostics_app, DiagnosticsConfig, LivenessPolicy};
 use totem_adapter_discovery::{
     DiscoveryAdapter, DiscoveryAdapterConfig, DiscoveryListener, UdpMdnsListener, UdpSsdpListener,
 };
@@ -35,6 +44,16 @@ use totem_adapter_federation::{
 };
 use totem_adapter_flow::{FlowEngineAdapter, FlowEngineConfig, FlowSpec};
 use totem_adapter_ha_bridge::{BridgeStatus, HaBridgeAdapter, HaBridgeConfig, SecretToken};
+use totem_adapter_helpers::aggregate_sensor::{AggregateSensorConfig, AggregateSource};
+use totem_adapter_helpers::counter::CounterConfig;
+use totem_adapter_helpers::groups::{GroupConfig, GroupKind, GroupMember};
+use totem_adapter_helpers::input_boolean::InputBooleanConfig;
+use totem_adapter_helpers::input_number::InputNumberConfig;
+use totem_adapter_helpers::input_select::InputSelectConfig;
+use totem_adapter_helpers::schemas::MeterCycle;
+use totem_adapter_helpers::timer::TimerConfig;
+use totem_adapter_helpers::utility_meter::{MeterSource, UtilityMeterConfig};
+use totem_adapter_helpers::{build_adapter as build_helpers_adapter, HelpersConfig};
 use totem_adapter_homekit::{
     Advertiser, FilePairingStore, HomeKitBridgeAdapter, HomeKitBridgeConfig, InMemoryAdvertiser,
     MdnsSdAdvertiser, PairingStore, UdpMdnsAdvertiser,
@@ -46,6 +65,9 @@ use totem_adapter_hue::{HueAdapter, HueAdapterConfig};
 use totem_adapter_insteon::{InsteonAdapter, InsteonConfig, SerialPortTransport};
 use totem_adapter_lutron::{build_lutron_tls_adapter, leap_tls_config, LutronConfig};
 use totem_adapter_matter::{build_matter_adapter, MatterConfig};
+use totem_adapter_media::{
+    build_media_http_adapter, HttpJsonMediaTransport, HttpMediaAuth, MediaConfig, MediaEgress,
+};
 use totem_adapter_mqtt::{
     MqttAdapter, MqttAdapterConfig, MqttTransport, RumqttcConfig, RumqttcTransport,
 };
@@ -59,6 +81,7 @@ use totem_adapter_recorder::{
 };
 use totem_adapter_sdk::{EgressPolicy, HttpClient, HttpClientConfig};
 use totem_adapter_setup::{SetupAdapter, SetupAdapterConfig};
+use totem_adapter_shelly::{build_shelly_adapter_with_broker, ShellyConfig, ShellyFamily};
 use totem_adapter_state::{
     restore_state_into_bus, StartupRestoreReport, StateAdapter, StateConfig, StateStorage,
     StateStore,
@@ -68,15 +91,22 @@ use totem_adapter_vault::{
     DisabledOAuthRefresher, EgressBroker, EgressBrokerConfig, OAuthBroker, SystemDnsResolver,
     VaultAdapter, VaultStore,
 };
+use totem_adapter_voice::{
+    CriticalVoicePolicy, IntentAdapter, IntentConfig, IntentTarget, PiperHttpBackend,
+    ScriptedWakeSource, SttAdapter, SttBackend, SttConfig, TargetKind, TtsAdapter, TtsBackend,
+    TtsConfig, VoiceSatellite, VoiceSatelliteConfig, WakeSource, WhisperHttpBackend,
+};
+use totem_adapter_weather::{build_weather_adapter, WeatherConfig, WeatherProvider};
 use totem_adapter_zwave::{build_zwave_adapter, ZwaveConfig};
 use totem_core::{
     Adapter, AdapterManifest, AdapterStatus, BusAction, CoreError, EgressRule, EventBus, Grant,
     GrantEffect, GrantTable, GrantTarget, Path as TotemPath, PathGlob, PrincipalId, PrincipalKind,
-    SandboxCapability, SchemaName, SchemaPattern, SubscriberClass, Supervisor,
+    SafetyClass, SandboxCapability, SchemaName, SchemaPattern, SubscriberClass, Supervisor,
 };
 use totem_protocol::ApiErrorResponse;
 use totem_server::{build_router, generate_csprng_root_token, provision_root_token};
 use tower::limit::ConcurrencyLimitLayer;
+use url::Url;
 use zeroize::Zeroizing;
 
 use crate::config::{DaemonConfig, NotifyChannelKind, SafetyProfile};
@@ -112,6 +142,22 @@ fn adapter_failed(adapter: &'static str, error: impl std::fmt::Display) -> Daemo
         adapter,
         message: error.to_string(),
     }
+}
+
+/// Returns `true` when `adapter` can change something on the bus.
+///
+/// Two independent signals count: a non-empty `schemas_accepted` (it answers
+/// Requests) and any `BusAction::Request` grant in its manifest (it submits
+/// Requests to other Adapters). An Adapter that only submits — a voice intent
+/// matcher, a helpers group fan-out — accepts no schema, so checking
+/// `schemas_accepted` alone would let it actuate under a read-only profile.
+fn adapter_writes(adapter: &Arc<dyn Adapter>) -> bool {
+    let manifest = adapter.manifest();
+    !manifest.schemas_accepted.is_empty()
+        || manifest
+            .bus_grants
+            .iter()
+            .any(|grant| grant.action == BusAction::Request)
 }
 
 /// A started Totem node owning the running bus, supervisor, and Adapters.
@@ -222,14 +268,15 @@ impl RunningDaemon {
 
     /// Starts a root Adapter dynamically and returns its principal.
     ///
-    /// Under `safety_profile = side_by_side_readonly` a writable Adapter (one that
-    /// accepts at least one Schema) is refused before the supervisor ever sees it.
+    /// Under `safety_profile = side_by_side_readonly` a writable Adapter is refused
+    /// before the supervisor ever sees it. "Writable" means either that it accepts
+    /// at least one Schema, or that its manifest declares any `BusAction::Request`
+    /// grant: an Adapter that only *submits* Requests (a voice intent matcher, a
+    /// helpers group fan-out) accepts no schema yet still actuates the house.
     /// The new principal is immediately covered by the monotone
     /// `setup.flow.step@1` Receive Deny (S1-21), exactly like a startup Adapter.
     pub fn start_adapter(&self, adapter: Arc<dyn Adapter>) -> Result<PrincipalId, DaemonError> {
-        if self.safety_profile == SafetyProfile::SideBySideReadonly
-            && !adapter.manifest().schemas_accepted.is_empty()
-        {
+        if self.safety_profile == SafetyProfile::SideBySideReadonly && adapter_writes(&adapter) {
             return Err(DaemonError::Startup(
                 "cannot start writable adapter under safety_profile = side_by_side_readonly"
                     .to_string(),
@@ -563,6 +610,70 @@ impl DaemonRuntime {
         if let Some(weather) = config.weather.as_ref().filter(|section| section.enabled) {
             start_weather_adapter(&supervisor, grants.as_ref(), weather, vault_store.as_ref())?;
             enabled_adapters.push("weather");
+        }
+
+        if let Some(section) = config.config.as_ref().filter(|section| section.enabled) {
+            start_config_adapter(
+                &supervisor,
+                grants.as_ref(),
+                section,
+                &config.daemon.data_dir,
+            )
+            .await?;
+            enabled_adapters.push("config");
+        }
+
+        if let Some(section) = config.backup.as_ref().filter(|section| section.enabled) {
+            start_backup_adapter(
+                &supervisor,
+                grants.as_ref(),
+                section,
+                &config.daemon.data_dir,
+            )
+            .await?;
+            enabled_adapters.push("backup");
+        }
+
+        if let Some(section) = config
+            .diagnostics
+            .as_ref()
+            .filter(|section| section.enabled)
+        {
+            start_diagnostics_adapter(&supervisor, grants.as_ref(), section).await?;
+            enabled_adapters.push("diagnostics");
+        }
+
+        if let Some(section) = config.helpers.as_ref().filter(|section| section.enabled) {
+            start_helpers_adapter(&supervisor, grants.as_ref(), section).await?;
+            enabled_adapters.push("helpers");
+        }
+
+        if let Some(section) = config.shelly.as_ref().filter(|section| section.enabled) {
+            start_shelly_adapters(&supervisor, grants.as_ref(), section, vault_store.as_ref())
+                .await?;
+            enabled_adapters.push("shelly");
+        }
+
+        if let Some(section) = config.media.as_ref().filter(|section| section.enabled) {
+            start_media_adapter(&supervisor, grants.as_ref(), section, vault_store.as_ref())
+                .await?;
+            enabled_adapters.push("media");
+        }
+
+        if let Some(section) = config.calendar.as_ref().filter(|section| section.enabled) {
+            start_calendar_adapter(&supervisor, grants.as_ref(), section, vault_store.as_ref())
+                .await?;
+            enabled_adapters.push("calendar");
+        }
+
+        if let Some(section) = config.camera.as_ref().filter(|section| section.enabled) {
+            start_camera_adapters(&supervisor, grants.as_ref(), section)?;
+            enabled_adapters.push("camera");
+        }
+
+        if let Some(section) = config.voice.as_ref().filter(|section| section.enabled) {
+            start_voice_adapters(&supervisor, grants.as_ref(), section).await?;
+            enabled_adapters.push("voice");
         }
 
         if let Some(federation) = config.federation.as_ref() {
@@ -1468,7 +1579,9 @@ fn start_aladdin_adapter(
         other => {
             return Err(adapter_failed(
                 "aladdin",
-                format!("unsupported aladdin.api_mode '{other}' (expected legacy_rest or genie_oauth2)"),
+                format!(
+                    "unsupported aladdin.api_mode '{other}' (expected legacy_rest or genie_oauth2)"
+                ),
             ));
         }
     };
@@ -1501,7 +1614,10 @@ fn start_weather_adapter(
         },
         "nws" => WeatherProvider::Nws {
             forecast_path: weather.forecast_path.clone().ok_or_else(|| {
-                adapter_failed("weather", "weather.forecast_path is required for provider = \"nws\"")
+                adapter_failed(
+                    "weather",
+                    "weather.forecast_path is required for provider = \"nws\"",
+                )
             })?,
         },
         other => {
@@ -1521,6 +1637,813 @@ fn start_weather_adapter(
     let broker = Arc::new(EgressBroker::new(store));
     let app = build_weather_adapter(cfg, broker).map_err(|err| adapter_failed("weather", err))?;
     start_guarded_root_adapter(supervisor, grants, Arc::new(app) as Arc<dyn Adapter>)?;
+    Ok(())
+}
+
+/// Builds the host-owned egress broker every network Adapter dials through.
+///
+/// Without a Vault the broker falls back to an in-memory store, so any
+/// `secret://` handle an Adapter declares resolves to nothing and the request
+/// fails closed with `auth_unavailable` instead of dialling unauthenticated.
+fn egress_broker(vault_store: Option<&Arc<VaultStore>>) -> Arc<EgressBroker> {
+    let store = vault_store
+        .cloned()
+        .unwrap_or_else(|| Arc::new(VaultStore::in_memory()));
+    Arc::new(EgressBroker::new(store))
+}
+
+/// Turns a validated `allowed_hosts` / `allowed_cidrs` pair into an [`EgressRule`].
+///
+/// [`crate::config::DaemonConfig::validate`] has already refused a document that
+/// sets both or neither, and has checked every CIDR is strictly local.
+fn egress_rule_from(allowed_hosts: &[String], allowed_cidrs: &[String]) -> EgressRule {
+    if !allowed_cidrs.is_empty() {
+        EgressRule::LocalOnly {
+            cidrs: allowed_cidrs.to_vec(),
+        }
+    } else if !allowed_hosts.is_empty() {
+        EgressRule::HostPattern {
+            hosts: allowed_hosts
+                .iter()
+                .map(|host| host.trim().to_string())
+                .collect(),
+        }
+    } else {
+        EgressRule::None
+    }
+}
+
+async fn start_config_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::ConfigAdapterSection,
+    data_dir: &FsPath,
+) -> Result<(), DaemonError> {
+    let root = section
+        .root
+        .clone()
+        .unwrap_or_else(|| data_dir.join("config"));
+    let adapter = Arc::new(
+        ConfigAdapter::new(ConfigAdapterConfig::new(root))
+            .map_err(|err| adapter_failed("config", err))?,
+    );
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&adapter) as Arc<dyn Adapter>)?;
+    wait_adapter_ready(supervisor, &principal, adapter.wait_ready(), "config").await?;
+    Ok(())
+}
+
+/// Resolves the configured archive passphrase for one opaque key id.
+///
+/// The passphrase arrives from an `${ENV_VAR}` placeholder, is held in a
+/// zeroizing buffer and never leaves this process: the backup Adapter only ever
+/// sees the key id on the bus.
+struct ConfiguredPassphrase {
+    key_id: String,
+    passphrase: Zeroizing<Vec<u8>>,
+}
+
+impl PassphraseSource for ConfiguredPassphrase {
+    fn passphrase(&self, key_id: &str) -> AdapterBackupResult<Zeroizing<Vec<u8>>> {
+        if key_id != self.key_id {
+            return Err(AdapterBackupError::UnknownKeyId(key_id.to_string()));
+        }
+        Ok(Zeroizing::new(self.passphrase.to_vec()))
+    }
+}
+
+async fn start_backup_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::BackupSection,
+    data_dir: &FsPath,
+) -> Result<(), DaemonError> {
+    let passphrase = section
+        .passphrase
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            adapter_failed(
+                "backup",
+                "backup.passphrase is required when the backup Adapter is enabled",
+            )
+        })?;
+    let store_root = section
+        .archive_dir
+        .clone()
+        .unwrap_or_else(|| data_dir.join("backups"));
+    let source = Arc::new(ConfiguredPassphrase {
+        key_id: section.key_id.trim().to_string(),
+        passphrase: Zeroizing::new(passphrase.as_bytes().to_vec()),
+    });
+    let config = BackupConfig::new(
+        data_dir.to_path_buf(),
+        store_root,
+        source,
+        vec![section.key_id.trim().to_string()],
+    )
+    .with_retention(section.retention_keep)
+    .with_include_recorder(section.include_recorder)
+    .with_restore_roots(section.restore_roots.clone())
+    .with_owned_prefix(
+        TotemPath::new(section.owned_prefix.trim()).map_err(|err| adapter_failed("backup", err))?,
+    );
+    let app = build_backup_app(config).map_err(|err| adapter_failed("backup", err))?;
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+    wait_adapter_ready(
+        supervisor,
+        &principal,
+        async { app.wait_ready().await.map_err(CoreError::from) },
+        "backup",
+    )
+    .await?;
+    Ok(())
+}
+
+async fn start_diagnostics_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::DiagnosticsSection,
+) -> Result<(), DaemonError> {
+    let policy = LivenessPolicy {
+        stale_after_ms: section.stale_after_ms,
+        offline_after_ms: section.offline_after_ms,
+        expected_interval_ms: section.expected_interval_ms,
+        max_tracked: section.max_tracked,
+    };
+    let config = DiagnosticsConfig::new(policy)
+        .with_evaluate_interval_ms(section.evaluate_interval_ms)
+        .with_system_health_every_ticks(section.system_health_every_ticks)
+        .with_max_bundle_bytes(section.max_bundle_bytes)
+        .with_offline_expiry_multiple(section.offline_expiry_multiple)
+        .with_owned_prefix(
+            TotemPath::new(section.owned_prefix.trim())
+                .map_err(|err| adapter_failed("diagnostics", err))?,
+        );
+    let app = build_diagnostics_app(config).map_err(|err| adapter_failed("diagnostics", err))?;
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+    wait_adapter_ready(
+        supervisor,
+        &principal,
+        async { app.wait_ready().await.map_err(CoreError::from) },
+        "diagnostics",
+    )
+    .await?;
+    Ok(())
+}
+
+fn helpers_schema(raw: &str, field: &str) -> Result<SchemaName, DaemonError> {
+    SchemaName::parse(raw.trim())
+        .map_err(|err| adapter_failed("helpers", format!("{field}: {err}")))
+}
+
+async fn start_helpers_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::HelpersSection,
+) -> Result<(), DaemonError> {
+    let mut config = HelpersConfig::new(section.owned_prefix.trim())
+        .with_adapter_name(section.adapter_name.trim())
+        .with_max_clock_skew_secs(section.max_clock_skew_secs);
+
+    for helper in &section.input_booleans {
+        config = config.with_input_boolean(InputBooleanConfig::new(
+            helper.path.trim(),
+            helper.name.trim(),
+            helper.initial,
+        ));
+    }
+    for helper in &section.input_numbers {
+        let mut entry = InputNumberConfig::new(
+            helper.path.trim(),
+            helper.name.trim(),
+            helper.min,
+            helper.max,
+            helper.step,
+            helper.initial,
+        );
+        if let Some(unit) = helper.unit.as_deref() {
+            entry = entry.with_unit(unit);
+        }
+        config = config.with_input_number(entry);
+    }
+    for helper in &section.input_selects {
+        let mut entry = InputSelectConfig::new(
+            helper.path.trim(),
+            helper.name.trim(),
+            helper.options.clone(),
+        );
+        if let Some(initial) = helper.initial.as_deref() {
+            entry = entry.with_initial(initial);
+        }
+        config = config.with_input_select(entry);
+    }
+    for helper in &section.counters {
+        config = config.with_counter(
+            CounterConfig::new(helper.path.trim(), helper.name.trim())
+                .with_initial(helper.initial)
+                .with_step(helper.step)
+                .with_bounds(helper.min, helper.max),
+        );
+    }
+    for helper in &section.timers {
+        config = config.with_timer(TimerConfig::new(
+            helper.path.trim(),
+            helper.name.trim(),
+            helper.duration_secs,
+        ));
+    }
+    for helper in &section.groups {
+        let kind = match helper.kind.trim() {
+            "light" => GroupKind::Light,
+            "switch" => GroupKind::Switch,
+            "binary_sensor" => GroupKind::BinarySensor,
+            other => {
+                return Err(adapter_failed(
+                    "helpers",
+                    format!("unsupported helpers group kind '{other}'"),
+                ));
+            }
+        };
+        let mut members = Vec::with_capacity(helper.members.len());
+        for member in &helper.members {
+            let state_schema = helpers_schema(&member.state_schema, "group member state_schema")?;
+            let mut entry = if member.commandable {
+                GroupMember::new(member.path.trim(), state_schema)
+            } else {
+                GroupMember::read_only(member.path.trim(), state_schema)
+            };
+            if let Some(level_schema) = member.level_schema.as_deref() {
+                entry = entry
+                    .with_level_schema(helpers_schema(level_schema, "group member level_schema")?);
+            }
+            members.push(entry);
+        }
+        config = config.with_group(GroupConfig::new(
+            helper.path.trim(),
+            helper.name.trim(),
+            kind,
+            members,
+        ));
+    }
+    for helper in &section.utility_meters {
+        let source = match helper.source.trim() {
+            "energy_kwh" => MeterSource::EnergyKwh,
+            "power_watts" => MeterSource::PowerWatts,
+            "energy" => MeterSource::Energy,
+            "power" => MeterSource::Power,
+            other => {
+                return Err(adapter_failed(
+                    "helpers",
+                    format!("unsupported utility meter source '{other}'"),
+                ));
+            }
+        };
+        let cycle = match helper.cycle.trim() {
+            "daily" => MeterCycle::Daily,
+            "weekly" => MeterCycle::Weekly,
+            "monthly" => MeterCycle::Monthly,
+            other => {
+                return Err(adapter_failed(
+                    "helpers",
+                    format!("unsupported utility meter cycle '{other}'"),
+                ));
+            }
+        };
+        config = config.with_utility_meter(UtilityMeterConfig::new(
+            helper.path.trim(),
+            helper.name.trim(),
+            helper.source_path.trim(),
+            source,
+            cycle,
+        ));
+    }
+    for helper in &section.aggregates {
+        let mut sources = Vec::with_capacity(helper.sources.len());
+        for source in &helper.sources {
+            sources.push(AggregateSource::new(
+                source.path.trim(),
+                helpers_schema(&source.schema, "aggregate source schema")?,
+                source.field.trim(),
+            ));
+        }
+        let mut entry = AggregateSensorConfig::new(helper.path.trim(), helper.name.trim(), sources);
+        if let Some(unit) = helper.unit.as_deref() {
+            entry = entry.with_unit(unit);
+        }
+        config = config.with_aggregate_sensor(entry);
+    }
+
+    let app = build_helpers_adapter(config).map_err(|err| adapter_failed("helpers", err))?;
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+    wait_adapter_ready(
+        supervisor,
+        &principal,
+        async { app.wait_ready().await.map_err(CoreError::from) },
+        "helpers",
+    )
+    .await?;
+    Ok(())
+}
+
+async fn start_shelly_adapters(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::ShellySection,
+    vault_store: Option<&Arc<VaultStore>>,
+) -> Result<(), DaemonError> {
+    let broker = egress_broker(vault_store);
+    for device in &section.devices {
+        let family = match device.family.trim() {
+            "switch" => ShellyFamily::Switch,
+            "light" => ShellyFamily::Light,
+            "cover" => ShellyFamily::Cover,
+            other => {
+                return Err(adapter_failed(
+                    "shelly",
+                    format!("unsupported shelly family '{other}'"),
+                ));
+            }
+        };
+        let mut config = ShellyConfig::new(
+            family,
+            device.device_base_url.trim(),
+            EgressRule::LocalOnly {
+                cidrs: device.allowed_cidrs.clone(),
+            },
+        )
+        .map_err(|err| adapter_failed("shelly", err))?
+        .with_name(device.name.trim())
+        .with_owned_prefix(device.owned_prefix.trim())
+        .with_clock_glob(device.clock_glob.trim())
+        .with_request_timeout(Duration::from_secs(device.request_timeout_secs.max(1)));
+        if !device.initial_channels.is_empty() {
+            config = config
+                .with_initial_channels(device.initial_channels.iter().copied())
+                .map_err(|err| adapter_failed("shelly", err))?;
+        }
+        if let Some(handle) = device
+            .secret_handle
+            .as_deref()
+            .map(str::trim)
+            .filter(|handle| !handle.is_empty())
+        {
+            config = config
+                .with_authorization_secret(handle)
+                .map_err(|err| adapter_failed("shelly", err))?;
+        }
+        let interpreter = build_shelly_adapter_with_broker(config, Arc::clone(&broker))
+            .map_err(|err| adapter_failed("shelly", err))?;
+        let adapter = Arc::new(interpreter);
+        let principal = start_guarded_root_adapter(
+            supervisor,
+            grants,
+            Arc::clone(&adapter) as Arc<dyn Adapter>,
+        )?;
+        wait_adapter_ready(
+            supervisor,
+            &principal,
+            async {
+                adapter
+                    .wait_ready()
+                    .await
+                    .map_err(|err| CoreError::Adapter(err.to_string()))
+            },
+            "shelly",
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn start_media_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::MediaSection,
+    vault_store: Option<&Arc<VaultStore>>,
+) -> Result<(), DaemonError> {
+    let broker = egress_broker(vault_store);
+    let mut transport = HttpJsonMediaTransport::new(section.base_url.trim(), broker)
+        .map_err(|err| adapter_failed("media", err))?;
+    if let Some(handle) = section
+        .secret_handle
+        .as_deref()
+        .map(str::trim)
+        .filter(|handle| !handle.is_empty())
+    {
+        transport = transport
+            .with_auth(HttpMediaAuth::Bearer {
+                secret_handle: handle.to_string(),
+            })
+            .map_err(|err| adapter_failed("media", err))?;
+    }
+    let period = Duration::from_secs(section.snapshot_period_secs.max(1));
+    let mut media_config = MediaConfig::new()
+        .with_name(section.name.trim())
+        .with_owned_prefix(section.owned_prefix.trim())
+        .with_snapshot_period(period);
+    if !section.initial_players.is_empty() {
+        media_config = media_config
+            .with_initial_players(section.initial_players.iter().map(|player| player.trim()))
+            .map_err(|err| adapter_failed("media", err))?;
+    }
+    let bindings = media_config
+        .into_stream_bindings()
+        .map_err(|err| adapter_failed("media", err))?;
+    let mut egress = MediaEgress::new(egress_rule_from(
+        &section.allowed_hosts,
+        &section.allowed_cidrs,
+    ));
+    if let Some(handle) = section
+        .secret_handle
+        .as_deref()
+        .map(str::trim)
+        .filter(|handle| !handle.is_empty())
+    {
+        egress = egress.with_secret_handle(handle);
+    }
+    let adapter = Arc::new(
+        build_media_http_adapter(transport, bindings, egress, period)
+            .map_err(|err| adapter_failed("media", err))?,
+    );
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&adapter) as Arc<dyn Adapter>)?;
+    wait_adapter_ready(
+        supervisor,
+        &principal,
+        async {
+            adapter
+                .wait_ready()
+                .await
+                .map_err(|err| CoreError::Adapter(err.to_string()))
+        },
+        "media",
+    )
+    .await?;
+    Ok(())
+}
+
+async fn start_calendar_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::CalendarSection,
+    vault_store: Option<&Arc<VaultStore>>,
+) -> Result<(), DaemonError> {
+    let broker = egress_broker(vault_store);
+    let mut config = CalendarConfig::new(
+        section.api_base_url.trim(),
+        egress_rule_from(&section.allowed_hosts, &section.allowed_cidrs),
+    )
+    .map_err(|err| adapter_failed("calendar", err))?
+    .with_feed_path(section.feed_path.trim())
+    .map_err(|err| adapter_failed("calendar", err))?
+    .with_name(section.name.trim())
+    .with_owned_prefix(section.owned_prefix.trim())
+    .with_clock_glob(section.clock_glob.trim())
+    .with_request_timeout(Duration::from_secs(section.request_timeout_secs.max(1)));
+    if let Some(handle) = section
+        .secret_handle
+        .as_deref()
+        .map(str::trim)
+        .filter(|handle| !handle.is_empty())
+    {
+        config = config
+            .with_secret_handle(handle)
+            .map_err(|err| adapter_failed("calendar", err))?;
+    }
+    let adapter = Arc::new(
+        build_calendar_adapter(config, broker).map_err(|err| adapter_failed("calendar", err))?,
+    );
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&adapter) as Arc<dyn Adapter>)?;
+    wait_adapter_ready(
+        supervisor,
+        &principal,
+        async {
+            adapter
+                .wait_ready()
+                .await
+                .map_err(|err| CoreError::Adapter(err.to_string()))
+        },
+        "calendar",
+    )
+    .await?;
+    Ok(())
+}
+
+fn parse_url(raw: &str, adapter: &'static str, field: &str) -> Result<Url, DaemonError> {
+    Url::parse(raw.trim())
+        .map_err(|err| adapter_failed(adapter, format!("{field} is not a valid URL: {err}")))
+}
+
+/// Starts the camera Adapter.
+///
+/// The camera crate builds every instance as the fixed principal
+/// `/adapters/totem-adapter-camera`, so configuration validation refuses more
+/// than one declared camera rather than letting the second start abort the boot.
+///
+/// Readiness is deliberately not awaited: a camera's startup probe dials the
+/// device, and one unreachable camera must never keep the whole node from
+/// booting. A camera that cannot be probed ends up as a `Failed` Adapter the
+/// supervisor reports; only a camera that probed successfully and then stops
+/// answering emits `availability@1 { status: "down" }`. Cameras are not critical
+/// Adapters, so a failure never takes the node down.
+fn start_camera_adapters(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::CameraSection,
+) -> Result<(), DaemonError> {
+    for camera in &section.cameras {
+        let proxy_base = parse_url(&camera.proxy_base, "camera", "camera.proxy_base")?;
+        let device_url = parse_url(
+            &camera.device_service_url,
+            "camera",
+            "camera.device_service_url",
+        )?;
+        let mut config =
+            CameraAdapterConfig::new(camera.path.trim(), camera.source_id.trim(), proxy_base)
+                .map_err(|err| adapter_failed("camera", err))?
+                .with_poll_interval(Duration::from_millis(camera.poll_interval_ms))
+                .map_err(|err| adapter_failed("camera", err))?
+                .with_startup_timeout(Duration::from_secs(camera.startup_timeout_secs))
+                .map_err(|err| adapter_failed("camera", err))?
+                .with_offer_ttl(camera.offer_ttl_secs)
+                .map_err(|err| adapter_failed("camera", err))?
+                .with_max_offers(camera.max_offers)
+                .map_err(|err| adapter_failed("camera", err))?
+                .with_max_offers_per_principal(camera.max_offers_per_principal)
+                .map_err(|err| adapter_failed("camera", err))?
+                .with_egress_cidrs(camera.allowed_cidrs.clone())
+                .map_err(|err| adapter_failed("camera", err))?
+                .with_ephemeral_analytics(camera.ephemeral_analytics);
+        if let Some(handle) = camera
+            .secret_handle
+            .as_deref()
+            .map(str::trim)
+            .filter(|handle| !handle.is_empty())
+        {
+            config = config
+                .with_camera_secret_handle(handle)
+                .map_err(|err| adapter_failed("camera", err))?;
+        }
+
+        let mut onvif =
+            OnvifConfig::new(device_url).map_err(|err| adapter_failed("camera", err))?;
+        if let (Some(username), Some(password)) = (
+            camera.username.as_deref(),
+            camera
+                .password
+                .as_deref()
+                .filter(|value| !value.trim().is_empty()),
+        ) {
+            onvif = onvif
+                .with_credentials(username, password)
+                .map_err(|err| adapter_failed("camera", err))?;
+        }
+        if let Some(token) = camera.profile_token.as_deref() {
+            onvif = onvif
+                .with_profile_token(token)
+                .map_err(|err| adapter_failed("camera", err))?;
+        }
+        if let Some(bridge) = camera.stream_bridge_url.as_deref() {
+            onvif = onvif
+                .with_stream_bridge(parse_url(bridge, "camera", "camera.stream_bridge_url")?)
+                .map_err(|err| adapter_failed("camera", err))?;
+        }
+        onvif = onvif.with_rtsp_probe(camera.rtsp_probe);
+
+        let backend: Arc<dyn CameraBackend> = Arc::new(
+            OnvifBackend::from_adapter_config(&config, onvif)
+                .map_err(|err| adapter_failed("camera", err))?,
+        );
+        let app = CameraAdapter::new(config, backend)
+            .map_err(|err| adapter_failed("camera", err))?
+            .build()
+            .map_err(|err| adapter_failed("camera", err))?;
+        start_guarded_root_adapter(supervisor, grants, Arc::new(app) as Arc<dyn Adapter>)?;
+    }
+    Ok(())
+}
+
+async fn start_voice_adapters(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::VoiceSection,
+) -> Result<(), DaemonError> {
+    let satellite = section.satellites.first().ok_or_else(|| {
+        adapter_failed(
+            "voice",
+            "voice.satellites must declare exactly one satellite",
+        )
+    })?;
+    let stt_section = section
+        .stt
+        .as_ref()
+        .ok_or_else(|| adapter_failed("voice", "voice.stt must be configured"))?;
+    let intent_section = section
+        .intent
+        .as_ref()
+        .ok_or_else(|| adapter_failed("voice", "voice.intent must be configured"))?;
+    let tts_section = section
+        .tts
+        .as_ref()
+        .ok_or_else(|| adapter_failed("voice", "voice.tts must be configured"))?;
+
+    // Stage 1: the satellite. No microphone capture source ships in the daemon
+    // yet, so the pipeline starts with the crate's scripted source, which never
+    // produces a wake until a real `WakeSource` implementation is supplied.
+    let source: Arc<dyn WakeSource> = Arc::new(ScriptedWakeSource::new());
+    let satellite_config = VoiceSatelliteConfig::new(
+        satellite.path.trim(),
+        satellite.room.trim(),
+        satellite.wake_word.trim(),
+    )
+    .map_err(|err| adapter_failed("voice", err))?
+    .with_clip_ttl(Duration::from_secs(satellite.clip_ttl_secs))
+    .map_err(|err| adapter_failed("voice", err))?
+    .with_clip_limits(satellite.max_clips, satellite.max_clip_bytes)
+    .map_err(|err| adapter_failed("voice", err))?
+    .with_min_wake_interval(Duration::from_millis(satellite.min_wake_interval_ms))
+    .map_err(|err| adapter_failed("voice", err))?;
+    let satellite_adapter = VoiceSatellite::new(satellite_config, source)
+        .map_err(|err| adapter_failed("voice", err))?;
+    let clips = satellite_adapter.clips();
+    let satellite_app = satellite_adapter
+        .build()
+        .map_err(|err| adapter_failed("voice", err))?;
+    let satellite_app = Arc::new(satellite_app);
+    let principal = start_guarded_root_adapter(
+        supervisor,
+        grants,
+        Arc::clone(&satellite_app) as Arc<dyn Adapter>,
+    )?;
+    wait_adapter_ready(
+        supervisor,
+        &principal,
+        async { satellite_app.wait_ready().await.map_err(CoreError::from) },
+        "voice",
+    )
+    .await?;
+
+    // Stage 2: speech-to-text over the satellite's in-process clip store.
+    let stt_rule = egress_rule_from(&stt_section.allowed_hosts, &stt_section.allowed_cidrs);
+    let stt_config = SttConfig::new(
+        stt_section.owned_prefix.trim(),
+        stt_section.subscribe_glob.trim(),
+    )
+    .map_err(|err| adapter_failed("voice", err))?
+    .with_retained_transcripts(stt_section.retain_transcripts)
+    .with_timeout(Duration::from_secs(stt_section.timeout_secs))
+    .map_err(|err| adapter_failed("voice", err))?
+    .with_egress(stt_rule.clone());
+    let mut stt_backend = WhisperHttpBackend::new(
+        parse_url(&stt_section.endpoint, "voice", "voice.stt.endpoint")?,
+        EgressPolicy::from_rule(stt_rule),
+    )
+    .map_err(|err| adapter_failed("voice", err))?;
+    if let Some(model) = stt_section.model.as_deref() {
+        stt_backend = stt_backend.with_model(model);
+    }
+    if let Some(language) = stt_section.language.as_deref() {
+        stt_backend = stt_backend.with_language(language);
+    }
+    let stt_backend: Arc<dyn SttBackend> = Arc::new(stt_backend);
+    let stt_app = Arc::new(
+        SttAdapter::new(stt_config, stt_backend, Arc::clone(&clips))
+            .map_err(|err| adapter_failed("voice", err))?
+            .build()
+            .map_err(|err| adapter_failed("voice", err))?,
+    );
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&stt_app) as Arc<dyn Adapter>)?;
+    wait_adapter_ready(
+        supervisor,
+        &principal,
+        async { stt_app.wait_ready().await.map_err(CoreError::from) },
+        "voice",
+    )
+    .await?;
+
+    // Stage 3: the offline intent matcher. This is the write-capable stage: it
+    // submits Requests to the configured targets.
+    let mut targets = Vec::with_capacity(intent_section.targets.len());
+    for target in &intent_section.targets {
+        let kind = match target.kind.trim() {
+            "switch" => TargetKind::Switch,
+            "brightness" => TargetKind::Brightness,
+            "cover" => TargetKind::Cover,
+            "lock" => TargetKind::Lock,
+            "state" => TargetKind::State,
+            other => {
+                return Err(adapter_failed(
+                    "voice",
+                    format!("unsupported voice intent target kind '{other}'"),
+                ));
+            }
+        };
+        let safety = match target.safety.trim() {
+            "standard" => SafetyClass::Standard,
+            "critical" => SafetyClass::Critical,
+            other => {
+                return Err(adapter_failed(
+                    "voice",
+                    format!("unsupported voice intent target safety '{other}'"),
+                ));
+            }
+        };
+        targets.push(
+            IntentTarget::new(
+                target.path.trim(),
+                kind,
+                target
+                    .aliases
+                    .iter()
+                    .map(|alias| alias.trim().to_string())
+                    .collect(),
+                SchemaName::parse(target.request_schema.trim())
+                    .map_err(|err| adapter_failed("voice", err))?,
+                safety,
+            )
+            .map_err(|err| adapter_failed("voice", err))?,
+        );
+    }
+    let critical_policy = match intent_section.critical_policy.trim() {
+        "ask" => CriticalVoicePolicy::Ask,
+        _ => CriticalVoicePolicy::Refuse,
+    };
+    let intent_config = IntentConfig::new(
+        intent_section.owned_prefix.trim(),
+        intent_section.subscribe_glob.trim(),
+        intent_section.emit_glob.trim(),
+        targets,
+    )
+    .map_err(|err| adapter_failed("voice", err))?
+    .with_critical_policy(critical_policy)
+    .with_request_deadline(intent_section.request_deadline_ms)
+    .map_err(|err| adapter_failed("voice", err))?
+    .with_unverified_queries(intent_section.allow_unverified_queries);
+    let intent_app = Arc::new(
+        IntentAdapter::new(intent_config)
+            .map_err(|err| adapter_failed("voice", err))?
+            .build()
+            .map_err(|err| adapter_failed("voice", err))?,
+    );
+    let principal = start_guarded_root_adapter(
+        supervisor,
+        grants,
+        Arc::clone(&intent_app) as Arc<dyn Adapter>,
+    )?;
+    wait_adapter_ready(
+        supervisor,
+        &principal,
+        async { intent_app.wait_ready().await.map_err(CoreError::from) },
+        "voice",
+    )
+    .await?;
+
+    // Stage 4: text-to-speech, writing audio back into the same clip store.
+    let tts_rule = egress_rule_from(&tts_section.allowed_hosts, &tts_section.allowed_cidrs);
+    let mut tts_config = TtsConfig::new(
+        tts_section.owned_prefix.trim(),
+        tts_section.subscribe_glob.trim(),
+        tts_section.emit_glob.trim(),
+    )
+    .map_err(|err| adapter_failed("voice", err))?
+    .with_timeout(Duration::from_secs(tts_section.timeout_secs))
+    .map_err(|err| adapter_failed("voice", err))?
+    .with_clip_limits(tts_section.max_clips, tts_section.max_clip_bytes)
+    .map_err(|err| adapter_failed("voice", err))?
+    .with_egress(tts_rule.clone());
+    if let Some(voice) = tts_section.voice.as_deref() {
+        tts_config = tts_config
+            .with_voice(voice)
+            .map_err(|err| adapter_failed("voice", err))?;
+    }
+    let tts_backend: Arc<dyn TtsBackend> = Arc::new(
+        PiperHttpBackend::new(
+            parse_url(&tts_section.endpoint, "voice", "voice.tts.endpoint")?,
+            EgressPolicy::from_rule(tts_rule),
+        )
+        .map_err(|err| adapter_failed("voice", err))?,
+    );
+    let tts_app = Arc::new(
+        TtsAdapter::new(tts_config, tts_backend, Arc::clone(&clips))
+            .map_err(|err| adapter_failed("voice", err))?
+            .build()
+            .map_err(|err| adapter_failed("voice", err))?,
+    );
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&tts_app) as Arc<dyn Adapter>)?;
+    wait_adapter_ready(
+        supervisor,
+        &principal,
+        async { tts_app.wait_ready().await.map_err(CoreError::from) },
+        "voice",
+    )
+    .await?;
     Ok(())
 }
 
