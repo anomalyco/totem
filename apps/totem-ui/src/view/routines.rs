@@ -77,22 +77,14 @@ fn routines_body(s: &State, body: El) -> El {
     pane.child(body)
 }
 
-/// Trailing header cluster: sub-view tabs, refresh, and the Routines-only count + new button.
+/// Trailing header cluster: optional tab-local action on the left, with Refresh and the
+/// `Routines | Scenes | Dry-run` segmented tabs permanently anchored on the right edge so
+/// switching sub-views never shifts the tab control under the pointer.
 fn header_controls(s: &State, k: &Kit, dark: bool) -> El {
     let mut controls = row()
         .key("routines-hdr-controls")
         .center_y()
-        .gap(8.0)
-        .child(routines_tabs(s, k))
-        .child(
-            IconButton::new(&icons::REFRESH)
-                .label("Refresh routines")
-                .variant(IconButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::RefreshRoutines, tx))
-                .build(k)
-                .key("routines-refresh-btn"),
-        );
+        .gap(8.0);
 
     if s.routines_tab == RoutinesTab::Routines {
         controls = controls.child(pill_action_button_compact(
@@ -108,6 +100,16 @@ fn header_controls(s: &State, k: &Kit, dark: bool) -> El {
     }
 
     controls
+        .child(
+            IconButton::new(&icons::REFRESH)
+                .label("Refresh routines")
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::RefreshRoutines, tx))
+                .build(k)
+                .key("routines-refresh-btn"),
+        )
+        .child(routines_tabs(s, k))
 }
 
 /// Quiet segmented control switching between Routines, Scenes and Dry-run.
