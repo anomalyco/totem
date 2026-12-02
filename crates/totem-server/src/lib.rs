@@ -5,11 +5,12 @@ use std::convert::Infallible;
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -189,10 +190,16 @@ impl RootBearerAuth {
     }
 }
 
+/// Per-router shared state.
+///
+/// `axum`'s `State` extractor clones this value on *every* request. Both fields are
+/// therefore held behind `Arc` so that clone is two refcount bumps instead of a deep
+/// copy of `AdapterManifest` (several `String`s and `Vec`s) plus the root bearer
+/// capability token.
 #[derive(Clone)]
 struct AppState {
-    ctx: AdapterContext,
-    root_auth: Option<RootBearerAuth>,
+    ctx: Arc<AdapterContext>,
+    root_auth: Option<Arc<RootBearerAuth>>,
 }
 
 /// Builds the Axum HTTP + SSE router strictly over a public `AdapterContext`.
@@ -201,7 +208,10 @@ pub fn build_router(ctx: AdapterContext) -> Router {
 }
 
 fn build_router_inner(ctx: AdapterContext, root_auth: Option<RootBearerAuth>) -> Router {
-    let state = AppState { ctx, root_auth };
+    let state = AppState {
+        ctx: Arc::new(ctx),
+        root_auth: root_auth.map(Arc::new),
+    };
     Router::new()
         .route("/v1/health", get(handle_health))
         .route("/v1/openapi.json", get(handle_openapi))
@@ -432,8 +442,31 @@ async fn handle_health(State(state): State<AppState>) -> Json<HealthResponse> {
     })
 }
 
-async fn handle_openapi() -> Json<serde_json::Value> {
-    Json(openapi_spec())
+/// Serialized OpenAPI 3.1 document, built once on first use.
+///
+/// The document is immutable for the lifetime of the process, so it is serialized a
+/// single time and served as a refcounted [`Bytes`] buffer: subsequent requests clone
+/// only the refcount instead of regenerating the whole `utoipa` document, converting it
+/// to `serde_json::Value` and re-serializing it.
+static OPENAPI_JSON_BODY: OnceLock<Bytes> = OnceLock::new();
+
+/// Serves the cached OpenAPI document as `application/json`.
+///
+/// The body is byte-identical to what `Json(openapi_spec())` produced: `axum`'s `Json`
+/// response serializes with `serde_json::to_writer`, which emits exactly the same bytes
+/// as `serde_json::to_vec`.
+async fn handle_openapi() -> Response {
+    let body = OPENAPI_JSON_BODY.get_or_init(|| {
+        let json = serde_json::to_vec(&openapi_spec())
+            .expect("OpenAPI spec serialization cannot fail");
+        Bytes::from(json)
+    });
+    let mut response = Body::from(body.clone()).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
 }
 
 async fn handle_stream_events(
@@ -495,8 +528,11 @@ async fn handle_stream_events(
         principal,
         grant_epoch: initial_epoch,
     };
-    if let Ok(json) = serde_json::to_string(&connected) {
-        let _ = tx.try_send(Ok(SseEvent::default().event("control").data(json)));
+    if let Ok(sse_ev) = SseEvent::default()
+        .event("control")
+        .json_data(&connected)
+    {
+        let _ = tx.try_send(Ok(sse_ev));
     }
 
     // Only an actual revocation of THIS principal's grants may terminate an established stream.
@@ -507,51 +543,53 @@ async fn handle_stream_events(
     let revocation_reason = "grant epoch invalidated";
 
     tokio::spawn(async move {
-        let sub = Arc::new(sub);
         let mut last_reported_dropped = 0u64;
         loop {
-            if *epoch_rx.borrow() != initial_epoch || session.verify_not_revoked().is_err() {
+            // Hot-path revocation check: a plain comparison against the per-principal epoch
+            // watch. `verify_not_revoked()` is exactly `verify_signature` + `verify_epoch`,
+            // and `verify_epoch` compares the token's epoch against the very same watch
+            // channel this receiver reads, so an unchanged epoch implies an unchanged verdict
+            // (the HMAC key is fixed for the bus and the token was already signature-checked
+            // by `open_session`). The expensive HMAC + signing-payload serialization is
+            // therefore only paid on the cold path below, never per delivered event.
+            if *epoch_rx.borrow() != initial_epoch {
                 let revoked = StreamControl::Revoked {
                     reason: revocation_reason.to_string(),
                 };
-                if let Ok(json) = serde_json::to_string(&revoked) {
-                    let _ = tx
-                        .send(Ok(SseEvent::default().event("control").data(json)))
-                        .await;
+                if let Ok(sse_ev) = SseEvent::default().event("control").json_data(&revoked) {
+                    let _ = tx.send(Ok(sse_ev)).await;
                 }
                 break;
             }
 
             tokio::select! {
-                // H5: Drop the route immediately when the SSE client disconnects.
-                _ = tx.closed() => {
-                    break;
-                }
+                // Poll revocation first so a revoked stream never emits another event.
+                biased;
                 changed = epoch_rx.changed() => {
                     if changed.is_err() || *epoch_rx.borrow() != initial_epoch {
                         let revoked = StreamControl::Revoked {
                             reason: revocation_reason.to_string(),
                         };
-                        if let Ok(json) = serde_json::to_string(&revoked) {
-                            let _ = tx
-                                .send(Ok(SseEvent::default().event("control").data(json)))
-                                .await;
+                        if let Ok(sse_ev) = SseEvent::default().event("control").json_data(&revoked) {
+                            let _ = tx.send(Ok(sse_ev)).await;
                         }
                         break;
                     }
+                }
+                // H5: Drop the route immediately when the SSE client disconnects.
+                _ = tx.closed() => {
+                    break;
                 }
                 maybe_delivery = sub.recv() => {
                     let Some(delivery) = maybe_delivery else {
                         break;
                     };
-                    if *epoch_rx.borrow() != initial_epoch || session.verify_not_revoked().is_err() {
+                    if *epoch_rx.borrow() != initial_epoch {
                         let revoked = StreamControl::Revoked {
                             reason: revocation_reason.to_string(),
                         };
-                        if let Ok(json) = serde_json::to_string(&revoked) {
-                            let _ = tx
-                                .send(Ok(SseEvent::default().event("control").data(json)))
-                                .await;
+                        if let Ok(sse_ev) = SseEvent::default().event("control").json_data(&revoked) {
+                            let _ = tx.send(Ok(sse_ev)).await;
                         }
                         break;
                     }
@@ -561,12 +599,8 @@ async fn handle_stream_events(
                             dropped: current_dropped - last_reported_dropped,
                         };
                         last_reported_dropped = current_dropped;
-                        if let Ok(json) = serde_json::to_string(&lagged) {
-                            if tx
-                                .send(Ok(SseEvent::default().event("control").data(json)))
-                                .await
-                                .is_err()
-                            {
+                        if let Ok(sse_ev) = SseEvent::default().event("control").json_data(&lagged) {
+                            if tx.send(Ok(sse_ev)).await.is_err() {
                                 break;
                             }
                         }
@@ -575,11 +609,18 @@ async fn handle_stream_events(
                         id: delivery.event.id,
                         event: delivery.event,
                     };
-                    if let Ok(json) = serde_json::to_string(&frame) {
-                        let sse_ev = SseEvent::default()
-                            .id(frame.id.to_string())
-                            .event("totem")
-                            .data(json);
+                    // Format the UUID into a stack buffer (no per-event `String`) and stream
+                    // the frame JSON straight into the SSE event buffer, so no intermediate
+                    // serialization buffer is allocated or copied per event. Field order
+                    // (`id`, `event`, `data`) is preserved, keeping the emitted frame
+                    // byte-identical.
+                    let mut id_buf = Uuid::encode_buffer();
+                    let id_str: &str = frame.id.0.as_hyphenated().encode_lower(&mut id_buf);
+                    if let Ok(sse_ev) = SseEvent::default()
+                        .id(id_str)
+                        .event("totem")
+                        .json_data(&frame)
+                    {
                         if tx.send(Ok(sse_ev)).await.is_err() {
                             break;
                         }

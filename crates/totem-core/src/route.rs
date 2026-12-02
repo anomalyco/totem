@@ -213,8 +213,12 @@ pub(crate) enum PushOutcome {
 
 #[derive(Debug)]
 struct QueueState {
-    items: VecDeque<Event>,
-    unacked: HashMap<EventId, Event>,
+    /// Queued deliveries. Events are shared behind `Arc` so a fan-out to N routes costs
+    /// N reference-count bumps instead of N deep clones of the payload, causality and
+    /// schema strings; the single owned copy is materialized at the public
+    /// `Subscription::recv` / `try_recv` boundary.
+    items: VecDeque<Arc<Event>>,
+    unacked: HashMap<EventId, Arc<Event>>,
     /// Emitter-scoped idempotency keys recorded ONLY after successful enqueue (H4).
     seen_order: VecDeque<(PrincipalId, String)>,
     seen_set: HashSet<(PrincipalId, String)>,
@@ -281,7 +285,7 @@ impl RouteQueue {
     /// Non-blocking enqueue called by `EventBus`. Never stalls the bus.
     ///
     /// Delegates to [`Self::try_enqueue`].
-    pub(crate) fn push(&self, event: Event) -> PushOutcome {
+    pub(crate) fn push(&self, event: Arc<Event>) -> PushOutcome {
         self.try_enqueue(event)
     }
 
@@ -293,7 +297,7 @@ impl RouteQueue {
     /// 3. Records the emitter-scoped idempotency key ONLY after successful enqueue.
     /// 4. Returns `PushOutcome::QueueFull` and marks this route lagged under backpressure
     ///    without affecting other routes or emitters (N1).
-    pub(crate) fn try_enqueue(&self, event: Event) -> PushOutcome {
+    pub(crate) fn try_enqueue(&self, event: Arc<Event>) -> PushOutcome {
         let mut guard = self.state.write();
         let (outcome, notify) = self.enqueue_locked(&mut guard, event);
         drop(guard);
@@ -309,7 +313,7 @@ impl RouteQueue {
     /// `EventId` that was already enqueued into this queue is deduplicated. The duplicate check
     /// and the enqueue happen under a SINGLE write guard, so a retained replay can never
     /// interleave with a concurrent live push of the same event and deliver it twice.
-    fn enqueue_locked(&self, guard: &mut QueueState, event: Event) -> (PushOutcome, bool) {
+    fn enqueue_locked(&self, guard: &mut QueueState, event: Arc<Event>) -> (PushOutcome, bool) {
         if guard.closed {
             return (PushOutcome::Closed, false);
         }
@@ -370,7 +374,7 @@ impl RouteQueue {
     ///
     /// The duplicate check and the enqueue run under one write guard (see [`Self::enqueue_locked`]),
     /// so there is no check-then-act window between a retained replay and a concurrent live push.
-    pub(crate) fn push_retained(&self, event: Event) -> PushOutcome {
+    pub(crate) fn push_retained(&self, event: Arc<Event>) -> PushOutcome {
         self.try_enqueue(event)
     }
 
@@ -388,26 +392,39 @@ impl RouteQueue {
     pub(crate) async fn pop(self: &Arc<Self>) -> Option<Delivery> {
         loop {
             let notified = self.notify.notified();
-            {
+            let taken = {
                 let mut guard = self.state.write();
-                if let Some(event) = guard.items.pop_front() {
-                    let ack = match self.delivery {
-                        DeliveryClass::Latest { .. } => None,
-                        DeliveryClass::Reliable { .. } => {
-                            let event_id = event.id;
-                            guard.unacked.insert(event_id, event.clone());
-                            Some(AckHandle {
-                                event_id,
-                                queue: Arc::clone(self),
-                                resolved: false,
-                            })
+                let shared = guard.items.pop_front();
+                let ack = match (&shared, self.delivery) {
+                    (Some(shared), DeliveryClass::Reliable { .. }) => {
+                        let event_id = shared.id;
+                        guard.unacked.insert(event_id, Arc::clone(shared));
+                        Some(AckHandle {
+                            event_id,
+                            queue: Arc::clone(self),
+                            resolved: false,
+                        })
+                    }
+                    _ => None,
+                };
+                match shared {
+                    Some(shared) => Some((shared, ack)),
+                    None => {
+                        if guard.closed {
+                            return None;
                         }
-                    };
-                    return Some(Delivery { event, ack });
+                        None
+                    }
                 }
-                if guard.closed {
-                    return None;
-                }
+            };
+            if let Some((shared, ack)) = taken {
+                // The public `Delivery` owns its event, so the single owned copy is
+                // materialized here — once per delivery, never once per enqueue, and never
+                // while the queue guard is held.
+                return Some(Delivery {
+                    event: (*shared).clone(),
+                    ack,
+                });
             }
             notified.await;
         }
@@ -415,21 +432,28 @@ impl RouteQueue {
 
     /// Non-blocking poll for testing or draining queued deliveries immediately.
     pub(crate) fn try_pop(self: &Arc<Self>) -> Option<Delivery> {
-        let mut guard = self.state.write();
-        let event = guard.items.pop_front()?;
-        let ack = match self.delivery {
-            DeliveryClass::Latest { .. } => None,
-            DeliveryClass::Reliable { .. } => {
-                let event_id = event.id;
-                guard.unacked.insert(event_id, event.clone());
-                Some(AckHandle {
-                    event_id,
-                    queue: Arc::clone(self),
-                    resolved: false,
-                })
-            }
+        let taken = {
+            let mut guard = self.state.write();
+            let shared = guard.items.pop_front()?;
+            let ack = match self.delivery {
+                DeliveryClass::Latest { .. } => None,
+                DeliveryClass::Reliable { .. } => {
+                    let event_id = shared.id;
+                    guard.unacked.insert(event_id, Arc::clone(&shared));
+                    Some(AckHandle {
+                        event_id,
+                        queue: Arc::clone(self),
+                        resolved: false,
+                    })
+                }
+            };
+            (shared, ack)
         };
-        Some(Delivery { event, ack })
+        let (shared, ack) = taken;
+        Some(Delivery {
+            event: (*shared).clone(),
+            ack,
+        })
     }
 
     pub(crate) fn ack(&self, event_id: EventId) {
@@ -448,7 +472,7 @@ impl RouteQueue {
     /// Re-queues all currently unacknowledged deliveries (at-least-once recovery).
     pub(crate) fn redeliver_unacked(&self) -> usize {
         let mut guard = self.state.write();
-        let drained: Vec<Event> = guard.unacked.drain().map(|(_, ev)| ev).collect();
+        let drained: Vec<Arc<Event>> = guard.unacked.drain().map(|(_, ev)| ev).collect();
         let count = drained.len();
         for ev in drained.into_iter().rev() {
             guard.items.push_front(ev);
@@ -495,7 +519,7 @@ mod tests {
     use crate::path::{Path, ThingId};
     use crate::schema::SchemaName;
 
-    fn sample_event(emitter: &PrincipalId, n: usize, key: Option<&str>) -> Event {
+    fn sample_event(emitter: &PrincipalId, n: usize, key: Option<&str>) -> Arc<Event> {
         let mut ev = Event::fact(
             ThingId::mint(),
             Path::new("/zone/item").unwrap(),
@@ -507,7 +531,7 @@ mod tests {
         if let Some(k) = key {
             ev = ev.with_idempotency_key(k);
         }
-        ev
+        Arc::new(ev)
     }
 
     #[test]

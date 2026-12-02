@@ -125,9 +125,13 @@ pub struct AdapterHandle {
 ///
 /// Built-in adapters (including the HTTP/SSE server and policy adapters) compile strictly
 /// against this API with zero private hooks.
+///
+/// Cloning is a reference-count bump: the manifest is shared behind an `Arc` because
+/// adapters clone this context on every request dispatch and every spawned task, and a
+/// by-value manifest would deep-copy every declared grant and sandbox capability each time.
 #[derive(Clone)]
 pub struct AdapterContext {
-    manifest: AdapterManifest,
+    manifest: Arc<AdapterManifest>,
     bus: Arc<EventBus>,
     supervisor: Weak<Supervisor>,
 }
@@ -457,8 +461,9 @@ impl PrincipalSession {
         let schemas = self.bus.schemas();
         let all = self.bus.paths().list();
         let fallback_schema = SchemaName::parse("state@1").expect("static schema valid");
-        let subscriber_class = grants.subscriber_class(&self.token.principal);
-        let origin = grants.principal_kind(&self.token.principal).origin();
+        let (principal_kind, registered_class) = grants.principal_meta(&self.token.principal);
+        let subscriber_class = registered_class.unwrap_or(SubscriberClass::Standard);
+        let origin = principal_kind.origin();
 
         let mut visible = Vec::new();
         for rec in all {
@@ -477,6 +482,11 @@ impl PrincipalSession {
                     if !self.token.allows_event(rec.thing_id, p, s) {
                         return false;
                     }
+                    // One registry lookup per schema instead of two, and no descriptor clone.
+                    let (schema_ephemeral, schema_safety) = match schemas.get_arc(s) {
+                        Some(desc) => (desc.ephemeral, desc.safety),
+                        None => (false, SafetyClass::Standard),
+                    };
                     let check = GrantCheck {
                         principal: &self.token.principal,
                         subscriber_class,
@@ -484,8 +494,8 @@ impl PrincipalSession {
                         thing_id: rec.thing_id,
                         path: p,
                         schema: s,
-                        schema_ephemeral: schemas.is_ephemeral(s),
-                        schema_safety: schemas.safety_class(s),
+                        schema_ephemeral,
+                        schema_safety,
                         thing_mounted_at: rec.mount_timestamps.get(p.as_str()).copied(),
                         provenance: Provenance::from_origin(origin),
                         hop_count: 1,
@@ -881,7 +891,7 @@ impl Supervisor {
         let effective_principal_kind = manifest.principal_kind;
 
         let ctx = AdapterContext {
-            manifest: manifest.clone(),
+            manifest: Arc::new(manifest.clone()),
             bus: Arc::clone(&self.bus),
             supervisor: Arc::downgrade(self),
         };

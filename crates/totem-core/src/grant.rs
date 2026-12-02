@@ -27,6 +27,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -926,11 +927,67 @@ struct PrincipalMeta {
     subscriber_class: SubscriberClass,
 }
 
+/// Effect rank used as the final tie-breaker of grant specificity ordering.
+fn effect_rank(effect: GrantEffect) -> u8 {
+    match effect {
+        GrantEffect::Allow => 0u8,
+        GrantEffect::Ask => 1u8,
+        GrantEffect::Deny => 2u8,
+    }
+}
+
+/// A grant plus its precomputed evaluation keys, as stored in the per-principal index.
+///
+/// The keys are exactly the ones [`compare_grant_specificity`] derives from a `Grant`, so
+/// winner selection on the evaluation hot path never calls `GrantTarget::specificity()`,
+/// `PathGlob::segments()` or `SchemaPattern::specificity()`.
+struct IndexedGrant {
+    grant: Arc<Grant>,
+    /// Precomputed `GrantTarget::specificity()`.
+    target_specificity: (u8, u8, usize, usize, usize),
+    /// Precomputed `SchemaPattern::specificity()`.
+    schema_specificity: u8,
+    /// Precomputed [`effect_rank`] of `grant.effect`.
+    effect_rank: u8,
+}
+
+impl IndexedGrant {
+    fn new(grant: Arc<Grant>) -> Self {
+        let target_specificity = grant.target.specificity();
+        let schema_specificity = grant.schema.specificity();
+        let effect_rank = effect_rank(grant.effect);
+        Self {
+            grant,
+            target_specificity,
+            schema_specificity,
+            effect_rank,
+        }
+    }
+
+    /// Ordering identical to [`compare_grant_specificity`], from precomputed keys.
+    fn cmp_specificity(&self, other: &Self) -> std::cmp::Ordering {
+        self.target_specificity
+            .cmp(&other.target_specificity)
+            .then_with(|| self.schema_specificity.cmp(&other.schema_specificity))
+            .then_with(|| self.effect_rank.cmp(&other.effect_rank))
+    }
+}
+
 struct GrantTableState {
-    grants: Vec<Grant>,
+    /// Flat list in insertion order; source of truth for listing and revocation.
+    grants: Vec<Arc<Grant>>,
+    /// Per-principal index over `grants`, each list in the same insertion order as `grants`,
+    /// so evaluation scans only the grants owned by the evaluated principal and still sees
+    /// them in the order the flat list would have produced.
+    by_principal: HashMap<PrincipalId, Vec<IndexedGrant>>,
     policy_active: bool,
     policy_principals: Vec<PrincipalId>,
     principals: HashMap<PrincipalId, PrincipalMeta>,
+    /// Per-principal epoch senders. A sender is created on first use and is NEVER removed or
+    /// replaced (including by `unregister_principal`), so a `watch::Receiver` obtained from
+    /// `watch_epoch` keeps observing the authoritative epoch for the life of the process.
+    /// Long-lived streams rely on this: comparing the watched epoch against the epoch a
+    /// capability token was minted at is equivalent to re-verifying the token's live epoch.
     principal_epochs: HashMap<PrincipalId, watch::Sender<GrantEpoch>>,
     /// Maps parent grant ID -> derived child grant IDs for cascading revocation (H1).
     derived_grants: HashMap<Uuid, Vec<Uuid>>,
@@ -938,6 +995,35 @@ struct GrantTableState {
     child_principals: HashMap<PrincipalId, Vec<PrincipalId>>,
     /// Maps child principal -> parent principal for runtime full-ancestry evaluation (H1).
     parent_of: HashMap<PrincipalId, PrincipalId>,
+}
+
+impl GrantTableState {
+    /// Appends `grant` to the flat list AND the per-principal index, keeping both in sync
+    /// and preserving insertion order in each.
+    fn push_grant(&mut self, grant: Grant) {
+        let grant = Arc::new(grant);
+        let indexed = IndexedGrant::new(Arc::clone(&grant));
+        let principal = grant.principal.clone();
+        self.grants.push(grant);
+        self.by_principal.entry(principal).or_default().push(indexed);
+    }
+
+    /// Drops every indexed grant whose id appears in `ids`, keeping the index in sync with a
+    /// flat-list removal of exactly those ids.
+    fn prune_index(&mut self, ids: &HashSet<Uuid>) {
+        if ids.is_empty() {
+            return;
+        }
+        for list in self.by_principal.values_mut() {
+            if list.iter().any(|indexed| ids.contains(&indexed.grant.id)) {
+                list.retain(|indexed| !ids.contains(&indexed.grant.id));
+            }
+        }
+        // Drop principals that no longer hold any grant so a long-lived table cannot
+        // accumulate one empty entry per churned principal (child adapters, per-client
+        // principals).
+        self.by_principal.retain(|_, list| !list.is_empty());
+    }
 }
 
 /// Fail-closed in-memory Grant enforcement table.
@@ -985,6 +1071,7 @@ impl GrantTable {
         Self {
             state: RwLock::new(GrantTableState {
                 grants: Vec::new(),
+                by_principal: HashMap::new(),
                 // M2: Start fail-closed on Ask until a policy adapter registers.
                 policy_active: false,
                 policy_principals: Vec::new(),
@@ -1055,6 +1142,23 @@ impl GrantTable {
             .principals
             .get(principal)
             .map(|m| m.subscriber_class)
+    }
+
+    /// Returns the registered [`PrincipalKind`] and, when `principal` is explicitly
+    /// registered, its fixed [`SubscriberClass`], under a single state read guard.
+    ///
+    /// Equivalent to calling [`Self::principal_kind`] and [`Self::registered_subscriber_class`]
+    /// back to back: an unregistered principal defaults fail-safely to
+    /// [`PrincipalKind::Adapter`] (never `Human`) and reports no registered subscriber class.
+    pub(crate) fn principal_meta(
+        &self,
+        principal: &PrincipalId,
+    ) -> (PrincipalKind, Option<SubscriberClass>) {
+        let guard = self.state.read();
+        match guard.principals.get(principal) {
+            Some(meta) => (meta.kind, Some(meta.subscriber_class)),
+            None => (PrincipalKind::Adapter, None),
+        }
     }
 
     /// Returns `true` if `principal` is explicitly registered in the table.
@@ -1146,7 +1250,7 @@ impl GrantTable {
         if let Some(parent_id) = grant.parent_grant_id {
             guard.derived_grants.entry(parent_id).or_default().push(id);
         }
-        guard.grants.push(grant);
+        guard.push_grant(grant);
         guard
             .principal_epochs
             .entry(principal)
@@ -1169,7 +1273,7 @@ impl GrantTable {
         if let Some(parent_id) = grant.parent_grant_id {
             guard.derived_grants.entry(parent_id).or_default().push(id);
         }
-        guard.grants.push(grant);
+        guard.push_grant(grant);
         guard
             .principal_epochs
             .entry(principal)
@@ -1221,7 +1325,7 @@ impl GrantTable {
                     .or_default()
                     .push(grant.id);
             }
-            guard.grants.push(grant.clone());
+            guard.push_grant(grant.clone());
         }
         for &(parent_gid, child_gid) in &effective.parent_links {
             let children = guard.derived_grants.entry(parent_gid).or_default();
@@ -1290,6 +1394,7 @@ impl GrantTable {
         }
 
         guard.grants.retain(|g| !to_remove.contains(&g.id));
+        guard.prune_index(&to_remove);
         for id in &to_remove {
             guard.derived_grants.remove(id);
         }
@@ -1338,6 +1443,9 @@ impl GrantTable {
         guard
             .grants
             .retain(|g| &g.principal != principal && !to_remove.contains(&g.id));
+        // Every grant dropped above is either owned by `principal` (all of which are seeds of
+        // `to_remove`) or in `to_remove`, so pruning by id keeps the index exact.
+        guard.prune_index(&to_remove);
         for id in &to_remove {
             guard.derived_grants.remove(id);
         }
@@ -1384,7 +1492,7 @@ impl GrantTable {
                 .entry(parent_id)
                 .or_default()
                 .push(child_deny.id);
-            guard.grants.push(child_deny);
+            guard.push_grant(child_deny);
             self.bump_epoch_locked(&mut guard, child);
         }
 
@@ -1454,7 +1562,7 @@ impl GrantTable {
             .grants
             .iter()
             .filter(|g| &g.principal == principal && !g.is_expired(now))
-            .cloned()
+            .map(|g| (**g).clone())
             .collect()
     }
 
@@ -1480,20 +1588,26 @@ impl GrantTable {
         // H1: Walk the full ancestry chain (parent -> grandparent -> ...) on the exact same
         // GrantCheck, combining with strictest effect (Deny > Ask > Allow) and combined
         // constraints + rate limits across child AND every ancestor.
-        let mut visited: HashSet<PrincipalId> = HashSet::new();
-        visited.insert(req.principal.clone());
-        let mut current = req.principal.clone();
+        //
+        // Ancestry chains are short, so a Vec of ids borrowed from the state replaces the
+        // HashSet and removes the per-step PrincipalId clone. `Vec::new()` does not allocate,
+        // so a principal without a parent never allocates here.
+        let mut visited: Vec<&PrincipalId> = Vec::new();
+        let mut current: &PrincipalId = req.principal;
 
-        while let Some(ancestor) = guard.parent_of.get(&current).cloned() {
-            if !visited.insert(ancestor.clone()) {
+        while let Some(ancestor) = guard.parent_of.get(current) {
+            // Cycle detection (including a chain looping back onto `req.principal`) is
+            // fail-closed exactly as before.
+            if ancestor == req.principal || visited.contains(&ancestor) {
                 return (
                     GrantDecision::Deny(DenyReason::NoMatchingGrant),
                     Vec::new(),
                 );
             }
+            visited.push(ancestor);
             let ancestor_class = guard
                 .principals
-                .get(&ancestor)
+                .get(ancestor)
                 .map(|m| m.subscriber_class)
                 .unwrap_or(SubscriberClass::Standard);
             let effective_class = match (req.subscriber_class, ancestor_class) {
@@ -1506,7 +1620,7 @@ impl GrantTable {
                 _ => SubscriberClass::Standard,
             };
             let ancestor_req = GrantCheck {
-                principal: &ancestor,
+                principal: ancestor,
                 subscriber_class: effective_class,
                 action: req.action,
                 thing_id: req.thing_id,
@@ -1587,9 +1701,13 @@ impl GrantTable {
             current = ancestor;
         }
 
-        // Deduplicate rate-limit buckets by (owner_principal, grant_id).
-        let mut seen_buckets: HashSet<(PrincipalId, Uuid)> = HashSet::new();
-        combined_limits.retain(|(owner, gid, _)| seen_buckets.insert((owner.clone(), *gid)));
+        // Deduplicate rate-limit buckets by (owner_principal, grant_id), keeping the FIRST
+        // occurrence. With at most one bucket there is nothing to drop, so the pass (and its
+        // set) is skipped entirely on the common path.
+        if combined_limits.len() > 1 {
+            let mut seen_buckets: HashSet<(PrincipalId, Uuid)> = HashSet::new();
+            combined_limits.retain(|(owner, gid, _)| seen_buckets.insert((owner.clone(), *gid)));
+        }
 
         (combined_decision, combined_limits)
     }
@@ -1609,37 +1727,44 @@ impl GrantTable {
             return (GrantDecision::Deny(DenyReason::EphemeralRestricted), Vec::new());
         }
 
-        let matching: Vec<&Grant> = guard
-            .grants
-            .iter()
-            .filter(|g| {
-                &g.principal == req.principal
-                    && g.action == req.action
-                    && !g.is_expired(req.now)
-                    && g.target.matches(req.thing_id, req.path)
-                    && g.schema.matches(req.schema)
-            })
-            .collect();
+        // Only this principal's grants can match, in the same order the flat grant list
+        // would have yielded them.
+        let candidates = match guard.by_principal.get(req.principal) {
+            Some(candidates) => candidates.as_slice(),
+            None => {
+                return (GrantDecision::Deny(DenyReason::NoMatchingGrant), Vec::new());
+            }
+        };
 
-        if matching.is_empty() {
-            return (GrantDecision::Deny(DenyReason::NoMatchingGrant), Vec::new());
-        }
-
-        // 2. Monotone Deny wins: cannot be carved out by a narrower Allow.
-        if let Some(deny) = matching.iter().find(|g| g.effect == GrantEffect::Deny) {
-            return (
-                GrantDecision::Deny(DenyReason::ExplicitDeny { grant_id: deny.id }),
-                Vec::new(),
-            );
-        }
-
-        // 3. M1: Combine restrictive constraints across ALL matching grants (most restrictive wins!).
+        // Single pass over the candidate grants: matching, monotone Deny, constraint
+        // combination (M1), rate-bucket collection, and winner selection. Nothing is
+        // collected into an intermediate Vec.
         let mut combined_constraints = GrantConstraints::default();
-        let mut rate_limits = Vec::new();
+        let mut rate_limits: Option<Vec<(PrincipalId, Uuid, RateLimit)>> = None;
         let mut tainted_blocker: Option<Uuid> = None;
         let mut hops_blocker: Option<(Uuid, u8)> = None;
+        let mut winner: Option<&IndexedGrant> = None;
 
-        for g in &matching {
+        for indexed in candidates {
+            let g = &*indexed.grant;
+            if g.action != req.action
+                || g.is_expired(req.now)
+                || !g.target.matches(req.thing_id, req.path)
+                || !g.schema.matches(req.schema)
+            {
+                continue;
+            }
+
+            // 2. Monotone Deny wins: cannot be carved out by a narrower Allow.
+            // The first matching Deny grant in insertion order is the one reported.
+            if g.effect == GrantEffect::Deny {
+                return (
+                    GrantDecision::Deny(DenyReason::ExplicitDeny { grant_id: g.id }),
+                    Vec::new(),
+                );
+            }
+
+            // 3. M1: Combine restrictive constraints across ALL matching grants (most restrictive wins!).
             combined_constraints = combined_constraints.intersect(&g.constraints);
             if g.constraints.deny_tainted_llm && tainted_blocker.is_none() {
                 tainted_blocker = Some(g.id);
@@ -1653,9 +1778,30 @@ impl GrantTable {
                 }
             }
             if let Some(rl) = g.constraints.max_rate {
-                rate_limits.push((g.principal.clone(), g.id, rl));
+                rate_limits
+                    .get_or_insert_with(Vec::new)
+                    .push((g.principal.clone(), g.id, rl));
             }
+
+            // 4. Most-specific Allow/Ask wins (Thing > ExactPath > PathGlob, then Schema,
+            // then Ask > Allow). `Iterator::max_by` keeps the current element only when it
+            // compares strictly `Greater`, so a later equal-or-more-specific grant replaces
+            // the current winner (the LAST maximum wins, exactly as `max_by` does).
+            winner = match winner {
+                None => Some(indexed),
+                Some(best) if best.cmp_specificity(indexed) != std::cmp::Ordering::Greater => {
+                    Some(indexed)
+                }
+                Some(best) => Some(best),
+            };
         }
+
+        // No matching non-Deny grant at all: default deny.
+        let Some(winner) = winner else {
+            return (GrantDecision::Deny(DenyReason::NoMatchingGrant), Vec::new());
+        };
+        let winner = &*winner.grant;
+        let rate_limits = rate_limits.unwrap_or_default();
 
         // Constraint check: deny_tainted_llm across ALL matching grants (Invariant 9, M1).
         if let Some(grant_id) = tainted_blocker {
@@ -1674,12 +1820,6 @@ impl GrantTable {
                 Vec::new(),
             );
         }
-
-        // 4. Most-specific Allow/Ask wins (Thing > ExactPath > PathGlob, then Schema, then Ask > Allow).
-        let winner = matching
-            .into_iter()
-            .max_by(|a, b| compare_grant_specificity(a, b))
-            .expect("matching is non-empty");
 
         // 5. Newly mounted Thing protection for non-pinned grants (C1, H3):
         // Unknown mount time (`None`) is treated fail-safely as newly mounted.
@@ -1994,11 +2134,6 @@ impl GrantTable {
 }
 
 fn compare_grant_specificity(a: &Grant, b: &Grant) -> std::cmp::Ordering {
-    let effect_rank = |e: GrantEffect| match e {
-        GrantEffect::Allow => 0u8,
-        GrantEffect::Ask => 1u8,
-        GrantEffect::Deny => 2u8,
-    };
     a.target
         .specificity()
         .cmp(&b.target.specificity())

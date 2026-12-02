@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -48,7 +48,70 @@ struct ThingDecl {
 struct RegisteredHandler<S> {
     path_glob: PathGlob,
     schema: SchemaPattern,
+    /// Glob segments, trailing-`**` flag and specificity key precomputed once at registration.
+    ///
+    /// `PathGlob::matches` and `PathGlob::specificity` both build a fresh segment `Vec` on
+    /// every call, so calling them per incoming Request allocated twice per registered handler.
+    /// Glob and path are immutable after registration, so these are pure functions of
+    /// `path_glob` and can be hoisted here.
+    glob_segments: Vec<String>,
+    glob_recursive: bool,
+    specificity: (u8, usize, usize, usize),
     func: RequestHandlerFn<S>,
+}
+
+impl<S> RegisteredHandler<S> {
+    fn new(path_glob: PathGlob, schema: SchemaPattern, func: RequestHandlerFn<S>) -> Self {
+        let glob_segments: Vec<String> = path_glob
+            .segments()
+            .into_iter()
+            .map(|segment| segment.to_string())
+            .collect();
+        let glob_recursive = glob_segments.last().map(|seg| seg.as_str()) == Some("**");
+        let specificity = path_glob.specificity();
+        Self {
+            path_glob,
+            schema,
+            glob_segments,
+            glob_recursive,
+            specificity,
+            func,
+        }
+    }
+
+    /// Allocation-free equivalent of `self.path_glob.matches(path)`.
+    ///
+    /// Mirrors `PathGlob::matches` exactly: the `/**` short-circuit, the "every pattern segment
+    /// before a trailing `**` must match" rule (path may be deeper), and the "segment counts
+    /// must be equal" rule for a glob without a trailing `**`. Root `/` has zero segments in
+    /// both `PathGlob::segments` and `Path::segments`.
+    fn matches_path(&self, path: &Path) -> bool {
+        let raw = path.as_str();
+        let body = if raw == "/" { None } else { Some(&raw[1..]) };
+        let mut path_segments = body.into_iter().flat_map(|b| b.split('/'));
+        let pattern: &[String] = if self.glob_recursive {
+            &self.glob_segments[..self.glob_segments.len() - 1]
+        } else {
+            &self.glob_segments
+        };
+        for pat in pattern {
+            match path_segments.next() {
+                Some(seg) => {
+                    if pat.as_str() != "*" && pat.as_str() != seg {
+                        return false;
+                    }
+                }
+                None => return false,
+            }
+        }
+        // Without a trailing `**` the glob must consume the whole path.
+        self.glob_recursive || path_segments.next().is_none()
+    }
+
+    /// Deterministic selection key: `(path_glob specificity, schema specificity)`.
+    fn specificity_key(&self) -> ((u8, usize, usize, usize), u8) {
+        (self.specificity, self.schema.specificity())
+    }
 }
 
 /// Startup state published by [`AdapterApp`] so [`AdapterApp::wait_ready`] never hangs.
@@ -112,7 +175,11 @@ impl From<Value> for HandlerResponse {
 /// `S` is the adapter's typed shared state (`()` when none was configured via
 /// [`AdapterAppBuilder::with_state`]); see [`AdapterRuntime::state`].
 pub struct AdapterRuntime<S = ()> {
-    ctx: AdapterContext,
+    /// Shared behind an `Arc`: an owned `AdapterContext` clone deep-copies the whole
+    /// `AdapterManifest` (name, version, principal, owned prefix, schema lists, every
+    /// `Grant` and the sandbox), which is dozens of heap allocations. Every Request
+    /// dispatch cloned this runtime, so the context is shared instead of copied.
+    ctx: Arc<AdapterContext>,
     shutdown: watch::Receiver<bool>,
     things: Arc<RwLock<BTreeMap<Path, ThingHandle>>>,
     state: Arc<S>,
@@ -121,7 +188,7 @@ pub struct AdapterRuntime<S = ()> {
 impl<S> Clone for AdapterRuntime<S> {
     fn clone(&self) -> Self {
         Self {
-            ctx: self.ctx.clone(),
+            ctx: Arc::clone(&self.ctx),
             shutdown: self.shutdown.clone(),
             things: Arc::clone(&self.things),
             state: Arc::clone(&self.state),
@@ -129,10 +196,19 @@ impl<S> Clone for AdapterRuntime<S> {
     }
 }
 
+/// Shared zero-sized state handle, so [`AdapterRuntime::without_state`] never allocates.
+///
+/// `Arc::new(())` still allocates its refcount header, and `without_state()` runs once per
+/// Request for every handler registered before `with_state`.
+fn unit_state() -> Arc<()> {
+    static UNIT: OnceLock<Arc<()>> = OnceLock::new();
+    Arc::clone(UNIT.get_or_init(|| Arc::new(())))
+}
+
 impl<S> AdapterRuntime<S> {
     pub(crate) fn new(ctx: AdapterContext, shutdown: watch::Receiver<bool>, state: Arc<S>) -> Self {
         Self {
-            ctx,
+            ctx: Arc::new(ctx),
             shutdown,
             things: Arc::new(RwLock::new(BTreeMap::new())),
             state,
@@ -141,7 +217,7 @@ impl<S> AdapterRuntime<S> {
 
     /// Returns the underlying public [`AdapterContext`].
     pub fn ctx(&self) -> &AdapterContext {
-        &self.ctx
+        self.ctx.as_ref()
     }
 
     /// Returns the typed shared state configured through [`AdapterAppBuilder::with_state`].
@@ -158,10 +234,10 @@ impl<S> AdapterRuntime<S> {
     /// channel) for running handlers or hooks registered before `with_state`.
     pub fn without_state(&self) -> AdapterRuntime<()> {
         AdapterRuntime {
-            ctx: self.ctx.clone(),
+            ctx: Arc::clone(&self.ctx),
             shutdown: self.shutdown.clone(),
             things: Arc::clone(&self.things),
-            state: Arc::new(()),
+            state: unit_state(),
         }
     }
 
@@ -210,7 +286,11 @@ impl<S> AdapterRuntime<S> {
             Err(err) => return Err(err.into()),
         };
 
-        let handle = ThingHandle::new(thing_id, parsed_path.clone(), self.ctx.clone());
+        let handle = ThingHandle::new(
+            thing_id,
+            parsed_path.clone(),
+            AdapterContext::clone(self.ctx.as_ref()),
+        );
         self.things.write().insert(parsed_path, handle.clone());
         Ok(handle)
     }
@@ -218,7 +298,16 @@ impl<S> AdapterRuntime<S> {
     /// Looks up a previously mounted [`ThingHandle`] by exact path.
     pub fn thing(&self, path: impl AsRef<str>) -> Option<ThingHandle> {
         let parsed = Path::new(path).ok()?;
-        self.things.read().get(&parsed).cloned()
+        self.thing_at(&parsed)
+    }
+
+    /// Exact-path lookup for an already validated [`Path`].
+    ///
+    /// `Path::new(p.as_str()) == Ok(p)` for every `p: Path`, because `Path::new` only
+    /// validates and copies its input, so this is the same lookup as [`Self::thing`] without
+    /// the re-parse and re-allocation.
+    fn thing_at(&self, path: &Path) -> Option<ThingHandle> {
+        self.things.read().get(path).cloned()
     }
 
     /// Returns all currently mounted [`ThingHandle`]s managed by this runtime.
@@ -726,15 +815,25 @@ impl<S: Send + Sync + 'static> AdapterAppBuilder<S> {
         let func: RequestHandlerFn<S> = Arc::new(move |req: RequestContext<S>| {
             let handler = Arc::clone(&handler);
             Box::pin(async move {
-                let typed_payload: T = serde_json::from_value(req.event.payload.clone())?;
+                // Deserialize straight from the borrowed payload: `serde_json` implements
+                // `Deserializer` for `&Value`, which avoids one deep clone of the whole
+                // Request payload per Request. The two deserializers differ only in whether
+                // strings reach the visitor borrowed or owned, so a hand-written visitor
+                // that accepts only `visit_string` would fail here; on any error we retry
+                // through the owned path, which makes the outcome identical to the previous
+                // `from_value(payload.clone())` behaviour for every `DeserializeOwned` target.
+                let typed_payload: T = match T::deserialize(&req.event.payload) {
+                    Ok(value) => value,
+                    Err(_) => serde_json::from_value(req.event.payload.clone())?,
+                };
                 handler(req, typed_payload).await
             })
         });
-        self.handlers.push(RegisteredHandler {
-            path_glob: glob,
-            schema: SchemaPattern::Exact(schema),
+        self.handlers.push(RegisteredHandler::new(
+            glob,
+            SchemaPattern::Exact(schema),
             func,
-        });
+        ));
         Ok(self)
     }
 
@@ -774,11 +873,8 @@ impl<S: Send + Sync + 'static> AdapterAppBuilder<S> {
             let handler = Arc::clone(&handler);
             Box::pin(async move { handler(req).await })
         });
-        self.handlers.push(RegisteredHandler {
-            path_glob: glob,
-            schema,
-            func,
-        });
+        self.handlers
+            .push(RegisteredHandler::new(glob, schema, func));
         Ok(self)
     }
 
@@ -1013,10 +1109,25 @@ impl<S> AdapterApp<S> {
         handlers: &'a [RegisteredHandler<S>],
         event: &Event,
     ) -> Option<&'a RegisteredHandler<S>> {
-        handlers
-            .iter()
-            .filter(|h| h.path_glob.matches(&event.path) && h.schema.matches(&event.schema))
-            .max_by_key(|h| (h.path_glob.specificity(), h.schema.specificity()))
+        // Equivalent to `handlers.filter(matches).max_by_key(specificity_key)`: both keep the
+        // LAST element among equally specific matches, hence `>=` rather than `>`.
+        let mut best: Option<&'a RegisteredHandler<S>> = None;
+        let mut best_key: Option<((u8, usize, usize, usize), u8)> = None;
+        for handler in handlers {
+            if !handler.matches_path(&event.path) || !handler.schema.matches(&event.schema) {
+                continue;
+            }
+            let key = handler.specificity_key();
+            let better = match best_key {
+                None => true,
+                Some(current) => key >= current,
+            };
+            if better {
+                best = Some(handler);
+                best_key = Some(key);
+            }
+        }
+        best
     }
 }
 
@@ -1123,9 +1234,13 @@ impl<S: Send + Sync + 'static> AdapterApp<S> {
         //    never observe spurious NoRoute races after wait_ready().
         let mut distinct_filters: Vec<(PathGlob, SchemaPattern)> = Vec::new();
         for handler in self.handlers.iter() {
-            let key = (handler.path_glob.clone(), handler.schema.clone());
-            if !distinct_filters.contains(&key) {
-                distinct_filters.push(key);
+            // Compare by reference so the dedup pass does not clone a glob and a schema
+            // pattern per registered handler; `PathGlob` and `SchemaPattern` are `PartialEq`.
+            let already_present = distinct_filters
+                .iter()
+                .any(|(glob, schema)| glob == &handler.path_glob && schema == &handler.schema);
+            if !already_present {
+                distinct_filters.push((handler.path_glob.clone(), handler.schema.clone()));
             }
         }
 
@@ -1337,24 +1452,21 @@ where
 fn handler_without_state<S: Send + Sync + 'static>(
     handler: RegisteredHandler<()>,
 ) -> RegisteredHandler<S> {
-    RegisteredHandler {
-        path_glob: handler.path_glob,
-        schema: handler.schema,
-        func: {
-            let func = handler.func;
-            Arc::new(move |req: RequestContext<S>| {
-                let func = Arc::clone(&func);
-                Box::pin(async move {
-                    let stateless = RequestContext {
-                        event: req.event,
-                        runtime: req.runtime.without_state(),
-                        thing: req.thing,
-                    };
-                    func(stateless).await
-                })
+    let func: RequestHandlerFn<S> = {
+        let func = handler.func;
+        Arc::new(move |req: RequestContext<S>| {
+            let func = Arc::clone(&func);
+            Box::pin(async move {
+                let stateless = RequestContext {
+                    event: req.event,
+                    runtime: req.runtime.without_state(),
+                    thing: req.thing,
+                };
+                func(stateless).await
             })
-        },
-    }
+        })
+    };
+    RegisteredHandler::new(handler.path_glob, handler.schema, func)
 }
 
 /// Adapts a runner or init hook registered on a stateless builder to a stateful runtime.
@@ -1374,7 +1486,7 @@ async fn dispatch_single_request<S>(
 {
     let event = delivery.event;
     let origin = runtime.ctx().manifest().principal_kind.origin();
-    let thing = runtime.thing(event.path.as_str());
+    let thing = runtime.thing_at(&event.path);
 
     let result = match AdapterApp::<S>::find_handler(handlers, &event) {
         Some(handler) => {

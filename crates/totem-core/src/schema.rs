@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -291,9 +292,13 @@ impl Schema {
 }
 
 /// In-memory registry of versioned schemas.
+///
+/// Descriptors are stored behind `Arc` so hot-path callers can share a descriptor with a
+/// cheap reference-count bump instead of deep-cloning the JSON Schema and description on
+/// every emit and every route delivery check.
 #[derive(Debug)]
 pub struct SchemaRegistry {
-    schemas: RwLock<BTreeMap<SchemaName, Schema>>,
+    schemas: RwLock<BTreeMap<SchemaName, Arc<Schema>>>,
 }
 
 impl Default for SchemaRegistry {
@@ -345,7 +350,7 @@ impl SchemaRegistry {
             .with_description("Reserved schema used when evaluating BusAction::Mount grants"),
         ];
         for schema in builtins {
-            map.insert(schema.name.clone(), schema);
+            map.insert(schema.name.clone(), Arc::new(schema));
         }
         Self {
             schemas: RwLock::new(map),
@@ -357,23 +362,36 @@ impl SchemaRegistry {
     pub fn register(&self, schema: Schema) -> Result<(), CoreError> {
         let mut guard = self.schemas.write();
         if let Some(existing) = guard.get(&schema.name) {
-            if existing == &schema {
+            if **existing == schema {
                 return Ok(());
             }
             return Err(CoreError::SchemaConflict(schema.name.to_string()));
         }
-        guard.insert(schema.name.clone(), schema);
+        guard.insert(schema.name.clone(), Arc::new(schema));
         Ok(())
     }
 
     /// Looks up a schema by exact `SchemaName`.
     pub fn get(&self, name: &SchemaName) -> Option<Schema> {
+        self.schemas.read().get(name).map(|s| (**s).clone())
+    }
+
+    /// Looks up a schema by exact `SchemaName` and shares it without deep-cloning the
+    /// descriptor (cheap `Arc` clone).
+    ///
+    /// Used on the per-event hot path where the caller only needs to read the descriptor's
+    /// flags and JSON Schema, never to own a mutable copy.
+    pub(crate) fn get_arc(&self, name: &SchemaName) -> Option<Arc<Schema>> {
         self.schemas.read().get(name).cloned()
     }
 
     /// Lists all registered schemas in deterministic sorted order.
     pub fn list(&self) -> Vec<Schema> {
-        self.schemas.read().values().cloned().collect()
+        self.schemas
+            .read()
+            .values()
+            .map(|s| (**s).clone())
+            .collect()
     }
 
     /// Returns `true` if the schema is registered as `retained` and NOT `ephemeral`.

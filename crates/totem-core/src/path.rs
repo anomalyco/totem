@@ -170,6 +170,35 @@ impl fmt::Display for Path {
     }
 }
 
+/// Zero-allocation iterator over the `/`-separated segments of a path or glob string.
+///
+/// Yields nothing for the root `/`, mirroring `Path::segments` and `PathGlob::segments`
+/// without building a `Vec`. Used by the hot `PathGlob::matches` comparison.
+enum SegmentIter<'a> {
+    Root,
+    Split(std::str::Split<'a, char>),
+}
+
+impl<'a> Iterator for SegmentIter<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        match self {
+            SegmentIter::Root => None,
+            SegmentIter::Split(iter) => iter.next(),
+        }
+    }
+}
+
+/// Builds a `SegmentIter` over `raw`, which must start with `/`.
+fn segment_iter(raw: &str) -> SegmentIter<'_> {
+    if raw == "/" {
+        SegmentIter::Root
+    } else {
+        SegmentIter::Split(raw[1..].split('/'))
+    }
+}
+
 /// Glob pattern over Totem paths supporting exact segments, `*` (single segment),
 /// and trailing `/**` (recursive subtree).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
@@ -248,31 +277,57 @@ impl PathGlob {
     }
 
     /// Returns `true` if `path` matches this glob.
+    ///
+    /// Compares segment by segment over `str::split('/')` iterators with no heap
+    /// allocation: this runs for every grant target check and every route filter check.
+    /// The result is identical to comparing `self.segments()` against `path.segments()`:
+    /// a trailing `**` matches any equal-or-deeper path whose prefix segments are
+    /// compatible, `*` matches exactly one segment, and a non-recursive glob needs the
+    /// same number of segments as the path.
     pub fn matches(&self, path: &Path) -> bool {
         if self.0 == "/**" {
             return true;
         }
-        let pat_segs = self.segments();
-        let path_segs = path.segments();
+        let mut pat = segment_iter(&self.0);
+        let mut seg = segment_iter(&path.0);
 
-        if pat_segs.last() == Some(&"**") {
-            let prefix = &pat_segs[..pat_segs.len() - 1];
-            if path_segs.len() < prefix.len() {
-                return false;
+        // `self.0` always starts with `/`, so a final `**` segment means the string ends
+        // with "/**"; `/**` itself already returned above.
+        if self.0.ends_with("/**") {
+            loop {
+                match pat.next() {
+                    // Prefix exhausted without reaching `**` (only possible for an empty
+                    // prefix): every path matches.
+                    None => return true,
+                    // The recursive tail: any remaining path segments are accepted. `**` is
+                    // only ever the final segment of a validated glob, so anything after it
+                    // would have been compared literally and can never match.
+                    Some("**") => return pat.next().is_none(),
+                    Some(p) => match seg.next() {
+                        // Path is shallower than the glob prefix.
+                        None => return false,
+                        Some(s) => {
+                            if p != "*" && p != s {
+                                return false;
+                            }
+                        }
+                    },
+                }
             }
-            return prefix
-                .iter()
-                .zip(path_segs.iter())
-                .all(|(p, s)| *p == "*" || p == s);
         }
 
-        if pat_segs.len() != path_segs.len() {
-            return false;
+        // Non-recursive: the segment counts must be equal and every pair compatible.
+        loop {
+            match (pat.next(), seg.next()) {
+                (None, None) => return true,
+                (Some(p), Some(s)) => {
+                    if p != "*" && p != s {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
         }
-        pat_segs
-            .iter()
-            .zip(path_segs.iter())
-            .all(|(p, s)| *p == "*" || p == s)
     }
 
     /// Specificity ranking tuple used for deterministic grant resolution.
@@ -377,6 +432,37 @@ pub struct ReplacementResult {
 struct PathTreeState {
     path_to_id: BTreeMap<Path, ThingId>,
     things: HashMap<ThingId, ThingRecord>,
+    /// Reverse index of `path_to_id`, maintained by every mutation so lookups by
+    /// `ThingId` are O(1) instead of a scan over every mount. Each per-Thing vector is
+    /// kept sorted by `Path`, so it yields the same lexicographic order that iterating
+    /// `path_to_id` produced. An entry is dropped as soon as its last mount goes away.
+    id_to_paths: HashMap<ThingId, Vec<Path>>,
+}
+
+impl PathTreeState {
+    /// Records `path` as a mount of `id`, keeping the per-Thing vector sorted by `Path`.
+    fn index_mount(&mut self, id: ThingId, path: Path) {
+        let paths = self.id_to_paths.entry(id).or_default();
+        if let Err(pos) = paths.binary_search(&path) {
+            paths.insert(pos, path);
+        }
+    }
+
+    /// Drops `path` from the mounts of `id`, removing the entry once no mounts remain.
+    fn index_unmount(&mut self, id: ThingId, path: &Path) {
+        let now_empty = match self.id_to_paths.get_mut(&id) {
+            Some(paths) => {
+                if let Ok(pos) = paths.binary_search(path) {
+                    paths.remove(pos);
+                }
+                paths.is_empty()
+            }
+            None => false,
+        };
+        if now_empty {
+            self.id_to_paths.remove(&id);
+        }
+    }
 }
 
 /// In-memory mapping between mutable `Path` mounts and immutable `ThingId`s.
@@ -439,6 +525,7 @@ impl PathTree {
             created_at: now,
             mount_timestamps,
         };
+        guard.index_mount(thing_id, primary_path.clone());
         guard.path_to_id.insert(primary_path, thing_id);
         guard.things.insert(thing_id, record);
         Ok(thing_id)
@@ -468,6 +555,7 @@ impl PathTree {
         record
             .mount_timestamps
             .insert(alias.as_str().to_string(), now);
+        guard.index_mount(thing_id, alias.clone());
         guard.path_to_id.insert(alias, thing_id);
         Ok(())
     }
@@ -493,6 +581,8 @@ impl PathTree {
             record.mount_timestamps.remove(from.as_str());
             record.mount_timestamps.insert(to.as_str().to_string(), now);
         }
+        guard.index_unmount(thing_id, from);
+        guard.index_mount(thing_id, to.clone());
         guard.path_to_id.insert(to, thing_id);
         Ok(thing_id)
     }
@@ -506,6 +596,7 @@ impl PathTree {
             .path_to_id
             .remove(path)
             .ok_or_else(|| CoreError::PathNotFound(path.to_string()))?;
+        guard.index_unmount(thing_id, path);
         if let Some(record) = guard.things.get_mut(&thing_id) {
             record.mount_timestamps.remove(path.as_str());
             if &record.primary_path == path {
@@ -545,9 +636,21 @@ impl PathTree {
 
         let mut mount_timestamps = BTreeMap::new();
         for p in &rebound_paths {
-            guard.path_to_id.insert(p.clone(), new_id);
+            if let Some(previous_owner) = guard.path_to_id.insert(p.clone(), new_id) {
+                if previous_owner != previous_id {
+                    // The record's path list can name a path another Thing has since taken
+                    // over (a record keeps its `primary_path` after its last mount is
+                    // removed). Keep the reverse index an exact inverse of `path_to_id`, so
+                    // `paths_for` / `has_mounts` never report a mount that no longer exists.
+                    guard.index_unmount(previous_owner, p);
+                }
+            }
+            guard.index_mount(new_id, p.clone());
             mount_timestamps.insert(p.as_str().to_string(), now);
         }
+        // Invariant 1: the replaced Thing keeps NO active mounts, so its reverse-index
+        // entry goes away with them.
+        guard.id_to_paths.remove(&previous_id);
 
         let new_record = ThingRecord {
             thing_id: new_id,
@@ -562,9 +665,10 @@ impl PathTree {
         guard.things.insert(new_id, new_record);
 
         // Invariant 1: the replaced Thing keeps NO active mounts. `path_to_id` no longer points
-        // at `previous_id`, so `paths_for(previous_id)` is already empty; clearing its aliases and
-        // per-mount timestamps makes `mounted_at(previous_id, ..)` return `None` as well, so no
-        // stale retained state or mount metadata from the decommissioned hardware can leak.
+        // at `previous_id` and its reverse-index entry was dropped above, so `paths_for(previous_id)`
+        // is empty; clearing its aliases and per-mount timestamps makes `mounted_at(previous_id, ..)`
+        // return `None` as well, so no stale retained state or mount metadata from the
+        // decommissioned hardware can leak.
         if let Some(previous_record) = guard.things.get_mut(&previous_id) {
             previous_record.aliases.clear();
             previous_record.mount_timestamps.clear();
@@ -583,14 +687,35 @@ impl PathTree {
     }
 
     /// Returns all currently mounted paths (primary + aliases) for `thing_id`.
+    ///
+    /// O(1) in the number of mounts in the tree: one hash lookup plus a clone of this
+    /// Thing's own paths. The order is lexicographic by `Path`, identical to the order a
+    /// scan of the path index produced.
     pub fn paths_for(&self, thing_id: ThingId) -> Vec<Path> {
         let guard = self.state.read();
-        guard
-            .path_to_id
-            .iter()
-            .filter(|(_, id)| **id == thing_id)
-            .map(|(path, _)| path.clone())
-            .collect()
+        guard.id_to_paths.get(&thing_id).cloned().unwrap_or_default()
+    }
+
+    /// Returns the primary path of `thing_id`, or `None` if it is not registered.
+    ///
+    /// Cheaper than `get`: one hash lookup and one `Path` clone, no record clone.
+    pub fn primary_path_of(&self, thing_id: ThingId) -> Option<Path> {
+        self.state
+            .read()
+            .things
+            .get(&thing_id)
+            .map(|rec| rec.primary_path.clone())
+    }
+
+    /// Returns `true` if `thing_id` currently has at least one mounted path.
+    ///
+    /// O(1) via the reverse index; equivalent to `!paths_for(thing_id).is_empty()`.
+    pub fn has_mounts(&self, thing_id: ThingId) -> bool {
+        self.state
+            .read()
+            .id_to_paths
+            .get(&thing_id)
+            .is_some_and(|paths| !paths.is_empty())
     }
 
     /// Returns the `ThingRecord` for `thing_id`, if registered.
@@ -610,12 +735,15 @@ impl PathTree {
     /// Lists all active Thing records that currently have at least one mounted path.
     pub fn list(&self) -> Vec<ThingRecord> {
         let guard = self.state.read();
-        let active_ids: std::collections::HashSet<ThingId> =
-            guard.path_to_id.values().copied().collect();
         guard
             .things
             .values()
-            .filter(|rec| active_ids.contains(&rec.thing_id))
+            .filter(|rec| {
+                guard
+                    .id_to_paths
+                    .get(&rec.thing_id)
+                    .is_some_and(|paths| !paths.is_empty())
+            })
             .cloned()
             .collect()
     }

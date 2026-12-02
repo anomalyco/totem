@@ -25,6 +25,7 @@ use reqwest::{Certificate, Method};
 use rustls::pki_types::CertificateDer;
 use rustls::RootCertStore;
 use serde::de::DeserializeOwned;
+use serde::Deserialize;
 use serde::Serialize;
 use tokio::sync::watch;
 use totem_core::{EgressRule, Event};
@@ -693,6 +694,7 @@ fn format_reqwest_error(context: &str, err: reqwest::Error) -> SdkError {
 }
 
 async fn read_capped_body(mut response: reqwest::Response, max_bytes: usize) -> SdkResult<Vec<u8>> {
+    let mut hinted_len = 0usize;
     if let Some(content_len) = response.content_length() {
         let len_usize = usize::try_from(content_len).unwrap_or(usize::MAX);
         if len_usize > max_bytes {
@@ -701,9 +703,15 @@ async fn read_capped_body(mut response: reqwest::Response, max_bytes: usize) -> 
                 actual: Some(len_usize),
             });
         }
+        hinted_len = len_usize;
     }
 
-    let mut buf = Vec::new();
+    // Pre-size from the advertised (already cap-checked) length so the body does not go
+    // through repeated doubling reallocations. The hint is additionally capped well below
+    // `max_bytes` so a peer advertising a huge Content-Length and then stalling cannot make
+    // every in-flight request reserve the full cap up front.
+    const MAX_PREALLOC_BYTES: usize = 64 * 1024;
+    let mut buf = Vec::with_capacity(hinted_len.min(MAX_PREALLOC_BYTES));
     while let Some(chunk) = response
         .chunk()
         .await
@@ -808,11 +816,18 @@ impl SseEvent {
 pub struct SseDecoder {
     max_line_bytes: usize,
     max_event_bytes: usize,
+    /// Reused across lines: taking it for decoding and dropping it would allocate and free
+    /// one buffer per SSE line.
     line_buf: Vec<u8>,
     event_type: Option<String>,
     event_id: Option<String>,
     retry_ms: Option<u64>,
-    data_lines: Vec<String>,
+    /// Accumulated `data:` field values joined with `\n`, exactly as `Vec<String>::join("\n")`
+    /// would produce, without one `String` allocation per data line.
+    data: String,
+    /// `data:` lines seen for the current event. A `data:` line with an empty value still
+    /// produces an event, so emptiness of `data` cannot stand in for "no data line".
+    has_data: bool,
     event_bytes: usize,
 }
 
@@ -831,7 +846,8 @@ impl SseDecoder {
             event_type: None,
             event_id: None,
             retry_ms: None,
-            data_lines: Vec::new(),
+            data: String::new(),
+            has_data: false,
             event_bytes: 0,
         }
     }
@@ -861,8 +877,13 @@ impl SseDecoder {
                 if self.line_buf.last() == Some(&b'\r') {
                     self.line_buf.pop();
                 }
+                // Decode from a temporarily owned buffer, then hand the allocation back so
+                // the next line reuses it instead of allocating again.
                 let raw_line = std::mem::take(&mut self.line_buf);
-                if let Some(ev) = self.process_raw_line(&raw_line) {
+                let produced = self.process_raw_line(&raw_line);
+                self.line_buf = raw_line;
+                self.line_buf.clear();
+                if let Some(ev) = produced {
                     out.push(ev);
                 }
             } else {
@@ -891,7 +912,10 @@ impl SseDecoder {
                 self.line_buf.pop();
             }
             let raw_line = std::mem::take(&mut self.line_buf);
-            if let Some(ev) = self.process_raw_line(&raw_line) {
+            let produced = self.process_raw_line(&raw_line);
+            self.line_buf = raw_line;
+            self.line_buf.clear();
+            if let Some(ev) = produced {
                 out.push(ev);
             }
         }
@@ -905,7 +929,8 @@ impl SseDecoder {
         self.event_type = None;
         self.event_id = None;
         self.retry_ms = None;
-        self.data_lines.clear();
+        self.data.clear();
+        self.has_data = false;
         self.event_bytes = 0;
     }
 
@@ -951,7 +976,11 @@ impl SseDecoder {
                     }));
                 }
                 self.event_bytes = next_bytes;
-                self.data_lines.push(raw_val.to_string());
+                if self.has_data {
+                    self.data.push('\n');
+                }
+                self.data.push_str(raw_val);
+                self.has_data = true;
             }
             _ => {}
         }
@@ -962,11 +991,13 @@ impl SseDecoder {
         let event = self.event_type.take();
         let id = self.event_id.take();
         let retry_ms = self.retry_ms.take();
+        let has_data = self.has_data;
+        self.has_data = false;
         self.event_bytes = 0;
-        if self.data_lines.is_empty() {
+        if !has_data {
             return None;
         }
-        let data = std::mem::take(&mut self.data_lines).join("\n");
+        let data = std::mem::take(&mut self.data);
         Some(Ok(SseEvent {
             event,
             id,
@@ -1006,7 +1037,11 @@ where
                 let Some(delivery) = maybe_delivery else {
                     return Ok(());
                 };
-                if let Ok(tick) = serde_json::from_value::<ClockTick>(delivery.event.payload.clone()) {
+                // Deserialize straight from the borrowed payload (serde_json implements
+                // `Deserializer` for `&Value`) so no tick clones the whole JSON payload.
+                // The borrow ends with this statement, before `delivery.event` is moved.
+                let parsed_tick = ClockTick::deserialize(&delivery.event.payload).ok();
+                if let Some(tick) = parsed_tick {
                     if let Err(err) = on_tick(tick, delivery.event).await {
                         tracing::warn!(error = %err, "clock poller iteration failed");
                     }
@@ -1111,12 +1146,27 @@ pub fn is_non_public_ip(ip: IpAddr) -> bool {
 }
 
 fn host_pattern_matches(pattern: &str, host: &str) -> bool {
-    let pat = pattern.to_ascii_lowercase();
-    if pat == "*" || pat == host {
+    // `host` is already ASCII-lowercased by the caller, so comparing with `eq_ignore_ascii_case`
+    // is exactly `pattern.to_ascii_lowercase() == host` without the allocation.
+    if pattern == "*" || pattern.eq_ignore_ascii_case(host) {
         return true;
     }
-    if let Some(suffix) = pat.strip_prefix("*.") {
-        return host == suffix || host.ends_with(&format!(".{suffix}"));
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        if suffix.eq_ignore_ascii_case(host) {
+            return true;
+        }
+        // `host.ends_with(".{suffix}")` on bytes: byte indexing keeps this panic-free for
+        // non-ASCII hosts and allocation-free.
+        let host_bytes = host.as_bytes();
+        let suffix_bytes = suffix.as_bytes();
+        if host_bytes.len() > suffix_bytes.len() {
+            let split = host_bytes.len() - suffix_bytes.len();
+            if host_bytes[split - 1] == b'.'
+                && host_bytes[split..].eq_ignore_ascii_case(suffix_bytes)
+            {
+                return true;
+            }
+        }
     }
     false
 }

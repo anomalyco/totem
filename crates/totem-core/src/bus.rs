@@ -34,6 +34,14 @@ use crate::schema::{SafetyClass, Schema, SchemaName, SchemaRegistry, SubscriberC
 const MAX_CAUSALITY_CACHE: usize = 8192;
 const MAX_SEEN_CORRELATIONS: usize = 16384;
 
+/// Number of independent serialization stripes for retained emits.
+///
+/// Retained emits that share a `(ThingId, SchemaName)` key must reach every route in the
+/// same order they updated the retained map, otherwise a subscriber can end up holding an
+/// older value than `retained_event` reports. Striping keeps emits for *different* keys
+/// fully parallel instead of serializing the whole bus behind one guard.
+const RETAINED_ORDER_STRIPES: usize = 64;
+
 /// Upper bound on any single request deadline to prevent arithmetic overflow panics (H5).
 pub const MAX_REQUEST_DEADLINE_MS: u64 = 300_000;
 
@@ -245,7 +253,6 @@ pub struct Subscription {
     queue: Arc<RouteQueue>,
     bus: Weak<EventBus>,
 }
-
 impl Subscription {
     pub fn route_id(&self) -> RouteId {
         self.route_id
@@ -308,8 +315,19 @@ pub struct EventBus {
     paths: Arc<PathTree>,
     schemas: Arc<SchemaRegistry>,
     grants: Arc<GrantTable>,
-    retained: RwLock<HashMap<(ThingId, SchemaName), Event>>,
-    routes: RwLock<HashMap<RouteId, RouteEntry>>,
+    /// In-memory last-value map (Invariant 5), keyed by `ThingId` then `SchemaName` so a
+    /// lookup never has to clone a `SchemaName` key. Values are shared behind `Arc`, so a
+    /// retained emit and every fan-out copy reference one immutable event.
+    retained: RwLock<HashMap<ThingId, HashMap<SchemaName, Arc<Event>>>>,
+    /// Serializes retained emits that share a `(ThingId, SchemaName)` key, so the order a
+    /// subscriber observes always matches the order the retained map was updated in.
+    ///
+    /// Each stripe is an exclusively-held `RwLock<()>` (only writers ever take one).
+    /// Acquisition order is stripe -> retained -> routes. `subscribe` never takes a stripe,
+    /// and nothing reachable from the fan-out takes one either, so this cannot introduce a
+    /// cycle with the `retained` -> `routes` order.
+    retained_order: Box<[RwLock<()>]>,
+    routes: RwLock<HashMap<RouteId, Arc<RouteEntry>>>,
     rate_limiter: RwLock<RateLimiter>,
     causality_ring: RwLock<CausalityRing>,
     seen_correlations: RwLock<CorrelationRing>,
@@ -363,6 +381,10 @@ impl EventBus {
             schemas,
             grants,
             retained: RwLock::new(HashMap::new()),
+            retained_order: (0..RETAINED_ORDER_STRIPES)
+                .map(|_| RwLock::new(()))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             routes: RwLock::new(HashMap::new()),
             rate_limiter: RwLock::new(RateLimiter::default()),
             causality_ring: RwLock::new(CausalityRing::default()),
@@ -412,13 +434,14 @@ impl EventBus {
     pub fn retained_event(&self, thing_id: ThingId, schema: &SchemaName) -> Option<Event> {
         self.retained
             .read()
-            .get(&(thing_id, schema.clone()))
-            .cloned()
+            .get(&thing_id)?
+            .get(schema)
+            .map(|shared| (**shared).clone())
     }
 
     /// Eagerly evicts all in-memory retained events belonging to `thing_id` (e.g. after hardware replacement).
     pub(crate) fn evict_retained_for_thing(&self, thing_id: ThingId) {
-        self.retained.write().retain(|(tid, _), _| *tid != thing_id);
+        self.retained.write().remove(&thing_id);
     }
 
     /// Returns a snapshot of a pending `Ask` payload by `approval_id`.
@@ -453,10 +476,15 @@ impl EventBus {
     }
 
     fn mark_session_tainted_if_non_human(&self, principal: &PrincipalId, event: &Event) {
-        if event.provenance.tainted_by_external
-            && !matches!(event.kind, EventKind::Rejection { .. })
-            && self.grants.principal_kind(principal) != PrincipalKind::Human
-        {
+        // Fast path: an untainted event can never mark a session, so no guard is taken.
+        if !event.provenance.tainted_by_external {
+            return;
+        }
+        if matches!(event.kind, EventKind::Rejection { .. }) {
+            return;
+        }
+        let (kind, _) = self.grants.principal_meta(principal);
+        if kind != PrincipalKind::Human {
             self.tainted_principals.write().insert(principal.clone());
         }
     }
@@ -626,8 +654,9 @@ impl EventBus {
             // never stall live bus traffic during the retained scan.
             let retained_guard = self.retained.read();
 
-            let mut snapshot: Vec<Event> = retained_guard
+            let mut snapshot: Vec<Arc<Event>> = retained_guard
                 .values()
+                .flat_map(|per_schema| per_schema.values())
                 .filter(|ev| route.filter.schema.matches(&ev.schema))
                 .cloned()
                 .collect();
@@ -651,10 +680,11 @@ impl EventBus {
                 else {
                     continue;
                 };
-                let mut replayed = ev;
+                // Only the projected copy is materialized; the retained entry itself stays shared.
+                let mut replayed = (*ev).clone();
                 replayed.path = live_path;
                 if self.can_deliver_to_route(&route, &replayed, now) {
-                    let outcome = queue.push_retained(replayed.clone());
+                    let outcome = queue.push_retained(Arc::new(replayed.clone()));
                     if matches!(outcome, PushOutcome::Enqueued | PushOutcome::Deduplicated) {
                         self.mark_session_tainted_if_non_human(&route.subscriber, &replayed);
                     }
@@ -666,10 +696,10 @@ impl EventBus {
                 let mut routes_guard = self.routes.write();
                 routes_guard.insert(
                     route_id,
-                    RouteEntry {
+                    Arc::new(RouteEntry {
                         route: route.clone(),
                         queue: Arc::clone(&queue),
-                    },
+                    }),
                 );
             }
             drop(retained_guard);
@@ -679,10 +709,10 @@ impl EventBus {
         } else {
             self.routes.write().insert(
                 route_id,
-                RouteEntry {
+                Arc::new(RouteEntry {
                     route: route.clone(),
                     queue: Arc::clone(&queue),
-                },
+                }),
             );
         }
 
@@ -690,9 +720,14 @@ impl EventBus {
         // re-checking liveness under the write guard in case the Thing was re-mounted meanwhile.
         if !stale_retained.is_empty() {
             let mut retained_guard = self.retained.write();
-            for key in stale_retained {
-                if self.paths.paths_for(key.0).is_empty() {
-                    retained_guard.remove(&key);
+            for (thing_id, schema) in stale_retained {
+                if !self.paths.has_mounts(thing_id) {
+                    if let Some(per_schema) = retained_guard.get_mut(&thing_id) {
+                        per_schema.remove(&schema);
+                        if per_schema.is_empty() {
+                            retained_guard.remove(&thing_id);
+                        }
+                    }
                 }
             }
         }
@@ -712,7 +747,7 @@ impl EventBus {
         live_paths: &[Path],
         target: &GrantTarget,
     ) -> Option<Path> {
-        let primary = self.paths.get(thing_id).map(|rec| rec.primary_path);
+        let primary = self.paths.primary_path_of(thing_id);
         live_paths
             .iter()
             .filter(|candidate| Some(*candidate) == primary.as_ref())
@@ -758,10 +793,11 @@ impl EventBus {
             )));
         }
 
-        // C5: Reject unregistered schemas.
+        // C5: Reject unregistered schemas. The descriptor is shared behind `Arc`, so this
+        // costs one reference-count bump instead of a deep clone of its JSON Schema.
         let schema_desc = self
             .schemas
-            .get(&event.schema)
+            .get_arc(&event.schema)
             .ok_or_else(|| CoreError::SchemaNotFound(event.schema.to_string()))?;
 
         // C1: Resolve path authoritatively and reject unknown paths or spoofed ThingIds.
@@ -839,8 +875,6 @@ impl EventBus {
             }
         }
 
-        let dispatched = self.prepare_dispatched_copy(&event);
-
         // N1: Record causality, update retained state, fan out to all routes (isolating any
         // lagging Reliable route to its own queue so it NEVER fails emits/responses for anyone
         // else), and resolve pending request waiters immediately.
@@ -849,33 +883,81 @@ impl EventBus {
             event_id,
             CausalityRecord {
                 provenance: event.provenance,
-                remaining_hop_count: dispatched.causality.hop_count,
+                remaining_hop_count: event.causality.hop_count.saturating_sub(1),
                 trace_id: event.causality.trace_id,
                 pre_dispatch_visited_buses: pre_dispatch_visited,
             },
         );
 
-        // Update retained state and fan out to all routes under a SINGLE `retained` write guard.
-        // `subscribe` acquires `retained.read()` BEFORE `routes.write()`, so holding the write
-        // guard across both steps guarantees a subscriber can never snapshot a retained event
-        // that this emit has not yet dispatched — eliminating both duplicate delivery and
-        // live-before-retained reordering during a concurrent subscribe.
-        let _dispatch_res = {
-            let mut retained_guard = self.retained.write();
-            if schema_desc.retained && !schema_desc.ephemeral {
-                retained_guard.insert((event.thing_id, event.schema.clone()), event.clone());
-            }
-            self.dispatch_to_routes(&dispatched, now)
-        };
+        // The event is immutable from here on, so every consumer shares one allocation:
+        // the retained map, the dispatched copy and each route queue hold `Arc`s.
+        let original = Arc::new(event);
+        let dispatched = Arc::new(self.prepare_dispatched_copy(&original));
+
+        // Retained state + route snapshot + fan-out.
+        //
+        // `subscribe` acquires `retained.read()` BEFORE `routes.write()`, so a retained emit
+        // MUST take `retained.write()` across BOTH the retained insert and the route snapshot:
+        // that makes "is this event already in the retained map" and "did this subscriber exist
+        // when the event was dispatched" a single atomic decision, so a subscriber can neither
+        // miss the event nor receive it twice. Everything expensive (grant evaluation per route,
+        // queue pushes) happens AFTER both guards are released.
+        //
+        // A non-retained schema never enters the retained map and can never be replayed, so it
+        // needs no retained guard at all — the fast path never touches it.
+        if schema_desc.retained && !schema_desc.ephemeral {
+            // Same-key retained emits are serialized end to end so the order a subscriber
+            // observes matches the order the retained map was updated in (last value wins).
+            let stripe = self.retained_stripe(original.thing_id, &original.schema);
+            let _order_guard = stripe.write();
+            let entries: Vec<Arc<RouteEntry>> = {
+                let mut retained_guard = self.retained.write();
+                // Invariant 1: never keep retained state for a Thing that lost its last mount
+                // (hardware replaced or unmounted) while this emit was in flight, so replaced
+                // hardware can never leak stale state to a later subscriber. Any entry left by
+                // an earlier emit is dropped too, so the retained map never reports a value
+                // older than one a live subscriber has already received.
+                if self.paths.has_mounts(original.thing_id) {
+                    retained_guard
+                        .entry(original.thing_id)
+                        .or_default()
+                        .insert(original.schema.clone(), Arc::clone(&original));
+                } else if let Some(per_schema) = retained_guard.get_mut(&original.thing_id) {
+                    per_schema.remove(&original.schema);
+                    if per_schema.is_empty() {
+                        retained_guard.remove(&original.thing_id);
+                    }
+                }
+                self.routes.read().values().cloned().collect()
+            };
+            let fanout_mounted_at = self.paths.mounted_at(original.thing_id, &original.path);
+            self.dispatch_to_entries(
+                &entries,
+                &dispatched,
+                now,
+                &schema_desc,
+                fanout_mounted_at,
+            );
+        } else {
+            let entries: Vec<Arc<RouteEntry>> = self.routes.read().values().cloned().collect();
+            let fanout_mounted_at = self.paths.mounted_at(original.thing_id, &original.path);
+            self.dispatch_to_entries(
+                &entries,
+                &dispatched,
+                now,
+                &schema_desc,
+                fanout_mounted_at,
+            );
+        }
 
         // H2, C4, & C5: Resolve awaiting request waiter ONLY if authorized AND requester can receive it.
-        if let EventKind::Response { correlation_id } = event.kind {
+        if let EventKind::Response { correlation_id } = original.kind {
             let waiter = {
                 let mut pending = self.pending_requests.write();
                 let authorized = pending.get(&correlation_id).is_some_and(|w| {
-                    w.thing_id == event.thing_id
-                        && w.path == event.path
-                        && w.allowed_responders.contains(&event.emitter)
+                    w.thing_id == original.thing_id
+                        && w.path == original.path
+                        && w.allowed_responders.contains(&original.emitter)
                 });
                 if authorized {
                     pending.remove(&correlation_id)
@@ -888,15 +970,15 @@ impl EventBus {
                 if self.can_deliver_to_principal(&waiter.requester, &dispatched, now) {
                     // C4: Sticky session taint when a non-Human requester receives a tainted Response.
                     self.mark_session_tainted_if_non_human(&waiter.requester, &dispatched);
-                    let _ = waiter.responder.send(dispatched);
+                    let _ = waiter.responder.send((*dispatched).clone());
                 } else {
                     let rejection = self.build_synthetic_rejection(
-                        &event,
+                        &original,
                         correlation_id,
                         RejectionReason::Denied {
                             detail: format!(
                                 "requester '{}' is not permitted to receive response schema '{}'",
-                                waiter.requester, event.schema
+                                waiter.requester, original.schema
                             ),
                         },
                     );
@@ -1148,12 +1230,12 @@ impl EventBus {
             }
         }
 
-        let dispatched = self.prepare_dispatched_copy(&event);
+        let dispatched = Arc::new(self.prepare_dispatched_copy(&event));
         let dispatch_now = Utc::now();
 
         // M4 & H2: Identify eligible request handlers vs passive observers before dispatching.
         let explicit_owner = self.paths.owner_of(event.thing_id);
-        let candidate_routes: Vec<(Route, Arc<RouteQueue>)> = self
+        let candidate_routes: Vec<Arc<RouteEntry>> = self
             .routes
             .read()
             .values()
@@ -1161,11 +1243,12 @@ impl EventBus {
                 e.route.filter.matches(&dispatched)
                     && self.can_deliver_to_route(&e.route, &dispatched, dispatch_now)
             })
-            .map(|e| (e.route.clone(), Arc::clone(&e.queue)))
+            .cloned()
             .collect();
 
         let mut handler_responders = HashSet::new();
-        for (route, _) in &candidate_routes {
+        for entry in &candidate_routes {
+            let route = &entry.route;
             if route.is_request_handler() {
                 if let Some(ref owner) = explicit_owner {
                     if &route.subscriber == owner {
@@ -1228,8 +1311,9 @@ impl EventBus {
         );
 
         let mut delivered_to_handler = 0usize;
-        for (route, queue) in candidate_routes {
-            let outcome = queue.push(dispatched.clone());
+        for entry in &candidate_routes {
+            let route = &entry.route;
+            let outcome = entry.queue.push(Arc::clone(&dispatched));
             if matches!(outcome, PushOutcome::Enqueued | PushOutcome::Deduplicated) {
                 self.mark_session_tainted_if_non_human(&route.subscriber, &dispatched);
                 if route.is_request_handler()
@@ -1539,6 +1623,16 @@ impl EventBus {
         dispatched
     }
 
+    /// Picks the serialization stripe for a `(ThingId, SchemaName)` retained key.
+    fn retained_stripe(&self, thing_id: ThingId, schema: &SchemaName) -> &RwLock<()> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        thing_id.hash(&mut hasher);
+        schema.as_str().hash(&mut hasher);
+        let index = (hasher.finish() as usize) % RETAINED_ORDER_STRIPES;
+        &self.retained_order[index]
+    }
+
     fn can_deliver_to_principal(
         &self,
         principal: &PrincipalId,
@@ -1564,10 +1658,32 @@ impl EventBus {
         event: &Event,
         now: DateTime<Utc>,
     ) -> bool {
-        let Some(schema_desc) = self.schemas.get(&event.schema) else {
+        let Some(schema_desc) = self.schemas.get_arc(&event.schema) else {
             return false;
         };
         let mounted_at = self.paths.mounted_at(event.thing_id, &event.path);
+        self.can_deliver_with_class_cached(
+            principal,
+            subscriber_class,
+            event,
+            now,
+            &schema_desc,
+            mounted_at,
+        )
+    }
+
+    /// Same decision as [`Self::can_deliver_with_class`], reusing a schema descriptor and
+    /// mount timestamp the caller already resolved for this event. On the fan-out path this
+    /// removes one schema lookup and one path-tree lookup per route per event.
+    fn can_deliver_with_class_cached(
+        &self,
+        principal: &PrincipalId,
+        subscriber_class: SubscriberClass,
+        event: &Event,
+        now: DateTime<Utc>,
+        schema_desc: &Schema,
+        thing_mounted_at: Option<DateTime<Utc>>,
+    ) -> bool {
         let check = GrantCheck {
             principal,
             subscriber_class,
@@ -1577,7 +1693,7 @@ impl EventBus {
             schema: &event.schema,
             schema_ephemeral: schema_desc.ephemeral,
             schema_safety: schema_desc.safety,
-            thing_mounted_at: mounted_at,
+            thing_mounted_at,
             provenance: event.provenance,
             hop_count: event.causality.hop_count,
             now,
@@ -1585,37 +1701,69 @@ impl EventBus {
         matches!(self.grants.evaluate(&check), GrantDecision::Allow { .. })
     }
 
-    fn dispatch_to_routes(&self, event: &Event, now: DateTime<Utc>) -> DispatchOutcome {
-        let entries: Vec<(Route, Arc<RouteQueue>)> = self
-            .routes
-            .read()
-            .values()
-            .map(|e| (e.route.clone(), Arc::clone(&e.queue)))
-            .collect();
-
+    /// Fans `event` out to an already-snapshotted route list.
+    ///
+    /// Called with NO bus-level guard held: grant evaluation and queue pushes must never run
+    /// under the retained or routes guard.
+    fn dispatch_to_entries(
+        &self,
+        entries: &[Arc<RouteEntry>],
+        event: &Arc<Event>,
+        now: DateTime<Utc>,
+        schema_desc: &Schema,
+        mounted_at: Option<DateTime<Utc>>,
+    ) -> DispatchOutcome {
         let mut delivered = 0usize;
         let mut lagged_routes = 0usize;
-        for (route, queue) in entries {
-            if route.filter.matches(event) && self.can_deliver_to_route(&route, event, now) {
-                match queue.push(event.clone()) {
-                    PushOutcome::Enqueued | PushOutcome::Deduplicated => {
-                        self.mark_session_tainted_if_non_human(&route.subscriber, event);
-                        delivered += 1;
-                    }
-                    PushOutcome::QueueFull => {
-                        // N1: Backpressure is isolated strictly to this lagging route (queue
-                        // already recorded dropped_count & lagged=true without poisoning
-                        // idempotency keys); healthy routes and the emitter proceed normally.
-                        lagged_routes += 1;
-                    }
-                    PushOutcome::Closed => {}
+        for entry in entries {
+            let route = &entry.route;
+            if !route.filter.matches(event) {
+                continue;
+            }
+            let effective_class = self
+                .grants
+                .registered_subscriber_class(&route.subscriber)
+                .unwrap_or(route.subscriber_class);
+            if !self.can_deliver_with_class_cached(
+                &route.subscriber,
+                effective_class,
+                event,
+                now,
+                schema_desc,
+                mounted_at,
+            ) {
+                continue;
+            }
+            match entry.queue.push(Arc::clone(event)) {
+                PushOutcome::Enqueued | PushOutcome::Deduplicated => {
+                    self.mark_session_tainted_if_non_human(&route.subscriber, event);
+                    delivered += 1;
                 }
+                PushOutcome::QueueFull => {
+                    // N1: Backpressure is isolated strictly to this lagging route (queue
+                    // already recorded dropped_count & lagged=true without poisoning
+                    // idempotency keys); healthy routes and the emitter proceed normally.
+                    lagged_routes += 1;
+                }
+                PushOutcome::Closed => {}
             }
         }
         DispatchOutcome {
             delivered,
             lagged_routes,
         }
+    }
+
+    fn dispatch_to_routes(&self, event: &Arc<Event>, now: DateTime<Utc>) -> DispatchOutcome {
+        let Some(schema_desc) = self.schemas.get_arc(&event.schema) else {
+            return DispatchOutcome {
+                delivered: 0,
+                lagged_routes: 0,
+            };
+        };
+        let mounted_at = self.paths.mounted_at(event.thing_id, &event.path);
+        let entries: Vec<Arc<RouteEntry>> = self.routes.read().values().cloned().collect();
+        self.dispatch_to_entries(&entries, event, now, &schema_desc, mounted_at)
     }
 
     fn build_synthetic_rejection(
@@ -1658,7 +1806,7 @@ impl EventBus {
         reason: RejectionReason,
     ) -> Event {
         let rejection = self.build_synthetic_rejection(request, correlation_id, reason);
-        let _ = self.dispatch_to_routes(&rejection, Utc::now());
+        let _ = self.dispatch_to_routes(&Arc::new(rejection.clone()), Utc::now());
         rejection
     }
 
@@ -1691,7 +1839,7 @@ impl EventBus {
             emitter: PrincipalId::new("/system/bus").expect("static bus principal is valid"),
             idempotency_key: None,
         };
-        let _ = self.dispatch_to_routes(&event, Utc::now());
+        let _ = self.dispatch_to_routes(&Arc::new(event.clone()), Utc::now());
         event
     }
 }
