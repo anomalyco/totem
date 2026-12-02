@@ -1,0 +1,23 @@
+# Standalone package: the empty [workspace] table keeps Cargo from adopting the
+# repository root workspace, whose members do not include this example.
+[workspace]
+
+[package]
+name = "wasm-weather-adapter"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Clean-room WebAssembly Component weather polling adapter for Totem"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+totem-wasm-guest-sdk = { path = "../../crates/totem-wasm-guest-sdk" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

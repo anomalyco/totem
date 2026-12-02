@@ -2,13 +2,16 @@
 //!
 //! Supports both WebAssembly Component Model binaries and core WebAssembly modules.
 //! Enforces zero ambient authority with a default-deny **allowlist**: only explicitly
-//! permitted `totem:*` and safe non-FS/non-socket WASI imports are allowed, and
-//! capability-sensitive imports (egress, hardware, secrets) must match declared
-//! `SandboxCapability` entries in the adapter manifest.
+//! permitted `totem:*` and safe non-FS/non-socket WASI imports are allowed.
+//! Standalone capability-sensitive interfaces (such as `wasi:http/*`, `totem:adapter/hardware`,
+//! and `totem:adapter/direct-secret`) must match declared `SandboxCapability` entries in the
+//! adapter manifest; the unified `totem:adapter/host` WIT world interface is statically
+//! allowlisted because `totem-wasm-host` dynamically enforces `manifest.sandbox` (egress hosts
+//! and secret bindings) via `EgressBroker` on every host call.
 
 use serde::{Deserialize, Serialize};
 use totem_core::{EgressRule, SandboxCapability, SecretMode};
-use wasmparser::{Encoding, Parser, Payload};
+use wasmparser::{ComponentTypeRef, Encoding, Parser, Payload, TypeBounds};
 
 use crate::error::RegistryError;
 
@@ -67,6 +70,7 @@ pub fn inspect_and_verify_wasm(
     }
 
     let mut format: Option<WasmBinaryFormat> = None;
+    let mut depth: usize = 0;
     let mut imports = Vec::new();
     let parser = Parser::new(0);
 
@@ -81,9 +85,14 @@ pub fn inspect_and_verify_wasm(
                         Encoding::Component => WasmBinaryFormat::Component,
                         Encoding::Module => WasmBinaryFormat::CoreModule,
                     });
+                } else {
+                    depth = depth.saturating_add(1);
                 }
             }
-            Payload::ImportSection(reader) => {
+            Payload::End(_) => {
+                depth = depth.saturating_sub(1);
+            }
+            Payload::ImportSection(reader) if depth == 0 && format == Some(WasmBinaryFormat::CoreModule) => {
                 for import in reader {
                     let import = import.map_err(|e| {
                         RegistryError::WasmValidation(format!("invalid import section entry: {e}"))
@@ -94,13 +103,18 @@ pub fn inspect_and_verify_wasm(
                     });
                 }
             }
-            Payload::ComponentImportSection(reader) => {
+            Payload::ComponentImportSection(reader) if depth == 0 && format == Some(WasmBinaryFormat::Component) => {
                 for import in reader {
                     let import = import.map_err(|e| {
                         RegistryError::WasmValidation(format!(
                             "invalid component import section entry: {e}"
                         ))
                     })?;
+                    // Pure WIT type-equality aliases (e.g. `use types.{adapter-error, event-envelope}`)
+                    // carry zero executable or resource authority.
+                    if matches!(import.ty, ComponentTypeRef::Type(TypeBounds::Eq(_))) {
+                        continue;
+                    }
                     imports.push(WasmImport {
                         module: import.name.0.to_string(),
                         name: String::new(),
@@ -211,13 +225,26 @@ fn matches_wit_interface(module_lc: &str, base: &str) -> bool {
 
 fn is_always_allowed_import(module: &str, name: &str) -> bool {
     const SAFE_WIT_INTERFACES: &[&str] = &[
-        // Totem core adapter bus interfaces
+        // Totem core adapter WIT world interfaces (capability-gated dynamically by host)
+        "totem:adapter/host",
         "totem:adapter/bus",
         "totem:adapter/events",
         "totem:adapter/types",
         "totem:adapter/logging",
         "totem:adapter/clock",
-        // Safe WASI Preview 2 non-FS, non-socket, non-env interfaces
+        // Safe WASI Preview 2 non-FS, non-socket runtime interfaces required by Rust `wasm32-wasip2`
+        // (bound to zero-ambient-authority stubs in `totem-wasm-host`: empty env/args, closed stdin,
+        // sink stdout/stderr, non-TTY terminals, no filesystem, no sockets)
+        "wasi:cli/environment",
+        "wasi:cli/exit",
+        "wasi:cli/stdin",
+        "wasi:cli/stdout",
+        "wasi:cli/stderr",
+        "wasi:cli/terminal-input",
+        "wasi:cli/terminal-output",
+        "wasi:cli/terminal-stdin",
+        "wasi:cli/terminal-stdout",
+        "wasi:cli/terminal-stderr",
         "wasi:clocks/wall-clock",
         "wasi:clocks/monotonic-clock",
         "wasi:random/random",

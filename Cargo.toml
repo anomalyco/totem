@@ -16,6 +16,7 @@ members = [
     "crates/totem-adapter-flow",
     "crates/totem-adapter-clock",
     "crates/totem-wasm-host",
+    "crates/totem-wasm-guest-sdk",
     "crates/totem-adapter-vault",
     "crates/totem-adapter-lutron",
     "crates/totem-adapter-hue",

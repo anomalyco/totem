@@ -1,0 +1,12 @@
+[package]
+name = "totem-wasm-guest-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Guest SDK for sandboxed WebAssembly Totem Adapters: typed Event, Path and Schema helpers over the totem:adapter@0.1.0 WIT world"
+
+[dependencies]
+wit-bindgen = "0.57.1"
+serde.workspace = true
+serde_json.workspace = true

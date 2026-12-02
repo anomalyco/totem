@@ -1,6 +1,8 @@
 //! Deterministic CPU fuel, host-call fuel, heap caps, and memory/table resource limits
 //! for sandboxed WASM adapters.
 
+use std::time::Duration;
+
 use wasmtime::{StoreLimits, StoreLimitsBuilder};
 
 /// Resource caps enforced on every sandboxed WASM adapter `Store`.
@@ -34,6 +36,10 @@ pub struct SandboxLimits {
     /// Number of failures on a single event before acking & dropping it as a poison pill
     /// (re-instantiating the WASM sandbox rather than killing the adapter).
     pub max_event_failures_before_drop: u32,
+    /// Maximum number of WASI Component Model resource handles (`ResourceTable`) per sandbox store.
+    pub max_wasi_resources: usize,
+    /// Wall-clock timeout per guest invocation (`init` or `on_event`) preventing WASI poll/sleep hangs.
+    pub call_timeout: Duration,
 }
 
 impl Default for SandboxLimits {
@@ -52,6 +58,8 @@ impl Default for SandboxLimits {
             max_cached_things: 1024,
             max_host_call_bytes: 2 * 1024 * 1024, // 2 MiB
             max_event_failures_before_drop: 1,
+            max_wasi_resources: 256,
+            call_timeout: Duration::from_secs(30),
         }
     }
 }

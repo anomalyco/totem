@@ -115,25 +115,30 @@ impl WasmAdapter {
         thing_cache: HashMap<Path, ThingId>,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<Option<WasmInstance>, CoreError> {
-        let mut instance = self
-            .runtime
-            .instantiate(
-                &self.compiled,
-                ctx.manifest().clone(),
-                ctx.clone(),
-                Arc::clone(&self.broker),
-                self.limits,
-                thing_cache,
-            )
-            .await
-            .map_err(|e| CoreError::Adapter(e.to_string()))?;
+        let instantiate_and_run = async {
+            let mut instance = self
+                .runtime
+                .instantiate(
+                    &self.compiled,
+                    ctx.manifest().clone(),
+                    ctx.clone(),
+                    Arc::clone(&self.broker),
+                    self.limits,
+                    thing_cache,
+                )
+                .await
+                .map_err(|e| CoreError::Adapter(e.to_string()))?;
+
+            instance
+                .call_init()
+                .await
+                .map_err(|e| CoreError::Adapter(e.to_string()))?;
+            Ok::<WasmInstance, CoreError>(instance)
+        };
 
         tokio::select! {
             _ = wait_for_shutdown(shutdown) => Ok(None),
-            res = instance.call_init() => {
-                res.map_err(|e| CoreError::Adapter(e.to_string()))?;
-                Ok(Some(instance))
-            }
+            res = instantiate_and_run => Ok(Some(res?)),
         }
     }
 

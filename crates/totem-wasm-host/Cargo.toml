@@ -28,9 +28,13 @@ wasmtime = { version = "51", default-features = false, features = [
     "std",
     "wat",
 ] }
+wasmtime-wasi = { version = "51", default-features = false, features = ["p2"] }
+wasmtime-wasi-io = "51"
 
 [dev-dependencies]
 axum.workspace = true
 hmac.workspace = true
+semver = "1"
 sha2.workspace = true
+totem-registry = { path = "../totem-registry" }
 wat = "1"

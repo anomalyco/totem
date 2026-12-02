@@ -18,7 +18,9 @@ use totem_adapter_vault::{EgressBroker, EgressRequest, EgressResponse, VaultErro
 use totem_core::{
     AdapterContext, AdapterManifest, Event, EventKind, Origin, Path, SchemaName, ThingId,
 };
+use wasmtime::component::ResourceTable;
 use wasmtime::StoreLimits;
+use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 use crate::limits::SandboxLimits;
 
@@ -94,6 +96,20 @@ pub struct HostState {
     pub component_host_fuel_charged: u64,
     /// Set to `true` if a Component Model host import exhausted the per-call fuel budget.
     pub component_host_fuel_exhausted: bool,
+    /// Zero-ambient-authority WASI p2 runtime context (empty env/args, closed stdin,
+    /// sink stdout/stderr, no filesystem preopens, no sockets).
+    pub wasi_ctx: WasiCtx,
+    /// Bounded WASI resource handle table preventing resource-handle host heap DoS.
+    pub resource_table: ResourceTable,
+}
+
+impl WasiView for HostState {
+    fn ctx(&mut self) -> WasiCtxView<'_> {
+        WasiCtxView {
+            ctx: &mut self.wasi_ctx,
+            table: &mut self.resource_table,
+        }
+    }
 }
 
 impl HostState {
@@ -105,6 +121,13 @@ impl HostState {
         initial_things: HashMap<Path, ThingId>,
     ) -> Self {
         let store_limits = limits.build_store_limits();
+        // Deny-by-default WASI context: ZERO env vars, ZERO CLI args, ZERO preopens,
+        // closed EOF stdin, discard stdout/stderr, no host sockets, tiny random cap.
+        let mut wasi_builder = WasiCtxBuilder::new();
+        wasi_builder.max_random_size(4096);
+        let wasi_ctx = wasi_builder.build();
+        let mut resource_table = ResourceTable::new();
+        resource_table.set_max_capacity(limits.max_wasi_resources);
         Self {
             manifest,
             ctx,
@@ -117,6 +140,8 @@ impl HostState {
             current_event: None,
             component_host_fuel_charged: 0,
             component_host_fuel_exhausted: false,
+            wasi_ctx,
+            resource_table,
         }
     }
 

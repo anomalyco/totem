@@ -1,0 +1,84 @@
+{
+  "name": "wasm-weather-adapter",
+  "version": "0.1.0",
+  "principal": "/adapters/weather",
+  "principal_kind": "adapter",
+  "subscriber_class": "standard",
+  "owned_prefix": "/adapters/weather",
+  "is_policy_adapter": false,
+  "schemas_emitted": [
+    "temperature@1"
+  ],
+  "schemas_accepted": [
+    "clock.tick@1",
+    "weather.config@1"
+  ],
+  "bus_grants": [
+    {
+      "id": "01940000-0000-7000-8000-000000000001",
+      "principal": "/adapters/weather",
+      "action": "emit",
+      "target": {
+        "kind": "path_glob",
+        "value": "/adapters/weather/**"
+      },
+      "schema": {
+        "kind": "exact",
+        "value": "temperature@1"
+      },
+      "effect": "allow",
+      "created_at": "2026-01-01T00:00:00Z",
+      "issued_by": "/system/root"
+    },
+    {
+      "id": "01940000-0000-7000-8000-000000000002",
+      "principal": "/adapters/weather",
+      "action": "receive",
+      "target": {
+        "kind": "path_glob",
+        "value": "/adapters/clock/**"
+      },
+      "schema": {
+        "kind": "exact",
+        "value": "clock.tick@1"
+      },
+      "effect": "allow",
+      "created_at": "2026-01-01T00:00:00Z",
+      "issued_by": "/system/root"
+    },
+    {
+      "id": "01940000-0000-7000-8000-000000000003",
+      "principal": "/adapters/weather",
+      "action": "receive",
+      "target": {
+        "kind": "exact_path",
+        "value": "/adapters/weather/config"
+      },
+      "schema": {
+        "kind": "exact",
+        "value": "weather.config@1"
+      },
+      "effect": "allow",
+      "created_at": "2026-01-01T00:00:00Z",
+      "issued_by": "/system/root"
+    }
+  ],
+  "sandbox": [
+    {
+      "kind": "egress",
+      "spec": {
+        "mode": "host_pattern",
+        "hosts": [
+          "api.weather.example"
+        ]
+      }
+    },
+    {
+      "kind": "secret",
+      "spec": {
+        "mode": "opaque_handle",
+        "handle": "secret://weather_api_key"
+      }
+    }
+  ]
+}

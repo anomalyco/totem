@@ -10,8 +10,11 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use totem_adapter_vault::{EgressBroker, EgressRequest};
 use totem_core::{AdapterContext, AdapterManifest, Event, Path, ThingId};
-use wasmtime::component::{Component, HasSelf, Linker as ComponentLinker};
+use wasmtime::component::{Component, HasData, HasSelf, Linker as ComponentLinker, ResourceTable};
 use wasmtime::{Caller, Config, Engine, Instance, Linker, Memory, Module, Store, Trap};
+use wasmtime_wasi::cli::{WasiCli, WasiCliView as _};
+use wasmtime_wasi::clocks::{WasiClocks, WasiClocksView as _};
+use wasmtime_wasi::WasiView;
 
 use crate::error::WasmHostError;
 use crate::limits::SandboxLimits;
@@ -20,6 +23,11 @@ use crate::wit_bindings;
 
 /// WebAssembly binary magic + component layer header (`\0asm\x0d\x00\x01\x00`).
 const COMPONENT_MAGIC: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+
+/// Number of fuel units between cooperative async yields back to the Tokio runtime.
+/// Ensures tight guest CPU or WASI call loops can always be preempted by `call_timeout`
+/// and `Supervisor::stop_adapter` shutdown signals without starving Tokio worker threads.
+const FUEL_ASYNC_YIELD_INTERVAL: u64 = 10_000;
 
 /// Compiled WebAssembly adapter artifact ready for sandboxed instantiation.
 #[derive(Clone)]
@@ -137,26 +145,49 @@ impl WasmRuntime {
         store
             .set_fuel(limits.fuel_per_call)
             .map_err(|e| WasmHostError::Runtime(format!("failed setting initial fuel: {e}")))?;
+        store
+            .fuel_async_yield_interval(Some(FUEL_ASYNC_YIELD_INTERVAL))
+            .map_err(|e| {
+                WasmHostError::Runtime(format!("failed setting fuel async yield interval: {e}"))
+            })?;
 
         match compiled {
             CompiledAdapter::Component(component) => {
-                // Deny-by-default: link ONLY `totem:adapter/host@0.1.0`.
+                // Deny-by-default: link `totem:adapter/host@0.1.0` plus ONLY the minimal
+                // zero-ambient-authority WASI p2 runtime interfaces required by Rust
+                // `wasm32-wasip2` components (empty env/args, closed stdin, sink stdio,
+                // non-TTY terminal, monotonic-clock, io). `wasi:filesystem/*`,
+                // `wasi:sockets/*`, `wasi:http/*`, `wasi:random/*`, and `wasi:clocks/wall-clock`
+                // are NEVER linked.
                 let mut linker = ComponentLinker::<HostState>::new(&self.engine);
                 wit_bindings::Adapter::add_to_linker::<HostState, HasSelf<HostState>>(
                     &mut linker,
                     |state| state,
                 )
                 .map_err(|e| WasmHostError::Instantiation(e.to_string()))?;
+                add_zero_authority_wasi_p2_to_linker(&mut linker)?;
 
-                let instance =
-                    wit_bindings::Adapter::instantiate_async(&mut store, component, &linker)
-                        .await
-                        .map_err(|e| classify_instantiation_error(e, limits.fuel_per_call))?;
+                let instance = match tokio::time::timeout(
+                    limits.call_timeout,
+                    wit_bindings::Adapter::instantiate_async(&mut store, component, &linker),
+                )
+                .await
+                {
+                    Ok(inner) => inner
+                        .map_err(|e| classify_instantiation_error(e, limits.fuel_per_call))?,
+                    Err(_) => {
+                        return Err(WasmHostError::Trap(format!(
+                            "guest component instantiation exceeded wall-clock timeout ({:?})",
+                            limits.call_timeout
+                        )));
+                    }
+                };
 
                 Ok(WasmInstance {
                     store,
                     limits,
                     kind: InstanceKind::Component(instance),
+                    poisoned: false,
                 })
             }
             CompiledAdapter::CoreModule(module) => {
@@ -164,15 +195,27 @@ impl WasmRuntime {
                 let mut linker = Linker::<HostState>::new(&self.engine);
                 register_core_host_imports(&mut linker)?;
 
-                let instance = linker
-                    .instantiate_async(&mut store, module)
-                    .await
-                    .map_err(|e| classify_instantiation_error(e, limits.fuel_per_call))?;
+                let instance = match tokio::time::timeout(
+                    limits.call_timeout,
+                    linker.instantiate_async(&mut store, module),
+                )
+                .await
+                {
+                    Ok(inner) => inner
+                        .map_err(|e| classify_instantiation_error(e, limits.fuel_per_call))?,
+                    Err(_) => {
+                        return Err(WasmHostError::Trap(format!(
+                            "guest core module instantiation exceeded wall-clock timeout ({:?})",
+                            limits.call_timeout
+                        )));
+                    }
+                };
 
                 Ok(WasmInstance {
                     store,
                     limits,
                     kind: InstanceKind::CoreModule(instance),
+                    poisoned: false,
                 })
             }
         }
@@ -189,21 +232,63 @@ pub struct WasmInstance {
     store: Store<HostState>,
     limits: SandboxLimits,
     kind: InstanceKind,
+    /// Set once a trap, fuel exhaustion, resource limit, or wall-clock timeout occurs,
+    /// preventing reuse of a potentially half-mutated guest instance until re-instantiation.
+    poisoned: bool,
 }
 
 impl WasmInstance {
-    /// Invokes the guest's `init` export under a fresh CPU fuel budget.
+    /// Returns `true` if this instance trapped, exhausted fuel, hit a resource limit,
+    /// or timed out and must be re-instantiated before handling further calls.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    fn ensure_not_poisoned(&self) -> Result<(), WasmHostError> {
+        if self.poisoned {
+            return Err(WasmHostError::Trap(
+                "WASM instance poisoned after previous trap, fuel exhaustion, resource limit, or timeout; re-instantiation required".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn record_call_outcome(&mut self, outcome: &Result<(), WasmHostError>) {
+        if matches!(
+            outcome,
+            Err(WasmHostError::Trap(_)
+                | WasmHostError::FuelExhausted { .. }
+                | WasmHostError::ResourceLimit(_))
+        ) {
+            self.poisoned = true;
+        }
+    }
+
+    /// Invokes the guest's `init` export under a fresh CPU fuel budget and wall-clock timeout.
     pub async fn call_init(&mut self) -> Result<(), WasmHostError> {
+        self.ensure_not_poisoned()?;
         self.reset_fuel()?;
         self.store.data_mut().begin_call(None);
-        let fuel_limit = self.limits.fuel_per_call;
+        let outcome = self.call_init_inner().await;
+        self.store.data_mut().end_call();
+        self.record_call_outcome(&outcome);
+        outcome
+    }
 
-        let outcome = match &self.kind {
+    async fn call_init_inner(&mut self) -> Result<(), WasmHostError> {
+        let fuel_limit = self.limits.fuel_per_call;
+        let call_timeout = self.limits.call_timeout;
+
+        match &self.kind {
             InstanceKind::Component(adapter) => {
-                let res = adapter
-                    .call_init(&mut self.store)
+                let res = match tokio::time::timeout(call_timeout, adapter.call_init(&mut self.store))
                     .await
-                    .map_err(|e| classify_call_error(e, fuel_limit));
+                {
+                    Ok(inner) => inner.map_err(|e| classify_call_error(e, fuel_limit)),
+                    Err(_) => Err(WasmHostError::Trap(format!(
+                        "guest init exceeded wall-clock call timeout ({call_timeout:?})"
+                    ))),
+                };
                 self.reconcile_component_host_fuel(fuel_limit)?;
                 match res? {
                     Ok(()) => Ok(()),
@@ -217,10 +302,19 @@ impl WasmInstance {
                 let init_fn = instance
                     .get_typed_func::<(), i32>(&mut self.store, "init")
                     .map_err(|_| WasmHostError::MissingExport("init".to_string()))?;
-                let code = init_fn
-                    .call_async(&mut self.store, ())
-                    .await
-                    .map_err(|e| classify_call_error(e, fuel_limit))?;
+                let code = match tokio::time::timeout(
+                    call_timeout,
+                    init_fn.call_async(&mut self.store, ()),
+                )
+                .await
+                {
+                    Ok(inner) => inner.map_err(|e| classify_call_error(e, fuel_limit))?,
+                    Err(_) => {
+                        return Err(WasmHostError::Trap(format!(
+                            "guest init exceeded wall-clock call timeout ({call_timeout:?})"
+                        )));
+                    }
+                };
                 if code == 0 {
                     Ok(())
                 } else {
@@ -230,21 +324,27 @@ impl WasmInstance {
                     })
                 }
             }
-        };
-
-        self.store.data_mut().end_call();
-        outcome
+        }
     }
 
     /// Dispatches a routed `totem_core::Event` to the guest's `on-event` / `on_event` export
-    /// under a fresh CPU fuel budget, preserving monotonic causality & provenance for all
-    /// guest `bus_emit` calls made during the handler.
+    /// under a fresh CPU fuel budget and wall-clock timeout, preserving monotonic causality
+    /// & provenance for all guest `bus_emit` calls made during the handler.
     pub async fn call_on_event(&mut self, event: &Event) -> Result<(), WasmHostError> {
+        self.ensure_not_poisoned()?;
         self.reset_fuel()?;
         self.store.data_mut().begin_call(Some(event.clone()));
-        let fuel_limit = self.limits.fuel_per_call;
+        let outcome = self.call_on_event_inner(event).await;
+        self.store.data_mut().end_call();
+        self.record_call_outcome(&outcome);
+        outcome
+    }
 
-        let outcome = match &self.kind {
+    async fn call_on_event_inner(&mut self, event: &Event) -> Result<(), WasmHostError> {
+        let fuel_limit = self.limits.fuel_per_call;
+        let call_timeout = self.limits.call_timeout;
+
+        match &self.kind {
             InstanceKind::Component(adapter) => {
                 let envelope = wit_bindings::totem::adapter::types::EventEnvelope {
                     id: event.id.to_string(),
@@ -258,10 +358,17 @@ impl WasmInstance {
                     emitter: event.emitter.to_string(),
                 };
 
-                let res = adapter
-                    .call_on_event(&mut self.store, &envelope)
-                    .await
-                    .map_err(|e| classify_call_error(e, fuel_limit));
+                let res = match tokio::time::timeout(
+                    call_timeout,
+                    adapter.call_on_event(&mut self.store, &envelope),
+                )
+                .await
+                {
+                    Ok(inner) => inner.map_err(|e| classify_call_error(e, fuel_limit)),
+                    Err(_) => Err(WasmHostError::Trap(format!(
+                        "guest on_event exceeded wall-clock call timeout ({call_timeout:?})"
+                    ))),
+                };
                 self.reconcile_component_host_fuel(fuel_limit)?;
                 match res? {
                     Ok(()) => Ok(()),
@@ -275,7 +382,6 @@ impl WasmInstance {
                 let Ok(on_event_fn) =
                     instance.get_typed_func::<(i32, i32), i32>(&mut self.store, "on_event")
                 else {
-                    self.store.data_mut().end_call();
                     return Ok(());
                 };
                 let alloc_fn = instance
@@ -290,10 +396,19 @@ impl WasmInstance {
                 let len = i32::try_from(serialized.len())
                     .map_err(|_| WasmHostError::Runtime("event payload too large".to_string()))?;
 
-                let ptr = alloc_fn
-                    .call_async(&mut self.store, len)
-                    .await
-                    .map_err(|e| classify_call_error(e, fuel_limit))?;
+                let ptr = match tokio::time::timeout(
+                    call_timeout,
+                    alloc_fn.call_async(&mut self.store, len),
+                )
+                .await
+                {
+                    Ok(inner) => inner.map_err(|e| classify_call_error(e, fuel_limit))?,
+                    Err(_) => {
+                        return Err(WasmHostError::Trap(format!(
+                            "guest alloc exceeded wall-clock call timeout ({call_timeout:?})"
+                        )));
+                    }
+                };
                 let start = usize::try_from(ptr).map_err(|_| {
                     WasmHostError::Trap("guest alloc returned negative pointer".to_string())
                 })?;
@@ -301,10 +416,19 @@ impl WasmInstance {
                     .write(&mut self.store, start, &serialized)
                     .map_err(|e| WasmHostError::Trap(format!("memory write failed: {e}")))?;
 
-                let code = on_event_fn
-                    .call_async(&mut self.store, (ptr, len))
-                    .await
-                    .map_err(|e| classify_call_error(e, fuel_limit))?;
+                let code = match tokio::time::timeout(
+                    call_timeout,
+                    on_event_fn.call_async(&mut self.store, (ptr, len)),
+                )
+                .await
+                {
+                    Ok(inner) => inner.map_err(|e| classify_call_error(e, fuel_limit))?,
+                    Err(_) => {
+                        return Err(WasmHostError::Trap(format!(
+                            "guest on_event exceeded wall-clock call timeout ({call_timeout:?})"
+                        )));
+                    }
+                };
                 if code == 0 {
                     Ok(())
                 } else {
@@ -314,10 +438,7 @@ impl WasmInstance {
                     })
                 }
             }
-        };
-
-        self.store.data_mut().end_call();
-        outcome
+        }
     }
 
     fn reconcile_component_host_fuel(&mut self, fuel_limit: u64) -> Result<(), WasmHostError> {
@@ -379,6 +500,65 @@ impl WasmInstance {
             .set_fuel(self.limits.fuel_per_call)
             .map_err(|e| WasmHostError::Runtime(format!("failed setting fuel: {e}")))
     }
+}
+
+struct HasIo;
+
+impl HasData for HasIo {
+    type Data<'a> = &'a mut ResourceTable;
+}
+
+/// Links ONLY the minimal zero-ambient-authority WASI Preview 2 runtime interfaces needed
+/// by Rust `wasm32-wasip2` components (`wasi:io/{error,poll,streams}`,
+/// `wasi:clocks/monotonic-clock`, and `wasi:cli/*` backed by empty env/args, closed stdin,
+/// sink stdio, and non-TTY handles).
+///
+/// Explicitly EXCLUDES `wasi:filesystem/*`, `wasi:sockets/*`, `wasi:http/*`,
+/// `wasi:random/*`, and `wasi:clocks/wall-clock` so any component importing them fails
+/// closed at instantiation time.
+fn add_zero_authority_wasi_p2_to_linker(
+    linker: &mut ComponentLinker<HostState>,
+) -> Result<(), WasmHostError> {
+    use wasmtime_wasi::p2::bindings::{cli, clocks};
+
+    wasmtime_wasi_io::bindings::wasi::io::error::add_to_linker::<HostState, HasIo>(linker, |s| {
+        s.ctx().table
+    })
+    .map_err(|e| WasmHostError::Instantiation(e.to_string()))?;
+    wasmtime_wasi_io::bindings::wasi::io::poll::add_to_linker::<HostState, HasIo>(linker, |s| {
+        s.ctx().table
+    })
+    .map_err(|e| WasmHostError::Instantiation(e.to_string()))?;
+    wasmtime_wasi_io::bindings::wasi::io::streams::add_to_linker::<HostState, HasIo>(
+        linker,
+        |s| s.ctx().table,
+    )
+    .map_err(|e| WasmHostError::Instantiation(e.to_string()))?;
+
+    clocks::monotonic_clock::add_to_linker::<HostState, WasiClocks>(linker, HostState::clocks)
+        .map_err(|e| WasmHostError::Instantiation(e.to_string()))?;
+
+    cli::exit::add_to_linker::<HostState, WasiCli>(linker, HostState::cli)
+        .map_err(|e| WasmHostError::Instantiation(e.to_string()))?;
+    cli::environment::add_to_linker::<HostState, WasiCli>(linker, HostState::cli)
+        .map_err(|e| WasmHostError::Instantiation(e.to_string()))?;
+    cli::stdin::add_to_linker::<HostState, WasiCli>(linker, HostState::cli)
+        .map_err(|e| WasmHostError::Instantiation(e.to_string()))?;
+    cli::stdout::add_to_linker::<HostState, WasiCli>(linker, HostState::cli)
+        .map_err(|e| WasmHostError::Instantiation(e.to_string()))?;
+    cli::stderr::add_to_linker::<HostState, WasiCli>(linker, HostState::cli)
+        .map_err(|e| WasmHostError::Instantiation(e.to_string()))?;
+    cli::terminal_input::add_to_linker::<HostState, WasiCli>(linker, HostState::cli)
+        .map_err(|e| WasmHostError::Instantiation(e.to_string()))?;
+    cli::terminal_output::add_to_linker::<HostState, WasiCli>(linker, HostState::cli)
+        .map_err(|e| WasmHostError::Instantiation(e.to_string()))?;
+    cli::terminal_stdin::add_to_linker::<HostState, WasiCli>(linker, HostState::cli)
+        .map_err(|e| WasmHostError::Instantiation(e.to_string()))?;
+    cli::terminal_stdout::add_to_linker::<HostState, WasiCli>(linker, HostState::cli)
+        .map_err(|e| WasmHostError::Instantiation(e.to_string()))?;
+    cli::terminal_stderr::add_to_linker::<HostState, WasiCli>(linker, HostState::cli)
+        .map_err(|e| WasmHostError::Instantiation(e.to_string()))?;
+    Ok(())
 }
 
 fn is_component_input(input: &[u8]) -> bool {
