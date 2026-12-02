@@ -16,6 +16,7 @@ use crate::state::{
 use crate::view::controls::{
     cover_position_pill, dimmer_pill, pill_action_button, thermostat_pill,
 };
+use crate::view::floorplan;
 use crate::view::{
     GUTTER, error_banner, signal_danger, signal_warn, status_dot, ty_device_title, ty_mono_strong,
     ty_section_title, workspace_header,
@@ -108,7 +109,9 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         body = body.child(inline_request_banner(k, dark, first, pending.len()));
     }
 
-    if groups.is_empty() {
+    if s.home_layout == HomeLayout::Floorplan {
+        body = body.child(floorplan::view(s, k, dark));
+    } else if groups.is_empty() {
         body = body.child(
             col()
                 .key("home-empty")
@@ -170,17 +173,14 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         }
     }
 
+    let page_title = active_room.as_deref().unwrap_or("Home");
+
     col()
         .key("home-pane")
         .grow(1.0)
         .min_w(0.0)
         .h_full()
-        .child(workspace_header(
-            k,
-            "Home",
-            active_room.as_deref(),
-            trailing,
-        ))
+        .child(workspace_header(k, page_title, trailing))
         .children(error_banner(s, k))
         .child(body)
 }
@@ -387,6 +387,9 @@ fn device_row(
         .child(
             row()
                 .w(control_slot_w)
+                .max_w(control_slot_w)
+                .min_w(0.0)
+                .clip_rounded(0.0)
                 .center_y()
                 .justify_end()
                 .child(control),
@@ -394,7 +397,7 @@ fn device_row(
 }
 
 /// Calm, clean state subtitle under a device title (`"On · 72%"`, `"Off"`, `"Locked"`, `"21.2° · Heating"`).
-fn human_state_subtitle(s: &State, thing: &ThingRecord) -> Option<String> {
+pub(super) fn human_state_subtitle(s: &State, thing: &ThingRecord) -> Option<String> {
     let path = &thing.primary_path;
     let accepts = |sc: &str| thing.schemas_accepted.iter().any(|x| x == sc);
 
@@ -561,11 +564,17 @@ fn project_consumer_control(
 
     // 4. Garage / Cover: clean full-pill position fill-bar slider (matching dimmer geometry).
     if accepts("cover@1") {
-        let base_pos = s
-            .latest_value(path, "cover@1")
+        let val = s.latest_value(path, "cover@1");
+        let base_pos = val
             .and_then(|v| v.get("position"))
             .and_then(Value::as_f64)
-            .unwrap_or(0.0) as f32;
+            .map(|p| p as f32)
+            .unwrap_or_else(|| {
+                match val.and_then(|v| v.get("state")).and_then(Value::as_str) {
+                    Some("open" | "opening") => 1.0,
+                    _ => 0.0,
+                }
+            });
         let pos = s.cover_drag.get(path).copied().unwrap_or(base_pos);
         return cover_position_pill(k, dark, path, name, pos, slot_w);
     }
@@ -634,4 +643,7 @@ fn project_consumer_control(
     text(parts.join(" · "))
         .font(ty_mono_strong())
         .color(k.c.text_muted)
+        .min_w(0.0)
+        .shrink()
+        .truncate()
 }

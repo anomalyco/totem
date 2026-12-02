@@ -1,4 +1,4 @@
-//! Headless snapshot runner rendering all 4 verification PNGs at 1280x800 with zero display server.
+//! Headless snapshot runner rendering verification PNGs at 1280x800 @2x with zero display server.
 //!
 //! Usage:
 //! `cargo run --manifest-path apps/totem-ui/Cargo.toml --bin totem-ui-snap -- <out-dir>`
@@ -40,27 +40,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let shots = [
-        ("home-dark", "dark", "home-dark.png", "things-dark.png"),
-        ("home-light", "light", "home-light.png", "things-light.png"),
-        (
-            "timeline-dark",
-            "dark",
-            "timeline-dark.png",
-            "events-trace-dark.png",
-        ),
-        (
-            "requests-dark",
-            "dark",
-            "requests-dark.png",
-            "approvals-dark.png",
-        ),
+        ("floorplan-dark", "dark", "floorplan-dark.png"),
+        ("floorplan-light", "light", "floorplan-light.png"),
+        ("floorplan-edit-dark", "dark", "floorplan-edit-dark.png"),
+        ("routines-dark", "dark", "routines-dark.png"),
+        ("home-dark", "dark", "home-dark.png"),
+        ("system-dark", "dark", "system-dark.png"),
+        ("system-setup-dark", "dark", "system-setup-dark.png"),
     ];
 
-    for (scene, theme, primary_file, compat_file) in shots {
-        let primary_path = out_dir.join(primary_file);
+    for (scene, theme, file_name) in shots {
+        let out_path = out_dir.join(file_name);
         let status = Command::new(&ui_bin)
             .arg("--snap")
-            .arg(&primary_path)
+            .arg(&out_path)
             .arg("--scene")
             .arg(scene)
             .arg("--size")
@@ -74,13 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !status.success() {
             return Err(format!("totem-ui --snap failed for scene {scene}: {status}").into());
         }
-        let compat_path = out_dir.join(compat_file);
-        fs::copy(&primary_path, &compat_path)?;
-        println!(
-            "wrote {} (and {})",
-            primary_path.display(),
-            compat_path.display()
-        );
+        println!("wrote {}", out_path.display());
     }
     Ok(())
 }

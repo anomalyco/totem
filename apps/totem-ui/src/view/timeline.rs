@@ -94,7 +94,17 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         .scroll(ScrollSpec::default())
         .clip_fade(0.0, 0.0, 0.0, 16.0)
         .px(GUTTER)
-        .py(22.0);
+        .py(20.0);
+
+    if let Some(note) = &s.timeline_lag_note {
+        rail_list = rail_list.child(
+            text(note)
+                .key("timeline-lag-note")
+                .pb(12.0)
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted),
+        );
+    }
 
     if filtered.is_empty() {
         rail_list = rail_list.child(
@@ -137,17 +147,17 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         }
     }
 
+    let page_title = active_room
+        .as_deref()
+        .map(|r| format!("{r} · Timeline"))
+        .unwrap_or_else(|| "Timeline".to_owned());
+
     let main_col = col()
         .key("timeline-main")
         .grow(1.0)
         .min_w(0.0)
         .h_full()
-        .child(workspace_header(
-            k,
-            "Timeline",
-            active_room.as_deref(),
-            trailing,
-        ))
+        .child(workspace_header(k, &page_title, trailing))
         .children(error_banner(s, k))
         .child(rail_list);
 

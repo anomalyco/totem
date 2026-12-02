@@ -86,17 +86,17 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         body = body.child(resolved_section(k, &s.resolved_approvals));
     }
 
+    let page_title = active_room
+        .as_deref()
+        .map(|r| format!("{r} · Requests"))
+        .unwrap_or_else(|| "Requests".to_owned());
+
     col()
         .key("requests-pane")
         .grow(1.0)
         .min_w(0.0)
         .h_full()
-        .child(workspace_header(
-            k,
-            "Requests",
-            active_room.as_deref(),
-            trailing,
-        ))
+        .child(workspace_header(k, &page_title, trailing))
         .children(error_banner(s, k))
         .child(body)
 }

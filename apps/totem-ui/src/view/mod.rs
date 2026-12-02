@@ -5,16 +5,21 @@
 //! Timeline, and plain-English approval requests.
 
 mod controls;
+mod floorplan;
 mod home;
 mod requests;
+mod routines;
 mod system;
 mod timeline;
 
 use rune::{Color, ColorScheme, Cx, El, Icon, ScrollSpec, TextStyle, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, TextInput,
+};
 use rune_theme_opencode::icons;
 
 use crate::state::{ConnectionStatus, Msg, Section, State, dispatch};
+use crate::view::controls::pill_action_button_compact;
 
 pub(super) const RAIL_WIDTH: f32 = 224.0;
 pub(super) const HEADER_HEIGHT: f32 = 52.0;
@@ -36,13 +41,18 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = rune_theme_opencode::kit(dark);
     let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
 
+    let mut overlays = Vec::new();
     let main_pane = match s.section {
         Section::Home => home::view(s, k, dark),
         Section::Requests => requests::view(s, k, dark),
         Section::Timeline => timeline::view(s, k, dark),
-        Section::Routines => system::routines_view(s, k, dark),
-        Section::System => system::system_view(s, k, dark),
+        Section::Routines => routines::view(s, k, dark),
+        Section::System => system::system_view(s, k, dark, &mut overlays),
     };
+
+    if s.home_switcher_open {
+        build_home_switcher_dialog(s, k, dark, &mut overlays);
+    }
 
     let shell = row()
         .key("totem-shell")
@@ -58,7 +68,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(el().key("rail-sep").w(1.0).h_full().fill(k.c.border_muted).a11y_hidden())
         .child(main_pane);
 
-    rune_kit::root(shell, [])
+    rune_kit::root(shell, overlays)
 }
 
 fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
@@ -153,7 +163,7 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
         k,
         "room-all",
         "All rooms",
-        s.things.len(),
+        s.home_things_count(),
         s.selected_room.is_none() && room_filter_active,
         None,
     ));
@@ -171,86 +181,330 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
         ));
     }
 
-    let (dot_color, status_label, sub_label) = match &s.connection {
-        ConnectionStatus::Connected { .. } => {
-            (signal_ok(k), s.connection.label(), s.config.host_label().to_owned())
-        }
-        ConnectionStatus::Connecting => {
-            (signal_warn(k, dark), s.connection.label(), s.config.host_label().to_owned())
-        }
-        ConnectionStatus::Offline { preview: true, .. } => (
-            signal_ok(k),
-            s.connection.label(),
-            "Local home snapshot".to_owned(),
-        ),
-        ConnectionStatus::Offline { preview: false, .. } => (
-            signal_danger(k),
-            s.connection.label(),
-            s.config.host_label().to_owned(),
-        ),
+    let (dot_color, status_sub) = match &s.connection {
+        ConnectionStatus::Connected { .. } => (signal_ok(k), "Connected"),
+        ConnectionStatus::Connecting => (signal_warn(k, dark), "Connecting…"),
+        ConnectionStatus::Offline { preview: true, .. } => (signal_ok(k), "Preview"),
+        ConnectionStatus::Offline { preview: false, .. } => (signal_danger(k), "Offline"),
     };
 
     let footer = row()
         .key("rail-footer")
         .w_full()
-        .px(16.0)
-        .py(12.0)
+        .px(10.0)
+        .py(10.0)
         .center_y()
-        .justify_between()
-        .gap(6.0)
         .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
+            row()
+                .key("home-switcher-btn")
+                .role("button")
+                .label(format!("Switch home ({})", s.active_home_name()))
+                .focusable(true)
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .center_y()
+                .justify_between()
+                .gap(8.0)
+                .radius(k.radius.lg)
+                .fill(Color::TRANSPARENT)
+                .hover(k.c.hover)
+                .press(k.c.pressed)
+                .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::OpenHomeSwitcher, tx))
                 .child(
-                    row()
-                        .key("conn-row")
-                        .center_y()
-                        .gap(7.0)
-                        .child(status_dot(dot_color))
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
                         .child(
-                            text(status_label)
-                                .font(k.ty.text_xsmall_medium)
-                                .color(k.c.text_base)
+                            row()
+                                .key("conn-row")
+                                .center_y()
+                                .gap(7.0)
+                                .child(status_dot(dot_color))
+                                .child(
+                                    text(s.active_home_name())
+                                        .key("active-home-name")
+                                        .font(k.ty.text_xsmall_medium)
+                                        .color(k.c.text_base)
+                                        .truncate()
+                                        .shrink(),
+                                ),
+                        )
+                        .child(
+                            text(status_sub)
+                                .key("conn-status-sub")
+                                .pl(13.0)
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
                                 .truncate()
                                 .shrink(),
                         ),
                 )
                 .child(
-                    text(sub_label)
-                        .key("conn-host")
-                        .pl(13.0)
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .truncate()
-                        .shrink(),
+                    icon(&icons::CHEVRON_DOWN, 13.0)
+                        .color(k.c.icon_muted)
+                        .a11y_hidden(),
                 ),
-        )
-        .children((!s.connection.is_connected()).then(|| {
-            IconButton::new(&icons::REFRESH)
-                .label("Connect to Totem hub")
-                .variant(IconButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::RetryConnect, tx))
-                .build(k)
-                .key("conn-retry")
-        }));
+        );
 
-    col()
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut rail = col()
         .key("left-rail")
         .role("navigation")
         .label("Primary navigation")
         .w(RAIL_WIDTH)
         .h_full()
-        .fill(k.c.bg_deep)
-        .child(header)
+        .fill(k.c.bg_deep);
+
+    // Reserve top-left titlebar safe zone for macOS window controls (traffic lights).
+    #[cfg(target_os = "macos")]
+    {
+        rail = rail.child(
+            el().key("macos-traffic-light-spacer")
+                .w_full()
+                .h(36.0)
+                .window_drag()
+                .a11y_hidden(),
+        );
+    }
+
+    rail.child(header)
         .child(el().key("rail-hdr-sep").w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
         .child(nav)
         .child(el().key("rail-nav-sep").w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
         .child(rooms)
         .child(el().key("rail-ftr-sep").w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
         .child(footer)
+}
+
+fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, overlays: &mut Vec<El>) {
+    let mut list = col()
+        .key("home-switcher-list")
+        .w_full()
+        .fill(if dark { k.c.bg_base } else { k.c.bg_deep })
+        .radius(12.0)
+        .border(1.0, k.c.border_muted)
+        .clip_rounded(12.0);
+
+    for (idx, home) in s.homes.iter().enumerate() {
+        let active = home.id == s.active_home_id;
+        let home_id = home.id.clone();
+        let host = home
+            .url
+            .strip_prefix("https://")
+            .or_else(|| home.url.strip_prefix("http://"))
+            .unwrap_or(&home.url);
+
+        list = list.child(
+            row()
+                .key(format!("home-profile-{}", home.id))
+                .role("button")
+                .label(format!("Connect to {}", home.name))
+                .checked(active)
+                .focusable(true)
+                .w_full()
+                .px(14.0)
+                .py(11.0)
+                .center_y()
+                .justify_between()
+                .gap(12.0)
+                .fill(if active {
+                    k.c.layer_02
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(k.c.hover)
+                .press(k.c.pressed)
+                .on_press_tx(move |s: &mut State, tx| {
+                    dispatch(s, Msg::SelectHome(home_id.clone()), tx);
+                })
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(&home.name)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .shrink(),
+                        )
+                        .child(
+                            text(host)
+                                .font(ty_mono_sm())
+                                .color(k.c.text_muted)
+                                .truncate()
+                                .shrink(),
+                        ),
+                )
+                .children(active.then(|| {
+                    icon(&icons::CHECK, 14.0)
+                        .color(signal_ok(k))
+                        .a11y_hidden()
+                })),
+        );
+        if idx + 1 < s.homes.len() {
+            list = list.child(
+                el().key(format!("home-profile-sep-{}", home.id))
+                    .w_full()
+                    .h(1.0)
+                    .fill(k.c.border_muted)
+                    .a11y_hidden(),
+            );
+        }
+    }
+
+    let mut body = col()
+        .key("home-switcher-body")
+        .w_full()
+        .px(16.0)
+        .pb(18.0)
+        .gap(14.0)
+        .child(list);
+
+    if s.add_home_open {
+        let can_add = !s.add_home_name.text.trim().is_empty()
+            && !s.add_home_url.text.trim().is_empty();
+        body = body.child(
+            col()
+                .key("add-home-form")
+                .w_full()
+                .padding(14.0)
+                .gap(10.0)
+                .radius(12.0)
+                .fill(if dark { k.c.bg_base } else { k.c.bg_deep })
+                .border(1.0, k.c.border_muted)
+                .child(
+                    col()
+                        .w_full()
+                        .gap(4.0)
+                        .child(
+                            text("Home name")
+                                .font(k.ty.text_xsmall)
+                                .color(k.c.text_muted),
+                        )
+                        .child(
+                            TextInput::new(&s.add_home_name)
+                                .label("Home name")
+                                .placeholder("e.g. Lake House")
+                                .width(None)
+                                .on_edit(|s: &mut State| &mut s.add_home_name)
+                                .build(k)
+                                .key("add-home-name-input"),
+                        ),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .gap(4.0)
+                        .child(
+                            text("Server URL")
+                                .font(k.ty.text_xsmall)
+                                .color(k.c.text_muted),
+                        )
+                        .child(
+                            TextInput::new(&s.add_home_url)
+                                .label("Server URL")
+                                .placeholder("http://totem.local:7777")
+                                .width(None)
+                                .on_edit(|s: &mut State| &mut s.add_home_url)
+                                .build(k)
+                                .key("add-home-url-input"),
+                        ),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .gap(4.0)
+                        .child(
+                            text("Access token (optional)")
+                                .font(k.ty.text_xsmall)
+                                .color(k.c.text_muted),
+                        )
+                        .child(
+                            TextInput::new(&s.add_home_token)
+                                .label("Access token")
+                                .placeholder("Paste Totem access token…")
+                                .secure()
+                                .width(None)
+                                .on_edit(|s: &mut State| &mut s.add_home_token)
+                                .build(k)
+                                .key("add-home-token-input"),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .pt(4.0)
+                        .center_y()
+                        .justify_end()
+                        .gap(8.0)
+                        .child(
+                            Button::new("Cancel")
+                                .variant(ButtonVariant::GhostMuted)
+                                .control_size(ControlSize::Regular)
+                                .on_press_tx(|s: &mut State, tx| {
+                                    dispatch(s, Msg::ToggleAddHomeForm, tx);
+                                })
+                                .build(k)
+                                .key("add-home-cancel"),
+                        )
+                        .child(pill_action_button_compact(
+                            k,
+                            dark,
+                            "add-home-submit".to_owned(),
+                            "Add & connect",
+                            None,
+                            true,
+                            !can_add,
+                            |s: &mut State, tx| dispatch(s, Msg::SubmitAddHome, tx),
+                        )),
+                ),
+        );
+    } else {
+        body = body.child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(8.0)
+                .child(pill_action_button_compact(
+                    k,
+                    dark,
+                    "home-switcher-add-btn".to_owned(),
+                    "Add home",
+                    Some(&icons::PLUS),
+                    false,
+                    false,
+                    |s: &mut State, tx| dispatch(s, Msg::ToggleAddHomeForm, tx),
+                ))
+                .children((!s.connection.is_connected()).then(|| {
+                    Button::new("Reconnect")
+                        .icon(&icons::REFRESH)
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Regular)
+                        .on_press_tx(|s: &mut State, tx| {
+                            let _ = crate::state::update(s, Msg::CloseHomeSwitcher);
+                            dispatch(s, Msg::RetryConnect, tx);
+                        })
+                        .build(k)
+                        .key("home-switcher-retry")
+                })),
+        );
+    }
+
+    Dialog::new("home-switcher", "Switch home")
+        .open(true)
+        .fit()
+        .width(420.0)
+        .description("Choose a Totem hub or add another home.")
+        .on_close(|s: &mut State| {
+            let _ = crate::state::update(s, Msg::CloseHomeSwitcher);
+        })
+        .child(body)
+        .build(k, overlays);
 }
 
 fn totem_mark(k: &Kit, dark: bool) -> El {
@@ -389,49 +643,18 @@ fn room_row(
 }
 
 /// Shared 52 pt top header bar aligned cleanly with the left rail header.
-pub(super) fn workspace_header(k: &Kit, title: &str, subtitle_chip: Option<&str>, trailing: El) -> El {
-    let mut left = row().key("hdr-left").center_y().gap(8.0).shrink();
-    left = left.child(
-        text(title)
-            .key("hdr-title")
-            .font(ty_page_title())
-            .color(k.c.text_base),
-    );
-    if let Some(room_label) = subtitle_chip {
-        left = left
-            .child(
-                text("·")
-                    .font(k.ty.ui)
-                    .color(k.c.text_muted)
-                    .a11y_hidden(),
-            )
-            .child(
-                row()
-                    .key("hdr-room-clear")
-                    .role("button")
-                    .label(format!("Clear {room_label} filter"))
-                    .focusable(true)
-                    .h(24.0)
-                    .px(9.0)
-                    .center_y()
-                    .gap(5.0)
-                    .radius(12.0)
-                    .fill(k.c.layer_02)
-                    .hover(k.c.hover)
-                    .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::SelectRoom(None), tx))
-                    .child(
-                        text(room_label)
-                            .font(k.ty.text_xsmall_medium)
-                            .color(k.c.text_base)
-                            .a11y_hidden(),
-                    )
-                    .child(
-                        icon(&icons::XMARK_SMALL, 11.0)
-                            .color(k.c.icon_muted)
-                            .a11y_hidden(),
-                    ),
-            );
-    }
+pub(super) fn workspace_header(k: &Kit, title: &str, trailing: El) -> El {
+    let left = row()
+        .key("hdr-left")
+        .center_y()
+        .gap(8.0)
+        .shrink()
+        .child(
+            text(title)
+                .key("hdr-title")
+                .font(ty_page_title())
+                .color(k.c.text_base),
+        );
 
     col()
         .key("workspace-header")

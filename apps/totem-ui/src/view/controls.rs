@@ -36,7 +36,7 @@ pub fn dimmer_pill(k: &Kit, dark: bool, path: &str, name: &str, level: f32, widt
     } else {
         0.0
     };
-    let handle_x = (fill_w - 11.0).clamp(8.0, (width - 48.0).max(8.0));
+    let handle_x = (fill_w - 11.0).clamp(8.0, (width - 52.0).max(8.0));
     let handle_color = if dark {
         k.c.white.alpha(0.92)
     } else {
@@ -95,7 +95,7 @@ pub fn dimmer_pill(k: &Kit, dark: bool, path: &str, name: &str, level: f32, widt
                     );
                 }
                 Phase::Up => {
-                    let final_level = if d.cancelled() { d.data } else { snapped };
+                    let final_level = if d.escaped() { d.data } else { snapped };
                     dispatch(
                         s,
                         Msg::SetDimmer {
@@ -258,7 +258,7 @@ pub fn cover_position_pill(
                     );
                 }
                 Phase::Up => {
-                    let final_pos = if d.cancelled() { d.data } else { snapped };
+                    let final_pos = if d.escaped() { d.data } else { snapped };
                     dispatch(
                         s,
                         Msg::SetCoverPosition {
@@ -355,7 +355,52 @@ pub fn pill_action_button(
     disabled: bool,
     on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    let (bg, border, fg) = if primary {
+    pill_action_button_sized(
+        k,
+        dark,
+        key,
+        label,
+        glyph,
+        primary,
+        disabled,
+        PILL_HEIGHT,
+        16.0,
+        on_press,
+    )
+}
+
+/// Compact 30 pt full-pill action button (`Edit layout`, `+ New routine`, `Save routine`, `Set up`).
+#[allow(clippy::too_many_arguments)]
+pub fn pill_action_button_compact(
+    k: &Kit,
+    dark: bool,
+    key: String,
+    label: &str,
+    glyph: Option<&'static Icon>,
+    primary: bool,
+    disabled: bool,
+    on_press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    pill_action_button_sized(k, dark, key, label, glyph, primary, disabled, 30.0, 13.0, on_press)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pill_action_button_sized(
+    k: &Kit,
+    dark: bool,
+    key: String,
+    label: &str,
+    glyph: Option<&'static Icon>,
+    primary: bool,
+    disabled: bool,
+    height: f32,
+    px: f32,
+    on_press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let radius = height / 2.0;
+    let (bg, border, fg) = if disabled && primary {
+        (k.c.layer_03, k.c.border_muted, k.c.text_faint)
+    } else if primary {
         (k.c.bg_inverse, Color::TRANSPARENT, k.c.text_inverse)
     } else if dark {
         (k.c.layer_02, k.c.border_base, k.c.text_base)
@@ -384,10 +429,10 @@ pub fn pill_action_button(
         .label(label)
         .disabled(disabled)
         .focusable(!disabled)
-        .h(PILL_HEIGHT)
-        .px(16.0)
+        .h(height)
+        .px(px)
         .center()
-        .radius(PILL_RADIUS)
+        .radius(radius)
         .fill(bg)
         .border(1.0, border)
         .hover(if primary {

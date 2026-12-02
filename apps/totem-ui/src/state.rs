@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::client::{ConnectionConfig, ServerSnapshot, run_effects};
 use crate::fixtures::build_preview_bundle;
+use crate::floorplan::FloorplanLayout;
 use crate::protocol::{
     ApprovalDecisionRequest, Causality, Event, EventKind, Grant, GrantApprovalPayload,
     GrantAskPayload, Origin, Provenance, SafetyClass, SchemaDescriptor, StreamControl,
@@ -28,16 +29,18 @@ pub const THERMOSTAT_STEP_C: f64 = 0.5;
 /// Spatial layout mode for the Home view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HomeLayout {
+    Floorplan,
     #[default]
     Grid,
     List,
 }
 
 impl HomeLayout {
-    pub const ALL: [HomeLayout; 2] = [HomeLayout::Grid, HomeLayout::List];
+    pub const ALL: [HomeLayout; 3] = [HomeLayout::Floorplan, HomeLayout::Grid, HomeLayout::List];
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Floorplan => "Floorplan",
             Self::Grid => "Grid",
             Self::List => "List",
         }
@@ -189,6 +192,212 @@ pub struct ResolvedApproval {
     pub decided_at: String,
 }
 
+/// Trigger type supported by the visual Routine builder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerKind {
+    Sunset,
+    TimeOfDay,
+    Motion,
+    VacantFor,
+}
+
+impl TriggerKind {
+    pub const ALL: [TriggerKind; 4] = [
+        Self::Sunset,
+        Self::TimeOfDay,
+        Self::Motion,
+        Self::VacantFor,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sunset => "Sunset",
+            Self::TimeOfDay => "Time of day",
+            Self::Motion => "Motion",
+            Self::VacantFor => "When vacant",
+        }
+    }
+}
+
+/// Action type supported by the visual Routine builder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionKind {
+    Light,
+    Lock,
+    Cover,
+    Notify,
+}
+
+impl ActionKind {
+    pub const ALL: [ActionKind; 4] = [Self::Light, Self::Lock, Self::Cover, Self::Notify];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Light => "Light",
+            Self::Lock => "Lock",
+            Self::Cover => "Cover",
+            Self::Notify => "Notify",
+        }
+    }
+}
+
+/// Structured trigger + action recipe edited in the visual Routine builder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutineSpec {
+    pub trigger_kind: TriggerKind,
+    pub sunset_offset_min: i16,
+    pub time_hour: u8,
+    pub time_minute: u8,
+    pub room: String,
+    pub vacant_minutes: u16,
+    pub action_kind: ActionKind,
+    pub target: String,
+    pub turn_on: bool,
+    pub brightness_pct: u8,
+    pub notify_message: String,
+}
+
+impl Default for RoutineSpec {
+    fn default() -> Self {
+        Self {
+            trigger_kind: TriggerKind::VacantFor,
+            sunset_offset_min: 0,
+            time_hour: 22,
+            time_minute: 0,
+            room: "Garage".to_owned(),
+            vacant_minutes: 5,
+            action_kind: ActionKind::Light,
+            target: "Garage Lights".to_owned(),
+            turn_on: false,
+            brightness_pct: 80,
+            notify_message: "Front door was left unlocked".to_owned(),
+        }
+    }
+}
+
+impl RoutineSpec {
+    /// Short trigger clause for routine rows and summaries.
+    pub fn trigger_summary(&self) -> String {
+        match self.trigger_kind {
+            TriggerKind::Sunset => match self.sunset_offset_min {
+                0 => "At sunset".to_owned(),
+                n if n < 0 => format!("{} min before sunset", -n),
+                n => format!("{n} min after sunset"),
+            },
+            TriggerKind::TimeOfDay => {
+                format!("Every day at {}", format_time_12h(self.time_hour, self.time_minute))
+            }
+            TriggerKind::Motion => format!("Motion in {}", self.room),
+            TriggerKind::VacantFor => format!("{} vacant for {} min", self.room, self.vacant_minutes),
+        }
+    }
+
+    /// Short action clause for routine rows and summaries.
+    pub fn action_summary(&self) -> String {
+        match self.action_kind {
+            ActionKind::Light => {
+                if self.turn_on {
+                    if self.brightness_pct >= 100 {
+                        format!("Turn on {}", self.target)
+                    } else {
+                        format!("Turn on {} to {}%", self.target, self.brightness_pct)
+                    }
+                } else {
+                    format!("Turn off {}", self.target)
+                }
+            }
+            ActionKind::Lock => {
+                if self.turn_on {
+                    format!("Lock {}", self.target)
+                } else {
+                    format!("Ask to unlock {}", self.target)
+                }
+            }
+            ActionKind::Cover => {
+                if self.turn_on {
+                    format!("Ask to open {}", self.target)
+                } else {
+                    format!("Close {}", self.target)
+                }
+            }
+            ActionKind::Notify => {
+                let msg = self.notify_message.trim();
+                if msg.is_empty() {
+                    "Send notification".to_owned()
+                } else {
+                    format!("Notify \"{msg}\"")
+                }
+            }
+        }
+    }
+
+    /// Complete natural-language preview sentence rendered inside the step builder.
+    pub fn preview_sentence(&self) -> String {
+        let when = match self.trigger_kind {
+            TriggerKind::Sunset => match self.sunset_offset_min {
+                0 => "At sunset".to_owned(),
+                n if n < 0 => format!("{} minutes before sunset", -n),
+                n => format!("{n} minutes after sunset"),
+            },
+            TriggerKind::TimeOfDay => {
+                format!("Every day at {}", format_time_12h(self.time_hour, self.time_minute))
+            }
+            TriggerKind::Motion => format!("When motion is detected in {}", self.room),
+            TriggerKind::VacantFor => {
+                format!("When {} is vacant for {} min", self.room, self.vacant_minutes)
+            }
+        };
+        let then = lowercase_first(&self.action_summary());
+        format!("{when}, {then}.")
+    }
+
+    /// Auto-suggested routine title when the user leaves the name blank.
+    pub fn suggested_name(&self) -> String {
+        match (self.trigger_kind, self.action_kind) {
+            (TriggerKind::Sunset, ActionKind::Light) if self.turn_on => {
+                format!("{} at sunset", self.target)
+            }
+            (TriggerKind::TimeOfDay, ActionKind::Light) if !self.turn_on => {
+                format!(
+                    "{} off at {}",
+                    self.target,
+                    format_time_12h(self.time_hour, self.time_minute)
+                )
+            }
+            (TriggerKind::Motion, ActionKind::Light) if self.turn_on => {
+                format!("{} on motion", self.target)
+            }
+            (TriggerKind::VacantFor, ActionKind::Light) if !self.turn_on => {
+                format!("{} off after {} min vacant", self.target, self.vacant_minutes)
+            }
+            _ => format!("{} · {}", self.target, self.trigger_kind.label()),
+        }
+    }
+}
+
+/// Interactive Routine builder panel state.
+pub struct RoutineBuilderState {
+    pub open: bool,
+    pub editing_id: Option<String>,
+    pub name: TextEdit,
+    pub notify_text: TextEdit,
+    pub spec: RoutineSpec,
+}
+
+impl Default for RoutineBuilderState {
+    fn default() -> Self {
+        let spec = RoutineSpec::default();
+        let notify_text = TextEdit::new(&spec.notify_message);
+        Self {
+            open: false,
+            editing_id: None,
+            name: TextEdit::new(""),
+            notify_text,
+            spec,
+        }
+    }
+}
+
 /// Routine (Flow) row displayed in the Routines view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlowSummary {
@@ -197,6 +406,63 @@ pub struct FlowSummary {
     pub trigger_summary: String,
     pub action_summary: String,
     pub active: bool,
+    pub spec: Option<RoutineSpec>,
+}
+
+/// Discovered local network bridge kind for guided onboarding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoveryKind {
+    PhilipsHue,
+    LutronCaseta,
+    HomeKit,
+    HomeAssistant,
+}
+
+/// Local bridge discovered on the user's network in System -> Adapters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredBridge {
+    pub id: String,
+    pub kind: DiscoveryKind,
+    pub name: String,
+    pub protocol: String,
+    pub detail: String,
+    pub adapter_name: String,
+    pub configured: bool,
+    pub read_only_mirror: bool,
+}
+
+/// Modal setup state for guided local bridge onboarding.
+pub struct SetupModalState {
+    pub bridge_id: Option<String>,
+    pub host_input: TextEdit,
+    pub token_input: TextEdit,
+    pub pairing_code: TextEdit,
+    pub read_only_mirror: bool,
+}
+
+impl Default for SetupModalState {
+    fn default() -> Self {
+        Self {
+            bridge_id: None,
+            host_input: TextEdit::new("http://homeassistant.local:8123"),
+            token_input: TextEdit::new(""),
+            pairing_code: TextEdit::new(""),
+            read_only_mirror: true,
+        }
+    }
+}
+
+impl SetupModalState {
+    /// Returns whether the required fields for `bridge` are present to proceed with setup.
+    pub fn can_submit(&self, bridge: &DiscoveredBridge) -> bool {
+        match bridge.kind {
+            DiscoveryKind::HomeAssistant => {
+                !self.host_input.text.trim().is_empty() && !self.token_input.text.trim().is_empty()
+            }
+            DiscoveryKind::HomeKit => !self.pairing_code.text.trim().is_empty(),
+            DiscoveryKind::PhilipsHue | DiscoveryKind::LutronCaseta => true,
+        }
+    }
 }
 
 /// Adapter health state.
@@ -226,6 +492,26 @@ pub struct AdapterSummary {
     pub sandbox: String,
     pub grants: usize,
     pub health: AdapterHealthKind,
+}
+
+/// Configured Home / Totem hub profile shown in the sidebar Home Switcher.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HomeProfile {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub token: Option<String>,
+}
+
+impl std::fmt::Debug for HomeProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HomeProfile")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 /// One room entry in the left-rail ROOMS list.
@@ -293,6 +579,69 @@ pub enum Msg {
     ToggleFlow {
         flow_id: String,
     },
+    // Floorplan interactions & layout editor
+    SelectFloorplanPin(Option<String>),
+    ToggleFloorplanEditMode,
+    SelectFloorplanEditRoom(Option<String>),
+    BeginFloorplanPinDrag {
+        path: String,
+    },
+    DragFloorplanPin {
+        path: String,
+        dx_norm: f32,
+        dy_norm: f32,
+    },
+    EndFloorplanPinDrag {
+        cancelled: bool,
+    },
+    MoveFloorplanPin {
+        path: String,
+        x: f32,
+        y: f32,
+    },
+    RemoveFloorplanPin(String),
+    AddFloorplanRoom,
+    ResizeFloorplanRoom {
+        room_id: String,
+        dw: f32,
+        dh: f32,
+    },
+    MoveFloorplanRoom {
+        room_id: String,
+        dx: f32,
+        dy: f32,
+    },
+    RemoveFloorplanRoom(String),
+    ResetFloorplanLayout,
+    ToggleFloorplanJson,
+    // Visual Routine builder
+    OpenNewRoutine,
+    EditRoutine(String),
+    CloseRoutineBuilder,
+    SetRoutineTriggerKind(TriggerKind),
+    StepRoutineSunsetOffset(i16),
+    StepRoutineTime {
+        delta_minutes: i16,
+    },
+    SetRoutineRoom(String),
+    StepRoutineVacantMinutes(i16),
+    SetRoutineActionKind(ActionKind),
+    SetRoutineTarget(String),
+    SetRoutineTurnOn(bool),
+    SetRoutineBrightness(u8),
+    SaveRoutine,
+    DeleteRoutine(String),
+    // Guided device discovery & setup sheet
+    OpenDeviceSetup(String),
+    CloseDeviceSetup,
+    ToggleSetupReadOnlyMirror,
+    CompleteDeviceSetup,
+    // Multi-home switcher
+    OpenHomeSwitcher,
+    CloseHomeSwitcher,
+    SelectHome(String),
+    ToggleAddHomeForm,
+    SubmitAddHome,
     DismissError,
     RetryConnect,
     SnapshotLoaded(Box<ServerSnapshot>),
@@ -340,6 +689,26 @@ pub struct State {
     pub grants: Vec<Grant>,
     pub flows: Vec<FlowSummary>,
     pub adapters: Vec<AdapterSummary>,
+    pub discovered: Vec<DiscoveredBridge>,
+    pub setup_modal: SetupModalState,
+    pub floorplan: FloorplanLayout,
+    pub floorplan_selected_pin: Option<String>,
+    pub pin_drag_origin: Option<(String, f32, f32)>,
+    pub floorplan_edit_mode: bool,
+    pub floorplan_selected_room: Option<String>,
+    pub floorplan_new_room_name: TextEdit,
+    pub floorplan_json_open: bool,
+    pub routine_builder: RoutineBuilderState,
+    pub next_flow_seq: u64,
+    pub homes: Vec<HomeProfile>,
+    pub active_home_id: String,
+    pub home_switcher_open: bool,
+    pub add_home_open: bool,
+    pub add_home_name: TextEdit,
+    pub add_home_url: TextEdit,
+    pub add_home_token: TextEdit,
+    pub next_home_seq: u64,
+    pub timeline_lag_note: Option<String>,
     pub last_error: Option<String>,
     pub preview_mode: bool,
 }
@@ -361,6 +730,12 @@ impl State {
     /// Creates deterministic offline preview state used for headless snaps and offline startup.
     pub fn new_preview(config: ConnectionConfig) -> Self {
         let bundle = build_preview_bundle();
+        let default_home = HomeProfile {
+            id: "home-primary".to_owned(),
+            name: "Home".to_owned(),
+            url: config.base_url.clone(),
+            token: config.token.clone(),
+        };
         Self {
             config,
             app_handle: None,
@@ -390,9 +765,38 @@ impl State {
             grants: bundle.grants,
             flows: bundle.flows,
             adapters: bundle.adapters,
+            discovered: bundle.discovered,
+            setup_modal: SetupModalState::default(),
+            floorplan: FloorplanLayout::default_home(),
+            floorplan_selected_pin: None,
+            pin_drag_origin: None,
+            floorplan_edit_mode: false,
+            floorplan_selected_room: None,
+            floorplan_new_room_name: TextEdit::new(""),
+            floorplan_json_open: false,
+            routine_builder: RoutineBuilderState::default(),
+            next_flow_seq: 1,
+            homes: vec![default_home],
+            active_home_id: "home-primary".to_owned(),
+            home_switcher_open: false,
+            add_home_open: false,
+            add_home_name: TextEdit::new(""),
+            add_home_url: TextEdit::new(""),
+            add_home_token: TextEdit::new(""),
+            next_home_seq: 2,
+            timeline_lag_note: None,
             last_error: None,
             preview_mode: true,
         }
+    }
+
+    /// Returns the display name of the currently selected Home profile.
+    pub fn active_home_name(&self) -> &str {
+        self.homes
+            .iter()
+            .find(|h| h.id == self.active_home_id)
+            .map(|h| h.name.as_str())
+            .unwrap_or("Home")
     }
 
     /// Returns whether `schema` is classified as `SafetyClass::Critical`.
@@ -408,10 +812,13 @@ impl State {
         self.values.get(&(path.to_owned(), schema.to_owned()))
     }
 
-    /// Builds the clean human ROOMS list for the left rail (e.g. Entry, Garage, Kitchen, Living, Studio).
+    /// Builds the clean human ROOMS list for the left rail (excluding system/adapter/utility paths).
     pub fn rooms(&self) -> Vec<RoomNode> {
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         for thing in &self.things {
+            if !is_home_thing(thing) {
+                continue;
+            }
             let prefix = parent_prefix(&thing.primary_path);
             *counts.entry(prefix).or_insert(0) += 1;
         }
@@ -425,11 +832,19 @@ impl State {
             .collect()
     }
 
+    /// Count of consumer household Things displayed in Home.
+    pub fn home_things_count(&self) -> usize {
+        self.things.iter().filter(|t| is_home_thing(t)).count()
+    }
+
     /// Returns Things filtered by active room and search query, grouped by room prefix.
     pub fn grouped_things(&self) -> Vec<(String, Vec<&ThingRecord>)> {
         let query = self.thing_search.text.trim().to_ascii_lowercase();
         let mut groups: BTreeMap<String, Vec<&ThingRecord>> = BTreeMap::new();
         for thing in &self.things {
+            if !is_home_thing(thing) {
+                continue;
+            }
             if let Some(room_prefix) = &self.selected_room
                 && !path_matches_prefix(&thing.primary_path, room_prefix)
             {
@@ -471,11 +886,48 @@ impl State {
     }
 
     /// Returns Timeline events matching active room, filter pill, and search query (newest first).
+    ///
+    /// Filters out internal clock ticks and noisy raw `state@1` chatter when a Thing already has
+    /// normalized domain schemas so Timeline stays human-readable.
     pub fn filtered_events(&self) -> Vec<&Event> {
         let query = self.event_search.text.trim().to_ascii_lowercase();
+        let normalized_paths: HashSet<&str> = self
+            .events
+            .iter()
+            .filter(|ev| {
+                matches!(
+                    ev.schema.as_str(),
+                    "brightness@1"
+                        | "switch@1"
+                        | "cover@1"
+                        | "lock@1"
+                        | "thermostat@1"
+                        | "temperature@1"
+                        | "humidity@1"
+                        | "motion@1"
+                        | "contact@1"
+                        | "occupancy@1"
+                )
+            })
+            .map(|ev| ev.path.as_str())
+            .collect();
+
         self.events
             .iter()
             .rev()
+            .filter(|ev| {
+                if ev.schema.starts_with("clock.")
+                    || ev.schema == "heartbeat@1"
+                    || ev.path.starts_with("/adapters/clock")
+                    || ev.path.starts_with("/clock/")
+                {
+                    return false;
+                }
+                if ev.schema == "state@1" && normalized_paths.contains(ev.path.as_str()) {
+                    return false;
+                }
+                true
+            })
             .filter(|ev| {
                 if let Some(room_prefix) = &self.selected_room
                     && !path_matches_prefix(&ev.path, room_prefix)
@@ -687,9 +1139,11 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 let prev_bright = state.drag_origin.remove(&bright_key).flatten();
                 let prev_switch = state.drag_origin.remove(&switch_key).flatten();
                 if state.connection.is_connected() {
-                    let mut effects = Vec::new();
+                    // When dimming on (level > 0), send ONLY brightness@1 — never send a parallel
+                    // switch@1 { on: true }, which causes dimmers (e.g. Insteon via HA) to revert
+                    // to their hardware default preset level.
                     if is_on {
-                        effects.push(Effect::SendRequest {
+                        return vec![Effect::SendRequest {
                             body: SubmitRequestBody {
                                 path: path.clone(),
                                 schema: "brightness@1".to_owned(),
@@ -698,13 +1152,13 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                                 caused_by: None,
                             },
                             rollback: Some(OptimisticRollback {
-                                path: path.clone(),
+                                path,
                                 schema: "brightness@1".to_owned(),
                                 previous: prev_bright,
                             }),
-                        });
+                        }];
                     }
-                    effects.push(Effect::SendRequest {
+                    return vec![Effect::SendRequest {
                         body: SubmitRequestBody {
                             path: path.clone(),
                             schema: "switch@1".to_owned(),
@@ -717,8 +1171,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                             schema: "switch@1".to_owned(),
                             previous: prev_switch,
                         }),
-                    });
-                    return effects;
+                    }];
                 }
                 if is_on {
                     push_local_preview_event(state, &path, "brightness@1", bright_payload);
@@ -900,16 +1353,444 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::ToggleFlow { flow_id } => {
-            if state.preview_mode
-                && let Some(flow) = state.flows.iter_mut().find(|f| f.id == flow_id)
-            {
+            if let Some(flow) = state.flows.iter_mut().find(|f| f.id == flow_id) {
                 flow.active = !flow.active;
             }
             Vec::new()
         }
+        Msg::SelectFloorplanPin(path) => {
+            if state.floorplan_selected_pin == path {
+                state.floorplan_selected_pin = None;
+            } else {
+                state.floorplan_selected_pin = path;
+            }
+            Vec::new()
+        }
+        Msg::ToggleFloorplanEditMode => {
+            state.floorplan_edit_mode = !state.floorplan_edit_mode;
+            state.pin_drag_origin = None;
+            if state.floorplan_edit_mode {
+                state.floorplan_selected_pin = None;
+                if state.floorplan_selected_room.is_none() {
+                    state.floorplan_selected_room =
+                        state.floorplan.rooms.first().map(|r| r.id.clone());
+                }
+            } else {
+                state.floorplan_selected_room = None;
+                state.floorplan_json_open = false;
+            }
+            Vec::new()
+        }
+        Msg::SelectFloorplanEditRoom(room_id) => {
+            state.floorplan_selected_room = room_id;
+            Vec::new()
+        }
+        Msg::BeginFloorplanPinDrag { path } => {
+            if let Some(pin) = state.floorplan.pins.iter().find(|p| p.path == path) {
+                state.pin_drag_origin = Some((path.clone(), pin.x, pin.y));
+                state.floorplan_selected_pin = Some(path);
+            }
+            Vec::new()
+        }
+        Msg::DragFloorplanPin {
+            path,
+            dx_norm,
+            dy_norm,
+        } => {
+            if let Some((orig_path, ox, oy)) = &state.pin_drag_origin
+                && orig_path == &path
+            {
+                let (nx, ny) = (ox + dx_norm, oy + dy_norm);
+                state.floorplan.set_pin_position(&path, nx, ny);
+            }
+            Vec::new()
+        }
+        Msg::EndFloorplanPinDrag { cancelled } => {
+            if cancelled
+                && let Some((path, ox, oy)) = state.pin_drag_origin.take()
+            {
+                state.floorplan.set_pin_position(&path, ox, oy);
+            } else {
+                state.pin_drag_origin = None;
+            }
+            Vec::new()
+        }
+        Msg::MoveFloorplanPin { path, x, y } => {
+            state.floorplan.set_pin_position(&path, x, y);
+            Vec::new()
+        }
+        Msg::RemoveFloorplanPin(path) => {
+            state.floorplan.remove_pin(&path);
+            if state.floorplan_selected_pin.as_deref() == Some(path.as_str()) {
+                state.floorplan_selected_pin = None;
+            }
+            Vec::new()
+        }
+        Msg::AddFloorplanRoom => {
+            let name = state.floorplan_new_room_name.text.trim().to_owned();
+            let id = state.floorplan.add_room(&name);
+            state.floorplan_selected_room = Some(id);
+            state.floorplan_new_room_name.clear();
+            Vec::new()
+        }
+        Msg::ResizeFloorplanRoom { room_id, dw, dh } => {
+            state.floorplan.resize_room(&room_id, dw, dh);
+            Vec::new()
+        }
+        Msg::MoveFloorplanRoom { room_id, dx, dy } => {
+            state.floorplan.move_room(&room_id, dx, dy);
+            Vec::new()
+        }
+        Msg::RemoveFloorplanRoom(room_id) => {
+            state.floorplan.remove_room(&room_id);
+            if state.floorplan_selected_room.as_deref() == Some(room_id.as_str()) {
+                state.floorplan_selected_room =
+                    state.floorplan.rooms.first().map(|r| r.id.clone());
+            }
+            Vec::new()
+        }
+        Msg::ResetFloorplanLayout => {
+            state.floorplan = FloorplanLayout::default_home();
+            state.floorplan_selected_room = state.floorplan.rooms.first().map(|r| r.id.clone());
+            Vec::new()
+        }
+        Msg::ToggleFloorplanJson => {
+            state.floorplan_json_open = !state.floorplan_json_open;
+            Vec::new()
+        }
+        Msg::OpenNewRoutine => {
+            let spec = RoutineSpec {
+                trigger_kind: TriggerKind::Sunset,
+                sunset_offset_min: 0,
+                time_hour: 22,
+                time_minute: 0,
+                room: "Garage".to_owned(),
+                vacant_minutes: 5,
+                action_kind: ActionKind::Light,
+                target: "Exterior Lights".to_owned(),
+                turn_on: true,
+                brightness_pct: 80,
+                notify_message: "Front door left unlocked".to_owned(),
+            };
+            state.routine_builder.open = true;
+            state.routine_builder.editing_id = None;
+            state.routine_builder.name = TextEdit::new("");
+            state.routine_builder.notify_text = TextEdit::new(&spec.notify_message);
+            state.routine_builder.spec = spec;
+            Vec::new()
+        }
+        Msg::EditRoutine(flow_id) => {
+            if let Some(flow) = state.flows.iter().find(|f| f.id == flow_id) {
+                let spec = flow.spec.clone().unwrap_or_default();
+                state.routine_builder.open = true;
+                state.routine_builder.editing_id = Some(flow.id.clone());
+                state.routine_builder.name = TextEdit::new(&flow.name);
+                state.routine_builder.notify_text = TextEdit::new(&spec.notify_message);
+                state.routine_builder.spec = spec;
+            }
+            Vec::new()
+        }
+        Msg::CloseRoutineBuilder => {
+            state.routine_builder.open = false;
+            state.routine_builder.editing_id = None;
+            Vec::new()
+        }
+        Msg::SetRoutineTriggerKind(kind) => {
+            state.routine_builder.spec.trigger_kind = kind;
+            Vec::new()
+        }
+        Msg::StepRoutineSunsetOffset(delta) => {
+            state.routine_builder.spec.sunset_offset_min =
+                (state.routine_builder.spec.sunset_offset_min + delta).clamp(-60, 60);
+            Vec::new()
+        }
+        Msg::StepRoutineTime { delta_minutes } => {
+            let total = i32::from(state.routine_builder.spec.time_hour) * 60
+                + i32::from(state.routine_builder.spec.time_minute)
+                + i32::from(delta_minutes);
+            let wrapped = total.rem_euclid(24 * 60);
+            state.routine_builder.spec.time_hour = (wrapped / 60) as u8;
+            state.routine_builder.spec.time_minute = (wrapped % 60) as u8;
+            Vec::new()
+        }
+        Msg::SetRoutineRoom(room) => {
+            state.routine_builder.spec.room = room;
+            Vec::new()
+        }
+        Msg::StepRoutineVacantMinutes(delta) => {
+            let next = i32::from(state.routine_builder.spec.vacant_minutes) + i32::from(delta);
+            state.routine_builder.spec.vacant_minutes = next.clamp(1, 120) as u16;
+            Vec::new()
+        }
+        Msg::SetRoutineActionKind(kind) => {
+            if state.routine_builder.spec.action_kind == kind {
+                return Vec::new();
+            }
+            state.routine_builder.spec.action_kind = kind;
+            state.routine_builder.spec.target = match kind {
+                ActionKind::Light => state
+                    .things
+                    .iter()
+                    .find(|t| {
+                        t.schemas_accepted
+                            .iter()
+                            .any(|sc| sc == "brightness@1" || sc == "switch@1")
+                    })
+                    .map(|t| {
+                        format!(
+                            "{} {}",
+                            human_room_name(&parent_prefix(&t.primary_path)),
+                            human_thing_name(&t.primary_path)
+                        )
+                    })
+                    .unwrap_or_else(|| "Exterior Lights".to_owned()),
+                ActionKind::Lock => state
+                    .things
+                    .iter()
+                    .find(|t| t.schemas_accepted.iter().any(|sc| sc == "lock@1"))
+                    .map(|t| human_thing_name(&t.primary_path))
+                    .unwrap_or_else(|| "Front Lock".to_owned()),
+                ActionKind::Cover => state
+                    .things
+                    .iter()
+                    .find(|t| t.schemas_accepted.iter().any(|sc| sc == "cover@1"))
+                    .map(|t| human_thing_name(&t.primary_path))
+                    .unwrap_or_else(|| "Main Door".to_owned()),
+                ActionKind::Notify => "Household".to_owned(),
+            };
+            state.routine_builder.spec.turn_on = matches!(kind, ActionKind::Light | ActionKind::Lock);
+            Vec::new()
+        }
+        Msg::SetRoutineTarget(target) => {
+            state.routine_builder.spec.target = target;
+            Vec::new()
+        }
+        Msg::SetRoutineTurnOn(turn_on) => {
+            state.routine_builder.spec.turn_on = turn_on;
+            Vec::new()
+        }
+        Msg::SetRoutineBrightness(pct) => {
+            state.routine_builder.spec.brightness_pct = pct.clamp(10, 100);
+            state.routine_builder.spec.turn_on = true;
+            Vec::new()
+        }
+        Msg::SaveRoutine => {
+            state.routine_builder.spec.notify_message =
+                state.routine_builder.notify_text.text.trim().to_owned();
+            let spec = state.routine_builder.spec.clone();
+            let custom_name = state.routine_builder.name.text.trim();
+            let name = if custom_name.is_empty() {
+                spec.suggested_name()
+            } else {
+                custom_name.to_owned()
+            };
+            let trigger_summary = spec.trigger_summary();
+            let action_summary = spec.action_summary();
+
+            if let Some(edit_id) = state.routine_builder.editing_id.clone()
+                && let Some(existing) = state.flows.iter_mut().find(|f| f.id == edit_id)
+            {
+                existing.name = name;
+                existing.trigger_summary = trigger_summary;
+                existing.action_summary = action_summary;
+                existing.spec = Some(spec);
+            } else {
+                let seq = state.next_flow_seq;
+                state.next_flow_seq = seq + 1;
+                let id = format!("flow-custom-{seq}");
+                state.flows.push(FlowSummary {
+                    id,
+                    name,
+                    trigger_summary,
+                    action_summary,
+                    active: true,
+                    spec: Some(spec),
+                });
+            }
+            state.routine_builder.open = false;
+            state.routine_builder.editing_id = None;
+            Vec::new()
+        }
+        Msg::DeleteRoutine(flow_id) => {
+            state.flows.retain(|f| f.id != flow_id);
+            if state.routine_builder.editing_id.as_deref() == Some(flow_id.as_str()) {
+                state.routine_builder.open = false;
+                state.routine_builder.editing_id = None;
+            }
+            Vec::new()
+        }
+        Msg::OpenDeviceSetup(bridge_id) => {
+            if let Some(bridge) = state.discovered.iter().find(|d| d.id == bridge_id) {
+                state.setup_modal.bridge_id = Some(bridge_id);
+                state.setup_modal.read_only_mirror =
+                    bridge.kind == DiscoveryKind::HomeAssistant && bridge.read_only_mirror;
+                state.setup_modal.pairing_code.clear();
+                state.setup_modal.token_input.clear();
+            }
+            Vec::new()
+        }
+        Msg::CloseDeviceSetup => {
+            state.setup_modal.bridge_id = None;
+            state.setup_modal.token_input.clear();
+            state.setup_modal.pairing_code.clear();
+            Vec::new()
+        }
+        Msg::ToggleSetupReadOnlyMirror => {
+            state.setup_modal.read_only_mirror = !state.setup_modal.read_only_mirror;
+            Vec::new()
+        }
+        Msg::CompleteDeviceSetup => {
+            let Some(bridge_id) = state.setup_modal.bridge_id.clone() else {
+                return Vec::new();
+            };
+            let Some(pos) = state.discovered.iter().position(|d| d.id == bridge_id) else {
+                state.setup_modal.bridge_id = None;
+                return Vec::new();
+            };
+            if !state.setup_modal.can_submit(&state.discovered[pos]) {
+                state.last_error = Some("Enter the required local pairing credentials first.".to_owned());
+                return Vec::new();
+            }
+            if !state.preview_mode {
+                state.setup_modal.bridge_id = None;
+                state.setup_modal.token_input.clear();
+                state.setup_modal.pairing_code.clear();
+                state.last_error = Some(
+                    "Live adapter pairing is not yet exposed by this hub endpoint.".to_owned(),
+                );
+                return Vec::new();
+            }
+            state.setup_modal.bridge_id = None;
+            state.setup_modal.token_input.clear();
+            state.setup_modal.pairing_code.clear();
+            let bridge = &mut state.discovered[pos];
+            bridge.configured = true;
+            bridge.read_only_mirror =
+                bridge.kind == DiscoveryKind::HomeAssistant && state.setup_modal.read_only_mirror;
+            let principal = format!("/adapters/{}", bridge.adapter_name);
+            let sandbox =
+                if bridge.kind == DiscoveryKind::HomeAssistant && bridge.read_only_mirror {
+                    "Local network · Read-only mirror".to_owned()
+                } else {
+                    "Local network only".to_owned()
+                };
+            let grants = if bridge.kind == DiscoveryKind::HomeAssistant && bridge.read_only_mirror {
+                2
+            } else {
+                3
+            };
+            let adapter_name = bridge.adapter_name.clone();
+            if let Some(existing) = state.adapters.iter_mut().find(|a| a.principal == principal) {
+                existing.sandbox = sandbox;
+                existing.grants = grants;
+                existing.health = AdapterHealthKind::Running;
+            } else {
+                state.adapters.push(AdapterSummary {
+                    name: adapter_name,
+                    principal,
+                    mounted_paths: 4,
+                    sandbox,
+                    grants,
+                    health: AdapterHealthKind::Running,
+                });
+            }
+            Vec::new()
+        }
+        Msg::OpenHomeSwitcher => {
+            state.home_switcher_open = true;
+            state.add_home_open = false;
+            Vec::new()
+        }
+        Msg::CloseHomeSwitcher => {
+            state.home_switcher_open = false;
+            state.add_home_open = false;
+            state.add_home_token.clear();
+            Vec::new()
+        }
+        Msg::ToggleAddHomeForm => {
+            state.add_home_open = !state.add_home_open;
+            if state.add_home_open {
+                state.add_home_name.clear();
+                state.add_home_url.clear();
+                state.add_home_token.clear();
+            }
+            Vec::new()
+        }
+        Msg::SelectHome(home_id) => {
+            if let Some(profile) = state.homes.iter().find(|h| h.id == home_id).cloned() {
+                let switching_hub = state.active_home_id != profile.id;
+                state.active_home_id = profile.id;
+                state.config = ConnectionConfig {
+                    base_url: profile.url,
+                    token: profile.token,
+                };
+                state.home_switcher_open = false;
+                state.add_home_open = false;
+                state.add_home_token.clear();
+                state.last_error = None;
+                if switching_hub {
+                    state.things.clear();
+                    state.values.clear();
+                    state.events.clear();
+                    state.approvals.clear();
+                    state.floorplan_selected_pin = None;
+                }
+                state.connection = ConnectionStatus::Connecting;
+                return vec![Effect::Bootstrap];
+            }
+            Vec::new()
+        }
+        Msg::SubmitAddHome => {
+            let name = state.add_home_name.text.trim().to_owned();
+            let raw_url = state.add_home_url.text.trim().trim_end_matches('/').to_owned();
+            if name.is_empty() || raw_url.is_empty() {
+                return Vec::new();
+            }
+            let url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+                raw_url
+            } else {
+                format!("http://{raw_url}")
+            };
+            let token = {
+                let t = state.add_home_token.text.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_owned())
+                }
+            };
+            let seq = state.next_home_seq;
+            state.next_home_seq = seq + 1;
+            let id = format!("home-{seq}");
+            state.homes.push(HomeProfile {
+                id: id.clone(),
+                name,
+                url: url.clone(),
+                token: token.clone(),
+            });
+            state.active_home_id = id;
+            state.config = ConnectionConfig {
+                base_url: url,
+                token,
+            };
+            state.home_switcher_open = false;
+            state.add_home_open = false;
+            state.add_home_name.clear();
+            state.add_home_url.clear();
+            state.add_home_token.clear();
+            state.last_error = None;
+            state.things.clear();
+            state.values.clear();
+            state.events.clear();
+            state.approvals.clear();
+            state.floorplan_selected_pin = None;
+            state.connection = ConnectionStatus::Connecting;
+            vec![Effect::Bootstrap]
+        }
         Msg::SnapshotLoaded(snap) => {
             state.preview_mode = false;
             state.last_error = None;
+            state.timeline_lag_note = None;
             state.connection = ConnectionStatus::Connected {
                 bus_id: snap.health.bus_id.clone(),
                 principal: snap.grants.principal.clone(),
@@ -928,6 +1809,14 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.approvals.clear();
             state.resolved_approvals.clear();
             state.flows.clear();
+            state.discovered.clear();
+            state.setup_modal.bridge_id = None;
+            state.setup_modal.token_input.clear();
+            state.setup_modal.pairing_code.clear();
+            state.floorplan = FloorplanLayout::from_things(&state.things);
+            state.floorplan_selected_pin = None;
+            state.pin_drag_origin = None;
+            state.floorplan_edit_mode = false;
             state.selected_event_id = None;
             state.adapters = derive_adapters_from_snapshot(&state.things, &state.grants);
             vec![Effect::StartSse]
@@ -954,7 +1843,8 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                     state.last_error = Some(format!("Session revoked: {reason}"));
                 }
                 StreamControl::Lagged { dropped } => {
-                    state.last_error = Some(format!("Timeline skipped {dropped} older events"));
+                    // Surface lag quietly in Timeline rather than showing an alarming error banner.
+                    state.timeline_lag_note = Some(format!("{dropped} earlier events omitted"));
                 }
                 StreamControl::Heartbeat { .. } => {}
             }
@@ -1046,7 +1936,10 @@ fn apply_incoming_event(state: &mut State, event: Event) {
             "{} could not be updated: {reason}",
             human_thing_name(&event.path)
         ));
-    } else if !event.schema.starts_with("grant.") && event.schema != "request.rejected@1" {
+    } else if matches!(event.kind, EventKind::Fact)
+        && !event.schema.starts_with("grant.")
+        && event.schema != "request.rejected@1"
+    {
         state.values.insert(
             (event.path.clone(), event.schema.clone()),
             event.payload.clone(),
@@ -1275,29 +2168,71 @@ pub fn human_event_headline(ev: &Event) -> String {
             }
         }
         "brightness@1" => {
-            let pct = ev
-                .payload
-                .get("level")
-                .and_then(Value::as_f64)
-                .map(|l| (l.clamp(0.0, 1.0) * 100.0).round() as u32)
-                .unwrap_or(0);
-            format!("Dimmed to {pct}%")
+            if let Some(level) = ev.payload.get("level").and_then(Value::as_f64) {
+                let pct = (level.clamp(0.0, 1.0) * 100.0).round() as u32;
+                format!("Dimmed to {pct}%")
+            } else if ev.payload.get("confirmed").and_then(Value::as_bool) == Some(true) {
+                "Confirmed".to_owned()
+            } else {
+                "Brightness updated".to_owned()
+            }
         }
         "switch@1" => {
-            let on = ev.payload.get("on").and_then(Value::as_bool).unwrap_or(false);
-            match ev.kind {
-                EventKind::Request { .. } => {
-                    if on {
-                        format!("{actor} requested on")
-                    } else {
-                        format!("{actor} requested off")
+            if let Some(on) = ev.payload.get("on").and_then(Value::as_bool) {
+                match ev.kind {
+                    EventKind::Request { .. } => {
+                        if on {
+                            format!("{actor} requested on")
+                        } else {
+                            format!("{actor} requested off")
+                        }
+                    }
+                    _ => {
+                        if on {
+                            "Turned on".to_owned()
+                        } else {
+                            "Turned off".to_owned()
+                        }
                     }
                 }
+            } else if ev.payload.get("confirmed").and_then(Value::as_bool) == Some(true) {
+                "Confirmed".to_owned()
+            } else {
+                "Updated".to_owned()
+            }
+        }
+        "state@1" => {
+            if ev.payload.get("confirmed").and_then(Value::as_bool) == Some(true) {
+                return "Confirmed".to_owned();
+            }
+            let raw_state = ev
+                .payload
+                .get("state")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase());
+            if let Some(bright) = ev
+                .payload
+                .get("attributes")
+                .and_then(|a| a.get("brightness"))
+                .and_then(Value::as_f64)
+                && raw_state.as_deref() == Some("on")
+            {
+                let pct = ((bright / 255.0).clamp(0.0, 1.0) * 100.0).round() as u32;
+                return format!("Dimmed to {pct}%");
+            }
+            match raw_state.as_deref() {
+                Some("on") => "Turned on".to_owned(),
+                Some("off") => "Turned off".to_owned(),
+                Some("open" | "opening") => "Opened".to_owned(),
+                Some("closed" | "closing") => "Closed".to_owned(),
+                Some("locked") => "Locked".to_owned(),
+                Some("unlocked") => "Unlocked".to_owned(),
                 _ => {
-                    if on {
-                        "Turned on".to_owned()
+                    let fallback = crate::protocol::human_fallback_value(&ev.payload);
+                    if fallback == "—" {
+                        "Updated".to_owned()
                     } else {
-                        "Turned off".to_owned()
+                        fallback
                     }
                 }
             }
@@ -1339,7 +2274,21 @@ pub fn human_event_headline(ev: &Event) -> String {
                 "Area vacant".to_owned()
             }
         }
-        _ => crate::protocol::summarize_payload(&ev.schema, &ev.payload),
+        _ => {
+            if ev.payload.get("confirmed").and_then(Value::as_bool) == Some(true) {
+                return "Confirmed".to_owned();
+            }
+            let summary = crate::protocol::summarize_payload(&ev.schema, &ev.payload);
+            if summary == "—" || summary.starts_with('{') || summary.starts_with('[') {
+                match ev.kind {
+                    EventKind::Request { .. } => format!("{actor} requested update"),
+                    EventKind::Response { .. } => "Confirmed".to_owned(),
+                    _ => "Updated".to_owned(),
+                }
+            } else {
+                summary
+            }
+        }
     }
 }
 
@@ -1356,10 +2305,106 @@ pub fn human_event_context(ev: &Event) -> String {
     }
 }
 
-/// Converts `/home/entry/front-lock` -> `"Front Lock"`.
+/// Returns `true` when `thing` represents a consumer household device/sensor for the Home view.
+///
+/// Filters out internal adapters, bus/system internals, and Home Assistant diagnostic/utility
+/// entities (`automation.*`, `update.*`, `tts.*`, `backup.*`, `hassio.*`, etc.) which belong in
+/// System or Routines rather than Home rooms.
+pub fn is_home_thing(thing: &ThingRecord) -> bool {
+    let lower = thing.primary_path.to_ascii_lowercase();
+    const INFRA_PREFIXES: &[&str] = &[
+        "/adapters/",
+        "/adapters",
+        "/clock/",
+        "/clock",
+        "/system/",
+        "/system",
+        "/principals/",
+        "/principals",
+        "/net/",
+        "/net",
+        "/vault/",
+        "/recorder/",
+        "/flow/",
+        "/flows/",
+    ];
+    if INFRA_PREFIXES
+        .iter()
+        .any(|p| lower == *p || (p.ends_with('/') && lower.starts_with(p)))
+    {
+        return false;
+    }
+
+    let parent = parent_prefix(&lower);
+    let room_leaf = parent.rsplit('/').next().unwrap_or("");
+    const INFRA_ROOMS: &[&str] = &[
+        "adapters",
+        "adapter",
+        "clock",
+        "system",
+        "vault",
+        "recorder",
+        "flow",
+        "flows",
+        "principals",
+        "net",
+        "internal",
+        "diagnostics",
+        "hassio",
+        "backup",
+        "update",
+        "updates",
+        "tts",
+        "automation",
+        "automations",
+    ];
+    if INFRA_ROOMS.contains(&room_leaf) {
+        return false;
+    }
+
+    let leaf = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    const UTILITY_PREFIXES: &[&str] = &[
+        "automation.",
+        "automation_",
+        "update.",
+        "update_",
+        "tts.",
+        "tts_",
+        "backup.",
+        "backup_",
+        "hassio.",
+        "hassio_",
+        "script.",
+        "diagnostics.",
+        "button.reboot",
+        "button.restart",
+    ];
+    if UTILITY_PREFIXES.iter().any(|p| leaf.starts_with(p)) {
+        return false;
+    }
+
+    const UTILITY_SEGMENTS: &[&str] = &[
+        "/automation/",
+        "/automations/",
+        "/update/",
+        "/updates/",
+        "/tts/",
+        "/backup/",
+        "/hassio/",
+        "/vault/",
+        "/recorder/",
+        "/clock/",
+        "/flow/",
+    ];
+    !UTILITY_SEGMENTS.iter().any(|seg| lower.contains(seg))
+}
+
+/// Converts `/home/entry/front-lock` -> `"Front Lock"` and strips leading HA domain prefixes
+/// (e.g. `light.kitchen_pendants` -> `"Kitchen Pendants"`).
 pub fn human_thing_name(path: &str) -> String {
-    let leaf = path.rsplit('/').next().unwrap_or(path);
-    leaf.split(['-', '_'])
+    let raw_leaf = path.rsplit('/').next().unwrap_or(path);
+    let leaf = strip_domain_prefix(raw_leaf);
+    leaf.split(['-', '_', '.'])
         .filter(|part| !part.is_empty())
         .map(|part| {
             let mut chars = part.chars();
@@ -1370,6 +2415,32 @@ pub fn human_thing_name(path: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn strip_domain_prefix(leaf: &str) -> &str {
+    const DOMAIN_PREFIXES: &[&str] = &[
+        "light.",
+        "switch.",
+        "cover.",
+        "climate.",
+        "sensor.",
+        "binary_sensor.",
+        "lock.",
+        "fan.",
+        "media_player.",
+        "vacuum.",
+        "number.",
+        "select.",
+        "input_boolean.",
+        "input_number.",
+    ];
+    let lower = leaf.to_ascii_lowercase();
+    for prefix in DOMAIN_PREFIXES {
+        if lower.starts_with(prefix) && leaf.len() > prefix.len() {
+            return &leaf[prefix.len()..];
+        }
+    }
+    leaf
 }
 
 /// Converts `/home/living` -> `"Living"`, `/net/webhook` -> `"External"`.
@@ -1389,6 +2460,24 @@ pub fn parent_prefix(path: &str) -> String {
     match path.rfind('/') {
         Some(0) | None => "/".to_owned(),
         Some(idx) => path[..idx].to_owned(),
+    }
+}
+
+/// Formats a 24-hour clock time as clean 12-hour human copy (`22, 0` -> `"10:00 PM"`).
+pub fn format_time_12h(hour: u8, minute: u8) -> String {
+    let suffix = if hour < 12 { "AM" } else { "PM" };
+    let h12 = match hour % 12 {
+        0 => 12,
+        n => n,
+    };
+    format!("{h12}:{minute:02} {suffix}")
+}
+
+fn lowercase_first(input: &str) -> String {
+    let mut chars = input.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_lowercase(), chars.as_str()),
+        None => String::new(),
     }
 }
 

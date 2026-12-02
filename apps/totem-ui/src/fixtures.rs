@@ -10,7 +10,10 @@ use crate::protocol::{
     Causality, Event, EventKind, Grant, GrantAskPayload, GrantEffect, GrantTarget, Origin,
     Provenance, SafetyClass, SchemaDescriptor, SchemaPattern, ThingId, ThingRecord,
 };
-use crate::state::{AdapterHealthKind, AdapterSummary, FlowSummary, PendingApproval};
+use crate::state::{
+    ActionKind, AdapterHealthKind, AdapterSummary, DiscoveredBridge, DiscoveryKind, FlowSummary,
+    PendingApproval, RoutineSpec, TriggerKind,
+};
 
 /// Structured bundle returned by [`build_preview_bundle`].
 pub struct FixtureBundle {
@@ -22,6 +25,7 @@ pub struct FixtureBundle {
     pub grants: Vec<Grant>,
     pub flows: Vec<FlowSummary>,
     pub adapters: Vec<AdapterSummary>,
+    pub discovered: Vec<DiscoveredBridge>,
 }
 
 pub fn build_preview_bundle() -> FixtureBundle {
@@ -163,14 +167,14 @@ pub fn build_preview_bundle() -> FixtureBundle {
             "/home/kitchen/pendants",
             &["switch@1", "brightness@1"],
             &["switch@1", "brightness@1"],
-            "/adapters/ha-bridge",
+            "/adapters/homekit-controller",
         ),
         mk_thing(
             7,
             "/home/kitchen/counter",
             &["switch@1"],
             &["switch@1"],
-            "/adapters/ha-bridge",
+            "/adapters/homekit-controller",
         ),
         mk_thing(
             8,
@@ -184,7 +188,7 @@ pub fn build_preview_bundle() -> FixtureBundle {
             "/home/studio/desk-lamp",
             &["switch@1", "brightness@1"],
             &["switch@1", "brightness@1"],
-            "/adapters/ha-bridge",
+            "/adapters/homekit-controller",
         ),
         mk_thing(
             10,
@@ -649,34 +653,155 @@ pub fn build_preview_bundle() -> FixtureBundle {
         },
     ];
 
+    let sunset_spec = RoutineSpec {
+        trigger_kind: TriggerKind::Sunset,
+        sunset_offset_min: 0,
+        time_hour: 19,
+        time_minute: 30,
+        room: "Entry".to_owned(),
+        vacant_minutes: 5,
+        action_kind: ActionKind::Light,
+        target: "Exterior Lights".to_owned(),
+        turn_on: true,
+        brightness_pct: 80,
+        notify_message: String::new(),
+    };
+    let exterior_off_spec = RoutineSpec {
+        trigger_kind: TriggerKind::TimeOfDay,
+        sunset_offset_min: 0,
+        time_hour: 22,
+        time_minute: 0,
+        room: "Entry".to_owned(),
+        vacant_minutes: 5,
+        action_kind: ActionKind::Light,
+        target: "Exterior Lights".to_owned(),
+        turn_on: false,
+        brightness_pct: 80,
+        notify_message: String::new(),
+    };
+    let garage_motion_spec = RoutineSpec {
+        trigger_kind: TriggerKind::Motion,
+        sunset_offset_min: 0,
+        time_hour: 22,
+        time_minute: 0,
+        room: "Garage".to_owned(),
+        vacant_minutes: 5,
+        action_kind: ActionKind::Light,
+        target: "Garage Lights".to_owned(),
+        turn_on: true,
+        brightness_pct: 100,
+        notify_message: String::new(),
+    };
+    let garage_vacant_spec = RoutineSpec {
+        trigger_kind: TriggerKind::VacantFor,
+        sunset_offset_min: 0,
+        time_hour: 22,
+        time_minute: 0,
+        room: "Garage".to_owned(),
+        vacant_minutes: 5,
+        action_kind: ActionKind::Light,
+        target: "Garage Lights".to_owned(),
+        turn_on: false,
+        brightness_pct: 100,
+        notify_message: String::new(),
+    };
+    let lock_night_spec = RoutineSpec {
+        trigger_kind: TriggerKind::TimeOfDay,
+        sunset_offset_min: 0,
+        time_hour: 23,
+        time_minute: 0,
+        room: "Entry".to_owned(),
+        vacant_minutes: 10,
+        action_kind: ActionKind::Lock,
+        target: "Front Lock".to_owned(),
+        turn_on: true,
+        brightness_pct: 100,
+        notify_message: String::new(),
+    };
+
     let flows = vec![
         FlowSummary {
-            id: "flow-evening-lighting".to_owned(),
-            name: "Evening Lighting".to_owned(),
-            trigger_summary: "Motion in Studio".to_owned(),
-            action_summary: "Turn on Living Ceiling".to_owned(),
+            id: "flow-exterior-sunset".to_owned(),
+            name: "Exterior lights at sunset".to_owned(),
+            trigger_summary: sunset_spec.trigger_summary(),
+            action_summary: sunset_spec.action_summary(),
             active: true,
+            spec: Some(sunset_spec),
         },
         FlowSummary {
-            id: "flow-night-climate".to_owned(),
-            name: "Night Climate".to_owned(),
-            trigger_summary: "Every night at 10:30 PM".to_owned(),
-            action_summary: "Set Living Thermostat to 19.5°".to_owned(),
+            id: "flow-exterior-off-10pm".to_owned(),
+            name: "Exterior lights off at 10 PM".to_owned(),
+            trigger_summary: exterior_off_spec.trigger_summary(),
+            action_summary: exterior_off_spec.action_summary(),
             active: true,
+            spec: Some(exterior_off_spec),
         },
         FlowSummary {
-            id: "flow-garage-arrival".to_owned(),
-            name: "Garage Arrival".to_owned(),
-            trigger_summary: "Arrival in Driveway".to_owned(),
-            action_summary: "Ask to open Garage Main Door".to_owned(),
+            id: "flow-garage-motion".to_owned(),
+            name: "Garage lights on motion".to_owned(),
+            trigger_summary: garage_motion_spec.trigger_summary(),
+            action_summary: garage_motion_spec.action_summary(),
             active: true,
+            spec: Some(garage_motion_spec),
         },
         FlowSummary {
-            id: "flow-away-sweep".to_owned(),
-            name: "Away Sweep".to_owned(),
-            trigger_summary: "Front Lock locked".to_owned(),
-            action_summary: "Turn off all interior lights".to_owned(),
+            id: "flow-garage-vacant-5m".to_owned(),
+            name: "Garage lights off after 5 min vacant".to_owned(),
+            trigger_summary: garage_vacant_spec.trigger_summary(),
+            action_summary: garage_vacant_spec.action_summary(),
+            active: true,
+            spec: Some(garage_vacant_spec),
+        },
+        FlowSummary {
+            id: "flow-front-lock-night".to_owned(),
+            name: "Lock front door at 11 PM".to_owned(),
+            trigger_summary: lock_night_spec.trigger_summary(),
+            action_summary: lock_night_spec.action_summary(),
             active: false,
+            spec: Some(lock_night_spec),
+        },
+    ];
+
+    let discovered = vec![
+        DiscoveredBridge {
+            id: "disc-hue".to_owned(),
+            kind: DiscoveryKind::PhilipsHue,
+            name: "Philips Hue Bridge".to_owned(),
+            protocol: "Hue v2 · Local network".to_owned(),
+            detail: "Press the link button to pair lights and dimmers locally.".to_owned(),
+            adapter_name: "hue-bridge".to_owned(),
+            configured: false,
+            read_only_mirror: false,
+        },
+        DiscoveredBridge {
+            id: "disc-lutron".to_owned(),
+            kind: DiscoveryKind::LutronCaseta,
+            name: "Lutron Caséta Smart Bridge".to_owned(),
+            protocol: "LEAP · Local network".to_owned(),
+            detail: "Pair wall switches, dimmers, and Pico remotes over local TLS.".to_owned(),
+            adapter_name: "lutron-leap".to_owned(),
+            configured: false,
+            read_only_mirror: false,
+        },
+        DiscoveredBridge {
+            id: "disc-homekit".to_owned(),
+            kind: DiscoveryKind::HomeKit,
+            name: "HomeKit Accessory".to_owned(),
+            protocol: "HAP · Local mDNS".to_owned(),
+            detail: "Pair a new HomeKit accessory directly with its 8-digit setup code.".to_owned(),
+            adapter_name: "homekit-accessory".to_owned(),
+            configured: false,
+            read_only_mirror: false,
+        },
+        DiscoveredBridge {
+            id: "disc-ha".to_owned(),
+            kind: DiscoveryKind::HomeAssistant,
+            name: "Home Assistant".to_owned(),
+            protocol: "Side-by-side bridge · Local network".to_owned(),
+            detail: "Mirror existing devices and states without changing your HA setup.".to_owned(),
+            adapter_name: "ha-bridge".to_owned(),
+            configured: false,
+            read_only_mirror: true,
         },
     ];
 
@@ -684,17 +809,9 @@ pub fn build_preview_bundle() -> FixtureBundle {
         AdapterSummary {
             name: "homekit-controller".to_owned(),
             principal: "/adapters/homekit-controller".to_owned(),
-            mounted_paths: 7,
+            mounted_paths: 10,
             sandbox: "Local network only".to_owned(),
             grants: 4,
-            health: AdapterHealthKind::Running,
-        },
-        AdapterSummary {
-            name: "ha-bridge".to_owned(),
-            principal: "/adapters/ha-bridge".to_owned(),
-            mounted_paths: 3,
-            sandbox: "Local network only".to_owned(),
-            grants: 3,
             health: AdapterHealthKind::Running,
         },
         AdapterSummary {
@@ -732,5 +849,6 @@ pub fn build_preview_bundle() -> FixtureBundle {
         grants,
         flows,
         adapters,
+        discovered,
     }
 }
