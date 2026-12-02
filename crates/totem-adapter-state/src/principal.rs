@@ -1,0 +1,379 @@
+//! Household principal roles and their least-privilege default Grant sets.
+//!
+//! A role fixes the authoritative [`PrincipalKind`] and [`SubscriberClass`] the bus
+//! stamps on every Event a principal emits, plus the default [`Grant`]s installed when
+//! a principal is minted. Defaults are conservative: `Guest` may request only comfort
+//! schema families, `Agent` is constrained against tainted input, rate limited and
+//! never allowed to approve, mount, register schemas or spawn children.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use totem_core::{
+    BusAction, CoreError, Grant, GrantConstraints, GrantEffect, GrantTarget, PathGlob, PrincipalId,
+    PrincipalKind, RateLimit, SchemaPattern, SubscriberClass,
+};
+
+/// Persisted household principal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrincipalRecord {
+    pub principal: PrincipalId,
+    pub role: PrincipalRole,
+    pub display_name: String,
+    pub kind: PrincipalKind,
+    pub subscriber_class: SubscriberClass,
+    pub revoked: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Household role of a minted principal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrincipalRole {
+    /// Full household administrator.
+    Admin,
+    /// Household member with comfort control plus approval rights.
+    Family,
+    /// Visitor with read-only and constrained comfort access.
+    Guest,
+    /// Autonomous language-model agent.
+    Agent,
+}
+
+impl PrincipalRole {
+    /// Parses a role name (`admin`, `family`, `guest`, `agent`).
+    pub fn parse(s: &str) -> Result<Self, CoreError> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "admin" => Ok(Self::Admin),
+            "family" => Ok(Self::Family),
+            "guest" => Ok(Self::Guest),
+            "agent" => Ok(Self::Agent),
+            other => Err(CoreError::Adapter(format!(
+                "unknown principal role '{other}'"
+            ))),
+        }
+    }
+
+    /// Canonical lowercase name persisted in the state store.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::Family => "family",
+            Self::Guest => "guest",
+            Self::Agent => "agent",
+        }
+    }
+
+    /// Authoritative bus-stamped [`PrincipalKind`] for this role.
+    pub fn principal_kind(self) -> PrincipalKind {
+        match self {
+            Self::Admin | Self::Family | Self::Guest => PrincipalKind::Human,
+            Self::Agent => PrincipalKind::LlmAgent,
+        }
+    }
+
+    /// Fixed [`SubscriberClass`] for this role.
+    pub fn subscriber_class(self) -> SubscriberClass {
+        match self {
+            Self::Admin | Self::Family | Self::Guest => SubscriberClass::Standard,
+            Self::Agent => SubscriberClass::Agent,
+        }
+    }
+
+    /// Least-privilege default Grants for a freshly minted principal in this role.
+    pub fn default_grants(self, principal: &PrincipalId) -> Vec<Grant> {
+        match self {
+            Self::Admin => Self::admin_grants(principal),
+            Self::Family => Self::family_grants(principal),
+            Self::Guest => Self::guest_grants(principal),
+            Self::Agent => Self::agent_grants(principal),
+        }
+    }
+
+    fn admin_grants(principal: &PrincipalId) -> Vec<Grant> {
+        let mut grants = Vec::new();
+        for action in [
+            BusAction::Emit,
+            BusAction::Receive,
+            BusAction::Request,
+            BusAction::Mount,
+            BusAction::Approve,
+            BusAction::RegisterSchema,
+        ] {
+            grants.push(rule(
+                principal,
+                action,
+                any_target(),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                true,
+            ));
+        }
+        grants
+    }
+
+    fn family_grants(principal: &PrincipalId) -> Vec<Grant> {
+        let mut grants = Vec::new();
+
+        for action in [BusAction::Receive, BusAction::Emit, BusAction::Approve] {
+            grants.push(rule(
+                principal,
+                action,
+                any_target(),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                true,
+            ));
+        }
+
+        // Household secrets and identity state are never readable or actionable by
+        // non-admin roles. Deny wins monotonically over any broader Allow.
+        for denied_path in ["/adapters/vault/**", "/adapters/state/**"] {
+            for action in [BusAction::Receive, BusAction::Request, BusAction::Emit] {
+                grants.push(rule(
+                    principal,
+                    action,
+                    glob_target(denied_path),
+                    SchemaPattern::Any,
+                    GrantEffect::Deny,
+                    false,
+                ));
+            }
+        }
+
+        // Standard requests follow newly mounted non-Critical Things across restarts;
+        // totem-core still always downgrades Critical schemas on newly mounted Things.
+        grants.push(rule(
+            principal,
+            BusAction::Request,
+            any_target(),
+            SchemaPattern::Any,
+            GrantEffect::Allow,
+            true,
+        ));
+
+        // Critical schema families require an explicit human approval.
+        for family in ["lock", "cover", "alarm", "security"] {
+            grants.push(rule(
+                principal,
+                BusAction::Request,
+                any_target(),
+                SchemaPattern::Family(family.to_string()),
+                GrantEffect::Ask,
+                false,
+            ));
+        }
+
+        grants
+    }
+
+    fn guest_grants(principal: &PrincipalId) -> Vec<Grant> {
+        let mut grants = Vec::new();
+
+        grants.push(rule(
+            principal,
+            BusAction::Receive,
+            any_target(),
+            SchemaPattern::Any,
+            GrantEffect::Allow,
+            true,
+        ));
+        for denied_path in [
+            "/adapters/vault/**",
+            "/adapters/state/**",
+            "/adapters/flow/**",
+            "/system/**",
+        ] {
+            grants.push(rule(
+                principal,
+                BusAction::Receive,
+                glob_target(denied_path),
+                SchemaPattern::Any,
+                GrantEffect::Deny,
+                false,
+            ));
+        }
+
+        // Guests may request only explicit safe comfort families. Never a wildcard
+        // schema Allow: any new family must be added deliberately.
+        for family in [
+            "switch",
+            "brightness",
+            "color_temp",
+            "thermostat",
+            "fan",
+            "media",
+            "scene",
+            "reading",
+            "state",
+        ] {
+            grants.push(rule(
+                principal,
+                BusAction::Request,
+                any_target(),
+                SchemaPattern::Family(family.to_string()),
+                GrantEffect::Allow,
+                true,
+            ));
+        }
+
+        for denied_path in ["/adapters/**", "/system/**"] {
+            grants.push(rule(
+                principal,
+                BusAction::Request,
+                glob_target(denied_path),
+                SchemaPattern::Any,
+                GrantEffect::Deny,
+                false,
+            ));
+        }
+        for family in ["lock", "cover", "alarm", "security"] {
+            grants.push(rule(
+                principal,
+                BusAction::Request,
+                any_target(),
+                SchemaPattern::Family(family.to_string()),
+                GrantEffect::Deny,
+                false,
+            ));
+        }
+
+        for action in [
+            BusAction::Emit,
+            BusAction::Approve,
+            BusAction::Mount,
+            BusAction::RegisterSchema,
+            BusAction::Spawn,
+        ] {
+            grants.push(rule(
+                principal,
+                action,
+                any_target(),
+                SchemaPattern::Any,
+                GrantEffect::Deny,
+                false,
+            ));
+        }
+
+        grants
+    }
+
+    fn agent_grants(principal: &PrincipalId) -> Vec<Grant> {
+        let mut grants = Vec::new();
+
+        grants.push(rule(
+            principal,
+            BusAction::Receive,
+            any_target(),
+            SchemaPattern::Any,
+            GrantEffect::Allow,
+            true,
+        ));
+        for denied_path in [
+            "/adapters/vault/**",
+            "/adapters/state/**",
+            "/adapters/flow/**",
+            "/system/**",
+        ] {
+            grants.push(rule(
+                principal,
+                BusAction::Receive,
+                glob_target(denied_path),
+                SchemaPattern::Any,
+                GrantEffect::Deny,
+                false,
+            ));
+        }
+
+        // Agents may act only on standard comfort families, never on tainted input,
+        // and are bounded by a strict request rate and hop budget.
+        let constraints = GrantConstraints {
+            max_rate: Some(RateLimit {
+                max_events: 30,
+                window_ms: 60_000,
+                cooldown_ms: None,
+            }),
+            deny_tainted_llm: true,
+            expires_at: None,
+            max_hops: Some(4),
+        };
+        for family in [
+            "switch",
+            "brightness",
+            "color_temp",
+            "thermostat",
+            "fan",
+            "media",
+            "scene",
+        ] {
+            grants.push(
+                rule(
+                    principal,
+                    BusAction::Request,
+                    any_target(),
+                    SchemaPattern::Family(family.to_string()),
+                    GrantEffect::Allow,
+                    true,
+                )
+                .with_constraints(constraints.clone()),
+            );
+        }
+
+        for action in [
+            BusAction::Approve,
+            BusAction::Mount,
+            BusAction::RegisterSchema,
+            BusAction::Spawn,
+        ] {
+            grants.push(rule(
+                principal,
+                action,
+                any_target(),
+                SchemaPattern::Any,
+                GrantEffect::Deny,
+                false,
+            ));
+        }
+        for family in ["lock", "cover", "alarm", "security"] {
+            grants.push(rule(
+                principal,
+                BusAction::Request,
+                any_target(),
+                SchemaPattern::Family(family.to_string()),
+                GrantEffect::Deny,
+                false,
+            ));
+        }
+
+        grants
+    }
+}
+
+fn any_target() -> GrantTarget {
+    GrantTarget::PathGlob(PathGlob::any())
+}
+
+fn glob_target(raw: &str) -> GrantTarget {
+    // Every call site passes a static literal accepted by `PathGlob::new`; a typo
+    // fails loudly at construction rather than silently widening access.
+    GrantTarget::PathGlob(PathGlob::new(raw).expect("static grant glob literal is valid"))
+}
+
+fn rule(
+    principal: &PrincipalId,
+    action: BusAction,
+    target: GrantTarget,
+    schema: SchemaPattern,
+    effect: GrantEffect,
+    follow_new: bool,
+) -> Grant {
+    Grant::new(
+        principal.clone(),
+        action,
+        target,
+        schema,
+        effect,
+        PrincipalId::root(),
+    )
+    .with_follow_new(follow_new)
+}

@@ -1,0 +1,262 @@
+# =============================================================================
+# Totem daemon example configuration
+# =============================================================================
+#
+# Copy to /etc/totem/totem.toml on the host (or mount it at
+# /etc/totem/totem.toml in the container). Every credential below is written as
+# a ${ENV_VAR} placeholder and expanded by the daemon at startup; a literal
+# secret in this file is rejected so tokens cannot accidentally reach version
+# control. Put the real values in /etc/totem/totem.env (mode 0600) or in the
+# container environment.
+#
+# Vocabulary used throughout: Adapter, Flow, Thing, Event, Path, Schema, Route,
+# and Grant.
+#
+# Paths below are standard Linux locations:
+#   /etc/totem     configuration, owned by root and readable by group `totem`
+#   /var/lib/totem mutable state, mode 0700, owned by `totem`
+#
+# The daemon fails closed when a section is enabled but incomplete: it refuses
+# to start rather than running with a missing Grant or credential. Placeholders
+# are expanded for every section, including disabled ones, so export each
+# TOTEM_* variable listed below or delete the Adapter sections you do not use.
+
+# -----------------------------------------------------------------------------
+# [daemon] — Event bus identity, listen address and local state
+# -----------------------------------------------------------------------------
+[daemon]
+# Stable identifier for this bus. Federation loop detection records the ids of
+# every bus an Event has visited.
+bus_id = "home"
+
+# Address the HTTP + SSE Route listens on. Loopback is the safe default; put a
+# TLS-terminating reverse proxy in front of it before exposing to a LAN.
+bind_addr = "127.0.0.1:8080"
+
+# Root of the daemon's mutable state (vault, recorder database, HomeKit
+# pairings). Created with mode 0700.
+data_dir = "/var/lib/totem"
+
+# SQLite database holding the PathTree, Grants, principals and Flows.
+state_db = "/var/lib/totem/state.db"
+
+# Root bearer credential. Must be a ${ENV_VAR} placeholder; a plaintext value is
+# rejected at startup. Grant it only to the operator's own client.
+root_token = "${TOTEM_ROOT_TOKEN}"
+
+# Optional file that receives a generated root token with mode 0600 instead of
+# supplying one through the environment. Leave unset when root_token is set.
+# root_token_file = "/var/lib/totem/root-token"
+
+# One of: error, warn, info, debug, trace.
+log_level = "info"
+
+# -----------------------------------------------------------------------------
+# [vault] — encrypted secret store for Adapter credentials
+# -----------------------------------------------------------------------------
+[vault]
+enabled = true
+# Argon2id + ChaCha20-Poly1305 encrypted file. Back this file up together with
+# the passphrase, or the sealed secrets cannot be recovered.
+path = "/var/lib/totem/vault.bin"
+# Master passphrase from the environment; never write it in this file.
+passphrase = "${TOTEM_VAULT_KEY}"
+
+# -----------------------------------------------------------------------------
+# [recorder] — rolling Event history (an Adapter subscribing as Storage)
+# -----------------------------------------------------------------------------
+[recorder]
+enabled = true
+# Separate SQLite file so history retention never competes with live state.
+db_path = "/var/lib/totem/recorder.db"
+# Retain at most 30 days and 1,000,000 Events, whichever limit is hit first.
+max_age_days = 30
+max_events = 1000000
+# How often the retention sweep runs, in seconds.
+purge_interval_secs = 3600
+
+# -----------------------------------------------------------------------------
+# [clock] — deterministic time source for Flows and polled Adapters
+# -----------------------------------------------------------------------------
+[clock]
+enabled = true
+
+# Each schedule mounts a Thing under /adapters/clock/<name> and emits
+# clock.tick@1 on its Path. interval_ms = 60000 means one tick per minute.
+[[clock.schedules]]
+name = "every-minute"
+interval_ms = 60000
+emit_on_start = true
+
+# Manual-only schedule useful for tests and replay tooling; interval_ms omitted
+# means the schedule only ticks when driven explicitly.
+# [[clock.schedules]]
+# name = "manual"
+# emit_on_start = false
+
+# -----------------------------------------------------------------------------
+# [sun] — solar position and sunrise/sunset Adapter
+# -----------------------------------------------------------------------------
+[sun]
+enabled = true
+# Decimal degrees. Replace with the installation's own coordinates.
+latitude = 51.4779
+longitude = -0.0015
+# Path glob of the clock Events that drive solar recomputation.
+clock_glob = "/adapters/clock/**"
+emit_on_start = false
+
+# -----------------------------------------------------------------------------
+# [flows] — declarative automation definitions
+# -----------------------------------------------------------------------------
+[flows]
+enabled = true
+max_concurrent_requests = 16
+
+# No Flow definitions are loaded by default. A Flow subscribes to a Route,
+# filters Events, transforms the payload and emits derived Events or Requests.
+# The commented block below turns a sunrise Event into a lamp Fact Event;
+# uncomment every line to enable it (the `definitions` key stays absent while
+# unused, so the example remains valid either way).
+#
+# [[flows.definitions]]
+# id = "sunrise-lamp"
+# enabled = true
+#
+# [flows.definitions.trigger_route]
+# filter = { target = { kind = "path_glob", value = "/astronomy/**" }, schema = { kind = "exact", value = "sun@1" } }
+# delivery = { class = "latest", capacity = 64 }
+#
+# [flows.definitions.transform]
+# kind = "identity"
+#
+# [[flows.definitions.emit_actions]]
+# kind = "emit_fact"
+# target_path = "/rooms/living/lamp"
+# schema = "lamp.power@1"
+# payload_override = { on = true }
+
+# -----------------------------------------------------------------------------
+# [ha_bridge] — Home Assistant WebSocket bridge Adapter
+# -----------------------------------------------------------------------------
+[ha_bridge]
+enabled = false
+ws_url = "ws://192.168.1.10:8123/api/websocket"
+token = "${TOTEM_HA_TOKEN}"
+owned_prefix = "/adapters/ha-bridge"
+# Only these source networks may reach the bridge's inbound Routes.
+allowed_cidrs = ["192.168.1.0/24"]
+
+# -----------------------------------------------------------------------------
+# [hue] — Philips Hue CLIP v2 Adapter
+# -----------------------------------------------------------------------------
+[hue]
+enabled = false
+base_url = "https://192.168.1.11"
+application_key = "${TOTEM_HUE_APP_KEY}"
+owned_prefix = "/adapters/hue"
+allowed_cidrs = ["192.168.1.0/24"]
+# Optional CA bundle for the bridge's local certificate.
+# pinned_ca_pem_path = "/etc/totem/hue-ca.pem"
+
+# -----------------------------------------------------------------------------
+# [lutron] — Lutron Caseta LEAP Adapter
+# -----------------------------------------------------------------------------
+[lutron]
+enabled = false
+host = "192.168.1.12"
+server_name = "lutron"
+owned_prefix = "/adapters/lutron"
+# Mutual TLS material provisioned by the Lutron app.
+ca_cert_path = "/etc/totem/lutron-ca.pem"
+client_cert_path = "/etc/totem/lutron-client.pem"
+client_key_path = "/etc/totem/lutron-client.key"
+allowed_cidrs = ["192.168.1.0/24"]
+
+# -----------------------------------------------------------------------------
+# [insteon] — Insteon PLM serial Adapter
+# -----------------------------------------------------------------------------
+[insteon]
+enabled = false
+serial_port = "/dev/ttyUSB0"
+owned_prefix = "/adapters/insteon"
+
+# -----------------------------------------------------------------------------
+# [homekit] — Apple Home bridge Adapter
+# -----------------------------------------------------------------------------
+[homekit]
+enabled = false
+bind_addr = "0.0.0.0:51826"
+bridge_name = "Totem Home"
+host_name = "totem-home"
+# HAP setup code in 123-45-678 form, supplied from the environment.
+setup_code = "${TOTEM_HOMEKIT_SETUP_CODE}"
+pairing_store_path = "/var/lib/totem/homekit-pairings.json"
+# Path scope projected to the bridge. Restrict this to the Paths Apple Home
+# should see; private Schemas are never projected.
+scope = "/rooms/**"
+advertise_mdns = true
+
+# -----------------------------------------------------------------------------
+# [mqtt] — MQTT Adapter (publish and subscribe)
+# -----------------------------------------------------------------------------
+[mqtt]
+enabled = false
+host = "192.168.1.20"
+port = 1883
+client_id = "totem-home"
+username = "${TOTEM_MQTT_USERNAME}"
+password = "${TOTEM_MQTT_PASSWORD}"
+# Prefix used for discovery documents emitted by the MQTT Adapter.
+discovery_prefix = "totem"
+owned_prefix = "/adapters/mqtt"
+allowed_cidrs = ["192.168.1.0/24"]
+
+# -----------------------------------------------------------------------------
+# [aladdin] — Aladdin garage door cloud Adapter
+# -----------------------------------------------------------------------------
+[aladdin]
+enabled = false
+api_base_url = "https://192.168.1.30"
+# Never the token itself: a vault handle resolved by the vault Adapter.
+secret_handle = "secret://adapters/aladdin/cloud-token"
+allowed_hosts = ["192.168.1.30"]
+clock_glob = "/adapters/clock/**"
+# Initial door Things mounted on first start.
+initial_doors = ["/garage/main"]
+
+# -----------------------------------------------------------------------------
+# [discovery] — local Thing discovery Adapter
+# -----------------------------------------------------------------------------
+[discovery]
+enabled = true
+mdns = true
+ssdp = false
+max_active_candidates = 64
+
+# -----------------------------------------------------------------------------
+# [federation] — multi-home Event routing
+# -----------------------------------------------------------------------------
+
+# Hub side: accepts Edge peers over a WebSocket Route.
+[federation.hub]
+enabled = false
+bind_addr = "0.0.0.0:8443"
+ws_path = "/v1/federation"
+
+# Each peer is identified by a principal and pinned to a mount prefix. A
+# trusted peer may relay Events for its own subtree; untrusted peers only get
+# explicitly granted paths and Schemas.
+[[federation.hub.peers]]
+principal = "/principals/annex"
+mount_prefix = "/annex"
+remote_prefix = "/home"
+trusted = true
+
+# Edge side: connects this bus to a hub.
+[federation.edge]
+enabled = false
+hub_url = "wss://192.168.1.40:8443/v1/federation"
+bearer_token = "${TOTEM_FEDERATION_TOKEN}"
+local_prefix = "/home"
+remote_prefix = "/annex"

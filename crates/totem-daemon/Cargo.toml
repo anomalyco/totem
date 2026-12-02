@@ -1,0 +1,60 @@
+[package]
+name = "totem-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Totem daemon: starts the EventBus, Supervisor, built-in Adapters, HTTP/SSE API, and the totemd CLI."
+
+[lib]
+name = "totem_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "totemd"
+path = "src/main.rs"
+
+[dependencies]
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+chacha20poly1305 = "0.10"
+chrono.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+getrandom.workspace = true
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml = "1"
+tower = { version = "0.5", features = ["limit", "util"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+zeroize = { version = "1", features = ["derive"] }
+totem-core = { path = "../totem-core" }
+totem-protocol = { path = "../totem-protocol" }
+totem-server = { path = "../totem-server" }
+totem-adapter-sdk = { path = "../totem-adapter-sdk" }
+totem-adapter-state = { path = "../totem-adapter-state" }
+totem-adapter-recorder = { path = "../totem-adapter-recorder" }
+totem-adapter-flow = { path = "../totem-adapter-flow" }
+totem-adapter-clock = { path = "../totem-adapter-clock" }
+totem-adapter-sun = { path = "../totem-adapter-sun" }
+totem-adapter-vault = { path = "../totem-adapter-vault" }
+totem-adapter-ha-bridge = { path = "../totem-adapter-ha-bridge" }
+totem-adapter-hue = { path = "../totem-adapter-hue" }
+totem-adapter-lutron = { path = "../totem-adapter-lutron" }
+totem-adapter-insteon = { path = "../totem-adapter-insteon" }
+totem-adapter-homekit = { path = "../totem-adapter-homekit" }
+totem-adapter-mqtt = { path = "../totem-adapter-mqtt" }
+totem-adapter-aladdin = { path = "../totem-adapter-aladdin" }
+totem-adapter-discovery = { path = "../totem-adapter-discovery" }
+totem-adapter-federation = { path = "../totem-adapter-federation" }
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

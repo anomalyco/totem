@@ -1,0 +1,1618 @@
+//! Passphrase-protected backup and restore for the Totem daemon.
+//!
+//! A backup is a single file that bundles everything needed to rebuild a
+//! daemon on a new host: the configuration document, a consistent snapshot of
+//! the SQLite state database, the active Flow definitions, the sealed Vault
+//! file, the HomeKit pairing store, and any extra key material (radio keys,
+//! TLS client certificates) the operator selects.
+//!
+//! # Envelope
+//!
+//! ```text
+//! +----------------+------------------+-------------------+-----------------+
+//! | magic (8 B)    | header len (4 B) | header JSON (N B) | ciphertext      |
+//! | "TOTEMBK1"     | big-endian u32   | version, KDF ...  | + Poly1305 tag  |
+//! +----------------+------------------+-------------------+-----------------+
+//! ```
+//!
+//! The header is authenticated as AEAD associated data alongside the magic and
+//! the length prefix, so flipping any bit in the magic, version, KDF
+//! parameters, salt, nonce or timestamp makes decryption fail closed rather
+//! than silently using attacker-chosen parameters.
+//!
+//! Key derivation is Argon2id (RFC 9106); the payload is sealed with
+//! ChaCha20-Poly1305. Derived keys and decrypted plaintext live in
+//! [`zeroize::Zeroizing`] buffers.
+//!
+//! Every bundled blob is hashed with SHA-256 into the authenticated manifest.
+//! On restore those hashes are recomputed before any file is written, so a
+//! corrupted or spliced bundle is rejected as a whole.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, OpenOptions};
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use argon2::{Algorithm, Argon2, Params, Version};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use chrono::{DateTime, Utc};
+use rusqlite::backup::Backup;
+use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use totem_adapter_flow::FlowSpec;
+use zeroize::Zeroizing;
+
+/// Magic bytes at the start of every backup archive.
+pub const BACKUP_ARCHIVE_MAGIC: &[u8; 8] = b"TOTEMBK1";
+
+/// Current backup archive format version.
+pub const BACKUP_ARCHIVE_VERSION: u32 = 1;
+
+/// Minimum accepted passphrase length in bytes.
+pub const MIN_BACKUP_PASSPHRASE_LEN: usize = 12;
+
+/// Canonical KDF identifier recorded in the archive header.
+const BACKUP_KDF_ARGON2ID: &str = "argon2id";
+
+/// Hard cap on the authenticated header size (64 KiB).
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+
+/// Hard cap on the decrypted bundle size (64 MiB).
+const MAX_PLAINTEXT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Hard cap on the encoded archive size (80 MiB).
+const MAX_ARCHIVE_BYTES: usize = 80 * 1024 * 1024;
+
+/// Cap on the combined uncompressed size of all source files (32 MiB).
+///
+/// Base64 encoding inflates by roughly 4/3, keeping the serialized bundle
+/// comfortably below [`MAX_PLAINTEXT_BYTES`].
+const MAX_SOURCE_BYTES: usize = MAX_PLAINTEXT_BYTES / 2;
+
+const SALT_LEN: usize = 32;
+const NONCE_LEN: usize = 12;
+const AEAD_TAG_LEN: usize = 16;
+
+const CONFIG_ENTRY: &str = "config/totem.toml";
+const STATE_DB_ENTRY: &str = "state/state.db";
+const FLOWS_ENTRY: &str = "flows/flows.json";
+const VAULT_ENTRY: &str = "vault/vault.bin";
+const HOMEKIT_ENTRY: &str = "homekit/pairings.bin";
+const EXTRA_KEY_PREFIX: &str = "keys/";
+
+const MIN_MEMORY_KIB: u32 = 1024;
+const MAX_MEMORY_KIB: u32 = 512 * 1024;
+const MIN_ITERATIONS: u32 = 1;
+const MAX_ITERATIONS: u32 = 64;
+const MIN_PARALLELISM: u32 = 1;
+const MAX_PARALLELISM: u32 = 16;
+
+/// Errors produced while creating or restoring an encrypted backup.
+///
+/// Messages never include secret material.
+#[derive(Debug, thiserror::Error)]
+pub enum BackupError {
+    /// A filesystem operation failed.
+    #[error("backup I/O error at '{path}': {source}")]
+    Io {
+        /// Path involved in the failure.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The passphrase is shorter than [`MIN_BACKUP_PASSPHRASE_LEN`].
+    #[error("backup passphrase must be at least 12 bytes")]
+    PassphraseTooShort,
+    /// Argon2id parameters are outside the accepted bounds.
+    #[error("invalid Argon2id parameters: {0}")]
+    InvalidKdfParams(String),
+    /// A cryptographic primitive failed (CSPRNG, derivation, sealing).
+    #[error("backup cryptography error: {0}")]
+    Crypto(String),
+    /// The archive is malformed, truncated or oversized.
+    #[error("invalid backup archive: {0}")]
+    InvalidArchive(String),
+    /// The archive format version is not supported by this build.
+    #[error("unsupported backup archive version {0}")]
+    UnsupportedVersion(u32),
+    /// A bundled entry does not match its manifest checksum.
+    #[error("backup checksum mismatch for entry '{0}'")]
+    ChecksumMismatch(String),
+    /// An entry name is unsafe to use as a file name.
+    #[error("invalid backup entry name '{0}'")]
+    InvalidEntryName(String),
+    /// No restore target was configured for a bundled entry.
+    #[error("backup is missing a restore target for entry '{0}'")]
+    MissingTarget(String),
+    /// An entry that must be text was not valid UTF-8.
+    #[error("bundle entry '{entry}' is not valid UTF-8")]
+    InvalidUtf8 {
+        /// Entry name.
+        entry: String,
+    },
+    /// Serialization or deserialization of the bundle failed.
+    #[error("backup serialization error: {0}")]
+    Serialization(String),
+    /// AEAD authentication failed: wrong passphrase or a tampered archive.
+    #[error("backup authentication failed (wrong passphrase or tampered archive)")]
+    AuthenticationFailed,
+}
+
+/// Argon2id cost parameters recorded in the archive header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupKdfParams {
+    /// Memory cost in KiB.
+    pub memory_kib: u32,
+    /// Time cost (number of passes).
+    pub iterations: u32,
+    /// Degree of parallelism (lanes).
+    pub parallelism: u32,
+}
+
+impl Default for BackupKdfParams {
+    /// OWASP Argon2id baseline: 19 MiB, 2 passes, 1 lane.
+    fn default() -> Self {
+        Self {
+            memory_kib: 19_456,
+            iterations: 2,
+            parallelism: 1,
+        }
+    }
+}
+
+impl BackupKdfParams {
+    /// Builds validated parameters.
+    pub fn new(memory_kib: u32, iterations: u32, parallelism: u32) -> Result<Self, BackupError> {
+        let params = Self {
+            memory_kib,
+            iterations,
+            parallelism,
+        };
+        params.validate()?;
+        Ok(params)
+    }
+
+    /// Rejects degenerate or DoS-inducing cost parameters.
+    pub fn validate(&self) -> Result<(), BackupError> {
+        if !(MIN_MEMORY_KIB..=MAX_MEMORY_KIB).contains(&self.memory_kib) {
+            return Err(BackupError::InvalidKdfParams(format!(
+                "memory_kib {} outside {MIN_MEMORY_KIB}..={MAX_MEMORY_KIB}",
+                self.memory_kib
+            )));
+        }
+        if !(MIN_ITERATIONS..=MAX_ITERATIONS).contains(&self.iterations) {
+            return Err(BackupError::InvalidKdfParams(format!(
+                "iterations {} outside {MIN_ITERATIONS}..={MAX_ITERATIONS}",
+                self.iterations
+            )));
+        }
+        if !(MIN_PARALLELISM..=MAX_PARALLELISM).contains(&self.parallelism) {
+            return Err(BackupError::InvalidKdfParams(format!(
+                "parallelism {} outside {MIN_PARALLELISM}..={MAX_PARALLELISM}",
+                self.parallelism
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Inputs to [`create_encrypted_backup`].
+///
+/// Every path is optional except the Flow definitions: absent paths are simply
+/// excluded from the archive. `extra_key_files` pairs a safe file name with the
+/// source path so restored copies keep a stable, non-traversable identity.
+#[derive(Debug, Clone)]
+pub struct BackupCreateRequest {
+    /// Configuration document to include.
+    pub config_path: Option<PathBuf>,
+    /// SQLite state database to snapshot.
+    pub state_db_path: Option<PathBuf>,
+    /// Active Flow definitions to include.
+    pub active_flows: Vec<FlowSpec>,
+    /// Sealed Vault file to include.
+    pub vault_path: Option<PathBuf>,
+    /// HomeKit pairing store to include.
+    pub homekit_pairing_path: Option<PathBuf>,
+    /// Additional key files, paired with the safe name they restore under.
+    pub extra_key_files: Vec<(String, PathBuf)>,
+    /// Argon2id cost parameters used to derive the archive key.
+    pub kdf_params: BackupKdfParams,
+}
+
+/// Authenticated inventory of the archive contents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupManifest {
+    /// Bundle format version.
+    pub version: u32,
+    /// Creation timestamp, also authenticated in the archive header.
+    pub created_at: DateTime<Utc>,
+    /// Whether a configuration document is bundled.
+    pub has_config: bool,
+    /// Whether a state database snapshot is bundled.
+    pub has_state_db: bool,
+    /// Number of bundled Flow definitions.
+    pub flow_count: usize,
+    /// Whether the sealed Vault file is bundled.
+    pub has_vault: bool,
+    /// Whether the HomeKit pairing store is bundled.
+    pub has_homekit_pairings: bool,
+    /// Safe names of bundled extra key files.
+    pub extra_key_files: Vec<String>,
+    /// Hex SHA-256 of every bundled blob, keyed by entry name.
+    pub entries_sha256: BTreeMap<String, String>,
+}
+
+/// Where [`restore_encrypted_backup`] writes each bundled entry.
+///
+/// A target is only required when the archive actually contains that entry.
+#[derive(Debug, Clone, Default)]
+pub struct BackupRestoreTargets {
+    /// Destination for the configuration document.
+    pub config_path: Option<PathBuf>,
+    /// Destination for the restored SQLite state database.
+    pub state_db_path: Option<PathBuf>,
+    /// Destination for the sealed Vault file.
+    pub vault_path: Option<PathBuf>,
+    /// Destination for the HomeKit pairing store.
+    pub homekit_pairing_path: Option<PathBuf>,
+    /// Directory that receives bundled extra key files.
+    pub extra_keys_dir: Option<PathBuf>,
+}
+
+/// Outcome of a successful restore.
+#[derive(Debug, Clone)]
+pub struct BackupRestoreReport {
+    /// Authenticated manifest from the archive.
+    pub manifest: BackupManifest,
+    /// Files that were written.
+    pub restored_files: Vec<PathBuf>,
+    /// Flow definitions contained in the archive.
+    pub restored_flows: Vec<FlowSpec>,
+}
+
+/// Authenticated archive header. Serialized once and bound into the AEAD AAD.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchiveHeader {
+    version: u32,
+    kdf: String,
+    kdf_params: BackupKdfParams,
+    salt_b64: String,
+    nonce_b64: String,
+    created_at: DateTime<Utc>,
+}
+
+/// Decrypted archive payload.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackupBundle {
+    manifest: BackupManifest,
+    config_toml: Option<String>,
+    state_db_b64: Option<String>,
+    active_flows: Vec<FlowSpec>,
+    vault_b64: Option<String>,
+    homekit_pairings_b64: Option<String>,
+    extra_key_files: BTreeMap<String, String>,
+}
+
+/// Creates an encrypted backup archive at `output_path`.
+pub fn create_encrypted_backup(
+    req: &BackupCreateRequest,
+    passphrase: &[u8],
+    output_path: &Path,
+) -> Result<BackupManifest, BackupError> {
+    check_passphrase(passphrase)?;
+    req.kdf_params.validate()?;
+
+    let mut budget = MAX_SOURCE_BYTES;
+    let mut entries_sha256: BTreeMap<String, String> = BTreeMap::new();
+
+    let config_toml = match &req.config_path {
+        Some(path) => {
+            let bytes = read_entry(path, &mut budget)?;
+            let text = String::from_utf8(bytes).map_err(|_| BackupError::InvalidUtf8 {
+                entry: CONFIG_ENTRY.to_string(),
+            })?;
+            entries_sha256.insert(CONFIG_ENTRY.to_string(), sha256_hex(text.as_bytes()));
+            Some(text)
+        }
+        None => None,
+    };
+
+    let state_db_bytes = match &req.state_db_path {
+        Some(path) => {
+            let bytes = snapshot_sqlite(path)?;
+            if bytes.len() > budget {
+                return Err(BackupError::InvalidArchive(
+                    "state database snapshot exceeds the backup size budget".to_string(),
+                ));
+            }
+            budget -= bytes.len();
+            entries_sha256.insert(STATE_DB_ENTRY.to_string(), sha256_hex(&bytes));
+            Some(bytes)
+        }
+        None => None,
+    };
+
+    let flows_json = serde_json::to_vec(&req.active_flows)
+        .map_err(|e| BackupError::Serialization(e.to_string()))?;
+    if flows_json.len() > budget {
+        return Err(BackupError::InvalidArchive(
+            "Flow definitions exceed the backup size budget".to_string(),
+        ));
+    }
+    budget -= flows_json.len();
+    entries_sha256.insert(FLOWS_ENTRY.to_string(), sha256_hex(&flows_json));
+
+    let vault_bytes = read_optional_entry(
+        &req.vault_path,
+        VAULT_ENTRY,
+        &mut budget,
+        &mut entries_sha256,
+    )?;
+    let homekit_bytes = read_optional_entry(
+        &req.homekit_pairing_path,
+        HOMEKIT_ENTRY,
+        &mut budget,
+        &mut entries_sha256,
+    )?;
+
+    let mut extra_keys: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for (name, path) in &req.extra_key_files {
+        validate_entry_name(name)?;
+        if extra_keys.contains_key(name) {
+            return Err(BackupError::InvalidEntryName(format!(
+                "duplicate extra key file name '{name}'"
+            )));
+        }
+        let entry = format!("{EXTRA_KEY_PREFIX}{name}");
+        let bytes = read_entry(path, &mut budget)?;
+        entries_sha256.insert(entry, sha256_hex(&bytes));
+        extra_keys.insert(name.clone(), bytes);
+    }
+
+    let created_at = Utc::now();
+    let manifest = BackupManifest {
+        version: BACKUP_ARCHIVE_VERSION,
+        created_at,
+        has_config: config_toml.is_some(),
+        has_state_db: state_db_bytes.is_some(),
+        flow_count: req.active_flows.len(),
+        has_vault: vault_bytes.is_some(),
+        has_homekit_pairings: homekit_bytes.is_some(),
+        extra_key_files: extra_keys.keys().cloned().collect(),
+        entries_sha256,
+    };
+
+    let bundle = BackupBundle {
+        manifest: manifest.clone(),
+        config_toml,
+        state_db_b64: state_db_bytes.as_deref().map(|bytes| BASE64.encode(bytes)),
+        active_flows: req.active_flows.clone(),
+        vault_b64: vault_bytes.as_deref().map(|bytes| BASE64.encode(bytes)),
+        homekit_pairings_b64: homekit_bytes.as_deref().map(|bytes| BASE64.encode(bytes)),
+        extra_key_files: extra_keys
+            .iter()
+            .map(|(name, bytes)| (name.clone(), BASE64.encode(bytes)))
+            .collect(),
+    };
+
+    let plaintext = Zeroizing::new(
+        serde_json::to_vec(&bundle).map_err(|e| BackupError::Serialization(e.to_string()))?,
+    );
+    if plaintext.len() > MAX_PLAINTEXT_BYTES {
+        return Err(BackupError::InvalidArchive(format!(
+            "backup payload exceeds {MAX_PLAINTEXT_BYTES} bytes"
+        )));
+    }
+
+    let salt = random_bytes::<SALT_LEN>()?;
+    let nonce = random_bytes::<NONCE_LEN>()?;
+
+    let header = ArchiveHeader {
+        version: BACKUP_ARCHIVE_VERSION,
+        kdf: BACKUP_KDF_ARGON2ID.to_string(),
+        kdf_params: req.kdf_params,
+        salt_b64: BASE64.encode(salt),
+        nonce_b64: BASE64.encode(nonce),
+        created_at,
+    };
+    let header_json =
+        serde_json::to_vec(&header).map_err(|e| BackupError::Serialization(e.to_string()))?;
+    if header_json.len() > MAX_HEADER_BYTES {
+        return Err(BackupError::InvalidArchive(format!(
+            "backup header exceeds {MAX_HEADER_BYTES} bytes"
+        )));
+    }
+    let header_len = u32::try_from(header_json.len())
+        .map_err(|_| BackupError::InvalidArchive("backup header is too large".to_string()))?;
+
+    let aad = build_aad(header_len, &header_json);
+    let key = derive_key(passphrase, &salt, req.kdf_params)?;
+    let cipher = new_cipher(&key)?;
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: plaintext.as_slice(),
+                aad: &aad,
+            },
+        )
+        .map_err(|e| BackupError::Crypto(format!("backup encryption failed: {e}")))?;
+
+    let archive_len = BACKUP_ARCHIVE_MAGIC
+        .len()
+        .saturating_add(4)
+        .saturating_add(header_json.len())
+        .saturating_add(ciphertext.len());
+    if archive_len > MAX_ARCHIVE_BYTES {
+        return Err(BackupError::InvalidArchive(format!(
+            "backup archive exceeds {MAX_ARCHIVE_BYTES} bytes"
+        )));
+    }
+
+    let mut archive = Vec::with_capacity(archive_len);
+    archive.extend_from_slice(BACKUP_ARCHIVE_MAGIC);
+    archive.extend_from_slice(&header_len.to_be_bytes());
+    archive.extend_from_slice(&header_json);
+    archive.extend_from_slice(&ciphertext);
+
+    write_atomic_private(output_path, &archive)?;
+    Ok(manifest)
+}
+
+/// Restores an encrypted backup archive into `targets`.
+///
+/// The AEAD tag is verified first, then every bundled blob's SHA-256 is checked
+/// against the authenticated manifest, and only then are files written (each
+/// atomically, with mode `0600` on Unix).
+pub fn restore_encrypted_backup(
+    archive_path: &Path,
+    passphrase: &[u8],
+    targets: &BackupRestoreTargets,
+) -> Result<BackupRestoreReport, BackupError> {
+    check_passphrase(passphrase)?;
+
+    let archive = read_bounded(archive_path, MAX_ARCHIVE_BYTES)?;
+    if archive.len() < BACKUP_ARCHIVE_MAGIC.len() + 4 {
+        return Err(BackupError::InvalidArchive(
+            "archive is shorter than the fixed header".to_string(),
+        ));
+    }
+    if &archive[..BACKUP_ARCHIVE_MAGIC.len()] != BACKUP_ARCHIVE_MAGIC {
+        return Err(BackupError::InvalidArchive(
+            "archive magic does not match".to_string(),
+        ));
+    }
+
+    let len_offset = BACKUP_ARCHIVE_MAGIC.len();
+    let mut header_len_bytes = [0u8; 4];
+    header_len_bytes.copy_from_slice(&archive[len_offset..len_offset + 4]);
+    let header_len = u32::from_be_bytes(header_len_bytes) as usize;
+    if header_len == 0 || header_len > MAX_HEADER_BYTES {
+        return Err(BackupError::InvalidArchive(format!(
+            "header length {header_len} is out of bounds"
+        )));
+    }
+    let header_start = len_offset + 4;
+    let header_end = header_start
+        .checked_add(header_len)
+        .ok_or_else(|| BackupError::InvalidArchive("header length overflow".to_string()))?;
+    if header_end >= archive.len() {
+        return Err(BackupError::InvalidArchive(
+            "archive is truncated inside the header".to_string(),
+        ));
+    }
+
+    let header: ArchiveHeader = serde_json::from_slice(&archive[header_start..header_end])
+        .map_err(|e| BackupError::InvalidArchive(format!("corrupt archive header: {e}")))?;
+    if header.version != BACKUP_ARCHIVE_VERSION {
+        return Err(BackupError::UnsupportedVersion(header.version));
+    }
+    if header.kdf != BACKUP_KDF_ARGON2ID {
+        return Err(BackupError::InvalidArchive(format!(
+            "unsupported KDF '{}'",
+            header.kdf
+        )));
+    }
+    header.kdf_params.validate()?;
+
+    let salt = decode_fixed(&header.salt_b64, SALT_LEN, "salt")?;
+    let nonce = decode_fixed(&header.nonce_b64, NONCE_LEN, "nonce")?;
+
+    let ciphertext = &archive[header_end..];
+    if ciphertext.len() < AEAD_TAG_LEN {
+        return Err(BackupError::InvalidArchive(
+            "archive ciphertext is too short".to_string(),
+        ));
+    }
+    if ciphertext.len() > MAX_PLAINTEXT_BYTES + AEAD_TAG_LEN {
+        return Err(BackupError::InvalidArchive(format!(
+            "archive ciphertext exceeds {MAX_PLAINTEXT_BYTES} bytes of payload"
+        )));
+    }
+
+    let aad = build_aad(header_len as u32, &archive[header_start..header_end]);
+    let key = derive_key(passphrase, &salt, header.kdf_params)?;
+    let cipher = new_cipher(&key)?;
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: ciphertext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| BackupError::AuthenticationFailed)?,
+    );
+    if plaintext.len() > MAX_PLAINTEXT_BYTES {
+        return Err(BackupError::InvalidArchive(
+            "decrypted payload is too large".to_string(),
+        ));
+    }
+
+    let bundle: BackupBundle = serde_json::from_slice(plaintext.as_slice())
+        .map_err(|e| BackupError::InvalidArchive(format!("corrupt backup payload: {e}")))?;
+    let manifest = &bundle.manifest;
+
+    if manifest.version != BACKUP_ARCHIVE_VERSION {
+        return Err(BackupError::UnsupportedVersion(manifest.version));
+    }
+    if manifest.created_at != header.created_at {
+        return Err(BackupError::InvalidArchive(
+            "manifest timestamp does not match the authenticated header".to_string(),
+        ));
+    }
+    if manifest.has_config != bundle.config_toml.is_some()
+        || manifest.has_state_db != bundle.state_db_b64.is_some()
+        || manifest.has_vault != bundle.vault_b64.is_some()
+        || manifest.has_homekit_pairings != bundle.homekit_pairings_b64.is_some()
+        || manifest.flow_count != bundle.active_flows.len()
+    {
+        return Err(BackupError::InvalidArchive(
+            "manifest flags do not match the bundled entries".to_string(),
+        ));
+    }
+
+    // Decode everything and recompute the authenticated checksums before any
+    // filesystem side effect.
+    let mut computed: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(text) = &bundle.config_toml {
+        computed.insert(CONFIG_ENTRY.to_string(), sha256_hex(text.as_bytes()));
+    }
+
+    let state_db_bytes = match &bundle.state_db_b64 {
+        Some(encoded) => {
+            let bytes = Zeroizing::new(decode_blob(STATE_DB_ENTRY, encoded)?);
+            computed.insert(STATE_DB_ENTRY.to_string(), sha256_hex(&bytes));
+            Some(bytes)
+        }
+        None => None,
+    };
+
+    let flows_json = serde_json::to_vec(&bundle.active_flows)
+        .map_err(|e| BackupError::Serialization(e.to_string()))?;
+    computed.insert(FLOWS_ENTRY.to_string(), sha256_hex(&flows_json));
+
+    let vault_bytes = decode_optional_blob(VAULT_ENTRY, &bundle.vault_b64, &mut computed)?
+        .map(Zeroizing::new);
+    let homekit_bytes =
+        decode_optional_blob(HOMEKIT_ENTRY, &bundle.homekit_pairings_b64, &mut computed)?
+            .map(Zeroizing::new);
+
+    let mut extra_key_files: Vec<(String, Zeroizing<Vec<u8>>)> = Vec::new();
+    for (name, encoded) in &bundle.extra_key_files {
+        validate_entry_name(name)?;
+        let entry = format!("{EXTRA_KEY_PREFIX}{name}");
+        let bytes = Zeroizing::new(decode_blob(&entry, encoded)?);
+        computed.insert(entry, sha256_hex(&bytes));
+        extra_key_files.push((name.clone(), bytes));
+    }
+
+    verify_entry_checksums(manifest, &computed)?;
+
+    for flow in &bundle.active_flows {
+        flow.validate().map_err(|reason| {
+            BackupError::InvalidArchive(format!("bundled flow '{}' is invalid: {reason}", flow.id))
+        })?;
+    }
+
+    // Preflight: resolve and validate EVERY target path (existence + non-symlink)
+    // BEFORE modifying a single file on disk so restore fails cleanly without partial writes.
+    let config_target = if bundle.config_toml.is_some() {
+        let path = targets
+            .config_path
+            .as_ref()
+            .ok_or_else(|| BackupError::MissingTarget(CONFIG_ENTRY.to_string()))?;
+        ensure_safe_target(path)?;
+        Some(path)
+    } else {
+        None
+    };
+    let state_db_target = if state_db_bytes.is_some() {
+        let path = targets
+            .state_db_path
+            .as_ref()
+            .ok_or_else(|| BackupError::MissingTarget(STATE_DB_ENTRY.to_string()))?;
+        ensure_safe_target(path)?;
+        Some(path)
+    } else {
+        None
+    };
+    let vault_target = if vault_bytes.is_some() {
+        let path = targets
+            .vault_path
+            .as_ref()
+            .ok_or_else(|| BackupError::MissingTarget(VAULT_ENTRY.to_string()))?;
+        ensure_safe_target(path)?;
+        Some(path)
+    } else {
+        None
+    };
+    let homekit_target = if homekit_bytes.is_some() {
+        let path = targets
+            .homekit_pairing_path
+            .as_ref()
+            .ok_or_else(|| BackupError::MissingTarget(HOMEKIT_ENTRY.to_string()))?;
+        ensure_safe_target(path)?;
+        Some(path)
+    } else {
+        None
+    };
+    let extra_keys_dir = if !extra_key_files.is_empty() {
+        let dir = targets
+            .extra_keys_dir
+            .as_ref()
+            .ok_or_else(|| BackupError::MissingTarget(EXTRA_KEY_PREFIX.to_string()))?;
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(BackupError::InvalidArchive(format!(
+                        "refusing to restore into symlinked directory '{}'",
+                        dir.display()
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(BackupError::InvalidArchive(format!(
+                        "restore directory '{}' is not a directory",
+                        dir.display()
+                    )));
+                }
+                for (name, _) in &extra_key_files {
+                    ensure_safe_target(&dir.join(name))?;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    if let Ok(meta) = std::fs::symlink_metadata(parent) {
+                        if meta.file_type().is_symlink() {
+                            return Err(BackupError::InvalidArchive(format!(
+                                "refusing to restore into symlinked directory '{}'",
+                                parent.display()
+                            )));
+                        }
+                    }
+                }
+            }
+            Err(e) => return Err(io_error(dir, e)),
+        }
+        Some(dir)
+    } else {
+        None
+    };
+
+    let mut restored_files = Vec::new();
+
+    if let (Some(text), Some(path)) = (&bundle.config_toml, config_target) {
+        write_atomic_private(path, text.as_bytes())?;
+        restored_files.push(path.clone());
+    }
+
+    if let (Some(bytes), Some(path)) = (&state_db_bytes, state_db_target) {
+        // Remove stale WAL/SHM/journal sidecars BEFORE swapping in the restored DB.
+        remove_sqlite_sidecars(path)?;
+        write_atomic_private(path, bytes.as_slice())?;
+        remove_sqlite_sidecars(path)?;
+        restored_files.push(path.clone());
+    }
+
+    if let (Some(bytes), Some(path)) = (&vault_bytes, vault_target) {
+        write_atomic_private(path, bytes.as_slice())?;
+        restored_files.push(path.clone());
+    }
+
+    if let (Some(bytes), Some(path)) = (&homekit_bytes, homekit_target) {
+        write_atomic_private(path, bytes.as_slice())?;
+        restored_files.push(path.clone());
+    }
+
+    if let Some(dir) = extra_keys_dir {
+        prepare_directory(dir)?;
+        for (name, bytes) in &extra_key_files {
+            let path = dir.join(name);
+            write_atomic_private(&path, bytes.as_slice())?;
+            restored_files.push(path);
+        }
+    }
+
+    Ok(BackupRestoreReport {
+        manifest: bundle.manifest,
+        restored_files,
+        restored_flows: bundle.active_flows,
+    })
+}
+
+fn check_passphrase(passphrase: &[u8]) -> Result<(), BackupError> {
+    if passphrase.len() < MIN_BACKUP_PASSPHRASE_LEN {
+        return Err(BackupError::PassphraseTooShort);
+    }
+    Ok(())
+}
+
+fn build_aad(header_len: u32, header_json: &[u8]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(BACKUP_ARCHIVE_MAGIC.len() + 4 + header_json.len());
+    aad.extend_from_slice(BACKUP_ARCHIVE_MAGIC);
+    aad.extend_from_slice(&header_len.to_be_bytes());
+    aad.extend_from_slice(header_json);
+    aad
+}
+
+fn derive_key(
+    passphrase: &[u8],
+    salt: &[u8],
+    kdf_params: BackupKdfParams,
+) -> Result<Zeroizing<[u8; 32]>, BackupError> {
+    let params = Params::new(
+        kdf_params.memory_kib,
+        kdf_params.iterations,
+        kdf_params.parallelism,
+        Some(32),
+    )
+    .map_err(|e| BackupError::InvalidKdfParams(e.to_string()))?;
+
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut key = Zeroizing::new([0u8; 32]);
+    argon2
+        .hash_password_into(passphrase, salt, key.as_mut())
+        .map_err(|e| BackupError::Crypto(format!("Argon2id derivation failed: {e}")))?;
+    Ok(key)
+}
+
+fn new_cipher(key: &[u8; 32]) -> Result<ChaCha20Poly1305, BackupError> {
+    ChaCha20Poly1305::new_from_slice(key)
+        .map_err(|e| BackupError::Crypto(format!("cipher init failed: {e}")))
+}
+
+fn random_bytes<const N: usize>() -> Result<[u8; N], BackupError> {
+    let mut buf = [0u8; N];
+    getrandom::fill(&mut buf)
+        .map_err(|e| BackupError::Crypto(format!("OS CSPRNG failure: {e}")))?;
+    Ok(buf)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn io_error(path: &Path, source: std::io::Error) -> BackupError {
+    BackupError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, BackupError> {
+    let metadata = std::fs::metadata(path).map_err(|e| io_error(path, e))?;
+    if !metadata.is_file() {
+        return Err(BackupError::InvalidArchive(format!(
+            "'{}' is not a regular file",
+            path.display()
+        )));
+    }
+    if metadata.len() > max_bytes as u64 {
+        return Err(BackupError::InvalidArchive(format!(
+            "'{}' exceeds {max_bytes} bytes",
+            path.display()
+        )));
+    }
+
+    let mut file = File::open(path).map_err(|e| io_error(path, e))?;
+    let mut buf = Vec::with_capacity(metadata.len() as usize);
+    let limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    std::io::Read::by_ref(&mut file)
+        .take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| io_error(path, e))?;
+    if buf.len() > max_bytes {
+        return Err(BackupError::InvalidArchive(format!(
+            "'{}' exceeds {max_bytes} bytes",
+            path.display()
+        )));
+    }
+    Ok(buf)
+}
+
+fn read_entry(path: &Path, budget: &mut usize) -> Result<Vec<u8>, BackupError> {
+    let bytes = read_bounded(path, *budget)?;
+    *budget = budget.saturating_sub(bytes.len());
+    Ok(bytes)
+}
+
+fn read_optional_entry(
+    source: &Option<PathBuf>,
+    entry: &str,
+    budget: &mut usize,
+    entries: &mut BTreeMap<String, String>,
+) -> Result<Option<Vec<u8>>, BackupError> {
+    match source {
+        Some(path) => {
+            let bytes = read_entry(path, budget)?;
+            entries.insert(entry.to_string(), sha256_hex(&bytes));
+            Ok(Some(bytes))
+        }
+        None => Ok(None),
+    }
+}
+
+fn decode_fixed(encoded: &str, expected_len: usize, label: &str) -> Result<Vec<u8>, BackupError> {
+    let bytes = BASE64
+        .decode(encoded)
+        .map_err(|e| BackupError::InvalidArchive(format!("invalid {label} encoding: {e}")))?;
+    if bytes.len() != expected_len {
+        return Err(BackupError::InvalidArchive(format!(
+            "invalid {label} length {} (expected {expected_len})",
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
+}
+
+fn decode_blob(entry: &str, encoded: &str) -> Result<Vec<u8>, BackupError> {
+    if encoded.len() > MAX_PLAINTEXT_BYTES {
+        return Err(BackupError::InvalidArchive(format!(
+            "entry '{entry}' is larger than the payload cap"
+        )));
+    }
+    BASE64.decode(encoded).map_err(|e| {
+        BackupError::InvalidArchive(format!("entry '{entry}' is not valid base64: {e}"))
+    })
+}
+
+fn decode_optional_blob(
+    entry: &str,
+    encoded: &Option<String>,
+    computed: &mut BTreeMap<String, String>,
+) -> Result<Option<Vec<u8>>, BackupError> {
+    match encoded {
+        Some(encoded) => {
+            let bytes = decode_blob(entry, encoded)?;
+            computed.insert(entry.to_string(), sha256_hex(&bytes));
+            Ok(Some(bytes))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Rejects file names that could escape the restore directory.
+fn validate_entry_name(name: &str) -> Result<(), BackupError> {
+    if name.is_empty() || name.len() > 128 {
+        return Err(BackupError::InvalidEntryName(name.to_string()));
+    }
+    if name == "." || name == ".." {
+        return Err(BackupError::InvalidEntryName(name.to_string()));
+    }
+    if name
+        .chars()
+        .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+    {
+        return Err(BackupError::InvalidEntryName(name.to_string()));
+    }
+    Ok(())
+}
+
+fn verify_entry_checksums(
+    manifest: &BackupManifest,
+    computed: &BTreeMap<String, String>,
+) -> Result<(), BackupError> {
+    let manifest_names: BTreeSet<&String> = manifest.entries_sha256.keys().collect();
+    let computed_names: BTreeSet<&String> = computed.keys().collect();
+    if manifest_names != computed_names {
+        return Err(BackupError::InvalidArchive(
+            "manifest entry list does not match the bundled payload".to_string(),
+        ));
+    }
+    for (entry, digest) in computed {
+        match manifest.entries_sha256.get(entry) {
+            Some(expected) if expected == digest => {}
+            Some(_) => return Err(BackupError::ChecksumMismatch(entry.clone())),
+            None => {
+                return Err(BackupError::InvalidArchive(format!(
+                    "manifest is missing entry '{entry}'"
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Snapshots a SQLite database through the online backup API.
+///
+/// Using SQLite's own backup rather than a byte copy guarantees a consistent
+/// point-in-time image even while the daemon has the database open with a
+/// write-ahead log; a raw copy of the main file could miss committed pages
+/// still living in `-wal`.
+fn snapshot_sqlite(path: &Path) -> Result<Vec<u8>, BackupError> {
+    let source =
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| {
+            BackupError::InvalidArchive(format!(
+                "cannot open state database '{}' for snapshot: {e}",
+                path.display()
+            ))
+        })?;
+
+    let temp = TempSqliteFile::new()?;
+    let mut destination = Connection::open(temp.path()).map_err(|e| {
+        BackupError::InvalidArchive(format!(
+            "cannot open snapshot destination '{}': {e}",
+            temp.path().display()
+        ))
+    })?;
+    {
+        let backup = Backup::new(&source, &mut destination).map_err(|e| {
+            BackupError::InvalidArchive(format!("state database backup failed to start: {e}"))
+        })?;
+        backup
+            .run_to_completion(256, Duration::from_millis(5), None)
+            .map_err(|e| {
+                BackupError::InvalidArchive(format!("state database backup failed: {e}"))
+            })?;
+    }
+    drop(destination);
+    drop(source);
+
+    let bytes = read_bounded(temp.path(), MAX_SOURCE_BYTES)?;
+    Ok(bytes)
+}
+
+/// Private temporary file used for the SQLite snapshot; removed on drop.
+struct TempSqliteFile {
+    path: PathBuf,
+}
+
+impl TempSqliteFile {
+    fn new() -> Result<Self, BackupError> {
+        let path =
+            std::env::temp_dir().join(format!(".totem-state-snapshot-{}.db", unique_suffix()));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let file = options.open(&path).map_err(|e| io_error(&path, e))?;
+        drop(file);
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempSqliteFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut raw = self.path.as_os_str().to_os_string();
+            raw.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(raw));
+        }
+    }
+}
+
+/// Refuses to write through a symlink or over a non-regular file.
+fn ensure_safe_target(path: &Path) -> Result<(), BackupError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(BackupError::InvalidArchive(format!(
+                    "refusing to write restored file through symlink '{}'",
+                    path.display()
+                )));
+            }
+            if !metadata.is_file() {
+                return Err(BackupError::InvalidArchive(format!(
+                    "restore target '{}' is not a regular file",
+                    path.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_error(path, e)),
+    }
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            match std::fs::symlink_metadata(parent) {
+                Ok(metadata) => {
+                    if metadata.file_type().is_symlink() {
+                        return Err(BackupError::InvalidArchive(format!(
+                            "refusing to restore into symlinked directory '{}'",
+                            parent.display()
+                        )));
+                    }
+                    if !metadata.is_dir() {
+                        return Err(BackupError::InvalidArchive(format!(
+                            "restore parent '{}' is not a directory",
+                            parent.display()
+                        )));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(BackupError::InvalidArchive(format!(
+                        "restore parent '{}' does not exist",
+                        parent.display()
+                    )))
+                }
+                Err(e) => return Err(io_error(parent, e)),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prepare_directory(dir: &Path) -> Result<(), BackupError> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(BackupError::InvalidArchive(format!(
+                    "refusing to restore into symlinked directory '{}'",
+                    dir.display()
+                )));
+            }
+            if !metadata.is_dir() {
+                return Err(BackupError::InvalidArchive(format!(
+                    "restore target '{}' is not a directory",
+                    dir.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(dir).map_err(|e| io_error(dir, e))
+        }
+        Err(e) => Err(io_error(dir, e)),
+    }
+}
+
+/// Writes `bytes` to `path` atomically with owner-only permissions.
+fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), BackupError> {
+    ensure_safe_target(path)?;
+
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| BackupError::InvalidArchive("target path has no file name".to_string()))?
+        .to_string_lossy()
+        .into_owned();
+    let temp_path = parent.join(format!(".{file_name}.tmp.{}", unique_suffix()));
+
+    let result = write_temp_and_rename(&temp_path, path, bytes);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    result?;
+
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+fn write_temp_and_rename(
+    temp_path: &Path,
+    final_path: &Path,
+    bytes: &[u8],
+) -> Result<(), BackupError> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+
+    let mut file = options
+        .open(temp_path)
+        .map_err(|e| io_error(temp_path, e))?;
+    file.write_all(bytes).map_err(|e| io_error(temp_path, e))?;
+    file.sync_all().map_err(|e| io_error(temp_path, e))?;
+    drop(file);
+    std::fs::rename(temp_path, final_path).map_err(|e| io_error(final_path, e))
+}
+
+/// Returns a process-unique token for temporary file names.
+fn unique_suffix() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    format!("{}-{nanos}-{sequence}", std::process::id())
+}
+
+fn remove_sqlite_sidecars(path: &Path) -> Result<(), BackupError> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut raw = path.as_os_str().to_os_string();
+        raw.push(suffix);
+        let sidecar = PathBuf::from(raw);
+        match std::fs::remove_file(&sidecar) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_error(&sidecar, e)),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const PASSPHRASE: &[u8] = b"correct horse battery staple";
+
+    fn cheap_kdf() -> BackupKdfParams {
+        BackupKdfParams::new(1024, 1, 1).expect("valid cheap KDF parameters")
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "totem-backup-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn sample_flow() -> FlowSpec {
+        serde_json::from_value(serde_json::json!({
+            "id": "notify",
+            "enabled": true,
+            "trigger_route": {
+                "filter": {
+                    "target": { "kind": "path_glob", "value": "/zones/**" },
+                    "schema": { "kind": "any" }
+                }
+            },
+            "filter_predicates": [],
+            "transform": { "kind": "identity" },
+            "emit_actions": [
+                {
+                    "kind": "emit_fact",
+                    "target_path": "/events/notify",
+                    "schema": "notification@1"
+                }
+            ]
+        }))
+        .expect("sample flow")
+    }
+
+    fn make_state_db(path: &Path, marker: &str) {
+        let conn = Connection::open(path).expect("open state db");
+        conn.execute_batch("CREATE TABLE things (path TEXT PRIMARY KEY, label TEXT NOT NULL);")
+            .expect("create schema");
+        conn.execute(
+            "INSERT INTO things (path, label) VALUES (?1, ?2)",
+            rusqlite::params!["/zones/alpha", marker],
+        )
+        .expect("insert row");
+    }
+
+    fn read_marker(path: &Path) -> String {
+        let conn = Connection::open(path).expect("reopen state db");
+        conn.query_row(
+            "SELECT label FROM things WHERE path = '/zones/alpha'",
+            rusqlite::params![],
+            |row| row.get::<_, String>(0),
+        )
+        .expect("read marker")
+    }
+
+    fn create_fixture(dir: &Path) -> (BackupCreateRequest, PathBuf) {
+        let config_path = dir.join("totem.toml");
+        std::fs::write(&config_path, "[daemon]\nbus_id = \"home\"\n").expect("write config");
+
+        let state_db = dir.join("state.db");
+        make_state_db(&state_db, "from-backup");
+
+        let vault_path = dir.join("vault.bin");
+        std::fs::write(&vault_path, b"sealed-vault-bytes").expect("write vault");
+
+        let homekit_path = dir.join("pairings.bin");
+        std::fs::write(&homekit_path, b"homekit-pairing-store").expect("write homekit");
+
+        let key_path = dir.join("lutron-client.pem");
+        std::fs::write(&key_path, b"private-key-material").expect("write key");
+
+        let request = BackupCreateRequest {
+            config_path: Some(config_path),
+            state_db_path: Some(state_db),
+            active_flows: vec![sample_flow()],
+            vault_path: Some(vault_path),
+            homekit_pairing_path: Some(homekit_path),
+            extra_key_files: vec![("lutron-client.pem".to_string(), key_path)],
+            kdf_params: cheap_kdf(),
+        };
+        let archive = dir.join("backup.totembk");
+        (request, archive)
+    }
+
+    #[test]
+    fn create_and_restore_round_trip() {
+        let source_dir = temp_dir("roundtrip-src");
+        let (request, archive) = create_fixture(&source_dir);
+
+        let manifest =
+            create_encrypted_backup(&request, PASSPHRASE, &archive).expect("create backup");
+        assert_eq!(manifest.version, BACKUP_ARCHIVE_VERSION);
+        assert!(manifest.has_config);
+        assert!(manifest.has_state_db);
+        assert!(manifest.has_vault);
+        assert!(manifest.has_homekit_pairings);
+        assert_eq!(manifest.flow_count, 1);
+        assert_eq!(
+            manifest.extra_key_files,
+            vec!["lutron-client.pem".to_string()]
+        );
+        assert_eq!(manifest.entries_sha256.len(), 6);
+
+        let bytes = std::fs::read(&archive).expect("read archive");
+        assert!(bytes.starts_with(BACKUP_ARCHIVE_MAGIC));
+
+        let restore_dir = temp_dir("roundtrip-dst");
+        let targets = BackupRestoreTargets {
+            config_path: Some(restore_dir.join("totem.toml")),
+            state_db_path: Some(restore_dir.join("state.db")),
+            vault_path: Some(restore_dir.join("vault.bin")),
+            homekit_pairing_path: Some(restore_dir.join("pairings.bin")),
+            extra_keys_dir: Some(restore_dir.join("keys")),
+        };
+
+        let report =
+            restore_encrypted_backup(&archive, PASSPHRASE, &targets).expect("restore backup");
+
+        assert_eq!(report.manifest, manifest);
+        assert_eq!(report.restored_flows.len(), 1);
+        assert_eq!(report.restored_flows[0].id, "notify");
+        assert_eq!(report.restored_files.len(), 5);
+
+        assert_eq!(
+            std::fs::read_to_string(restore_dir.join("totem.toml")).expect("config"),
+            "[daemon]\nbus_id = \"home\"\n"
+        );
+        assert_eq!(read_marker(&restore_dir.join("state.db")), "from-backup");
+        assert_eq!(
+            std::fs::read(restore_dir.join("vault.bin"))
+                .expect("vault")
+                .as_slice(),
+            b"sealed-vault-bytes".as_slice()
+        );
+        assert_eq!(
+            std::fs::read(restore_dir.join("pairings.bin"))
+                .expect("pairings")
+                .as_slice(),
+            b"homekit-pairing-store".as_slice()
+        );
+        assert_eq!(
+            std::fs::read(restore_dir.join("keys/lutron-client.pem"))
+                .expect("key")
+                .as_slice(),
+            b"private-key-material".as_slice()
+        );
+
+        #[cfg(unix)]
+        for path in &report.restored_files {
+            let mode = std::fs::metadata(path)
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{} is not 0600", path.display());
+        }
+
+        for dir in [source_dir, restore_dir] {
+            std::fs::remove_dir_all(dir).expect("clean temp dir");
+        }
+    }
+
+    #[test]
+    fn snapshot_captures_committed_wal_pages() {
+        let dir = temp_dir("wal");
+        let state_db = dir.join("state.db");
+
+        let live = Connection::open(&state_db).expect("open state db");
+        live.execute_batch("PRAGMA journal_mode=WAL;")
+            .expect("enable WAL");
+        live.execute_batch("CREATE TABLE things (path TEXT PRIMARY KEY, label TEXT NOT NULL);")
+            .expect("create schema");
+        live.execute(
+            "INSERT INTO things (path, label) VALUES ('/zones/alpha', 'in-wal')",
+            [],
+        )
+        .expect("insert row");
+        assert!(state_db.with_extension("db-wal").exists());
+
+        let request = BackupCreateRequest {
+            config_path: None,
+            state_db_path: Some(state_db.clone()),
+            active_flows: Vec::new(),
+            vault_path: None,
+            homekit_pairing_path: None,
+            extra_key_files: Vec::new(),
+            kdf_params: cheap_kdf(),
+        };
+        let archive = dir.join("wal.totembk");
+        create_encrypted_backup(&request, PASSPHRASE, &archive).expect("create backup");
+
+        let restore_dir = dir.join("restore");
+        std::fs::create_dir_all(&restore_dir).expect("create restore dir");
+        let targets = BackupRestoreTargets {
+            state_db_path: Some(restore_dir.join("state.db")),
+            ..BackupRestoreTargets::default()
+        };
+        restore_encrypted_backup(&archive, PASSPHRASE, &targets).expect("restore");
+        assert_eq!(read_marker(&restore_dir.join("state.db")), "in-wal");
+
+        drop(live);
+        std::fs::remove_dir_all(dir).expect("clean");
+    }
+
+    #[test]
+    fn wrong_passphrase_fails() {
+        let dir = temp_dir("wrong-pass");
+        let (request, archive) = create_fixture(&dir);
+        create_encrypted_backup(&request, PASSPHRASE, &archive).expect("create");
+
+        let targets = BackupRestoreTargets {
+            config_path: Some(dir.join("out.toml")),
+            ..BackupRestoreTargets::default()
+        };
+        let err = restore_encrypted_backup(&archive, b"not-the-right-passphrase", &targets)
+            .expect_err("wrong passphrase");
+        assert!(matches!(err, BackupError::AuthenticationFailed));
+        assert!(!dir.join("out.toml").exists());
+
+        std::fs::remove_dir_all(dir).expect("clean");
+    }
+
+    #[test]
+    fn tampered_ciphertext_fails() {
+        let dir = temp_dir("tamper-ct");
+        let (request, archive) = create_fixture(&dir);
+        create_encrypted_backup(&request, PASSPHRASE, &archive).expect("create");
+
+        let mut bytes = std::fs::read(&archive).expect("read");
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x01;
+        std::fs::write(&archive, &bytes).expect("rewrite");
+        let targets = BackupRestoreTargets::default();
+        let err = restore_encrypted_backup(&archive, PASSPHRASE, &targets)
+            .expect_err("tampered ciphertext");
+        assert!(matches!(err, BackupError::AuthenticationFailed));
+
+        std::fs::remove_dir_all(dir).expect("clean");
+    }
+
+    #[test]
+    fn tampered_header_fails() {
+        let dir = temp_dir("tamper-header");
+        let (request, archive) = create_fixture(&dir);
+        create_encrypted_backup(&request, PASSPHRASE, &archive).expect("create");
+
+        let mut bytes = std::fs::read(&archive).expect("read");
+        // Flip a bit inside the JSON header: the document stays parseable but
+        // no longer matches the AAD used to seal it.
+        let header_start = BACKUP_ARCHIVE_MAGIC.len() + 4;
+        bytes[header_start] ^= 0x01;
+        std::fs::write(&archive, &bytes).expect("rewrite");
+
+        let targets = BackupRestoreTargets::default();
+        let err =
+            restore_encrypted_backup(&archive, PASSPHRASE, &targets).expect_err("tampered header");
+        match err {
+            BackupError::AuthenticationFailed | BackupError::InvalidArchive(_) => {}
+            other => panic!("unexpected error: {other}"),
+        }
+
+        std::fs::remove_dir_all(dir).expect("clean");
+    }
+
+    #[test]
+    fn truncated_archive_fails() {
+        let dir = temp_dir("truncated");
+        let (request, archive) = create_fixture(&dir);
+        create_encrypted_backup(&request, PASSPHRASE, &archive).expect("create");
+
+        let bytes = std::fs::read(&archive).expect("read");
+        std::fs::write(&archive, &bytes[..12]).expect("rewrite");
+
+        let err = restore_encrypted_backup(&archive, PASSPHRASE, &BackupRestoreTargets::default())
+            .expect_err("truncated archive");
+        assert!(matches!(err, BackupError::InvalidArchive(_)));
+
+        std::fs::remove_dir_all(dir).expect("clean");
+    }
+
+    #[test]
+    fn rejects_short_passphrase() {
+        let dir = temp_dir("short-pass");
+        let (request, archive) = create_fixture(&dir);
+        let err = create_encrypted_backup(&request, b"too-short", &archive)
+            .expect_err("short passphrase");
+        assert!(matches!(err, BackupError::PassphraseTooShort));
+        assert!(!archive.exists());
+
+        std::fs::remove_dir_all(dir).expect("clean");
+    }
+
+    #[test]
+    fn rejects_path_traversal_in_key_names() {
+        let dir = temp_dir("traversal");
+        std::fs::write(dir.join("payload.bin"), b"x").expect("write payload");
+
+        for bad in ["../escape.pem", "..", ".", "a/b.pem", "a\\b.pem", ""] {
+            let request = BackupCreateRequest {
+                config_path: None,
+                state_db_path: None,
+                active_flows: Vec::new(),
+                vault_path: None,
+                homekit_pairing_path: None,
+                extra_key_files: vec![(bad.to_string(), dir.join("payload.bin"))],
+                kdf_params: cheap_kdf(),
+            };
+            let err = create_encrypted_backup(&request, PASSPHRASE, &dir.join("out.totembk"))
+                .expect_err("unsafe name");
+            assert!(
+                matches!(err, BackupError::InvalidEntryName(_)),
+                "unexpected result for {bad:?}"
+            );
+        }
+
+        std::fs::remove_dir_all(dir).expect("clean");
+    }
+
+    #[test]
+    fn entry_name_validation_accepts_safe_names() {
+        for good in ["key.pem", "zwave-s2.key", "a_b-c.0", "A1"] {
+            validate_entry_name(good).expect("safe name");
+        }
+        assert!(validate_entry_name(&"a".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn checksum_mismatch_is_rejected() {
+        let mut entries = BTreeMap::new();
+        entries.insert("config/totem.toml".to_string(), "aa".repeat(32));
+        let manifest = BackupManifest {
+            version: BACKUP_ARCHIVE_VERSION,
+            created_at: Utc::now(),
+            has_config: true,
+            has_state_db: false,
+            flow_count: 0,
+            has_vault: false,
+            has_homekit_pairings: false,
+            extra_key_files: Vec::new(),
+            entries_sha256: entries,
+        };
+
+        let mut computed = BTreeMap::new();
+        computed.insert("config/totem.toml".to_string(), "bb".repeat(32));
+        let err = verify_entry_checksums(&manifest, &computed).expect_err("mismatch");
+        assert!(
+            matches!(err, BackupError::ChecksumMismatch(entry) if entry == "config/totem.toml")
+        );
+
+        let err = verify_entry_checksums(&manifest, &BTreeMap::new()).expect_err("missing");
+        assert!(matches!(err, BackupError::InvalidArchive(_)));
+    }
+
+    #[test]
+    fn rejects_invalid_kdf_parameters() {
+        for (memory, iterations, parallelism) in
+            [(1023, 1, 1), (1024, 0, 1), (1024, 1, 0), (600_000, 2, 1)]
+        {
+            let err = BackupKdfParams::new(memory, iterations, parallelism)
+                .expect_err("out-of-range parameters");
+            assert!(matches!(err, BackupError::InvalidKdfParams(_)));
+        }
+        assert!(BackupKdfParams::new(19_456, 2, 1).is_ok());
+    }
+
+    #[test]
+    fn restore_requires_targets_for_bundled_entries() {
+        let dir = temp_dir("missing-target");
+        let (request, archive) = create_fixture(&dir);
+        create_encrypted_backup(&request, PASSPHRASE, &archive).expect("create");
+
+        let err = restore_encrypted_backup(&archive, PASSPHRASE, &BackupRestoreTargets::default())
+            .expect_err("no targets");
+        assert!(matches!(err, BackupError::MissingTarget(_)));
+
+        std::fs::remove_dir_all(dir).expect("clean");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_to_restore_through_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_dir("symlink");
+        let (request, archive) = create_fixture(&dir);
+        create_encrypted_backup(&request, PASSPHRASE, &archive).expect("create");
+
+        let outside = dir.join("outside.toml");
+        std::fs::write(&outside, b"do-not-touch").expect("write outside");
+        let link = dir.join("config-link.toml");
+        symlink(&outside, &link).expect("create symlink");
+
+        let targets = BackupRestoreTargets {
+            config_path: Some(link),
+            ..BackupRestoreTargets::default()
+        };
+        let err =
+            restore_encrypted_backup(&archive, PASSPHRASE, &targets).expect_err("symlink target");
+        assert!(matches!(err, BackupError::InvalidArchive(_)));
+        assert_eq!(
+            std::fs::read(&outside).expect("outside").as_slice(),
+            b"do-not-touch".as_slice()
+        );
+
+        std::fs::remove_dir_all(dir).expect("clean");
+    }
+
+    #[test]
+    fn archive_respects_header_size_cap() {
+        let dir = temp_dir("header-cap");
+        let (request, archive) = create_fixture(&dir);
+        create_encrypted_backup(&request, PASSPHRASE, &archive).expect("create");
+
+        let mut bytes = std::fs::read(&archive).expect("read");
+        bytes[8..12].copy_from_slice(&(u32::MAX).to_be_bytes());
+        std::fs::write(&archive, &bytes).expect("rewrite");
+
+        let err = restore_encrypted_backup(&archive, PASSPHRASE, &BackupRestoreTargets::default())
+            .expect_err("oversized header claim");
+        assert!(matches!(err, BackupError::InvalidArchive(_)));
+
+        std::fs::remove_dir_all(dir).expect("clean");
+    }
+}

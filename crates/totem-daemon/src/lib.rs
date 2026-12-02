@@ -1,0 +1,23 @@
+//! `totem-daemon`: process entry points for a Totem node.
+//!
+//! The daemon builds one [`totem_core::EventBus`], one [`totem_core::Supervisor`],
+//! and starts every enabled built-in Adapter declared in [`config::DaemonConfig`].
+//! It intentionally owns no bus logic of its own: all coordination goes through the
+//! public `totem-core` API, and every network surface is a normal `Adapter`.
+//!
+//! Two surfaces live here:
+//! - [`runtime`] wires the bus, durable state, and Adapters into a [`runtime::RunningDaemon`].
+//! - [`config`] and [`backup`] describe the on-disk configuration and encrypted backup format.
+//!
+//! The `totemd` binary in `src/main.rs` is a thin `clap` front end over these modules.
+
+pub mod backup;
+pub mod config;
+pub mod runtime;
+
+pub use backup::{
+    create_encrypted_backup, restore_encrypted_backup, BackupCreateRequest, BackupError,
+    BackupKdfParams, BackupManifest, BackupRestoreReport, BackupRestoreTargets,
+};
+pub use config::{ConfigError, DaemonConfig};
+pub use runtime::{DaemonError, DaemonRuntime, RunningDaemon};

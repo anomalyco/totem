@@ -7,6 +7,8 @@ members = [
     "crates/totem-adapter-sdk",
     "crates/totem-protocol",
     "crates/totem-server",
+    "crates/totem-daemon",
+    "crates/totem-adapter-state",
     "crates/totem-adapter-ha-bridge",
     "crates/totem-adapter-http",
     "crates/totem-adapter-discovery",
