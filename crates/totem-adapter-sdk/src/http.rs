@@ -670,11 +670,43 @@ fn build_reqwest_client(
                 "pin_only_custom_roots requires at least one custom root certificate".to_string(),
             ));
         }
-        builder = builder.tls_built_in_root_certs(false);
-    }
-    for pem in &config.extra_root_certs_pem {
-        for cert in validate_ca_pem_bundle(pem)? {
-            builder = builder.add_root_certificate(cert);
+        let mut roots = RootCertStore::empty();
+        let mut pinned_ders: Vec<CertificateDer<'static>> = Vec::new();
+        for pem in &config.extra_root_certs_pem {
+            let mut cursor = Cursor::new(pem.as_slice());
+            let mut found = false;
+            for item in rustls_pemfile::read_all(&mut cursor) {
+                let item = item.map_err(|e| SdkError::Tls(format!("failed to parse CA PEM: {e}")))?;
+                if let rustls_pemfile::Item::X509Certificate(der) = item {
+                    found = true;
+                    pinned_ders.push(der.clone());
+                    roots
+                        .add(der)
+                        .map_err(|e| SdkError::Tls(format!("CA certificate is not a valid X.509 cert: {e}")))?;
+                }
+            }
+            if !found {
+                return Err(SdkError::Tls(
+                    "CA PEM bundle contained zero certificates".to_string(),
+                ));
+            }
+        }
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier =
+            crate::tls_pin::PinnedBridgeCertVerifier::new(roots, pinned_ders, Arc::clone(&provider))?;
+        let mut tls_config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| SdkError::Tls(format!("TLS protocol version setup failed: {e}")))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth();
+        tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        builder = builder.use_preconfigured_tls(tls_config);
+    } else {
+        for pem in &config.extra_root_certs_pem {
+            for cert in validate_ca_pem_bundle(pem)? {
+                builder = builder.add_root_certificate(cert);
+            }
         }
     }
 

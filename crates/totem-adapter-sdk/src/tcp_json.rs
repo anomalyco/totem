@@ -255,6 +255,7 @@ pub struct TlsConnector {
 impl TlsConnector {
     pub fn new(config: TlsConnectorConfig) -> SdkResult<Self> {
         let mut roots = RootCertStore::empty();
+        let mut pinned_ders: Vec<CertificateDer<'static>> = Vec::new();
         if config.use_webpki_roots {
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         }
@@ -269,18 +270,27 @@ impl TlsConnector {
                 ));
             }
             for cert in certs {
+                pinned_ders.push(cert.clone());
                 roots
                     .add(cert)
                     .map_err(|e| SdkError::Tls(format!("failed to add CA cert: {e}")))?;
             }
         }
 
-        let builder = ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| SdkError::Tls(format!("TLS protocol version setup failed: {e}")))?
-        .with_root_certificates(roots);
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let base_builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| SdkError::Tls(format!("TLS protocol version setup failed: {e}")))?;
+
+        let builder = if !config.use_webpki_roots && !pinned_ders.is_empty() {
+            let verifier =
+                crate::tls_pin::PinnedBridgeCertVerifier::new(roots, pinned_ders, provider)?;
+            base_builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(verifier))
+        } else {
+            base_builder.with_root_certificates(roots)
+        };
 
         let tls_config = match (config.client_cert_pem, config.client_key_pem) {
             (Some(cert_pem), Some(key_pem)) => {
