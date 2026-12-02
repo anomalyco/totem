@@ -162,7 +162,10 @@ pub fn build_app() -> App<State> {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(start))]
 pub fn start() {
     #[cfg(not(target_arch = "wasm32"))]
-    rune::set_app_id("dev.totem.ui");
+    {
+        rune::set_app_id("dev.totem.ui");
+        let _ = rune::set_app_icon(include_bytes!("../assets/totem-icon-512.png").as_slice());
+    }
     build_app().run();
 }
 

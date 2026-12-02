@@ -498,15 +498,19 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, overlays: &mut Vec
         .build(k, overlays);
 }
 
-fn totem_mark(k: &Kit, dark: bool) -> El {
-    let accent = rune_theme_opencode::brand(dark);
+fn totem_mark(k: &Kit, _dark: bool) -> El {
+    static MARK_PIXELS: std::sync::OnceLock<rune::Pixels> = std::sync::OnceLock::new();
+    let pixels = MARK_PIXELS.get_or_init(|| {
+        let p = rune::Pixels::new();
+        p.set(64, 64, include_bytes!("../../assets/totem-icon-64.rgba").to_vec());
+        p
+    });
     el().key("totem-mark")
-        .size(22.0, 22.0)
-        .center()
+        .size(24.0, 24.0)
         .radius(6.0)
-        .fill(k.c.layer_02)
         .border(1.0, k.c.border_muted)
-        .child(icon(&icons::CUBE, 13.0).color(accent).a11y_hidden())
+        .clip_rounded(6.0)
+        .pixels(pixels)
         .a11y_hidden()
 }
 
