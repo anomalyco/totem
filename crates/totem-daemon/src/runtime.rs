@@ -953,7 +953,9 @@ async fn start_lutron_adapter(
         cert,
         key,
     );
-    let mut config = LutronConfig::default().with_prefix(lutron.owned_prefix.clone());
+    let mut config = LutronConfig::default()
+        .with_prefix(lutron.owned_prefix.clone())
+        .with_friendly_paths(lutron.friendly_paths);
     if !lutron.allowed_cidrs.is_empty() {
         config = config.with_egress_cidrs(lutron.allowed_cidrs.clone());
     }

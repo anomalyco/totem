@@ -1550,6 +1550,8 @@ pub struct LutronSection {
     pub client_key_path: PathBuf,
     /// CIDR ranges the processor may resolve to.
     pub allowed_cidrs: Vec<String>,
+    /// When `true`, mounts zones and occupancy sensors under `<owned_prefix>/<area>/<name>`.
+    pub friendly_paths: bool,
 }
 
 impl Default for LutronSection {
@@ -1563,6 +1565,7 @@ impl Default for LutronSection {
             client_cert_path: PathBuf::from("certs/lutron-client.pem"),
             client_key_path: PathBuf::from("certs/lutron-client-key.pem"),
             allowed_cidrs: Vec::new(),
+            friendly_paths: false,
         }
     }
 }

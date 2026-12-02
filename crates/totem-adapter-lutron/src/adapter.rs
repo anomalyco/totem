@@ -35,6 +35,9 @@ pub struct LutronConfig {
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
     pub max_line_bytes: usize,
+    /// When `true`, mounts discovered zones and occupancy groups under human-readable
+    /// `<owned_prefix>/<area_slug>/<name_slug>` paths instead of `<owned_prefix>/zone/<id>`.
+    pub friendly_paths: bool,
 }
 
 impl Default for LutronConfig {
@@ -53,6 +56,7 @@ impl Default for LutronConfig {
             initial_backoff: Duration::from_millis(100),
             max_backoff: Duration::from_secs(10),
             max_line_bytes: DEFAULT_MAX_JSON_LINE_BYTES,
+            friendly_paths: false,
         }
     }
 }
@@ -90,6 +94,11 @@ impl LutronConfig {
     pub fn with_backoff(mut self, initial: Duration, max: Duration) -> Self {
         self.initial_backoff = initial;
         self.max_backoff = max;
+        self
+    }
+
+    pub fn with_friendly_paths(mut self, enabled: bool) -> Self {
+        self.friendly_paths = enabled;
         self
     }
 
@@ -204,7 +213,11 @@ pub fn build_lutron_adapter<C: StreamConnector + Clone>(
     connector: C,
 ) -> SdkResult<Arc<AdapterApp>> {
     let prefix = config.owned_prefix.trim_end_matches('/').to_string();
-    let zone_glob = format!("{prefix}/zone/*");
+    let zone_glob = if config.friendly_paths {
+        format!("{prefix}/**")
+    } else {
+        format!("{prefix}/zone/*")
+    };
 
     let topology = Arc::new(RwLock::new(TopologyState::default()));
     let client_slot: Arc<Mutex<Option<TcpJsonClient>>> = Arc::new(Mutex::new(None));
@@ -419,12 +432,33 @@ async fn sync_bridge(
         "LEAP discovery completed"
     );
 
-    // Map each zone href to its backing device type when available.
+    // Map area hrefs -> slugs and zone/device hrefs -> area hrefs for friendly path mounting.
+    let area_slug_by_href: HashMap<String, String> = areas
+        .areas
+        .iter()
+        .filter(|a| !a.name.eq_ignore_ascii_case("root"))
+        .map(|a| (a.href.clone(), slugify_segment(&a.name)))
+        .collect();
+    let mut area_href_by_zone: HashMap<String, String> = HashMap::new();
+    for area in &areas.areas {
+        for zref in &area.associated_zones {
+            area_href_by_zone.insert(zref.href.clone(), area.href.clone());
+        }
+    }
+
+    // Map each zone href to its backing device type (and area) when available.
     let mut device_type_by_zone: HashMap<String, String> = HashMap::new();
     for dev in &devices.devices {
         if let Some(ref dtype) = dev.device_type {
             for zref in &dev.local_zones {
                 device_type_by_zone.insert(zref.href.clone(), dtype.clone());
+            }
+        }
+        if let Some(ref area) = dev.associated_area {
+            for zref in &dev.local_zones {
+                area_href_by_zone
+                    .entry(zref.href.clone())
+                    .or_insert_with(|| area.href.clone());
             }
         }
     }
@@ -435,7 +469,24 @@ async fn sync_bridge(
         };
         let device_type = device_type_by_zone.get(&zone.href).map(String::as_str);
         let kind = ZoneKind::classify(zone.control_type.as_deref(), device_type);
-        let path = cfg.zone_path(zone_id);
+        let path = if cfg.friendly_paths {
+            let area_slug = zone
+                .associated_area
+                .as_ref()
+                .map(|a| a.href.as_str())
+                .or_else(|| area_href_by_zone.get(&zone.href).map(String::as_str))
+                .and_then(|href| area_slug_by_href.get(href))
+                .filter(|s| !s.is_empty());
+            let name_slug = slugify_segment(&zone.name);
+            let prefix = cfg.owned_prefix.trim_end_matches('/');
+            match (area_slug, name_slug.is_empty()) {
+                (Some(area), false) => format!("{prefix}/{area}/{name_slug}"),
+                (None, false) => format!("{prefix}/{name_slug}"),
+                _ => cfg.zone_path(zone_id),
+            }
+        } else {
+            cfg.zone_path(zone_id)
+        };
 
         let handle = match rt.thing(&path) {
             Some(existing) => existing,
@@ -467,7 +518,23 @@ async fn sync_bridge(
         let Some(group_id) = href_id(&group.href) else {
             continue;
         };
-        let path = cfg.occupancy_path(group_id);
+        if cfg.friendly_paths && group.associated_sensors.is_empty() {
+            continue;
+        }
+        let path = if cfg.friendly_paths {
+            let area_slug = group
+                .associated_areas
+                .first()
+                .and_then(|a| area_slug_by_href.get(&a.href))
+                .filter(|s| !s.is_empty());
+            let prefix = cfg.owned_prefix.trim_end_matches('/');
+            match area_slug {
+                Some(area) => format!("{prefix}/{area}/{area}_occupancy"),
+                None => cfg.occupancy_path(group_id),
+            }
+        } else {
+            cfg.occupancy_path(group_id)
+        };
         let handle = match rt.thing(&path) {
             Some(existing) => existing,
             None => rt.mount_thing(&path, vec![schemas::occupancy()], Vec::new())?,
@@ -599,4 +666,22 @@ fn emit_occupancy_statuses(
             let _ = group.handle.emit_typed(&OccupancyState { occupied });
         }
     }
+}
+
+fn slugify_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_sep = true;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if !prev_sep {
+            out.push('_');
+            prev_sep = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    out
 }
