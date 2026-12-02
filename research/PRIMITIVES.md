@@ -140,7 +140,9 @@ finding appears here only where it exposed a gap in the spec, not just a bug in 
    be the other's default ([33]).
 5. **Retained schemas close the boot race.** (rev 2) A `state` schema can be marked
    `retained`; the bus keeps only the latest event per (id, schema), in memory and only for
-   registered things, and hands it to new subscribers marked as a replay, so a restart does
+   registered things, and hands it to new subscribers marked as a replay. Only facts from
+   the thing's owner update it; a response on the same schema never does (found as a real
+   race in the counter helper, fixed in core d8a8413). It hands the value to new subscribers so a restart does
    not fire change-triggered flows. Any bookkeeping the replay needs is bounded
    ([review-2] N2). It is never written to disk, so the core still stores nothing.
 6. **Requests have a lifecycle, and the bus answers failures.** (rev 2) A request carries a
