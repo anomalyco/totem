@@ -28,15 +28,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
+use serde_json::json;
 use tokio::sync::watch;
+use totem_adapter_flow::{
+    EmitAction, FilterPredicate, FlowEngineAdapter, FlowEngineConfig, FlowSpec, TransformSpec,
+    TriggerRoute,
+};
 use totem_adapter_homekit::setup_uri::SetupPayload;
 use totem_adapter_homekit::{
     Advertiser, HomeKitBridgeAdapter, HomeKitBridgeConfig, InMemoryAdvertiser,
     InMemoryPairingStore, MdnsSdAdvertiser, PairingStore, PairingStoreError,
 };
 use totem_core::{
-    Adapter, BusAction, CoreError, EventBus, Grant, GrantEffect, GrantTarget, PathGlob,
-    PrincipalId, PrincipalKind, SchemaName, SchemaPattern, SubscriberClass, Supervisor,
+    Adapter, BusAction, CoreError, EventBus, Grant, GrantEffect, GrantTarget, Path, PathGlob,
+    PrincipalId, PrincipalKind, RouteFilter, SchemaName, SchemaPattern, SubscriberClass,
+    Supervisor,
 };
 use totem_server::{generate_csprng_root_token, provision_root_token, ServerAdapter};
 
@@ -518,17 +524,25 @@ pub async fn start_simulated_home(
     let server = ServerAdapter::new(config.bind).with_root_bearer(&bearer_token, cap_token);
     let mut http_bound = server.bound_addr_watcher();
 
-    // 6. Start all three adapters under the supervisor. Each one is wrapped in a
+    let flow_config = FlowEngineConfig::new()
+        .with_initial_flows(default_simulated_flows()?)
+        .with_flow_access(GrantTarget::PathGlob(scope.clone()), SchemaPattern::Any)
+        .with_scene_capture(GrantTarget::PathGlob(scope.clone()), vec![SchemaPattern::Any])
+        .with_manager(PrincipalId::root());
+    let flow_adapter = Arc::new(FlowEngineAdapter::new(flow_config)?);
+
+    // 6. Start all four adapters under the supervisor. Each one is wrapped in a
     //    `StopReportingAdapter` so shutdown can observe the moment its `run()` really returns
     //    (`Supervisor` signals but never hands back a `JoinHandle`).
     let house_adapter =
         SimulatedHouseAdapter::new(Arc::clone(&house), Duration::from_millis(config.tick_ms));
-    let mut started: Vec<SupervisedAdapter> = Vec::with_capacity(3);
-    let entries: [(&str, Arc<dyn Adapter>); 3] = [
+    let mut started: Vec<SupervisedAdapter> = Vec::with_capacity(4);
+    let entries: [(&str, Arc<dyn Adapter>); 4] = [
         (
             "simulated-home",
             Arc::new(house_adapter) as Arc<dyn Adapter>,
         ),
+        ("flow", Arc::clone(&flow_adapter) as Arc<dyn Adapter>),
         (BRIDGE_LABEL, Arc::new(bridge) as Arc<dyn Adapter>),
         ("totem-server", Arc::new(server) as Arc<dyn Adapter>),
     ];
@@ -549,6 +563,10 @@ pub async fn start_simulated_home(
     let bound = async {
         let http_addr = wait_for_bound(&mut http_bound, "http").await?;
         let homekit_addr = wait_for_bound(&mut bridge_bound, "homekit").await?;
+        tokio::time::timeout(Duration::from_secs(5), flow_adapter.wait_ready())
+            .await
+            .map_err(|_| SimulatedHomeError::Startup("flow adapter readiness timed out".into()))?
+            .map_err(|e| SimulatedHomeError::Startup(format!("flow adapter failed to start: {e}")))?;
         Ok::<_, SimulatedHomeError>((http_addr, homekit_addr))
     };
     let (http_addr, homekit_addr) = match bound.await {
@@ -680,6 +698,57 @@ fn pin_critical_grants(
         }
     }
     Ok(())
+}
+
+/// Starter server-side Flows installed into `FlowEngineAdapter` so Routines, Scenes, and
+/// Dry-Run work live out of the box without any client-side preview fallback.
+fn default_simulated_flows() -> Result<Vec<FlowSpec>, CoreError> {
+    let switch_schema = SchemaName::parse("switch@1")?;
+    let motion_schema = SchemaName::parse("motion@1")?;
+    let contact_schema = SchemaName::parse("contact@1")?;
+
+    Ok(vec![
+        FlowSpec {
+            id: "living-room-motion-light".to_string(),
+            enabled: true,
+            trigger_route: TriggerRoute::new(RouteFilter::new(
+                GrantTarget::PathGlob(PathGlob::new("/simulated/rooms/living-room/motion-sensor")?),
+                SchemaPattern::Exact(motion_schema),
+            )),
+            filter_predicates: vec![FilterPredicate::FieldEquals {
+                pointer: "/detected".to_string(),
+                value: json!(true),
+            }],
+            transform: TransformSpec::Identity,
+            emit_actions: vec![EmitAction::EmitRequest {
+                target_path: Path::new("/simulated/rooms/living-room/ceiling-lamp")?,
+                schema: switch_schema.clone(),
+                deadline_ms: 5_000,
+                payload_override: Some(json!({ "on": true })),
+                idempotency_key_template: None,
+            }],
+        },
+        FlowSpec {
+            id: "patio-door-light".to_string(),
+            enabled: true,
+            trigger_route: TriggerRoute::new(RouteFilter::new(
+                GrantTarget::PathGlob(PathGlob::new("/simulated/rooms/patio/patio-door-contact")?),
+                SchemaPattern::Exact(contact_schema),
+            )),
+            filter_predicates: vec![FilterPredicate::FieldEquals {
+                pointer: "/open".to_string(),
+                value: json!(true),
+            }],
+            transform: TransformSpec::Identity,
+            emit_actions: vec![EmitAction::EmitRequest {
+                target_path: Path::new("/simulated/rooms/patio/patio-light")?,
+                schema: switch_schema,
+                deadline_ms: 5_000,
+                payload_override: Some(json!({ "on": true })),
+                idempotency_key_template: None,
+            }],
+        },
+    ])
 }
 
 async fn wait_for_bound(

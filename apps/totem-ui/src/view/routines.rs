@@ -65,7 +65,7 @@ fn header_controls(s: &State, k: &Kit, dark: bool) -> El {
     let mut controls = row()
         .key("routines-hdr-controls")
         .center_y()
-        .gap(10.0)
+        .gap(8.0)
         .child(routines_tabs(s, k))
         .child(
             IconButton::new(&icons::REFRESH)
@@ -78,24 +78,16 @@ fn header_controls(s: &State, k: &Kit, dark: bool) -> El {
         );
 
     if s.routines_tab == RoutinesTab::Routines {
-        let active_count = s.flows.iter().filter(|flow| flow.active).count();
-        controls = controls
-            .child(
-                text(format!("{active_count} active"))
-                    .key("routines-active-count")
-                    .font(k.ty.text_xsmall_medium)
-                    .color(k.c.text_muted),
-            )
-            .child(pill_action_button_compact(
-                k,
-                dark,
-                "routine-new-btn".to_owned(),
-                "New routine",
-                Some(&icons::PLUS),
-                true,
-                false,
-                |s: &mut State, tx| dispatch(s, Msg::OpenNewRoutine, tx),
-            ));
+        controls = controls.child(pill_action_button_compact(
+            k,
+            dark,
+            "routine-new-btn".to_owned(),
+            "New routine",
+            Some(&icons::PLUS),
+            true,
+            false,
+            |s: &mut State, tx| dispatch(s, Msg::OpenNewRoutine, tx),
+        ));
     }
 
     controls
@@ -123,7 +115,7 @@ fn routines_tabs(s: &State, k: &Kit) -> El {
                 .checked(active)
                 .focusable(true)
                 .h(24.0)
-                .px(12.0)
+                .px(10.0)
                 .center()
                 .radius(12.0)
                 .fill(if active {

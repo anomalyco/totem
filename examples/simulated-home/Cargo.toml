@@ -21,6 +21,7 @@ getrandom.workspace = true
 parking_lot.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+totem-adapter-flow = { path = "../../crates/totem-adapter-flow" }
 totem-adapter-homekit = { path = "../../crates/totem-adapter-homekit" }
 totem-core = { path = "../../crates/totem-core" }
 totem-server = { path = "../../crates/totem-server" }

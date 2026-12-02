@@ -2537,6 +2537,7 @@ dependencies = [
  "parking_lot",
  "serde_json",
  "tokio",
+ "totem-adapter-flow",
  "totem-adapter-homekit",
  "totem-core",
  "totem-server",
