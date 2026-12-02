@@ -317,8 +317,8 @@ fn handle_mock_leap_request(
                     "OccupancyGroups": [
                         {
                             "href": "/occupancygroup/1",
-                            "AssociatedAreas": [{ "href": "/area/1" }],
-                            "AssociatedSensors": [{ "href": "/device/4" }]
+                            "AssociatedAreas": [{ "Area": { "href": "/area/1" } }],
+                            "AssociatedSensors": [{ "OccupancySensor": { "href": "/device/4" } }]
                         }
                     ]
                 }
@@ -761,6 +761,104 @@ async fn keepalive_ping_and_reconnect_resync_zone_and_occupancy_subscriptions() 
         .await
         .unwrap();
     assert_eq!(occ_after.payload, json!({ "occupied": true }));
+
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn friendly_paths_mount_project_and_answer_requests_by_friendly_path() {
+    let harness = TestHarness::new();
+    let (bridge, connector) = MockLeapBridge::spawn();
+    let cfg = LutronConfig::default()
+        .with_friendly_paths(true)
+        .with_keepalive_interval(Duration::from_secs(60));
+
+    let app = build_lutron_adapter(cfg, connector).unwrap();
+    harness.mount_app(app).await.unwrap();
+    bridge.wait_synced(1).await;
+
+    // Discovery mounts the human-readable paths derived from area and device names.
+    let paths = harness.bus().paths();
+    for expected in [
+        "/lutron/area_alpha/dimmer_1",
+        "/lutron/area_beta/switch_1",
+        "/lutron/area_alpha/area_alpha_occupancy",
+    ] {
+        assert!(
+            paths.resolve(&Path::new(expected).unwrap()).is_some(),
+            "{expected} must be mounted"
+        );
+    }
+
+    // A pushed ZoneStatus fact arrives on the friendly path.
+    bridge.push(json!({
+        "CommuniqueType": "UpdateResponse",
+        "Header": {
+            "Url": "/zone/status",
+            "StatusCode": "200 OK"
+        },
+        "Body": {
+            "ZoneStatus": {
+                "Zone": { "href": "/zone/1" },
+                "Level": 55
+            }
+        }
+    }));
+
+    let br_ev = harness
+        .next_fact_matching(
+            "/lutron/area_alpha/dimmer_1",
+            schemas::brightness(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(br_ev.payload, json!({ "level": 0.55 }));
+
+    // A pushed OccupancyGroupStatus fact arrives on the friendly path.
+    bridge.push(json!({
+        "CommuniqueType": "UpdateResponse",
+        "Header": {
+            "Url": "/occupancygroup/status",
+            "StatusCode": "200 OK"
+        },
+        "Body": {
+            "OccupancyGroupStatus": {
+                "OccupancyGroup": { "href": "/occupancygroup/1" },
+                "OccupancyStatus": "Occupied"
+            }
+        }
+    }));
+
+    let occ_ev = harness
+        .next_fact_matching(
+            "/lutron/area_alpha/area_alpha_occupancy",
+            schemas::occupancy(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(occ_ev.payload, json!({ "occupied": true }));
+
+    // A brightness@1 Request addressed by friendly path sends GoToLevel and correlates.
+    let resp = harness
+        .request(
+            "/lutron/area_alpha/dimmer_1",
+            schemas::brightness(),
+            json!({ "level": 0.4 }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(resp.kind, EventKind::Response { .. }));
+    assert_eq!(resp.schema, schemas::brightness());
+    assert_eq!(resp.payload, json!({ "level": 0.4 }));
+
+    let cmds = bridge.commands();
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(cmds[0].0, "/zone/1/commandprocessor");
+    assert_eq!(cmds[0].1["Command"]["CommandType"], "GoToLevel");
+    assert_eq!(cmds[0].1["Command"]["Parameter"][0]["Type"], "Level");
+    assert_eq!(cmds[0].1["Command"]["Parameter"][0]["Value"], 40);
 
     harness.shutdown();
 }

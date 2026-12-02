@@ -1,6 +1,10 @@
 //! Lutron Caseta LEAP Adapter built on `totem-adapter-sdk` (`AdapterApp` + `TcpJsonClient`).
+//!
+//! This module is the imperative shell. Every decision about topology resolution, path policy,
+//! status projection and outbound `GoToLevel` encoding lives in [`crate::pure_codec`]; this file
+//! only performs the effects that reducer describes: mounting Things, emitting Facts, sending
+//! LEAP frames over the bridge connection and answering Requests.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,15 +17,19 @@ use totem_adapter_sdk::tcp_json::{
     StreamConnector, TcpJsonClient, TcpJsonConfig, TlsConnector, TlsConnectorConfig,
     DEFAULT_MAX_JSON_LINE_BYTES,
 };
+use totem_adapter_sdk::totem_core::SchemaName;
 use totem_adapter_sdk::{
-    AdapterApp, AdapterRuntime, EgressPolicy, HandlerResponse, SdkError, SdkResult, ThingHandle,
+    AdapterApp, AdapterRuntime, EgressPolicy, HandlerResponse, RequestContext, SdkError, SdkResult,
+    ThingHandle,
 };
 
 use crate::leap::{
-    extract_occupancy_statuses, extract_zone_statuses, href_id, AreasBody, CommuniqueType,
-    DevicesBody, LeapMessage, OccupancyGroupsBody, OccupancyStatus, ZoneKind, ZoneStatus,
-    ZonesBody, AREA_URL, DEFAULT_LEAP_PORT, DEVICE_URL, OCCUPANCY_GROUP_STATUS_URL,
-    OCCUPANCY_GROUP_URL, PING_URL, ZONE_STATUS_URL, ZONE_URL,
+    AreasBody, DevicesBody, LeapMessage, OccupancyGroupsBody, ZonesBody, AREA_URL,
+    DEFAULT_LEAP_PORT, DEVICE_URL, OCCUPANCY_GROUP_STATUS_URL, OCCUPANCY_GROUP_URL,
+    ZONE_STATUS_URL, ZONE_URL,
+};
+use crate::pure_codec::{
+    self, LutronCommand, LutronEffect, LutronFact, LutronInput, LutronReducer, LutronSchema,
 };
 
 /// Configuration for [`build_lutron_adapter`] and [`build_lutron_tls_adapter`].
@@ -104,15 +112,12 @@ impl LutronConfig {
 
     /// Canonical Totem Path for a discovered LEAP zone ID.
     pub fn zone_path(&self, zone_id: &str) -> String {
-        format!("{}/zone/{zone_id}", self.owned_prefix.trim_end_matches('/'))
+        pure_codec::zone_path(&self.owned_prefix, zone_id)
     }
 
     /// Canonical Totem Path for a discovered LEAP occupancy group ID.
     pub fn occupancy_path(&self, group_id: &str) -> String {
-        format!(
-            "{}/occupancy/{group_id}",
-            self.owned_prefix.trim_end_matches('/')
-        )
+        pure_codec::occupancy_path(&self.owned_prefix, group_id)
     }
 }
 
@@ -128,25 +133,6 @@ pub fn leap_tls_config(
     TlsConnectorConfig::new(addr, server_name)
         .pin_only_custom_ca(bridge_ca_pem)
         .with_client_auth_pem(client_cert_pem, client_key_pem)
-}
-
-#[derive(Clone)]
-struct MountedZone {
-    zone_id: String,
-    kind: ZoneKind,
-    handle: ThingHandle,
-}
-
-#[derive(Clone)]
-struct MountedOccupancy {
-    handle: ThingHandle,
-}
-
-#[derive(Default)]
-struct TopologyState {
-    zones_by_id: HashMap<String, MountedZone>,
-    zone_ids_by_path: HashMap<String, String>,
-    occupancy_by_id: HashMap<String, MountedOccupancy>,
 }
 
 /// Thin `StreamConnector` wrapper notifying a watch channel on every fresh connection
@@ -219,14 +205,18 @@ pub fn build_lutron_adapter<C: StreamConnector + Clone>(
         format!("{prefix}/zone/*")
     };
 
-    let topology = Arc::new(RwLock::new(TopologyState::default()));
+    // The reducer owns the whole topology model; the runtime resolves Things by path.
+    let reducer = Arc::new(RwLock::new(LutronReducer::new(
+        config.owned_prefix.clone(),
+        config.friendly_paths,
+    )));
     let client_slot: Arc<Mutex<Option<TcpJsonClient>>> = Arc::new(Mutex::new(None));
 
-    let sw_topology = Arc::clone(&topology);
+    let sw_reducer = Arc::clone(&reducer);
     let sw_client = Arc::clone(&client_slot);
-    let br_topology = Arc::clone(&topology);
+    let br_reducer = Arc::clone(&reducer);
     let br_client = Arc::clone(&client_slot);
-    let run_topology = Arc::clone(&topology);
+    let run_reducer = Arc::clone(&reducer);
     let run_client = Arc::clone(&client_slot);
     let run_cfg = config.clone();
 
@@ -236,82 +226,52 @@ pub fn build_lutron_adapter<C: StreamConnector + Clone>(
         .bidirectional_typed_schema::<BrightnessState>()
         .emit_typed_schema::<OccupancyState>()
         .on_request_typed::<SwitchState, _, _>(&zone_glob, move |req, desired| {
-            let topology = Arc::clone(&sw_topology);
+            let reducer = Arc::clone(&sw_reducer);
             let client_slot = Arc::clone(&sw_client);
             async move {
-                let zone = lookup_zone_by_path(&topology, req.path().as_str())?;
+                let effects = {
+                    let mut guard = reducer.write();
+                    guard.reduce(LutronInput::SwitchRequest {
+                        path: req.path().as_str().to_string(),
+                        on: desired.on,
+                    })
+                };
+                let (message, command) = send_plan(effects)?;
                 let tcp = active_client(&client_slot)?;
-                let leap_level: u8 = if desired.on { 100 } else { 0 };
-                let reply_val = tcp
-                    .request(LeapMessage::go_to_level(&zone.zone_id, leap_level).to_value()?)
-                    .await?;
-                let reply = LeapMessage::from_value(reply_val)?;
-                reply.check_status()?;
-
-                let status = extract_zone_statuses(reply.body.as_ref()).into_iter().next();
-                let confirmed_on = status
-                    .as_ref()
-                    .and_then(ZoneStatus::is_on)
-                    .unwrap_or(desired.on);
-                let confirmed_level = status
-                    .as_ref()
-                    .and_then(ZoneStatus::normalized_level)
-                    .unwrap_or(if confirmed_on { 1.0 } else { 0.0 });
-
-                let switch_state = SwitchState { on: confirmed_on };
-                let _ = req.emit_typed_fact_caused_by(&switch_state);
-                if zone.kind == ZoneKind::Dimmer {
-                    let _ = req.emit_typed_fact_caused_by(&BrightnessState {
-                        level: confirmed_level,
-                    });
-                }
-                HandlerResponse::typed(&switch_state)
+                let raw = tcp.request(message.to_value()?).await?;
+                let reply = pure_codec::decode_leap_frame(&raw)?;
+                let effects = {
+                    let mut guard = reducer.write();
+                    guard.reduce(LutronInput::CommandReply { command, reply })
+                };
+                respond(&req, effects)
             }
         })?
         .on_request_typed::<BrightnessState, _, _>(&zone_glob, move |req, desired| {
-            let topology = Arc::clone(&br_topology);
+            let reducer = Arc::clone(&br_reducer);
             let client_slot = Arc::clone(&br_client);
             async move {
-                if !desired.level.is_finite() || !(0.0..=1.0).contains(&desired.level) {
-                    return Err(SdkError::handler(
-                        "invalid_level",
-                        format!("brightness level must be in 0.0..=1.0, got {}", desired.level),
-                    ));
-                }
-                let zone = lookup_zone_by_path(&topology, req.path().as_str())?;
-                if zone.kind != ZoneKind::Dimmer {
-                    return Err(SdkError::handler(
-                        "not_dimmable",
-                        format!("zone '{}' does not support brightness@1", zone.zone_id),
-                    ));
-                }
-                let tcp = active_client(&client_slot)?;
-                let leap_level = (desired.level * 100.0).round() as u8;
-                let reply_val = tcp
-                    .request(LeapMessage::go_to_level(&zone.zone_id, leap_level).to_value()?)
-                    .await?;
-                let reply = LeapMessage::from_value(reply_val)?;
-                reply.check_status()?;
-
-                let status = extract_zone_statuses(reply.body.as_ref()).into_iter().next();
-                let confirmed_level = status
-                    .as_ref()
-                    .and_then(ZoneStatus::normalized_level)
-                    .unwrap_or_else(|| f64::from(leap_level) / 100.0);
-
-                let brightness_state = BrightnessState {
-                    level: confirmed_level,
+                let effects = {
+                    let mut guard = reducer.write();
+                    guard.reduce(LutronInput::BrightnessRequest {
+                        path: req.path().as_str().to_string(),
+                        level: desired.level,
+                    })
                 };
-                let _ = req.emit_typed_fact_caused_by(&brightness_state);
-                let _ = req.emit_typed_fact_caused_by(&SwitchState {
-                    on: confirmed_level > 0.0,
-                });
-                HandlerResponse::typed(&brightness_state)
+                let (message, command) = send_plan(effects)?;
+                let tcp = active_client(&client_slot)?;
+                let raw = tcp.request(message.to_value()?).await?;
+                let reply = pure_codec::decode_leap_frame(&raw)?;
+                let effects = {
+                    let mut guard = reducer.write();
+                    guard.reduce(LutronInput::CommandReply { command, reply })
+                };
+                respond(&req, effects)
             }
         })?
         .on_run(move |rt| {
             let connector = connector.clone();
-            let topology = Arc::clone(&run_topology);
+            let reducer = Arc::clone(&run_reducer);
             let client_slot = Arc::clone(&run_client);
             let cfg = run_cfg.clone();
             async move {
@@ -321,20 +281,17 @@ pub fn build_lutron_adapter<C: StreamConnector + Clone>(
                     .with_tag_field("Header.ClientTag")
                     .with_max_line_bytes(cfg.max_line_bytes)
                     .with_request_timeout(cfg.request_timeout)
-                    .with_keepalive(cfg.keepalive_interval, LeapMessage::ping_request().to_value()?)
+                    .with_keepalive(
+                        cfg.keepalive_interval,
+                        LeapMessage::ping_request().to_value()?,
+                    )
                     .with_backoff(cfg.initial_backoff, cfg.max_backoff);
 
                 let (client, notifs) = TcpJsonClient::spawn(observing, tcp_cfg, rt.shutdown());
                 *client_slot.lock() = Some(client.clone());
 
-                let sync_fut = run_sync_loop(
-                    client,
-                    connect_rx,
-                    rt.clone(),
-                    Arc::clone(&topology),
-                    cfg,
-                );
-                let notif_fut = run_notification_loop(notifs, topology, rt.shutdown());
+                let sync_fut = run_sync_loop(client, connect_rx, rt.clone(), Arc::clone(&reducer));
+                let notif_fut = run_notification_loop(notifs, reducer, rt.clone(), rt.shutdown());
                 tokio::join!(sync_fut, notif_fut);
                 Ok(())
             }
@@ -344,17 +301,163 @@ pub fn build_lutron_adapter<C: StreamConnector + Clone>(
     Ok(Arc::new(app))
 }
 
-fn lookup_zone_by_path(topology: &RwLock<TopologyState>, path: &str) -> SdkResult<MountedZone> {
-    let guard = topology.read();
-    let zone_id = guard
-        .zone_ids_by_path
-        .get(path)
-        .ok_or_else(|| SdkError::handler("unknown_zone", format!("no LEAP zone at '{path}'")))?;
-    guard
-        .zones_by_id
-        .get(zone_id)
-        .cloned()
-        .ok_or_else(|| SdkError::handler("unknown_zone", format!("zone '{zone_id}' not mounted")))
+/// Turns a request's effects into the single LEAP frame to send, or the rejection to answer with.
+fn send_plan(effects: Vec<LutronEffect>) -> SdkResult<(LeapMessage, LutronCommand)> {
+    let mut planned: Option<(LeapMessage, LutronCommand)> = None;
+    for effect in effects {
+        match effect {
+            LutronEffect::Rejected { code, message } => {
+                return Err(SdkError::handler(code, message));
+            }
+            LutronEffect::SendLeap { message, command } => planned = Some((message, command)),
+            other => {
+                tracing::debug!(
+                    effect = ?other,
+                    "ignoring an unexpected reducer effect for a request"
+                );
+            }
+        }
+    }
+    planned.ok_or_else(|| {
+        SdkError::Protocol("the reducer produced no LEAP command for this request".to_string())
+    })
+}
+
+/// Emits the reply's facts in order and returns the correlated Response payload.
+fn respond(req: &RequestContext, effects: Vec<LutronEffect>) -> SdkResult<HandlerResponse> {
+    for effect in effects {
+        match effect {
+            LutronEffect::Rejected { code, message } => {
+                return Err(SdkError::handler(code, message));
+            }
+            LutronEffect::Respond { fact, caused_facts } => {
+                emit_caused_fact(req, &fact);
+                for caused in &caused_facts {
+                    emit_caused_fact(req, caused);
+                }
+                return typed_response(&fact);
+            }
+            other => {
+                tracing::debug!(
+                    effect = ?other,
+                    "ignoring an unexpected reducer effect for a reply"
+                );
+            }
+        }
+    }
+    Err(SdkError::Protocol(
+        "the reducer produced no response for this reply".to_string(),
+    ))
+}
+
+fn emit_caused_fact(req: &RequestContext, fact: &LutronFact) {
+    match fact {
+        LutronFact::Switch(state) => {
+            let _ = req.emit_typed_fact_caused_by(state);
+        }
+        LutronFact::Brightness(state) => {
+            let _ = req.emit_typed_fact_caused_by(state);
+        }
+        LutronFact::Occupancy(state) => {
+            let _ = req.emit_typed_fact_caused_by(state);
+        }
+    }
+}
+
+fn typed_response(fact: &LutronFact) -> SdkResult<HandlerResponse> {
+    match fact {
+        LutronFact::Switch(state) => HandlerResponse::typed(state),
+        LutronFact::Brightness(state) => HandlerResponse::typed(state),
+        LutronFact::Occupancy(state) => HandlerResponse::typed(state),
+    }
+}
+
+fn schema_name(schema: LutronSchema) -> SchemaName {
+    match schema {
+        LutronSchema::Switch => schemas::switch(),
+        LutronSchema::Brightness => schemas::brightness(),
+        LutronSchema::Occupancy => schemas::occupancy(),
+    }
+}
+
+/// Performs discovery's mount effects, re-using an already mounted Thing so `ThingId`s stay
+/// immutable across reconnects.
+///
+/// A mount the core refuses (an invalid path, a path owned by another adapter, a rejected
+/// schema set) is reported and the offending entry is forgotten, so discovery continues and the
+/// status subscriptions are still made: one bad Thing must never silence the whole bridge.
+fn perform_mounts(
+    rt: &AdapterRuntime,
+    reducer: &RwLock<LutronReducer>,
+    effects: Vec<LutronEffect>,
+) {
+    for effect in effects {
+        match effect {
+            LutronEffect::MountThing {
+                path,
+                emitted,
+                accepted,
+            } => {
+                let emitted_schemas: Vec<SchemaName> =
+                    emitted.into_iter().map(schema_name).collect();
+                let accepted_schemas: Vec<SchemaName> =
+                    accepted.into_iter().map(schema_name).collect();
+                if rt.thing(&path).is_some() {
+                    continue;
+                }
+                if let Err(err) = rt.mount_thing(&path, emitted_schemas, accepted_schemas) {
+                    tracing::warn!(
+                        path = %path,
+                        error = %err,
+                        "failed to mount a discovered LEAP Thing; continuing discovery"
+                    );
+                    let mut guard = reducer.write();
+                    guard.reduce(LutronInput::Forget { path });
+                }
+            }
+            other => {
+                tracing::debug!(
+                    effect = ?other,
+                    "ignoring an unexpected reducer effect during discovery"
+                );
+            }
+        }
+    }
+}
+
+/// Emits every projected fact on the Thing mounted at its path.
+fn perform_facts(rt: &AdapterRuntime, effects: Vec<LutronEffect>) {
+    for effect in effects {
+        match effect {
+            LutronEffect::EmitFact { path, fact } => match rt.thing(&path) {
+                Some(handle) => emit_fact(&handle, &fact),
+                None => tracing::debug!(
+                    path = %path,
+                    "no mounted Thing for a projected LEAP fact; skipping"
+                ),
+            },
+            other => {
+                tracing::debug!(
+                    effect = ?other,
+                    "ignoring an unexpected reducer effect for a status projection"
+                );
+            }
+        }
+    }
+}
+
+fn emit_fact(handle: &ThingHandle, fact: &LutronFact) {
+    match fact {
+        LutronFact::Switch(state) => {
+            let _ = handle.emit_typed(state);
+        }
+        LutronFact::Brightness(state) => {
+            let _ = handle.emit_typed(state);
+        }
+        LutronFact::Occupancy(state) => {
+            let _ = handle.emit_typed(state);
+        }
+    }
 }
 
 fn active_client(slot: &Mutex<Option<TcpJsonClient>>) -> SdkResult<TcpJsonClient> {
@@ -374,8 +477,7 @@ async fn run_sync_loop(
     client: TcpJsonClient,
     mut connect_rx: watch::Receiver<u64>,
     rt: AdapterRuntime,
-    topology: Arc<RwLock<TopologyState>>,
-    cfg: LutronConfig,
+    reducer: Arc<RwLock<LutronReducer>>,
 ) {
     let mut shutdown = rt.shutdown();
     let mut last_gen = 0u64;
@@ -387,7 +489,7 @@ async fn run_sync_loop(
             if client.wait_connected().await.is_err() {
                 break;
             }
-            if let Err(err) = sync_bridge(&client, &rt, &topology, &cfg).await {
+            if let Err(err) = sync_bridge(&client, &rt, &reducer).await {
                 tracing::warn!(
                     generation = current_gen,
                     error = %err,
@@ -415,14 +517,24 @@ async fn run_sync_loop(
 async fn sync_bridge(
     client: &TcpJsonClient,
     rt: &AdapterRuntime,
-    topology: &RwLock<TopologyState>,
-    cfg: &LutronConfig,
+    reducer: &RwLock<LutronReducer>,
 ) -> SdkResult<()> {
-    let areas: AreasBody = leap_read(client, AREA_URL).await?.parse_body()?;
-    let devices: DevicesBody = leap_read(client, DEVICE_URL).await?.parse_body()?;
-    let zones: ZonesBody = leap_read(client, ZONE_URL).await?.parse_body()?;
-    let occupancy_groups: OccupancyGroupsBody =
-        leap_read(client, OCCUPANCY_GROUP_URL).await?.parse_body()?;
+    let areas_msg = leap_read(client, AREA_URL).await?;
+    let devices_msg = leap_read(client, DEVICE_URL).await?;
+    let zones_msg = leap_read(client, ZONE_URL).await?;
+    let occupancy_msg = leap_read(client, OCCUPANCY_GROUP_URL).await?;
+    // A 2xx reply with no Body is a failed sync, not an empty bridge: parsing it would yield
+    // empty collections, and a topology input is a full snapshot, so the whole model would be
+    // wiped until the next reconnect. Keep the previous model and let the sync loop retry.
+    require_body(&areas_msg, AREA_URL)?;
+    require_body(&devices_msg, DEVICE_URL)?;
+    require_body(&zones_msg, ZONE_URL)?;
+    require_body(&occupancy_msg, OCCUPANCY_GROUP_URL)?;
+
+    let areas: AreasBody = areas_msg.parse_body()?;
+    let devices: DevicesBody = devices_msg.parse_body()?;
+    let zones: ZonesBody = zones_msg.parse_body()?;
+    let occupancy_groups: OccupancyGroupsBody = occupancy_msg.parse_body()?;
 
     tracing::debug!(
         areas = areas.areas.len(),
@@ -432,124 +544,32 @@ async fn sync_bridge(
         "LEAP discovery completed"
     );
 
-    // Map area hrefs -> slugs and zone/device hrefs -> area hrefs for friendly path mounting.
-    let area_slug_by_href: HashMap<String, String> = areas
-        .areas
-        .iter()
-        .filter(|a| !a.name.eq_ignore_ascii_case("root"))
-        .map(|a| (a.href.clone(), slugify_segment(&a.name)))
-        .collect();
-    let mut area_href_by_zone: HashMap<String, String> = HashMap::new();
-    for area in &areas.areas {
-        for zref in &area.associated_zones {
-            area_href_by_zone.insert(zref.href.clone(), area.href.clone());
-        }
-    }
-
-    // Map each zone href to its backing device type (and area) when available.
-    let mut device_type_by_zone: HashMap<String, String> = HashMap::new();
-    for dev in &devices.devices {
-        if let Some(ref dtype) = dev.device_type {
-            for zref in &dev.local_zones {
-                device_type_by_zone.insert(zref.href.clone(), dtype.clone());
-            }
-        }
-        if let Some(ref area) = dev.associated_area {
-            for zref in &dev.local_zones {
-                area_href_by_zone
-                    .entry(zref.href.clone())
-                    .or_insert_with(|| area.href.clone());
-            }
-        }
-    }
-
-    for zone in &zones.zones {
-        let Some(zone_id) = href_id(&zone.href) else {
-            continue;
-        };
-        let device_type = device_type_by_zone.get(&zone.href).map(String::as_str);
-        let kind = ZoneKind::classify(zone.control_type.as_deref(), device_type);
-        let path = if cfg.friendly_paths {
-            let area_slug = zone
-                .associated_area
-                .as_ref()
-                .map(|a| a.href.as_str())
-                .or_else(|| area_href_by_zone.get(&zone.href).map(String::as_str))
-                .and_then(|href| area_slug_by_href.get(href))
-                .filter(|s| !s.is_empty());
-            let name_slug = slugify_segment(&zone.name);
-            let prefix = cfg.owned_prefix.trim_end_matches('/');
-            match (area_slug, name_slug.is_empty()) {
-                (Some(area), false) => format!("{prefix}/{area}/{name_slug}"),
-                (None, false) => format!("{prefix}/{name_slug}"),
-                _ => cfg.zone_path(zone_id),
-            }
-        } else {
-            cfg.zone_path(zone_id)
-        };
-
-        let handle = match rt.thing(&path) {
-            Some(existing) => existing,
-            None => {
-                let (emitted, accepted) = match kind {
-                    ZoneKind::Dimmer => (
-                        vec![schemas::switch(), schemas::brightness()],
-                        vec![schemas::switch(), schemas::brightness()],
-                    ),
-                    ZoneKind::Switch => (vec![schemas::switch()], vec![schemas::switch()]),
-                };
-                rt.mount_thing(&path, emitted, accepted)?
-            }
-        };
-
-        let mut guard = topology.write();
-        guard.zone_ids_by_path.insert(path, zone_id.to_string());
-        guard.zones_by_id.insert(
-            zone_id.to_string(),
-            MountedZone {
-                zone_id: zone_id.to_string(),
-                kind,
-                handle,
-            },
-        );
-    }
-
-    for group in &occupancy_groups.occupancy_groups {
-        let Some(group_id) = href_id(&group.href) else {
-            continue;
-        };
-        if cfg.friendly_paths && group.associated_sensors.is_empty() {
-            continue;
-        }
-        let path = if cfg.friendly_paths {
-            let area_slug = group
-                .associated_areas
-                .first()
-                .and_then(|a| area_slug_by_href.get(&a.href))
-                .filter(|s| !s.is_empty());
-            let prefix = cfg.owned_prefix.trim_end_matches('/');
-            match area_slug {
-                Some(area) => format!("{prefix}/{area}/{area}_occupancy"),
-                None => cfg.occupancy_path(group_id),
-            }
-        } else {
-            cfg.occupancy_path(group_id)
-        };
-        let handle = match rt.thing(&path) {
-            Some(existing) => existing,
-            None => rt.mount_thing(&path, vec![schemas::occupancy()], Vec::new())?,
-        };
-        topology
-            .write()
-            .occupancy_by_id
-            .insert(group_id.to_string(), MountedOccupancy { handle });
-    }
+    let effects = {
+        let mut guard = reducer.write();
+        guard.reduce(LutronInput::Topology {
+            areas,
+            devices,
+            zones,
+            occupancy_groups,
+        })
+    };
+    perform_mounts(rt, reducer, effects);
 
     let zone_sub = leap_subscribe(client, ZONE_STATUS_URL).await?;
-    emit_zone_statuses(topology, &extract_zone_statuses(zone_sub.body.as_ref()));
+    let effects = {
+        let mut guard = reducer.write();
+        guard.reduce(LutronInput::ZoneStatusBody {
+            body: zone_sub.body,
+        })
+    };
+    perform_facts(rt, effects);
 
     let occ_sub = leap_subscribe(client, OCCUPANCY_GROUP_STATUS_URL).await?;
-    emit_occupancy_statuses(topology, &extract_occupancy_statuses(occ_sub.body.as_ref()));
+    let effects = {
+        let mut guard = reducer.write();
+        guard.reduce(LutronInput::OccupancyStatusBody { body: occ_sub.body })
+    };
+    perform_facts(rt, effects);
 
     Ok(())
 }
@@ -558,23 +578,35 @@ async fn leap_read(client: &TcpJsonClient, url: &str) -> SdkResult<LeapMessage> 
     let raw = client
         .request(LeapMessage::read_request(url).to_value()?)
         .await?;
-    let msg = LeapMessage::from_value(raw)?;
+    let msg = crate::pure_codec::decode_leap_frame(&raw)?;
     msg.check_status()?;
     Ok(msg)
+}
+
+/// Rejects a discovery reply that carries no body at all, so an empty snapshot can never be
+/// mistaken for a bridge with no zones.
+fn require_body(msg: &LeapMessage, url: &str) -> SdkResult<()> {
+    if msg.body.is_none() {
+        return Err(SdkError::Protocol(format!(
+            "LEAP discovery reply for '{url}' carried no body"
+        )));
+    }
+    Ok(())
 }
 
 async fn leap_subscribe(client: &TcpJsonClient, url: &str) -> SdkResult<LeapMessage> {
     let raw = client
         .request(LeapMessage::subscribe_request(url).to_value()?)
         .await?;
-    let msg = LeapMessage::from_value(raw)?;
+    let msg = crate::pure_codec::decode_leap_frame(&raw)?;
     msg.check_status()?;
     Ok(msg)
 }
 
 async fn run_notification_loop(
     mut notifs: mpsc::Receiver<serde_json::Value>,
-    topology: Arc<RwLock<TopologyState>>,
+    reducer: Arc<RwLock<LutronReducer>>,
+    rt: AdapterRuntime,
     mut shutdown: watch::Receiver<bool>,
 ) {
     loop {
@@ -588,8 +620,14 @@ async fn run_notification_loop(
                 let Some(val) = maybe_val else {
                     break;
                 };
-                match LeapMessage::from_value(val) {
-                    Ok(msg) => handle_push_message(&topology, &msg),
+                match pure_codec::decode_leap_frame(&val) {
+                    Ok(message) => {
+                        let effects = {
+                            let mut guard = reducer.write();
+                            guard.reduce(LutronInput::PushMessage { message })
+                        };
+                        perform_facts(&rt, effects);
+                    }
                     Err(err) => {
                         tracing::debug!(error = %err, "ignoring unrecognized LEAP push frame");
                     }
@@ -597,91 +635,4 @@ async fn run_notification_loop(
             }
         }
     }
-}
-
-fn handle_push_message(topology: &RwLock<TopologyState>, msg: &LeapMessage) {
-    if msg.header.url == PING_URL {
-        tracing::debug!("received LEAP ping response");
-        return;
-    }
-    if !matches!(
-        msg.communique_type,
-        CommuniqueType::UpdateResponse | CommuniqueType::ReadResponse
-    ) {
-        return;
-    }
-
-    let zone_statuses = extract_zone_statuses(msg.body.as_ref());
-    if !zone_statuses.is_empty() {
-        emit_zone_statuses(topology, &zone_statuses);
-    }
-
-    let occ_statuses = extract_occupancy_statuses(msg.body.as_ref());
-    if !occ_statuses.is_empty() {
-        emit_occupancy_statuses(topology, &occ_statuses);
-    }
-}
-
-fn emit_zone_statuses(topology: &RwLock<TopologyState>, statuses: &[ZoneStatus]) {
-    for status in statuses {
-        let Some(zone_id) = status.zone.id() else {
-            continue;
-        };
-        let mounted = topology.read().zones_by_id.get(zone_id).cloned();
-        let Some(zone) = mounted else {
-            continue;
-        };
-
-        match zone.kind {
-            ZoneKind::Dimmer => {
-                if let Some(level) = status.normalized_level() {
-                    let _ = zone.handle.emit_typed(&BrightnessState { level });
-                    let _ = zone.handle.emit_typed(&SwitchState { on: level > 0.0 });
-                }
-            }
-            ZoneKind::Switch => {
-                if let Some(on) = status.is_on() {
-                    let _ = zone.handle.emit_typed(&SwitchState { on });
-                }
-            }
-        }
-    }
-}
-
-fn emit_occupancy_statuses(
-    topology: &RwLock<TopologyState>,
-    statuses: &[crate::leap::OccupancyGroupStatus],
-) {
-    for status in statuses {
-        let Some(group_id) = status.occupancy_group.id() else {
-            continue;
-        };
-        let occupied = match status.occupancy_status {
-            OccupancyStatus::Occupied => true,
-            OccupancyStatus::Unoccupied => false,
-            OccupancyStatus::Unknown | OccupancyStatus::Other => continue,
-        };
-        let mounted = topology.read().occupancy_by_id.get(group_id).cloned();
-        if let Some(group) = mounted {
-            let _ = group.handle.emit_typed(&OccupancyState { occupied });
-        }
-    }
-}
-
-fn slugify_segment(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_sep = true;
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_sep = false;
-        } else if !prev_sep {
-            out.push('_');
-            prev_sep = true;
-        }
-    }
-    while out.ends_with('_') {
-        out.pop();
-    }
-    out
 }

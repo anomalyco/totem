@@ -378,23 +378,28 @@ pub struct OccupancyGroupStatus {
     pub occupancy_status: OccupancyStatus,
 }
 
+/// Per-item envelopes: a malformed entry is dropped on its own, never the whole frame.
 #[derive(Debug, Clone, Default, Deserialize)]
 struct ZoneStatusEnvelope {
     #[serde(rename = "ZoneStatus", default)]
-    single: Option<ZoneStatus>,
+    single: Option<Value>,
     #[serde(rename = "ZoneStatuses", default)]
-    many: Vec<ZoneStatus>,
+    many: Vec<Value>,
 }
 
+/// Per-item envelopes: a malformed entry is dropped on its own, never the whole frame.
 #[derive(Debug, Clone, Default, Deserialize)]
 struct OccupancyStatusEnvelope {
     #[serde(rename = "OccupancyGroupStatus", default)]
-    single: Option<OccupancyGroupStatus>,
+    single: Option<Value>,
     #[serde(rename = "OccupancyGroupStatuses", default)]
-    many: Vec<OccupancyGroupStatus>,
+    many: Vec<Value>,
 }
 
 /// Extracts all `ZoneStatus` records from either singular or plural LEAP bodies.
+///
+/// Every entry is decoded on its own, so one malformed status in a frame of forty still yields
+/// the thirty-nine good ones instead of dropping the frame.
 pub fn extract_zone_statuses(body: Option<&Value>) -> Vec<ZoneStatus> {
     let Some(val) = body else {
         return Vec::new();
@@ -402,14 +407,22 @@ pub fn extract_zone_statuses(body: Option<&Value>) -> Vec<ZoneStatus> {
     let Ok(parsed) = serde_json::from_value::<ZoneStatusEnvelope>(val.clone()) else {
         return Vec::new();
     };
-    let mut out = parsed.many;
+    let mut out: Vec<ZoneStatus> = parsed
+        .many
+        .into_iter()
+        .filter_map(|item| serde_json::from_value::<ZoneStatus>(item).ok())
+        .collect();
     if let Some(single) = parsed.single {
-        out.push(single);
+        if let Ok(status) = serde_json::from_value::<ZoneStatus>(single) {
+            out.push(status);
+        }
     }
     out
 }
 
 /// Extracts all `OccupancyGroupStatus` records from either singular or plural LEAP bodies.
+///
+/// Every entry is decoded on its own, so one malformed status does not drop the whole frame.
 pub fn extract_occupancy_statuses(body: Option<&Value>) -> Vec<OccupancyGroupStatus> {
     let Some(val) = body else {
         return Vec::new();
@@ -417,9 +430,15 @@ pub fn extract_occupancy_statuses(body: Option<&Value>) -> Vec<OccupancyGroupSta
     let Ok(parsed) = serde_json::from_value::<OccupancyStatusEnvelope>(val.clone()) else {
         return Vec::new();
     };
-    let mut out = parsed.many;
+    let mut out: Vec<OccupancyGroupStatus> = parsed
+        .many
+        .into_iter()
+        .filter_map(|item| serde_json::from_value::<OccupancyGroupStatus>(item).ok())
+        .collect();
     if let Some(single) = parsed.single {
-        out.push(single);
+        if let Ok(status) = serde_json::from_value::<OccupancyGroupStatus>(single) {
+            out.push(status);
+        }
     }
     out
 }
@@ -430,4 +449,89 @@ pub fn href_id(href: &str) -> Option<&str> {
         .rsplit('/')
         .next()
         .filter(|seg| !seg.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_malformed_zone_status_does_not_drop_the_frame() {
+        let body = serde_json::json!({
+            "ZoneStatuses": [
+                { "Zone": { "href": "/zone/1" }, "Level": 10 },
+                { "Level": 20 },
+                { "Zone": { "href": "/zone/3" }, "Level": 30 }
+            ]
+        });
+        let statuses = extract_zone_statuses(Some(&body));
+        assert_eq!(statuses.len(), 2);
+        assert_eq!(statuses[0].zone.href, "/zone/1");
+        assert_eq!(statuses[1].zone.href, "/zone/3");
+    }
+
+    #[test]
+    fn a_malformed_singular_zone_status_is_dropped_alone() {
+        let body = serde_json::json!({
+            "ZoneStatus": { "Level": 10 },
+            "ZoneStatuses": [{ "Zone": { "href": "/zone/1" }, "Level": 10 }]
+        });
+        let statuses = extract_zone_statuses(Some(&body));
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].zone.href, "/zone/1");
+    }
+
+    #[test]
+    fn one_malformed_occupancy_status_does_not_drop_the_frame() {
+        let body = serde_json::json!({
+            "OccupancyGroupStatuses": [
+                { "OccupancyGroup": { "href": "/occupancygroup/1" }, "OccupancyStatus": "Occupied" },
+                { "OccupancyGroup": { "href": "/occupancygroup/2" } },
+                {
+                    "OccupancyGroup": { "href": "/occupancygroup/3" },
+                    "OccupancyStatus": "Unoccupied"
+                }
+            ]
+        });
+        let statuses = extract_occupancy_statuses(Some(&body));
+        assert_eq!(statuses.len(), 2);
+        assert_eq!(statuses[0].occupancy_group.href, "/occupancygroup/1");
+        assert_eq!(statuses[1].occupancy_group.href, "/occupancygroup/3");
+    }
+
+    #[test]
+    fn a_malformed_singular_occupancy_status_is_dropped_alone() {
+        let body = serde_json::json!({
+            "OccupancyGroupStatus": { "OccupancyStatus": "Occupied" },
+            "OccupancyGroupStatuses": [
+                { "OccupancyGroup": { "href": "/occupancygroup/1" }, "OccupancyStatus": "Occupied" }
+            ]
+        });
+        let statuses = extract_occupancy_statuses(Some(&body));
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].occupancy_group.href, "/occupancygroup/1");
+    }
+
+    #[test]
+    fn well_formed_frames_keep_their_order_and_both_shapes() {
+        let body = serde_json::json!({
+            "ZoneStatus": { "Zone": { "href": "/zone/2" }, "SwitchedLevel": "On" },
+            "ZoneStatuses": [{ "Zone": { "href": "/zone/1" }, "Level": 55 }]
+        });
+        let statuses = extract_zone_statuses(Some(&body));
+        assert_eq!(statuses.len(), 2);
+        assert_eq!(statuses[0].zone.href, "/zone/1");
+        assert_eq!(statuses[0].normalized_level(), Some(0.55));
+        assert_eq!(statuses[1].zone.href, "/zone/2");
+        assert_eq!(statuses[1].is_on(), Some(true));
+
+        for empty in [
+            None,
+            Some(serde_json::json!({})),
+            Some(serde_json::json!(7)),
+        ] {
+            assert!(extract_zone_statuses(empty.as_ref()).is_empty());
+            assert!(extract_occupancy_statuses(empty.as_ref()).is_empty());
+        }
+    }
 }
