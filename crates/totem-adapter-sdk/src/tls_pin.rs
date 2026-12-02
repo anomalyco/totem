@@ -85,6 +85,12 @@ impl ServerCertVerifier for PinnedBridgeCertVerifier {
                 if self.matches_pinned_der(end_entity.as_ref()) {
                     Ok(ServerCertVerified::assertion())
                 } else {
+                    tracing::warn!(
+                        peer_len = end_entity.as_ref().len(),
+                        pinned_count = self.pinned_ders.len(),
+                        error = %err,
+                        "pinned bridge cert verifier rejected non-matching end_entity"
+                    );
                     Err(err)
                 }
             }
@@ -106,7 +112,14 @@ impl ServerCertVerifier for PinnedBridgeCertVerifier {
             Ok(ok) => Ok(ok),
             Err(err) if self.matches_pinned_der(cert.as_ref()) => {
                 verify_pinned_spki_signature(cert.as_ref(), dss.scheme, message, dss.signature())
-                    .map_err(|_| err)
+                    .map_err(|reason| {
+                        tracing::warn!(
+                            scheme = ?dss.scheme,
+                            reason,
+                            "pinned SPKI TLS 1.2 signature fallback failed"
+                        );
+                        err
+                    })
             }
             Err(err) => Err(err),
         }
@@ -150,8 +163,8 @@ fn verify_pinned_spki_signature(
     scheme: SignatureScheme,
     message: &[u8],
     sig: &[u8],
-) -> Result<HandshakeSignatureValid, ()> {
-    let spki_key = extract_spki_public_key_bytes(cert_der).ok_or(())?;
+) -> Result<HandshakeSignatureValid, &'static str> {
+    let spki_key = extract_spki_public_key_bytes(cert_der).ok_or("spki_extract_failed")?;
     let alg: &'static dyn VerificationAlgorithm = match scheme {
         SignatureScheme::RSA_PKCS1_SHA256 => &signature::RSA_PKCS1_2048_8192_SHA256,
         SignatureScheme::RSA_PKCS1_SHA384 => &signature::RSA_PKCS1_2048_8192_SHA384,
@@ -162,11 +175,11 @@ fn verify_pinned_spki_signature(
         SignatureScheme::ECDSA_NISTP256_SHA256 => &signature::ECDSA_P256_SHA256_ASN1,
         SignatureScheme::ECDSA_NISTP384_SHA384 => &signature::ECDSA_P384_SHA384_ASN1,
         SignatureScheme::ED25519 => &signature::ED25519,
-        _ => return Err(()),
+        _ => return Err("unsupported_scheme"),
     };
     UnparsedPublicKey::new(alg, spki_key)
         .verify(message, sig)
-        .map_err(|_| ())?;
+        .map_err(|_| "ring_verify_failed")?;
     Ok(HandshakeSignatureValid::assertion())
 }
 
@@ -232,6 +245,7 @@ fn extract_spki_public_key_bytes(cert_der: &[u8]) -> Option<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn extracts_spki_bytes_from_ca_self_signed_cert() {
@@ -242,5 +256,45 @@ mod tests {
         let spki = extract_spki_public_key_bytes(cert.der().as_ref())
             .expect("should extract SPKI public key bytes");
         assert!(!spki.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tls12_handshake_succeeds_against_ca_as_end_entity_pinned_bridge_cert() {
+        let mut params = rcgen::CertificateParams::new(vec!["SmartBridge1234".to_string()]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key_pair).unwrap();
+        let cert_pem = cert.pem().into_bytes();
+        let cert_der = cert.der().clone();
+        let key_der = rustls_pki_types::PrivateKeyDer::try_from(key_pair.serialize_der()).unwrap();
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            tls.write_all(b"ok").await.unwrap();
+            tls.shutdown().await.unwrap();
+        });
+
+        let tls_cfg = crate::tcp_json::TlsConnectorConfig::new(addr.to_string(), "SmartBridge1234")
+            .pin_only_custom_ca(cert_pem);
+        let connector = crate::tcp_json::TlsConnector::new(tls_cfg).unwrap();
+        let mut stream = crate::tcp_json::StreamConnector::connect(&connector)
+            .await
+            .expect("TLS 1.2 handshake with pinned CA:TRUE bridge cert must succeed");
+        let mut buf = [0u8; 2];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ok");
+        srv.await.unwrap();
     }
 }
