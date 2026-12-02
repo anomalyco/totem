@@ -13,14 +13,17 @@ path = "src/main.rs"
 [dependencies]
 chrono.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
+semver = { version = "1", features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 totem-client = { path = "../totem-client" }
+totem-core = { path = "../totem-core" }
 totem-protocol = { path = "../totem-protocol" }
+totem-registry = { path = "../totem-registry" }
 uuid.workspace = true
 
 [dev-dependencies]
-totem-core = { path = "../totem-core" }
+tempfile = "3"
 totem-server = { path = "../totem-server" }

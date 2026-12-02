@@ -1,0 +1,39 @@
+# Standalone package: the empty [workspace] table keeps Cargo from adopting the
+# repository root workspace, whose members do not include this example.
+[workspace]
+
+[package]
+name = "totem-adapter-template"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Reference pure A -> B Totem adapter: the smallest project a new author copies"
+
+[lib]
+# `cdylib` only, deliberately. Adding `rlib` makes the built wasm32-wasip2 component import
+# `wasi:clocks/wall-clock`, an interface `crates/totem-wasm-host/src/runtime.rs` never links, so
+# the component fails closed at instantiation. The native tests therefore include the pure core
+# by path (`#[path = "../src/lib.rs"] mod adapter;`) instead of linking the crate.
+crate-type = ["cdylib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# The Wasm shell (`src/guest.rs`) is the only code that needs the guest SDK, and it is
+# only compiled for the Wasm target; native builds and tests stay free of host imports.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+totem-wasm-guest-sdk = { path = "../../crates/totem-wasm-guest-sdk" }
+
+# `tests/bus.rs` proves the pure core end to end on a real bus, and `tests/manifest.rs` proves
+# the shipped `manifest.json` and `package.json` agree with the code. The pure core itself
+# depends on neither of these.
+[dev-dependencies]
+totem-adapter-sdk = { path = "../../crates/totem-adapter-sdk" }
+totem-registry = { path = "../../crates/totem-registry" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

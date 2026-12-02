@@ -1,6 +1,7 @@
 //! `totem-cli`: Clean-room CLI client for Totem talking strictly to `totem-server`
 //! over the public `totem-protocol` HTTP and SSE API.
 
+pub mod adapter;
 pub mod cli;
 pub mod format;
 
@@ -12,6 +13,7 @@ use totem_protocol::{
     SchemaName, StreamControl, SubmitRequestBody,
 };
 
+use crate::adapter::{AdapterError, AdapterOutcome};
 use crate::cli::{Cli, Command};
 use totem_client::{clamp_deadline_ms, ClientError, SseMessage, TotemClient};
 
@@ -27,6 +29,18 @@ pub enum CliError {
     #[error(transparent)]
     Client(#[from] ClientError),
 
+    #[error(transparent)]
+    Adapter(#[from] AdapterError),
+
+    /// An `totem adapter` gate rejected the input with a specific process exit code.
+    #[error("{message}")]
+    AdapterExit {
+        /// Process exit code (`2` escalation, `3` revoked).
+        code: u8,
+        /// Operator-readable explanation.
+        message: String,
+    },
+
     #[error("output I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -38,8 +52,21 @@ pub async fn run_cli<R: BufRead, W: Write, E: Write>(
     out: &mut W,
     err: &mut E,
 ) -> Result<(), CliError> {
-    let client = TotemClient::new(&cli.url, cli.token)?;
     let json = cli.json;
+
+    // `totem adapter` is strictly offline: it must never require a server URL or token.
+    if let Command::Adapter(args) = &cli.command {
+        let outcome = adapter::run(&args.command, json, out)?;
+        return match outcome {
+            AdapterOutcome::Success => Ok(()),
+            other => Err(CliError::AdapterExit {
+                code: other.exit_code(),
+                message: other.message().to_string(),
+            }),
+        };
+    }
+
+    let client = TotemClient::new(&cli.url, cli.token)?;
 
     match cli.command {
         Command::Health => {
@@ -167,6 +194,13 @@ pub async fn run_cli<R: BufRead, W: Write, E: Write>(
             };
             let resp = client.approve(args.approval_id, &body).await?;
             format::write_approval_response(out, &resp, json)?;
+        }
+        // Handled above, before any server client exists. Kept as an explicit arm so the
+        // match stays exhaustive without a panic path.
+        Command::Adapter(_) => {
+            return Err(CliError::InvalidArg(
+                "adapter commands never contact a Totem server".to_string(),
+            ));
         }
     }
 
