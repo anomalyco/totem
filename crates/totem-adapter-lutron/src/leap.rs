@@ -214,15 +214,47 @@ pub struct LeapZone {
     pub associated_area: Option<Href>,
 }
 
+/// Deserializes a LEAP list of references where each item may be either a flat
+/// `{"href": "..."}` or a wrapper object like `{"Area": {"href": "..."}}` /
+/// `{"OccupancySensor": {"href": "..."}}` (as emitted by Lutron SmartBridge 2 firmware).
+fn deserialize_href_list<'de, D>(deserializer: D) -> Result<Vec<Href>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let items: Vec<Value> = Vec::deserialize(deserializer)?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(href) = item.get("href").and_then(Value::as_str) {
+            out.push(Href::new(href));
+        } else if let Some(obj) = item.as_object() {
+            for val in obj.values() {
+                if let Some(href) = val.get("href").and_then(Value::as_str) {
+                    out.push(Href::new(href));
+                    break;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// LEAP `/occupancygroup` resource item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeapOccupancyGroup {
     pub href: String,
     #[serde(rename = "Name", default)]
     pub name: Option<String>,
-    #[serde(rename = "AssociatedAreas", default)]
+    #[serde(
+        rename = "AssociatedAreas",
+        default,
+        deserialize_with = "deserialize_href_list"
+    )]
     pub associated_areas: Vec<Href>,
-    #[serde(rename = "AssociatedSensors", default)]
+    #[serde(
+        rename = "AssociatedSensors",
+        default,
+        deserialize_with = "deserialize_href_list"
+    )]
     pub associated_sensors: Vec<Href>,
 }
 
