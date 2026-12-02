@@ -1373,3 +1373,168 @@ async fn sse_retained_burst_over_200_events_never_lags_or_drops() {
 
     supervisor.shutdown_all();
 }
+
+/// BUG-5: a healthy SSE stream MUST survive (a) an unrelated principal's grant revocation,
+/// (b) an unrelated adapter starting/stopping, and (c) its own short-lived capability token
+/// expiring — and MUST still terminate immediately when its OWN grant is revoked.
+#[tokio::test]
+async fn sse_stream_survives_unrelated_grant_changes_and_own_token_ttl() {
+    let bus = EventBus::new("bus-sse-isolation");
+    let (supervisor, addr) = start_test_server(&bus).await;
+
+    let emitter = principal("/adapters/emitter");
+    let alice = principal("/users/alice");
+    let bob = principal("/users/bob");
+    let metric = schema("metric@1");
+    bus.schemas()
+        .register(Schema::new(metric.clone(), json!({})))
+        .unwrap();
+
+    bus.grants()
+        .add_grant(Grant::new(
+            emitter.clone(),
+            BusAction::Emit,
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Any,
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ))
+        .unwrap();
+    let alice_grant_id = bus
+        .grants()
+        .add_grant(Grant::new(
+            alice.clone(),
+            BusAction::Receive,
+            GrantTarget::PathGlob(pg("/live/**")),
+            SchemaPattern::Exact(metric.clone()),
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ))
+        .unwrap();
+    let bob_grant_id = bus
+        .grants()
+        .add_grant(Grant::new(
+            bob.clone(),
+            BusAction::Receive,
+            GrantTarget::PathGlob(pg("/live/**")),
+            SchemaPattern::Exact(metric.clone()),
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ))
+        .unwrap();
+
+    let tid = bus
+        .paths()
+        .register(p("/live/feed-1"), vec![metric.clone()], vec![])
+        .unwrap();
+
+    // 1-second TTL token: the stream MUST outlive it.
+    let bearer = bus
+        .grants()
+        .mint_stream_token(
+            &alice,
+            GrantTarget::PathGlob(pg("/live/**")),
+            SchemaPattern::Exact(metric.clone()),
+            1,
+        )
+        .unwrap()
+        .encode_bearer()
+        .unwrap();
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "GET /v1/events?path_glob=/live/**&schema=metric@1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {bearer}\r\nAccept: text/event-stream\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+
+    // Wait until the SSE route attaches.
+    while bus.route_count() == 0 {
+        tokio::task::yield_now().await;
+    }
+
+    let bus_bg = Arc::clone(&bus);
+    let emitter_bg = emitter.clone();
+    let metric_bg = metric.clone();
+    tokio::spawn(async move {
+        let emit = |n: u64| {
+            bus_bg.emit(Event::fact(
+                tid,
+                p("/live/feed-1"),
+                metric_bg.clone(),
+                json!({ "n": n }),
+                emitter_bg.clone(),
+                Origin::Adapter,
+            ))
+        };
+
+        // 1. Unrelated principal's grant revoked.
+        bus_bg
+            .grants()
+            .revoke_grant(bob_grant_id, &PrincipalId::root())
+            .unwrap();
+        emit(1).unwrap();
+
+        // 2. Wait past the stream's own 1s token TTL, then emit again: the stream MUST still
+        //    be alive and delivering.
+        tokio::time::sleep(Duration::from_millis(1_400)).await;
+        emit(2).unwrap();
+
+        // 3. Give the writer time to flush n=2, then revoke Alice's OWN grant.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        bus_bg
+            .grants()
+            .revoke_grant(alice_grant_id, &PrincipalId::root())
+            .unwrap();
+    });
+
+    let mut collected = Vec::new();
+    tokio::time::timeout(Duration::from_secs(6), stream.read_to_end(&mut collected))
+        .await
+        .expect("SSE stream must close once Alice's OWN grant is revoked")
+        .unwrap();
+
+    let full = String::from_utf8_lossy(&collected);
+    assert!(full.contains("200 OK"), "expected 200 OK, got:\n{full}");
+
+    let (_, body) = full.split_once("\r\n\r\n").unwrap();
+    let mut saw_connected = false;
+    let mut saw_event_1 = false;
+    let mut saw_event_2 = false;
+    let mut saw_revoked = false;
+
+    for line in body.lines() {
+        if let Some(data) = line.strip_prefix("data: ") {
+            if let Ok(ctrl) = serde_json::from_str::<StreamControl>(data) {
+                match ctrl {
+                    StreamControl::Connected { .. } => saw_connected = true,
+                    StreamControl::Revoked { .. } => saw_revoked = true,
+                    _ => {}
+                }
+            } else if let Ok(frame) = serde_json::from_str::<EventFrame>(data) {
+                if frame.event.payload["n"] == 1 {
+                    saw_event_1 = true;
+                }
+                if frame.event.payload["n"] == 2 {
+                    saw_event_2 = true;
+                }
+            }
+        }
+    }
+
+    assert!(saw_connected, "expected StreamControl::Connected in SSE:\n{body}");
+    assert!(
+        saw_event_1,
+        "unrelated principal's grant revocation must not kick Alice's stream:\n{body}"
+    );
+    assert!(
+        saw_event_2,
+        "the stream's own token TTL expiring must not kick Alice's stream:\n{body}"
+    );
+    assert!(
+        saw_revoked,
+        "revoking Alice's OWN grant must still terminate her stream immediately:\n{body}"
+    );
+
+    supervisor.shutdown_all();
+}

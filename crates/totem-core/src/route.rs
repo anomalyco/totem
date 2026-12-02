@@ -295,8 +295,26 @@ impl RouteQueue {
     ///    without affecting other routes or emitters (N1).
     pub(crate) fn try_enqueue(&self, event: Event) -> PushOutcome {
         let mut guard = self.state.write();
+        let (outcome, notify) = self.enqueue_locked(&mut guard, event);
+        drop(guard);
+        if notify {
+            self.notify.notify_one();
+        }
+        outcome
+    }
+
+    /// Enqueues `event` under an already-held write guard.
+    ///
+    /// While the retained-replay deduplication window is open (`track_replay_dedup`), an
+    /// `EventId` that was already enqueued into this queue is deduplicated. The duplicate check
+    /// and the enqueue happen under a SINGLE write guard, so a retained replay can never
+    /// interleave with a concurrent live push of the same event and deliver it twice.
+    fn enqueue_locked(&self, guard: &mut QueueState, event: Event) -> (PushOutcome, bool) {
         if guard.closed {
-            return PushOutcome::Closed;
+            return (PushOutcome::Closed, false);
+        }
+        if guard.track_replay_dedup && guard.delivered_ids.contains(&event.id) {
+            return (PushOutcome::Deduplicated, false);
         }
         match self.delivery {
             DeliveryClass::Latest { capacity } => {
@@ -308,9 +326,7 @@ impl RouteQueue {
                 }
                 guard.record_delivered_id(event.id);
                 guard.items.push_back(event);
-                drop(guard);
-                self.notify.notify_one();
-                PushOutcome::Enqueued
+                (PushOutcome::Enqueued, true)
             }
             DeliveryClass::Reliable { capacity } => {
                 let scoped_key = event
@@ -320,7 +336,7 @@ impl RouteQueue {
 
                 if let Some(ref scoped) = scoped_key {
                     if guard.seen_set.contains(scoped) {
-                        return PushOutcome::Deduplicated;
+                        return (PushOutcome::Deduplicated, false);
                     }
                 }
 
@@ -329,7 +345,7 @@ impl RouteQueue {
                 if guard.items.len() >= cap {
                     guard.dropped_count = guard.dropped_count.saturating_add(1);
                     guard.lagged = true;
-                    return PushOutcome::QueueFull;
+                    return (PushOutcome::QueueFull, false);
                 }
 
                 // Enqueue succeeded -> now record bounded replay-dedup ID and idempotency key.
@@ -344,24 +360,17 @@ impl RouteQueue {
                     guard.seen_order.push_back(scoped.clone());
                     guard.seen_set.insert(scoped);
                 }
-                drop(guard);
-                self.notify.notify_one();
-                PushOutcome::Enqueued
+                (PushOutcome::Enqueued, true)
             }
         }
     }
 
     /// Pushes a retained snapshot event on subscribe without duplicating any live event
     /// that arrived concurrently after the route was inserted.
+    ///
+    /// The duplicate check and the enqueue run under one write guard (see [`Self::enqueue_locked`]),
+    /// so there is no check-then-act window between a retained replay and a concurrent live push.
     pub(crate) fn push_retained(&self, event: Event) -> PushOutcome {
-        let guard = self.state.read();
-        if guard.closed {
-            return PushOutcome::Closed;
-        }
-        if guard.delivered_ids.contains(&event.id) {
-            return PushOutcome::Deduplicated;
-        }
-        drop(guard);
         self.try_enqueue(event)
     }
 

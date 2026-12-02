@@ -6,7 +6,6 @@ pub mod format;
 
 use std::io::{BufRead, Write};
 
-use chrono::{Duration, Utc};
 use thiserror::Error;
 use totem_protocol::{
     ApprovalDecisionRequest, CorrelationId, EmitEventRequest, EventId, EventStreamQuery, Path,
@@ -130,9 +129,7 @@ pub async fn run_cli<R: BufRead, W: Write, E: Write>(
             format::write_request_response(out, &resp, json)?;
         }
         Command::Approve(args) => {
-            let expires_at = args
-                .expires_at
-                .unwrap_or_else(|| Utc::now() + Duration::seconds(300));
+            let expires_at = args.expires_at;
             let correlation_id = CorrelationId(args.correlation_id);
             let approved = !args.deny;
 

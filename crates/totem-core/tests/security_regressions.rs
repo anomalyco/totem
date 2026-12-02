@@ -3604,3 +3604,684 @@ async fn r2_cleanups_follow_new_serde_generation_guarded_stop_and_exact_path_spa
 
     supervisor.shutdown_all();
 }
+
+// ============================================================================
+// Tear verification regressions (formal model-checking findings on totem-core)
+// ============================================================================
+
+fn reg_retained_schema(bus: &EventBus, raw: &str) -> SchemaName {
+    let s = SchemaName::parse(raw).unwrap();
+    bus.schemas()
+        .register(Schema::new(s.clone(), json!({})).with_retained(true))
+        .unwrap();
+    s
+}
+
+/// BUG-1: `replace_hardware` must not leak the replaced Thing's stale retained state
+/// (nor its stale mount metadata) to brand-new path/glob subscribers.
+#[test]
+fn tear_bug1_replace_hardware_never_leaks_stale_retained_state_to_new_subscribers() {
+    let bus = EventBus::new("bus-tear-bug1");
+    let emitter = principal("/adapters/probe");
+    let subscriber = principal("/users/observer");
+    let subscriber2 = principal("/users/observer2");
+    allow_all(&bus, &emitter);
+    allow_all(&bus, &subscriber);
+    allow_all(&bus, &subscriber2);
+
+    let reading = reg_retained_schema(&bus, "probe.reading@1");
+
+    let path = p("/zone/slot-1");
+    let old_tid = bus.paths().register(path.clone(), vec![], vec![]).unwrap();
+
+    bus.emit(Event::fact(
+        old_tid,
+        path.clone(),
+        reading.clone(),
+        json!({"v": 1}),
+        emitter.clone(),
+        Origin::Adapter,
+    ))
+    .unwrap();
+    assert!(bus.retained_event(old_tid, &reading).is_some());
+
+    let replacement = bus.paths().replace_hardware(&path).unwrap();
+    assert_ne!(replacement.previous_id, replacement.new_id);
+
+    // The replaced identity keeps NO mounts and NO mount timestamps.
+    assert!(bus.paths().paths_for(replacement.previous_id).is_empty());
+    assert!(bus
+        .paths()
+        .mounted_at(replacement.previous_id, &path)
+        .is_none());
+
+    // A brand-new glob subscriber MUST NOT receive the replaced hardware's retained state.
+    let sub = bus.subscribe(Route::new(
+        subscriber,
+        SubscriberClass::Standard,
+        RouteFilter::new(GrantTarget::PathGlob(pg("/zone/**")), SchemaPattern::Any),
+        DeliveryClass::Latest { capacity: 16 },
+    ));
+    assert!(
+        sub.try_recv().is_none(),
+        "replaced hardware leaked stale retained state to a new subscriber"
+    );
+
+    // ...and the stale entry is evicted from the retained map entirely.
+    assert!(
+        bus.retained_event(replacement.previous_id, &reading).is_none(),
+        "stale retained state for the replaced Thing must be evicted"
+    );
+
+    // The NEW identity still replays its own retained state normally.
+    bus.emit(Event::fact(
+        replacement.new_id,
+        path.clone(),
+        reading.clone(),
+        json!({"v": 2}),
+        emitter,
+        Origin::Adapter,
+    ))
+    .unwrap();
+    let sub2 = bus.subscribe(Route::new(
+        subscriber2,
+        SubscriberClass::Standard,
+        RouteFilter::new(GrantTarget::PathGlob(pg("/zone/**")), SchemaPattern::Any),
+        DeliveryClass::Latest { capacity: 16 },
+    ));
+    let replayed = sub2.try_recv().expect("new hardware retained replay");
+    assert_eq!(replayed.event.thing_id, replacement.new_id);
+    assert_eq!(replayed.event.payload["v"], 2);
+}
+
+/// BUG-2: `rename_path` must keep retained replay for subscribers on the NEW path,
+/// and stop matching subscribers on the now-unmounted OLD path.
+#[test]
+fn tear_bug2_rename_path_keeps_retained_replay_on_the_new_path() {
+    let bus = EventBus::new("bus-tear-bug2");
+    let emitter = principal("/adapters/probe");
+    let subscriber = principal("/users/observer");
+    allow_all(&bus, &emitter);
+    allow_all(&bus, &subscriber);
+
+    let reading = reg_retained_schema(&bus, "probe.reading@1");
+
+    let old_path = p("/zone/slot-0");
+    let new_path = p("/zone/moved-0");
+    let tid = bus.paths().register(old_path.clone(), vec![], vec![]).unwrap();
+
+    bus.emit(Event::fact(
+        tid,
+        old_path.clone(),
+        reading.clone(),
+        json!({"v": 1}),
+        emitter,
+        Origin::Adapter,
+    ))
+    .unwrap();
+
+    let renamed = bus
+        .rename_path_as(&principal("/system/bus"), &old_path, new_path.clone())
+        .or_else(|_| bus.paths().rename(&old_path, new_path.clone()));
+    assert!(renamed.is_ok(), "rename must succeed");
+    assert_eq!(bus.paths().resolve(&new_path), Some(tid));
+    assert!(bus.paths().resolve(&old_path).is_none());
+    assert!(bus.retained_event(tid, &reading).is_some());
+
+    // Subscriber on the NEW path MUST receive the retained snapshot, projected onto that path.
+    let new_sub = bus.subscribe(Route::new(
+        subscriber.clone(),
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::ExactPath(new_path.clone()),
+            SchemaPattern::Exact(reading.clone()),
+        ),
+        DeliveryClass::Latest { capacity: 16 },
+    ));
+    let replayed = new_sub
+        .try_recv()
+        .expect("retained replay lost after rename");
+    assert_eq!(replayed.event.thing_id, tid);
+    assert_eq!(replayed.event.path, new_path);
+    assert_eq!(replayed.event.payload["v"], 1);
+
+    // Subscriber on the now-unmounted OLD path MUST NOT receive the stale snapshot.
+    let old_sub = bus.subscribe(Route::new(
+        subscriber,
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::ExactPath(old_path),
+            SchemaPattern::Exact(reading),
+        ),
+        DeliveryClass::Latest { capacity: 16 },
+    ));
+    assert!(
+        old_sub.try_recv().is_none(),
+        "unmounted old path must not match stale retained state"
+    );
+}
+
+/// BUG-3: a concurrent `subscribe(include_retained = true)` racing with `emit` must never
+/// deliver events out of order nor deliver the same `EventId` twice.
+#[test]
+fn tear_bug3_concurrent_retained_subscribe_and_emit_is_ordered_and_duplicate_free() {
+    use std::sync::Barrier;
+
+    const TRIALS: usize = 300;
+    const LIVE_EVENTS: usize = 24;
+
+    let bus = EventBus::new("bus-tear-bug3");
+    let emitter = principal("/adapters/probe");
+    let subscriber = principal("/users/observer");
+    allow_all(&bus, &emitter);
+    allow_all(&bus, &subscriber);
+
+    let reading = reg_retained_schema(&bus, "probe.reading@1");
+    let path = p("/zone/slot-0");
+    let tid = bus.paths().register(path.clone(), vec![], vec![]).unwrap();
+
+    // Seed one retained event (seq = 0) that every racing subscriber should replay first.
+    bus.emit(Event::fact(
+        tid,
+        path.clone(),
+        reading.clone(),
+        json!({"seq": 0}),
+        emitter.clone(),
+        Origin::Adapter,
+    ))
+    .unwrap();
+
+    let barrier = Arc::new(Barrier::new(2));
+
+    // Thread A: repeatedly subscribe with retained replay enabled.
+    let bus_a = Arc::clone(&bus);
+    let barrier_a = Arc::clone(&barrier);
+    let reading_a = reading.clone();
+    let subscriber_a = subscriber.clone();
+    let sub_handle = std::thread::spawn(move || {
+        barrier_a.wait();
+        let mut seen: Vec<Vec<u64>> = Vec::new();
+        for _ in 0..TRIALS {
+            let sub = bus_a.subscribe(Route::new(
+                subscriber_a.clone(),
+                SubscriberClass::Standard,
+                RouteFilter::new(
+                    GrantTarget::Thing(tid),
+                    SchemaPattern::Exact(reading_a.clone()),
+                )
+                .with_retained(true),
+                DeliveryClass::Latest {
+                    capacity: LIVE_EVENTS + 8,
+                },
+            ));
+            let mut got = Vec::new();
+            while let Some(d) = sub.try_recv() {
+                got.push(d.event.payload["seq"].as_u64().unwrap());
+            }
+            seen.push(got);
+        }
+        seen
+    });
+
+    // Thread B: emit live retained events concurrently (seq = 1..=LIVE_EVENTS).
+    let bus_b = Arc::clone(&bus);
+    let barrier_b = Arc::clone(&barrier);
+    let reading_b = reading.clone();
+    let emitter_b = emitter.clone();
+    let path_b = path.clone();
+    let emit_handle = std::thread::spawn(move || {
+        barrier_b.wait();
+        for seq in 1..=LIVE_EVENTS as u64 {
+            bus_b
+                .emit(Event::fact(
+                    tid,
+                    path_b.clone(),
+                    reading_b.clone(),
+                    json!({"seq": seq}),
+                    emitter_b.clone(),
+                    Origin::Adapter,
+                ))
+                .unwrap();
+        }
+    });
+
+    let seqs = sub_handle.join().unwrap();
+    emit_handle.join().unwrap();
+
+    for got in &seqs {
+        // Strictly increasing sequence numbers prove BOTH properties at once: no duplicate
+        // delivery, and no retained snapshot landing after a newer live event (which would
+        // let a state-folding subscriber overwrite fresh state with stale retained state).
+        for w in got.windows(2) {
+            assert!(
+                w[0] < w[1],
+                "out-of-order or duplicate delivery (retained replay after a newer live event): {got:?}"
+            );
+        }
+    }
+}
+
+/// BUG-3 (duplicate `EventId` delivery): a retained replay must never be followed by a
+/// duplicate live push of the exact same event.
+#[test]
+fn tear_bug3_retained_replay_never_duplicates_a_concurrently_dispatched_event() {
+    use std::sync::Barrier;
+
+    const TRIALS: usize = 300;
+
+    let bus = EventBus::new("bus-tear-bug3b");
+    let emitter = principal("/adapters/probe");
+    let subscriber = principal("/users/observer");
+    allow_all(&bus, &emitter);
+    allow_all(&bus, &subscriber);
+
+    let reading = reg_retained_schema(&bus, "probe.reading@1");
+    let path = p("/zone/slot-0");
+    let tid = bus.paths().register(path.clone(), vec![], vec![]).unwrap();
+
+    bus.emit(Event::fact(
+        tid,
+        path.clone(),
+        reading.clone(),
+        json!({"seq": 0}),
+        emitter.clone(),
+        Origin::Adapter,
+    ))
+    .unwrap();
+
+    let barrier = Arc::new(Barrier::new(2));
+    let bus_a = Arc::clone(&bus);
+    let barrier_a = Arc::clone(&barrier);
+    let reading_a = reading.clone();
+    let subscriber_a = subscriber.clone();
+    let sub_handle = std::thread::spawn(move || {
+        barrier_a.wait();
+        let mut results = Vec::new();
+        for _ in 0..TRIALS {
+            let sub = bus_a.subscribe(Route::new(
+                subscriber_a.clone(),
+                SubscriberClass::Standard,
+                RouteFilter::new(
+                    GrantTarget::Thing(tid),
+                    SchemaPattern::Exact(reading_a.clone()),
+                )
+                .with_retained(true),
+                DeliveryClass::Latest { capacity: 64 },
+            ));
+            let mut ids = Vec::new();
+            while let Some(d) = sub.try_recv() {
+                ids.push(d.event.id);
+            }
+            results.push(ids);
+        }
+        results
+    });
+
+    let bus_b = Arc::clone(&bus);
+    let barrier_b = Arc::clone(&barrier);
+    let reading_b = reading.clone();
+    let emitter_b = emitter.clone();
+    let path_b = path.clone();
+    let emit_handle = std::thread::spawn(move || {
+        barrier_b.wait();
+        for seq in 1..=TRIALS as u64 {
+            bus_b
+                .emit(Event::fact(
+                    tid,
+                    path_b.clone(),
+                    reading_b.clone(),
+                    json!({"seq": seq}),
+                    emitter_b.clone(),
+                    Origin::Adapter,
+                ))
+                .unwrap();
+        }
+    });
+
+    let results = sub_handle.join().unwrap();
+    emit_handle.join().unwrap();
+
+    for ids in &results {
+        let mut uniq = ids.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(
+            uniq.len(),
+            ids.len(),
+            "duplicate EventId delivered to a subscriber: {ids:?}"
+        );
+    }
+}
+
+/// BUG-4: `submit_approval` must enforce EXACT equality on `expires_at`, so a tampered
+/// approval cannot extend (or shorten) the pending Ask's expiration.
+#[tokio::test]
+async fn tear_bug4_submit_approval_rejects_tampered_expires_at() {
+    let bus = EventBus::new("bus-tear-bug4");
+    bus.grants().set_policy_active(true);
+    let root = PrincipalId::root();
+    let owner = principal("/adapters/vault");
+    let requester = principal("/users/alice");
+    let approver = principal("/users/bob");
+
+    bus.grants()
+        .register_principal(owner.clone(), PrincipalKind::Adapter, SubscriberClass::Standard);
+    bus.grants()
+        .register_principal(requester.clone(), PrincipalKind::Human, SubscriberClass::Standard);
+    bus.grants()
+        .register_principal(approver.clone(), PrincipalKind::Human, SubscriberClass::Standard);
+
+    allow_all(&bus, &root);
+    allow_all(&bus, &owner);
+    allow_all(&bus, &approver);
+
+    let cmd = reg_schema(&bus, "vault.open@1");
+    let ack = reg_schema(&bus, "vault.ack@1");
+    let tid = bus
+        .paths()
+        .register(p("/vault/main"), vec![], vec![cmd.clone()])
+        .unwrap();
+
+    bus.grants()
+        .add_grant(Grant::new(
+            requester.clone(),
+            BusAction::Request,
+            GrantTarget::Thing(tid),
+            SchemaPattern::Exact(cmd.clone()),
+            GrantEffect::Ask,
+            root.clone(),
+        ))
+        .unwrap();
+    bus.grants()
+        .add_grant(Grant::new(
+            requester.clone(),
+            BusAction::Receive,
+            GrantTarget::Thing(tid),
+            SchemaPattern::Exact(ack.clone()),
+            GrantEffect::Allow,
+            root.clone(),
+        ))
+        .unwrap();
+
+    let owner_sub = bus.subscribe(Route::new(
+        owner.clone(),
+        SubscriberClass::Standard,
+        RouteFilter::new(GrantTarget::Thing(tid), SchemaPattern::Exact(cmd.clone())),
+        DeliveryClass::Latest { capacity: 8 },
+    ));
+    let ask_sub = bus.subscribe(Route::new(
+        root.clone(),
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Exact(SchemaName::grant_ask()),
+        ),
+        DeliveryClass::Latest { capacity: 8 },
+    ));
+
+    let bus_req = Arc::clone(&bus);
+    let req_handle = tokio::spawn(async move {
+        bus_req
+            .request(Event::request(
+                tid,
+                p("/vault/main"),
+                cmd,
+                json!({"confirm": true}),
+                5_000,
+                requester,
+                Origin::Human,
+            ))
+            .await
+            .unwrap()
+    });
+
+    let ask_ev = tokio::time::timeout(Duration::from_secs(2), ask_sub.recv())
+        .await
+        .expect("grant.ask@1 expected")
+        .unwrap();
+    let ask: GrantAskPayload = serde_json::from_value(ask_ev.event.payload).unwrap();
+
+    // Tamper 1: extend the expiration by one hour -> MUST be rejected as InvalidApproval.
+    let tampered = GrantApprovalPayload {
+        approval_id: ask.approval_id,
+        correlation_id: ask.correlation_id,
+        payload_hash: ask.payload_hash.clone(),
+        expires_at: ask.expires_at + chrono::Duration::hours(1),
+        approved: true,
+        reason: None,
+    };
+    assert!(
+        matches!(
+            bus.submit_approval(&approver, tampered),
+            Err(CoreError::InvalidApproval { .. })
+        ),
+        "tampered expires_at must be rejected"
+    );
+
+    // Tamper 2: shorten the expiration -> MUST also be rejected.
+    let tampered_earlier = GrantApprovalPayload {
+        approval_id: ask.approval_id,
+        correlation_id: ask.correlation_id,
+        payload_hash: ask.payload_hash.clone(),
+        expires_at: ask.expires_at - chrono::Duration::hours(1),
+        approved: true,
+        reason: None,
+    };
+    assert!(matches!(
+        bus.submit_approval(&approver, tampered_earlier),
+        Err(CoreError::InvalidApproval { .. })
+    ));
+
+    // The rejected attempts MUST NOT consume the pending Ask, and no audit event was emitted.
+    assert_eq!(bus.pending_ask_count(), 1);
+    assert!(bus.pending_ask(ask.approval_id).is_some());
+
+    // The exact, unmodified binding still succeeds.
+    bus.submit_approval(
+        &approver,
+        GrantApprovalPayload {
+            approval_id: ask.approval_id,
+            correlation_id: ask.correlation_id,
+            payload_hash: ask.payload_hash,
+            expires_at: ask.expires_at,
+            approved: true,
+            reason: None,
+        },
+    )
+    .unwrap();
+
+    drop(owner_sub);
+    let _ = req_handle.await.unwrap();
+}
+
+// ============================================================================
+// BUG-5: Per-principal grant-epoch isolation for long-lived streams
+// ============================================================================
+
+/// BUG-5: revoking principal B's grants (or starting/stopping an unrelated adapter) MUST NOT
+/// bump principal A's `GrantEpoch`, while revoking A's OWN grant MUST bump it immediately.
+#[tokio::test]
+async fn tear_bug5_unrelated_grant_changes_never_bump_another_principals_epoch() {
+    let bus = EventBus::new("bus-tear-bug5");
+    let supervisor = Supervisor::new(Arc::clone(&bus));
+    let root = PrincipalId::root();
+    let alice = principal("/users/alice");
+    let bob = principal("/users/bob");
+
+    let alice_grant = bus
+        .grants()
+        .add_grant(Grant::new(
+            alice.clone(),
+            BusAction::Receive,
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Any,
+            GrantEffect::Allow,
+            root.clone(),
+        ))
+        .unwrap();
+    let bob_grant = bus
+        .grants()
+        .add_grant(Grant::new(
+            bob.clone(),
+            BusAction::Receive,
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Any,
+            GrantEffect::Allow,
+            root.clone(),
+        ))
+        .unwrap();
+
+    let mut alice_rx = bus.grants().watch_epoch(&alice);
+    let alice_initial = *alice_rx.borrow();
+
+    // 1. Unrelated principal's grant revoked -> Alice's epoch MUST NOT move.
+    bus.grants().revoke_grant(bob_grant, &root).unwrap();
+    assert_eq!(
+        bus.grants().current_epoch(&alice),
+        alice_initial,
+        "revoking an unrelated principal's grant must not bump Alice's epoch"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), alice_rx.changed())
+            .await
+            .is_err(),
+        "Alice's epoch watcher must not fire for an unrelated revocation"
+    );
+
+    // 2. Unrelated adapter starting + stopping -> Alice's epoch MUST NOT move.
+    let unrelated = AdapterManifest {
+        name: "unrelated".to_string(),
+        version: "0.1.0".to_string(),
+        principal: principal("/adapters/unrelated"),
+        principal_kind: PrincipalKind::Adapter,
+        subscriber_class: SubscriberClass::Standard,
+        owned_prefix: p("/adapters/unrelated"),
+        is_policy_adapter: false,
+        schemas_emitted: vec![],
+        schemas_accepted: vec![],
+        bus_grants: vec![Grant::new(
+            principal("/adapters/unrelated"),
+            BusAction::Emit,
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Any,
+            GrantEffect::Allow,
+            root.clone(),
+        )],
+        sandbox: vec![],
+    };
+    supervisor
+        .start_root_adapter(Arc::new(IdleAdapter {
+            manifest: unrelated,
+        }))
+        .unwrap();
+    assert_eq!(bus.grants().current_epoch(&alice), alice_initial);
+    assert!(supervisor.stop_adapter(&principal("/adapters/unrelated")));
+    assert_eq!(
+        bus.grants().current_epoch(&alice),
+        alice_initial,
+        "stopping an unrelated adapter must not bump Alice's epoch"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), alice_rx.changed())
+            .await
+            .is_err(),
+        "Alice's epoch watcher must not fire for an unrelated adapter lifecycle"
+    );
+
+    // 3. Alice's OWN grant revoked -> her epoch MUST bump and her watcher MUST fire.
+    bus.grants().revoke_grant(alice_grant, &root).unwrap();
+    assert_ne!(
+        bus.grants().current_epoch(&alice),
+        alice_initial,
+        "revoking Alice's own grant must bump her epoch"
+    );
+    tokio::time::timeout(Duration::from_millis(500), alice_rx.changed())
+        .await
+        .expect("Alice's epoch watcher must fire on her own revocation")
+        .expect("epoch sender must stay alive");
+    assert_ne!(*alice_rx.borrow(), alice_initial);
+
+    supervisor.shutdown_all();
+}
+
+/// BUG-5: an established stream must survive its own short-lived capability token expiring,
+/// and must still die the instant its own grants are revoked.
+#[tokio::test]
+async fn tear_bug5_expired_token_does_not_kill_established_stream_but_revocation_does() {
+    let bus = EventBus::new("bus-tear-bug5b");
+    let supervisor = Supervisor::new(Arc::clone(&bus));
+    let root = PrincipalId::root();
+    let alice = principal("/users/alice");
+
+    let alice_grant = bus
+        .grants()
+        .add_grant(Grant::new(
+            alice.clone(),
+            BusAction::Receive,
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Any,
+            GrantEffect::Allow,
+            root.clone(),
+        ))
+        .unwrap();
+
+    // Capture a real `AdapterContext` so we can open a `PrincipalSession` through the
+    // public gateway API exactly like the HTTP/SSE server does.
+    let (tx, rx) = oneshot::channel();
+    supervisor
+        .start_root_adapter(Arc::new(ContextCaptureAdapter {
+            manifest: AdapterManifest {
+                name: "gateway".to_string(),
+                version: "0.1.0".to_string(),
+                principal: principal("/adapters/gateway"),
+                principal_kind: PrincipalKind::Adapter,
+                subscriber_class: SubscriberClass::Standard,
+                owned_prefix: p("/adapters/gateway"),
+                is_policy_adapter: false,
+                schemas_emitted: vec![],
+                schemas_accepted: vec![],
+                bus_grants: vec![],
+                sandbox: vec![],
+            },
+            tx: parking_lot::Mutex::new(Some(tx)),
+        }))
+        .unwrap();
+    let ctx = tokio::time::timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("adapter context")
+        .unwrap();
+
+    // 1-second TTL capability token for Alice.
+    let token = bus
+        .grants()
+        .mint_stream_token(
+            &alice,
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Any,
+            1,
+        )
+        .unwrap();
+
+    let session = ctx.open_session(&token).expect("fresh token must verify");
+
+    // Wait past the token TTL.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+
+    assert!(
+        session.verify_active().is_err(),
+        "TTL check must still reject an expired token for NEW requests"
+    );
+    assert!(
+        session.verify_not_revoked().is_ok(),
+        "an established stream must survive its own token TTL expiring"
+    );
+
+    // Revoking Alice's own grant still terminates the established stream immediately.
+    bus.grants().revoke_grant(alice_grant, &root).unwrap();
+    assert!(
+        session.verify_not_revoked().is_err(),
+        "revoking the stream's own grants must terminate it immediately"
+    );
+
+    supervisor.shutdown_all();
+}

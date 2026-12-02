@@ -24,7 +24,8 @@ use crate::event::{
     GrantApprovalPayload, GrantAskPayload, Origin, Provenance, DEFAULT_HOP_COUNT,
 };
 use crate::grant::{
-    BusAction, GrantCheck, GrantDecision, GrantTable, PrincipalId, PrincipalKind, RateLimit,
+    BusAction, GrantCheck, GrantDecision, GrantTable, GrantTarget, PrincipalId, PrincipalKind,
+    RateLimit,
 };
 use crate::path::{monotonic_utc_now, Path, PathTree, ThingId};
 use crate::route::{Delivery, PushOutcome, Route, RouteId, RouteQueue, RouteRole};
@@ -415,6 +416,11 @@ impl EventBus {
             .cloned()
     }
 
+    /// Eagerly evicts all in-memory retained events belonging to `thing_id` (e.g. after hardware replacement).
+    pub(crate) fn evict_retained_for_thing(&self, thing_id: ThingId) {
+        self.retained.write().retain(|(tid, _), _| *tid != thing_id);
+    }
+
     /// Returns a snapshot of a pending `Ask` payload by `approval_id`.
     pub fn pending_ask(&self, approval_id: Uuid) -> Option<GrantAskPayload> {
         self.pending_asks
@@ -591,9 +597,13 @@ impl EventBus {
     ///
     /// - Enforces the principal's fixed `SubscriberClass` (C5).
     /// - Forces `SubscriberClass::Storage` to `RouteRole::Observer` (M4).
-    /// - Inserts the route BEFORE cloning retained events to close the boot race without
-    ///   missing concurrent live events (deduplicating via bounded `push_retained`, then
-    ///   releasing the replay dedup buffer immediately once replay finishes, N2).
+    /// - Snapshots `retained` and pre-populates the brand-new private queue BEFORE the route
+    ///   becomes visible in `self.routes`, holding `retained.read()` then `routes.write()` —
+    ///   the exact acquisition order `emit` uses — so a concurrent live `emit` can neither land
+    ///   ahead of the older retained snapshot nor be delivered twice (boot race, N2).
+    /// - Retained state is replayed only for Things that still have a live mount, projected onto
+    ///   that live mount path, so replaced/unmounted hardware never leaks stale state and a
+    ///   renamed path keeps its retained replay.
     pub fn subscribe(self: &Arc<Self>, mut route: Route) -> Subscription {
         // C5: Enforce fixed SubscriberClass registered for this principal.
         if let Some(fixed_class) = self.grants.registered_subscriber_class(&route.subscriber) {
@@ -607,30 +617,84 @@ impl EventBus {
         let route_id = route.id;
         let queue =
             RouteQueue::with_replay_tracking(route.delivery, route.filter.include_retained);
-
-        // Insert route BEFORE cloning retained events (closes boot race).
-        self.routes.write().insert(
-            route_id,
-            RouteEntry {
-                route: route.clone(),
-                queue: Arc::clone(&queue),
-            },
-        );
+        let mut stale_retained: Vec<(ThingId, SchemaName)> = Vec::new();
 
         if route.filter.include_retained {
-            let mut snapshot: Vec<Event> = self.retained.read().values().cloned().collect();
+            // Acquisition order MUST match `emit`: `retained` -> `routes`.
+            // Hold `retained.read()` across snapshot + queue population so no retained emit can
+            // race with us, and take `routes.write()` ONLY for the O(1) insert at the end so we
+            // never stall live bus traffic during the retained scan.
+            let retained_guard = self.retained.read();
+
+            let mut snapshot: Vec<Event> = retained_guard
+                .values()
+                .filter(|ev| route.filter.schema.matches(&ev.schema))
+                .cloned()
+                .collect();
             snapshot.sort_by_key(|ev| ev.timestamp);
+            let mut live_paths_cache: HashMap<ThingId, Vec<Path>> = HashMap::new();
             let now = Utc::now();
             for ev in snapshot {
-                if route.filter.matches(&ev) && self.can_deliver_to_route(&route, &ev, now) {
-                    let outcome = queue.push_retained(ev.clone());
+                let live_paths = live_paths_cache
+                    .entry(ev.thing_id)
+                    .or_insert_with(|| self.paths.paths_for(ev.thing_id));
+                if live_paths.is_empty() {
+                    // Thing was unmounted or its hardware replaced: never replay its stale state.
+                    stale_retained.push((ev.thing_id, ev.schema.clone()));
+                    continue;
+                }
+                // Match the route target against the Thing's CURRENT mount(s) and replay the
+                // retained snapshot projected onto that live path, so renames keep replay and
+                // unmounted paths stop matching.
+                let Some(live_path) =
+                    self.preferred_live_path(ev.thing_id, live_paths, &route.filter.target)
+                else {
+                    continue;
+                };
+                let mut replayed = ev;
+                replayed.path = live_path;
+                if self.can_deliver_to_route(&route, &replayed, now) {
+                    let outcome = queue.push_retained(replayed.clone());
                     if matches!(outcome, PushOutcome::Enqueued | PushOutcome::Deduplicated) {
-                        self.mark_session_tainted_if_non_human(&route.subscriber, &ev);
+                        self.mark_session_tainted_if_non_human(&route.subscriber, &replayed);
                     }
                 }
             }
+
+            // Expose the route only AFTER the retained snapshot is fully queued.
+            {
+                let mut routes_guard = self.routes.write();
+                routes_guard.insert(
+                    route_id,
+                    RouteEntry {
+                        route: route.clone(),
+                        queue: Arc::clone(&queue),
+                    },
+                );
+            }
+            drop(retained_guard);
+
             // N2: Release replay deduplication set immediately after the retained-replay window.
             queue.finish_retained_replay();
+        } else {
+            self.routes.write().insert(
+                route_id,
+                RouteEntry {
+                    route: route.clone(),
+                    queue: Arc::clone(&queue),
+                },
+            );
+        }
+
+        // Lazily evict retained state belonging to Things that no longer have any active mount,
+        // re-checking liveness under the write guard in case the Thing was re-mounted meanwhile.
+        if !stale_retained.is_empty() {
+            let mut retained_guard = self.retained.write();
+            for key in stale_retained {
+                if self.paths.paths_for(key.0).is_empty() {
+                    retained_guard.remove(&key);
+                }
+            }
         }
 
         Subscription {
@@ -638,6 +702,27 @@ impl EventBus {
             queue,
             bus: Arc::downgrade(self),
         }
+    }
+
+    /// Picks the live mount path of `thing_id` that `target` selects, preferring the Thing's
+    /// primary path over its aliases for deterministic replay.
+    fn preferred_live_path(
+        &self,
+        thing_id: ThingId,
+        live_paths: &[Path],
+        target: &GrantTarget,
+    ) -> Option<Path> {
+        let primary = self.paths.get(thing_id).map(|rec| rec.primary_path);
+        live_paths
+            .iter()
+            .filter(|candidate| Some(*candidate) == primary.as_ref())
+            .chain(
+                live_paths
+                    .iter()
+                    .filter(|candidate| Some(*candidate) != primary.as_ref()),
+            )
+            .find(|candidate| target.matches(thing_id, candidate))
+            .cloned()
     }
 
     /// Removes a subscribed route.
@@ -770,13 +855,18 @@ impl EventBus {
             },
         );
 
-        if schema_desc.retained && !schema_desc.ephemeral {
-            self.retained
-                .write()
-                .insert((event.thing_id, event.schema.clone()), event.clone());
-        }
-
-        let _dispatch_res = self.dispatch_to_routes(&dispatched, now);
+        // Update retained state and fan out to all routes under a SINGLE `retained` write guard.
+        // `subscribe` acquires `retained.read()` BEFORE `routes.write()`, so holding the write
+        // guard across both steps guarantees a subscriber can never snapshot a retained event
+        // that this emit has not yet dispatched — eliminating both duplicate delivery and
+        // live-before-retained reordering during a concurrent subscribe.
+        let _dispatch_res = {
+            let mut retained_guard = self.retained.write();
+            if schema_desc.retained && !schema_desc.ephemeral {
+                retained_guard.insert((event.thing_id, event.schema.clone()), event.clone());
+            }
+            self.dispatch_to_routes(&dispatched, now)
+        };
 
         // H2, C4, & C5: Resolve awaiting request waiter ONLY if authorized AND requester can receive it.
         if let EventKind::Response { correlation_id } = event.kind {
@@ -1290,6 +1380,14 @@ impl EventBus {
                 return Err(CoreError::InvalidApproval {
                     approval_id: approval.approval_id,
                     reason: "payload_hash mismatch (approval bound to a different request payload)"
+                        .to_string(),
+                });
+            }
+
+            if approval.expires_at != entry.ask.expires_at {
+                return Err(CoreError::InvalidApproval {
+                    approval_id: approval.approval_id,
+                    reason: "expires_at mismatch (approval bound to a different expiration timestamp)"
                         .to_string(),
                 });
             }

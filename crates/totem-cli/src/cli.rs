@@ -141,9 +141,9 @@ pub struct ApproveArgs {
     #[arg(long)]
     pub payload_hash: String,
 
-    /// Optional RFC 3339 expiry timestamp (defaults to 5 minutes from now).
+    /// Exact RFC 3339 expiry timestamp from `grant.ask@1` (bound to the pending Ask).
     #[arg(long)]
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: DateTime<Utc>,
 
     /// Deny the suspended request instead of approving it.
     #[arg(long)]

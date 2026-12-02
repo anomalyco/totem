@@ -1912,6 +1912,30 @@ impl GrantTable {
 
     /// Verifies a `StreamCapabilityToken`'s HMAC signature (constant-time, M8), TTL, and live `GrantEpoch`.
     pub fn verify_stream_token(&self, token: &StreamCapabilityToken) -> Result<(), CoreError> {
+        self.verify_signature(token)?;
+        if Utc::now() >= token.expires_at {
+            return Err(CoreError::InvalidToken("token expired".to_string()));
+        }
+        self.verify_epoch(token)
+    }
+
+    /// Verifies a `StreamCapabilityToken`'s HMAC signature and live `GrantEpoch` **without**
+    /// enforcing the token TTL.
+    ///
+    /// Used by long-lived streams that were already TTL-validated when they attached. Such a
+    /// stream's lifetime is bounded by live grant revocation (its per-principal `GrantEpoch`),
+    /// never by the short TTL of the capability token it attached with — otherwise a healthy
+    /// stream silently dies the moment its own token expires, and the failure is indistinguishable
+    /// from a real revocation.
+    pub fn verify_stream_token_live(
+        &self,
+        token: &StreamCapabilityToken,
+    ) -> Result<(), CoreError> {
+        self.verify_signature(token)?;
+        self.verify_epoch(token)
+    }
+
+    fn verify_signature(&self, token: &StreamCapabilityToken) -> Result<(), CoreError> {
         let expected_tag = self.sign_token_raw(token);
         let provided_tag = URL_SAFE_NO_PAD
             .decode(&token.signature)
@@ -1923,9 +1947,10 @@ impl GrantTable {
         {
             return Err(CoreError::InvalidToken("invalid signature".to_string()));
         }
-        if Utc::now() >= token.expires_at {
-            return Err(CoreError::InvalidToken("token expired".to_string()));
-        }
+        Ok(())
+    }
+
+    fn verify_epoch(&self, token: &StreamCapabilityToken) -> Result<(), CoreError> {
         let current = self.current_epoch(&token.principal);
         if token.grant_epoch != current {
             return Err(CoreError::InvalidToken(format!(

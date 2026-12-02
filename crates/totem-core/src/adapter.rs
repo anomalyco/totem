@@ -197,7 +197,9 @@ impl AdapterContext {
                 self.manifest.owned_prefix
             )));
         }
-        self.bus.paths().replace_hardware(path)
+        let result = self.bus.paths().replace_hardware(path)?;
+        self.bus.evict_retained_for_thing(result.previous_id);
+        Ok(result)
     }
 
     /// Registers a versioned schema descriptor in the core registry, gated by
@@ -363,6 +365,16 @@ impl PrincipalSession {
     /// Verifies the session token is still valid and its `GrantEpoch` has not been revoked.
     pub fn verify_active(&self) -> Result<(), CoreError> {
         self.bus.grants().verify_stream_token(&self.token)
+    }
+
+    /// Verifies this session's grants have NOT been revoked, ignoring the capability token's TTL.
+    ///
+    /// Long-lived streams (SSE, MCP, CLI) call this on every frame: the token was already
+    /// TTL-validated when the stream attached, so only a live `GrantEpoch` change — i.e. an
+    /// actual revocation of *this* principal's grants — may terminate an established stream.
+    /// An unrelated principal's grant change never touches this epoch.
+    pub fn verify_not_revoked(&self) -> Result<(), CoreError> {
+        self.bus.grants().verify_stream_token_live(&self.token)
     }
 
     /// Watches `GrantEpoch` changes for this session's principal so active SSE/stream

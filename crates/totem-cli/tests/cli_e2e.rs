@@ -627,6 +627,8 @@ async fn cli_approve_requires_confirmation_rejects_bad_hash_and_unblocks_with_ye
             &ask.correlation_id.to_string(),
             "--payload-hash",
             &ask.payload_hash,
+            "--expires-at",
+            &ask.expires_at.to_rfc3339(),
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -661,6 +663,8 @@ async fn cli_approve_requires_confirmation_rejects_bad_hash_and_unblocks_with_ye
             &ask.correlation_id.to_string(),
             "--payload-hash",
             "0000000000000000000000000000000000000000000000000000000000000000",
+            "--expires-at",
+            &ask.expires_at.to_rfc3339(),
             "--yes",
         ])
         .output()
@@ -683,6 +687,8 @@ async fn cli_approve_requires_confirmation_rejects_bad_hash_and_unblocks_with_ye
             &ask.correlation_id.to_string(),
             "--payload-hash",
             &ask.payload_hash,
+            "--expires-at",
+            &ask.expires_at.to_rfc3339(),
             "--reason",
             "verified by human",
             "--yes",

@@ -499,13 +499,20 @@ async fn handle_stream_events(
         let _ = tx.try_send(Ok(SseEvent::default().event("control").data(json)));
     }
 
+    // Only an actual revocation of THIS principal's grants may terminate an established stream.
+    // `verify_not_revoked` deliberately ignores the capability token's short TTL: the token was
+    // already TTL-validated by `authenticate` when the stream attached, so a healthy stream must
+    // never be killed by its own token expiring (nor by any unrelated principal's grant change,
+    // which never touches this principal's per-principal `GrantEpoch`).
+    let revocation_reason = "grant epoch invalidated";
+
     tokio::spawn(async move {
         let sub = Arc::new(sub);
         let mut last_reported_dropped = 0u64;
         loop {
-            if *epoch_rx.borrow() != initial_epoch || session.verify_active().is_err() {
+            if *epoch_rx.borrow() != initial_epoch || session.verify_not_revoked().is_err() {
                 let revoked = StreamControl::Revoked {
-                    reason: "grant epoch invalidated".to_string(),
+                    reason: revocation_reason.to_string(),
                 };
                 if let Ok(json) = serde_json::to_string(&revoked) {
                     let _ = tx
@@ -523,7 +530,7 @@ async fn handle_stream_events(
                 changed = epoch_rx.changed() => {
                     if changed.is_err() || *epoch_rx.borrow() != initial_epoch {
                         let revoked = StreamControl::Revoked {
-                            reason: "grant epoch invalidated".to_string(),
+                            reason: revocation_reason.to_string(),
                         };
                         if let Ok(json) = serde_json::to_string(&revoked) {
                             let _ = tx
@@ -537,9 +544,9 @@ async fn handle_stream_events(
                     let Some(delivery) = maybe_delivery else {
                         break;
                     };
-                    if *epoch_rx.borrow() != initial_epoch || session.verify_active().is_err() {
+                    if *epoch_rx.borrow() != initial_epoch || session.verify_not_revoked().is_err() {
                         let revoked = StreamControl::Revoked {
-                            reason: "grant epoch invalidated".to_string(),
+                            reason: revocation_reason.to_string(),
                         };
                         if let Ok(json) = serde_json::to_string(&revoked) {
                             let _ = tx

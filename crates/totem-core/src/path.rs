@@ -561,6 +561,15 @@ impl PathTree {
         };
         guard.things.insert(new_id, new_record);
 
+        // Invariant 1: the replaced Thing keeps NO active mounts. `path_to_id` no longer points
+        // at `previous_id`, so `paths_for(previous_id)` is already empty; clearing its aliases and
+        // per-mount timestamps makes `mounted_at(previous_id, ..)` return `None` as well, so no
+        // stale retained state or mount metadata from the decommissioned hardware can leak.
+        if let Some(previous_record) = guard.things.get_mut(&previous_id) {
+            previous_record.aliases.clear();
+            previous_record.mount_timestamps.clear();
+        }
+
         Ok(ReplacementResult {
             previous_id,
             new_id,
