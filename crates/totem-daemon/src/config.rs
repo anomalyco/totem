@@ -1046,6 +1046,10 @@ pub struct InsteonSection {
     pub serial_port: String,
     /// Path prefix this Adapter owns on the Totem tree.
     pub owned_prefix: String,
+    /// Optional mapping from Insteon hex address (`"4e.ca.57"`) to an explicit room/name Path.
+    pub devices: std::collections::BTreeMap<String, String>,
+    /// Whether to poll each discovered device on startup so initial state is populated.
+    pub poll_initial_status: bool,
 }
 
 impl Default for InsteonSection {
@@ -1054,6 +1058,8 @@ impl Default for InsteonSection {
             enabled: false,
             serial_port: "/dev/ttyUSB0".to_string(),
             owned_prefix: "/insteon".to_string(),
+            devices: std::collections::BTreeMap::new(),
+            poll_initial_status: true,
         }
     }
 }

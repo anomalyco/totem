@@ -633,6 +633,8 @@ async fn start_insteon_adapter(
     let config = InsteonConfig {
         owned_prefix: insteon.owned_prefix.clone(),
         hardware_spec: format!("serial:{}", insteon.serial_port),
+        device_paths: insteon.devices.clone(),
+        poll_initial_status: insteon.poll_initial_status,
         ..InsteonConfig::default()
     };
     let adapter =

@@ -40,6 +40,13 @@ pub struct InsteonConfig {
     pub owned_prefix: String,
     pub hardware_spec: String,
     pub session: PlmSessionConfig,
+    /// Optional mapping from Insteon 3-byte address (e.g. `"4e.ca.57"`) to an explicit
+    /// Totem Path under `owned_prefix` (e.g. `"/home/living_room/entrance_chandelier"`).
+    /// Insteon PLM hardware EEPROM stores only hex addresses, never room/friendly names.
+    pub device_paths: BTreeMap<String, String>,
+    /// Whether to poll each discovered device (`0x19` / `0x6A`) in the background after
+    /// startup ALDB walk so initial brightness/switch/thermostat state is populated.
+    pub poll_initial_status: bool,
 }
 
 impl Default for InsteonConfig {
@@ -49,6 +56,8 @@ impl Default for InsteonConfig {
             owned_prefix: "/insteon".to_string(),
             hardware_spec: DEFAULT_HARDWARE_SPEC.to_string(),
             session: PlmSessionConfig::default(),
+            device_paths: BTreeMap::new(),
+            poll_initial_status: false,
         }
     }
 }
@@ -178,6 +187,8 @@ impl InsteonAdapter {
             owned_prefix,
             hardware_spec,
             session,
+            device_paths,
+            poll_initial_status,
         } = config;
         let state = Arc::new(AdapterState::default());
         let (discovery_tx, discovery_rx) =
@@ -186,8 +197,21 @@ impl InsteonAdapter {
 
         let prefix = owned_prefix.trim_end_matches('/').to_string();
         let all_glob = format!("{prefix}/**");
-        let dimmer_glob = format!("{prefix}/dimmer/**");
-        let thermostat_glob = format!("{prefix}/thermostat/**");
+        let normalized_paths: BTreeMap<String, String> = device_paths
+            .into_iter()
+            .map(|(addr, path)| (addr.trim().to_ascii_lowercase(), path))
+            .collect();
+
+        let dimmer_glob = if normalized_paths.is_empty() {
+            format!("{prefix}/dimmer/**")
+        } else {
+            all_glob.clone()
+        };
+        let thermostat_glob = if normalized_paths.is_empty() {
+            format!("{prefix}/thermostat/**")
+        } else {
+            all_glob.clone()
+        };
 
         let switch_state = Arc::clone(&state);
         let dimmer_state = Arc::clone(&state);
@@ -230,13 +254,24 @@ impl InsteonAdapter {
                 let prefix = run_prefix.clone();
                 let session_cfg = run_session_cfg.clone();
                 let discovery_tx = discovery_tx.clone();
+                let device_paths = normalized_paths.clone();
                 async move {
                     let Some(transport) = transport_slot.lock().take() else {
                         return Err(SdkError::Disconnected(
                             "Insteon serial transport already consumed".to_string(),
                         ));
                     };
-                    run_plm_loop(rt, transport, session_cfg, prefix, state, discovery_tx).await
+                    run_plm_loop(
+                        rt,
+                        transport,
+                        session_cfg,
+                        prefix,
+                        device_paths,
+                        poll_initial_status,
+                        state,
+                        discovery_tx,
+                    )
+                    .await
                 }
             })
             .build()?;
@@ -308,11 +343,14 @@ impl InsteonAdapter {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_plm_loop<T: ByteTransport>(
     rt: AdapterRuntime,
     transport: T,
     session_cfg: PlmSessionConfig,
     owned_prefix: String,
+    device_paths: BTreeMap<String, String>,
+    poll_initial_status: bool,
     state: Arc<AdapterState>,
     discovery_tx: watch::Sender<Option<Result<DiscoverySummary, String>>>,
 ) -> SdkResult<()> {
@@ -321,7 +359,8 @@ async fn run_plm_loop<T: ByteTransport>(
         InsteonPlmSession::spawn(transport, session_cfg, shutdown.clone());
     *state.session.lock() = Some(session.clone());
 
-    let summary = match discover_and_mount(&rt, &session, &owned_prefix, &state).await {
+    let summary = match discover_and_mount(&rt, &session, &owned_prefix, &device_paths, &state).await
+    {
         Ok(summary) => {
             let _ = discovery_tx.send(Some(Ok(summary.clone())));
             summary
@@ -336,6 +375,56 @@ async fn run_plm_loop<T: ByteTransport>(
         devices = summary.devices.len(),
         "Insteon 2413S PLM discovery complete"
     );
+
+    if poll_initial_status {
+        let poll_session = session.clone();
+        let poll_state = Arc::clone(&state);
+        let poll_devices: Vec<InsteonAddress> =
+            summary.devices.iter().map(|d| d.address).collect();
+        let mut poll_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            for addr in poll_devices {
+                if *poll_shutdown.borrow() {
+                    break;
+                }
+                let Some(device) = poll_state.device_by_address(addr) else {
+                    continue;
+                };
+                match device.category {
+                    DeviceCategory::Dimmer => {
+                        if let Ok(ack) = poll_session.query_status(addr).await {
+                            let raw_level = ack.cmd2;
+                            if let Some(entry) = poll_state.by_address.write().get_mut(&addr) {
+                                entry.last_level = Some(raw_level);
+                            }
+                            let _ = device.thing.emit_typed(&SwitchState { on: raw_level > 0 });
+                            let _ = device.thing.emit_typed(&BrightnessState {
+                                level: insteon_to_brightness(raw_level),
+                            });
+                        }
+                    }
+                    DeviceCategory::Switch => {
+                        if let Ok(ack) = poll_session.query_status(addr).await {
+                            let on = ack.cmd2 != 0;
+                            if let Some(entry) = poll_state.by_address.write().get_mut(&addr) {
+                                entry.last_level = Some(if on { 0xFF } else { 0x00 });
+                            }
+                            let _ = device.thing.emit_typed(&SwitchState { on });
+                        }
+                    }
+                    DeviceCategory::Thermostat => {
+                        if let Ok(reply) = poll_session.query_thermostat_status(addr).await {
+                            apply_thermostat_reply(&poll_state, &device, reply, None);
+                        }
+                    }
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(120)) => {}
+                    _ = poll_shutdown.changed() => break,
+                }
+            }
+        });
+    }
 
     loop {
         tokio::select! {
@@ -367,6 +456,7 @@ async fn discover_and_mount(
     rt: &AdapterRuntime,
     session: &InsteonPlmSession,
     owned_prefix: &str,
+    device_paths: &BTreeMap<String, String>,
     state: &AdapterState,
 ) -> SdkResult<DiscoverySummary> {
     let modem = session.get_im_info().await?;
@@ -398,7 +488,11 @@ async fn discover_and_mount(
             continue;
         };
 
-        let path_str = category.thing_path(owned_prefix, addr);
+        let addr_key = addr.to_string().to_ascii_lowercase();
+        let path_str = device_paths
+            .get(&addr_key)
+            .cloned()
+            .unwrap_or_else(|| category.thing_path(owned_prefix, addr));
         let thing = rt.mount_thing(
             &path_str,
             category.schemas_emitted(),
