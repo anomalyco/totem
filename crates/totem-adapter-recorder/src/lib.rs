@@ -12,8 +12,25 @@
 //!   recorder's control path as `RouteRole::Handler`, enforces fail-closed
 //!   principal authorization & scope filtering, rejects malformed payloads,
 //!   and ORs returned events' provenance taint into `recorder.query.response@1`.
+//! - The same handler answers `recorder.stats.query.request@1` from the
+//!   long-term statistics rollups with identical authorization, scope and
+//!   provenance-taint enforcement.
 //! - Removing [`RecorderAdapter`] cleanly tears down both capture and query
 //!   without affecting core or active Flows (Principle 8).
+//!
+//! # Query responses are ephemeral (H4)
+//!
+//! Both `recorder.query.response@1` and `recorder.stats.query.response@1` are registered
+//! with [`Schema::with_ephemeral`] enabled. `totem-core` Invariant 11 then unconditionally
+//! blocks `SubscriberClass::Storage` and `SubscriberClass::Agent` subscribers — even ones
+//! holding a `Receive /**` grant — from receiving a query response, so a persistence sink
+//! can never archive a history dump and an agent can never observe another principal's
+//! query results.
+//!
+//! `Receive` on `owned_prefix` for either query response schema must only ever be granted
+//! to the authorized query principals themselves (root and the principals named in
+//! [`RecorderConfig::query_policies`]); the recorder's own manifests deliberately hold no
+//! such grant.
 
 pub mod store;
 
@@ -25,20 +42,26 @@ use chrono::{DateTime, Utc};
 use serde_json::json;
 use tokio::sync::watch;
 use totem_core::{
-    Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, DeliveryClass, EgressRule,
-    Event, Grant, GrantEffect, GrantTarget, Origin, Path, PathGlob, PrincipalId, PrincipalKind,
-    RouteFilter, SafetyClass, SandboxCapability, Schema, SchemaName, SchemaPattern,
-    SubscriberClass, Supervisor,
+    Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, Delivery, DeliveryClass,
+    EgressRule, Event, Grant, GrantEffect, GrantTarget, Origin, Path, PathGlob, PrincipalId,
+    PrincipalKind, Provenance, RouteFilter, SafetyClass, SandboxCapability, Schema, SchemaName,
+    SchemaPattern, SubscriberClass, Supervisor,
 };
 
 pub use store::{
-    QueryOrder, QueryScope, RecorderQueryRequest, RecorderQueryResponse, RecorderStorage,
-    RecorderStore, RetentionPolicy, DEFAULT_QUERY_LIMIT, MAX_QUERY_LIMIT,
+    QueryOrder, QueryScope, RecorderQueryRequest, RecorderQueryResponse, RecorderStatsQueryRequest,
+    RecorderStatsQueryResponse, RecorderStorage, RecorderStore, RetentionPolicy, StatBucket,
+    StatsQueryResult, StatsResolution, DAILY_BUCKET_SECONDS, DEFAULT_QUERY_LIMIT,
+    HOURLY_BUCKET_SECONDS, MAX_METRICS_PER_EVENT, MAX_METRIC_KEY_LEN, MAX_METRIC_MAGNITUDE,
+    MAX_QUERY_LIMIT, MAX_SCAN_ROWS, MAX_SERIES_PER_THING, MAX_TOTAL_SERIES,
+    SHORT_TERM_BUCKET_SECONDS,
 };
 
 /// Canonical schema names owned by the Recorder adapters.
 pub const RECORDER_QUERY_REQUEST_SCHEMA: &str = "recorder.query.request@1";
 pub const RECORDER_QUERY_RESPONSE_SCHEMA: &str = "recorder.query.response@1";
+pub const RECORDER_STATS_QUERY_REQUEST_SCHEMA: &str = "recorder.stats.query.request@1";
+pub const RECORDER_STATS_QUERY_RESPONSE_SCHEMA: &str = "recorder.stats.query.response@1";
 
 pub fn recorder_query_request_schema_name() -> SchemaName {
     SchemaName::parse(RECORDER_QUERY_REQUEST_SCHEMA).expect("static schema valid")
@@ -46,6 +69,14 @@ pub fn recorder_query_request_schema_name() -> SchemaName {
 
 pub fn recorder_query_response_schema_name() -> SchemaName {
     SchemaName::parse(RECORDER_QUERY_RESPONSE_SCHEMA).expect("static schema valid")
+}
+
+pub fn recorder_stats_query_request_schema_name() -> SchemaName {
+    SchemaName::parse(RECORDER_STATS_QUERY_REQUEST_SCHEMA).expect("static schema valid")
+}
+
+pub fn recorder_stats_query_response_schema_name() -> SchemaName {
+    SchemaName::parse(RECORDER_STATS_QUERY_RESPONSE_SCHEMA).expect("static schema valid")
 }
 
 /// Returns the [`Schema`] descriptors registered for recorder queries.
@@ -79,7 +110,48 @@ pub fn recorder_schemas() -> Vec<Schema> {
             }),
         )
         .with_safety(SafetyClass::Standard)
+        // H4: live-only. `totem-core` Invariant 11 blocks Storage & Agent subscribers from
+        // ever receiving (or persisting) a history dump, even with a `Receive /**` grant.
+        .with_ephemeral(true)
         .with_description("Ordered historical events matching a recorder.query.request@1"),
+        Schema::new(
+            recorder_stats_query_request_schema_name(),
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "resolution": {
+                        "type": "string",
+                        "enum": ["short_term", "hourly", "daily"]
+                    },
+                    "thing_id": { "type": "object" },
+                    "path": { "type": "string" },
+                    "path_glob": { "type": "string" },
+                    "schema": { "type": "string" },
+                    "schema_pattern": { "type": "object" },
+                    "metric_key": { "type": "string" },
+                    "from": { "type": "string", "format": "date-time" },
+                    "to": { "type": "string", "format": "date-time" },
+                    "order": { "type": "string", "enum": ["asc", "desc"] },
+                    "limit": { "type": "integer", "minimum": 0 }
+                }
+            }),
+        )
+        .with_safety(SafetyClass::Standard)
+        .with_description(
+            "Query long-term statistics rollups (5-minute, hourly, daily) persisted by the Recorder Adapter",
+        ),
+        Schema::new(
+            recorder_stats_query_response_schema_name(),
+            json!({
+                "type": "object",
+                "required": ["ok", "resolution", "buckets", "total_matched", "truncated"]
+            }),
+        )
+        .with_safety(SafetyClass::Standard)
+        // H4: live-only, exactly like `recorder.query.response@1`.
+        .with_ephemeral(true)
+        .with_description("Aggregated statistics buckets matching a recorder.stats.query.request@1"),
     ]
 }
 
@@ -100,6 +172,11 @@ impl RecorderQueryPolicy {
     }
 
     /// Permits `principal` to query only events matching `allowed_targets` and `allowed_schemas`.
+    ///
+    /// The resulting scope is **fail-closed**: an empty `allowed_targets` or an empty
+    /// `allowed_schemas` list matches nothing at all, so
+    /// `RecorderQueryPolicy::scoped(p, vec![], vec![])` can never fall back to full history
+    /// access (M5). Use [`RecorderQueryPolicy::allow_all`] for an unrestricted principal.
     pub fn scoped(
         principal: PrincipalId,
         allowed_targets: Vec<GrantTarget>,
@@ -107,10 +184,7 @@ impl RecorderQueryPolicy {
     ) -> Self {
         Self {
             principal,
-            scope: QueryScope {
-                allowed_targets,
-                allowed_schemas,
-            },
+            scope: QueryScope::restricted(allowed_targets, allowed_schemas),
         }
     }
 }
@@ -346,6 +420,12 @@ impl RecorderAdapter {
         self.store.count()
     }
 
+    /// Returns how many metric samples were dropped by the rollup series caps
+    /// ([`MAX_SERIES_PER_THING`] / [`MAX_TOTAL_SERIES`]).
+    pub fn series_dropped(&self) -> u64 {
+        self.store.series_dropped()
+    }
+
     /// Triggers an immediate retention sweep evaluated at `now` against `recorded_at_ns`.
     pub fn purge_at(&self, now: DateTime<Utc>) -> Result<usize, CoreError> {
         let deleted = self.store.purge(&self.config.retention, now)?;
@@ -513,7 +593,41 @@ impl RecorderQueryAdapter {
         let bus_path = Path::new("/system/bus").expect("static bus path valid");
         let query_req = recorder_query_request_schema_name();
         let query_resp = recorder_query_response_schema_name();
+        let stats_req = recorder_stats_query_request_schema_name();
+        let stats_resp = recorder_stats_query_response_schema_name();
         let health = SchemaName::adapter_health();
+
+        let mut bus_grants = Vec::new();
+        for schema in [&query_req, &query_resp, &stats_req, &stats_resp] {
+            bus_grants.push(Grant::new(
+                config.query_principal.clone(),
+                BusAction::RegisterSchema,
+                GrantTarget::ExactPath(bus_path.clone()),
+                SchemaPattern::Exact(schema.clone()),
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            ));
+        }
+        for schema in [&query_req, &stats_req] {
+            bus_grants.push(Grant::new(
+                config.query_principal.clone(),
+                BusAction::Receive,
+                GrantTarget::PathGlob(own_glob.clone()),
+                SchemaPattern::Exact(schema.clone()),
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            ));
+        }
+        for schema in [&query_resp, &stats_resp, &health] {
+            bus_grants.push(Grant::new(
+                config.query_principal.clone(),
+                BusAction::Emit,
+                GrantTarget::PathGlob(own_glob.clone()),
+                SchemaPattern::Exact(schema.clone()),
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            ));
+        }
 
         Ok(AdapterManifest {
             name: "totem-adapter-recorder-query".to_string(),
@@ -523,50 +637,9 @@ impl RecorderQueryAdapter {
             subscriber_class: SubscriberClass::Standard,
             owned_prefix: config.owned_prefix.clone(),
             is_policy_adapter: false,
-            schemas_emitted: vec![query_resp.clone(), health.clone()],
-            schemas_accepted: vec![query_req.clone()],
-            bus_grants: vec![
-                Grant::new(
-                    config.query_principal.clone(),
-                    BusAction::RegisterSchema,
-                    GrantTarget::ExactPath(bus_path.clone()),
-                    SchemaPattern::Exact(query_req.clone()),
-                    GrantEffect::Allow,
-                    PrincipalId::root(),
-                ),
-                Grant::new(
-                    config.query_principal.clone(),
-                    BusAction::RegisterSchema,
-                    GrantTarget::ExactPath(bus_path),
-                    SchemaPattern::Exact(query_resp.clone()),
-                    GrantEffect::Allow,
-                    PrincipalId::root(),
-                ),
-                Grant::new(
-                    config.query_principal.clone(),
-                    BusAction::Receive,
-                    GrantTarget::PathGlob(own_glob.clone()),
-                    SchemaPattern::Exact(query_req),
-                    GrantEffect::Allow,
-                    PrincipalId::root(),
-                ),
-                Grant::new(
-                    config.query_principal.clone(),
-                    BusAction::Emit,
-                    GrantTarget::PathGlob(own_glob.clone()),
-                    SchemaPattern::Exact(query_resp),
-                    GrantEffect::Allow,
-                    PrincipalId::root(),
-                ),
-                Grant::new(
-                    config.query_principal.clone(),
-                    BusAction::Emit,
-                    GrantTarget::PathGlob(own_glob),
-                    SchemaPattern::Exact(health),
-                    GrantEffect::Allow,
-                    PrincipalId::root(),
-                ),
-            ],
+            schemas_emitted: vec![query_resp, stats_resp, health],
+            schemas_accepted: vec![query_req, stats_req],
+            bus_grants,
             sandbox: vec![SandboxCapability::Egress(EgressRule::None)],
         })
     }
@@ -621,17 +694,28 @@ impl Adapter for RecorderQueryAdapter {
 
         let query_req_schema = recorder_query_request_schema_name();
         let query_resp_schema = recorder_query_response_schema_name();
+        let stats_req_schema = recorder_stats_query_request_schema_name();
+        let stats_resp_schema = recorder_stats_query_response_schema_name();
 
         ctx.register_thing(
             self.config.owned_prefix.clone(),
-            vec![query_resp_schema.clone()],
-            vec![query_req_schema.clone()],
+            vec![query_resp_schema.clone(), stats_resp_schema],
+            vec![query_req_schema.clone(), stats_req_schema.clone()],
         )?;
 
         let query_sub = ctx.subscribe(
             RouteFilter::new(
                 GrantTarget::ExactPath(self.config.owned_prefix.clone()),
                 SchemaPattern::Exact(query_req_schema),
+            )
+            .with_retained(false),
+            DeliveryClass::Reliable { capacity: 128 },
+        );
+
+        let stats_sub = ctx.subscribe(
+            RouteFilter::new(
+                GrantTarget::ExactPath(self.config.owned_prefix.clone()),
+                SchemaPattern::Exact(stats_req_schema),
             )
             .with_retained(false),
             DeliveryClass::Reliable { capacity: 128 },
@@ -737,11 +821,119 @@ impl Adapter for RecorderQueryAdapter {
                         ack.ack();
                     }
                 }
+                maybe_stats = stats_sub.recv() => {
+                    let Some(delivery) = maybe_stats else {
+                        break;
+                    };
+                    self.serve_stats_query(&ctx, delivery).await;
+                }
             }
         }
 
         let _ = self.ready_tx.send(false);
         Ok(())
+    }
+}
+
+impl RecorderQueryAdapter {
+    /// Answers a single `recorder.stats.query.request@1` with the identical fail-closed
+    /// authorization, strict deserialization and scope filtering used for raw history.
+    async fn serve_stats_query(&self, ctx: &AdapterContext, delivery: Delivery) {
+        let req_ev = delivery.event;
+
+        let (response_struct, extra_taint) = match self.authorize_query(&req_ev.emitter) {
+            Err(msg) => {
+                self.stats.queries_rejected.fetch_add(1, Ordering::Relaxed);
+                (
+                    RecorderStatsQueryResponse::error(StatsResolution::default(), msg),
+                    None,
+                )
+            }
+            Ok(scope) => {
+                // Strict deserialization: NEVER fall back to an unfiltered statistics dump.
+                match serde_json::from_value::<RecorderStatsQueryRequest>(req_ev.payload.clone()) {
+                    Err(err) => {
+                        self.stats.queries_rejected.fetch_add(1, Ordering::Relaxed);
+                        (
+                            RecorderStatsQueryResponse::error(
+                                StatsResolution::default(),
+                                format!("invalid recorder.stats.query.request@1 payload: {err}"),
+                            ),
+                            None,
+                        )
+                    }
+                    Ok(query) => {
+                        let store = Arc::clone(&self.store);
+                        let q_res = tokio::task::spawn_blocking(move || {
+                            store.query_stats_scoped(&query, &scope)
+                        })
+                        .await;
+                        match q_res {
+                            Ok(Ok(outcome)) => {
+                                self.stats.queries_served.fetch_add(1, Ordering::Relaxed);
+                                let taint = (outcome.tainted_by_external || outcome.llm_derived)
+                                    .then_some(Provenance {
+                                        origin: Origin::Adapter,
+                                        tainted_by_external: outcome.tainted_by_external,
+                                        llm_derived: outcome.llm_derived,
+                                    });
+                                (
+                                    RecorderStatsQueryResponse {
+                                        ok: true,
+                                        resolution: outcome.resolution,
+                                        buckets: outcome.buckets,
+                                        total_matched: outcome.total_matched,
+                                        truncated: outcome.truncated,
+                                        error: None,
+                                    },
+                                    taint,
+                                )
+                            }
+                            Ok(Err(err)) => {
+                                self.stats.queries_rejected.fetch_add(1, Ordering::Relaxed);
+                                (
+                                    RecorderStatsQueryResponse::error(
+                                        StatsResolution::default(),
+                                        format!("recorder statistics query failed: {err}"),
+                                    ),
+                                    None,
+                                )
+                            }
+                            Err(join_err) => {
+                                self.stats.queries_rejected.fetch_add(1, Ordering::Relaxed);
+                                (
+                                    RecorderStatsQueryResponse::error(
+                                        StatsResolution::default(),
+                                        format!(
+                                            "recorder statistics query task failed: {join_err}"
+                                        ),
+                                    ),
+                                    None,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        let mut resp_ev = Event::response_to(
+            &req_ev,
+            recorder_stats_query_response_schema_name(),
+            serde_json::to_value(&response_struct).unwrap_or_default(),
+            ctx.principal().clone(),
+            Origin::Adapter,
+        );
+        // OR every matched bucket's provenance taint into the response Event so rollup
+        // data can NEVER be laundered through a statistics query.
+        if let Some(provenance) = extra_taint {
+            resp_ev.provenance = resp_ev.provenance.merge_parent(&provenance);
+        }
+        let _ = ctx.emit(resp_ev);
+
+        if let Some(ack) = delivery.ack {
+            ack.ack();
+        }
     }
 }
 
@@ -780,6 +972,11 @@ impl RecorderHandle {
 
     pub fn recorded_count(&self) -> Result<usize, CoreError> {
         self.recorder.recorded_count()
+    }
+
+    /// Returns how many metric samples were dropped by the rollup series caps.
+    pub fn series_dropped(&self) -> u64 {
+        self.recorder.series_dropped()
     }
 
     pub fn purge_at(&self, now: DateTime<Utc>) -> Result<usize, CoreError> {

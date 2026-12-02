@@ -2781,6 +2781,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-adapter-energy"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
+ "totem-adapter-sdk",
+ "totem-core",
+ "tracing",
+]
+
+[[package]]
 name = "totem-adapter-federation"
 version = "0.1.0"
 dependencies = [
@@ -3090,6 +3104,30 @@ dependencies = [
  "totem-server",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "totem-media-proxy"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "parking_lot",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "totem-adapter-sdk",
+ "totem-core",
+ "tower",
+ "tracing",
+ "url",
  "uuid",
 ]
 
