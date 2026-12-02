@@ -147,9 +147,9 @@ mod qr {
                 *cell = true;
             }
         }
-        for index in 0..size {
-            map[6][index] = true;
-            map[index][6] = true;
+        map[6].fill(true);
+        for row in &mut map {
+            row[6] = true;
         }
         let centers = align_centers(version);
         let last = centers.last().copied().unwrap_or(0);
@@ -388,8 +388,7 @@ mod qr {
         }
 
         let mut modules = Vec::with_capacity(size);
-        for row in 0..size {
-            let line = &chars[top + row];
+        for line in &chars[top..top + size] {
             modules.push(
                 (0..size)
                     .map(|col| line[left + col * module_width] == '#')
@@ -965,13 +964,11 @@ fn ascii_qr_has_finder_timing_and_dark_module_patterns() {
         }
     }
 
-    for index in 8..size - 8 {
-        assert_eq!(modules[6][index], index % 2 == 0, "row timing at {index}");
-        assert_eq!(
-            modules[index][6],
-            index % 2 == 0,
-            "column timing at {index}"
-        );
+    for (index, &dark) in modules[6].iter().enumerate().take(size - 8).skip(8) {
+        assert_eq!(dark, index % 2 == 0, "row timing at {index}");
+    }
+    for (index, row) in modules.iter().enumerate().take(size - 8).skip(8) {
+        assert_eq!(row[6], index % 2 == 0, "column timing at {index}");
     }
 
     assert!(modules[size - 8][8], "dark module missing");

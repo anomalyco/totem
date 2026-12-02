@@ -74,10 +74,52 @@ const WEATHER_PRINCIPAL: &str = "/adapters/weather";
 // Compilation of the real guest Adapter
 // ---------------------------------------------------------------------------
 
+/// Returns true when the active `rustc` has the `wasm32-wasip2` target stdlib installed.
+fn wasm32_wasip2_available() -> bool {
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let Ok(output) = Command::new(&rustc)
+        .args(["--print", "target-libdir", "--target", "wasm32-wasip2"])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let Ok(libdir) = std::str::from_utf8(&output.stdout) else {
+        return false;
+    };
+    let libdir = FsPath::new(libdir.trim());
+    let Ok(entries) = std::fs::read_dir(libdir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry.file_name().to_str().is_some_and(|name| {
+            name.starts_with("libcore-") && name.ends_with(".rlib") && entry.path().is_file()
+        })
+    })
+}
+
 /// Returns the compiled weather Adapter Component, building it at most once per process.
-fn weather_component_wasm() -> &'static [u8] {
-    static WASM: OnceLock<Vec<u8>> = OnceLock::new();
-    WASM.get_or_init(build_weather_component).as_slice()
+///
+/// Returns `None` when the `wasm32-wasip2` rustup target is not installed so callers can skip
+/// cleanly, unless `TOTEM_REQUIRE_WASM_E2E=1` is set in the environment (in which case it panics
+/// with installation instructions).
+fn weather_component_wasm() -> Option<&'static [u8]> {
+    static WASM: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    WASM.get_or_init(|| {
+        if !wasm32_wasip2_available() {
+            if std::env::var("TOTEM_REQUIRE_WASM_E2E").ok().as_deref() == Some("1") {
+                panic!(
+                    "TOTEM_REQUIRE_WASM_E2E=1 is set, but the `wasm32-wasip2` target is not \
+                     installed; run `rustup target add wasm32-wasip2`"
+                );
+            }
+            return None;
+        }
+        Some(build_weather_component())
+    })
+    .as_deref()
 }
 
 /// Builds `examples/wasm-weather-adapter` for `wasm32-wasip2` into an isolated target dir.
@@ -430,7 +472,13 @@ fn assert_no_secret_bytes_in_logs(instance: &WasmInstance) {
 
 #[tokio::test]
 async fn real_compiled_wasm_weather_component_passes_registry_and_runs_live_e2e() {
-    let wasm = weather_component_wasm();
+    let Some(wasm) = weather_component_wasm() else {
+        eprintln!(
+            "skipping real_compiled_wasm_weather_component_passes_registry_and_runs_live_e2e: \
+             `wasm32-wasip2` target is not installed (run `rustup target add wasm32-wasip2`)"
+        );
+        return;
+    };
 
     // --- Registry verification of the real compiled artefact -----------------
     let (keypair, keyring, revocations) = signing_authority();
@@ -708,7 +756,13 @@ async fn real_compiled_wasm_weather_component_passes_registry_and_runs_live_e2e(
 
 #[tokio::test]
 async fn real_component_rejects_tampering_exfiltration_triangle_and_ssrf_reconfiguration() {
-    let wasm = weather_component_wasm();
+    let Some(wasm) = weather_component_wasm() else {
+        eprintln!(
+            "skipping real_component_rejects_tampering_exfiltration_triangle_and_ssrf_reconfiguration: \
+             `wasm32-wasip2` target is not installed (run `rustup target add wasm32-wasip2`)"
+        );
+        return;
+    };
     let (keypair, keyring, revocations) = signing_authority();
 
     // --- 1. A single flipped bit in the real Component fails the digest gate --
