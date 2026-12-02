@@ -159,7 +159,7 @@ impl SimulatedHouseAdapter {
 
     /// Publishes the current simulation state without advancing it.
     fn publish_snapshot(&self, ctx: &AdapterContext) {
-        let emissions = self.house.lock().snapshot();
+        let emissions = self.house.lock().initial_snapshot();
         for emission in emissions {
             let event = Event::fact(
                 emission.thing_id,
@@ -235,7 +235,7 @@ impl Adapter for SimulatedHouseAdapter {
                     }
                 }
                 _ = interval.tick() => {
-                    let emissions = self.house.lock().tick();
+                    let emissions = self.house.lock().tick_changed();
                     for emission in emissions {
                         let event = Event::fact(
                             emission.thing_id,

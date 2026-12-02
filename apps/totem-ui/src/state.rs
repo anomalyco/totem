@@ -2148,6 +2148,7 @@ fn apply_incoming_event(state: &mut State, event: Event) -> Vec<Effect> {
     }
 
     let mut effects = Vec::new();
+    let mut skip_timeline_dup = false;
     if is_management_traffic(&event.path, &event.schema) {
         // Adapter management traffic never becomes thing state and never raises the banner.
         effects = apply_management_response(state, &event);
@@ -2161,10 +2162,13 @@ fn apply_incoming_event(state: &mut State, event: Event) -> Vec<Effect> {
             && !event.schema.starts_with("grant.")
             && event.schema != "request.rejected@1"
         {
-            state.values.insert(
+            let prev = state.values.insert(
                 (event.path.clone(), event.schema.clone()),
                 event.payload.clone(),
             );
+            if prev.as_ref() == Some(&event.payload) {
+                skip_timeline_dup = true;
+            }
         }
 
         if event.schema == "grant.ask@1"
@@ -2214,10 +2218,26 @@ fn apply_incoming_event(state: &mut State, event: Event) -> Vec<Effect> {
         }
     }
 
-    if state.events.len() >= MAX_EVENTS {
-        state.events.pop_front();
+    if !skip_timeline_dup {
+        if state.events.len() >= MAX_EVENTS {
+            state.events.pop_front();
+        }
+        // Maintain chronological oldest->newest order even when retained replays arrive in bursts.
+        if state
+            .events
+            .back()
+            .is_some_and(|last| last.timestamp > event.timestamp)
+        {
+            let pos = state
+                .events
+                .iter()
+                .position(|existing| existing.timestamp > event.timestamp)
+                .unwrap_or(state.events.len());
+            state.events.insert(pos, event);
+        } else {
+            state.events.push_back(event);
+        }
     }
-    state.events.push_back(event);
     effects
 }
 
@@ -3161,7 +3181,7 @@ pub fn human_event_headline(ev: &Event) -> String {
         }
         "brightness@1" => {
             if let Some(level) = ev.payload.get("level").and_then(Value::as_f64) {
-                let pct = (level.clamp(0.0, 1.0) * 100.0).round() as u32;
+                let pct = (normalize_brightness_unit(level) * 100.0).round() as u32;
                 format!("Dimmed to {pct}%")
             } else if ev.payload.get("confirmed").and_then(Value::as_bool) == Some(true) {
                 "Confirmed".to_owned()
@@ -3314,7 +3334,28 @@ pub fn is_controllable_thing(thing: &ThingRecord) -> bool {
 /// phone/kiosk telemetry, etc.), and any non-controllable `Unassigned` noise so Home and the
 /// ROOMS sidebar stay focused on real household rooms & devices (all paths remain visible under
 /// System -> Paths & Schemas).
+/// Normalizes brightness `level` values from either `0.0..=1.0` fractional scale
+/// or `0..=100` integer percent scale into `[0.0, 1.0]`.
+pub fn normalize_brightness_unit(raw: f64) -> f64 {
+    if !raw.is_finite() {
+        return 0.0;
+    }
+    if raw > 1.0 {
+        (raw / 100.0).clamp(0.0, 1.0)
+    } else {
+        raw.clamp(0.0, 1.0)
+    }
+}
+
 pub fn is_home_thing(thing: &ThingRecord) -> bool {
+    if !thing.schemas_emitted.is_empty()
+        && thing
+            .schemas_emitted
+            .iter()
+            .all(|s| s == "adapter.health@1")
+    {
+        return false;
+    }
     let lower = thing.primary_path.to_ascii_lowercase();
     const INFRA_PREFIXES: &[&str] = &[
         "/adapters/",

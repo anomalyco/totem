@@ -410,8 +410,13 @@ pub(super) fn human_state_subtitle(s: &State, thing: &ThingRecord) -> Option<Str
             .and_then(Value::as_f64);
         return match (on, lvl) {
             (false, _) => Some("Off".to_owned()),
-            (true, Some(l)) if (l * 100.0).round() as u32 == 0 => Some("Off".to_owned()),
-            (true, Some(l)) => Some(format!("On · {:.0}%", (l.clamp(0.0, 1.0) * 100.0).round())),
+            (true, Some(l)) if (crate::state::normalize_brightness_unit(l) * 100.0).round() as u32 == 0 => {
+                Some("Off".to_owned())
+            }
+            (true, Some(l)) => Some(format!(
+                "On · {:.0}%",
+                (crate::state::normalize_brightness_unit(l) * 100.0).round()
+            )),
             (true, None) => Some("On".to_owned()),
         };
     }
@@ -494,6 +499,7 @@ fn project_consumer_control(
             .latest_value(path, "brightness@1")
             .and_then(|v| v.get("level"))
             .and_then(Value::as_f64)
+            .map(crate::state::normalize_brightness_unit)
             .unwrap_or(0.0) as f32;
         let effective = if on { raw_level } else { 0.0 };
         return dimmer_pill(k, dark, path, name, effective, slot_w);

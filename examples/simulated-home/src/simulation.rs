@@ -141,6 +141,7 @@ pub struct SimulatedHouse {
     health: Option<(Path, ThingId)>,
     tick_count: u64,
     rng: XorShift64,
+    last_emitted: std::collections::HashMap<(ThingId, SchemaName), Value>,
 }
 
 impl SimulatedHouse {
@@ -164,6 +165,7 @@ impl SimulatedHouse {
             health: None,
             tick_count: 0,
             rng: XorShift64::new(seed),
+            last_emitted: std::collections::HashMap::new(),
         }
     }
 
@@ -265,6 +267,33 @@ impl SimulatedHouse {
         self.snapshot()
     }
 
+    /// Advances the simulation by one tick and returns only state Facts whose payload
+    /// actually changed since the last published value (prevents 1-second heartbeat spam).
+    pub fn tick_changed(&mut self) -> Vec<Emission> {
+        let all = self.tick();
+        let mut changed = Vec::new();
+        for emission in all {
+            let key = (emission.thing_id, emission.schema.clone());
+            if self.last_emitted.get(&key) != Some(&emission.payload) {
+                self.last_emitted.insert(key, emission.payload.clone());
+                changed.push(emission);
+            }
+        }
+        changed
+    }
+
+    /// Records the initial snapshot into `last_emitted` and returns every initial state Fact.
+    pub fn initial_snapshot(&mut self) -> Vec<Emission> {
+        let all = self.snapshot();
+        for emission in &all {
+            self.last_emitted.insert(
+                (emission.thing_id, emission.schema.clone()),
+                emission.payload.clone(),
+            );
+        }
+        all
+    }
+
     /// Validates and applies a request, mutating the simulated device.
     ///
     /// Returns the state schema and payload describing the new device state; the
@@ -296,6 +325,10 @@ impl SimulatedHouse {
                 device.path
             ))
         })?;
+        if let Some(thing_id) = device.thing_id {
+            self.last_emitted
+                .insert((thing_id, state_schema.clone()), payload.clone());
+        }
         Ok(Applied {
             schema: state_schema,
             payload,

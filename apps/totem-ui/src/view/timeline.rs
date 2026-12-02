@@ -8,7 +8,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant
 use rune_theme_opencode::icons;
 
 use crate::protocol::{
-    Event, EventKind, format_wrapped_json, human_time_12h, short_id,
+    Event, EventKind, format_wrapped_json, human_time_12h, human_time_12h_secs, short_id,
 };
 use crate::state::{
     EventFilter, Msg, State, dispatch, human_actor_name, human_event_context, human_event_headline,
@@ -350,7 +350,7 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
     let room = human_room_name(&parent_prefix(&ev.path));
     let headline = human_event_headline(ev);
     let actor = human_actor_name(&ev.emitter);
-    let time = human_time_12h(&ev.timestamp);
+    let time = human_time_12h_secs(&ev.timestamp);
 
     let hdr = row()
         .key("why-hdr")

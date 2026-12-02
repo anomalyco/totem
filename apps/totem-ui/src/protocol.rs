@@ -472,15 +472,67 @@ pub fn short_timestamp(ts: &str) -> String {
     ts.chars().take(16).collect()
 }
 
-/// Formats an RFC 3339 timestamp into calm 12-hour human time (e.g. `"6:45 PM"`).
-pub fn human_time_12h(ts: &str) -> String {
+/// Cached local UTC offset in minutes (positive east of UTC, negative west of UTC).
+/// Uses UTC (`0`) in unit tests so snapshot assertions remain deterministic across machines.
+fn local_utc_offset_minutes() -> i32 {
+    #[cfg(test)]
+    {
+        0
+    }
+    #[cfg(all(not(test), target_arch = "wasm32"))]
+    {
+        -(js_sys::Date::new_0().get_timezone_offset() as i32)
+    }
+    #[cfg(all(not(test), not(target_arch = "wasm32")))]
+    {
+        static OFFSET: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+        *OFFSET.get_or_init(|| {
+            let out = std::process::Command::new("date").arg("+%z").output().ok();
+            let raw = out
+                .as_ref()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .unwrap_or_default();
+            parse_tz_offset_hhmm(&raw).unwrap_or(0)
+        })
+    }
+}
+
+#[cfg(all(not(test), not(target_arch = "wasm32")))]
+fn parse_tz_offset_hhmm(raw: &str) -> Option<i32> {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 5 {
+        return None;
+    }
+    let sign = match bytes[0] {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let hours: i32 = raw.get(1..3)?.parse().ok()?;
+    let mins: i32 = raw.get(3..5)?.parse().ok()?;
+    Some(sign * (hours * 60 + mins))
+}
+
+fn parse_local_hms(ts: &str) -> Option<(u32, u32, u32)> {
     let hms = short_timestamp(ts);
     let mut parts = hms.split(':');
-    let (Some(h_str), Some(m_str)) = (parts.next(), parts.next()) else {
-        return hms;
-    };
-    let (Ok(hour24), Ok(min)) = (h_str.parse::<u32>(), m_str.parse::<u32>()) else {
-        return hms;
+    let hour24: i32 = parts.next()?.parse().ok()?;
+    let min: i32 = parts.next()?.parse().ok()?;
+    let sec: u32 = parts
+        .next()
+        .and_then(|s| s.get(..2).unwrap_or(s).parse().ok())
+        .unwrap_or(0);
+    let is_utc = ts.ends_with('Z') || ts.ends_with('z') || ts.ends_with("+00:00");
+    let offset = if is_utc { local_utc_offset_minutes() } else { 0 };
+    let total_mins = (hour24 * 60 + min + offset).rem_euclid(24 * 60);
+    Some(((total_mins / 60) as u32, (total_mins % 60) as u32, sec))
+}
+
+/// Formats an RFC 3339 timestamp into calm 12-hour local human time (e.g. `"8:36 AM"`).
+pub fn human_time_12h(ts: &str) -> String {
+    let Some((hour24, min, _)) = parse_local_hms(ts) else {
+        return short_timestamp(ts);
     };
     let suffix = if hour24 >= 12 { "PM" } else { "AM" };
     let hour12 = match hour24 % 12 {
@@ -488,6 +540,19 @@ pub fn human_time_12h(ts: &str) -> String {
         h => h,
     };
     format!("{hour12}:{min:02} {suffix}")
+}
+
+/// Formats an RFC 3339 timestamp into 12-hour local human time with seconds (e.g. `"8:36:14 AM"`).
+pub fn human_time_12h_secs(ts: &str) -> String {
+    let Some((hour24, min, sec)) = parse_local_hms(ts) else {
+        return short_timestamp(ts);
+    };
+    let suffix = if hour24 >= 12 { "PM" } else { "AM" };
+    let hour12 = match hour24 % 12 {
+        0 => 12,
+        h => h,
+    };
+    format!("{hour12}:{min:02}:{sec:02} {suffix}")
 }
 
 /// Capitalizes the first ASCII letter of a state word (`"heat"` -> `"Heat"`, `"closed"` -> `"Closed"`).
