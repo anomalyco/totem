@@ -18,8 +18,8 @@ use crate::state::{
 };
 use crate::view::controls::pill_action_button_compact;
 use crate::view::{
-    GUTTER, error_banner, signal_ok, status_dot, ty_device_title, ty_mono_strong, ty_overline,
-    ty_section_title, workspace_header,
+    GUTTER, error_banner, ty_device_title, ty_mono_strong, ty_overline, ty_section_title,
+    workspace_header,
 };
 
 /// Household light groups always offered for the `Light` action, ahead of discovered Things.
@@ -159,11 +159,6 @@ fn status_strip(s: &State, k: &Kit) -> El {
         .py(7.0)
         .center_y()
         .gap(8.0)
-        .child(status_dot(if live {
-            signal_ok(k)
-        } else {
-            k.c.icon_faint
-        }))
         .child(
             text(if live {
                 "Live from hub"
@@ -181,11 +176,10 @@ fn status_strip(s: &State, k: &Kit) -> El {
                 .gap(8.0)
                 .min_w(0.0)
                 .child(
-                    el().key("routines-status-dot")
-                        .size(3.0, 3.0)
-                        .radius(1.5)
-                        .fill(k.c.border_strong)
-                        .a11y_hidden(),
+                    text("·")
+                        .key("routines-status-sep")
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted),
                 )
                 .child(
                     text(status)

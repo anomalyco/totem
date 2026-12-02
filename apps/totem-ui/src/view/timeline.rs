@@ -15,7 +15,7 @@ use crate::state::{
     human_room_name, human_thing_name, parent_prefix,
 };
 use crate::view::{
-    GUTTER, HEADER_HEIGHT, INSPECTOR_WIDTH, error_banner, signal_danger, signal_ok, signal_warn,
+    GUTTER, HEADER_HEIGHT, INSPECTOR_WIDTH, error_banner, signal_danger, signal_warn,
     ty_device_title, ty_mono, ty_mono_sm, ty_overline, ty_section_title, workspace_header,
 };
 
@@ -120,18 +120,34 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                 ),
         );
     } else {
-        rail_list = rail_list.child(
-            row()
-                .key("timeline-day-hdr")
-                .w_full()
-                .pb(14.0)
-                .pl(94.0)
-                .child(
-                    text("TODAY")
-                        .font(ty_overline())
-                        .color(k.c.text_muted),
-                ),
-        );
+        let pending_new = s.pending_timeline_count();
+        let day_hdr = row()
+            .key("timeline-day-hdr")
+            .w_full()
+            .h(26.0)
+            .pb(6.0)
+            .pl(94.0)
+            .center_y()
+            .justify_between()
+            .child(
+                text("TODAY")
+                    .font(ty_overline())
+                    .color(k.c.text_muted),
+            )
+            .children((pending_new > 0).then(|| {
+                let label = if pending_new == 1 {
+                    "+1 new · Show latest".to_owned()
+                } else {
+                    format!("+{pending_new} new · Show latest")
+                };
+                Button::new(label)
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::ResumeTimeline, tx))
+                    .build(k)
+                    .key("timeline-resume-btn")
+            }));
+        rail_list = rail_list.child(day_hdr);
 
         let total = filtered.len();
         for (idx, ev) in filtered.iter().enumerate() {
@@ -189,9 +205,9 @@ fn node_color(k: &Kit, dark: bool, ev: &Event) -> Color {
     } else if ev.schema == "grant.ask@1" || ev.provenance.tainted_by_external {
         signal_warn(k, dark)
     } else if matches!(ev.provenance.origin, crate::protocol::Origin::Human) {
-        k.c.bg_accent
+        k.c.text_base
     } else {
-        signal_ok(k)
+        k.c.border_strong
     }
 }
 
@@ -210,37 +226,35 @@ fn timeline_node_row(
     let action = human_event_headline(ev);
     let context = human_event_context(ev);
 
-    // Continuous vertical spine aligned optically with row title center (19.5 pt from row top).
+    // Continuous hairline spine with subtle horizontal tick (no generic colored dots).
     let spine = col()
         .w(24.0)
         .h_full()
         .center_y()
         .child(
-            el().w(1.5)
-                .h(14.0)
+            el().w(1.0)
+                .h(16.0)
                 .fill(if is_first {
                     Color::TRANSPARENT
                 } else {
-                    k.c.border_strong
+                    k.c.border_muted
                 })
                 .a11y_hidden(),
         )
         .child(
-            el().size(11.0, 11.0)
-                .radius(5.5)
-                .center()
-                .fill(k.c.bg_base)
-                .child(el().size(7.0, 7.0).radius(3.5).fill(dot_col))
+            el().size(6.0, 2.0)
+                .radius(1.0)
+                .fill(if selected { k.c.text_base } else { dot_col })
                 .a11y_hidden(),
         )
         .child(
-            el().w(1.5)
+            el().w(1.0)
                 .grow(1.0)
                 .min_h(26.0)
                 .fill(if is_last {
                     Color::TRANSPARENT
                 } else {
-                    k.c.border_strong
+                    k.c.border_muted
                 })
                 .a11y_hidden(),
         );
@@ -494,28 +508,39 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
             })
             .child(
                 col()
-                    .w(14.0)
+                    .w(18.0)
                     .h_full()
                     .center_y()
                     .child(
-                        el().w(1.5)
-                            .h(12.0)
+                        el().w(1.0)
+                            .h(8.0)
                             .fill(if is_first {
                                 Color::TRANSPARENT
                             } else {
-                                k.c.border_strong
+                                k.c.border_muted
                             })
                             .a11y_hidden(),
                     )
-                    .child(el().size(8.0, 8.0).radius(4.0).fill(dot).a11y_hidden())
                     .child(
-                        el().w(1.5)
+                        text(format!("{}", idx + 1))
+                            .font(ty_mono_sm())
+                            .color(if is_current {
+                                k.c.text_base
+                            } else if dot == signal_danger(k) || dot == signal_warn(k, dark) {
+                                dot
+                            } else {
+                                k.c.text_muted
+                            })
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        el().w(1.0)
                             .grow(1.0)
-                            .min_h(26.0)
+                            .min_h(16.0)
                             .fill(if is_last {
                                 Color::TRANSPARENT
                             } else {
-                                k.c.border_strong
+                                k.c.border_muted
                             })
                             .a11y_hidden(),
                     ),

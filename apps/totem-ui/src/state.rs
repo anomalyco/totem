@@ -667,6 +667,8 @@ pub enum Msg {
     ToggleColorScheme,
     SetEventFilter(EventFilter),
     SelectEvent(Option<String>),
+    /// Unfreezes the Timeline list after inspecting an event so newly arrived events appear.
+    ResumeTimeline,
     ToggleInspectorRawJson,
     ToggleRequestTrace(String),
     InspectEventById(String),
@@ -774,6 +776,9 @@ pub struct State {
     pub event_search: TextEdit,
     pub event_filter: EventFilter,
     pub selected_event_id: Option<String>,
+    /// When an event is selected in Timeline, freezes the visible top of the list at this
+    /// event ID so incoming updates never shift rows under the cursor.
+    pub timeline_frozen_head_id: Option<String>,
     pub inspector_raw_json_open: bool,
     pub expanded_request_traces: BTreeSet<String>,
     /// Transient cover slider drag values so live mode shows smooth thumb feedback before confirmation.
@@ -861,6 +866,7 @@ impl State {
             event_search: TextEdit::new(""),
             event_filter: EventFilter::All,
             selected_event_id: None,
+            timeline_frozen_head_id: None,
             inspector_raw_json_open: false,
             expanded_request_traces: BTreeSet::new(),
             cover_drag: BTreeMap::new(),
@@ -999,7 +1005,38 @@ impl State {
     ///
     /// Filters out internal clock ticks and noisy raw `state@1` chatter when a Thing already has
     /// normalized domain schemas so Timeline stays human-readable.
+    /// Returns events matching current Timeline filters, newest first.
+    /// When `timeline_frozen_head_id` is set (an item is being inspected), freezes the
+    /// visible head at that event so newly arriving updates never shift the list.
     pub fn filtered_events(&self) -> Vec<&Event> {
+        let cutoff = self.timeline_frozen_cutoff_index();
+        self.filter_events_slice(0..cutoff)
+    }
+
+    /// Count of newly arrived filtered events waiting above the frozen Timeline head.
+    pub fn pending_timeline_count(&self) -> usize {
+        let Some(_) = &self.timeline_frozen_head_id else {
+            return 0;
+        };
+        let cutoff = self.timeline_frozen_cutoff_index();
+        if cutoff >= self.events.len() {
+            return 0;
+        }
+        self.filter_events_slice(cutoff..self.events.len()).len()
+    }
+
+    fn timeline_frozen_cutoff_index(&self) -> usize {
+        let Some(anchor_id) = self.timeline_frozen_head_id.as_deref() else {
+            return self.events.len();
+        };
+        self.events
+            .iter()
+            .rposition(|ev| ev.id == anchor_id)
+            .map(|idx| idx + 1)
+            .unwrap_or(self.events.len())
+    }
+
+    fn filter_events_slice(&self, range: std::ops::Range<usize>) -> Vec<&Event> {
         let query = self.event_search.text.trim().to_ascii_lowercase();
         let normalized_paths: HashSet<&str> = self
             .events
@@ -1023,7 +1060,7 @@ impl State {
             .collect();
 
         self.events
-            .iter()
+            .range(range)
             .rev()
             .filter(|ev| {
                 if is_management_traffic(&ev.path, &ev.schema) {
@@ -1155,7 +1192,22 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::SelectEvent(id) => {
+            if id.is_some() {
+                if state.timeline_frozen_head_id.is_none() {
+                    state.timeline_frozen_head_id = state.events.back().map(|e| e.id.clone());
+                }
+            } else {
+                state.timeline_frozen_head_id = None;
+            }
             state.selected_event_id = id;
+            Vec::new()
+        }
+        Msg::ResumeTimeline => {
+            state.timeline_frozen_head_id = if state.selected_event_id.is_some() {
+                state.events.back().map(|e| e.id.clone())
+            } else {
+                None
+            };
             Vec::new()
         }
         Msg::ToggleInspectorRawJson => {
@@ -1174,6 +1226,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.selected_room = None;
             state.event_search.clear();
             state.selected_event_id = Some(id);
+            state.timeline_frozen_head_id = state.events.back().map(|e| e.id.clone());
             Vec::new()
         }
         Msg::DismissError => {

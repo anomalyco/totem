@@ -12,8 +12,8 @@ use crate::state::{
 };
 use crate::view::controls::{pill_action_button, pill_action_button_compact};
 use crate::view::{
-    GUTTER, error_banner, signal_danger, signal_ok, signal_warn, status_dot, ty_device_title,
-    ty_mono, ty_mono_sm, ty_mono_strong, ty_overline, ty_section_title, workspace_header,
+    GUTTER, error_banner, signal_danger, signal_ok, signal_warn, ty_device_title, ty_mono,
+    ty_mono_sm, ty_mono_strong, ty_overline, ty_section_title, workspace_header,
 };
 
 /// A bulb: used for a bridge that owns lights (Philips Hue).
@@ -207,15 +207,9 @@ fn discovered_card(bridge: &DiscoveredBridge, k: &Kit, dark: bool) -> El {
             .gap(10.0)
             .shrink()
             .child(
-                row()
-                    .center_y()
-                    .gap(6.0)
-                    .child(status_dot(signal_ok(k)))
-                    .child(
-                        text(if mirroring { "Mirroring" } else { "Connected" })
-                            .font(k.ty.text_xsmall_medium)
-                            .color(k.c.text_base),
-                    ),
+                text(if mirroring { "Mirroring" } else { "Connected" })
+                    .font(k.ty.text_xsmall_medium)
+                    .color(k.c.text_muted),
             )
             .child(
                 Button::new("Edit")
@@ -615,16 +609,14 @@ fn adapters_table(s: &State, k: &Kit, dark: bool) -> El {
                         .align(Align::End),
                 )
                 .child(
-                    row()
+                    text(ad.health.label())
                         .w(88.0)
-                        .center_y()
-                        .gap(6.0)
-                        .child(status_dot(dot))
-                        .child(
-                            text(ad.health.label())
-                                .font(k.ty.text_xsmall_medium)
-                                .color(k.c.text_base),
-                        ),
+                        .font(k.ty.text_xsmall_medium)
+                        .color(if ad.health == AdapterHealthKind::Running {
+                            k.c.text_base
+                        } else {
+                            dot
+                        }),
                 ),
         );
         if idx + 1 < s.adapters.len() {

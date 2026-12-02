@@ -16,8 +16,8 @@ use crate::state::{
 };
 use crate::view::controls::pill_action_button;
 use crate::view::{
-    GUTTER, error_banner, signal_danger, signal_ok, signal_warn, status_dot, ty_device_title,
-    ty_mono, ty_mono_sm, ty_overline, workspace_header,
+    GUTTER, error_banner, signal_danger, signal_ok, signal_warn, ty_device_title, ty_mono,
+    ty_mono_sm, ty_overline, workspace_header,
 };
 
 pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
@@ -135,9 +135,13 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
                 .child(
                     row()
                         .center_y()
-                        .gap(9.0)
+                        .gap(8.0)
                         .shrink()
-                        .child(status_dot(dot_color))
+                        .child(
+                            icon(&icons::SHIELD, 14.0)
+                                .color(dot_color)
+                                .a11y_hidden(),
+                        )
                         .child(
                             text(&item.headline)
                                 .font(ty_device_title())
@@ -393,7 +397,6 @@ fn resolved_section(k: &Kit, resolved: &[ResolvedApproval]) -> El {
                 .px(18.0)
                 .center_y()
                 .gap(10.0)
-                .child(status_dot(dot))
                 .child(
                     text(if item.approved { "Allowed" } else { "Dismissed" })
                         .w(72.0)

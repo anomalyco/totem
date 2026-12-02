@@ -182,10 +182,10 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
         ));
     }
 
-    let (dot_color, status_sub) = match &s.connection {
-        ConnectionStatus::Connected { .. } => (signal_ok(k), "Connected"),
+    let (status_color, status_sub) = match &s.connection {
+        ConnectionStatus::Connected { .. } => (k.c.text_muted, "Connected"),
         ConnectionStatus::Connecting => (signal_warn(k, dark), "Connecting…"),
-        ConnectionStatus::Offline { preview: true, .. } => (signal_ok(k), "Preview"),
+        ConnectionStatus::Offline { preview: true, .. } => (k.c.text_muted, "Preview"),
         ConnectionStatus::Offline { preview: false, .. } => (signal_danger(k), "Offline"),
     };
 
@@ -218,26 +218,18 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
                         .min_w(0.0)
                         .gap(1.0)
                         .child(
-                            row()
-                                .key("conn-row")
-                                .center_y()
-                                .gap(7.0)
-                                .child(status_dot(dot_color))
-                                .child(
-                                    text(s.active_home_name())
-                                        .key("active-home-name")
-                                        .font(k.ty.text_xsmall_medium)
-                                        .color(k.c.text_base)
-                                        .truncate()
-                                        .shrink(),
-                                ),
+                            text(s.active_home_name())
+                                .key("active-home-name")
+                                .font(k.ty.text_xsmall_medium)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .shrink(),
                         )
                         .child(
                             text(status_sub)
                                 .key("conn-status-sub")
-                                .pl(13.0)
                                 .font(k.ty.small)
-                                .color(k.c.text_muted)
+                                .color(status_color)
                                 .truncate()
                                 .shrink(),
                         ),
@@ -541,19 +533,13 @@ fn nav_row(
     };
 
     let trailing = count.map(|n| {
-        row()
-            .center_y()
-            .gap(5.0)
-            .children(attention.then(|| status_dot(signal_warn(k, dark))))
-            .child(
-                text(n.to_string())
-                    .font(ty_mono_sm())
-                    .color(if attention {
-                        signal_warn(k, dark)
-                    } else {
-                        k.c.text_muted
-                    }),
-            )
+        text(n.to_string())
+            .font(ty_mono_sm())
+            .color(if attention {
+                signal_warn(k, dark)
+            } else {
+                k.c.text_muted
+            })
     });
 
     row()
@@ -712,11 +698,6 @@ pub(super) fn error_banner(s: &State, k: &Kit) -> Option<El> {
             )
             .child(el().w_full().h(1.0).fill(k.c.danger.border).a11y_hidden()),
     )
-}
-
-/// Crisp 6 pt circular status indicator dot.
-pub(super) fn status_dot(color: Color) -> El {
-    el().size(6.0, 6.0).radius(3.0).fill(color).a11y_hidden()
 }
 
 pub(super) fn signal_ok(k: &Kit) -> Color {

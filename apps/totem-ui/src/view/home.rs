@@ -4,7 +4,7 @@
 //! calm inline pending requests at the top, crisp tactile pill controls aligned onto
 //! one strict vertical spine, and zero developer clutter.
 
-use rune::{Color, El, ScrollSpec, col, el, row, text};
+use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Switch, TextInput};
 use rune_theme_opencode::icons;
 use serde_json::Value;
@@ -17,7 +17,7 @@ use crate::view::controls::{
     cover_position_pill, dimmer_pill, pill_action_button, thermostat_pill,
 };
 use crate::view::{
-    GUTTER, error_banner, signal_danger, signal_warn, status_dot, ty_device_title, ty_mono_strong,
+    GUTTER, error_banner, signal_danger, signal_warn, ty_device_title, ty_mono_strong,
     ty_section_title, workspace_header,
 };
 
@@ -225,7 +225,11 @@ fn inline_request_banner(
                     row()
                         .center_y()
                         .gap(8.0)
-                        .child(status_dot(dot_color))
+                        .child(
+                            icon(&icons::SHIELD, 14.0)
+                                .color(dot_color)
+                                .a11y_hidden(),
+                        )
                         .child(
                             text(&item.headline)
                                 .font(ty_device_title())
@@ -236,7 +240,7 @@ fn inline_request_banner(
                 )
                 .child(
                     text(&item.ask.reason)
-                        .pl(14.0)
+                        .pl(22.0)
                         .font(k.ty.text_xsmall)
                         .color(k.c.text_muted)
                         .truncate()
