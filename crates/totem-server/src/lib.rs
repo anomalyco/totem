@@ -39,6 +39,21 @@ use uuid::Uuid;
 /// Minimum length enforced for operator-supplied `TOTEM_ROOT_TOKEN` secrets (M8).
 pub const MIN_ROOT_TOKEN_LEN: usize = 32;
 
+/// Default and minimum subscriber queue capacity for SSE streams that replay
+/// retained state (`include_retained=true`), ensuring an initial burst of 100+
+/// retained Things never drops events on connect.
+pub const DEFAULT_SSE_SUBSCRIBER_CAPACITY: usize = 4_096;
+
+/// Default subscriber queue capacity for live-only SSE streams (`include_retained=false`).
+pub const DEFAULT_LIVE_SSE_CAPACITY: usize = 64;
+
+/// Maximum bounded subscriber queue capacity accepted for an SSE stream.
+pub const MAX_SSE_SUBSCRIBER_CAPACITY: usize = 4_096;
+
+/// Bounded per-connection channel size between the SSE forwarder task and the HTTP writer;
+/// the core `RouteQueue` already buffers up to `capacity` events.
+const SSE_WRITER_CHANNEL_CAPACITY: usize = 64;
+
 /// Origin of the provisioned root bearer credential.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RootTokenSource {
@@ -433,7 +448,22 @@ async fn handle_stream_events(
     let schema_str = query.schema.as_deref().unwrap_or("*");
     let schema = SchemaPattern::parse(schema_str).map_err(ApiError::from_core)?;
 
-    let capacity = query.capacity.unwrap_or(64).clamp(1, 4096);
+    // C5: SubscriberClass is fixed per principal in GrantTable, never taken from query string.
+    let include_retained = query.include_retained.unwrap_or(true);
+    let default_capacity = if include_retained {
+        DEFAULT_SSE_SUBSCRIBER_CAPACITY
+    } else {
+        DEFAULT_LIVE_SSE_CAPACITY
+    };
+    let requested_capacity = query
+        .capacity
+        .unwrap_or(default_capacity)
+        .clamp(1, MAX_SSE_SUBSCRIBER_CAPACITY);
+    let capacity = if include_retained {
+        requested_capacity.max(DEFAULT_SSE_SUBSCRIBER_CAPACITY)
+    } else {
+        requested_capacity
+    };
     let delivery = match query.delivery.as_deref().unwrap_or("latest") {
         "latest" => DeliveryClass::Latest { capacity },
         "reliable" => DeliveryClass::Reliable { capacity },
@@ -446,8 +476,6 @@ async fn handle_stream_events(
         }
     };
 
-    // C5: SubscriberClass is fixed per principal in GrantTable, never taken from query string.
-    let include_retained = query.include_retained.unwrap_or(true);
     let filter = RouteFilter::new(GrantTarget::PathGlob(glob), schema)
         .with_retained(include_retained);
 
@@ -458,7 +486,9 @@ async fn handle_stream_events(
     let initial_epoch = session.grant_epoch();
     let principal = session.principal().clone();
 
-    let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(capacity.max(16));
+    let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(
+        capacity.clamp(16, SSE_WRITER_CHANNEL_CAPACITY),
+    );
 
     // Send initial StreamControl::Connected frame.
     let connected = StreamControl::Connected {

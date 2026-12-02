@@ -1146,7 +1146,7 @@ async fn root_bearer_auth_and_slow_reliable_sse_never_breaks_http_emits_or_reque
         .unwrap();
     let mut slow_stream = TcpStream::connect(addr).await.unwrap();
     let sse_req = format!(
-        "GET /v1/events?path_glob=/zone/**&delivery=reliable&capacity=1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {slow_tok}\r\nAccept: text/event-stream\r\n\r\n"
+        "GET /v1/events?path_glob=/zone/**&delivery=reliable&capacity=1&include_retained=false HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {slow_tok}\r\nAccept: text/event-stream\r\n\r\n"
     );
     slow_stream.write_all(sse_req.as_bytes()).await.unwrap();
     slow_stream.flush().await.unwrap();
@@ -1222,5 +1222,154 @@ async fn root_bearer_auth_and_slow_reliable_sse_never_breaks_http_emits_or_reque
     assert_eq!(rr.outcome.payload["ok"], true);
 
     drop(slow_stream);
+    supervisor.shutdown_all();
+}
+
+#[tokio::test]
+async fn sse_retained_burst_over_200_events_never_lags_or_drops() {
+    let bus = EventBus::new("bus-sse-retained-burst");
+    let (supervisor, addr) = start_test_server(&bus).await;
+
+    let emitter = principal("/adapters/home-bridge");
+    let watcher = principal("/users/dashboard");
+    let state_s = schema("state@1");
+    let switch_s = schema("switch@1");
+    bus.schemas()
+        .register(Schema::new(state_s.clone(), json!({})).with_retained(true))
+        .unwrap();
+    bus.schemas()
+        .register(Schema::new(switch_s.clone(), json!({})).with_retained(true))
+        .unwrap();
+
+    bus.grants()
+        .add_grant(Grant::new(
+            emitter.clone(),
+            BusAction::Emit,
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Any,
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ))
+        .unwrap();
+    bus.grants()
+        .add_grant(Grant::new(
+            watcher.clone(),
+            BusAction::Receive,
+            GrantTarget::PathGlob(pg("/home/**")),
+            SchemaPattern::Any,
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ))
+        .unwrap();
+
+    // Seed 110 Things × 2 retained schemas = 220 retained events (well above the old 64 cap!).
+    let thing_count = 110usize;
+    let expected_retained = thing_count * 2;
+    for i in 0..thing_count {
+        let path = p(&format!("/home/room_{}/device_{i}", i % 10));
+        let tid = bus
+            .paths()
+            .register(path.clone(), vec![switch_s.clone(), state_s.clone()], vec![])
+            .unwrap();
+        bus.emit(Event::fact(
+            tid,
+            path.clone(),
+            switch_s.clone(),
+            json!({ "on": i % 2 == 0 }),
+            emitter.clone(),
+            Origin::Adapter,
+        ))
+        .unwrap();
+        bus.emit(Event::fact(
+            tid,
+            path,
+            state_s.clone(),
+            json!({ "index": i }),
+            emitter.clone(),
+            Origin::Adapter,
+        ))
+        .unwrap();
+    }
+
+    let bearer = bus
+        .grants()
+        .mint_stream_token(
+            &watcher,
+            GrantTarget::PathGlob(pg("/home/**")),
+            SchemaPattern::Any,
+            300,
+        )
+        .unwrap()
+        .encode_bearer()
+        .unwrap();
+
+    // Test both default SSE query (no capacity param) and an explicitly small capacity=32
+    // with include_retained=true (enforced minimum 4_096 so retained burst never drops!).
+    for query in [
+        "/v1/events?path_glob=/home/**",
+        "/v1/events?path_glob=/home/**&capacity=32&include_retained=true",
+    ] {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET {query} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {bearer}\r\nAccept: text/event-stream\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+
+        let mut received_frames = 0usize;
+        let mut saw_connected = false;
+        let mut saw_lagged = false;
+        let mut pending = String::new();
+        let mut headers_done = false;
+        let mut buf = vec![0u8; 8192];
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while received_frames < expected_retained {
+                let n = stream.read(&mut buf).await.unwrap();
+                assert!(n > 0, "SSE stream closed early after {received_frames} frames");
+                pending.push_str(&String::from_utf8_lossy(&buf[..n]));
+
+                if !headers_done {
+                    if let Some((_, rest)) = pending.split_once("\r\n\r\n") {
+                        pending = rest.to_string();
+                        headers_done = true;
+                    } else {
+                        continue;
+                    }
+                }
+
+                while let Some(pos) = pending.find('\n') {
+                    let line = pending[..pos].trim_end_matches('\r').to_string();
+                    pending.drain(..=pos);
+                    if let Some(data) = line.strip_prefix("data: ") {
+                        if let Ok(ctrl) = serde_json::from_str::<StreamControl>(data) {
+                            match ctrl {
+                                StreamControl::Connected { .. } => saw_connected = true,
+                                StreamControl::Lagged { .. } => saw_lagged = true,
+                                _ => {}
+                            }
+                        } else if serde_json::from_str::<EventFrame>(data).is_ok() {
+                            received_frames += 1;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timed out waiting for {expected_retained} retained SSE events on {query}; received {received_frames}"
+            )
+        });
+
+        assert!(saw_connected, "expected StreamControl::Connected on {query}");
+        assert!(
+            !saw_lagged,
+            "initial retained burst of {expected_retained} events MUST NOT emit StreamControl::Lagged on {query}"
+        );
+        assert_eq!(received_frames, expected_retained);
+        drop(stream);
+    }
+
     supervisor.shutdown_all();
 }

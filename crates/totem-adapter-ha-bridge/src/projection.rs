@@ -7,10 +7,10 @@ use serde_json::{json, Map, Value};
 use totem_core::{Path, SchemaName};
 
 use crate::error::BridgeError;
-use crate::protocol::{HaRegistryItem, HaStateObject};
+use crate::protocol::{HaDeviceItem, HaRegistryItem, HaStateObject};
 use crate::schemas::{
-    schema_brightness, schema_humidity, schema_lock, schema_motion, schema_state, schema_switch,
-    schema_temperature, schema_thermostat,
+    schema_brightness, schema_cover, schema_humidity, schema_lock, schema_motion, schema_state,
+    schema_switch, schema_temperature, schema_thermostat,
 };
 
 /// Wire attribute key used by Home Assistant for sensor/binary_sensor classification.
@@ -41,6 +41,15 @@ impl TemperatureUnit {
         match self {
             Self::Celsius => "°C",
             Self::Fahrenheit => "°F",
+            Self::Kelvin => "K",
+        }
+    }
+
+    /// Returns the clean short unit code (`"C"`, `"F"`, or `"K"`) for UI display.
+    pub fn as_short_code(self) -> &'static str {
+        match self {
+            Self::Celsius => "C",
+            Self::Fahrenheit => "F",
             Self::Kelvin => "K",
         }
     }
@@ -161,19 +170,83 @@ pub fn sanitize_path_segment(raw: &str) -> String {
     }
 }
 
-/// Builds the normalized Totem [`Path`] under `<prefix>/<area>/<object>`, e.g.
-/// `/ha/kitchen/light.ceiling` or `/ha/unassigned/sensor.outdoor_temp`.
-pub fn build_thing_path(
+/// Slugifies a human-friendly Home Assistant name (area name, `friendly_name`, registry
+/// `name`/`original_name`, or device `name_by_user`) into a clean snake_case Totem `Path` segment.
+///
+/// Strips apostrophes (`'` / `’`), lowercases ASCII alphanumerics, collapses all other
+/// punctuation/whitespace runs into a single `_`, and trims leading/trailing `_`.
+/// Returns `None` when no ASCII alphanumeric characters remain.
+pub fn slugify_friendly_name(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_was_sep = false;
+
+    for ch in raw.trim().chars() {
+        if matches!(ch, '\'' | '\u{2019}') {
+            continue;
+        }
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            out.push(lower);
+            last_was_sep = false;
+        } else if !last_was_sep && !out.is_empty() {
+            out.push('_');
+            last_was_sep = true;
+        }
+    }
+
+    let trimmed = out.trim_matches('_').to_string();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// Resolves the human-friendly leaf `Path` segment for a Home Assistant entity.
+///
+/// Priority order:
+/// 1. `state.attributes.friendly_name`
+/// 2. Entity registry `name`
+/// 3. Entity registry `original_name`
+/// 4. Device registry `name_by_user`
+/// 5. Sanitized raw `entity_id` fallback (e.g. `switch.coffee_maker`)
+pub fn resolve_leaf_segment(
+    state: &HaStateObject,
+    registry: Option<&HaRegistryItem>,
+    device: Option<&HaDeviceItem>,
+) -> String {
+    state
+        .attr_str("friendly_name")
+        .and_then(slugify_friendly_name)
+        .or_else(|| {
+            registry
+                .and_then(|r| r.name.as_deref())
+                .and_then(slugify_friendly_name)
+        })
+        .or_else(|| {
+            registry
+                .and_then(|r| r.original_name.as_deref())
+                .and_then(slugify_friendly_name)
+        })
+        .or_else(|| {
+            device
+                .and_then(|d| d.name_by_user.as_deref())
+                .and_then(slugify_friendly_name)
+        })
+        .unwrap_or_else(|| sanitize_path_segment(&state.ha_id))
+}
+
+/// Builds the normalized Totem [`Path`] under `<prefix>/<area>/<leaf>`, e.g.
+/// `/ha/kitchen/ceiling_light` or `/ha/unassigned/sensor.outdoor_temp`.
+pub fn build_thing_path_with_leaf(
     prefix: &Path,
     area_name_or_id: Option<&str>,
-    ha_id: &str,
+    leaf_segment: &str,
 ) -> Result<Path, BridgeError> {
     let area_seg = area_name_or_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(sanitize_path_segment)
+        .and_then(slugify_friendly_name)
         .unwrap_or_else(|| "unassigned".to_string());
-    let obj_seg = sanitize_path_segment(ha_id);
+    let obj_seg = sanitize_path_segment(leaf_segment);
 
     let full = if prefix.as_str() == "/" {
         format!("/{area_seg}/{obj_seg}")
@@ -181,6 +254,16 @@ pub fn build_thing_path(
         format!("{}/{area_seg}/{obj_seg}", prefix.as_str())
     };
     Path::new(full).map_err(BridgeError::from)
+}
+
+/// Builds the normalized Totem [`Path`] under `<prefix>/<area>/<object>`, e.g.
+/// `/ha/kitchen/light.ceiling` or `/ha/unassigned/sensor.outdoor_temp`.
+pub fn build_thing_path(
+    prefix: &Path,
+    area_name_or_id: Option<&str>,
+    ha_id: &str,
+) -> Result<Path, BridgeError> {
+    build_thing_path_with_leaf(prefix, area_name_or_id, ha_id)
 }
 
 /// Converts a temperature reading in `unit` (`°F`, `F`, `K`, `°C`, `C`) into Celsius.
@@ -213,17 +296,64 @@ pub fn detect_state_temperature_unit(state: &HaStateObject) -> Option<Temperatur
         .map(TemperatureUnit::from_ha_str)
 }
 
+/// Returns `true` when a Home Assistant `light.*` entity supports dimming/brightness.
+///
+/// Checks:
+/// 1. Presence of a finite numeric `brightness` attribute, OR
+/// 2. `supported_color_modes` containing any brightness-capable mode (`brightness`,
+///    `color_temp`, `hs`, `xy`, `rgb`, `rgbw`, `rgbww`, `white`), OR
+/// 3. When `supported_color_modes` is absent, a brightness-capable `color_mode`.
+///
+/// On/off-only lights (`supported_color_modes: ["onoff"]` or absent without `brightness`)
+/// return `false` so they advertise only `switch@1` and render as clean switches.
+pub fn light_supports_brightness(state: &HaStateObject) -> bool {
+    if state.attr_f64("brightness").is_some_and(f64::is_finite) {
+        return true;
+    }
+    if let Some(modes) = state
+        .attributes
+        .get("supported_color_modes")
+        .and_then(Value::as_array)
+    {
+        return modes
+            .iter()
+            .filter_map(Value::as_str)
+            .any(is_brightness_color_mode);
+    }
+    if let Some(mode) = state.attr_str("color_mode") {
+        return is_brightness_color_mode(mode);
+    }
+    false
+}
+
+fn is_brightness_color_mode(mode: &str) -> bool {
+    matches!(
+        mode.trim().to_ascii_lowercase().as_str(),
+        "brightness" | "color_temp" | "hs" | "xy" | "rgb" | "rgbw" | "rgbww" | "white"
+    )
+}
+
 /// Returns `(schemas_emitted, schemas_accepted)` advertised by a bridged Thing for `state`.
 ///
-/// Security invariant: bridged `lock` Things accept ONLY `lock@1` (`SafetyClass::Critical`)
-/// and NEVER `state@1` so callers cannot bypass critical Grant enforcement via generic schemas.
+/// Security invariant: bridged `lock` and `cover` Things accept ONLY their `SafetyClass::Critical`
+/// schema (`lock@1` / `cover@1`) and NEVER `state@1` so callers cannot bypass critical Grant
+/// enforcement via generic schemas.
 pub fn schemas_for_state(state: &HaStateObject) -> (Vec<SchemaName>, Vec<SchemaName>) {
     let domain = HaDomain::parse(state.domain().unwrap_or("unknown"));
     match domain {
-        HaDomain::Light => (
-            vec![schema_switch(), schema_brightness(), schema_state()],
-            vec![schema_switch(), schema_brightness(), schema_state()],
-        ),
+        HaDomain::Light => {
+            if light_supports_brightness(state) {
+                (
+                    vec![schema_switch(), schema_brightness(), schema_state()],
+                    vec![schema_switch(), schema_brightness(), schema_state()],
+                )
+            } else {
+                (
+                    vec![schema_switch(), schema_state()],
+                    vec![schema_switch(), schema_state()],
+                )
+            }
+        }
         HaDomain::Switch => (
             vec![schema_switch(), schema_state()],
             vec![schema_switch(), schema_state()],
@@ -255,7 +385,11 @@ pub fn schemas_for_state(state: &HaStateObject) -> (Vec<SchemaName>, Vec<SchemaN
             // Intentionally ONLY lock@1 (SafetyClass::Critical) for actuation.
             vec![schema_lock()],
         ),
-        HaDomain::Cover => (vec![schema_state()], vec![schema_state()]),
+        HaDomain::Cover => (
+            vec![schema_cover(), schema_state()],
+            // Intentionally ONLY cover@1 (SafetyClass::Critical) for actuation.
+            vec![schema_cover()],
+        ),
         HaDomain::MediaPlayer => (
             vec![schema_switch(), schema_state()],
             vec![schema_switch(), schema_state()],
@@ -293,18 +427,26 @@ pub fn project_ha_state_with_context(
                 schema: schema_switch(),
                 payload: json!({ "on": is_on }),
             });
-            if let Some(raw_brightness) = state.attr_f64("brightness") {
-                let level =
-                    ((raw_brightness / 255.0).clamp(0.0, 1.0) * 10_000.0).round() / 10_000.0;
-                facts.push(ProjectedFact {
-                    schema: schema_brightness(),
-                    payload: json!({ "level": level }),
-                });
-            } else if !is_on {
-                facts.push(ProjectedFact {
-                    schema: schema_brightness(),
-                    payload: json!({ "level": 0.0 }),
-                });
+            if light_supports_brightness(state) {
+                if let Some(raw_brightness) = state.attr_f64("brightness").filter(|v| v.is_finite())
+                {
+                    let level =
+                        ((raw_brightness / 255.0).clamp(0.0, 1.0) * 10_000.0).round() / 10_000.0;
+                    facts.push(ProjectedFact {
+                        schema: schema_brightness(),
+                        payload: json!({ "level": level }),
+                    });
+                } else if is_on {
+                    facts.push(ProjectedFact {
+                        schema: schema_brightness(),
+                        payload: json!({ "level": 1.0 }),
+                    });
+                } else {
+                    facts.push(ProjectedFact {
+                        schema: schema_brightness(),
+                        payload: json!({ "level": 0.0 }),
+                    });
+                }
             }
         }
         HaDomain::Switch => {
@@ -316,26 +458,29 @@ pub fn project_ha_state_with_context(
         }
         HaDomain::Sensor => {
             if let Ok(numeric) = state.state.trim().parse::<f64>() {
-                if is_temperature_sensor(state) {
-                    let unit = state
-                        .attr_str(WIRE_ATTR_UNIT)
-                        .unwrap_or_else(|| instance_temp_unit.as_ha_str());
-                    let celsius = normalize_temperature_celsius(numeric, Some(unit));
-                    facts.push(ProjectedFact {
-                        schema: schema_temperature(),
-                        payload: json!({
-                            "celsius": celsius,
-                            "raw_value": numeric,
-                            "unit": unit,
-                        }),
-                    });
-                } else if is_humidity_sensor(state) {
-                    facts.push(ProjectedFact {
-                        schema: schema_humidity(),
-                        payload: json!({
-                            "percent": numeric.clamp(0.0, 100.0),
-                        }),
-                    });
+                if numeric.is_finite() {
+                    if is_temperature_sensor(state) {
+                        let unit_str = state
+                            .attr_str(WIRE_ATTR_UNIT)
+                            .unwrap_or_else(|| instance_temp_unit.as_ha_str());
+                        let effective_unit = TemperatureUnit::from_ha_str(unit_str);
+                        let celsius = normalize_temperature_celsius(numeric, Some(unit_str));
+                        facts.push(ProjectedFact {
+                            schema: schema_temperature(),
+                            payload: json!({
+                                "celsius": celsius,
+                                "raw_value": numeric,
+                                "unit": effective_unit.as_short_code(),
+                            }),
+                        });
+                    } else if is_humidity_sensor(state) {
+                        facts.push(ProjectedFact {
+                            schema: schema_humidity(),
+                            payload: json!({
+                                "percent": numeric.clamp(0.0, 100.0),
+                            }),
+                        });
+                    }
                 }
             }
         }
@@ -353,25 +498,50 @@ pub fn project_ha_state_with_context(
                 .attr_str("temperature_unit")
                 .or_else(|| state.attr_str(WIRE_ATTR_UNIT))
                 .unwrap_or_else(|| instance_temp_unit.as_ha_str());
+            let effective_unit = TemperatureUnit::from_ha_str(unit_str);
+            let unit_code = effective_unit.as_short_code();
+            let state_lower = state.state.trim().to_ascii_lowercase();
+            let unavailable = matches!(state_lower.as_str(), "unavailable" | "unknown");
+            let min_temp = state.attr_f64("min_temp").filter(|v| v.is_finite());
+            let max_temp = state.attr_f64("max_temp").filter(|v| v.is_finite());
+
             let mut obj = Map::new();
             obj.insert("mode".to_string(), json!(state.state));
-            if let Some(target) = state.attr_f64("temperature") {
-                obj.insert(
-                    "target_celsius".to_string(),
-                    json!(normalize_temperature_celsius(target, Some(unit_str))),
-                );
-            }
-            if let Some(current) = state.attr_f64("current_temperature") {
-                let current_c = normalize_temperature_celsius(current, Some(unit_str));
-                obj.insert("current_celsius".to_string(), json!(current_c));
-                facts.push(ProjectedFact {
-                    schema: schema_temperature(),
-                    payload: json!({
-                        "celsius": current_c,
-                        "raw_value": current,
-                        "unit": unit_str,
-                    }),
-                });
+            obj.insert("unit".to_string(), json!(unit_code));
+
+            if !unavailable {
+                let mut target_present = false;
+                if let Some(target) = state.attr_f64("temperature").filter(|v| v.is_finite()) {
+                    let is_unset_zero = target == 0.0
+                        && (min_temp.is_some_and(|min| target < min)
+                            || max_temp.is_some_and(|max| target > max));
+                    if !is_unset_zero {
+                        target_present = true;
+                        obj.insert(
+                            "target_celsius".to_string(),
+                            json!(normalize_temperature_celsius(target, Some(unit_str))),
+                        );
+                    }
+                }
+                if let Some(current) =
+                    state.attr_f64("current_temperature").filter(|v| v.is_finite())
+                {
+                    let is_unset_zero_f = current == 0.0
+                        && effective_unit == TemperatureUnit::Fahrenheit
+                        && (state_lower == "off" || !target_present);
+                    if !is_unset_zero_f {
+                        let current_c = normalize_temperature_celsius(current, Some(unit_str));
+                        obj.insert("current_celsius".to_string(), json!(current_c));
+                        facts.push(ProjectedFact {
+                            schema: schema_temperature(),
+                            payload: json!({
+                                "celsius": current_c,
+                                "raw_value": current,
+                                "unit": unit_code,
+                            }),
+                        });
+                    }
+                }
             }
             if let Some(action) = state.attr_str("hvac_action") {
                 obj.insert("hvac_action".to_string(), json!(action));
@@ -391,6 +561,39 @@ pub fn project_ha_state_with_context(
                 }),
             });
         }
+        HaDomain::Cover => {
+            let cover_state = state.state.trim().to_ascii_lowercase();
+            let position = if let Some(raw_pos) =
+                state.attr_f64("current_position").filter(|v| v.is_finite())
+            {
+                Some(((raw_pos / 100.0).clamp(0.0, 1.0) * 10_000.0).round() / 10_000.0)
+            } else {
+                match cover_state.as_str() {
+                    "closed" => Some(0.0),
+                    "open" => Some(1.0),
+                    // Never fabricate a midpoint position on SafetyClass::Critical barriers
+                    // when HA omits `current_position` during transitional/unknown states.
+                    _ => None,
+                }
+            };
+            let tilt = state
+                .attr_f64("current_tilt_position")
+                .filter(|v| v.is_finite())
+                .map(|raw_tilt| ((raw_tilt / 100.0).clamp(0.0, 1.0) * 10_000.0).round() / 10_000.0);
+
+            let mut obj = Map::new();
+            obj.insert("state".to_string(), json!(cover_state));
+            if let Some(pos) = position {
+                obj.insert("position".to_string(), json!(pos));
+            }
+            if let Some(t) = tilt {
+                obj.insert("tilt".to_string(), json!(t));
+            }
+            facts.push(ProjectedFact {
+                schema: schema_cover(),
+                payload: Value::Object(obj),
+            });
+        }
         HaDomain::MediaPlayer => {
             let is_on = !matches!(
                 state.state.to_ascii_lowercase().as_str(),
@@ -408,7 +611,7 @@ pub fn project_ha_state_with_context(
                 payload: json!({ "on": is_cleaning }),
             });
         }
-        HaDomain::Cover | HaDomain::Person | HaDomain::Other(_) => {}
+        HaDomain::Person | HaDomain::Other(_) => {}
     }
 
     // Always emit normalized `state@1` preserving domain, state string, attributes, and trust tag.
@@ -627,36 +830,107 @@ pub fn translate_request_to_service_with_unit(
             }
         }
         HaDomain::Cover => {
-            if *schema != schema_state() {
+            if *schema != schema_cover() {
                 return Err(BridgeError::UnsupportedProjection(format!(
-                    "cover does not accept schema '{schema}'"
+                    "cover accepts only 'cover@1' (SafetyClass::Critical), got '{schema}'"
                 )));
             }
-            if let Some(pos) = payload.get("position").and_then(Value::as_u64) {
+            let pos = if let Some(val) = payload.get("position") {
+                let Some(raw) = val.as_f64() else {
+                    return Err(BridgeError::UnsupportedProjection(
+                        "cover@1 'position' must be a number in 0.0..=1.0".to_string(),
+                    ));
+                };
+                if !raw.is_finite() || !(0.0..=1.0).contains(&raw) {
+                    return Err(BridgeError::UnsupportedProjection(format!(
+                        "cover@1 'position' must be a finite number in 0.0..=1.0, got {raw}"
+                    )));
+                }
+                Some(raw)
+            } else {
+                None
+            };
+
+            let action_str = payload.get("action").and_then(Value::as_str);
+
+            let normalized_action = if let Some(raw_action) = action_str {
+                let verb = match raw_action.trim().to_ascii_lowercase().as_str() {
+                    "open" => "open",
+                    "close" => "close",
+                    "stop" => "stop",
+                    other => {
+                        return Err(BridgeError::UnsupportedProjection(format!(
+                            "unsupported cover action '{other}'; expected open, close, or stop"
+                        )));
+                    }
+                };
+                Some(verb)
+            } else {
+                None
+            };
+
+            if normalized_action == Some("stop") {
+                return Ok(HaServiceCall {
+                    domain: "cover".to_string(),
+                    service: "stop_cover".to_string(),
+                    target_ha_id: target,
+                    service_data: None,
+                });
+            }
+
+            // On a SafetyClass::Critical barrier, never allow `position` to silently override
+            // an explicit `open`/`close` action (e.g. `{"action": "close", "position": 0.5}`
+            // could otherwise move a closed door open).
+            if let (Some(verb), Some(p)) = (normalized_action, pos) {
+                return Err(BridgeError::UnsupportedProjection(format!(
+                    "ambiguous cover@1 command: specify either action '{verb}' or position {p}, not both"
+                )));
+            }
+
+            if let Some(p) = pos {
+                let ha_pos = (p * 100.0).round() as u64;
+                if ha_pos == 0 {
+                    return Ok(HaServiceCall {
+                        domain: "cover".to_string(),
+                        service: "close_cover".to_string(),
+                        target_ha_id: target,
+                        service_data: None,
+                    });
+                }
+                if ha_pos >= 100 {
+                    return Ok(HaServiceCall {
+                        domain: "cover".to_string(),
+                        service: "open_cover".to_string(),
+                        target_ha_id: target,
+                        service_data: None,
+                    });
+                }
                 return Ok(HaServiceCall {
                     domain: "cover".to_string(),
                     service: "set_cover_position".to_string(),
                     target_ha_id: target,
-                    service_data: Some(json!({ "position": pos.min(100) })),
+                    service_data: Some(json!({ "position": ha_pos })),
                 });
             }
-            let desired = required_str(payload, "state")?.to_ascii_lowercase();
-            let service = match desired.as_str() {
-                "open" | "opening" => "open_cover",
-                "close" | "closed" | "closing" => "close_cover",
-                "stop" => "stop_cover",
-                other => {
-                    return Err(BridgeError::UnsupportedProjection(format!(
-                        "unsupported cover state '{other}'"
-                    )));
-                }
-            };
-            Ok(HaServiceCall {
-                domain: "cover".to_string(),
-                service: service.to_string(),
-                target_ha_id: target,
-                service_data: None,
-            })
+
+            match normalized_action {
+                Some("open") => Ok(HaServiceCall {
+                    domain: "cover".to_string(),
+                    service: "open_cover".to_string(),
+                    target_ha_id: target,
+                    service_data: None,
+                }),
+                Some("close") => Ok(HaServiceCall {
+                    domain: "cover".to_string(),
+                    service: "close_cover".to_string(),
+                    target_ha_id: target,
+                    service_data: None,
+                }),
+                _ => Err(BridgeError::UnsupportedProjection(
+                    "cover@1 request requires 'action' (open/close/stop) or 'position' (0.0..=1.0)"
+                        .to_string(),
+                )),
+            }
         }
         HaDomain::MediaPlayer => {
             if *schema == schema_switch() {
@@ -895,6 +1169,7 @@ mod tests {
             ha_id: "light.renamed_lamp".to_string(),
             unique_id: Some("mac-aa-bb-cc".to_string()),
             area_id: Some("kitchen".to_string()),
+            device_id: None,
             name: None,
             original_name: None,
             platform: Some("zigbee".to_string()),
@@ -1055,12 +1330,21 @@ mod tests {
         let cover_pos = translate_request_to_service(
             "cover.blinds",
             &HaDomain::Cover,
-            &schema_state(),
-            &json!({ "position": 45 }),
+            &schema_cover(),
+            &json!({ "position": 0.45 }),
         )
         .unwrap();
         assert_eq!(cover_pos.service, "set_cover_position");
         assert_eq!(cover_pos.service_data, Some(json!({ "position": 45 })));
+
+        // Cover rejects generic state@1 to enforce SafetyClass::Critical.
+        assert!(translate_request_to_service(
+            "cover.blinds",
+            &HaDomain::Cover,
+            &schema_state(),
+            &json!({ "state": "open" }),
+        )
+        .is_err());
 
         let media_vol = translate_request_to_service(
             "media_player.living",
@@ -1107,5 +1391,358 @@ mod tests {
             &json!({ "detected": true }),
         )
         .is_err());
+    }
+
+    #[test]
+    fn friendly_name_slugification_and_leaf_priority() {
+        assert_eq!(
+            slugify_friendly_name("Main Bath - Vanity (Left)"),
+            Some("main_bath_vanity_left".to_string())
+        );
+        assert_eq!(
+            slugify_friendly_name("Guest's Lamp"),
+            Some("guests_lamp".to_string())
+        );
+        assert_eq!(slugify_friendly_name("   !!!  "), None);
+
+        let dev = HaDeviceItem {
+            id: "dev-1".to_string(),
+            area_id: Some("kitchen".to_string()),
+            name_by_user: Some("Island Dimmer".to_string()),
+            name: Some("Dimmer 00-00-01".to_string()),
+        };
+        let reg = HaRegistryItem {
+            ha_id: "light.wall_dimmer_01".to_string(),
+            unique_id: Some("uid-dim-1".to_string()),
+            area_id: None,
+            device_id: Some("dev-1".to_string()),
+            name: Some("Registry Name".to_string()),
+            original_name: Some("Original Name".to_string()),
+            platform: Some("insteon".to_string()),
+            disabled_by: None,
+        };
+
+        // 1. friendly_name wins when present.
+        let with_friendly = HaStateObject::new(
+            "light.wall_dimmer_01",
+            "on",
+            json!({ "friendly_name": "Kitchen Pendant" }),
+        );
+        assert_eq!(
+            resolve_leaf_segment(&with_friendly, Some(&reg), Some(&dev)),
+            "kitchen_pendant"
+        );
+
+        // 2. Falls back to registry.name when friendly_name is absent.
+        let no_friendly = HaStateObject::new("light.wall_dimmer_01", "on", json!({}));
+        assert_eq!(
+            resolve_leaf_segment(&no_friendly, Some(&reg), Some(&dev)),
+            "registry_name"
+        );
+
+        // 3. Falls back to registry.original_name when registry.name is None.
+        let reg_orig_only = HaRegistryItem {
+            name: None,
+            ..reg.clone()
+        };
+        assert_eq!(
+            resolve_leaf_segment(&no_friendly, Some(&reg_orig_only), Some(&dev)),
+            "original_name"
+        );
+
+        // 4. Falls back to device.name_by_user when entity names are absent.
+        let reg_unnamed = HaRegistryItem {
+            name: None,
+            original_name: None,
+            ..reg
+        };
+        assert_eq!(
+            resolve_leaf_segment(&no_friendly, Some(&reg_unnamed), Some(&dev)),
+            "island_dimmer"
+        );
+
+        // 5. Falls back to sanitized ha_id when no friendly/registry/device user name exists.
+        assert_eq!(
+            resolve_leaf_segment(&no_friendly, Some(&reg_unnamed), None),
+            "light.wall_dimmer_01"
+        );
+    }
+
+    #[test]
+    fn cover_projection_and_critical_request_translation() {
+        let blinds = HaStateObject::new(
+            "cover.living_blinds",
+            "open",
+            json!({ "current_position": 75, "current_tilt_position": 50 }),
+        );
+        let (emitted, accepted) = schemas_for_state(&blinds);
+        assert!(emitted.contains(&schema_cover()));
+        assert_eq!(accepted, vec![schema_cover()]);
+
+        let facts = project_ha_state(&blinds);
+        let cover_fact = facts.iter().find(|f| f.schema == schema_cover()).unwrap();
+        assert_eq!(cover_fact.payload["state"], json!("open"));
+        assert_eq!(cover_fact.payload["position"], json!(0.75));
+        assert_eq!(cover_fact.payload["tilt"], json!(0.5));
+
+        // Cover without current_position infers canonical position from state.
+        let closed_door = HaStateObject::new("cover.garage_door", "closed", json!({}));
+        let closed_fact = project_ha_state(&closed_door)
+            .into_iter()
+            .find(|f| f.schema == schema_cover())
+            .unwrap();
+        assert_eq!(closed_fact.payload["state"], json!("closed"));
+        assert_eq!(closed_fact.payload["position"], json!(0.0));
+
+        let opening_no_pos = HaStateObject::new("cover.garage_door", "opening", json!({}));
+        let opening_fact = project_ha_state(&opening_no_pos)
+            .into_iter()
+            .find(|f| f.schema == schema_cover())
+            .unwrap();
+        assert_eq!(opening_fact.payload["state"], json!("opening"));
+        assert!(
+            opening_fact.payload.get("position").is_none(),
+            "transitional cover state without current_position must not fabricate a position"
+        );
+
+        let unavail = HaStateObject::new("cover.garage_door", "unavailable", json!({}));
+        let unavail_fact = project_ha_state(&unavail)
+            .into_iter()
+            .find(|f| f.schema == schema_cover())
+            .unwrap();
+        assert_eq!(unavail_fact.payload["state"], json!("unavailable"));
+        assert!(unavail_fact.payload.get("position").is_none());
+
+        // Outbound cover@1 requests map cleanly to HA cover services.
+        let open_call = translate_request_to_service(
+            "cover.garage_door",
+            &HaDomain::Cover,
+            &schema_cover(),
+            &json!({ "action": "open" }),
+        )
+        .unwrap();
+        assert_eq!((open_call.domain.as_str(), open_call.service.as_str()), ("cover", "open_cover"));
+
+        let close_call = translate_request_to_service(
+            "cover.garage_door",
+            &HaDomain::Cover,
+            &schema_cover(),
+            &json!({ "action": "close" }),
+        )
+        .unwrap();
+        assert_eq!((close_call.domain.as_str(), close_call.service.as_str()), ("cover", "close_cover"));
+
+        let stop_call = translate_request_to_service(
+            "cover.garage_door",
+            &HaDomain::Cover,
+            &schema_cover(),
+            &json!({ "action": "stop" }),
+        )
+        .unwrap();
+        assert_eq!((stop_call.domain.as_str(), stop_call.service.as_str()), ("cover", "stop_cover"));
+
+        let pos_full = translate_request_to_service(
+            "cover.garage_door",
+            &HaDomain::Cover,
+            &schema_cover(),
+            &json!({ "position": 1.0 }),
+        )
+        .unwrap();
+        assert_eq!(pos_full.service, "open_cover");
+
+        let pos_zero = translate_request_to_service(
+            "cover.garage_door",
+            &HaDomain::Cover,
+            &schema_cover(),
+            &json!({ "position": 0.0 }),
+        )
+        .unwrap();
+        assert_eq!(pos_zero.service, "close_cover");
+
+        let pos_mid = translate_request_to_service(
+            "cover.living_blinds",
+            &HaDomain::Cover,
+            &schema_cover(),
+            &json!({ "position": 0.35 }),
+        )
+        .unwrap();
+        assert_eq!(pos_mid.service, "set_cover_position");
+        assert_eq!(pos_mid.service_data, Some(json!({ "position": 35 })));
+
+        // Out-of-range position, ambiguous action+position, and state-only fact replay must fail.
+        assert!(translate_request_to_service(
+            "cover.living_blinds",
+            &HaDomain::Cover,
+            &schema_cover(),
+            &json!({ "position": 1.5 }),
+        )
+        .is_err());
+        assert!(translate_request_to_service(
+            "cover.living_blinds",
+            &HaDomain::Cover,
+            &schema_cover(),
+            &json!({ "action": "close", "position": 0.5 }),
+        )
+        .is_err());
+        assert!(translate_request_to_service(
+            "cover.living_blinds",
+            &HaDomain::Cover,
+            &schema_cover(),
+            &json!({ "state": "open" }),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn climate_missing_or_null_temperature_never_emits_minus_17_8_celsius_and_includes_unit() {
+        // 1. Missing and null attributes on a Fahrenheit thermostat MUST NOT become -17.8°C!
+        let missing_f = HaStateObject::new(
+            "climate.upstairs",
+            "off",
+            json!({
+                "current_temperature": null,
+                "temperature": null,
+                "min_temp": 45
+            }),
+        );
+        let facts = project_ha_state_with_context(&missing_f, TemperatureUnit::Fahrenheit, false);
+        let therm = facts
+            .iter()
+            .find(|f| f.schema == schema_thermostat())
+            .unwrap();
+        assert_eq!(therm.payload["mode"], json!("off"));
+        assert_eq!(therm.payload["unit"], json!("F"));
+        assert!(therm.payload.get("current_celsius").is_none());
+        assert!(therm.payload.get("target_celsius").is_none());
+        assert!(
+            facts.iter().all(|f| f.schema != schema_temperature()),
+            "missing current_temperature must not emit temperature@1"
+        );
+
+        // 2. Uninitialized 0°F sentinel on a Fahrenheit thermostat MUST NOT become -17.8°C!
+        let zero_sentinel_f = HaStateObject::new(
+            "climate.upstairs",
+            "off",
+            json!({
+                "current_temperature": 0,
+                "temperature": 0,
+                "min_temp": 45
+            }),
+        );
+        let zero_facts =
+            project_ha_state_with_context(&zero_sentinel_f, TemperatureUnit::Fahrenheit, false);
+        let zero_therm = zero_facts
+            .iter()
+            .find(|f| f.schema == schema_thermostat())
+            .unwrap();
+        assert_eq!(zero_therm.payload["unit"], json!("F"));
+        assert!(zero_therm.payload.get("current_celsius").is_none());
+        assert!(zero_therm.payload.get("target_celsius").is_none());
+
+        // 3. Valid Fahrenheit reading converts cleanly AND includes unit: "F".
+        let valid_f = HaStateObject::new(
+            "climate.main",
+            "heat",
+            json!({
+                "current_temperature": 68.0,
+                "temperature": 71.6,
+                "min_temp": 45,
+                "hvac_action": "heating"
+            }),
+        );
+        let valid_facts =
+            project_ha_state_with_context(&valid_f, TemperatureUnit::Fahrenheit, false);
+        let valid_therm = valid_facts
+            .iter()
+            .find(|f| f.schema == schema_thermostat())
+            .unwrap();
+        assert_eq!(valid_therm.payload["unit"], json!("F"));
+        assert!((valid_therm.payload["current_celsius"].as_f64().unwrap() - 20.0).abs() < 0.001);
+        assert!((valid_therm.payload["target_celsius"].as_f64().unwrap() - 22.0).abs() < 0.001);
+
+        // 4. Valid Celsius thermostat includes unit: "C" and preserves 0.0°C legitimately.
+        let valid_c = HaStateObject::new(
+            "climate.garage",
+            "heat",
+            json!({
+                "current_temperature": 0.0,
+                "temperature": 10.0,
+                "min_temp": 5.0
+            }),
+        );
+        let c_facts = project_ha_state_with_context(&valid_c, TemperatureUnit::Celsius, false);
+        let c_therm = c_facts
+            .iter()
+            .find(|f| f.schema == schema_thermostat())
+            .unwrap();
+        assert_eq!(c_therm.payload["unit"], json!("C"));
+        assert_eq!(c_therm.payload["current_celsius"], json!(0.0));
+        // 5. Genuine 0°F freezer setpoint (within min_temp=-10..max_temp=20) is preserved.
+        let freezer_f = HaStateObject::new(
+            "climate.chest_freezer",
+            "cool",
+            json!({
+                "current_temperature": 0.0,
+                "temperature": 0.0,
+                "min_temp": -10.0,
+                "max_temp": 20.0
+            }),
+        );
+        let freezer_facts =
+            project_ha_state_with_context(&freezer_f, TemperatureUnit::Fahrenheit, false);
+        let freezer_therm = freezer_facts
+            .iter()
+            .find(|f| f.schema == schema_thermostat())
+            .unwrap();
+        assert_eq!(freezer_therm.payload["unit"], json!("F"));
+        assert!((freezer_therm.payload["target_celsius"].as_f64().unwrap() - (-17.7778)).abs() < 0.001);
+        assert!((freezer_therm.payload["current_celsius"].as_f64().unwrap() - (-17.7778)).abs() < 0.001);
+    }
+
+    #[test]
+    fn light_without_brightness_emits_full_level_when_dimmable_and_hides_brightness_for_onoff_lights()
+    {
+        // 1. Dimmable light that is ON with missing brightness -> advertises brightness@1 and emits level=1.0!
+        let dimmable_on_no_attr = HaStateObject::new(
+            "light.hall_dimmer",
+            "on",
+            json!({ "supported_color_modes": ["brightness"] }),
+        );
+        let (emitted, accepted) = schemas_for_state(&dimmable_on_no_attr);
+        assert!(emitted.contains(&schema_brightness()));
+        assert!(accepted.contains(&schema_brightness()));
+        let facts = project_ha_state(&dimmable_on_no_attr);
+        let br = facts.iter().find(|f| f.schema == schema_brightness()).unwrap();
+        assert_eq!(br.payload["level"], json!(1.0));
+
+        // 2. Dimmable light that is OFF with missing brightness -> emits level=0.0.
+        let dimmable_off = HaStateObject::new(
+            "light.hall_dimmer",
+            "off",
+            json!({ "supported_color_modes": ["color_temp"] }),
+        );
+        let off_facts = project_ha_state(&dimmable_off);
+        let off_br = off_facts
+            .iter()
+            .find(|f| f.schema == schema_brightness())
+            .unwrap();
+        assert_eq!(off_br.payload["level"], json!(0.0));
+
+        // 3. On/off-only light (`supported_color_modes: ["onoff"]`) -> MUST NOT advertise or emit brightness@1!
+        let onoff_on = HaStateObject::new(
+            "light.porch_relay",
+            "on",
+            json!({ "supported_color_modes": ["onoff"] }),
+        );
+        let (onoff_emitted, onoff_accepted) = schemas_for_state(&onoff_on);
+        assert!(!onoff_emitted.contains(&schema_brightness()));
+        assert!(!onoff_accepted.contains(&schema_brightness()));
+        assert!(onoff_emitted.contains(&schema_switch()));
+        assert!(onoff_accepted.contains(&schema_switch()));
+        let onoff_facts = project_ha_state(&onoff_on);
+        assert!(onoff_facts.iter().all(|f| f.schema != schema_brightness()));
+        assert!(onoff_facts
+            .iter()
+            .any(|f| f.schema == schema_switch() && f.payload["on"] == json!(true)));
     }
 }

@@ -18,8 +18,8 @@ use tokio_tungstenite::accept_async;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::protocol::{
-    HaApiError, HaAreaRecord, HaClientMessage, HaEventEnvelope, HaRegistryItem, HaServerMessage,
-    HaStateChangedData, HaStateObject,
+    HaApiError, HaAreaRecord, HaClientMessage, HaDeviceItem, HaEventEnvelope, HaRegistryItem,
+    HaServerMessage, HaStateChangedData, HaStateObject,
 };
 
 /// Recorded `call_service` command observed by [`MockHaServer`].
@@ -38,6 +38,7 @@ struct MockState {
     ha_version: String,
     temperature_unit: String,
     areas: Vec<HaAreaRecord>,
+    devices: Vec<HaDeviceItem>,
     registry: Vec<HaRegistryItem>,
     states: Vec<HaStateObject>,
     service_calls: Vec<RecordedServiceCall>,
@@ -147,6 +148,11 @@ impl MockHaServer {
     /// Replaces the mock area registry list.
     pub fn set_areas(&self, areas: Vec<HaAreaRecord>) {
         self.state.write().areas = areas;
+    }
+
+    /// Replaces the mock device registry list (`config/device_registry/list`).
+    pub fn set_devices(&self, devices: Vec<HaDeviceItem>) {
+        self.state.write().devices = devices;
     }
 
     /// Replaces the mock registry list (`config/entity_registry/list`).
@@ -392,6 +398,15 @@ fn process_client_message(
                 id,
                 success: true,
                 result: Some(serde_json::to_value(areas).unwrap_or(Value::Array(Vec::new()))),
+                error: None,
+            })
+        }
+        HaClientMessage::DeviceRegistryList { id } => {
+            let devices = state.read().devices.clone();
+            Some(HaServerMessage::Result {
+                id,
+                success: true,
+                result: Some(serde_json::to_value(devices).unwrap_or(Value::Array(Vec::new()))),
                 error: None,
             })
         }

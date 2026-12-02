@@ -20,20 +20,22 @@ pub use adapter::{
 };
 pub use error::BridgeError;
 pub use projection::{
-    build_thing_path, celsius_to_ha_unit, detect_state_temperature_unit,
-    normalize_temperature_celsius, project_ha_state, project_ha_state_with_context,
-    sanitize_path_segment, schemas_for_state, service_confirmation_payload, stable_ha_key,
+    build_thing_path, build_thing_path_with_leaf, celsius_to_ha_unit,
+    detect_state_temperature_unit, light_supports_brightness, normalize_temperature_celsius,
+    project_ha_state, project_ha_state_with_context, resolve_leaf_segment, sanitize_path_segment,
+    schemas_for_state, service_confirmation_payload, slugify_friendly_name, stable_ha_key,
     strip_sensitive_fields, translate_request_to_service, translate_request_to_service_with_unit,
     HaDomain, HaServiceCall, ProjectedFact, TemperatureUnit,
 };
 pub use protocol::{
-    HaApiError, HaAreaRecord, HaClientMessage, HaConfigRecord, HaContext, HaEventEnvelope,
-    HaRegistryItem, HaServerMessage, HaServiceTarget, HaStateChangedData, HaStateObject,
-    HaUnitSystem,
+    HaApiError, HaAreaRecord, HaClientMessage, HaConfigRecord, HaContext, HaDeviceItem,
+    HaEventEnvelope, HaRegistryItem, HaServerMessage, HaServiceTarget, HaStateChangedData,
+    HaStateObject, HaUnitSystem,
 };
 pub use schemas::{
     accepted_schema_names, emitted_schema_names, register_standard_schemas, schema_brightness,
-    schema_ha_confirmation, schema_ha_error, schema_humidity, schema_lock, schema_motion,
-    schema_state, schema_switch, schema_temperature, schema_thermostat, standard_schemas,
+    schema_cover, schema_ha_confirmation, schema_ha_error, schema_humidity, schema_lock,
+    schema_motion, schema_state, schema_switch, schema_temperature, schema_thermostat,
+    standard_schemas,
 };
 pub use transport::{TungsteniteTransport, WsConnection, WsTransport};

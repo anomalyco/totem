@@ -29,10 +29,10 @@ use serde_json::json;
 use tokio::sync::watch;
 use totem_adapter_ha_bridge::mock::MockHaServer;
 use totem_adapter_ha_bridge::{
-    schema_brightness, schema_ha_confirmation, schema_ha_error, schema_humidity, schema_lock,
-    schema_motion, schema_state, schema_switch, schema_temperature, schema_thermostat,
+    schema_brightness, schema_cover, schema_ha_confirmation, schema_ha_error, schema_humidity,
+    schema_lock, schema_motion, schema_state, schema_switch, schema_temperature, schema_thermostat,
     validate_ws_url_against_egress, BridgeError, BridgeStatus, HaAreaRecord, HaBridgeAdapter,
-    HaBridgeConfig, HaClientMessage, HaRegistryItem, HaServerMessage, HaStateObject,
+    HaBridgeConfig, HaClientMessage, HaDeviceItem, HaRegistryItem, HaServerMessage, HaStateObject,
     ReconnectPolicy, SecretToken, StaticSecretResolver, WsConnection, WsTransport,
 };
 use totem_core::{
@@ -114,21 +114,30 @@ async fn wait_for_disconnected(status_rx: &mut watch::Receiver<BridgeStatus>) {
     }
 }
 
-/// Explicitly onboards a newly discovered `SafetyClass::Critical` lock Thing for the bridge
-/// adapter by pinning `Emit` + `Receive` grants directly to `lock_tid` (no forged 2099 timestamps).
-fn onboard_critical_lock_for_bridge(bus: &EventBus, bridge_principal: &PrincipalId, lock_tid: ThingId) {
+/// Explicitly onboards a newly discovered `SafetyClass::Critical` Thing for the bridge
+/// adapter by pinning `Emit` + `Receive` grants directly to `tid` (no forged 2099 timestamps).
+fn onboard_critical_schema_for_bridge(
+    bus: &EventBus,
+    bridge_principal: &PrincipalId,
+    tid: ThingId,
+    schema: SchemaName,
+) {
     for action in [BusAction::Emit, BusAction::Receive] {
         bus.grants()
             .add_grant(Grant::new(
                 bridge_principal.clone(),
                 action,
-                GrantTarget::Thing(lock_tid),
-                SchemaPattern::Exact(schema_lock()),
+                GrantTarget::Thing(tid),
+                SchemaPattern::Exact(schema.clone()),
                 GrantEffect::Allow,
                 PrincipalId::root(),
             ))
             .unwrap();
     }
+}
+
+fn onboard_critical_lock_for_bridge(bus: &EventBus, bridge_principal: &PrincipalId, lock_tid: ThingId) {
+    onboard_critical_schema_for_bridge(bus, bridge_principal, lock_tid, schema_lock());
 }
 
 fn seed_full_home_fixture(mock: &MockHaServer) {
@@ -156,6 +165,7 @@ fn seed_full_home_fixture(mock: &MockHaServer) {
             ha_id: "light.kitchen_ceiling".to_string(),
             unique_id: Some("uid-light-001".to_string()),
             area_id: Some("kitchen".to_string()),
+            device_id: None,
             name: Some("Kitchen Ceiling".to_string()),
             original_name: None,
             platform: Some("hue".to_string()),
@@ -165,6 +175,7 @@ fn seed_full_home_fixture(mock: &MockHaServer) {
             ha_id: "switch.coffee_maker".to_string(),
             unique_id: Some("uid-switch-002".to_string()),
             area_id: Some("kitchen".to_string()),
+            device_id: None,
             name: None,
             original_name: None,
             platform: Some("zwave".to_string()),
@@ -174,6 +185,7 @@ fn seed_full_home_fixture(mock: &MockHaServer) {
             ha_id: "sensor.living_temp".to_string(),
             unique_id: Some("uid-sensor-temp".to_string()),
             area_id: Some("living_room".to_string()),
+            device_id: None,
             name: None,
             original_name: None,
             platform: Some("matter".to_string()),
@@ -183,6 +195,7 @@ fn seed_full_home_fixture(mock: &MockHaServer) {
             ha_id: "sensor.living_humidity".to_string(),
             unique_id: Some("uid-sensor-hum".to_string()),
             area_id: Some("living_room".to_string()),
+            device_id: None,
             name: None,
             original_name: None,
             platform: Some("matter".to_string()),
@@ -192,6 +205,7 @@ fn seed_full_home_fixture(mock: &MockHaServer) {
             ha_id: "binary_sensor.hall_motion".to_string(),
             unique_id: Some("uid-motion-001".to_string()),
             area_id: Some("hallway".to_string()),
+            device_id: None,
             name: None,
             original_name: None,
             platform: Some("zigbee".to_string()),
@@ -201,6 +215,7 @@ fn seed_full_home_fixture(mock: &MockHaServer) {
             ha_id: "climate.main_hvac".to_string(),
             unique_id: Some("uid-climate-001".to_string()),
             area_id: Some("living_room".to_string()),
+            device_id: None,
             name: None,
             original_name: None,
             platform: Some("ecobee".to_string()),
@@ -210,6 +225,7 @@ fn seed_full_home_fixture(mock: &MockHaServer) {
             ha_id: "lock.front_door".to_string(),
             unique_id: Some("uid-lock-front".to_string()),
             area_id: Some("entryway".to_string()),
+            device_id: None,
             name: Some("Front Door".to_string()),
             original_name: None,
             platform: Some("matter".to_string()),
@@ -219,6 +235,7 @@ fn seed_full_home_fixture(mock: &MockHaServer) {
             ha_id: "cover.living_blinds".to_string(),
             unique_id: Some("uid-cover-001".to_string()),
             area_id: Some("living_room".to_string()),
+            device_id: None,
             name: None,
             original_name: None,
             platform: Some("lutron".to_string()),
@@ -228,6 +245,7 @@ fn seed_full_home_fixture(mock: &MockHaServer) {
             ha_id: "media_player.living_tv".to_string(),
             unique_id: Some("uid-media-001".to_string()),
             area_id: Some("living_room".to_string()),
+            device_id: None,
             name: None,
             original_name: None,
             platform: Some("cast".to_string()),
@@ -237,6 +255,7 @@ fn seed_full_home_fixture(mock: &MockHaServer) {
             ha_id: "person.alex".to_string(),
             unique_id: Some("uid-person-alex".to_string()),
             area_id: None,
+            device_id: None,
             name: None,
             original_name: None,
             platform: Some("person".to_string()),
@@ -246,6 +265,7 @@ fn seed_full_home_fixture(mock: &MockHaServer) {
             ha_id: "vacuum.rover".to_string(),
             unique_id: Some("uid-vacuum-001".to_string()),
             area_id: Some("living_room".to_string()),
+            device_id: None,
             name: None,
             original_name: None,
             platform: Some("roborock".to_string()),
@@ -333,13 +353,13 @@ async fn handshake_initial_sync_all_ten_domains_and_live_state_changed() {
 
     // Verify all 10 domains mounted under /ha/<area>/<object> with retained Facts.
     let expected_paths = [
-        "/ha/kitchen/light.kitchen_ceiling",
+        "/ha/kitchen/kitchen_ceiling",
         "/ha/kitchen/switch.coffee_maker",
         "/ha/living_room/sensor.living_temp",
         "/ha/living_room/sensor.living_humidity",
         "/ha/hallway/binary_sensor.hall_motion",
         "/ha/living_room/climate.main_hvac",
-        "/ha/entryway/lock.front_door",
+        "/ha/entryway/front_door",
         "/ha/living_room/cover.living_blinds",
         "/ha/living_room/media_player.living_tv",
         "/ha/unassigned/person.alex",
@@ -359,7 +379,7 @@ async fn handshake_initial_sync_all_ten_domains_and_live_state_changed() {
     // Verify normalized schemas & unit conversions from initial snapshot.
     let light_tid = bus
         .paths()
-        .resolve(&p("/ha/kitchen/light.kitchen_ceiling"))
+        .resolve(&p("/ha/kitchen/kitchen_ceiling"))
         .unwrap();
     let light_sw = bus.retained_event(light_tid, &schema_switch()).unwrap();
     assert_eq!(light_sw.payload["on"], json!(true));
@@ -401,7 +421,7 @@ async fn handshake_initial_sync_all_ten_domains_and_live_state_changed() {
     // Lock Thing is mounted and lock@1 is registered as SafetyClass::Critical.
     let lock_tid = bus
         .paths()
-        .resolve(&p("/ha/entryway/lock.front_door"))
+        .resolve(&p("/ha/entryway/front_door"))
         .unwrap();
     assert_eq!(
         bus.schemas().safety_class(&schema_lock()),
@@ -484,7 +504,7 @@ async fn outbound_totem_requests_correlate_ha_call_service_responses_and_errors(
     wait_for_sync_count(&mut status_rx, 1).await;
 
     // 1. Brightness request -> light.turn_on with brightness = 128.
-    let light_path = p("/ha/kitchen/light.kitchen_ceiling");
+    let light_path = p("/ha/kitchen/kitchen_ceiling");
     let light_tid = bus.paths().resolve(&light_path).unwrap();
     let req_bright = Event::request(
         light_tid,
@@ -536,14 +556,26 @@ async fn outbound_totem_requests_correlate_ha_call_service_responses_and_errors(
         json!("climate.set_temperature")
     );
 
-    // 3. HA service error -> correlated ha.error@1 response.
+    // 3. HA service error -> correlated ha.error@1 response (cover@1 is SafetyClass::Critical,
+    //    so onboard/pin cover_tid for bridge and controller first).
     let cover_path = p("/ha/living_room/cover.living_blinds");
     let cover_tid = bus.paths().resolve(&cover_path).unwrap();
+    onboard_critical_schema_for_bridge(&bus, &bridge.manifest().principal, cover_tid, schema_cover());
+    bus.grants()
+        .add_grant(Grant::new(
+            controller.clone(),
+            BusAction::Request,
+            GrantTarget::Thing(cover_tid),
+            SchemaPattern::Exact(schema_cover()),
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ))
+        .unwrap();
     let req_cover = Event::request(
         cover_tid,
         cover_path,
-        schema_state(),
-        json!({ "state": "stop" }),
+        schema_cover(),
+        json!({ "action": "stop" }),
         3_000,
         controller.clone(),
         Origin::Human,
@@ -625,6 +657,7 @@ async fn stale_expired_and_outage_requests_are_never_executed_on_reconnect() {
         ha_id: "switch.kettle".to_string(),
         unique_id: Some("uid-kettle-1".to_string()),
         area_id: Some("kitchen".to_string()),
+        device_id: None,
         name: None,
         original_name: None,
         platform: Some("zigbee".to_string()),
@@ -763,6 +796,7 @@ async fn lock_pin_is_stripped_from_confirmation_and_fahrenheit_climate_writes_co
             ha_id: "climate.main_hvac".to_string(),
             unique_id: Some("uid-clim-f".to_string()),
             area_id: Some("living_room".to_string()),
+            device_id: None,
             name: None,
             original_name: None,
             platform: Some("ecobee".to_string()),
@@ -772,6 +806,7 @@ async fn lock_pin_is_stripped_from_confirmation_and_fahrenheit_climate_writes_co
             ha_id: "lock.front_door".to_string(),
             unique_id: Some("uid-lock-pin".to_string()),
             area_id: Some("entryway".to_string()),
+            device_id: None,
             name: None,
             original_name: None,
             platform: Some("matter".to_string()),
@@ -947,6 +982,7 @@ async fn reconnect_promotes_id_to_uid_without_collision_preserves_thing_id_and_s
         ha_id: "light.ceiling".to_string(),
         unique_id: Some("stable-uid-777".to_string()),
         area_id: Some("kitchen".to_string()),
+        device_id: None,
         name: None,
         original_name: None,
         platform: Some("zigbee".to_string()),
@@ -1006,6 +1042,7 @@ async fn reconnect_promotes_id_to_uid_without_collision_preserves_thing_id_and_s
             ha_id: "light.ceiling".to_string(),
             unique_id: Some("stable-uid-777".to_string()),
             area_id: Some("dining_room".to_string()),
+            device_id: None,
             name: None,
             original_name: None,
             platform: Some("zigbee".to_string()),
@@ -1015,6 +1052,7 @@ async fn reconnect_promotes_id_to_uid_without_collision_preserves_thing_id_and_s
             ha_id: "switch.late_comer".to_string(),
             unique_id: Some("uid-late-555".to_string()),
             area_id: Some("kitchen".to_string()),
+            device_id: None,
             name: None,
             original_name: None,
             platform: Some("zigbee".to_string()),
@@ -1110,6 +1148,7 @@ async fn critical_grant_enforcement_blocks_untrusted_llm_unlock_until_human_ask_
             ha_id: "lock.front_door".to_string(),
             unique_id: Some("lock-uid-front".to_string()),
             area_id: Some("entryway".to_string()),
+            device_id: None,
             name: None,
             original_name: None,
             platform: Some("matter".to_string()),
@@ -1119,6 +1158,7 @@ async fn critical_grant_enforcement_blocks_untrusted_llm_unlock_until_human_ask_
             ha_id: "light.kitchen_lamp".to_string(),
             unique_id: Some("light-uid-kitchen".to_string()),
             area_id: Some("kitchen".to_string()),
+            device_id: None,
             name: None,
             original_name: None,
             platform: Some("hue".to_string()),
@@ -1585,6 +1625,12 @@ async fn custom_pluggable_ws_transport_drives_full_sync_with_external_untrusted_
                     result: Some(json!([{ "area_id": "study", "name": "Study" }])),
                     error: None,
                 },
+                HaClientMessage::DeviceRegistryList { id } => HaServerMessage::Result {
+                    id,
+                    success: true,
+                    result: Some(json!([])),
+                    error: None,
+                },
                 HaClientMessage::RegistryList { id } => HaServerMessage::Result {
                     id,
                     success: true,
@@ -1680,11 +1726,591 @@ async fn custom_pluggable_ws_transport_drives_full_sync_with_external_untrusted_
         .unwrap();
 
     assert_eq!(wait_for_sync_count(&mut status_rx, 1).await, 1);
-    let fan_tid = bus.paths().resolve(&p("/ha/study/switch.desk_fan")).unwrap();
+    let fan_tid = bus.paths().resolve(&p("/ha/study/desk_fan")).unwrap();
     let fan_state = bus.retained_event(fan_tid, &schema_state()).unwrap();
     assert_eq!(fan_state.provenance.origin, Origin::ExternalUntrusted);
     assert!(fan_state.provenance.tainted_by_external);
     assert_eq!(fan_state.payload["source_trust"], json!("external_untrusted"));
 
     sup.shutdown_all();
+}
+
+#[tokio::test]
+async fn device_registry_area_join_and_friendly_name_collision_dedup_preserve_thing_id() {
+    let mock = MockHaServer::start("real-house-areas-token").await;
+    mock.set_areas(vec![
+        HaAreaRecord {
+            area_id: "area_living".to_string(),
+            name: "Living Room".to_string(),
+        },
+        HaAreaRecord {
+            area_id: "area_kitchen".to_string(),
+            name: "Kitchen".to_string(),
+        },
+        HaAreaRecord {
+            area_id: "area_study".to_string(),
+            name: "Study".to_string(),
+        },
+        HaAreaRecord {
+            area_id: "area_den".to_string(),
+            name: "書斎".to_string(),
+        },
+    ]);
+    mock.set_devices(vec![
+        HaDeviceItem {
+            id: "dev_dimmer_a".to_string(),
+            area_id: Some("area_living".to_string()),
+            name_by_user: Some("Corner Dimmer".to_string()),
+            name: Some("Dimmer 00-00-01".to_string()),
+        },
+        HaDeviceItem {
+            id: "dev_dimmer_b".to_string(),
+            area_id: Some("area_living".to_string()),
+            name_by_user: None,
+            name: Some("Dimmer 00-00-02".to_string()),
+        },
+        HaDeviceItem {
+            id: "dev_override".to_string(),
+            area_id: Some("area_living".to_string()),
+            name_by_user: Some("Pantry Relay".to_string()),
+            name: None,
+        },
+        HaDeviceItem {
+            id: "dev_study_lamp".to_string(),
+            area_id: Some("area_study".to_string()),
+            name_by_user: None,
+            name: None,
+        },
+        HaDeviceItem {
+            id: "dev_no_area".to_string(),
+            area_id: None,
+            name_by_user: Some("Loose Sensor".to_string()),
+            name: None,
+        },
+        HaDeviceItem {
+            id: "dev_non_ascii_area".to_string(),
+            area_id: Some("area_den".to_string()),
+            name_by_user: None,
+            name: None,
+        },
+    ]);
+    mock.set_registry(vec![
+        // Entity has area_id: None -> MUST inherit device area ("Living Room")!
+        HaRegistryItem {
+            ha_id: "light.wall_dimmer_01".to_string(),
+            unique_id: Some("uid-dim-a".to_string()),
+            area_id: None,
+            device_id: Some("dev_dimmer_a".to_string()),
+            name: None,
+            original_name: None,
+            platform: Some("insteon".to_string()),
+            disabled_by: None,
+        },
+        // Second entity in same area with SAME friendly_name ("Floor Lamp") -> deduplicates to _2!
+        HaRegistryItem {
+            ha_id: "light.wall_dimmer_02".to_string(),
+            unique_id: Some("uid-dim-b".to_string()),
+            area_id: None,
+            device_id: Some("dev_dimmer_b".to_string()),
+            name: None,
+            original_name: None,
+            platform: Some("insteon".to_string()),
+            disabled_by: None,
+        },
+        // Entity has explicit entity-level area_id ("Kitchen") overriding device area ("Living Room")
+        // AND uses device.name_by_user ("Pantry Relay") when friendly_name / entity name are absent.
+        HaRegistryItem {
+            ha_id: "switch.relay_03".to_string(),
+            unique_id: Some("uid-relay-03".to_string()),
+            area_id: Some("area_kitchen".to_string()),
+            device_id: Some("dev_override".to_string()),
+            name: None,
+            original_name: None,
+            platform: Some("insteon".to_string()),
+            disabled_by: None,
+        },
+        // Same friendly_name ("Floor Lamp") in a DIFFERENT area ("Study") -> NO suffix!
+        HaRegistryItem {
+            ha_id: "light.study_floor_01".to_string(),
+            unique_id: Some("uid-study-lamp".to_string()),
+            area_id: None,
+            device_id: Some("dev_study_lamp".to_string()),
+            name: None,
+            original_name: None,
+            platform: Some("zigbee".to_string()),
+            disabled_by: None,
+        },
+        // Neither entity nor device has an area -> falls back to unassigned!
+        HaRegistryItem {
+            ha_id: "sensor.orphan_temp".to_string(),
+            unique_id: Some("uid-orphan".to_string()),
+            area_id: None,
+            device_id: Some("dev_no_area".to_string()),
+            name: None,
+            original_name: None,
+            platform: Some("zigbee".to_string()),
+            disabled_by: None,
+        },
+        // Non-ASCII area display name falls back to ASCII area_id ("area_den"), NOT unassigned!
+        HaRegistryItem {
+            ha_id: "switch.den_fan".to_string(),
+            unique_id: Some("uid-den-fan".to_string()),
+            area_id: None,
+            device_id: Some("dev_non_ascii_area".to_string()),
+            name: None,
+            original_name: None,
+            platform: Some("zigbee".to_string()),
+            disabled_by: None,
+        },
+    ]);
+    mock.set_states(vec![
+        HaStateObject::new(
+            "light.wall_dimmer_01",
+            "on",
+            json!({
+                "friendly_name": "Floor Lamp",
+                "supported_color_modes": ["brightness"],
+                "brightness": 200
+            }),
+        ),
+        HaStateObject::new(
+            "light.wall_dimmer_02",
+            "off",
+            json!({
+                "friendly_name": "Floor Lamp",
+                "supported_color_modes": ["brightness"]
+            }),
+        ),
+        HaStateObject::new("switch.relay_03", "off", json!({})),
+        HaStateObject::new(
+            "light.study_floor_01",
+            "on",
+            json!({
+                "friendly_name": "Floor Lamp",
+                "supported_color_modes": ["brightness"]
+            }),
+        ),
+        HaStateObject::new(
+            "sensor.orphan_temp",
+            "21.5",
+            json!({ "device_class": "temperature", "unit_of_measurement": "°C" }),
+        ),
+        HaStateObject::new(
+            "switch.den_fan",
+            "off",
+            json!({ "friendly_name": "Desk Fan" }),
+        ),
+    ]);
+
+    let bus = EventBus::new("bus-ha-device-areas");
+    let sup = Supervisor::new(Arc::clone(&bus));
+    let cfg = HaBridgeConfig::new(
+        mock.ws_url(),
+        SecretToken::from_token("secret://ha_local", "real-house-areas-token"),
+    )
+    .with_reconnect(fast_reconnect());
+
+    let bridge = Arc::new(HaBridgeAdapter::try_new(cfg).unwrap());
+    let mut status_rx = bridge.status_watcher();
+    sup.start_root_adapter(Arc::clone(&bridge) as Arc<dyn Adapter>)
+        .unwrap();
+    assert_eq!(wait_for_sync_count(&mut status_rx, 1).await, 6);
+
+    // 1. Device-level area resolution + friendly_name + collision dedup!
+    let lamp_a_tid = bus
+        .paths()
+        .resolve(&p("/ha/living_room/floor_lamp"))
+        .expect("first dimmer must mount under device area with slugified friendly_name");
+    let lamp_b_tid = bus
+        .paths()
+        .resolve(&p("/ha/living_room/floor_lamp_2"))
+        .expect("colliding dimmer in same area must get _2 suffix");
+    assert_ne!(lamp_a_tid, lamp_b_tid);
+
+    // Raw ugly wire ID must NOT be mounted.
+    assert!(bus
+        .paths()
+        .resolve(&p("/ha/unassigned/light.wall_dimmer_01"))
+        .is_none());
+
+    // Entity-level area overrides device area, and device.name_by_user supplies leaf!
+    assert!(bus
+        .paths()
+        .resolve(&p("/ha/kitchen/pantry_relay"))
+        .is_some());
+
+    // Different area gets clean unsuffixed path.
+    assert!(bus
+        .paths()
+        .resolve(&p("/ha/study/floor_lamp"))
+        .is_some());
+
+    // Entity with neither entity area nor device area lands in unassigned.
+    assert!(bus
+        .paths()
+        .resolve(&p("/ha/unassigned/loose_sensor"))
+        .is_some());
+
+    // Non-ASCII area display name falls back to ASCII area_id ("area_den"), not unassigned!
+    assert!(bus
+        .paths()
+        .resolve(&p("/ha/area_den/desk_fan"))
+        .is_some());
+
+    // 2. Live state_changed on lamp_b keeps `/ha/living_room/floor_lamp_2` and same ThingId!
+    mock.push_state_changed(HaStateObject::new(
+        "light.wall_dimmer_02",
+        "on",
+        json!({
+            "friendly_name": "Floor Lamp",
+            "supported_color_modes": ["brightness"],
+            "brightness": 128
+        }),
+    ));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        bus.paths().resolve(&p("/ha/living_room/floor_lamp_2")),
+        Some(lamp_b_tid)
+    );
+
+    // 3. Renaming lamp_a's friendly_name moves its path while preserving exact ThingId!
+    mock.push_state_changed(HaStateObject::new(
+        "light.wall_dimmer_01",
+        "on",
+        json!({
+            "friendly_name": "Reading Lamp",
+            "supported_color_modes": ["brightness"],
+            "brightness": 255
+        }),
+    ));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(tid) = bus.paths().resolve(&p("/ha/living_room/reading_lamp")) {
+            assert_eq!(
+                tid, lamp_a_tid,
+                "friendly_name rename MUST preserve stable ThingId pinned to unique_id"
+            );
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(bus
+        .paths()
+        .resolve(&p("/ha/living_room/floor_lamp"))
+        .is_none());
+
+    // Subsequent update on lamp_b MUST stay at floor_lamp_2 (never silently hijack vacated floor_lamp!).
+    mock.push_state_changed(HaStateObject::new(
+        "light.wall_dimmer_02",
+        "off",
+        json!({
+            "friendly_name": "Floor Lamp",
+            "supported_color_modes": ["brightness"]
+        }),
+    ));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        bus.paths().resolve(&p("/ha/living_room/floor_lamp_2")),
+        Some(lamp_b_tid)
+    );
+    assert!(bus
+        .paths()
+        .resolve(&p("/ha/living_room/floor_lamp"))
+        .is_none());
+
+    sup.shutdown_all();
+    mock.shutdown();
+}
+
+#[tokio::test]
+async fn cover_projection_and_critical_grant_enforcement_e2e() {
+    let mock = MockHaServer::start("cover-token").await;
+    mock.set_areas(vec![HaAreaRecord {
+        area_id: "garage".to_string(),
+        name: "Garage".to_string(),
+    }]);
+    mock.set_devices(vec![HaDeviceItem {
+        id: "dev_garage_door".to_string(),
+        area_id: Some("garage".to_string()),
+        name_by_user: None,
+        name: Some("Garage Door".to_string()),
+    }]);
+    mock.set_registry(vec![HaRegistryItem {
+        ha_id: "cover.garage_main".to_string(),
+        unique_id: Some("uid-garage-door".to_string()),
+        area_id: None,
+        device_id: Some("dev_garage_door".to_string()),
+        name: None,
+        original_name: None,
+        platform: Some("aladdin".to_string()),
+        disabled_by: None,
+    }]);
+    mock.set_states(vec![HaStateObject::new(
+        "cover.garage_main",
+        "open",
+        json!({
+            "friendly_name": "Main Door",
+            "current_position": 75
+        }),
+    )]);
+
+    let bus = EventBus::new("bus-ha-cover");
+    let sup = Supervisor::new(Arc::clone(&bus));
+    let caller = principal("/clients/operator");
+    bus.grants()
+        .register_principal(caller.clone(), PrincipalKind::Human, SubscriberClass::Standard);
+    for action in [BusAction::Request, BusAction::Receive] {
+        bus.grants()
+            .add_grant(Grant::new(
+                caller.clone(),
+                action,
+                GrantTarget::PathGlob(pg("/ha/**")),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            ))
+            .unwrap();
+    }
+
+    let cfg = HaBridgeConfig::new(
+        mock.ws_url(),
+        SecretToken::from_token("secret://ha_local", "cover-token"),
+    )
+    .with_reconnect(fast_reconnect());
+    let bridge = Arc::new(HaBridgeAdapter::try_new(cfg).unwrap());
+    let mut status_rx = bridge.status_watcher();
+    sup.start_root_adapter(Arc::clone(&bridge) as Arc<dyn Adapter>)
+        .unwrap();
+    assert_eq!(wait_for_sync_count(&mut status_rx, 1).await, 1);
+
+    let cover_path = p("/ha/garage/main_door");
+    let cover_tid = bus
+        .paths()
+        .resolve(&cover_path)
+        .expect("cover mounted under device area with friendly name");
+    assert_eq!(
+        bus.schemas().safety_class(&schema_cover()),
+        SafetyClass::Critical
+    );
+
+    // Thing record advertises cover@1 and accepts ONLY cover@1 (no state@1 bypass).
+    let rec = bus.paths().get(cover_tid).unwrap();
+    assert!(rec.schemas_emitted.contains(&schema_cover()));
+    assert_eq!(rec.schemas_accepted, vec![schema_cover()]);
+
+    // Onboard Critical cover@1 for bridge and push live update to verify retained cover@1 Fact.
+    onboard_critical_schema_for_bridge(&bus, &bridge.manifest().principal, cover_tid, schema_cover());
+    mock.push_state_changed(HaStateObject::new(
+        "cover.garage_main",
+        "open",
+        json!({ "friendly_name": "Main Door", "current_position": 75 }),
+    ));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let retained = bus
+        .retained_event(cover_tid, &schema_cover())
+        .expect("retained cover@1 fact must exist");
+    assert_eq!(retained.payload["state"], json!("open"));
+    assert_eq!(retained.payload["position"], json!(0.75));
+
+    // Attempting to bypass Critical cover@1 via generic state@1 is rejected.
+    let bypass_req = Event::request(
+        cover_tid,
+        cover_path.clone(),
+        schema_state(),
+        json!({ "state": "open" }),
+        2_000,
+        caller.clone(),
+        Origin::Human,
+    );
+    let bypass_resp = bus.request(bypass_req).await.unwrap();
+    assert_eq!(bypass_resp.schema, schema_ha_error());
+    assert!(mock.recorded_service_calls().is_empty());
+
+    // Pin caller for cover@1 and test open / close / set_cover_position end-to-end.
+    bus.grants()
+        .add_grant(Grant::new(
+            caller.clone(),
+            BusAction::Request,
+            GrantTarget::Thing(cover_tid),
+            SchemaPattern::Exact(schema_cover()),
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ))
+        .unwrap();
+
+    for payload in [
+        json!({ "position": 0.4 }),
+        json!({ "action": "open" }),
+        json!({ "action": "close" }),
+    ] {
+        let req = Event::request(
+            cover_tid,
+            cover_path.clone(),
+            schema_cover(),
+            payload,
+            2_000,
+            caller.clone(),
+            Origin::Human,
+        );
+        let resp = bus.request(req).await.unwrap();
+        assert_eq!(resp.schema, schema_ha_confirmation());
+    }
+
+    let calls = mock.recorded_service_calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!((calls[0].domain.as_str(), calls[0].service.as_str()), ("cover", "set_cover_position"));
+    assert_eq!(calls[0].service_data, Some(json!({ "position": 40 })));
+    assert_eq!((calls[1].domain.as_str(), calls[1].service.as_str()), ("cover", "open_cover"));
+    assert_eq!((calls[2].domain.as_str(), calls[2].service.as_str()), ("cover", "close_cover"));
+
+    sup.shutdown_all();
+    mock.shutdown();
+}
+
+#[tokio::test]
+async fn climate_null_temp_unit_and_non_dimmable_light_e2e() {
+    let mock = MockHaServer::start("climate-light-token").await;
+    mock.set_temperature_unit("°F");
+    mock.set_areas(vec![HaAreaRecord {
+        area_id: "hall".to_string(),
+        name: "Hallway".to_string(),
+    }]);
+    mock.set_registry(vec![
+        HaRegistryItem {
+            ha_id: "climate.hall_thermostat".to_string(),
+            unique_id: Some("uid-therm-hall".to_string()),
+            area_id: Some("hall".to_string()),
+            device_id: None,
+            name: None,
+            original_name: None,
+            platform: Some("insteon".to_string()),
+            disabled_by: None,
+        },
+        HaRegistryItem {
+            ha_id: "light.hall_dimmer".to_string(),
+            unique_id: Some("uid-light-dim".to_string()),
+            area_id: Some("hall".to_string()),
+            device_id: None,
+            name: None,
+            original_name: None,
+            platform: Some("insteon".to_string()),
+            disabled_by: None,
+        },
+        HaRegistryItem {
+            ha_id: "light.hall_relay".to_string(),
+            unique_id: Some("uid-light-relay".to_string()),
+            area_id: Some("hall".to_string()),
+            device_id: None,
+            name: None,
+            original_name: None,
+            platform: Some("insteon".to_string()),
+            disabled_by: None,
+        },
+    ]);
+    mock.set_states(vec![
+        // Climate with null current_temperature and temperature in Fahrenheit!
+        HaStateObject::new(
+            "climate.hall_thermostat",
+            "off",
+            json!({
+                "friendly_name": "Hall Thermostat",
+                "current_temperature": null,
+                "temperature": null,
+                "min_temp": 45
+            }),
+        ),
+        // Dimmable light ON without brightness attribute -> MUST emit brightness@1 level=1.0!
+        HaStateObject::new(
+            "light.hall_dimmer",
+            "on",
+            json!({
+                "friendly_name": "Hall Dimmer",
+                "supported_color_modes": ["brightness"]
+            }),
+        ),
+        // On/off-only light ON without brightness attribute -> MUST NOT advertise/emit brightness@1!
+        HaStateObject::new(
+            "light.hall_relay",
+            "on",
+            json!({
+                "friendly_name": "Hall Relay",
+                "supported_color_modes": ["onoff"]
+            }),
+        ),
+    ]);
+
+    let bus = EventBus::new("bus-ha-climate-light");
+    let sup = Supervisor::new(Arc::clone(&bus));
+    let cfg = HaBridgeConfig::new(
+        mock.ws_url(),
+        SecretToken::from_token("secret://ha_local", "climate-light-token"),
+    )
+    .with_reconnect(fast_reconnect());
+
+    let bridge = Arc::new(HaBridgeAdapter::try_new(cfg).unwrap());
+    let mut status_rx = bridge.status_watcher();
+    sup.start_root_adapter(Arc::clone(&bridge) as Arc<dyn Adapter>)
+        .unwrap();
+    assert_eq!(wait_for_sync_count(&mut status_rx, 1).await, 3);
+
+    // 1. Climate with null temps in °F: unit == "F", NO -17.8°C, NO temperature@1!
+    let clim_tid = bus.paths().resolve(&p("/ha/hallway/hall_thermostat")).unwrap();
+    let clim_ev = bus.retained_event(clim_tid, &schema_thermostat()).unwrap();
+    assert_eq!(clim_ev.payload["unit"], json!("F"));
+    assert_eq!(clim_ev.payload["mode"], json!("off"));
+    assert!(clim_ev.payload.get("current_celsius").is_none());
+    assert!(clim_ev.payload.get("target_celsius").is_none());
+    assert!(bus.retained_event(clim_tid, &schema_temperature()).is_none());
+
+    // 2. Dimmable light ON with absent brightness -> emits brightness@1 level=1.0 & advertises brightness@1!
+    let dim_tid = bus.paths().resolve(&p("/ha/hallway/hall_dimmer")).unwrap();
+    let dim_rec = bus.paths().get(dim_tid).unwrap();
+    assert!(dim_rec.schemas_accepted.contains(&schema_brightness()));
+    let dim_br = bus.retained_event(dim_tid, &schema_brightness()).unwrap();
+    assert_eq!(dim_br.payload["level"], json!(1.0));
+
+    // 3. On/off-only light -> does NOT advertise or emit brightness@1 (renders as clean switch),
+    //    AND rejects brightness@1 requests instead of forwarding them to HA!
+    let relay_path = p("/ha/hallway/hall_relay");
+    let relay_tid = bus.paths().resolve(&relay_path).unwrap();
+    let relay_rec = bus.paths().get(relay_tid).unwrap();
+    assert!(!relay_rec.schemas_emitted.contains(&schema_brightness()));
+    assert!(!relay_rec.schemas_accepted.contains(&schema_brightness()));
+    assert!(relay_rec.schemas_accepted.contains(&schema_switch()));
+    assert!(bus.retained_event(relay_tid, &schema_brightness()).is_none());
+    let relay_sw = bus.retained_event(relay_tid, &schema_switch()).unwrap();
+    assert_eq!(relay_sw.payload["on"], json!(true));
+
+    let caller = principal("/clients/operator");
+    bus.grants()
+        .register_principal(caller.clone(), PrincipalKind::Human, SubscriberClass::Standard);
+    for action in [BusAction::Request, BusAction::Receive] {
+        bus.grants()
+            .add_grant(Grant::new(
+                caller.clone(),
+                action,
+                GrantTarget::PathGlob(pg("/ha/**")),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            ))
+            .unwrap();
+    }
+    let bad_bright_req = Event::request(
+        relay_tid,
+        relay_path,
+        schema_brightness(),
+        json!({ "level": 0.5 }),
+        2_000,
+        caller,
+        Origin::Human,
+    );
+    let bad_bright_resp = bus.request(bad_bright_req).await.unwrap();
+    assert_eq!(bad_bright_resp.schema, schema_ha_error());
+    assert_eq!(bad_bright_resp.payload["code"], json!("unsupported_projection"));
+    assert!(mock.recorded_service_calls().is_empty());
+
+    sup.shutdown_all();
+    mock.shutdown();
 }

@@ -32,17 +32,18 @@ use tracing::{debug, info, warn};
 
 use crate::error::BridgeError;
 use crate::projection::{
-    build_thing_path, detect_state_temperature_unit, project_ha_state_with_context,
-    schemas_for_state, service_confirmation_payload, stable_ha_key,
+    build_thing_path_with_leaf, detect_state_temperature_unit, light_supports_brightness,
+    project_ha_state_with_context, resolve_leaf_segment, sanitize_path_segment, schemas_for_state,
+    service_confirmation_payload, slugify_friendly_name, stable_ha_key,
     translate_request_to_service_with_unit, HaDomain, HaServiceCall, TemperatureUnit,
 };
 use crate::protocol::{
-    HaApiError, HaAreaRecord, HaClientMessage, HaConfigRecord, HaRegistryItem, HaServerMessage,
-    HaServiceTarget, HaStateChangedData, HaStateObject,
+    HaApiError, HaAreaRecord, HaClientMessage, HaConfigRecord, HaDeviceItem, HaRegistryItem,
+    HaServerMessage, HaServiceTarget, HaStateChangedData, HaStateObject,
 };
 use crate::schemas::{
-    accepted_schema_names, emitted_schema_names, register_standard_schemas, schema_ha_confirmation,
-    schema_ha_error,
+    accepted_schema_names, emitted_schema_names, register_standard_schemas, schema_brightness,
+    schema_ha_confirmation, schema_ha_error,
 };
 use crate::transport::{TungsteniteTransport, WsConnection, WsTransport};
 
@@ -509,26 +510,78 @@ struct ThingBinding {
     ha_id: String,
     domain: HaDomain,
     temperature_unit: Option<TemperatureUnit>,
+    supports_brightness: bool,
+    base_area: Option<String>,
+    base_leaf: String,
 }
 
 #[derive(Debug, Default)]
 struct BridgeRegistryState {
     instance_temp_unit: TemperatureUnit,
     areas: HashMap<String, String>,
+    devices: HashMap<String, HaDeviceItem>,
     registry: HashMap<String, HaRegistryItem>,
     key_to_binding: HashMap<String, ThingBinding>,
     ha_id_to_key: HashMap<String, String>,
     thing_id_to_key: HashMap<ThingId, String>,
+    path_to_key: HashMap<Path, String>,
+}
+
+fn non_empty_str(opt: Option<&str>) -> Option<&str> {
+    opt.map(str::trim).filter(|s| !s.is_empty())
 }
 
 impl BridgeRegistryState {
+    fn device_for(&self, ha_id: &str) -> Option<&HaDeviceItem> {
+        let reg = self.registry.get(ha_id)?;
+        let dev_id = non_empty_str(reg.device_id.as_deref())?;
+        self.devices.get(dev_id)
+    }
+
     fn area_for(&self, ha_id: &str) -> Option<&str> {
         let reg = self.registry.get(ha_id)?;
-        let area_id = reg.area_id.as_deref()?;
+        let area_id = non_empty_str(reg.area_id.as_deref()).or_else(|| {
+            non_empty_str(reg.device_id.as_deref())
+                .and_then(|dev_id| self.devices.get(dev_id))
+                .and_then(|dev| non_empty_str(dev.area_id.as_deref()))
+        })?;
+        // Prefer the human-readable area display name when it yields a non-empty ASCII slug;
+        // fall back to `area_id` (which HA keeps ASCII) so non-ASCII area names never collapse
+        // into `unassigned`.
         self.areas
             .get(area_id)
             .map(String::as_str)
+            .filter(|name| slugify_friendly_name(name).is_some())
             .or(Some(area_id))
+    }
+
+    fn resolve_unique_path(
+        &self,
+        prefix: &Path,
+        area_name: Option<&str>,
+        base_leaf: &str,
+        fallback_ha_id: &str,
+        owner_key: &str,
+    ) -> Result<Path, BridgeError> {
+        let base = build_thing_path_with_leaf(prefix, area_name, base_leaf)?;
+        match self.path_to_key.get(&base) {
+            None => return Ok(base),
+            Some(existing_owner) if existing_owner == owner_key => return Ok(base),
+            Some(_) => {}
+        }
+        // Bound the numeric collision search so a hostile remote with many identical friendly
+        // names cannot induce quadratic scans; fall back to the sanitized wire identifier.
+        for suffix in 2u32..=1_024 {
+            let suffixed_leaf = format!("{base_leaf}_{suffix}");
+            let candidate = build_thing_path_with_leaf(prefix, area_name, &suffixed_leaf)?;
+            match self.path_to_key.get(&candidate) {
+                None => return Ok(candidate),
+                Some(existing_owner) if existing_owner == owner_key => return Ok(candidate),
+                Some(_) => {}
+            }
+        }
+        let fallback_leaf = sanitize_path_segment(fallback_ha_id);
+        build_thing_path_with_leaf(prefix, area_name, &fallback_leaf)
     }
 
     fn binding_by_thing(&self, thing_id: ThingId) -> Option<&ThingBinding> {
@@ -1051,18 +1104,47 @@ impl HaBridgeAdapter {
             }
         }
 
-        // 2. Registry list for stable unique_id + area_id mapping (gracefully degrades).
+        // 1b. Device registry for device-level area_id and user-assigned device names
+        //     (gracefully degrades if server omits or denies it).
+        let dev_req_id = alloc_id(next_id);
+        send_message(conn, &HaClientMessage::DeviceRegistryList { id: dev_req_id }).await?;
+        match await_result_for(conn, dev_req_id, self.config.sync_timeout, shutdown).await? {
+            Ok(Some(val)) => match serde_json::from_value::<Vec<HaDeviceItem>>(val) {
+                Ok(devices) => {
+                    state.devices.clear();
+                    for device in devices {
+                        state.devices.insert(device.id.clone(), device);
+                    }
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to parse config/device_registry/list response");
+                }
+            },
+            Ok(None) => {}
+            Err(api_err) => {
+                debug!(
+                    code = %api_err.code,
+                    message = %api_err.message,
+                    "device registry unavailable; falling back to entity-level areas"
+                );
+            }
+        }
+
+        // 2. Registry list for stable unique_id + area_id + device_id mapping (gracefully degrades).
         let reg_req_id = alloc_id(next_id);
         send_message(conn, &HaClientMessage::RegistryList { id: reg_req_id }).await?;
         match await_result_for(conn, reg_req_id, self.config.sync_timeout, shutdown).await? {
-            Ok(Some(val)) => {
-                if let Ok(entries) = serde_json::from_value::<Vec<HaRegistryItem>>(val) {
+            Ok(Some(val)) => match serde_json::from_value::<Vec<HaRegistryItem>>(val) {
+                Ok(entries) => {
                     state.registry.clear();
                     for entry in entries {
                         state.registry.insert(entry.ha_id.clone(), entry);
                     }
                 }
-            }
+                Err(err) => {
+                    warn!(error = %err, "failed to parse config/entity_registry/list response");
+                }
+            },
             Ok(None) => {}
             Err(api_err) => {
                 debug!(
@@ -1087,7 +1169,15 @@ impl HaBridgeAdapter {
                     });
                 }
             };
-        let snapshots: Vec<HaStateObject> = serde_json::from_value(states_val)?;
+        let mut snapshots: Vec<HaStateObject> = serde_json::from_value(states_val)?;
+        // Sort deterministically by stable key (pinned to immutable unique_id when present)
+        // with wire identifier as tie-breaker so collision suffixes stay order-stable across
+        // restarts and entity_id renames.
+        snapshots.sort_by(|a, b| {
+            let ka = stable_ha_key(&a.ha_id, state.registry.get(&a.ha_id));
+            let kb = stable_ha_key(&b.ha_id, state.registry.get(&b.ha_id));
+            ka.cmp(&kb).then_with(|| a.ha_id.cmp(&b.ha_id))
+        });
         for snapshot in &snapshots {
             self.reconcile_and_emit_state(ctx, state, snapshot);
         }
@@ -1122,15 +1212,7 @@ impl HaBridgeAdapter {
             return;
         }
 
-        let reg_item = state.registry.get(&snapshot.ha_id);
-        let canonical_key = stable_ha_key(&snapshot.ha_id, reg_item);
-        let area_name = state.area_for(&snapshot.ha_id);
-        let Ok(desired_path) =
-            build_thing_path(&self.config.owned_prefix, area_name, &snapshot.ha_id)
-        else {
-            warn!(ha_id = %snapshot.ha_id, "failed to construct valid Totem Path");
-            return;
-        };
+        let canonical_key = stable_ha_key(&snapshot.ha_id, state.registry.get(&snapshot.ha_id));
         let observed_temp_unit = detect_state_temperature_unit(snapshot);
 
         // Resolve existing binding consistently across live events & resyncs to avoid
@@ -1145,11 +1227,13 @@ impl HaBridgeAdapter {
             if prev_key.starts_with("id:") && canonical_key.starts_with("uid:") {
                 if let Some(binding) = state.key_to_binding.remove(&prev_key) {
                     let tid = binding.thing_id;
+                    let bound_path = binding.path.clone();
                     state.key_to_binding.insert(canonical_key.clone(), binding);
                     state
                         .ha_id_to_key
                         .insert(snapshot.ha_id.clone(), canonical_key.clone());
                     state.thing_id_to_key.insert(tid, canonical_key.clone());
+                    state.path_to_key.insert(bound_path, canonical_key.clone());
                     Some(canonical_key.clone())
                 } else {
                     None
@@ -1161,20 +1245,79 @@ impl HaBridgeAdapter {
             None
         };
 
-        let binding = if let Some(active_key) = resolved_key {
+        let owner_key = resolved_key.as_deref().unwrap_or(canonical_key.as_str());
+        let reg_item = state.registry.get(&snapshot.ha_id);
+        let device_item = state.device_for(&snapshot.ha_id);
+        let area_name = state.area_for(&snapshot.ha_id).map(str::to_owned);
+        let base_leaf = resolve_leaf_segment(snapshot, reg_item, device_item);
+        let supports_brightness = domain == HaDomain::Light && light_supports_brightness(snapshot);
+
+        // If an existing binding's (area, base_leaf) did not change, keep its already-assigned
+        // path in O(1) without re-walking collision suffixes and without silently promoting a
+        // `_2` Thing into a vacated base path owned by another device.
+        let desired_path = if let Some(active_key) = resolved_key.as_deref() {
             let existing = state
                 .key_to_binding
-                .get_mut(&active_key)
+                .get(active_key)
                 .expect("resolved key must exist");
-            if let Some(unit) = observed_temp_unit {
-                existing.temperature_unit = Some(unit);
+            if existing.base_area == area_name && existing.base_leaf == base_leaf {
+                existing.path.clone()
+            } else {
+                let Ok(path) = state.resolve_unique_path(
+                    &self.config.owned_prefix,
+                    area_name.as_deref(),
+                    &base_leaf,
+                    &snapshot.ha_id,
+                    owner_key,
+                ) else {
+                    warn!(ha_id = %snapshot.ha_id, "failed to construct valid Totem Path");
+                    return;
+                };
+                path
             }
-            if existing.path != desired_path {
-                match ctx.rename_path(&existing.path, desired_path.clone()) {
-                    Ok(_) => existing.path = desired_path,
+        } else {
+            let Ok(path) = state.resolve_unique_path(
+                &self.config.owned_prefix,
+                area_name.as_deref(),
+                &base_leaf,
+                &snapshot.ha_id,
+                owner_key,
+            ) else {
+                warn!(ha_id = %snapshot.ha_id, "failed to construct valid Totem Path");
+                return;
+            };
+            path
+        };
+
+        let binding = if let Some(active_key) = resolved_key {
+            let (old_path, old_ha_id) = {
+                let existing = state
+                    .key_to_binding
+                    .get_mut(&active_key)
+                    .expect("resolved key must exist");
+                if let Some(unit) = observed_temp_unit {
+                    existing.temperature_unit = Some(unit);
+                }
+                existing.supports_brightness = supports_brightness;
+                (existing.path.clone(), existing.ha_id.clone())
+            };
+
+            if old_path != desired_path {
+                match ctx.rename_path(&old_path, desired_path.clone()) {
+                    Ok(_) => {
+                        state.path_to_key.remove(&old_path);
+                        state
+                            .path_to_key
+                            .insert(desired_path.clone(), active_key.clone());
+                        if let Some(existing) = state.key_to_binding.get_mut(&active_key) {
+                            existing.path = desired_path;
+                            existing.base_area = area_name;
+                            existing.base_leaf = base_leaf;
+                        }
+                    }
                     Err(err) => {
                         warn!(
-                            from = %existing.path,
+                            from = %old_path,
                             to = %desired_path,
                             error = %err,
                             "could not move bridged Thing path; keeping previous mount"
@@ -1182,14 +1325,20 @@ impl HaBridgeAdapter {
                     }
                 }
             }
-            if existing.ha_id != snapshot.ha_id {
-                state.ha_id_to_key.remove(&existing.ha_id);
-                existing.ha_id = snapshot.ha_id.clone();
+            if old_ha_id != snapshot.ha_id {
+                state.ha_id_to_key.remove(&old_ha_id);
                 state
                     .ha_id_to_key
-                    .insert(snapshot.ha_id.clone(), active_key);
+                    .insert(snapshot.ha_id.clone(), active_key.clone());
+                if let Some(existing) = state.key_to_binding.get_mut(&active_key) {
+                    existing.ha_id = snapshot.ha_id.clone();
+                }
             }
-            existing.clone()
+            state
+                .key_to_binding
+                .get(&active_key)
+                .expect("resolved key must exist")
+                .clone()
         } else {
             let (emitted, accepted) = schemas_for_state(snapshot);
             let thing_id = match ctx.register_thing(desired_path.clone(), emitted, accepted) {
@@ -1205,10 +1354,13 @@ impl HaBridgeAdapter {
             };
             let created = ThingBinding {
                 thing_id,
-                path: desired_path,
+                path: desired_path.clone(),
                 ha_id: snapshot.ha_id.clone(),
                 domain,
                 temperature_unit: observed_temp_unit,
+                supports_brightness,
+                base_area: area_name,
+                base_leaf,
             };
             state
                 .key_to_binding
@@ -1216,7 +1368,10 @@ impl HaBridgeAdapter {
             state
                 .ha_id_to_key
                 .insert(snapshot.ha_id.clone(), canonical_key.clone());
-            state.thing_id_to_key.insert(thing_id, canonical_key);
+            state
+                .thing_id_to_key
+                .insert(thing_id, canonical_key.clone());
+            state.path_to_key.insert(desired_path, canonical_key);
             created
         };
 
@@ -1357,6 +1512,22 @@ impl HaBridgeAdapter {
             );
             return Ok(());
         };
+
+        if binding.domain == HaDomain::Light
+            && request.schema == schema_brightness()
+            && !binding.supports_brightness
+        {
+            emit_error_response(
+                ctx,
+                &request,
+                "unsupported_projection",
+                &format!(
+                    "light '{}' is on/off-only and does not support brightness@1",
+                    binding.ha_id
+                ),
+            );
+            return Ok(());
+        }
 
         let target_unit = state.effective_temp_unit(binding);
         let call = match translate_request_to_service_with_unit(

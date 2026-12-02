@@ -35,6 +35,10 @@ pub enum HaClientMessage {
     #[serde(rename = "config/area_registry/list")]
     AreaRegistryList { id: u64 },
 
+    /// Request the remote device registry (`config/device_registry/list`) for device-level areas and names.
+    #[serde(rename = "config/device_registry/list")]
+    DeviceRegistryList { id: u64 },
+
     /// Subscribe to live remote bus events (typically `state_changed`).
     #[serde(rename = "subscribe_events")]
     SubscribeEvents {
@@ -72,6 +76,9 @@ impl fmt::Debug for HaClientMessage {
             Self::RegistryList { id } => f.debug_struct("RegistryList").field("id", id).finish(),
             Self::AreaRegistryList { id } => {
                 f.debug_struct("AreaRegistryList").field("id", id).finish()
+            }
+            Self::DeviceRegistryList { id } => {
+                f.debug_struct("DeviceRegistryList").field("id", id).finish()
             }
             Self::SubscribeEvents { id, event_type } => f
                 .debug_struct("SubscribeEvents")
@@ -260,6 +267,8 @@ pub struct HaRegistryItem {
     #[serde(default)]
     pub area_id: Option<String>,
     #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
     pub original_name: Option<String>,
@@ -267,6 +276,18 @@ pub struct HaRegistryItem {
     pub platform: Option<String>,
     #[serde(default)]
     pub disabled_by: Option<Value>,
+}
+
+/// One record returned by `config/device_registry/list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HaDeviceItem {
+    pub id: String,
+    #[serde(default)]
+    pub area_id: Option<String>,
+    #[serde(default)]
+    pub name_by_user: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 /// One record returned by `config/area_registry/list`.

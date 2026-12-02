@@ -38,6 +38,11 @@ pub fn schema_lock() -> SchemaName {
     SchemaName::parse("lock@1").expect("static schema valid")
 }
 
+/// Standard physical barrier/cover schema (`cover@1`), classified [`SafetyClass::Critical`].
+pub fn schema_cover() -> SchemaName {
+    SchemaName::parse("cover@1").expect("static schema valid")
+}
+
 /// Standard climate setpoint/mode schema (`thermostat@1`).
 pub fn schema_thermostat() -> SchemaName {
     SchemaName::parse("thermostat@1").expect("static schema valid")
@@ -143,6 +148,23 @@ pub fn standard_schemas() -> Vec<Schema> {
         .with_safety(SafetyClass::Critical)
         .with_description("Physical lock state and actuation (SafetyClass::Critical)"),
         Schema::new(
+            schema_cover(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "position": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "tilt": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "state": { "type": "string" },
+                    "action": { "type": "string" }
+                }
+            }),
+        )
+        .with_retained(true)
+        .with_safety(SafetyClass::Critical)
+        .with_description(
+            "Normalized barrier/cover position and actuation (SafetyClass::Critical)",
+        ),
+        Schema::new(
             schema_thermostat(),
             json!({
                 "type": "object",
@@ -216,6 +238,7 @@ pub fn emitted_schema_names() -> Vec<SchemaName> {
         schema_humidity(),
         schema_motion(),
         schema_lock(),
+        schema_cover(),
         schema_thermostat(),
         schema_state(),
         schema_ha_confirmation(),
@@ -229,6 +252,7 @@ pub fn accepted_schema_names() -> Vec<SchemaName> {
         schema_switch(),
         schema_brightness(),
         schema_lock(),
+        schema_cover(),
         schema_thermostat(),
         schema_state(),
     ]
