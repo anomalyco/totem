@@ -96,6 +96,36 @@ impl EgressPolicy {
         self
     }
 
+    /// Validates only the hostname before DNS resolution (blocking `EgressRule::None`,
+    /// cloud-metadata hostnames, and non-matching `HostPattern` rules without touching
+    /// the resolver). Callers MUST still invoke [`Self::check_host_and_ips`] with the
+    /// resolved IP addresses before connecting.
+    pub fn check_host_only(&self, host: &str) -> SdkResult<()> {
+        let normalized_host = host.trim_matches(['[', ']']).to_ascii_lowercase();
+        if !self.allow_cloud_metadata && is_cloud_metadata_host(&normalized_host) {
+            return Err(SdkError::EgressDenied(format!(
+                "cloud metadata host '{normalized_host}' is blocked"
+            )));
+        }
+        match &self.rule {
+            EgressRule::None => Err(SdkError::EgressDenied(
+                "egress policy is EgressRule::None".to_string(),
+            )),
+            EgressRule::LocalOnly { .. } => Ok(()),
+            EgressRule::HostPattern { hosts } => {
+                if !hosts
+                    .iter()
+                    .any(|pat| host_pattern_matches(pat, &normalized_host))
+                {
+                    return Err(SdkError::EgressDenied(format!(
+                        "host '{normalized_host}' does not match allowed HostPattern list"
+                    )));
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Validates a host and its resolved IP addresses synchronously.
     pub fn check_host_and_ips(&self, host: &str, ips: &[IpAddr]) -> SdkResult<()> {
         // M12: an empty resolution must fail closed, never silently pass validation.

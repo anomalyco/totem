@@ -173,7 +173,7 @@ impl TungsteniteTransport {
 
         // 1a. Validate the host name *before* DNS so cloud metadata hostnames are refused
         //     even when they cannot resolve (the decision must not depend on DNS answers).
-        self.policy.check_host_and_ips(&host, &[])?;
+        self.policy.check_host_only(&host)?;
 
         let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
             .await

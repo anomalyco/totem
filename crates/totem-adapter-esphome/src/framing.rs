@@ -1080,7 +1080,7 @@ impl EsphomeConnector for TcpEsphomeConnector {
 
         // Cheap pre-check before any DNS query: a blocked hostname (for example a
         // cloud metadata alias) fails immediately without touching the resolver.
-        self.egress.check_host_and_ips(host, &[])?;
+        self.egress.check_host_only(host)?;
 
         let lookup = tokio::net::lookup_host((host, self.port));
         let resolved = tokio::time::timeout(self.connect_timeout, lookup)

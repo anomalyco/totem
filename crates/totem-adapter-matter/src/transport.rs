@@ -289,7 +289,7 @@ impl WsTransport for TungsteniteTransport {
 
         // Host-level checks (cloud metadata names and HostPattern matching) run before DNS
         // so a blocked name cannot even be resolved.
-        self.policy.check_host_and_ips(&endpoint.host, &[])?;
+        self.policy.check_host_only(&endpoint.host)?;
 
         let connect_timeout = self.connect_timeout;
         let host_for_error = endpoint.host.clone();
