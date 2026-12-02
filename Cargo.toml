@@ -39,6 +39,7 @@ members = [
     "crates/totem-adapter-calendar",
     "crates/totem-adapter-weather",
     "crates/totem-adapter-setup",
+    "crates/totem-adapter-helpers",
     "crates/totem-mcp",
     "crates/totem-cli",
 ]
