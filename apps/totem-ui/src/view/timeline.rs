@@ -14,7 +14,6 @@ use crate::state::{
     EventFilter, Msg, State, dispatch, human_actor_name, human_event_context, human_event_headline,
     human_room_name, human_thing_name, parent_prefix,
 };
-use crate::theme;
 use crate::view::{
     GUTTER, HEADER_HEIGHT, INSPECTOR_WIDTH, TITLEBAR_INSET, error_banner, signal_danger,
     signal_warn,
@@ -33,35 +32,33 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
     let active_room = s.selected_room.clone();
 
     let filter_pills = EventFilter::ALL.into_iter().fold(
-        theme::glass_well(
-            row()
-                .key("timeline-filters")
-                .role("radiogroup")
-                .label("Timeline filter")
-                .center_y()
-                .gap(2.0)
-                .padding(2.0),
-            dark,
-            14.0,
-        ),
+        row()
+            .key("timeline-filters")
+            .role("radiogroup")
+            .label("Timeline filter")
+            .center_y()
+            .gap(2.0)
+            .padding(2.0)
+            .radius(14.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_muted),
         |r, f| {
             let active = s.event_filter == f;
-            let tab_base = el()
-                .key(format!("tl-filter-{}", f.label()))
-                .role("radio")
-                .label(f.label())
-                .checked(active)
-                .focusable(true)
-                .h(24.0)
-                .px(11.0)
-                .center();
-            let styled = if active {
-                theme::glass_active_lens(tab_base, dark, 12.0)
-            } else {
-                tab_base.radius(12.0).fill(Color::TRANSPARENT)
-            };
             r.child(
-                styled
+                el().key(format!("tl-filter-{}", f.label()))
+                    .role("radio")
+                    .label(f.label())
+                    .checked(active)
+                    .focusable(true)
+                    .h(24.0)
+                    .px(11.0)
+                    .center()
+                    .radius(12.0)
+                    .fill(if active {
+                        k.c.layer_03
+                    } else {
+                        Color::TRANSPARENT
+                    })
                     .hover(if active {
                         Color::TRANSPARENT
                     } else {
@@ -432,15 +429,14 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
             )
     });
 
-    let summary_card = theme::glass_slab(
-        col()
-            .key("why-summary")
-            .w_full()
-            .padding(14.0)
-            .gap(10.0),
-        dark,
-        14.0,
-    )
+    let summary_card = col()
+        .key("why-summary")
+        .w_full()
+        .padding(14.0)
+        .gap(10.0)
+        .fill(k.c.layer_01)
+        .radius(12.0)
+        .border(1.0, k.c.border_muted)
         .child(
             col()
                 .w_full()
@@ -473,11 +469,13 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
         .children(trust_callout);
 
     // Visual 3-step causal node chain in plain English with unbroken vertical connector.
-    let mut chain_card = theme::glass_slab(
-        col().key("why-chain-card").w_full().padding(10.0),
-        dark,
-        14.0,
-    );
+    let mut chain_card = col()
+        .key("why-chain-card")
+        .w_full()
+        .padding(10.0)
+        .fill(k.c.layer_01)
+        .radius(12.0)
+        .border(1.0, k.c.border_muted);
 
     let chain_len = chain.len();
     for (idx, hop) in chain.iter().enumerate() {
@@ -664,16 +662,15 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
         };
         let schema_value = format!("{} · {}", ev.schema, human_schema_label(&ev.schema));
 
-        theme::glass_slab(
-            col()
-                .key("why-tech-body")
-                .w_full()
-                .padding(12.0)
-                .gap(10.0),
-            dark,
-            14.0,
-        )
-        .clip_rounded(14.0)
+        col()
+            .key("why-tech-body")
+            .w_full()
+            .padding(12.0)
+            .gap(10.0)
+            .fill(k.c.layer_01)
+            .radius(12.0)
+            .border(1.0, k.c.border_muted)
+            .clip_rounded(12.0)
             .child(tech_kv(k, "Path", &ev.path))
             .child(tech_kv_wrap(k, "Message schema", &schema_value))
             .child(tech_kv_wrap_action(
@@ -726,18 +723,16 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
         .child(chain_section)
         .child(col().w_full().gap(6.0).child(disclosure_hdr).children(tech_body));
 
-    theme::glass_rail(
-        col()
-            .key("trace-inspector")
-            .role("complementary")
-            .label("Why did this happen")
-            .w(INSPECTOR_WIDTH)
-            .h_full(),
-        dark,
-    )
-    .child(hdr)
-    .child(el().w_full().h(1.0).fill(theme::glass_hairline(dark)).a11y_hidden())
-    .child(body)
+    col()
+        .key("trace-inspector")
+        .role("complementary")
+        .label("Why did this happen")
+        .w(INSPECTOR_WIDTH)
+        .h_full()
+        .fill(k.c.bg_deep)
+        .child(hdr)
+        .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
+        .child(body)
 }
 
 fn summary_stat_fixed(k: &Kit, label: &str, value: &str, width: f32) -> El {

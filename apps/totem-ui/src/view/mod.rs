@@ -20,7 +20,6 @@ use rune_kit::{
 use rune_theme_opencode::icons;
 
 use crate::state::{ConnectionStatus, Msg, Section, State, dispatch};
-use crate::theme;
 use crate::view::controls::pill_action_button_compact;
 
 pub(super) const RAIL_WIDTH: f32 = 224.0;
@@ -50,7 +49,7 @@ pub fn is_dark(s: &State, cx: &Cx<State>) -> bool {
 /// Pure view entry point for native, web (`wasm32`), and headless snaps.
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = is_dark(s, cx);
-    let k = theme::kit(dark);
+    let k = rune_theme_opencode::kit(dark);
     let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
 
     let mut overlays = Vec::new();
@@ -66,27 +65,19 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         build_home_switcher_dialog(s, k, dark, &mut overlays);
     }
 
-    let shell = theme::obsidian_shell(
-        row()
-            .key("totem-shell")
-            .role("main")
-            .w_full()
-            .h_full()
-            .pt(safe_top)
-            .pr(safe_right)
-            .pb(safe_bottom)
-            .pl(safe_left),
-        dark,
-    )
-    .child(left_rail(s, k, dark))
-    .child(
-        el().key("rail-sep")
-            .w(1.0)
-            .h_full()
-            .fill(theme::glass_hairline(dark))
-            .a11y_hidden(),
-    )
-    .child(main_pane);
+    let shell = row()
+        .key("totem-shell")
+        .role("main")
+        .w_full()
+        .h_full()
+        .pt(safe_top)
+        .pr(safe_right)
+        .pb(safe_bottom)
+        .pl(safe_left)
+        .fill(k.c.bg_base)
+        .child(left_rail(s, k, dark))
+        .child(el().key("rail-sep").w(1.0).h_full().fill(k.c.border_muted).a11y_hidden())
+        .child(main_pane);
 
     rune_kit::root(shell, overlays)
 }
@@ -182,7 +173,6 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
 
     rooms = rooms.child(room_row(
         k,
-        dark,
         "room-all",
         "All rooms",
         s.home_things_count(),
@@ -195,7 +185,6 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
             room_filter_active && s.selected_room.as_deref() == Some(room.label.as_str());
         rooms = rooms.child(room_row(
             k,
-            dark,
             &format!("room-{}", room.label),
             &room.label,
             room.count,
@@ -263,23 +252,21 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
                 ),
         );
 
-    theme::glass_rail(
-        col()
-            .key("left-rail")
-            .role("navigation")
-            .label("Primary navigation")
-            .w(RAIL_WIDTH)
-            .h_full(),
-        dark,
-    )
-    .child(header)
-    // Same total height as every workspace header, so this rule continues across the window.
-    .child(el().key("rail-hdr-sep").w_full().h(1.0).fill(theme::glass_hairline(dark)).a11y_hidden())
-    .child(nav)
-    .child(el().key("rail-nav-sep").w_full().h(1.0).fill(theme::glass_hairline(dark)).a11y_hidden())
-    .child(rooms)
-    .child(el().key("rail-ftr-sep").w_full().h(1.0).fill(theme::glass_hairline(dark)).a11y_hidden())
-    .child(footer)
+    col()
+        .key("left-rail")
+        .role("navigation")
+        .label("Primary navigation")
+        .w(RAIL_WIDTH)
+        .h_full()
+        .fill(k.c.bg_deep)
+        .child(header)
+        // Same total height as every workspace header, so this rule continues across the window.
+        .child(el().key("rail-hdr-sep").w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
+        .child(nav)
+        .child(el().key("rail-nav-sep").w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
+        .child(rooms)
+        .child(el().key("rail-ftr-sep").w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
+        .child(footer)
 }
 
 fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, overlays: &mut Vec<El>) {
@@ -511,15 +498,16 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, overlays: &mut Vec
         .build(k, overlays);
 }
 
-fn totem_mark(_k: &Kit, dark: bool) -> El {
+fn totem_mark(k: &Kit, dark: bool) -> El {
     let accent = rune_theme_opencode::brand(dark);
-    theme::glass_pill_secondary(
-        el().key("totem-mark").size(24.0, 24.0).center(),
-        dark,
-        7.0,
-    )
-    .child(icon(&icons::CUBE, 13.0).color(accent).a11y_hidden())
-    .a11y_hidden()
+    el().key("totem-mark")
+        .size(22.0, 22.0)
+        .center()
+        .radius(6.0)
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_muted)
+        .child(icon(&icons::CUBE, 13.0).color(accent).a11y_hidden())
+        .a11y_hidden()
 }
 
 fn nav_row(
@@ -532,7 +520,7 @@ fn nav_row(
     attention: bool,
 ) -> El {
     let icon_color = if selected {
-        theme::aqua_text(dark)
+        k.c.icon_base
     } else {
         k.c.icon_muted
     };
@@ -552,7 +540,7 @@ fn nav_row(
             })
     });
 
-    let base = row()
+    row()
         .key(section.key())
         .role("tab")
         .label(section.title())
@@ -562,13 +550,13 @@ fn nav_row(
         .h(32.0)
         .px(10.0)
         .center_y()
-        .gap(9.0);
-    let styled = if selected {
-        theme::glass_active_lens(base, dark, k.radius.lg)
-    } else {
-        base.radius(k.radius.lg).fill(Color::TRANSPARENT)
-    };
-    styled
+        .gap(9.0)
+        .radius(k.radius.lg)
+        .fill(if selected {
+            k.c.layer_02
+        } else {
+            Color::TRANSPARENT
+        })
         .hover(k.c.hover)
         .press(k.c.pressed)
         .on_press_tx(move |s: &mut State, tx| dispatch(s, Msg::SelectSection(section), tx))
@@ -587,7 +575,6 @@ fn nav_row(
 
 fn room_row(
     k: &Kit,
-    dark: bool,
     key: &str,
     label: &str,
     count: usize,
@@ -600,7 +587,7 @@ fn room_row(
         k.c.text_muted
     };
 
-    let base = row()
+    row()
         .key(key)
         .role("button")
         .label(label)
@@ -611,13 +598,13 @@ fn room_row(
         .px(10.0)
         .center_y()
         .justify_between()
-        .gap(8.0);
-    let styled = if selected {
-        theme::glass_active_lens(base, dark, k.radius.lg)
-    } else {
-        base.radius(k.radius.lg).fill(Color::TRANSPARENT)
-    };
-    styled
+        .gap(8.0)
+        .radius(k.radius.lg)
+        .fill(if selected {
+            k.c.layer_02
+        } else {
+            Color::TRANSPARENT
+        })
         .hover(k.c.hover)
         .press(k.c.pressed)
         .on_press_tx(move |s: &mut State, tx| {
@@ -635,11 +622,7 @@ fn room_row(
         .child(
             text(count.to_string())
                 .font(ty_mono_sm())
-                .color(if selected {
-                    theme::aqua_text(dark)
-                } else {
-                    k.c.text_muted
-                })
+                .color(k.c.text_muted)
                 .a11y_hidden(),
         )
 }

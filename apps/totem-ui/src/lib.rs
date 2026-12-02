@@ -10,7 +10,6 @@ pub mod nl_parser;
 pub mod protocol;
 pub mod sse;
 pub mod state;
-pub mod theme;
 pub mod view;
 
 use rune::{App, AppSpec, ColorScheme};

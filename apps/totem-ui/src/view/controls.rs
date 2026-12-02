@@ -6,12 +6,11 @@
 //! - Unified thermostat pill stepper (`−  21.5°  +`)
 
 use rune::tok::motion;
-use rune::{Align, Drag, El, Icon, Key, KeyEvent, Phase, TextStyle, Tx, el, icon, row, text};
+use rune::{Align, Color, Drag, El, Icon, Key, KeyEvent, Phase, TextStyle, Tx, el, icon, row, text};
 use rune_kit::Kit;
 use rune_theme_opencode::icons;
 
 use crate::state::{Msg, State, THERMOSTAT_STEP_C, dispatch};
-use crate::theme;
 
 pub const PILL_HEIGHT: f32 = 34.0;
 const PILL_RADIUS: f32 = PILL_HEIGHT / 2.0;
@@ -24,6 +23,14 @@ pub fn dimmer_pill(k: &Kit, dark: bool, path: &str, name: &str, level: f32, widt
     let pct = (clamped * 100.0).round() as u32;
     let is_on = pct > 0;
 
+    let fill_color = rune_theme_opencode::scale("amber", dark, 8);
+    let track_bg = if dark { k.c.layer_02 } else { k.c.layer_03 };
+    let track_border = if is_on {
+        rune_theme_opencode::scale("amber", dark, 7)
+    } else {
+        k.c.border_base
+    };
+
     let fill_w = if is_on {
         (clamped * width).max(26.0)
     } else {
@@ -31,9 +38,9 @@ pub fn dimmer_pill(k: &Kit, dark: bool, path: &str, name: &str, level: f32, widt
     };
     let handle_x = (fill_w - 11.0).clamp(8.0, (width - 52.0).max(8.0));
     let handle_color = if dark {
-        theme::rgba(232, 255, 253, 0.92)
+        k.c.white.alpha(0.92)
     } else {
-        theme::rgba(255, 255, 255, 0.90)
+        k.c.black.alpha(0.55)
     };
 
     let readout = if is_on {
@@ -49,24 +56,19 @@ pub fn dimmer_pill(k: &Kit, dark: bool, path: &str, name: &str, level: f32, widt
     // the thumb back if the gesture is cancelled. Rune keeps it in the pointer's drag state for
     // the whole gesture and hands it back on every later phase, so a re-render mid-drag cannot
     // reset it — only `Phase::Down` writes it, and only from the level drawn right now.
-    let base_track = theme::glass_well(
-        el().key(format!("dimmer-{path}"))
-            .role("slider")
-            .label(format!("{name} brightness"))
-            .description(readout.clone())
-            .focusable(true)
-            .w(width)
-            .h(PILL_HEIGHT),
-        dark,
-        PILL_RADIUS,
-    );
-    let mut track = if is_on {
-        theme::active_aqua_rim(base_track, dark)
-    } else {
-        base_track
-    }
-    .clip_rounded(PILL_RADIUS)
-    .motion(motion::SNAPPY)
+    let mut track = el()
+        .key(format!("dimmer-{path}"))
+        .role("slider")
+        .label(format!("{name} brightness"))
+        .description(readout.clone())
+        .focusable(true)
+        .w(width)
+        .h(PILL_HEIGHT)
+        .radius(PILL_RADIUS)
+        .fill(track_bg)
+        .border(1.0, track_border)
+        .clip_rounded(PILL_RADIUS)
+        .motion(motion::SNAPPY)
         .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
             let w = d.w.max(1.0);
             let frac = (d.x / w).clamp(0.0, 1.0);
@@ -138,15 +140,13 @@ pub fn dimmer_pill(k: &Kit, dark: bool, path: &str, name: &str, level: f32, widt
     if is_on {
         track = track
             .child(
-                theme::aqua_light_fill(
-                    el().key(format!("dimmer-fill-{path}"))
-                        .absolute(0.0, 0.0)
-                        .w(fill_w)
-                        .h(PILL_HEIGHT),
-                    dark,
-                    PILL_RADIUS,
-                )
-                .a11y_hidden(),
+                el().key(format!("dimmer-fill-{path}"))
+                    .absolute(0.0, 0.0)
+                    .w(fill_w)
+                    .h(PILL_HEIGHT)
+                    .radius(PILL_RADIUS)
+                    .fill(fill_color)
+                    .a11y_hidden(),
             )
             .child(
                 el().key(format!("dimmer-handle-{path}"))
@@ -169,11 +169,7 @@ pub fn dimmer_pill(k: &Kit, dark: bool, path: &str, name: &str, level: f32, widt
             .child(
                 text(readout)
                     .font(TextStyle::new(11.5, 550.0).mono().lh(15.0))
-                    .color(if !dark && pct >= 76 {
-                        k.c.text_inverse
-                    } else {
-                        k.c.text_base
-                    })
+                    .color(k.c.text_base)
                     .a11y_hidden(),
             ),
     )
@@ -194,6 +190,14 @@ pub fn cover_position_pill(
     let pct = (clamped * 100.0).round() as u32;
     let is_open = pct > 0;
 
+    let fill_color = rune_theme_opencode::scale("cobalt", dark, if dark { 7 } else { 6 });
+    let track_bg = if dark { k.c.layer_02 } else { k.c.layer_03 };
+    let track_border = if is_open {
+        rune_theme_opencode::scale("cobalt", dark, 6)
+    } else {
+        k.c.border_base
+    };
+
     let fill_w = if is_open {
         (clamped * width).max(26.0)
     } else {
@@ -201,9 +205,9 @@ pub fn cover_position_pill(
     };
     let handle_x = (fill_w - 11.0).clamp(8.0, (width - 56.0).max(8.0));
     let handle_color = if dark {
-        theme::rgba(232, 248, 255, 0.92)
+        k.c.white.alpha(0.92)
     } else {
-        theme::rgba(255, 255, 255, 0.90)
+        k.c.black.alpha(0.55)
     };
 
     let readout = if pct == 0 {
@@ -221,24 +225,19 @@ pub fn cover_position_pill(
     // puts the door back if the gesture is cancelled. Rune keeps it in the pointer's drag state
     // for the whole gesture and hands it back on every later phase, so a re-render mid-drag
     // cannot reset it — only `Phase::Down` writes it, and only from the position drawn right now.
-    let base_track = theme::glass_well(
-        el().key(format!("cover-slider-{path}"))
-            .role("slider")
-            .label(format!("{name} position"))
-            .description(readout.clone())
-            .focusable(true)
-            .w(width)
-            .h(PILL_HEIGHT),
-        dark,
-        PILL_RADIUS,
-    );
-    let mut track = if is_open {
-        theme::active_sapphire_rim(base_track, dark)
-    } else {
-        base_track
-    }
-    .clip_rounded(PILL_RADIUS)
-    .motion(motion::SNAPPY)
+    let mut track = el()
+        .key(format!("cover-slider-{path}"))
+        .role("slider")
+        .label(format!("{name} position"))
+        .description(readout.clone())
+        .focusable(true)
+        .w(width)
+        .h(PILL_HEIGHT)
+        .radius(PILL_RADIUS)
+        .fill(track_bg)
+        .border(1.0, track_border)
+        .clip_rounded(PILL_RADIUS)
+        .motion(motion::SNAPPY)
         .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
             let w = d.w.max(1.0);
             let frac = (d.x / w).clamp(0.0, 1.0);
@@ -320,15 +319,13 @@ pub fn cover_position_pill(
     if is_open {
         track = track
             .child(
-                theme::sapphire_cover_fill(
-                    el().key(format!("cover-fill-{path}"))
-                        .absolute(0.0, 0.0)
-                        .w(fill_w)
-                        .h(PILL_HEIGHT),
-                    dark,
-                    PILL_RADIUS,
-                )
-                .a11y_hidden(),
+                el().key(format!("cover-fill-{path}"))
+                    .absolute(0.0, 0.0)
+                    .w(fill_w)
+                    .h(PILL_HEIGHT)
+                    .radius(PILL_RADIUS)
+                    .fill(fill_color)
+                    .a11y_hidden(),
             )
             .child(
                 el().key(format!("cover-handle-{path}"))
@@ -362,11 +359,7 @@ pub fn cover_position_pill(
             .child(
                 text(readout)
                     .font(TextStyle::new(11.5, 550.0).mono().lh(15.0))
-                    .color(if !dark && pct >= 76 {
-                        k.c.text_inverse
-                    } else {
-                        k.c.text_base
-                    })
+                    .color(k.c.text_base)
                     .a11y_hidden(),
             ),
     )
@@ -427,12 +420,14 @@ fn pill_action_button_sized(
     on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
     let radius = height / 2.0;
-    let fg = if disabled {
-        k.c.text_faint
+    let (bg, border, fg) = if disabled && primary {
+        (k.c.layer_03, k.c.border_muted, k.c.text_faint)
     } else if primary {
-        k.c.text_inverse
+        (k.c.bg_inverse, Color::TRANSPARENT, k.c.text_inverse)
+    } else if dark {
+        (k.c.layer_02, k.c.border_base, k.c.text_base)
     } else {
-        k.c.text_base
+        (k.c.white, k.c.border_base, k.c.text_base)
     };
 
     let mut content = row().center_y().gap(6.0);
@@ -446,11 +441,11 @@ fn pill_action_button_sized(
     content = content.child(
         text(label)
             .font(k.ty.text_xsmall_medium)
-            .color(fg)
+            .color(if disabled { k.c.text_faint } else { fg })
             .a11y_hidden(),
     );
 
-    let base = el()
+    let mut btn = el()
         .key(key)
         .role("button")
         .label(label)
@@ -458,27 +453,21 @@ fn pill_action_button_sized(
         .focusable(!disabled)
         .h(height)
         .px(px)
-        .center();
-    let mut btn = if disabled {
-        base.radius(radius)
-            .fill(k.c.layer_02)
-            .border(1.0, k.c.border_muted)
-    } else if primary {
-        theme::crystal_pill_primary(base, dark, radius)
-    } else {
-        theme::glass_pill_secondary(base, dark, radius)
-    }
-    .hover(if primary {
-        k.c.contrast_hover
-    } else {
-        k.c.hover
-    })
-    .press(if primary {
-        k.c.contrast_pressed
-    } else {
-        k.c.pressed
-    })
-    .child(content);
+        .center()
+        .radius(radius)
+        .fill(bg)
+        .border(1.0, border)
+        .hover(if primary {
+            k.c.contrast_hover
+        } else {
+            k.c.hover
+        })
+        .press(if primary {
+            k.c.contrast_pressed
+        } else {
+            k.c.pressed
+        })
+        .child(content);
 
     if !disabled {
         btn = btn.on_press_tx(on_press);
@@ -488,6 +477,8 @@ fn pill_action_button_sized(
 
 /// Sleek unified thermostat pill stepper (`−  21.5°  +`).
 pub fn thermostat_pill(k: &Kit, dark: bool, path: &str, name: &str, target: Option<f64>) -> El {
+    let track_bg = if dark { k.c.layer_02 } else { k.c.layer_03 };
+    let cap_bg = if dark { k.c.layer_03 } else { k.c.white };
     let label_text = match target {
         Some(t) => format!("{t:.1}°"),
         None => "—".to_owned(),
@@ -495,72 +486,69 @@ pub fn thermostat_pill(k: &Kit, dark: bool, path: &str, name: &str, target: Opti
     let path_dec = path.to_owned();
     let path_inc = path.to_owned();
 
-    theme::glass_well(
-        row()
-            .key(format!("thermo-pill-{path}"))
-            .w(140.0)
-            .h(PILL_HEIGHT)
-            .px(THUMB_INSET)
-            .center_y()
-            .justify_between(),
-        dark,
-        PILL_RADIUS,
-    )
-    .child(
-        theme::glass_pill_secondary(
+    row()
+        .key(format!("thermo-pill-{path}"))
+        .w(140.0)
+        .h(PILL_HEIGHT)
+        .px(THUMB_INSET)
+        .center_y()
+        .justify_between()
+        .radius(PILL_RADIUS)
+        .fill(track_bg)
+        .border(1.0, k.c.border_base)
+        .child(
             el().key(format!("thermo-dec-{path}"))
                 .role("button")
                 .label(format!("Decrease {name} temperature"))
                 .focusable(true)
                 .size(THUMB_SIZE, THUMB_SIZE)
-                .center(),
-            dark,
-            THUMB_SIZE / 2.0,
+                .radius(THUMB_SIZE / 2.0)
+                .center()
+                .fill(cap_bg)
+                .border(1.0, k.c.border_muted)
+                .hover(k.c.hover)
+                .press(k.c.pressed)
+                .on_press_tx(move |s: &mut State, tx| {
+                    dispatch(
+                        s,
+                        Msg::StepThermostat {
+                            path: path_dec.clone(),
+                            delta_c: -THERMOSTAT_STEP_C,
+                        },
+                        tx,
+                    );
+                })
+                .child(icon(&icons::MINUS, 12.0).color(k.c.icon_base).a11y_hidden()),
         )
-        .hover(k.c.hover)
-        .press(k.c.pressed)
-        .on_press_tx(move |s: &mut State, tx| {
-            dispatch(
-                s,
-                Msg::StepThermostat {
-                    path: path_dec.clone(),
-                    delta_c: -THERMOSTAT_STEP_C,
-                },
-                tx,
-            );
-        })
-        .child(icon(&icons::MINUS, 12.0).color(k.c.icon_base).a11y_hidden()),
-    )
-    .child(
-        text(label_text)
-            .grow(1.0)
-            .font(TextStyle::new(13.0, 550.0).mono().lh(17.0))
-            .color(k.c.text_base)
-            .align(Align::Center),
-    )
-    .child(
-        theme::glass_pill_secondary(
+        .child(
+            text(label_text)
+                .grow(1.0)
+                .font(TextStyle::new(13.0, 550.0).mono().lh(17.0))
+                .color(k.c.text_base)
+                .align(Align::Center),
+        )
+        .child(
             el().key(format!("thermo-inc-{path}"))
                 .role("button")
                 .label(format!("Increase {name} temperature"))
                 .focusable(true)
                 .size(THUMB_SIZE, THUMB_SIZE)
-                .center(),
-            dark,
-            THUMB_SIZE / 2.0,
+                .radius(THUMB_SIZE / 2.0)
+                .center()
+                .fill(cap_bg)
+                .border(1.0, k.c.border_muted)
+                .hover(k.c.hover)
+                .press(k.c.pressed)
+                .on_press_tx(move |s: &mut State, tx| {
+                    dispatch(
+                        s,
+                        Msg::StepThermostat {
+                            path: path_inc.clone(),
+                            delta_c: THERMOSTAT_STEP_C,
+                        },
+                        tx,
+                    );
+                })
+                .child(icon(&icons::PLUS, 12.0).color(k.c.icon_base).a11y_hidden()),
         )
-        .hover(k.c.hover)
-        .press(k.c.pressed)
-        .on_press_tx(move |s: &mut State, tx| {
-            dispatch(
-                s,
-                Msg::StepThermostat {
-                    path: path_inc.clone(),
-                    delta_c: THERMOSTAT_STEP_C,
-                },
-                tx,
-            );
-        })
-        .child(icon(&icons::PLUS, 12.0).color(k.c.icon_base).a11y_hidden()),
-    )
 }
