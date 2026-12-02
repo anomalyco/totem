@@ -2969,6 +2969,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-adapter-diagnostics"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "parking_lot",
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "totem-adapter-sdk",
+ "totem-core",
+ "tracing",
+]
+
+[[package]]
 name = "totem-adapter-discovery"
 version = "0.1.0"
 dependencies = [

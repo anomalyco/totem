@@ -30,6 +30,7 @@ members = [
     "crates/totem-wasm-guest-sdk",
     "crates/totem-adapter-vault",
     "crates/totem-adapter-backup",
+    "crates/totem-adapter-diagnostics",
     "crates/totem-adapter-lutron",
     "crates/totem-adapter-hue",
     "crates/totem-adapter-insteon",

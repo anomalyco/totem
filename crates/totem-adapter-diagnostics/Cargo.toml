@@ -1,0 +1,19 @@
+[package]
+name = "totem-adapter-diagnostics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Removable passive liveness watchdog and redacted diagnostics exporter for Totem: per-Thing health facts, bus/system telemetry and secret-free support bundles"
+
+[dependencies]
+totem-core = { path = "../totem-core" }
+totem-adapter-sdk = { path = "../totem-adapter-sdk" }
+chrono.workspace = true
+parking_lot.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
