@@ -9,7 +9,8 @@
 
 use chrono::{DateTime, Duration, NaiveDate, Timelike, Utc};
 use serde::{Deserialize, Serialize};
-use totem_adapter_sdk::{SdkError, SdkResult, SunPosition};
+use totem_adapter_sdk::pure::AlgebraError;
+use totem_adapter_sdk::SunPosition;
 
 /// Standard solar zenith angle at sunrise/sunset (90°50' = 90.833°),
 /// accounting for solar semi-diameter (0.266°) and atmospheric refraction (0.567°).
@@ -26,16 +27,20 @@ pub struct SolarCoordinates {
 
 impl SolarCoordinates {
     /// Constructs validated geographic coordinates.
-    pub fn new(latitude_deg: f64, longitude_deg: f64) -> SdkResult<Self> {
+    pub fn new(latitude_deg: f64, longitude_deg: f64) -> Result<Self, AlgebraError> {
         if !latitude_deg.is_finite() || !(-90.0..=90.0).contains(&latitude_deg) {
-            return Err(SdkError::Protocol(format!(
-                "latitude_deg must be finite and within [-90, 90], got {latitude_deg}"
-            )));
+            return Err(AlgebraError::Decode {
+                message: format!(
+                    "latitude_deg must be finite and within [-90, 90], got {latitude_deg}"
+                ),
+            });
         }
         if !longitude_deg.is_finite() || !(-180.0..=180.0).contains(&longitude_deg) {
-            return Err(SdkError::Protocol(format!(
-                "longitude_deg must be finite and within [-180, 180], got {longitude_deg}"
-            )));
+            return Err(AlgebraError::Decode {
+                message: format!(
+                    "longitude_deg must be finite and within [-180, 180], got {longitude_deg}"
+                ),
+            });
         }
         Ok(Self {
             latitude_deg,
@@ -144,7 +149,11 @@ fn refine_horizon_crossing(
     // Initial estimate at solar noon (12:00 UTC minus longitude time offset).
     let mut est_min = 720.0 - 4.0 * coords.longitude_deg;
     for _ in 0..2 {
-        let est_dt = midnight + Duration::milliseconds((est_min * 60_000.0).round() as i64);
+        let est_ms = (est_min * 60_000.0).round();
+        if !est_ms.is_finite() {
+            return None;
+        }
+        let est_dt = midnight.checked_add_signed(Duration::milliseconds(est_ms as i64))?;
         let eph = solar_ephemeris(julian_century(julian_day(est_dt)));
         let ha_deg = sunrise_hour_angle_deg(coords.latitude_deg, eph.declination_rad)?;
         let noon_min = 720.0 - 4.0 * coords.longitude_deg - eph.eq_time_min;
@@ -154,7 +163,11 @@ fn refine_horizon_crossing(
             noon_min + 4.0 * ha_deg
         };
     }
-    Some(midnight + Duration::milliseconds((est_min * 60_000.0).round() as i64))
+    let final_ms = (est_min * 60_000.0).round();
+    if !final_ms.is_finite() {
+        return None;
+    }
+    midnight.checked_add_signed(Duration::milliseconds(final_ms as i64))
 }
 
 fn sunrise_hour_angle_deg(latitude_deg: f64, declination_rad: f64) -> Option<f64> {
@@ -181,7 +194,8 @@ pub fn compute_solar_position(coords: SolarCoordinates, at: DateTime<Utc>) -> Su
     let utc_minutes = f64::from(at.hour()) * 60.0
         + f64::from(at.minute())
         + (f64::from(at.second()) + f64::from(at.nanosecond()) / 1_000_000_000.0) / 60.0;
-    let true_solar_time = (utc_minutes + eph.eq_time_min + 4.0 * coords.longitude_deg).rem_euclid(1440.0);
+    let true_solar_time =
+        (utc_minutes + eph.eq_time_min + 4.0 * coords.longitude_deg).rem_euclid(1440.0);
 
     let hour_angle_deg = if true_solar_time / 4.0 < 0.0 {
         true_solar_time / 4.0 + 180.0
@@ -207,7 +221,8 @@ pub fn compute_solar_position(coords: SolarCoordinates, at: DateTime<Utc>) -> Su
             0.0
         }
     } else {
-        let cos_az = ((lat_rad.sin() * cos_zenith - eph.declination_rad.sin()) / denom).clamp(-1.0, 1.0);
+        let cos_az =
+            ((lat_rad.sin() * cos_zenith - eph.declination_rad.sin()) / denom).clamp(-1.0, 1.0);
         let az_deg = cos_az.acos().to_degrees();
         if hour_angle_deg > 0.0 {
             (az_deg + 180.0).rem_euclid(360.0)
@@ -285,8 +300,12 @@ mod tests {
         let pos = compute_solar_position(london, start);
         assert!(!pos.above_horizon);
 
-        let rising = pos.next_rising.expect("London has sunrise on summer solstice");
-        let setting = pos.next_setting.expect("London has sunset on summer solstice");
+        let rising = pos
+            .next_rising
+            .expect("London has sunrise on summer solstice");
+        let setting = pos
+            .next_setting
+            .expect("London has sunset on summer solstice");
         let expected_rise = Utc.with_ymd_and_hms(2026, 6, 21, 3, 43, 0).unwrap();
         let expected_set = Utc.with_ymd_and_hms(2026, 6, 21, 20, 21, 0).unwrap();
 

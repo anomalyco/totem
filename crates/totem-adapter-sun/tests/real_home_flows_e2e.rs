@@ -1,3 +1,5 @@
+#![cfg(feature = "host")]
+
 //! End-to-End Integration Test proving all 5 real-home automation patterns over
 //! `totem-adapter-sdk`'s `TestHarness` (real hardened `totem-core` EventBus + Supervisor):
 //!
@@ -23,8 +25,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use serde_json::json;
 use tokio::net::TcpListener;
 use totem_adapter_aladdin::{
-    build_aladdin_adapter, AladdinConfig, CloudDoorCommandRequest, CloudDoorListResponse,
-    CloudDoorStatus, SECRET_HANDLE_HEADER,
+    build_aladdin_interpreter, CloudDoorCommandRequest, CloudDoorListResponse, CloudDoorStatus,
 };
 use totem_adapter_clock::{build_clock_adapter, ClockConfig, TickSchedule};
 use totem_adapter_flow::{
@@ -37,22 +38,35 @@ use totem_adapter_sdk::totem_core::{
     SchemaPattern, SubscriberClass,
 };
 use totem_adapter_sdk::{
-    schemas, AdapterApp, ClockTick, HandlerResponse, OccupancyState, SwitchState, TestHarness,
+    schemas, AdapterApp, AuthInjection, ClockTick, HandlerResponse, HostBindings, OccupancyState,
+    SchemaTag, SwitchState, TestHarness, ThingKey,
 };
-use totem_adapter_sun::{build_sun_adapter, SolarCoordinates, SunConfig, SunTimeSource};
+use totem_adapter_sun::{
+    build_sun_interpreter, sun_reducer_bindings, SolarCoordinates, SunReducer,
+};
+use totem_adapter_vault::{
+    EgressBroker, InMemoryVault, SecretEntry, SecretKind, SecretValue, VaultStore,
+};
+
+/// Bearer token the mock cloud demands. It lives only in the host vault and in this test;
+/// the Aladdin codec never sees it.
+const ALADDIN_TOKEN: &str = "real-home-aladdin-token-001";
+
+/// Opaque handle the host binds to that token.
+const ALADDIN_SECRET_HANDLE: &str = "secret://aladdin_oauth";
 
 #[derive(Clone)]
 struct MockGarageApi {
-    expected_secret: String,
+    expected_token: String,
     doors: Arc<Mutex<HashMap<String, String>>>,
     command_count: Arc<AtomicUsize>,
 }
 
-async fn spawn_mock_garage_api(secret_handle: &str) -> (String, MockGarageApi) {
+async fn spawn_mock_garage_api(expected_token: &str) -> (String, MockGarageApi) {
     let mut doors = HashMap::new();
     doors.insert("bay-1".to_string(), "closed".to_string());
     let state = MockGarageApi {
-        expected_secret: secret_handle.to_string(),
+        expected_token: expected_token.to_string(),
         doors: Arc::new(Mutex::new(doors)),
         command_count: Arc::new(AtomicUsize::new(0)),
     };
@@ -70,15 +84,20 @@ async fn spawn_mock_garage_api(secret_handle: &str) -> (String, MockGarageApi) {
     (format!("http://{addr}"), state)
 }
 
+/// Verifies the standard `Authorization: Bearer <token>` header the egress broker injects.
+fn bearer_authorized(state: &MockGarageApi, headers: &HeaderMap) -> bool {
+    let expected = format!("Bearer {}", state.expected_token);
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        == Some(expected.as_str())
+}
+
 async fn api_list_doors(
     State(state): State<MockGarageApi>,
     headers: HeaderMap,
 ) -> Result<Json<CloudDoorListResponse>, StatusCode> {
-    if headers
-        .get(SECRET_HANDLE_HEADER)
-        .and_then(|v| v.to_str().ok())
-        != Some(state.expected_secret.as_str())
-    {
+    if !bearer_authorized(&state, &headers) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     let doors = state
@@ -101,11 +120,7 @@ async fn api_door_command(
     headers: HeaderMap,
     Json(body): Json<CloudDoorCommandRequest>,
 ) -> Result<Json<CloudDoorStatus>, StatusCode> {
-    if headers
-        .get(SECRET_HANDLE_HEADER)
-        .and_then(|v| v.to_str().ok())
-        != Some(state.expected_secret.as_str())
-    {
+    if !bearer_authorized(&state, &headers) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     state.command_count.fetch_add(1, Ordering::SeqCst);
@@ -174,30 +189,41 @@ async fn real_home_flows_e2e_all_five_patterns() {
 
     // Register a deterministic schedule clock path for 22:00 time-of-day ticks.
     harness
-        .register_thing("/adapters/clock/schedule", vec![schemas::clock_tick()], vec![])
+        .register_thing(
+            "/adapters/clock/schedule",
+            vec![schemas::clock_tick()],
+            vec![],
+        )
         .unwrap();
 
     // ------------------------------------------------------------------------
-    // 2. Mount Pure-Rust NOAA Sun Adapter (zero network, injectable UTC clock)
+    // 2. Mount Pure-Rust NOAA Sun PureReducer (zero network, deterministic tick time)
     // ------------------------------------------------------------------------
     // Standard textbook reference coordinates (40.7128 N, 74.0060 W).
     // On 2026-06-21: midday 16:00Z is well above horizon; 01:00Z next day (21:00 EDT) is past sunset.
     let sim_sun_time = Arc::new(Mutex::new(
         Utc.with_ymd_and_hms(2026, 6, 21, 16, 0, 0).unwrap(),
     ));
-    let sun_clock_fn = {
+    let sun_coordinates = SolarCoordinates::new(40.7128, -74.0060).unwrap();
+    let sun_bindings = {
         let clock_ref = Arc::clone(&sim_sun_time);
-        Arc::new(move || *clock_ref.lock().unwrap())
+        sun_reducer_bindings("sun", "/astronomy", "/adapters/clock/sun-poll")
+            .expect("valid sun bindings")
+            .with_input_mapper(move |event: &Event| {
+                let mut tick: ClockTick = serde_json::from_value(event.payload.clone()).ok()?;
+                tick.emitted_at = *clock_ref.lock().unwrap();
+                Some(tick)
+            })
     };
-    let sun_app = Arc::new(
-        build_sun_adapter(
-            SunConfig::new(SolarCoordinates::new(40.7128, -74.0060).unwrap())
-                .with_clock_glob("/adapters/clock/sun-poll")
-                .with_time_source(SunTimeSource::Custom(sun_clock_fn)),
-        )
-        .unwrap(),
+    let sun_interp = Arc::new(
+        build_sun_interpreter(SunReducer::new(sun_coordinates), sun_bindings)
+            .expect("build sun reducer"),
     );
-    harness.mount_app(sun_app).await.unwrap();
+    harness
+        .mount_adapter(Arc::clone(&sun_interp) as Arc<dyn Adapter>)
+        .await
+        .unwrap();
+    sun_interp.wait_ready().await.unwrap();
 
     // ------------------------------------------------------------------------
     // 3. Mount Simulated Exterior Light, Garage Overheads, and Occupancy Sensor
@@ -226,7 +252,11 @@ async fn real_home_flows_e2e_all_five_patterns() {
             .unwrap()
             .egress_none()
             .emit_typed_schema::<OccupancyState>()
-            .mount_thing("/areas/garage/occupancy", vec![schemas::occupancy()], vec![])
+            .mount_thing(
+                "/areas/garage/occupancy",
+                vec![schemas::occupancy()],
+                vec![],
+            )
             .unwrap()
             .build()
             .unwrap(),
@@ -236,8 +266,7 @@ async fn real_home_flows_e2e_all_five_patterns() {
     // ------------------------------------------------------------------------
     // 4. Mount Aladdin Cloud Garage Door Adapter (SafetyClass::Critical cover@1)
     // ------------------------------------------------------------------------
-    let secret_handle = "secret://aladdin_oauth";
-    let (mock_api_url, mock_api) = spawn_mock_garage_api(secret_handle).await;
+    let (mock_api_url, mock_api) = spawn_mock_garage_api(ALADDIN_TOKEN).await;
 
     // Register Human operator and tainted LLM Agent BEFORE mounting Aladdin so
     // non-pinned grants on Critical cover@1 cleanly enforce Ask / deny_tainted_llm.
@@ -281,23 +310,52 @@ async fn real_home_flows_e2e_all_five_patterns() {
         )
         .unwrap();
 
-    let aladdin_app = Arc::new(
-        build_aladdin_adapter(
-            AladdinConfig::new(
-                mock_api_url,
-                secret_handle,
-                EgressRule::LocalOnly {
-                    cidrs: vec!["127.0.0.1/32".to_string()],
-                },
-            )
-            .unwrap()
-            .with_initial_doors(["bay-1"])
-            .unwrap(),
-        )
-        .unwrap(),
+    // Host side owns the token: the pure Aladdin codec only names an opaque handle.
+    let vault_store = Arc::new(VaultStore::with_backend(Box::new(InMemoryVault::new())));
+    let aladdin_bindings = HostBindings::new(
+        "aladdin",
+        "/aladdin",
+        mock_api_url,
+        EgressRule::LocalOnly {
+            cidrs: vec!["127.0.0.1/32".to_string()],
+        },
+    )
+    .expect("valid aladdin host bindings")
+    .with_auth(AuthInjection::BearerSecret {
+        secret_handle: ALADDIN_SECRET_HANDLE.to_string(),
+    })
+    .with_schema(schemas::cover_schema())
+    .with_command_schema(schemas::cover())
+    .with_initial_thing(
+        ThingKey::new("doors/bay-1").expect("valid initial door key"),
+        vec![SchemaTag::new("cover@1").expect("valid initial cover tag")],
+    )
+    .with_poll_on_start(false);
+
+    let aladdin_broker = Arc::new(EgressBroker::new(Arc::clone(&vault_store)));
+    let aladdin_interp = Arc::new(
+        build_aladdin_interpreter(aladdin_bindings, aladdin_broker)
+            .expect("build aladdin interpreter"),
     );
-    let aladdin_principal = aladdin_app.manifest().principal.clone();
-    harness.mount_app(aladdin_app).await.unwrap();
+    let aladdin_principal = aladdin_interp.manifest().principal.clone();
+
+    // The secret is scoped to the interpreter's own principal, and only to 127.0.0.1.
+    vault_store
+        .put(SecretEntry::new(
+            aladdin_principal.clone(),
+            "aladdin_oauth",
+            vec!["127.0.0.1".to_string()],
+            SecretKind::CloudToken,
+            SecretValue::from_utf8(ALADDIN_TOKEN),
+            None,
+        ))
+        .expect("seal the aladdin cloud token");
+
+    harness
+        .mount_adapter(Arc::clone(&aladdin_interp) as Arc<dyn Adapter>)
+        .await
+        .unwrap();
+    aladdin_interp.wait_ready().await.unwrap();
 
     // Pin adapter's own Emit/Receive + operator/root Receive on Critical cover@1;
     // keep operator's Request unpinned so actuation triggers Ask!
@@ -428,7 +486,7 @@ async fn real_home_flows_e2e_all_five_patterns() {
         .unwrap();
     flow_engine.wait_ready().await.unwrap();
 
-    // Yield once so Sun's background clock poller subscription is active.
+    // Sun and Aladdin already signalled readiness; yield once so the bus has settled.
     tokio::task::yield_now().await;
 
     // ========================================================================

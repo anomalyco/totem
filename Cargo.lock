@@ -2909,12 +2909,11 @@ name = "totem-adapter-aladdin"
 version = "0.1.0"
 dependencies = [
  "axum",
- "parking_lot",
  "serde",
  "serde_json",
  "tokio",
  "totem-adapter-sdk",
- "tracing",
+ "totem-adapter-vault",
 ]
 
 [[package]]
@@ -3325,7 +3324,7 @@ dependencies = [
  "totem-adapter-clock",
  "totem-adapter-flow",
  "totem-adapter-sdk",
- "tracing",
+ "totem-adapter-vault",
 ]
 
 [[package]]

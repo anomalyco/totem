@@ -17,10 +17,13 @@ standing up a network, a clock, a filesystem or a secret store?*
 
 The traits below are live in `crates/totem-adapter-sdk/src/pure/traits.rs`
 (`PollAdapter`, `StreamAdapter`, `PureReducer`) and `crates/totem-adapter-sdk/src/pure/http.rs`
-(`HttpSpec`), proven end-to-end by `crates/totem-adapter-sdk/tests/pure_aladdin_e2e.rs`. All 14
-existing adapter crates under `crates/totem-adapter-*` are still written against `totem-core`'s
-`Adapter` / `AdapterContext` (directly, or through `totem-adapter-sdk`'s `AdapterApp`) and are
-audited below for migration.
+(`HttpSpec`), proven end-to-end by `crates/totem-adapter-sdk/tests/pure_aladdin_e2e.rs`.
+**Wave 1 (`totem-adapter-aladdin` and `totem-adapter-sun`) is now MIGRATED** onto
+`totem_adapter_sdk::pure` (`PollAdapter` and `PureReducer`) + `totem_adapter_sdk::interpreter`
+(`PollInterpreter` and `ReducerInterpreter`), with zero boundary leaks in their pure modules
+and per-crate `tests/boundary_rules.rs` gates. The remaining 12 existing adapter crates under
+`crates/totem-adapter-*` are still written against `totem-core`'s `Adapter` / `AdapterContext`
+(directly, or through `totem-adapter-sdk`'s `AdapterApp`) and are audited below for migration.
 
 ---
 
@@ -55,27 +58,27 @@ Scores: `✔` = present, `◐` = partial / declaration-only / delegated-but-owne
 
 | Axis | Crates affected | Count | Notes |
 | --- | --- | --- | --- |
-| **1. Secret / Auth** | aladdin, hue, lutron, mqtt, http, homekit, ha-bridge, federation | **8 / 14 (57%)** | 6 hold raw credential material (`hue` app key, `lutron` client key PEM, `mqtt` password, `http` HMAC key, `ha-bridge` bearer token, `homekit` Ed25519 private keys + 8-digit setup code persisted with `std::fs`); `aladdin` holds a `secret://` handle it pastes into a header; `federation` holds a scoped bearer capability token. |
-| **2. Egress / SSRF** | **enforcement code in-crate:** http, ha-bridge, federation. **adapter-owned client bound to an `EgressPolicy`:** aladdin, hue. **manifest declaration only, no check anywhere:** lutron, mqtt, discovery, homekit. | **5 / 14 enforce (36%), 9 / 14 touch the policy (64%)** | `http` re-implements DNS resolution + CIDR math that `vault` already owns (`crates/totem-adapter-vault/src/network.rs`). `mqtt` declares `EgressRule::LocalOnly` but `RumqttcTransport::connect` dials `config.host:config.port` unchecked (`crates/totem-adapter-mqtt/src/transport.rs:212`). |
-| **3. Clock / Scheduling** | all 14 | **14 / 14 (100%)**, 13 material | 3 subscribe to `clock.tick@1` with an adapter-owned `clock_glob` (`aladdin:64`, `http` `PathGlob`, `sun:99`). The rest own timers/backoff/keepalive. In `clock` this is the product. In `recorder` the purge interval is storage-internal. |
-| **4. Thing / Diff / Concurrency** | all 14 | **14 / 14 (100%)**, 13 material | 21 `mount_thing`/`register_thing` call sites in production paths (22 counting `sun`'s test harness); 20 `tokio::spawn` and 28 `tokio::select!` in production code (23 / 30 including in-crate mock servers and test modules); 18 sleep/interval sites. 11 crates carry a hand-rolled state map for diffing or routing, 9 of them behind a lock. 4 wire `Event::derived_from`/`response_to` by hand. |
-| **5. Core / tokio / network** | direct `totem-core` dependency **11 / 14**; `tokio` in `[dependencies]` **14 / 14**; direct network protocol crate **6 / 14** (10 / 14 counting SDK-mediated) | **14 / 14 cannot be exercised as a pure function at crate level** | Only `sun` is network-free end to end (`EgressRule::None`). `aladdin` and `sun` avoid a direct `totem-core` dep by using `totem_adapter_sdk::totem_core`; `lutron` has `totem-core` only in `[dev-dependencies]`. |
+| **1. Secret / Auth** | hue, lutron, mqtt, http, homekit, ha-bridge, federation *(aladdin MIGRATED)* | **7 / 14 (50%)** | 6 hold raw credential material (`hue` app key, `lutron` client key PEM, `mqtt` password, `http` HMAC key, `ha-bridge` bearer token, `homekit` Ed25519 private keys + 8-digit setup code persisted with `std::fs`); `federation` holds a scoped bearer capability token. `aladdin`'s pure codec now holds zero credentials or handles (`AuthInjection::BearerSecret` is host-owned via `HostBindings` + `EgressBroker`). |
+| **2. Egress / SSRF** | **enforcement code in-crate:** http, ha-bridge, federation. **adapter-owned client bound to an `EgressPolicy`:** hue. **manifest declaration only, no check anywhere:** lutron, mqtt, discovery, homekit. *(aladdin MIGRATED)* | **4 / 14 enforce (29%), 8 / 14 touch the policy (57%)** | `http` re-implements DNS resolution + CIDR math that `vault` already owns (`crates/totem-adapter-vault/src/network.rs`). `mqtt` declares `EgressRule::LocalOnly` but `RumqttcTransport::connect` dials `config.host:config.port` unchecked (`crates/totem-adapter-mqtt/src/transport.rs:212`). `aladdin` now delegates all HTTP execution and SSRF enforcement to `PollInterpreter` + `EgressBroker`. |
+| **3. Clock / Scheduling** | remaining 12 *(aladdin & sun MIGRATED)* | **12 / 14 (86%)**, 10 material | 1 remaining crate subscribes to `clock.tick@1` with an adapter-owned `PathGlob` (`http`). The rest own timers/backoff/keepalive. Two hits are by-design (`clock` *is* the scheduler; `recorder`'s purge interval is storage-internal). `aladdin` and `sun` now have zero timers, `select!` loops, or clock subscriptions in adapter code. |
+| **4. Thing / Diff / Concurrency** | remaining 12 *(aladdin & sun MIGRATED)* | **12 / 14 (86%)**, 11 material | `aladdin`'s `Arc<Mutex<HashMap>>` diff cache, `mount_thing`, `tokio::select!`, and `emit_typed_caused_by` are deleted (owned by `PollInterpreter`); `sun`'s `mount_thing`, `run_clock_poller`, and `emit_typed_caused_by` are deleted (owned by `ReducerInterpreter`). One hit (`clock`) is by-design; 11 material crates remain. |
+| **5. Core / tokio / network** | direct `totem-core` dependency **11 / 14**; direct `tokio` in `[dependencies]` **12 / 14**; direct network protocol crate **6 / 14** (8 / 14 counting remaining SDK-mediated) | **12 / 14 remaining cannot be exercised as a pure function; 2 / 14 MIGRATED (`aladdin`, `sun`)** | `aladdin` and `sun` compile and pass pure `A -> B` unit + boundary tests with `--no-default-features` and have zero direct `tokio` in `[dependencies]` (note: `totem-adapter-sdk` still links `tokio`/`reqwest` transitively until the Phase 5 SDK split). `lutron` has `totem-core` only in `[dev-dependencies]`. |
 
-Raw axis hits: **8 + 9 + 14 + 14 + 14 = 59 / 70**. Excluding three by-design hits —
-`clock` axes 3 and 4 (the crate *is* the scheduler and must register its schedule Things) and
-`recorder` axis 3 (SQLite retention sweep) — **56 / 70 material**.
+Raw axis hits: **7 + 8 + 12 + 12 + 12 = 51 / 70** (down from 59 / 70 pre-Wave 1). Excluding three
+by-design hits — `clock` axes 3 and 4 (the crate *is* the scheduler and must register its schedule
+Things) and `recorder` axis 3 (SQLite retention sweep) — **7 + 8 + 10 + 11 + 12 = 48 / 70 material**
+(down from 56 / 70).
 
-**Crates with zero material leaks: none.** Closest: `sun` (network-free, 2 removable axes),
-`flow` (its `eval`/`spec` modules are already pure; only the adapter shell leaks), `clock`
-(pure scheduler but owns `tokio::time::interval` task trees).
+**Crates with zero material leaks: 2 / 14 — `totem-adapter-aladdin` and `totem-adapter-sun`
+(MIGRATED in Wave 1).** Next closest: `flow` (its `eval`/`spec` modules are already pure; only the
+adapter shell leaks), `clock` (pure scheduler but owns `tokio::time::interval` task trees).
 
 ### 1.2 The one-sentence finding
 
-Every adapter in the tree is a `totem-core::Adapter` — a *task* that owns a socket, a timer, a
-designated secret and a mount table — instead of a pure `A -> B` function over `HttpSpec` /
-`Frame` / `Event` values, so the same policy (egress, secrets, diffing, causality, shutdown) is
-re-implemented fourteen times and can differ from `vault`'s implementation without any test
-noticing.
+Twelve of the fourteen adapters in the tree are still `totem-core::Adapter` tasks that own a
+socket, a timer, a designated secret and a mount table instead of pure `A -> B` functions over
+`HttpSpec` / `Frame` / `Event` values; Wave 1 (`totem-adapter-aladdin` and `totem-adapter-sun`)
+now proves the pure-function + host-interpreter split end-to-end with zero boundary leaks.
 
 ### 1.3 The two structural hotspots
 
@@ -83,9 +86,10 @@ noticing.
    custom `reqwest` DNS resolver (`crates/totem-adapter-sdk/src/http.rs:46,178`), the SSE
    reconnect loop (`http.rs:591-640`), `rustls`/mTLS (`crates/totem-adapter-sdk/src/tcp_json.rs:83-202`),
    serial framing with retry (`crates/totem-adapter-sdk/src/serial.rs:148-433`) and causality
-   stamping (`crates/totem-adapter-sdk/src/thing.rs:86`, `app.rs:242`). Five of the fourteen
-   adapters (`aladdin`, `hue`, `lutron`, `insteon`, `sun`) inherit their network and clock
-   behaviour from it, so "the adapter has no socket" is false the moment it depends on the SDK.
+   stamping (`crates/totem-adapter-sdk/src/thing.rs:86`, `app.rs:242`). Originally five of the
+   fourteen adapters (`aladdin`, `hue`, `lutron`, `insteon`, `sun`) inherited their network and
+   clock behaviour from it; after Wave 1 (`aladdin`, `sun` migrated to `pure` + `interpreter`),
+   three remain (`hue`, `lutron`, `insteon`).
 2. **`crates/totem-adapter-vault` is the real host, but adapters do not route through it.**
    `EgressBroker` already does `secret://` header resolution, redirect stripping, DNS/IP
    validation and response redaction (`crates/totem-adapter-vault/src/egress.rs:245-360`), with a
@@ -101,7 +105,7 @@ noticing.
 
 | # | Crate | 1 Secret / Auth | 2 Egress / SSRF | 3 Clock / Scheduling | 4 Thing / Diff / Concurrency | 5 Core / net coupling | Target trait |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `totem-adapter-aladdin` | ✔ `SECRET_HANDLE_HEADER`, `secret_handle`, `SecretMode::OpaqueHandle` | ✔ builds `HttpClient` + `EgressPolicy::from_rule` | ✔ `clock_glob`, `subscribe_clock_ticks`, `select!` loop | ✔ `mount_thing`, `Arc<Mutex<HashMap<String,String>>>` diff, `emit_typed_caused_by` | ✔ `tokio`, SDK `reqwest`/`rustls` | **`PollAdapter`** |
+| 1 | `totem-adapter-aladdin` | ✘ **MIGRATED** (`AuthInjection` host-only) | ✘ **MIGRATED** (`EgressBroker` host-only) | ✘ **MIGRATED** (`PollSchedule` host-only) | ✘ **MIGRATED** (`PollInterpreter` owns mount/diff/causality) | ✘ **MIGRATED** (pure `AladdinCodec`; zero `tokio`/`parking_lot`/`totem-core` in deps) | **`PollAdapter` (MIGRATED)** |
 | 2 | `totem-adapter-hue` | ✔ `application_key: String`, `HUE_APP_KEY_HEADER`, pinned CA PEM | ✔ `EgressPolicy::local_only` + `pin_local_ca_pem` | ◐ SSE backoff + reconnect owned, no clock tick | ✔ `mount_thing`, `Arc<RwLock<HueRegistry>>` (6 maps), `caused_by` | ✔ `totem_core`, `tokio::sync::watch`, SDK HTTP/SSE | **`StreamAdapter`** (+ one-shot `PollAdapter` for bootstrap) |
 | 3 | `totem-adapter-lutron` | ✔ mTLS `client_cert_pem` + `client_key_pem` through `leap_tls_config` | ◐ `egress_cidrs` declared in manifest, never checked before dial | ✔ `keepalive_interval`, `initial/max_backoff`, sync loop | ✔ `mount_thing`, `Arc<RwLock<TopologyState>>`, 2×`select!`, `caused_by` | ◐ no `totem-core` dep; SDK `rustls` mTLS + `TcpJsonClient` | **`StreamAdapter`** |
 | 4 | `totem-adapter-insteon` | ✘ | ✘ serial only | ✔ NAK retry `sleep`, ACK/ALDB `timeout`s | ✔ `mount_thing`, `AdapterState` (2 maps + `Mutex<Option<Session>>`), 3×`select!` | ✔ `totem_core::Path`, `tokio`, SDK serial loop | **`StreamAdapter`** |
@@ -113,7 +117,7 @@ noticing.
 | 10 | `totem-adapter-federation` | ✔ `bearer_token: RwLock<String>` (`StreamCapabilityToken`) | ✔ `validate_federation_ws_url`, wss enforcement, loopback check | ✔ `ReconnectPolicy`, backoff `sleep` in `select!` | ✔ proxy `register_thing`, `Mutex<ForwardedRequestTable>`, `spawn`, 3×`select!` | ✔ `totem_core::Adapter`, `tokio-tungstenite`, `axum` | **`StreamAdapter`** + `PureReducer` (remap/loop guard) |
 | 11 | `totem-adapter-flow` | ✘ | ✘ `EgressRule::None` | ✔ own `FlowClock` trait + hold/debounce deadlines + 2×`spawn` | ✔ `register_thing`, 3×`Event::response_to`, 2×`Event::derived_from`, LRU/coalesce maps | ✔ `totem_core::Adapter`, `tokio` tasks | **`PureReducer`** (canonical) |
 | 12 | `totem-adapter-recorder` | ✘ | ✘ `EgressRule::None` | ✔ `interval(purge_interval)` + `select!` | ✔ `register_thing`, `Event::response_to`, `select!`, `spawn_blocking` | ✔ `totem_core::Adapter`, `rusqlite`, `std::fs` perms | **Host/Infra** (SQLite) |
-| 13 | `totem-adapter-sun` | ✘ | ✘ `egress_none`, no network | ✔ `clock_glob` + `run_clock_poller` | ◐ `mount_thing`, `emit_typed_caused_by` (no diff cache) | ◐ `tokio` only via SDK helper; NOAA math is pure | **`PollAdapter`** (or `PureReducer` over ticks) |
+| 13 | `totem-adapter-sun` | ✘ | ✘ `EgressRule::None` (host-enforced) | ✘ **MIGRATED** (clock route host-only) | ✘ **MIGRATED** (`ReducerInterpreter` owns mount/causality) | ✘ **MIGRATED** (pure `SunReducer` + NOAA; zero `tokio` in deps) | **`PureReducer` (MIGRATED)** |
 | 14 | `totem-adapter-clock` | ✘ | ✘ `EgressRule::None` | ✔ `tokio::time::interval` per schedule — the product | ◐ `register_thing`, `SyncMutex<BTreeMap>` sequence, `spawn`+`select!` | ✔ `totem_core::Adapter`, `tokio` | **Host/Infra** (the scheduler itself) |
 
 Non-device crates:
@@ -132,25 +136,36 @@ written.
 
 ### Group A — Device & protocol adapters (Poll & Stream)
 
-#### 3.1 `crates/totem-adapter-aladdin` — cloud garage door, `PollAdapter`
+#### 3.1 `crates/totem-adapter-aladdin` — cloud garage door, `PollAdapter` (**MIGRATED**)
 
-**Dependencies** (`crates/totem-adapter-aladdin/Cargo.toml`): `parking_lot`, `serde`,
-`serde_json`, `tokio`, `totem-adapter-sdk`, `tracing`; `axum` dev-only. No direct `totem-core`.
+**Dependencies** (`crates/totem-adapter-aladdin/Cargo.toml`): `serde`, `serde_json`,
+`totem-adapter-sdk` (`default-features = false`); optional `totem-adapter-vault` under the default
+`host` feature; `axum` / `tokio` / `totem-adapter-vault` dev-only. Zero `tokio`, zero `parking_lot`,
+zero `tracing`, zero `totem-core` in `[dependencies]`.
 
-| Axis | Evidence |
+| Axis | Post-migration status |
 | --- | --- |
-| 1 | `SECRET_HANDLE_HEADER = "x-totem-secret-handle"` (`src/lib.rs:30`); `AladdinConfig::secret_handle` (`:62`); `validate_secret_handle` rejects raw tokens (`:129-146`); `.secret_opaque(&config.secret_handle)` (`:289`); header attached to every request (`:278`). |
-| 2 | `HttpClientConfig::new(EgressPolicy::from_rule(config.egress_rule.clone()))` (`:276`) then `HttpClient::new` (`:279`); `AladdinConfig::egress_rule` (`:63`); `.egress(...)` in the manifest (`:288`). |
-| 3 | `AladdinConfig::clock_glob` (`:64`, default `"/adapters/clock/**"` at `:92`); `rt.subscribe_clock_ticks(&clock_glob)` (`:348`); `loop { select! { shutdown.changed(), sub.recv() } }` (`:357-388`). |
-| 4 | `rt.mount_thing` twice (`:254` lazy mount, `:296` initial doors); `last_states: Arc<Mutex<HashMap<String,String>>>` (`:281`) used purely for change-only suppression (`:256-267`); `handle.emit_typed_caused_by(parent, …)` (`:263`). |
-| 5 | `tokio::select!` (`:361`), `parking_lot::Mutex` (`:21`), SDK `HttpClient`/`AdapterRuntime`. The file is 760 lines, with tests from `:395`. |
+| 1 | **Zero leaks.** `SECRET_HANDLE_HEADER` deleted. `src/codec.rs` contains zero `secret://`, zero `SecretMode`, and zero auth headers. Vault `AuthInjection::BearerSecret` is strictly host-owned in `HostBindings` / `src/host.rs` (`feature = "host"`) and expanded out-of-band by `totem-adapter-vault::EgressBroker`. |
+| 2 | **Zero leaks.** `HttpClient` and `EgressPolicy` deleted. `AladdinCodec` emits validated relative `HttpSpec` values (`/v1/doors`, `/v1/doors/{id}/command`); `PollInterpreter` + `EgressBroker` enforce origin-locking, DNS/CIDR, and SSRF protection. |
+| 3 | **Zero leaks.** `clock_glob`, `subscribe_clock_ticks`, and `tokio::select!` deleted from the codec. `PollSchedule` is strictly host-owned via `HostBindings`. |
+| 4 | **Zero leaks.** `mount_thing`, `Arc<Mutex<HashMap<String, String>>>` diff cache, and `emit_typed_caused_by` deleted. `PollInterpreter` owns Thing mounting, stable `ThingId` tracking, change-only diffing, and causal `Event::derived_from` / `Event::response_to` stamping. |
+| 5 | **Zero leaks (direct).** Pure `AladdinCodec` (`src/codec.rs`) imports only `serde` + `totem_adapter_sdk::pure`, compiles and passes 16 synchronous fixture/replay unit tests + 6 `tests/boundary_rules.rs` checks under `--no-default-features`. |
 
-**Verdict:** text-book `PollAdapter` wearing an `Adapter`. `poll_and_emit_doors` (`:237-270`)
-already has the right shape — fetch bytes, fold into `(state, deltas)` — except it takes
-`&HttpClient`, `&AdapterRuntime` and a `Mutex` instead of `(state, status, body)`. The change-only
-cache, the clock subscription, the mount call and the `caused_by` stamping all move to the host.
-`door_status_to_cover` (`:164`) and `cover_request_to_action` (`:206`) are already pure and need
-no change.
+**Before / after LOC comparison:**
+
+| Surface | Before (`src/lib.rs`) | After (`src/{lib,codec,host}.rs`) |
+| --- | --- | --- |
+| Pure codec production LOC | 0 (entangled with `AdapterApp`/`HttpClient`/`Mutex`) | **326 LOC** (`src/codec.rs`, 100% pure `A -> B`) + 57 LOC (`src/lib.rs`) |
+| Host wiring production LOC | 394 LOC (monolithic effectful shell) | **286 LOC** (`src/host.rs`, feature-gated `host`: `build_aladdin_interpreter` + daemon-compatible `AladdinConfig` -> `HostBindings`) |
+| Legacy leaks (`SECRET_HANDLE_HEADER`, `HttpClient`, `EgressPolicy`, `Mutex`, `select!`) | 5 / 5 axes | **0 / 5 axes** (enforced by `tests/boundary_rules.rs`) |
+
+**Verdict:** **MIGRATED.** Verified end-to-end by `tests/aladdin_e2e.rs` (real loopback cloud
+demanding `Authorization: Bearer <token>` injected by `EgressBroker`, change-only diff suppression,
+tainted LLM denial, and `SafetyClass::Critical` `Ask` approve/deny) and
+`crates/totem-adapter-sun/tests/real_home_flows_e2e.rs`. *Daemon follow-up (outside Wave 1 fence):* `totem-daemon` compiles unchanged against the
+fail-closed `build_aladdin_adapter` compatibility shim (which uses an empty in-memory vault, so
+the daemon's Aladdin adapter cannot authenticate until a follow-up daemon PR passes the daemon's
+shared `EgressBroker` into `build_aladdin_interpreter` / `build_aladdin_adapter_with_broker`).
 
 #### 3.2 `crates/totem-adapter-hue` — Hue CLIP v2 over SSE, `StreamAdapter`
 
@@ -253,22 +268,37 @@ only be tested by opening sockets. `PayloadMapping`/`select_json_value` (`extrac
 already pure and stay. `ReplayCache` becomes host state (it is a property of the inbound
 transport, not of the payload mapping).
 
-#### 3.7 `crates/totem-adapter-sun` — NOAA solar math, `PollAdapter`
+#### 3.7 `crates/totem-adapter-sun` — NOAA solar math, `PureReducer` (**MIGRATED**)
 
-**Dependencies:** `chrono`, `serde`, `serde_json`, `tokio`, `totem-adapter-sdk`, `tracing`;
-dev: `axum`, `totem-adapter-aladdin`, `totem-adapter-clock`, `totem-adapter-flow`.
+**Dependencies** (`crates/totem-adapter-sun/Cargo.toml`): `chrono`, `serde`, `serde_json`,
+`totem-adapter-sdk` (`default-features = false`; `host` feature enables `totem-adapter-sdk/interpreter`);
+dev: `axum`, `tokio`, `totem-adapter-aladdin`, `totem-adapter-clock`, `totem-adapter-flow`,
+`totem-adapter-vault`. Zero `tokio`, zero `tracing`, zero `totem-core` in `[dependencies]`.
 
-| Axis | Evidence |
+| Axis | Post-migration status |
 | --- | --- |
 | 1 | None. |
-| 2 | `egress_none()` (`src/lib.rs:145`), asserted in the manifest test (`:217-221`). Zero network. |
-| 3 | `SunAdapterConfig.clock_glob` (`:99`, default `:112`) and `run_clock_poller(&rt, &clock_glob, …)` (`:172`) — the SDK helper owns the subscription loop on the adapter's behalf. |
-| 4 | `mount_thing` (`:149`), `emit_typed_caused_by(&tick_event, …)` (`:184, 192`). No diff cache: it emits on every tick by design. |
-| 5 | No direct `totem-core`; `tokio` is in `[dependencies]` solely because the `Adapter` impl is async. `noaa.rs` is pure (`compute_solar_position`, `julian_day`, `sunrise_sunset_for_date`) and already takes injectable time. |
+| 2 | `EgressRule::None` enforced by `ReducerInterpreter` (asserted in `tests/sun_e2e.rs`). Zero network. |
+| 3 | **Zero leaks.** `clock_glob`, `run_clock_poller`, `SunTimeSource`, and `Utc::now()` deleted from the reducer (`src/reducer.rs`) and NOAA math (`src/noaa.rs`). Clock subscription is strictly host-owned via `ReducerBindings` in `src/host.rs`. |
+| 4 | **Zero leaks.** `mount_thing`, `AdapterApp`, and `emit_typed_caused_by` deleted. `ReducerInterpreter` owns Thing mounting, causality (`Event::derived_from`), and sticky provenance. |
+| 5 | **Zero leaks (direct).** Direct `tokio` removed from `[dependencies]`. `SunReducer` (`src/reducer.rs`) is a pure `(SunState, ClockTick) -> (SunState, Vec<ThingDelta>)` function over pure `noaa.rs` (using only `totem_adapter_sdk::pure` plus the plain `ClockTick`/`SunPosition` payload structs), compiling and passing 10 pure unit tests + 4 `tests/boundary_rules.rs` checks under `--no-default-features`. |
 
-**Verdict:** `PollAdapter` / `PureReducer` over `ClockTick`. This is the cheapest migration and
-should be the pilot: `noaa.rs` only needs `(state, tick) -> (state, Vec<ThingDelta>)` and the
-crate's `tokio` dependency can be deleted outright.
+**Before / after LOC comparison:**
+
+| Surface | Before (`src/{lib,noaa}.rs`) | After (`src/{lib,noaa,reducer,host}.rs`) |
+| --- | --- | --- |
+| Pure reducer + NOAA production LOC | 246 LOC (`src/noaa.rs`; adapter shell entangled in `src/lib.rs`) | **396 LOC** (`src/noaa.rs` 261 LOC + `src/reducer.rs` 135 LOC, 100% pure `A -> B`) + 33 LOC (`src/lib.rs`) |
+| Host wiring production LOC | 202 LOC (`src/lib.rs` `AdapterApp`/`run_clock_poller`/`Utc::now()`) | **247 LOC** (`src/host.rs`, feature-gated `host`: `sun_reducer_bindings`, `build_sun_interpreter`, daemon-compatible `SunConfig`) |
+| Legacy leaks (`run_clock_poller`, `AdapterApp`, `mount_thing`, `tokio`, `Utc::now()`) | 3 / 5 axes | **0 / 5 axes** (enforced by `tests/boundary_rules.rs`) |
+
+**Verdict:** **MIGRATED.** Verified by pure deterministic replay unit tests in `src/reducer.rs`,
+`tests/boundary_rules.rs`, `tests/sun_e2e.rs`, `tests/real_home_flows_e2e.rs` (all 5 real-home
+automation patterns running `ReducerInterpreter<SunReducer>` + `PollInterpreter<AladdinCodec>`),
+and `crates/totem-daemon/tests/daemon_e2e.rs` with zero daemon edits. *SDK follow-up (outside Wave
+1 fence):* `ReducerInterpreter` currently maps every `ReducerDelta` through `ThingDelta::Upsert`
+and mounts only `output_schema` (`sun@1`) initially on `/astronomy/sun`; adding an explicit
+`Emit` mode on `ReducerDelta` and multi-schema initial mount on `ReducerBindings` will let
+`sun.transition@1` bypass diffing and appear in `list_paths` for transition-only grants.
 
 #### 3.8 `crates/totem-adapter-flow` — flow engine, `PureReducer`
 
@@ -409,15 +439,17 @@ request/response wiring is a `PureReducer` over a query AST, but the store stays
 
 ## 4. Cross-Cutting Root Causes
 
-1. **`Adapter` is a task, so everything upstream of the task lives in the adapter.** 21
-   `mount_thing`/`register_thing` call sites, 20 `tokio::spawn`, 28 `tokio::select!`, 18
-   sleep/interval sites in production code. Each is a place where shutdown, retry and lifecycle
-   policy can drift.
+1. **`Adapter` is a task, so everything upstream of the task lives in the adapter.** Pre-Wave-1
+   baseline: 21 `mount_thing`/`register_thing` call sites, 20 `tokio::spawn`, 28 `tokio::select!`,
+   18 sleep/interval sites in production code (Wave 1 deleted 3 `mount_thing` sites and 1
+   `select!` site across `aladdin` and `sun`). Each remaining site is a place where shutdown,
+   retry and lifecycle policy can drift.
 2. **`totem-adapter-sdk` hides the socket but does not remove it.** `HttpClient`
    (`crates/totem-adapter-sdk/src/http.rs:272`) owns `reqwest::Client`, a `rustls` root store,
    redirect policy and a custom DNS `Resolve` impl (`:178`). `TcpJsonClient::spawn`
    (`tcp_json.rs:342`) and `SerialFrameClient::spawn` (`serial.rs:224`) own reconnection. The
-   five SDK-based adapters therefore "have no network code" while depending on a crate that does.
+   three remaining legacy SDK-based adapters (`hue`, `lutron`, `insteon`) therefore "have no
+   network code" while depending on a crate that does.
 3. **Egress and secrets are enforced in four places.** `vault::egress` + `vault::network`
    (canonical), `sdk::http::EgressPolicy`, `http::egress`, `ha-bridge::validate_ws_url_against_egress`.
    `mqtt`, `lutron`, `discovery` and `homekit` declare a policy they never apply.
@@ -427,9 +459,9 @@ request/response wiring is a `PureReducer` over a query AST, but the store stays
    `Event::response_to` and `Event::derived_from` by hand (`lib.rs:1158-1228`, `eval.rs:913-943`),
    as do `mqtt`, `ha-bridge` and `recorder`.
 5. **The `SecretMode` declaration is not connected to the data path.** `homekit` declares
-   `secret://homekit_pairing_keys` and then writes raw Ed25519 keys with `std::fs`; `aladdin`
-   attaches a literal `secret://…` string as an HTTP header and expects a proxy that it never
-   routes through (`sdk::HttpClient` sets the header verbatim — it has no vault dependency).
+   `secret://homekit_pairing_keys` and then writes raw Ed25519 keys with `std::fs` (`aladdin`
+   previously attached a literal `secret://…` header via `sdk::HttpClient`, now resolved in Wave 1
+   via `PollInterpreter` + `vault::EgressBroker`).
    Today the only component that resolves `secret://` is `vault::EgressBroker`
    (`crates/totem-adapter-vault/src/egress.rs:245-320`).
 
@@ -459,18 +491,21 @@ request/response wiring is a `PureReducer` over a query AST, but the store stays
 **Exit criteria (met):** `cargo test -p totem-adapter-sdk --test pure_boundary_rules` and
 `cargo test -p totem-adapter-sdk --test pure_aladdin_e2e` pass cleanly.
 
-### Phase 1 — Prove the shape on two adapters (1 sprint)
+### Phase 1 — Prove the shape on two adapters (**COMPLETED**)
 
-| Crate | Work | Why first |
+| Crate | Work (completed) | Before → After (production LOC & leaks) |
 | --- | --- | --- |
-| `sun` | `noaa.rs` unchanged; replace the `AdapterApp` shell with `PollAdapter::decode_poll(state, status, body)` over `ClockTick`. Delete `clock_glob`, `run_clock_poller`, `mount_thing`, the `tokio` dependency and the SDK's I/O shell (`AdapterApp`, `HttpClient`, scheduling helpers); the crate keeps `totem-adapter-sdk` as a dependency but names only `totem_adapter_sdk::pure`. | Zero network, zero secrets, pure math already injectable. Smallest possible diff; proves the trait signatures. |
-| `aladdin` | `poll_and_emit_doors` becomes `decode_poll`; `door_status_to_cover` already pure; command path becomes `encode_command -> HttpSpec`. Delete `SECRET_HANDLE_HEADER`, `last_states`, the `select!` loop; the host interpreter supplies the secret header and diffs. | Exercises all three `PollAdapter` methods, a secret handle, and change-only diffing. |
+| `sun` | **MIGRATED** onto `totem_adapter_sdk::pure::PureReducer`. `SunReducer` (`src/reducer.rs`, 135 prod LOC) implements `(SunState, ClockTick) -> (SunState, Vec<ThingDelta>)` over pure `noaa.rs` (261 prod LOC). Deleted `run_clock_poller`, `AdapterApp`, `mount_thing`, `Utc::now()`, and direct `tokio` / `tracing` from `[dependencies]`. Optional `host` feature (`src/host.rs`, 247 prod LOC) mounts `SunReducer` via `ReducerInterpreter` + `ReducerBindings`. | 202 LOC effectful shell + 246 LOC NOAA (3/5 leak axes) → **396 LOC pure (`reducer` + `noaa`)** + 247 LOC feature-gated host (**0/5 leak axes**). |
+| `aladdin` | **MIGRATED** onto `totem_adapter_sdk::pure::PollAdapter`. `AladdinCodec` (`src/codec.rs`, 326 prod LOC) implements `poll_spec`, `decode_poll`, `encode_command`, and `decode_command_response`. Deleted `SECRET_HANDLE_HEADER`, `HttpClient`, `EgressPolicy`, `AdapterApp`, `Arc<Mutex<HashMap>>`, `tokio::select!`, and direct `parking_lot` / `tokio` / `tracing` from `[dependencies]`. Optional `host` feature (`src/host.rs`, 286 prod LOC) mounts `AladdinCodec` via `PollInterpreter` + `HostBindings` + `totem-adapter-vault::EgressBroker`. | 394 LOC effectful monolith (5/5 leak axes) → **326 LOC pure (`codec`)** + 286 LOC feature-gated host (**0/5 leak axes**). |
 
-**Exit criteria:** each crate depends on `totem-adapter-sdk` for exactly one thing — the `pure`
-module — plus `serde`, `serde_json`, `thiserror` (and `chrono` for `sun`); it imports no
-`tokio`, no `totem-core` and no SDK I/O helper. The host runs these values through
-`totem-adapter-sdk::interpreter` (default `interpreter` feature), so the adapters' old
-integration tests are rewritten as fixture-replay tests with no `axum` server.
+**Exit criteria (met):**
+- Both crates compile and pass all pure unit + `tests/boundary_rules.rs` tests with
+  `--no-default-features` (`totem-adapter-sdk` with `default-features = false`, zero `tokio` /
+  `parking_lot` / `tracing` / `totem-core` in `[dependencies]`).
+- `cargo test -p totem-adapter-aladdin -p totem-adapter-sun -p totem-adapter-sdk`,
+  `crates/totem-adapter-sun/tests/real_home_flows_e2e.rs`,
+  `crates/totem-daemon/tests/daemon_e2e.rs`, and `cargo clippy --all-targets -- -D warnings`
+  (both default and `--no-default-features`) all pass cleanly.
 
 **Two layers, one crate — there is no contradiction with the dependency list.** A migrated adapter
 does not delete `totem-adapter-sdk`; it deletes the SDK's *effectful* half from its import surface.
@@ -534,7 +569,7 @@ Per crate:
 
 ### Phase 4 — Pull adapters onto `PollAdapter`
 
-`http` (poller half) and `sun` are the remaining pull paths; `aladdin` is done in Phase 1.
+`http` (poller half) is the remaining pull path (`aladdin` and `sun` are completed in Phase 1).
 Concretely for `http`:
 - Delete `src/egress.rs` (259 lines) — the runtime's `EgressCapability` owns DNS, CIDR math,
   redirect policy and body caps. `vault::network` is the single implementation.
@@ -611,7 +646,7 @@ enforced by the per-crate boundary test below.
 
 | Wave | Crates | Rationale |
 | --- | --- | --- |
-| 1 | `sun`, `aladdin` | smallest, exercises all three `PollAdapter` methods |
+| 1 | `sun`, `aladdin` | **MIGRATED** — pure `PureReducer` + `PollAdapter` + per-crate `boundary_rules.rs` |
 | 2 | `flow`, `insteon` | pure cores already exist; highest test payoff |
 | 3 | `mqtt` (pure half), `discovery` (pure half), `http` (mapping half) | parsers first, transport later |
 | 4 | `hue`, `lutron` | SDK-based, small shells, clean codecs |
@@ -620,7 +655,11 @@ enforced by the per-crate boundary test below.
 
 ---
 
-## 6. Appendix — How the counts were produced
+## 6. Appendix — How the initial pre-Wave-1 baseline counts were produced
+
+*(Counts below document the initial pre-Wave-1 baseline scan across all 14 adapters; Wave 1
+subsequently migrated `totem-adapter-aladdin` and `totem-adapter-sun`, reducing the active counts
+to the Section 1.1 headline totals: 7 secret, 8 egress, 12 clock, 12 plumbing, 12 direct `tokio`.)*
 
 - **Secret hits:** `grep -rn "SECRET_HANDLE_HEADER\|secret://\|application_key\|SecretMode\|hmac_secret\|password\|client_key_pem\|ltpk\|secret_key_bytes\|bearer_token"` across the 14 `src/` trees, then each hit read in context. 8 crates matched with material in the data path.
 - **Egress hits:** `EgressRule` / `EgressPolicy` / `HttpClient` / `validate_*_url` / `lookup_host` / `ip_in_cidr` / `ip_matches_cidr` occurrences, split into *enforced*, *delegated-to-owned-client* and *manifest-only*.
@@ -631,4 +670,5 @@ enforced by the per-crate boundary test below.
 **Caveats.** Line numbers move; the symbols named are the stable identifiers. The former
 `totem-algebra` and `totem-runtime` crates are now `totem-adapter-sdk::pure` and
 `totem-adapter-sdk::interpreter` (default `interpreter` feature) and are no longer separate
-workspace members; the 14 existing adapter crates remain to be migrated in Waves 1–6 above.
+workspace members; Wave 1 (`totem-adapter-aladdin` and `totem-adapter-sun`) is now MIGRATED, and
+the remaining 12 adapter crates are scheduled across Waves 2–6 above.
