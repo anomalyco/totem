@@ -397,12 +397,22 @@ fn device_row(
         )
 }
 
+/// Matches a Thing accepting either the canonical schema (`"switch@1"`) or its explicit
+/// `*.request@1` form (`"switch.request@1"`).
+fn accepts_schema(thing: &ThingRecord, family: &str) -> bool {
+    let direct = format!("{family}@1");
+    let req = format!("{family}.request@1");
+    thing
+        .schemas_accepted
+        .iter()
+        .any(|x| x == &direct || x == &req)
+}
+
 /// Calm, clean state subtitle under a device title (`"On · 72%"`, `"Off"`, `"Locked"`, `"21.2° · Heating"`).
 pub(super) fn human_state_subtitle(s: &State, thing: &ThingRecord) -> Option<String> {
     let path = &thing.primary_path;
-    let accepts = |sc: &str| thing.schemas_accepted.iter().any(|x| x == sc);
 
-    if accepts("brightness@1") {
+    if accepts_schema(thing, "brightness") {
         let on = s
             .latest_value(path, "switch@1")
             .and_then(|v| v.get("on"))
@@ -424,18 +434,20 @@ pub(super) fn human_state_subtitle(s: &State, thing: &ThingRecord) -> Option<Str
             (true, None) => Some("On".to_owned()),
         };
     }
-    if accepts("switch@1") {
-        return match s
+    if accepts_schema(thing, "switch") || accepts_schema(thing, "outlet") || accepts_schema(thing, "fan") {
+        let on = s
             .latest_value(path, "switch@1")
+            .or_else(|| s.latest_value(path, "outlet@1"))
+            .or_else(|| s.latest_value(path, "fan@1"))
             .and_then(|v| v.get("on"))
-            .and_then(Value::as_bool)
-        {
+            .and_then(Value::as_bool);
+        return match on {
             Some(true) => Some("On".to_owned()),
             Some(false) => Some("Off".to_owned()),
             None => Some("Unknown".to_owned()),
         };
     }
-    if accepts("lock@1") {
+    if accepts_schema(thing, "lock") {
         return match s
             .latest_value(path, "lock@1")
             .and_then(|v| v.get("locked"))
@@ -446,7 +458,7 @@ pub(super) fn human_state_subtitle(s: &State, thing: &ThingRecord) -> Option<Str
             None => Some("Unknown".to_owned()),
         };
     }
-    if accepts("cover@1") {
+    if accepts_schema(thing, "cover") || accepts_schema(thing, "blind") {
         let (state, base_pos) = cover_state_and_position(s, path);
         let pos = s.cover_drag.get(path).map(|p| f64::from(*p)).or(base_pos);
         return match (state, pos) {
@@ -456,19 +468,32 @@ pub(super) fn human_state_subtitle(s: &State, thing: &ThingRecord) -> Option<Str
             (None, None) => Some("Unknown".to_owned()),
         };
     }
-    if accepts("thermostat@1") {
+    if accepts_schema(thing, "thermostat") {
         let val = s.latest_value(path, "thermostat@1");
         let current = val
-            .and_then(|v| v.get("current_celsius"))
+            .and_then(|v| v.get("current_celsius").or_else(|| v.get("current_temp")))
             .and_then(Value::as_f64);
-        let mode = val.and_then(|v| v.get("mode")).and_then(Value::as_str);
-        let mode_label = match mode {
-            Some("heat") => Some("Heating"),
-            Some("cool") => Some("Cooling"),
-            Some("auto") => Some("Auto"),
-            Some("off") => Some("Off"),
-            _ => None,
-        };
+        let mode_label = val
+            .and_then(|v| v.get("mode"))
+            .and_then(Value::as_str)
+            .and_then(|m| match m {
+                "heat" => Some("Heating"),
+                "cool" => Some("Cooling"),
+                "auto" => Some("Auto"),
+                "off" => Some("Off"),
+                _ => None,
+            })
+            .or_else(|| {
+                val.and_then(|v| v.get("target_mode"))
+                    .and_then(Value::as_u64)
+                    .and_then(|m| match m {
+                        0 => Some("Off"),
+                        1 => Some("Heating"),
+                        2 => Some("Cooling"),
+                        3 => Some("Auto"),
+                        _ => None,
+                    })
+            });
         return match (current, mode_label) {
             (Some(c), Some(m)) => Some(format!("{c:.1}° · {m}")),
             (Some(c), None) => Some(format!("{c:.1}°")),
@@ -489,11 +514,10 @@ fn project_consumer_control(
     slot_w: f32,
 ) -> El {
     let path = &thing.primary_path;
-    let accepts = |sc: &str| thing.schemas_accepted.iter().any(|x| x == sc);
     let emits = |sc: &str| thing.schemas_emitted.iter().any(|x| x == sc);
 
     // 1. Dimmable light: ONE unified full-pill dimmer (0% = Off, 1–100% = On).
-    if accepts("brightness@1") {
+    if accepts_schema(thing, "brightness") {
         let on = s
             .latest_value(path, "switch@1")
             .and_then(|v| v.get("on"))
@@ -509,10 +533,12 @@ fn project_consumer_control(
         return dimmer_pill(k, dark, path, name, effective, slot_w);
     }
 
-    // 2. Non-dimmable switch: single crisp spring toggle.
-    if accepts("switch@1") {
+    // 2. Non-dimmable switch, outlet, or fan: single crisp spring toggle.
+    if accepts_schema(thing, "switch") || accepts_schema(thing, "outlet") || accepts_schema(thing, "fan") {
         let on = s
             .latest_value(path, "switch@1")
+            .or_else(|| s.latest_value(path, "outlet@1"))
+            .or_else(|| s.latest_value(path, "fan@1"))
             .and_then(|v| v.get("on"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
@@ -535,7 +561,7 @@ fn project_consumer_control(
     }
 
     // 3. Lock: clean tactile Unlock / Lock pill button.
-    if accepts("lock@1") {
+    if accepts_schema(thing, "lock") {
         let locked = s
             .latest_value(path, "lock@1")
             .and_then(|v| v.get("locked"))
@@ -564,8 +590,8 @@ fn project_consumer_control(
         );
     }
 
-    // 4. Garage / Cover: clean full-pill position fill-bar slider (matching dimmer geometry).
-    if accepts("cover@1") {
+    // 4. Garage / Cover / Blinds: clean full-pill position fill-bar slider (matching dimmer geometry).
+    if accepts_schema(thing, "cover") || accepts_schema(thing, "blind") {
         let (state, raw_pos) = cover_state_and_position(s, path);
         let base_pos = raw_pos.map(|p| p as f32).unwrap_or_else(|| match state {
             Some("open" | "opening") => 1.0,
@@ -576,10 +602,10 @@ fn project_consumer_control(
     }
 
     // 5. Thermostat: sleek unified pill stepper.
-    if accepts("thermostat@1") {
+    if accepts_schema(thing, "thermostat") {
         let target = s
             .latest_value(path, "thermostat@1")
-            .and_then(|v| v.get("target_celsius"))
+            .and_then(|v| v.get("target_celsius").or_else(|| v.get("target_temp")))
             .and_then(Value::as_f64);
         return thermostat_pill(k, dark, path, name, target);
     }
@@ -650,6 +676,14 @@ fn cover_state_and_position<'a>(s: &'a State, path: &str) -> (Option<&'a str>, O
     if let Some(val) = s.latest_value(path, "cover@1") {
         let state = val.get("state").and_then(Value::as_str);
         let pos = val.get("position").and_then(Value::as_f64);
+        return (state, pos);
+    }
+    if let Some(val) = s.latest_value(path, "blind@1") {
+        let state = val.get("state").and_then(Value::as_str);
+        let pos = val
+            .get("position")
+            .and_then(Value::as_f64)
+            .map(crate::state::normalize_brightness_unit);
         return (state, pos);
     }
     if let Some(val) = s.latest_value(path, "state@1") {

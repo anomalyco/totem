@@ -1243,26 +1243,47 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 state.last_error = Some("Offline — unable to update device".to_owned());
                 return Vec::new();
             }
+            let target_schema = state
+                .things
+                .iter()
+                .find(|t| t.primary_path == path)
+                .map(|t| {
+                    if t.schemas_accepted
+                        .iter()
+                        .any(|s| s == "outlet@1" || s == "outlet.request@1")
+                    {
+                        "outlet@1"
+                    } else if t
+                        .schemas_accepted
+                        .iter()
+                        .any(|s| s == "fan@1" || s == "fan.request@1")
+                    {
+                        "fan@1"
+                    } else {
+                        "switch@1"
+                    }
+                })
+                .unwrap_or("switch@1");
             let payload = json!({ "on": on });
-            let key = (path.clone(), "switch@1".to_owned());
+            let key = (path.clone(), target_schema.to_owned());
             let previous = state.values.insert(key, payload.clone());
             if state.connection.is_connected() {
                 vec![Effect::SendRequest {
                     body: SubmitRequestBody {
                         path: path.clone(),
-                        schema: "switch@1".to_owned(),
+                        schema: target_schema.to_owned(),
                         payload,
                         deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
                         caused_by: None,
                     },
                     rollback: Some(OptimisticRollback {
                         path,
-                        schema: "switch@1".to_owned(),
+                        schema: target_schema.to_owned(),
                         previous,
                     }),
                 }]
             } else {
-                push_local_preview_event(state, &path, "switch@1", payload);
+                push_local_preview_event(state, &path, target_schema, payload);
                 Vec::new()
             }
         }
@@ -1431,15 +1452,25 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             } else {
                 state.cover_drag.insert(path.clone(), clamped as f32);
             }
-            let req_payload = json!({ "position": clamped });
+            let is_blind = state.things.iter().any(|t| {
+                t.primary_path == path
+                    && t.schemas_accepted
+                        .iter()
+                        .any(|s| s == "blind@1" || s == "blind.request@1")
+            });
+            let (target_schema, req_payload) = if is_blind {
+                ("blind@1", json!({ "target_position": (clamped * 100.0).round() as u8 }))
+            } else {
+                ("cover@1", json!({ "position": clamped }))
+            };
             let label = if clamped <= 0.01 { "closed" } else { "open" };
             if !state.connection.is_connected() {
                 state.values.insert(
-                    (path.clone(), "cover@1".to_owned()),
+                    (path.clone(), target_schema.to_owned()),
                     json!({ "position": clamped, "state": label }),
                 );
                 if commit {
-                    push_local_preview_event(state, &path, "cover@1", req_payload);
+                    push_local_preview_event(state, &path, target_schema, req_payload);
                 }
                 return Vec::new();
             }
@@ -1447,7 +1478,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 vec![Effect::SendRequest {
                     body: SubmitRequestBody {
                         path,
-                        schema: "cover@1".to_owned(),
+                        schema: target_schema.to_owned(),
                         payload: req_payload,
                         deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
                         caused_by: None,
