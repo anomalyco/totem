@@ -312,9 +312,11 @@ pub fn color_temp_to_mirek(
         (1_000_000.0 / f64::from(desired.kelvin)).round() as u32
     };
 
-    let min = bounds.mirek_minimum.min(bounds.mirek_maximum).max(1);
-    let max = bounds.mirek_maximum.max(min);
-    let clamped = raw_mirek.clamp(min, max);
+    // A bridge may advertise an inverted or degenerate mirek schema; normalise it to an
+    // ordered, non-empty range before clamping so `clamp` can never see `lo > hi`.
+    let lo = bounds.mirek_minimum.min(bounds.mirek_maximum).max(1);
+    let hi = bounds.mirek_minimum.max(bounds.mirek_maximum).max(lo);
+    let clamped = raw_mirek.clamp(lo, hi);
     let confirmed = ColorTempState {
         kelvin: mirek_to_kelvin(clamped),
         mireds: Some(clamped),
@@ -441,6 +443,27 @@ mod tests {
             bounds
         )
         .is_err());
+    }
+
+    #[test]
+    fn an_inverted_mirek_schema_still_clamps_into_a_valid_range() {
+        // A malfunctioning bridge advertised minimum above maximum; the range must still be
+        // ordered and usable rather than collapsing the requested value away.
+        let inverted = ClipMirekSchema {
+            mirek_minimum: 500,
+            mirek_maximum: 153,
+        };
+        let (mirek, state) = color_temp_to_mirek(
+            &ColorTempState {
+                kelvin: 4000,
+                mireds: None,
+            },
+            inverted,
+        )
+        .unwrap();
+        assert_eq!(mirek, 250);
+        assert_eq!(state.kelvin, 4000);
+        assert_eq!(state.mireds, Some(250));
     }
 
     #[test]
