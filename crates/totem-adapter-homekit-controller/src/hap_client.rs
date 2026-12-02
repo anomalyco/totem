@@ -1,0 +1,1155 @@
+//! Hardened async HAP-IP Controller (client) transport.
+//!
+//! Reuses the audited clean-room primitives from `totem-adapter-homekit`
+//! ([`totem_adapter_homekit::crypto`], [`totem_adapter_homekit::http`],
+//! [`totem_adapter_homekit::session`], [`totem_adapter_homekit::tlv8`]) and adds
+//! the Controller-side hardening this direction needs:
+//!
+//! - Egress is validated against a [`EgressPolicy`] **before** `TcpStream::connect`,
+//!   so a misconfigured or hostile target (cloud metadata, public internet) never
+//!   opens a socket.
+//! - Pair-Verify *always* requires a known `AccessoryLTPK`, *always* verifies the
+//!   accessory Ed25519 signature with `verify_strict`, rejects weak (small-order)
+//!   accessory keys and compares the accessory identifier in constant time — there
+//!   is no code path that skips verification.
+//! - The encrypted session is owned by a dedicated reader task, so
+//!   [`HapFrameReader::read_frame`] is never cancelled mid-frame; responses are
+//!   correlated through a single in-flight `oneshot` and `EVENT/1.0` pushes go to
+//!   a bounded channel.
+//! - All request paths are serialized by a `tokio::sync::Mutex` acquired under the
+//!   same hard per-request timeout as the exchange; a timeout poisons the session,
+//!   shuts the write half down before releasing the lock and makes queued callers
+//!   fail fast. Dropping a request future mid-flight poisons the session too.
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use ed25519_dalek::{Signature, VerifyingKey};
+use parking_lot::Mutex as SyncMutex;
+use serde_json::{json, Value};
+use subtle::ConstantTimeEq;
+use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio_util::sync::CancellationToken;
+use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey};
+use zeroize::Zeroizing;
+
+use totem_adapter_homekit::crypto::{
+    chacha20_decrypt, chacha20_encrypt, hap_label_nonce, hkdf_sha512_32, CryptoError, SrpClient,
+    SymmetricKey,
+};
+use totem_adapter_homekit::http::{
+    encode_hap_request, try_parse_client_message, HapClientMessage, HttpError,
+    CONTENT_TYPE_HAP_JSON, CONTENT_TYPE_TLV8, MAX_BODY_BYTES, MAX_HEADER_BYTES,
+};
+use totem_adapter_homekit::session::{HapFrameReader, HapFrameWriter, SessionError};
+use totem_adapter_homekit::store::validate_setup_code;
+use totem_adapter_homekit::tlv8::{PairingMethod, TlvError, TlvErrorCode, TlvList, TlvTag};
+use totem_adapter_sdk::http::{canonical_ip, is_cloud_metadata_ip, EgressPolicy};
+use totem_adapter_sdk::SdkError;
+
+use crate::store::{
+    ControllerIdentity, ControllerPairingStore, ControllerStoreError, PairedAccessory,
+    MAX_ACCESSORY_ID_LEN,
+};
+
+/// Maximum bytes buffered while reassembling one HAP HTTP message.
+pub const MAX_READ_BUF_BYTES: usize = MAX_HEADER_BYTES + MAX_BODY_BYTES + 4096;
+
+/// Capacity of the bounded `EVENT/1.0` push channel.
+pub const EVENT_CHANNEL_CAPACITY: usize = 256;
+
+/// Hard per-request timeout for writes, reads and pairing round-trips.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// TCP connect timeout.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum `(aid, iid)` pairs sent in a single `PUT /characteristics` subscription.
+pub const MAX_SUBSCRIPTIONS_PER_REQUEST: usize = 64;
+
+/// Maximum `(aid, iid)` pairs asked for in a single `GET /characteristics`.
+pub const MAX_IDS_PER_REQUEST: usize = 64;
+
+/// Default strictly-local CIDR allowlist (RFC 1918, loopback, link-local, ULA).
+pub const LOCAL_ONLY_CIDRS: &[&str] = &[
+    "127.0.0.0/8",
+    "::1/128",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "fc00::/7",
+    "fe80::/10",
+];
+
+/// Builds the default [`EgressPolicy`] used by the Controller adapter.
+///
+/// Cloud metadata addresses stay blocked even though they fall inside link-local
+/// space, because `allow_cloud_metadata` defaults to `false`.
+pub fn local_only_policy() -> EgressPolicy {
+    EgressPolicy::local_only(LOCAL_ONLY_CIDRS.iter().copied())
+}
+
+/// Errors returned by the hardened HAP-IP Controller transport.
+#[derive(Debug, Error)]
+pub enum ControllerError {
+    #[error("outbound egress denied: {0}")]
+    EgressDenied(String),
+
+    #[error("i/o error on HAP connection: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("HAP HTTP framing error: {0}")]
+    Http(#[from] HttpError),
+
+    #[error("TLV8 error: {0}")]
+    Tlv(#[from] TlvError),
+
+    #[error("HAP crypto error: {0}")]
+    Crypto(#[from] CryptoError),
+
+    #[error("HAP session framing error: {0}")]
+    Session(#[from] SessionError),
+
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("HAP pairing failed with error code {0:?}")]
+    Pairing(TlvErrorCode),
+
+    #[error("controller store error: {0}")]
+    Store(#[from] ControllerStoreError),
+
+    #[error("HAP protocol error: {0}")]
+    Protocol(String),
+
+    #[error("unexpected HAP HTTP status {status}")]
+    HttpStatus { status: u16 },
+
+    #[error("HAP characteristic {aid}.{iid} failed with status {status}")]
+    CharacteristicStatus { aid: u64, iid: u64, status: i64 },
+
+    #[error("connection closed by accessory")]
+    Closed,
+
+    #[error("timed out: {0}")]
+    Timeout(String),
+
+    #[error("accessory is not paired: {0}")]
+    NotPaired(String),
+}
+
+impl ControllerError {
+    /// Stable machine-readable error code for Totem error payloads.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::EgressDenied(_) => "egress_denied",
+            Self::Io(_) => "io_error",
+            Self::Http(_) | Self::Session(_) => "framing_error",
+            Self::Tlv(_) | Self::Pairing(_) => "pairing_error",
+            Self::Crypto(_) => "crypto_error",
+            Self::Json(_) => "invalid_payload",
+            Self::Store(_) => "store_error",
+            Self::Protocol(_) => "protocol_error",
+            Self::HttpStatus { .. } | Self::CharacteristicStatus { .. } => "http_status",
+            Self::Closed => "disconnected",
+            Self::Timeout(_) => "timeout",
+            Self::NotPaired(_) => "not_paired",
+        }
+    }
+}
+
+/// Plaintext (pre-upgrade) HAP transport state.
+struct PlainTransport {
+    stream: TcpStream,
+    read_buf: Vec<u8>,
+}
+
+/// One established encrypted HAP session (writer + reader task coordination).
+struct HapSession {
+    /// `None` once the session is poisoned: every later request fails before
+    /// touching the socket. Dropping the half shuts down the write side of TCP.
+    write_half: tokio::sync::Mutex<Option<OwnedWriteHalf>>,
+    writer: tokio::sync::Mutex<HapFrameWriter>,
+    request_lock: tokio::sync::Mutex<()>,
+    pending: SyncMutex<Option<oneshot::Sender<HapClientMessage>>>,
+    poisoned: AtomicBool,
+    close_tx: watch::Sender<bool>,
+    cancel: CancellationToken,
+    reader: SyncMutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl HapSession {
+    /// Returns `true` once this session must not be used again.
+    fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::SeqCst) || *self.close_tx.borrow()
+    }
+
+    /// Sends one encrypted HAP request and awaits its correlated HTTP/1.1 response.
+    ///
+    /// The request lock is acquired under the same hard timeout as the exchange, so
+    /// a queue behind a wedged session can never block unboundedly. A timed-out or
+    /// failed exchange poisons the session *and* shuts the write half down before
+    /// releasing the lock, so queued callers fail fast without writing a frame.
+    async fn request(
+        &self,
+        method: &str,
+        target: &str,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) -> Result<HapClientMessage, ControllerError> {
+        if self.is_poisoned() {
+            return Err(ControllerError::Closed);
+        }
+        let wire = encode_hap_request(method, target, content_type, body);
+
+        let _request_guard =
+            match tokio::time::timeout(REQUEST_TIMEOUT, self.request_lock.lock()).await {
+                Ok(guard) => guard,
+                Err(_) => {
+                    return Err(ControllerError::Timeout(
+                        "timed out waiting for the in-flight HAP request".to_string(),
+                    ))
+                }
+            };
+
+        // Re-check after acquiring the lock: the session may have been poisoned
+        // while this caller was queued, and nothing may be written in that case.
+        if self.is_poisoned() {
+            return Err(ControllerError::Closed);
+        }
+
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut pending = self.pending.lock();
+            if pending.is_some() {
+                return Err(ControllerError::Protocol(
+                    "another HAP request is already in flight".to_string(),
+                ));
+            }
+            *pending = Some(tx);
+        }
+        // If the caller drops this future mid-exchange, the guard clears `pending`
+        // and poisons the session instead of leaving a stale correlation slot and a
+        // response that could be delivered to the wrong request.
+        let in_flight = InFlightRequest::new(self);
+
+        let exchange = async {
+            let mut writer = self.writer.lock().await;
+            // Another holder may have poisoned the session between the
+            // `request_lock` re-check and this writer acquisition.
+            if self.is_poisoned() {
+                return Err(ControllerError::Closed);
+            }
+            {
+                let mut half_guard = self.write_half.lock().await;
+                let Some(half) = half_guard.as_mut() else {
+                    return Err(ControllerError::Closed);
+                };
+                writer.write_encrypted(half, &wire).await?;
+            }
+            rx.await.map_err(|_| ControllerError::Closed)
+        };
+
+        match tokio::time::timeout(REQUEST_TIMEOUT, exchange).await {
+            Ok(Ok(message)) => {
+                in_flight.disarm();
+                Ok(message)
+            }
+            Ok(Err(error)) => {
+                self.poison();
+                Err(error)
+            }
+            Err(_) => {
+                // Still holding `_request_guard`: poisoning here (which takes and
+                // drops the write half) guarantees a queued request cannot reuse a
+                // socket whose request/response pairing is now unknown.
+                self.poison();
+                Err(ControllerError::Timeout(
+                    "HAP request exceeded the per-request timeout".to_string(),
+                ))
+            }
+        }
+    }
+
+    /// Marks the session unusable, stops its reader and shuts down the write half.
+    fn poison(&self) {
+        self.poisoned.store(true, Ordering::SeqCst);
+        self.cancel.cancel();
+        let _ = self.close_tx.send(true);
+        let _ = self.pending.lock().take();
+        if let Some(task) = self.reader.lock().take() {
+            task.abort();
+        }
+        // Dropping an `OwnedWriteHalf` shuts down the write side of the socket, so
+        // the peer sees EOF and no later request can append a frame.
+        if let Ok(mut half) = self.write_half.try_lock() {
+            *half = None;
+        }
+    }
+
+    /// Subscribes to session termination.
+    fn closed(&self) -> watch::Receiver<bool> {
+        self.close_tx.subscribe()
+    }
+}
+
+/// RAII guard for one in-flight request.
+///
+/// Dropping it without [`InFlightRequest::disarm`] means the request future was
+/// cancelled (caller drop / task abort) while awaiting the accessory's response:
+/// the correlation slot is cleared and the session is poisoned, because a late
+/// response can no longer be matched to a live caller.
+struct InFlightRequest<'a> {
+    session: &'a HapSession,
+    armed: bool,
+}
+
+impl<'a> InFlightRequest<'a> {
+    fn new(session: &'a HapSession) -> Self {
+        Self {
+            session,
+            armed: true,
+        }
+    }
+
+    /// Disarms the guard after a cleanly completed exchange.
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for InFlightRequest<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.session.pending.lock().take();
+            self.session.poison();
+        }
+    }
+}
+
+impl Drop for HapSession {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        let _ = self.close_tx.send(true);
+        if let Some(task) = self.reader.lock().take() {
+            task.abort();
+        }
+    }
+}
+
+struct ClientInner {
+    addr: SocketAddr,
+    policy: EgressPolicy,
+    identity: Arc<ControllerIdentity>,
+    plain: tokio::sync::Mutex<Option<PlainTransport>>,
+    session: SyncMutex<Option<Arc<HapSession>>>,
+    event_tx: mpsc::Sender<Value>,
+    event_rx: tokio::sync::Mutex<Option<mpsc::Receiver<Value>>>,
+}
+
+/// Hardened HAP-IP Controller client bound to a single accessory address.
+pub struct HapClient {
+    inner: Arc<ClientInner>,
+}
+
+impl HapClient {
+    /// Validates `addr` against `policy` and opens a plaintext HAP connection.
+    pub async fn connect(
+        addr: SocketAddr,
+        policy: EgressPolicy,
+        identity: Arc<ControllerIdentity>,
+    ) -> Result<Self, ControllerError> {
+        check_target(&policy, addr)?;
+
+        let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .map_err(|_| ControllerError::Timeout("TCP connect timed out".to_string()))??;
+        stream.set_nodelay(true)?;
+
+        let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+        Ok(Self {
+            inner: Arc::new(ClientInner {
+                addr,
+                policy,
+                identity,
+                plain: tokio::sync::Mutex::new(Some(PlainTransport {
+                    stream,
+                    read_buf: Vec::with_capacity(4096),
+                })),
+                session: SyncMutex::new(None),
+                event_tx,
+                event_rx: tokio::sync::Mutex::new(Some(event_rx)),
+            }),
+        })
+    }
+
+    /// Target address this client was created for.
+    pub fn addr(&self) -> SocketAddr {
+        self.inner.addr
+    }
+
+    /// Active [`EgressPolicy`].
+    pub fn egress_policy(&self) -> &EgressPolicy {
+        &self.inner.policy
+    }
+
+    /// Returns `true` once the connection has completed Pair-Verify M4.
+    pub fn is_encrypted(&self) -> bool {
+        self.inner.session.lock().is_some()
+    }
+
+    /// Takes the bounded `EVENT/1.0` receiver (callable exactly once).
+    pub async fn take_event_rx(&self) -> Option<mpsc::Receiver<Value>> {
+        self.inner.event_rx.lock().await.take()
+    }
+
+    /// Resolves when the encrypted session ends (peer close, error or poison).
+    pub async fn wait_closed(&self) {
+        let session = self.inner.session.lock().clone();
+        let Some(session) = session else {
+            return;
+        };
+        let mut closed = session.closed();
+        while !*closed.borrow_and_update() {
+            if closed.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Runs HAP Pair-Setup (M1–M6), verifies the accessory signature and persists
+    /// the learned `(accessory_id, ltpk)` pair.
+    pub async fn pair_setup(
+        &self,
+        setup_code: &str,
+        label: &str,
+        store: &dyn ControllerPairingStore,
+    ) -> Result<PairedAccessory, ControllerError> {
+        validate_setup_code(setup_code).map_err(|_| {
+            ControllerError::Protocol("setup code must match the XXX-XX-XXX format".to_string())
+        })?;
+
+        // M1 -> M2
+        let mut m1 = TlvList::new();
+        m1.push_u8(TlvTag::STATE, 0x01)
+            .push_u8(TlvTag::METHOD, PairingMethod::PairSetup as u8);
+        let m2 = self.post_pairing_tlv("/pair-setup", &m1).await?;
+        expect_state(&m2, 0x02)?;
+        let salt = m2.require(TlvTag::SALT)?.to_vec();
+        let server_public = m2.require(TlvTag::PUBLIC_KEY)?.to_vec();
+
+        // M3 -> M4: 3072-bit SRP modular exponentiation runs on a blocking thread.
+        let code = Zeroizing::new(setup_code.to_string());
+        let srp = tokio::task::spawn_blocking(move || {
+            SrpClient::respond(code.as_str(), &salt, &server_public)
+        })
+        .await
+        .map_err(|_| ControllerError::Protocol("SRP worker task failed".to_string()))??;
+
+        let mut m3 = TlvList::new();
+        m3.push_u8(TlvTag::STATE, 0x03)
+            .push(TlvTag::PUBLIC_KEY, srp.public_key_bytes())
+            .push(TlvTag::PROOF, srp.client_proof().to_vec());
+        let m4 = self.post_pairing_tlv("/pair-setup", &m3).await?;
+        expect_state(&m4, 0x04)?;
+        let session_key = srp.verify_server_proof(m4.require(TlvTag::PROOF)?)?;
+
+        // M5 -> M6
+        let encrypt_key = hkdf_sha512_32(
+            &session_key,
+            b"Pair-Setup-Encrypt-Salt",
+            b"Pair-Setup-Encrypt-Info",
+        )?;
+        let sign_key = hkdf_sha512_32(
+            &session_key,
+            b"Pair-Setup-Controller-Sign-Salt",
+            b"Pair-Setup-Controller-Sign-Info",
+        )?;
+        let identity = Arc::clone(&self.inner.identity);
+        let ltpk = identity.ltpk();
+        let mut controller_info = Vec::with_capacity(32 + identity.id().len() + 32);
+        controller_info.extend_from_slice(sign_key.as_bytes());
+        controller_info.extend_from_slice(identity.id());
+        controller_info.extend_from_slice(&ltpk);
+        let signature = identity.sign(&controller_info);
+
+        let mut sub_m5 = TlvList::new();
+        sub_m5
+            .push(TlvTag::IDENTIFIER, identity.id().to_vec())
+            .push(TlvTag::PUBLIC_KEY, ltpk.to_vec())
+            .push(TlvTag::SIGNATURE, signature.to_bytes().to_vec());
+        let encrypted_m5 = chacha20_encrypt(
+            encrypt_key.as_bytes(),
+            &hap_label_nonce(b"PS-Msg05"),
+            &[],
+            &sub_m5.encode(),
+        )?;
+
+        let mut m5 = TlvList::new();
+        m5.push_u8(TlvTag::STATE, 0x05)
+            .push(TlvTag::ENCRYPTED_DATA, encrypted_m5);
+        let m6 = self.post_pairing_tlv("/pair-setup", &m5).await?;
+        expect_state(&m6, 0x06)?;
+
+        let plaintext = chacha20_decrypt(
+            encrypt_key.as_bytes(),
+            &hap_label_nonce(b"PS-Msg06"),
+            &[],
+            m6.require(TlvTag::ENCRYPTED_DATA)?,
+        )?;
+        let sub_m6 = TlvList::decode(&plaintext)?;
+        let accessory_id = sub_m6.require(TlvTag::IDENTIFIER)?.to_vec();
+        let accessory_ltpk_slice = sub_m6.require(TlvTag::PUBLIC_KEY)?;
+        let accessory_ltpk: [u8; 32] =
+            accessory_ltpk_slice
+                .try_into()
+                .map_err(|_| CryptoError::InvalidKeyLength {
+                    expected: 32,
+                    actual: accessory_ltpk_slice.len(),
+                })?;
+
+        // Verify the accessory's self-signature over AccessoryLTPK before pinning it.
+        let accessory_sign_key = hkdf_sha512_32(
+            &session_key,
+            b"Pair-Setup-Accessory-Sign-Salt",
+            b"Pair-Setup-Accessory-Sign-Info",
+        )?;
+        let accessory_signature = Signature::from_slice(sub_m6.require(TlvTag::SIGNATURE)?)
+            .map_err(|_| CryptoError::SignatureInvalid)?;
+        let mut accessory_info = Vec::with_capacity(32 + accessory_id.len() + 32);
+        accessory_info.extend_from_slice(accessory_sign_key.as_bytes());
+        accessory_info.extend_from_slice(&accessory_id);
+        accessory_info.extend_from_slice(&accessory_ltpk);
+        verify_accessory_signature(&accessory_ltpk, &accessory_info, &accessory_signature)?;
+
+        if accessory_id.is_empty() || accessory_id.len() > MAX_ACCESSORY_ID_LEN {
+            return Err(ControllerError::Protocol(
+                "accessory pairing identifier has an invalid length".to_string(),
+            ));
+        }
+
+        let paired = PairedAccessory::new(accessory_id, accessory_ltpk, label)?;
+        store.put_accessory(paired.clone())?;
+        Ok(paired)
+    }
+
+    /// Runs HAP Pair-Verify (M1–M4) and upgrades this connection to ChaCha20-Poly1305.
+    ///
+    /// `expected_ltpk` and `expected_accessory_id` come from the adapter-owned
+    /// store and are mandatory: verification is never skipped, and the accessory
+    /// identifier is compared in constant time.
+    pub async fn pair_verify(
+        &self,
+        expected_accessory_id: &[u8],
+        expected_ltpk: &[u8; 32],
+    ) -> Result<(), ControllerError> {
+        if expected_accessory_id.is_empty() {
+            return Err(ControllerError::Protocol(
+                "expected accessory identifier must not be empty".to_string(),
+            ));
+        }
+
+        let client_secret = EphemeralSecret::random_from_rng(rand::rngs::OsRng);
+        let client_public = X25519PublicKey::from(&client_secret);
+
+        // M1 -> M2
+        let mut m1 = TlvList::new();
+        m1.push_u8(TlvTag::STATE, 0x01)
+            .push(TlvTag::PUBLIC_KEY, client_public.as_bytes().to_vec());
+        let m2 = self.post_pairing_tlv("/pair-verify", &m1).await?;
+        expect_state(&m2, 0x02)?;
+
+        let accessory_public_slice = m2.require(TlvTag::PUBLIC_KEY)?;
+        let accessory_public: [u8; 32] =
+            accessory_public_slice
+                .try_into()
+                .map_err(|_| CryptoError::InvalidKeyLength {
+                    expected: 32,
+                    actual: accessory_public_slice.len(),
+                })?;
+        let encrypted_m2 = m2.require(TlvTag::ENCRYPTED_DATA)?;
+
+        let accessory_public_key = X25519PublicKey::from(accessory_public);
+        let shared = client_secret.diffie_hellman(&accessory_public_key);
+        if !shared.was_contributory() {
+            return Err(ControllerError::Crypto(CryptoError::WeakSharedSecret));
+        }
+        let shared_secret = SymmetricKey(*shared.as_bytes());
+
+        let session_key = hkdf_sha512_32(
+            shared_secret.as_bytes(),
+            b"Pair-Verify-Encrypt-Salt",
+            b"Pair-Verify-Encrypt-Info",
+        )?;
+        let plaintext_m2 = chacha20_decrypt(
+            session_key.as_bytes(),
+            &hap_label_nonce(b"PV-Msg02"),
+            &[],
+            encrypted_m2,
+        )?;
+        let sub_m2 = TlvList::decode(&plaintext_m2)?;
+        let accessory_id = sub_m2.require(TlvTag::IDENTIFIER)?;
+
+        // Constant-time accessory identifier check (never skipped).
+        if accessory_id.len() != expected_accessory_id.len()
+            || accessory_id.ct_eq(expected_accessory_id).unwrap_u8() != 1
+        {
+            return Err(ControllerError::Protocol(
+                "pair-verify accessory identifier does not match the pinned pairing".to_string(),
+            ));
+        }
+
+        // Always verify the accessory Ed25519 signature with the pinned LTPK.
+        let accessory_signature = Signature::from_slice(sub_m2.require(TlvTag::SIGNATURE)?)
+            .map_err(|_| CryptoError::SignatureInvalid)?;
+        let mut accessory_info = Vec::with_capacity(32 + accessory_id.len() + 32);
+        accessory_info.extend_from_slice(&accessory_public);
+        accessory_info.extend_from_slice(accessory_id);
+        accessory_info.extend_from_slice(client_public.as_bytes());
+        verify_accessory_signature(expected_ltpk, &accessory_info, &accessory_signature)?;
+
+        // M3 -> M4
+        let identity = Arc::clone(&self.inner.identity);
+        let mut controller_info = Vec::with_capacity(32 + identity.id().len() + 32);
+        controller_info.extend_from_slice(client_public.as_bytes());
+        controller_info.extend_from_slice(identity.id());
+        controller_info.extend_from_slice(&accessory_public);
+        let controller_signature = identity.sign(&controller_info);
+
+        let mut sub_m3 = TlvList::new();
+        sub_m3
+            .push(TlvTag::IDENTIFIER, identity.id().to_vec())
+            .push(TlvTag::SIGNATURE, controller_signature.to_bytes().to_vec());
+        let encrypted_m3 = chacha20_encrypt(
+            session_key.as_bytes(),
+            &hap_label_nonce(b"PV-Msg03"),
+            &[],
+            &sub_m3.encode(),
+        )?;
+        let mut m3 = TlvList::new();
+        m3.push_u8(TlvTag::STATE, 0x03)
+            .push(TlvTag::ENCRYPTED_DATA, encrypted_m3);
+        let m4 = self.post_pairing_tlv("/pair-verify", &m3).await?;
+        expect_state(&m4, 0x04)?;
+
+        // HAP R2 Table 6-15 transport keys.
+        let read_key = hkdf_sha512_32(
+            shared_secret.as_bytes(),
+            b"Control-Salt",
+            b"Control-Read-Encryption-Key",
+        )?;
+        let write_key = hkdf_sha512_32(
+            shared_secret.as_bytes(),
+            b"Control-Salt",
+            b"Control-Write-Encryption-Key",
+        )?;
+
+        self.upgrade(read_key, write_key).await
+    }
+
+    /// `GET /accessories` — the HAP accessory database.
+    pub async fn get_accessories(&self) -> Result<Value, ControllerError> {
+        let message = self.request("GET", "/accessories", None, &[]).await?;
+        if message.status != 200 {
+            return Err(ControllerError::HttpStatus {
+                status: message.status,
+            });
+        }
+        Ok(serde_json::from_slice(&message.body)?)
+    }
+
+    /// `GET /characteristics?id=aid.iid,...`.
+    pub async fn get_characteristics(&self, ids: &[(u64, u64)]) -> Result<Value, ControllerError> {
+        if ids.is_empty() || ids.len() > MAX_IDS_PER_REQUEST {
+            return Err(ControllerError::Protocol(format!(
+                "characteristic read requires 1..={MAX_IDS_PER_REQUEST} ids"
+            )));
+        }
+        let target = format!("/characteristics?id={}", join_ids(ids));
+        let message = self.request("GET", &target, None, &[]).await?;
+        if message.status != 200 && message.status != 207 {
+            return Err(ControllerError::HttpStatus {
+                status: message.status,
+            });
+        }
+        Ok(serde_json::from_slice(&message.body)?)
+    }
+
+    /// Subscribes to `EVENT/1.0` pushes for every `(aid, iid)` in bounded batches.
+    pub async fn subscribe_characteristics(
+        &self,
+        ids: &[(u64, u64)],
+    ) -> Result<(), ControllerError> {
+        for batch in ids.chunks(MAX_SUBSCRIPTIONS_PER_REQUEST) {
+            let characteristics: Vec<Value> = batch
+                .iter()
+                .map(|(aid, iid)| json!({ "aid": aid, "iid": iid, "ev": true }))
+                .collect();
+            let body = serde_json::to_vec(&json!({ "characteristics": characteristics }))?;
+            let message = self
+                .request(
+                    "PUT",
+                    "/characteristics",
+                    Some(CONTENT_TYPE_HAP_JSON),
+                    &body,
+                )
+                .await?;
+            Self::ensure_characteristics_ok(&message)?;
+        }
+        Ok(())
+    }
+
+    /// `PUT /characteristics` with a caller-supplied body, verifying per-item status.
+    pub async fn put_characteristics(&self, payload: &Value) -> Result<(), ControllerError> {
+        let body = serde_json::to_vec(payload)?;
+        let message = self
+            .request(
+                "PUT",
+                "/characteristics",
+                Some(CONTENT_TYPE_HAP_JSON),
+                &body,
+            )
+            .await?;
+        Self::ensure_characteristics_ok(&message)
+    }
+
+    fn ensure_characteristics_ok(message: &HapClientMessage) -> Result<(), ControllerError> {
+        match message.status {
+            204 => Ok(()),
+            200 | 207 => {
+                let body: Value = serde_json::from_slice(&message.body)?;
+                let Some(items) = body.get("characteristics").and_then(Value::as_array) else {
+                    return Err(ControllerError::HttpStatus {
+                        status: message.status,
+                    });
+                };
+                for item in items {
+                    let status = item.get("status").and_then(Value::as_i64).unwrap_or(0);
+                    if status != 0 {
+                        return Err(ControllerError::CharacteristicStatus {
+                            aid: item.get("aid").and_then(Value::as_u64).unwrap_or(0),
+                            iid: item.get("iid").and_then(Value::as_u64).unwrap_or(0),
+                            status,
+                        });
+                    }
+                }
+                Ok(())
+            }
+            status => Err(ControllerError::HttpStatus { status }),
+        }
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        target: &str,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) -> Result<HapClientMessage, ControllerError> {
+        let session = self.inner.session.lock().clone();
+        let Some(session) = session else {
+            return Err(ControllerError::Protocol(
+                "HAP session is not encrypted yet (Pair-Verify must run first)".to_string(),
+            ));
+        };
+        session.request(method, target, content_type, body).await
+    }
+
+    /// Sends a plaintext TLV8 pairing request and decodes the TLV8 response.
+    async fn post_pairing_tlv(
+        &self,
+        target: &str,
+        tlv: &TlvList,
+    ) -> Result<TlvList, ControllerError> {
+        let message = self
+            .plaintext_request("POST", target, Some(CONTENT_TYPE_TLV8), &tlv.encode())
+            .await?;
+        if message.status != 200 {
+            return Err(ControllerError::HttpStatus {
+                status: message.status,
+            });
+        }
+        let decoded = TlvList::decode(&message.body)?;
+        if let Some(error) = decoded.get_u8(TlvTag::ERROR)? {
+            let code = TlvErrorCode::try_from(error).map_err(|_| {
+                ControllerError::Protocol("unknown HAP pairing error code".to_string())
+            })?;
+            return Err(ControllerError::Pairing(code));
+        }
+        Ok(decoded)
+    }
+
+    /// Sends one request over the plaintext (pre-Pair-Verify) transport.
+    async fn plaintext_request(
+        &self,
+        method: &str,
+        target: &str,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) -> Result<HapClientMessage, ControllerError> {
+        let wire = encode_hap_request(method, target, content_type, body);
+        let mut guard = self.inner.plain.lock().await;
+        let Some(plain) = guard.as_mut() else {
+            return Err(ControllerError::Protocol(
+                "plaintext pairing phase already completed".to_string(),
+            ));
+        };
+
+        tokio::time::timeout(REQUEST_TIMEOUT, async {
+            plain.stream.write_all(&wire).await?;
+            plain.stream.flush().await
+        })
+        .await
+        .map_err(|_| ControllerError::Timeout("HAP pairing request timed out".to_string()))??;
+
+        loop {
+            if let Some(message) = try_parse_client_message(&mut plain.read_buf)? {
+                if message.is_event() {
+                    continue;
+                }
+                return Ok(message);
+            }
+            if plain.read_buf.len() > MAX_READ_BUF_BYTES {
+                return Err(ControllerError::Protocol(
+                    "HAP response exceeded the bounded read buffer".to_string(),
+                ));
+            }
+
+            let mut chunk = [0u8; 4096];
+            let read = tokio::time::timeout(REQUEST_TIMEOUT, plain.stream.read(&mut chunk))
+                .await
+                .map_err(|_| {
+                    ControllerError::Timeout("HAP pairing response timed out".to_string())
+                })??;
+            if read == 0 {
+                return Err(ControllerError::Closed);
+            }
+            plain.read_buf.extend_from_slice(&chunk[..read]);
+        }
+    }
+
+    /// Splits the stream and hands the read half to a dedicated, never-cancelled reader task.
+    async fn upgrade(
+        &self,
+        read_key: SymmetricKey,
+        write_key: SymmetricKey,
+    ) -> Result<(), ControllerError> {
+        let mut guard = self.inner.plain.lock().await;
+        let Some(plain) = guard.take() else {
+            return Err(ControllerError::Protocol(
+                "connection was already upgraded to an encrypted session".to_string(),
+            ));
+        };
+        drop(guard);
+
+        let PlainTransport { stream, read_buf } = plain;
+        drop(read_buf);
+
+        let (read_half, write_half) = stream.into_split();
+        let (close_tx, _close_rx) = watch::channel(false);
+        let session = Arc::new(HapSession {
+            write_half: tokio::sync::Mutex::new(Some(write_half)),
+            writer: tokio::sync::Mutex::new(HapFrameWriter::new(write_key)),
+            request_lock: tokio::sync::Mutex::new(()),
+            pending: SyncMutex::new(None),
+            poisoned: AtomicBool::new(false),
+            close_tx,
+            cancel: CancellationToken::new(),
+            reader: SyncMutex::new(None),
+        });
+
+        let weak: Weak<HapSession> = Arc::downgrade(&session);
+        let event_tx = self.inner.event_tx.clone();
+        let task = tokio::spawn(reader_loop(
+            weak,
+            read_half,
+            HapFrameReader::new(read_key),
+            event_tx,
+        ));
+        *session.reader.lock() = Some(task);
+        *self.inner.session.lock() = Some(session);
+        Ok(())
+    }
+}
+
+/// Dedicated reader task: decrypts frames, routes `EVENT/1.0` pushes and responses.
+async fn reader_loop(
+    session: Weak<HapSession>,
+    mut read_half: OwnedReadHalf,
+    mut frame_reader: HapFrameReader,
+    event_tx: mpsc::Sender<Value>,
+) {
+    let mut read_buf: Vec<u8> = Vec::with_capacity(4096);
+
+    'outer: while let Ok(Some(plaintext)) = frame_reader.read_frame(&mut read_half).await {
+        if read_buf.len() + plaintext.len() > MAX_READ_BUF_BYTES {
+            break;
+        }
+        read_buf.extend_from_slice(&plaintext);
+
+        loop {
+            match try_parse_client_message(&mut read_buf) {
+                Ok(Some(message)) if message.is_event() => {
+                    if let Ok(value) = serde_json::from_slice::<Value>(&message.body) {
+                        // Bounded, non-blocking: a slow Totem consumer drops the
+                        // newest push instead of stalling the encrypted stream.
+                        let _ = event_tx.try_send(value);
+                    }
+                }
+                Ok(Some(message)) => {
+                    let sender = session
+                        .upgrade()
+                        .and_then(|session| session.pending.lock().take());
+                    if let Some(sender) = sender {
+                        let _ = sender.send(message);
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => break 'outer,
+            }
+        }
+    }
+
+    if let Some(session) = session.upgrade() {
+        let _ = session.pending.lock().take();
+        let _ = session.close_tx.send(true);
+    }
+}
+
+/// Validates a concrete target address before any socket is opened.
+pub fn check_target(policy: &EgressPolicy, addr: SocketAddr) -> Result<(), ControllerError> {
+    let ip = canonical_ip(addr.ip());
+    if is_cloud_metadata_ip(ip) {
+        return Err(ControllerError::EgressDenied(format!(
+            "SSRF blocked: cloud metadata IP {ip} is forbidden"
+        )));
+    }
+    policy
+        .check_host_and_ips(&ip.to_string(), &[ip])
+        .map_err(|error| {
+            ControllerError::EgressDenied(match error {
+                SdkError::EgressDenied(detail) => detail,
+                other => other.to_string(),
+            })
+        })
+}
+
+fn expect_state(tlv: &TlvList, expected: u8) -> Result<(), ControllerError> {
+    let actual = tlv.require_u8(TlvTag::STATE)?;
+    if actual != expected {
+        return Err(ControllerError::Protocol(format!(
+            "expected pairing TLV state {expected}, got {actual}"
+        )));
+    }
+    Ok(())
+}
+
+/// Verifies an accessory Ed25519 signature with [`VerifyingKey::verify_strict`].
+///
+/// Rejects non-canonical encodings and small-order ("weak") public keys before
+/// verifying: a weak AccessoryLTPK makes signatures trivially forgeable and never
+/// comes from a real HAP accessory (HAP R2 Section 6.7 pins a strong LTPK).
+fn verify_accessory_signature(
+    accessory_ltpk: &[u8; 32],
+    message: &[u8],
+    signature: &Signature,
+) -> Result<(), ControllerError> {
+    let verifying_key =
+        VerifyingKey::from_bytes(accessory_ltpk).map_err(|_| CryptoError::SignatureInvalid)?;
+    if verifying_key.is_weak() {
+        return Err(ControllerError::Crypto(CryptoError::SignatureInvalid));
+    }
+    verifying_key
+        .verify_strict(message, signature)
+        .map_err(|_| ControllerError::Crypto(CryptoError::SignatureInvalid))
+}
+
+fn join_ids(ids: &[(u64, u64)]) -> String {
+    let mut out = String::new();
+    for (index, (aid, iid)) in ids.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!("{aid}.{iid}"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_buffer_cap_covers_header_and_body_limits() {
+        assert_eq!(MAX_READ_BUF_BYTES, MAX_HEADER_BYTES + MAX_BODY_BYTES + 4096);
+        const _: () = assert!(MAX_READ_BUF_BYTES > MAX_HEADER_BYTES + MAX_BODY_BYTES);
+    }
+
+    #[test]
+    fn egress_guard_allows_loopback_and_private_lans_only() {
+        let policy = local_only_policy();
+        for allowed in [
+            "127.0.0.1:51827",
+            "192.168.1.20:80",
+            "10.0.0.5:8080",
+            "[::1]:443",
+        ] {
+            let addr: SocketAddr = allowed.parse().expect("static address");
+            check_target(&policy, addr)
+                .unwrap_or_else(|error| panic!("expected {allowed} to be allowed, got {error}"));
+        }
+        for blocked in [
+            "169.254.169.254:80",
+            "203.0.113.10:443",
+            "100.100.100.200:80",
+        ] {
+            let addr: SocketAddr = blocked.parse().expect("static address");
+            let error = check_target(&policy, addr)
+                .err()
+                .unwrap_or_else(|| panic!("expected {blocked} to be blocked"));
+            assert!(matches!(error, ControllerError::EgressDenied(_)));
+        }
+    }
+
+    #[test]
+    fn egress_guard_denies_everything_under_deny_all() {
+        let addr: SocketAddr = "127.0.0.1:51827".parse().expect("static address");
+        assert!(check_target(&EgressPolicy::deny_all(), addr).is_err());
+    }
+
+    #[test]
+    fn error_codes_are_stable() {
+        assert_eq!(ControllerError::Closed.code(), "disconnected");
+        assert_eq!(
+            ControllerError::EgressDenied("x".to_string()).code(),
+            "egress_denied"
+        );
+        assert_eq!(
+            ControllerError::NotPaired("x".to_string()).code(),
+            "not_paired"
+        );
+    }
+
+    #[test]
+    fn accessory_signature_verification_rejects_weak_and_invalid_keys() {
+        // The Ed25519 identity point (y = 1, x = 0) is a small-order key: a weak
+        // AccessoryLTPK must be rejected before any signature is considered.
+        let mut weak = [0u8; 32];
+        weak[0] = 1;
+        let signature = Signature::from_bytes(&[0u8; 64]);
+        for ltpk in [weak, [0u8; 32]] {
+            let error = verify_accessory_signature(&ltpk, b"accessory-info", &signature)
+                .expect_err("weak or invalid accessory keys must be rejected");
+            assert!(
+                matches!(
+                    error,
+                    ControllerError::Crypto(CryptoError::SignatureInvalid)
+                ),
+                "expected SignatureInvalid, got {error}"
+            );
+        }
+    }
+
+    /// Builds a session over a real loopback TCP pair and returns the peer end.
+    async fn session_with_peer() -> (HapSession, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("bound address");
+        let client = TcpStream::connect(addr).await.expect("connect");
+        let (peer, _) = listener.accept().await.expect("accept peer");
+        let (_, write_half) = client.into_split();
+        let (close_tx, _close_rx) = watch::channel(false);
+        let session = HapSession {
+            write_half: tokio::sync::Mutex::new(Some(write_half)),
+            writer: tokio::sync::Mutex::new(HapFrameWriter::new(SymmetricKey([7u8; 32]))),
+            request_lock: tokio::sync::Mutex::new(()),
+            pending: SyncMutex::new(None),
+            poisoned: AtomicBool::new(false),
+            close_tx,
+            cancel: CancellationToken::new(),
+            reader: SyncMutex::new(None),
+        };
+        (session, peer)
+    }
+
+    #[tokio::test]
+    async fn poisoned_session_fails_queued_requests_without_writing_to_the_stream() {
+        let (session, mut peer) = session_with_peer().await;
+        session.poison();
+        assert!(session.is_poisoned());
+
+        // Queued and subsequent callers must fail fast instead of hanging behind a
+        // wedged session, and must never write a frame.
+        for _ in 0..2 {
+            let outcome = tokio::time::timeout(
+                Duration::from_millis(250),
+                session.request("GET", "/accessories", None, &[]),
+            )
+            .await
+            .expect("a poisoned session must not make a request hang");
+            let error = outcome.expect_err("a poisoned session must refuse the request");
+            assert!(matches!(error, ControllerError::Closed), "got {error}");
+        }
+
+        // The write half was shut down, so the peer sees EOF with zero bytes.
+        let mut buffer = [0u8; 64];
+        let read = tokio::time::timeout(Duration::from_millis(500), peer.read(&mut buffer))
+            .await
+            .expect("peer read timed out")
+            .expect("peer read");
+        assert_eq!(
+            read, 0,
+            "a poisoned session must never write to the TCP stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_in_flight_request_poisons_session_and_clears_pending() {
+        let (session, _peer) = session_with_peer().await;
+        let session = Arc::new(session);
+
+        let requester = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.request("GET", "/accessories", None, &[]).await })
+        };
+
+        let mut registered = false;
+        for _ in 0..200 {
+            if session.pending.lock().is_some() {
+                registered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(
+            registered,
+            "request never registered a pending response slot"
+        );
+
+        // Cancelling the caller mid-request must clear `pending` and poison the
+        // session: a late response can no longer be matched to a live caller (L5).
+        requester.abort();
+        let _ = requester.await;
+
+        let mut cleaned_up = false;
+        for _ in 0..200 {
+            if session.is_poisoned() && session.pending.lock().is_none() {
+                cleaned_up = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(
+            cleaned_up,
+            "a cancelled request must poison the session and clear pending"
+        );
+    }
+}

@@ -3181,6 +3181,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-adapter-homekit-controller"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "parking_lot",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "totem-adapter-homekit",
+ "totem-adapter-sdk",
+ "totem-core",
+ "tracing",
+ "uuid",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
 name = "totem-adapter-http"
 version = "0.1.0"
 dependencies = [
@@ -3289,6 +3311,49 @@ dependencies = [
  "totem-core",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "totem-adapter-notify"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "hmac",
+ "parking_lot",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "totem-adapter-sdk",
+ "totem-core",
+ "tracing",
+ "url",
+ "zeroize",
+]
+
+[[package]]
+name = "totem-adapter-presence"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "hmac",
+ "parking_lot",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "totem-adapter-sdk",
+ "totem-core",
+ "tracing",
 ]
 
 [[package]]

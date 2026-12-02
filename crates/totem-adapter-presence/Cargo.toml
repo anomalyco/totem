@@ -1,0 +1,25 @@
+[package]
+name = "totem-adapter-presence"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room Multi-Source Presence & Zone Fusion Adapter: GPS geofence webhooks, Wi-Fi/router and BLE room occupancy fused into presence@1 and house occupancy"
+
+[dependencies]
+totem-adapter-sdk = { path = "../totem-adapter-sdk" }
+totem-core = { path = "../totem-core" }
+axum.workspace = true
+chrono.workspace = true
+hmac.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

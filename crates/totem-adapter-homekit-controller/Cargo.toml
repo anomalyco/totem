@@ -1,0 +1,25 @@
+[package]
+name = "totem-adapter-homekit-controller"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room Apple HomeKit HAP-IP Controller (client) Adapter projecting a paired accessory/bridge into Totem Things."
+
+[dependencies]
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+parking_lot.workspace = true
+rand = "0.8"
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util = "0.7"
+totem-adapter-homekit = { path = "../totem-adapter-homekit" }
+totem-adapter-sdk = { path = "../totem-adapter-sdk" }
+totem-core = { path = "../totem-core" }
+tracing.workspace = true
+uuid.workspace = true
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+zeroize = { version = "1", features = ["derive"] }

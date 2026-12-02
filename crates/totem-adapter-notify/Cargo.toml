@@ -1,0 +1,28 @@
+[package]
+name = "totem-adapter-notify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room Notification Adapter built on totem-adapter-sdk: notify.send.request@1 -> ntfy / Pushover / HMAC-signed Webhook / mock sinks with priority handling, bounded rate limiting, dedup, SSRF-safe HTTP, and secret redaction."
+
+[dependencies]
+totem-adapter-sdk = { path = "../totem-adapter-sdk" }
+totem-core = { path = "../totem-core" }
+async-trait.workspace = true
+chrono.workspace = true
+hmac.workspace = true
+parking_lot.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url = "2"
+zeroize = "1"
+
+[dev-dependencies]
+axum.workspace = true
