@@ -5,7 +5,7 @@
 //! handle correlated Requests while preserving causality/provenance, and strictly
 //! enforce Grants, `Ask` approvals, `SafetyClass::Critical`, and egress/SSRF guards.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,19 +18,22 @@ use axum::{Json, Router};
 use bytes::{Buf, BufMut, BytesMut};
 use futures_util::stream;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use totem_adapter_sdk::http::{
-    run_clock_poller, EgressPolicy, HttpClient, HttpClientConfig, SseConfig, SseDecoder,
+    run_clock_poller, validate_ca_pem_bundle, EgressPolicy, HttpClient, HttpClientConfig, SseConfig,
+    SseDecoder,
 };
 use totem_adapter_sdk::schemas::{
     self, AdapterErrorPayload, BrightnessState, CoverState, SwitchState,
 };
 use totem_adapter_sdk::serial::{
-    ByteChannel, FrameCodec, SerialFrameClient, SerialFrameConfig,
+    ByteChannel, FrameCodec, ReplyAction, SerialFrameClient, SerialFrameConfig,
 };
 use totem_adapter_sdk::tcp_json::{
-    extract_tag, read_capped_line, DuplexConnector, TcpJsonClient, TcpJsonConfig,
+    extract_tag, read_capped_line, DuplexConnector, StreamConnector, TcpJsonClient, TcpJsonConfig,
+    TlsConnector, TlsConnectorConfig,
 };
 use totem_adapter_sdk::{AdapterApp, HandlerResponse, SdkError, SdkResult, TestHarness};
 use totem_core::{
@@ -901,4 +904,1021 @@ async fn common_schemas_cover_critical_ask_and_manifest_security_gates() {
     ));
 
     harness.shutdown();
+}
+
+// ============================================================================
+// 5. Async `on_init` startup/discovery hooks and readiness reporting
+// ============================================================================
+
+#[tokio::test]
+async fn on_init_runs_before_ready_in_order_and_discovery_is_visible() {
+    let harness = TestHarness::new();
+    let order = Arc::new(parking_lot::Mutex::new(Vec::<&'static str>::new()));
+    let init_done = Arc::new(AtomicBool::new(false));
+
+    let first_order = Arc::clone(&order);
+    let second_order = Arc::clone(&order);
+    let second_done = Arc::clone(&init_done);
+
+    let app = Arc::new(
+        AdapterApp::builder("init-probe", "/init-probe")
+            .unwrap()
+            .mount_thing(
+                "/init-probe/lamp-1",
+                vec![schemas::switch()],
+                vec![schemas::switch()],
+            )
+            .unwrap()
+            .on_init(move |rt| {
+                let order = Arc::clone(&first_order);
+                async move {
+                    assert!(
+                        rt.thing("/init-probe/lamp-1").is_some(),
+                        "declarative Things must be mounted before on_init runs"
+                    );
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    order.lock().push("first");
+                    Ok(())
+                }
+            })
+            .on_init(move |rt| {
+                let order = Arc::clone(&second_order);
+                let done = Arc::clone(&second_done);
+                async move {
+                    rt.mount_thing(
+                        "/init-probe/discovered-1",
+                        vec![schemas::switch()],
+                        vec![schemas::switch()],
+                    )?;
+                    order.lock().push("second");
+                    done.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            })
+            .on_request_typed::<SwitchState, _, _>("/init-probe/**", |_req, desired| async move {
+                HandlerResponse::typed(&desired)
+            })
+            .unwrap()
+            .build()
+            .unwrap(),
+    );
+
+    // `mount_app` awaits `wait_ready()`, so returning proves readiness never precedes on_init.
+    harness.mount_app(app).await.unwrap();
+    assert!(
+        init_done.load(Ordering::SeqCst),
+        "wait_ready() resolved before every on_init hook completed"
+    );
+    assert_eq!(*order.lock(), vec!["first", "second"]);
+
+    // Discovery performed inside on_init is mounted and routable once ready.
+    let discovered = totem_core::Path::new("/init-probe/discovered-1").unwrap();
+    assert!(harness.bus().paths().resolve(&discovered).is_some());
+
+    let resp = harness
+        .request(
+            "/init-probe/discovered-1",
+            schemas::switch(),
+            json!({ "on": true }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(resp.kind, EventKind::Response { .. }));
+    assert_eq!(resp.payload, json!({ "on": true }));
+
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn on_init_failure_makes_wait_ready_fail_instead_of_hanging() {
+    let harness = TestHarness::new();
+
+    let app = Arc::new(
+        AdapterApp::builder("init-failing", "/init-failing")
+            .unwrap()
+            .on_init(|_rt| async move {
+                Err(SdkError::handler(
+                    "discovery_failed",
+                    "local bridge refused the discovery handshake",
+                ))
+            })
+            .build()
+            .unwrap(),
+    );
+
+    let err = harness
+        .mount_app(app)
+        .await
+        .expect_err("on_init failure must surface through wait_ready()");
+    assert!(matches!(err, SdkError::Protocol(_)), "got {err:?}");
+}
+
+// ============================================================================
+// 6. Typed shared state via `with_state(S)`
+// ============================================================================
+
+#[derive(Clone)]
+struct ProbeState {
+    prefix: String,
+    init_runs: Arc<AtomicUsize>,
+    request_runs: Arc<AtomicUsize>,
+    run_started: Arc<AtomicBool>,
+}
+
+#[tokio::test]
+async fn with_state_is_shared_across_init_run_and_request_handlers() {
+    let harness = TestHarness::new();
+    let state = ProbeState {
+        prefix: "/stateful".to_string(),
+        init_runs: Arc::new(AtomicUsize::new(0)),
+        request_runs: Arc::new(AtomicUsize::new(0)),
+        run_started: Arc::new(AtomicBool::new(false)),
+    };
+    let shared = state.clone();
+
+    let app = Arc::new(
+        AdapterApp::builder("stateful-probe", "/stateful")
+            .unwrap()
+            .mount_thing(
+                "/stateful/lamp-1",
+                vec![schemas::switch()],
+                vec![schemas::switch()],
+            )
+            .unwrap()
+            .mount_thing(
+                "/stateful/legacy",
+                vec![schemas::switch()],
+                vec![schemas::switch()],
+            )
+            .unwrap()
+            // Registered before `with_state`: still functional through the stateless view.
+            .on_request_typed::<SwitchState, _, _>("/stateful/legacy", |_req, desired| async move {
+                HandlerResponse::typed(&desired)
+            })
+            .unwrap()
+            .with_state(state.clone())
+            .on_init(move |rt| {
+                let st = rt.state_arc();
+                async move {
+                    assert_eq!(st.prefix, "/stateful");
+                    st.init_runs.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            })
+            .on_run(move |rt| {
+                let st = rt.state_arc();
+                async move {
+                    st.run_started.store(true, Ordering::SeqCst);
+                    let mut shutdown = rt.shutdown();
+                    loop {
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                        if shutdown.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(())
+                }
+            })
+            .on_request_typed::<SwitchState, _, _>("/stateful/lamp-1", move |req, desired| {
+                let st = req.state_arc();
+                async move {
+                    assert_eq!(st.prefix, "/stateful");
+                    st.request_runs.fetch_add(1, Ordering::SeqCst);
+                    HandlerResponse::typed(&desired)
+                }
+            })
+            .unwrap()
+            .build()
+            .unwrap(),
+    );
+
+    harness.mount_app(app).await.unwrap();
+
+    // 1. on_init observed the typed state before readiness was published.
+    assert_eq!(shared.init_runs.load(Ordering::SeqCst), 1);
+
+    // 2. on_run sees the very same state instance.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !shared.run_started.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("on_run never observed the shared state");
+
+    // 3. Request handlers read state through RequestContext.
+    let resp = harness
+        .request("/stateful/lamp-1", schemas::switch(), json!({ "on": true }))
+        .await
+        .unwrap();
+    assert!(matches!(resp.kind, EventKind::Response { .. }));
+    assert_eq!(resp.payload, json!({ "on": true }));
+    assert_eq!(shared.request_runs.load(Ordering::SeqCst), 1);
+
+    // 4. The handler registered before `with_state` still answers requests.
+    let legacy = harness
+        .request("/stateful/legacy", schemas::switch(), json!({ "on": false }))
+        .await
+        .unwrap();
+    assert!(matches!(legacy.kind, EventKind::Response { .. }));
+    assert_eq!(legacy.payload, json!({ "on": false }));
+    assert_eq!(
+        shared.request_runs.load(Ordering::SeqCst),
+        1,
+        "the stateless handler must not touch state"
+    );
+
+    harness.shutdown();
+}
+
+// ============================================================================
+// 7. TcpJsonClient connect generations + `on_connect` hooks
+// ============================================================================
+
+async fn answer_tcp_json_request<R, W>(reader: &mut R, writer: &mut W) -> Value
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let request: Value = serde_json::from_str(line.trim()).unwrap();
+    let tag = extract_tag(&request, "tag").expect("request carries an injected tag");
+    let reply = json!({ "tag": tag, "gen": request["gen"] });
+    writer
+        .write_all(format!("{reply}\n").as_bytes())
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    request
+}
+
+#[tokio::test]
+async fn tcp_json_on_connect_fires_per_generation_and_can_issue_requests() {
+    let (connector, mut server_rx) = DuplexConnector::new(4096);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let generations = Arc::new(parking_lot::Mutex::new(Vec::<u64>::new()));
+    let hook_generations = Arc::clone(&generations);
+
+    let config = TcpJsonConfig::default()
+        .with_request_timeout(Duration::from_secs(2))
+        .with_backoff(Duration::from_millis(20), Duration::from_millis(100))
+        .on_connect(move |client, generation| {
+            let generations = Arc::clone(&hook_generations);
+            async move {
+                // Requests issued from on_connect must not deadlock the connection loop.
+                let reply = client
+                    .request(json!({ "op": "handshake", "gen": generation }))
+                    .await?;
+                assert_eq!(reply["gen"], json!(generation));
+                generations.lock().push(generation);
+                Ok(())
+            }
+        });
+
+    let (client, _notifications) = TcpJsonClient::spawn(connector, config, shutdown_rx);
+    assert_eq!(
+        client.connect_generation(),
+        0,
+        "no connection has been established yet"
+    );
+    let mut gen_rx = client.subscribe_connect_generation();
+
+    // Generation 1.
+    let server1 = tokio::time::timeout(Duration::from_secs(2), server_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let (r1, mut w1) = tokio::io::split(server1);
+    let mut reader1 = BufReader::new(r1);
+    let request1 = answer_tcp_json_request(&mut reader1, &mut w1).await;
+    assert_eq!(request1["gen"], json!(1));
+
+    tokio::time::timeout(Duration::from_secs(2), gen_rx.changed())
+        .await
+        .expect("connect generation never advanced to 1")
+        .unwrap();
+    assert_eq!(*gen_rx.borrow_and_update(), 1);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while generations.lock().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("on_connect hook never completed for generation 1");
+    assert_eq!(*generations.lock(), vec![1]);
+
+    // Drop the stream: the client reconnects and runs the hook again as generation 2.
+    drop(reader1);
+    drop(w1);
+
+    let server2 = tokio::time::timeout(Duration::from_secs(2), server_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let (r2, mut w2) = tokio::io::split(server2);
+    let mut reader2 = BufReader::new(r2);
+    let request2 = answer_tcp_json_request(&mut reader2, &mut w2).await;
+    assert_eq!(request2["gen"], json!(2));
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client.connect_generation() < 2 || generations.lock().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("reconnect never produced generation 2");
+    assert_eq!(*generations.lock(), vec![1, 2]);
+    assert!(client.is_connected());
+
+    drop(shutdown_tx);
+}
+
+// ============================================================================
+// 8. SerialFrameClient::exchange_with reply classification and resync
+// ============================================================================
+
+fn serial_nak_aware(frame: &PlmFrame) -> ReplyAction {
+    match frame.cmd {
+        0x06 => ReplyAction::Accept,
+        0x15 => ReplyAction::Retry,
+        _ => ReplyAction::Ignore,
+    }
+}
+
+#[tokio::test]
+async fn serial_exchange_with_nak_retry_exhaustion_and_non_destructive_resync() {
+    // 1. NAK then ACK: the command is retried immediately and the NAK never leaks inbound.
+    let (adapter_side, peer) = ByteChannel::pair(1024);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let config = SerialFrameConfig::default().with_timeout_and_retries(
+        Duration::from_millis(300),
+        2,
+        Duration::ZERO,
+    );
+    let (client, mut inbound) =
+        SerialFrameClient::spawn(adapter_side, PlmCodec, config, shutdown_rx);
+
+    let peer_task = tokio::spawn(async move {
+        let first = peer.read_chunk(16).await.unwrap();
+        assert_eq!(first, vec![0x02, 0x62, 0x00, 0x62]);
+        // Negative acknowledgement: valid PLM frame with command byte 0x15.
+        peer.write_bytes(&[0x02, 0x15, 0x00, 0x15]).await.unwrap();
+        let retry = peer.read_chunk(16).await.unwrap();
+        assert_eq!(retry, vec![0x02, 0x62, 0x00, 0x62]);
+        peer.write_bytes(&[0x02, 0x06, 0x00, 0x06]).await.unwrap();
+        peer
+    });
+
+    let reply = client
+        .exchange_with(PlmFrame { cmd: 0x62, arg: 0x00 }, serial_nak_aware)
+        .await
+        .expect("NAK retry should be acknowledged on the second attempt");
+    assert_eq!(reply, PlmFrame { cmd: 0x06, arg: 0x00 });
+    peer_task.await.unwrap();
+    assert!(
+        inbound.try_recv().is_err(),
+        "the NAK frame leaked into the unsolicited inbound stream"
+    );
+
+    // 2. Retry exhaustion surfaces a protocol error instead of timing out silently.
+    let (adapter_side, peer) = ByteChannel::pair(1024);
+    let (_shutdown_tx2, shutdown_rx2) = watch::channel(false);
+    let config = SerialFrameConfig::default().with_timeout_and_retries(
+        Duration::from_millis(300),
+        1,
+        Duration::ZERO,
+    );
+    let (client, mut inbound) =
+        SerialFrameClient::spawn(adapter_side, PlmCodec, config, shutdown_rx2);
+
+    let peer_task = tokio::spawn(async move {
+        let _first = peer.read_chunk(16).await.unwrap();
+        peer.write_bytes(&[0x02, 0x15, 0x00, 0x15]).await.unwrap();
+        let _retry = peer.read_chunk(16).await.unwrap();
+        peer.write_bytes(&[0x02, 0x15, 0x00, 0x15]).await.unwrap();
+    });
+
+    let err = client
+        .exchange_with(PlmFrame { cmd: 0x62, arg: 0x00 }, serial_nak_aware)
+        .await
+        .expect_err("repeated NAKs must exhaust the retry budget");
+    assert!(matches!(err, SdkError::Protocol(_)), "got {err:?}");
+    assert!(err.to_string().contains("NAK"), "got {err}");
+    peer_task.await.unwrap();
+    assert!(inbound.try_recv().is_err());
+
+    // 3. A corrupt leading frame no longer wipes the buffer: the valid frame behind it survives.
+    let (adapter_side, peer) = ByteChannel::pair(1024);
+    let (_shutdown_tx3, shutdown_rx3) = watch::channel(false);
+    let (_client, mut inbound) = SerialFrameClient::spawn(
+        adapter_side,
+        PlmCodec,
+        SerialFrameConfig::default(),
+        shutdown_rx3,
+    );
+
+    peer.write_bytes(&[0x02, 0x62, 0x00, 0xFF, 0x02, 0x50, 0x01, 0x51])
+        .await
+        .unwrap();
+
+    let frame = tokio::time::timeout(Duration::from_secs(2), inbound.recv())
+        .await
+        .expect("valid frame behind corrupt bytes was discarded by resync")
+        .unwrap();
+    assert_eq!(frame, PlmFrame { cmd: 0x50, arg: 0x01 });
+    assert!(
+        inbound.try_recv().is_err(),
+        "corrupt bytes were forwarded as a frame"
+    );
+
+    drop(shutdown_tx);
+}
+
+// ============================================================================
+// 9. Strict local CA pinning
+// ============================================================================
+
+fn generate_test_ca_pem() -> String {
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new())
+        .expect("empty SAN list is valid for a CA certificate");
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+        rcgen::KeyUsagePurpose::DigitalSignature,
+    ];
+    let key_pair = rcgen::KeyPair::generate().expect("test CA key generation");
+    params
+        .self_signed(&key_pair)
+        .expect("self-signed test CA")
+        .pem()
+}
+
+#[tokio::test]
+async fn strict_pin_local_ca_pem_rejects_garbage_and_accepts_a_real_certificate() {
+    let base = || HttpClientConfig::new(EgressPolicy::deny_all());
+
+    let empty = base().pin_local_ca_pem(Vec::new()).unwrap_err();
+    assert!(matches!(empty, SdkError::Tls(_)), "got {empty:?}");
+
+    let non_utf8 = base()
+        .pin_local_ca_pem(vec![0xffu8, 0xfe, 0x00, 0x01])
+        .unwrap_err();
+    assert!(matches!(non_utf8, SdkError::Tls(_)), "got {non_utf8:?}");
+
+    let not_pem = base()
+        .pin_local_ca_pem(b"completely unrelated bytes".to_vec())
+        .unwrap_err();
+    assert!(matches!(not_pem, SdkError::Tls(_)), "got {not_pem:?}");
+
+    let bad_base64 = base()
+        .pin_local_ca_pem(
+            b"-----BEGIN CERTIFICATE-----\nnot-base64-@@@\n-----END CERTIFICATE-----\n".to_vec(),
+        )
+        .unwrap_err();
+    assert!(matches!(bad_base64, SdkError::Tls(_)), "got {bad_base64:?}");
+
+    // Valid PEM armour and base64, but the DER payload is not an X.509 certificate.
+    let not_a_cert = base()
+        .pin_local_ca_pem(
+            b"-----BEGIN CERTIFICATE-----\nMDEyMzQ1Njc4OWFiY2RlZg==\n-----END CERTIFICATE-----\n".to_vec(),
+        )
+        .unwrap_err();
+    assert!(matches!(not_a_cert, SdkError::Tls(_)), "got {not_a_cert:?}");
+
+    let pem = generate_test_ca_pem();
+    assert!(validate_ca_pem_bundle(pem.as_bytes()).is_ok());
+    let pinned = base()
+        .pin_local_ca_pem(pem.as_bytes().to_vec())
+        .expect("a real CA certificate must be accepted");
+    assert!(pinned.pin_only_custom_roots);
+    HttpClient::new(pinned).expect("pinning a validated CA builds a hardened client");
+
+    let mut pin_only_empty = base();
+    pin_only_empty.pin_only_custom_roots = true;
+    let err = HttpClient::new(pin_only_empty)
+        .err()
+        .expect("pin_only_custom_roots without any certificate must be rejected");
+    assert!(matches!(err, SdkError::Tls(_)), "got {err:?}");
+
+    let unvalidated = base().add_root_cert_pem(b"still not a certificate".to_vec());
+    let err = HttpClient::new(unvalidated)
+        .err()
+        .expect("unvalidated custom roots must be rejected at build time");
+    assert!(matches!(err, SdkError::Tls(_)), "got {err:?}");
+}
+
+// ============================================================================
+// 10. Critical-Thing TestHarness ergonomics on cover@1
+// ============================================================================
+
+#[tokio::test]
+async fn critical_thing_helpers_pin_root_and_adapter_grants_without_blocking_asks() {
+    let harness = TestHarness::new();
+
+    // Glob allow created BEFORE the Thing mounts, so Critical protection downgrades it to Ask.
+    let agent = harness
+        .register_principal(
+            "/principals/cover-agent",
+            PrincipalKind::LlmAgent,
+            SubscriberClass::Agent,
+        )
+        .unwrap();
+    harness
+        .allow(
+            &agent,
+            BusAction::Request,
+            "/critical/**",
+            SchemaPattern::Exact(schemas::cover()),
+        )
+        .unwrap();
+
+    let thing_id = harness
+        .mount_critical_thing(
+            "/critical/garage",
+            vec![schemas::cover()],
+            vec![schemas::cover()],
+        )
+        .unwrap();
+    assert_eq!(
+        harness
+            .bus()
+            .paths()
+            .resolve(&totem_core::Path::new("/critical/garage").unwrap()),
+        Some(thing_id)
+    );
+
+    // Root observer interest can be pinned directly on the mounted Thing.
+    harness
+        .pin_observer("/critical/garage", SchemaPattern::Exact(schemas::cover()))
+        .unwrap();
+
+    // Root Emit is Thing-pinned, so a Critical Fact is accepted AND observed immediately.
+    harness
+        .emit(
+            "/critical/garage",
+            schemas::cover(),
+            json!({ "position": 0.25, "action": "open" }),
+        )
+        .unwrap();
+    let observed = harness
+        .next_fact_matching(
+            "/critical/garage",
+            schemas::cover(),
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("root observer must see a Thing-pinned Critical Fact without timeouts");
+    assert_eq!(observed.payload["position"], 0.25);
+
+    // One helper call pins the adapter's Emit/Receive plus the root observer's Receive.
+    let adapter = harness
+        .register_principal(
+            "/adapters/critical-shades",
+            PrincipalKind::Adapter,
+            SubscriberClass::Standard,
+        )
+        .unwrap();
+    let pinned_id = harness
+        .pin_adapter_critical_thing(&adapter, "/critical/garage", schemas::cover())
+        .unwrap();
+    assert_eq!(pinned_id, thing_id);
+
+    harness
+        .emit_as(
+            &adapter,
+            "/critical/garage",
+            schemas::cover(),
+            json!({ "position": 0.75, "action": "open" }),
+        )
+        .unwrap();
+    let observed = harness
+        .next_fact_matching(
+            "/critical/garage",
+            schemas::cover(),
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("adapter-pinned Critical Fact must reach the root observer");
+    assert_eq!(observed.payload["position"], 0.75);
+
+    // Non-root principals stay unpinned: a Critical Request still suspends for approval.
+    let pending = harness
+        .assert_ask_required(
+            &agent,
+            "/critical/garage",
+            schemas::cover(),
+            json!({ "position": 1.0, "action": "open" }),
+        )
+        .await;
+    assert_eq!(pending.ask().schema, schemas::cover());
+    drop(pending);
+
+    // Unknown paths are reported instead of silently pinning nothing.
+    let missing = harness
+        .pin_observer("/critical/absent", SchemaPattern::Exact(schemas::cover()))
+        .unwrap_err();
+    assert!(matches!(missing, SdkError::Core(_)), "got {missing:?}");
+
+    harness.shutdown();
+}
+
+// ============================================================================
+// 11. Adversarial regressions: loop leaks, stalled peers, overflow, panics
+// ============================================================================
+
+/// C1: dropping every external `TcpJsonClient` handle must stop the connection loop instead of
+/// leaking it (the `on_connect` hook client must not keep the loop alive).
+#[tokio::test]
+async fn tcp_json_connection_loop_exits_when_the_external_handle_is_dropped() {
+    let (connector, mut server_rx) = DuplexConnector::new(4096);
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let config = TcpJsonConfig::default()
+        .with_backoff(Duration::from_millis(20), Duration::from_millis(100))
+        .on_connect(|_client, _generation| async move { Ok(()) });
+
+    let (client, _notifications) = TcpJsonClient::spawn(connector, config, shutdown_rx);
+    let mut gen_rx = client.subscribe_connect_generation();
+
+    let server = tokio::time::timeout(Duration::from_secs(2), server_rx.recv())
+        .await
+        .expect("no initial connection")
+        .expect("duplex connector closed");
+    let (_server_r, _server_w) = tokio::io::split(server);
+
+    tokio::time::timeout(Duration::from_secs(2), gen_rx.changed())
+        .await
+        .expect("connect generation never advanced")
+        .expect("connect generation channel closed too early");
+    assert_eq!(*gen_rx.borrow_and_update(), 1);
+
+    // The peer stream stays open on purpose: only the dropped handle may stop the loop.
+    drop(client);
+
+    let closed = tokio::time::timeout(Duration::from_secs(2), gen_rx.changed())
+        .await
+        .expect("connection loop leaked after the last external handle was dropped");
+    assert!(
+        closed.is_err(),
+        "connect generation channel must close once the loop exits"
+    );
+}
+
+/// C3: an un-drained notification stream must never deadlock the read loop, so request/response
+/// correlation keeps working after far more unsolicited frames than the buffer holds.
+#[tokio::test]
+async fn tcp_json_overflows_notifications_without_deadlocking_request_correlation() {
+    let (connector, mut server_rx) = DuplexConnector::new(65536);
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let config = TcpJsonConfig::default()
+        .with_request_timeout(Duration::from_secs(2))
+        .with_backoff(Duration::from_millis(20), Duration::from_millis(100));
+    // `_notifications` is deliberately never drained: the 128-slot channel must overflow.
+    let (client, _notifications) = TcpJsonClient::spawn(connector, config, shutdown_rx);
+
+    let server = tokio::time::timeout(Duration::from_secs(2), server_rx.recv())
+        .await
+        .expect("no initial connection")
+        .expect("duplex connector closed");
+    let (server_r, mut server_w) = tokio::io::split(server);
+    let mut server_reader = BufReader::new(server_r);
+
+    let mut flood = String::new();
+    for i in 0..200 {
+        flood.push_str(&format!("{{\"push\":{i}}}\n"));
+    }
+    server_w.write_all(flood.as_bytes()).await.unwrap();
+    server_w.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let requester = client.clone();
+    let request_task =
+        tokio::spawn(async move { requester.request(json!({ "op": "ping" })).await });
+
+    let request = answer_tcp_json_request(&mut server_reader, &mut server_w).await;
+    assert_eq!(request["op"], "ping");
+
+    let reply = tokio::time::timeout(Duration::from_secs(2), request_task)
+        .await
+        .expect("request never resolved after a notification overflow")
+        .expect("request task panicked")
+        .expect("request failed");
+    assert_eq!(reply["tag"], request["tag"]);
+}
+
+/// H1: a 64 KiB JSON line split across many reads must survive concurrent 5 ms keepalive ticks
+/// (`read_capped_line` has to be cancel-safe across `select!` iterations).
+#[tokio::test]
+async fn tcp_json_reads_a_64kib_line_while_keepalive_pings_fire() {
+    let (connector, mut server_rx) = DuplexConnector::new(8192);
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let config = TcpJsonConfig::default()
+        .with_keepalive(Duration::from_millis(5), json!({ "ping": true }))
+        .with_backoff(Duration::from_millis(20), Duration::from_millis(100));
+    let (_client, mut notifications) = TcpJsonClient::spawn(connector, config, shutdown_rx);
+
+    let server = tokio::time::timeout(Duration::from_secs(2), server_rx.recv())
+        .await
+        .expect("no initial connection")
+        .expect("duplex connector closed");
+    let (server_r, mut server_w) = tokio::io::split(server);
+
+    // Drain outbound keepalive pings so the adapter's writes never block.
+    let drainer = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_r);
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+            line.clear();
+        }
+    });
+
+    let big = "x".repeat(64 * 1024);
+    let frame = json!({ "push": big }).to_string();
+    for chunk in frame.as_bytes().chunks(1024) {
+        server_w.write_all(chunk).await.unwrap();
+        // Yield so keepalive ticks genuinely interleave with a half-read line.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    server_w.write_all(b"\n").await.unwrap();
+    server_w.flush().await.unwrap();
+
+    let received = tokio::time::timeout(Duration::from_secs(5), notifications.recv())
+        .await
+        .expect("the 64 KiB line never arrived intact")
+        .expect("notification channel closed");
+    assert_eq!(received["push"].as_str().map(str::len), Some(64 * 1024));
+
+    drainer.abort();
+}
+
+/// H2a: a stalled peer (nobody reads the socket) must make `request()` time out instead of
+/// wedging the caller forever.
+#[tokio::test]
+async fn tcp_json_request_times_out_when_the_write_stalls() {
+    let (connector, mut server_rx) = DuplexConnector::new(256);
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let config = TcpJsonConfig::default()
+        .with_request_timeout(Duration::from_millis(150))
+        .with_backoff(Duration::from_millis(20), Duration::from_millis(100));
+    let (client, _notifications) = TcpJsonClient::spawn(connector, config, shutdown_rx);
+
+    let server = tokio::time::timeout(Duration::from_secs(2), server_rx.recv())
+        .await
+        .expect("no initial connection")
+        .expect("duplex connector closed");
+    // Keep the stream open but never read from it: the 256-byte buffer fills and writes stall.
+    let (_server_r, _server_w) = tokio::io::split(server);
+
+    let err = tokio::time::timeout(
+        Duration::from_secs(3),
+        client.request(json!({ "blob": "a".repeat(200_000) })),
+    )
+    .await
+    .expect("request() hung on a stalled write")
+    .unwrap_err();
+    assert!(matches!(err, SdkError::Timeout(_)), "got {err:?}");
+}
+
+/// H2b: frames still queued when a connection dies are failed (never replayed onto the next
+/// connection), and the fresh request after reconnect is the first thing the peer sees.
+#[tokio::test]
+async fn tcp_json_fails_queued_frames_on_disconnect_and_never_replays_them() {
+    let (connector, mut server_rx) = DuplexConnector::new(256);
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let config = TcpJsonConfig::default()
+        .with_request_timeout(Duration::from_secs(2))
+        .with_backoff(Duration::from_millis(20), Duration::from_millis(100));
+    let (client, _notifications) = TcpJsonClient::spawn(connector, config, shutdown_rx);
+
+    let server1 = tokio::time::timeout(Duration::from_secs(2), server_rx.recv())
+        .await
+        .expect("no initial connection")
+        .expect("duplex connector closed");
+    let (server1_r, server1_w) = tokio::io::split(server1);
+
+    // Block the loop inside a write to the peer that never reads.
+    let big_blob = "a".repeat(100_000);
+    let blocked = {
+        let client = client.clone();
+        tokio::spawn(async move { client.send(json!({ "big": big_blob })).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // This frame stays queued behind the stalled write until the connection dies.
+    let queued = {
+        let client = client.clone();
+        tokio::spawn(async move { client.send(json!({ "stale": true })).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!queued.is_finished(), "the second frame should still be queued");
+
+    drop(server1_r);
+    drop(server1_w);
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), blocked)
+        .await
+        .expect("blocked send never resolved");
+    let queued_err = tokio::time::timeout(Duration::from_secs(2), queued)
+        .await
+        .expect("queued send never resolved")
+        .expect("queued send task panicked")
+        .unwrap_err();
+    assert!(
+        matches!(queued_err, SdkError::Disconnected(_)),
+        "queued frame should be failed, got {queued_err:?}"
+    );
+
+    // Reconnect: the first frame the new peer sees must be the fresh request, not the stale one.
+    let server2 = tokio::time::timeout(Duration::from_secs(2), server_rx.recv())
+        .await
+        .expect("client never reconnected")
+        .expect("duplex connector closed");
+    let (server2_r, mut server2_w) = tokio::io::split(server2);
+    let mut server2_reader = BufReader::new(server2_r);
+
+    let requester = client.clone();
+    let request_task =
+        tokio::spawn(async move { requester.request(json!({ "op": "fresh" })).await });
+    let first_frame = answer_tcp_json_request(&mut server2_reader, &mut server2_w).await;
+    assert_eq!(first_frame["op"], "fresh");
+    assert!(
+        first_frame.get("stale").is_none(),
+        "a stale frame from the previous connection was replayed"
+    );
+    tokio::time::timeout(Duration::from_secs(2), request_task)
+        .await
+        .expect("fresh request never resolved")
+        .expect("request task panicked")
+        .expect("fresh request failed");
+}
+
+/// C2 + H10: an un-drained inbound stream must not deadlock exchanges, and NAKs arriving during
+/// the retry backoff must not consume retry budget (they are treated as unsolicited traffic).
+#[tokio::test]
+async fn serial_survives_inbound_overflow_and_ignores_naks_during_retry_backoff() {
+    let (adapter_side, peer) = ByteChannel::pair(65536);
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    // One retry only: a second NAK during backoff would exhaust the budget under the old bug.
+    let config = SerialFrameConfig::default().with_timeout_and_retries(
+        Duration::from_millis(400),
+        1,
+        Duration::from_millis(60),
+    );
+    // `_inbound` is deliberately never drained: the 128-slot channel must overflow.
+    let (client, _inbound) = SerialFrameClient::spawn(adapter_side, PlmCodec, config, shutdown_rx);
+
+    let mut flood = Vec::new();
+    for i in 0..200u8 {
+        flood.extend_from_slice(&[0x02, 0x50, i, 0x50 ^ i]);
+    }
+    peer.write_bytes(&flood).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let peer_task = tokio::spawn(async move {
+        let first = peer.read_chunk(16).await.unwrap();
+        assert_eq!(first, vec![0x02, 0x62, 0x00, 0x62]);
+
+        // First NAK: arms the retry delay and consumes the single retry.
+        peer.write_bytes(&[0x02, 0x15, 0x00, 0x15]).await.unwrap();
+        // Second NAK during the backoff window: must be ignored, never consume retry budget.
+        peer.write_bytes(&[0x02, 0x15, 0x00, 0x15]).await.unwrap();
+
+        // The retransmission must still happen, and the ACK must resolve the exchange.
+        let retry = peer.read_chunk(16).await.unwrap();
+        assert_eq!(retry, vec![0x02, 0x62, 0x00, 0x62]);
+        peer.write_bytes(&[0x02, 0x06, 0x00, 0x06]).await.unwrap();
+        peer
+    });
+
+    let reply = tokio::time::timeout(
+        Duration::from_secs(3),
+        client.exchange_with(PlmFrame { cmd: 0x62, arg: 0x00 }, serial_nak_aware),
+    )
+    .await
+    .expect("exchange deadlocked behind a full inbound buffer")
+    .expect("NAK during retry backoff consumed the retry budget");
+    assert_eq!(reply, PlmFrame { cmd: 0x06, arg: 0x00 });
+
+    let _peer = peer_task.await.unwrap();
+}
+
+/// Models an `on_init` hook that blows up mid-discovery (returns `SdkResult<()>` by diverging).
+fn panicking_init_hook() -> SdkResult<()> {
+    panic!("discovery hook exploded");
+}
+
+/// H4: a panicking `on_init` must publish a failure instead of hanging `wait_ready()`, and a
+/// stopped adapter must report `Disconnected`.
+#[tokio::test]
+async fn panicking_on_init_fails_wait_ready_and_stopped_app_reports_disconnected() {
+    let harness = TestHarness::new();
+
+    let panicking = Arc::new(
+        AdapterApp::builder("init-panics", "/init-panics")
+            .unwrap()
+            .on_init(|_rt| async move { panicking_init_hook() })
+            .build()
+            .unwrap(),
+    );
+    let err = harness
+        .mount_app(panicking)
+        .await
+        .expect_err("a panicking on_init must surface as a readiness failure, not a hang");
+    assert!(matches!(err, SdkError::Protocol(_)), "got {err:?}");
+
+    // A cleanly stopped adapter reports Disconnected instead of a stale Ready.
+    let stopped = Arc::new(
+        AdapterApp::builder("stopper", "/stopper")
+            .unwrap()
+            .build()
+            .unwrap(),
+    );
+    harness.mount_app(Arc::clone(&stopped)).await.unwrap();
+    harness.shutdown();
+
+    let stop_err = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match stopped.wait_ready().await {
+                Err(err) => break err,
+                Ok(()) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .expect("stopped adapter never published a terminal state");
+    assert!(matches!(stop_err, SdkError::Disconnected(_)), "got {stop_err:?}");
+}
+
+/// H5 + H7 + M11: secrets never reach `Debug`, CA bundles reject private keys, and connector
+/// egress policies block cloud metadata before any TLS handshake.
+#[tokio::test]
+async fn tls_and_http_configs_redact_secrets_and_connector_egress_blocks_metadata() {
+    let ca_pem = generate_test_ca_pem();
+    let key_pem = rcgen::KeyPair::generate()
+        .expect("test key generation")
+        .serialize_pem();
+    let key_body = key_pem
+        .lines()
+        .nth(1)
+        .expect("PEM key has a body line")
+        .to_string();
+
+    // H7: `TlsConnectorConfig::Debug` must redact the client private key.
+    let tls_config = TlsConnectorConfig::new("127.0.0.1:8081", "bridge.local")
+        .with_client_auth_pem(ca_pem.clone().into_bytes(), key_pem.clone().into_bytes());
+    let rendered = format!("{tls_config:?}");
+    assert!(rendered.contains("[REDACTED]"), "got {rendered}");
+    assert!(!rendered.contains("PRIVATE KEY"), "got {rendered}");
+    assert!(!rendered.contains(&key_body), "private key body leaked: {rendered}");
+
+    // H7: header values (bridge keys, bearer tokens) must never be printed.
+    let http_config = HttpClientConfig::new(EgressPolicy::deny_all())
+        .default_header("X-Bridge-Key", "super-secret-bridge-key")
+        .expect("valid header");
+    assert!(!format!("{http_config:?}").contains("super-secret-bridge-key"));
+    assert!(http_config
+        .default_headers
+        .get("x-bridge-key")
+        .expect("header present")
+        .is_sensitive());
+
+    let sse_config = SseConfig::default()
+        .header("Authorization", "Bearer s3cr3t-token")
+        .expect("valid header");
+    assert!(!format!("{sse_config:?}").contains("s3cr3t-token"));
+    assert!(sse_config
+        .headers
+        .get("authorization")
+        .expect("header present")
+        .is_sensitive());
+
+    // M11: a PEM bundle mixing a certificate with a private key is rejected outright.
+    let mixed = format!("{ca_pem}{key_pem}");
+    let err = match validate_ca_pem_bundle(mixed.as_bytes()) {
+        Ok(_) => panic!("a CA bundle containing a private key must be rejected"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, SdkError::Tls(_)), "got {err:?}");
+    assert!(
+        err.to_string().contains("private key"),
+        "unexpected rejection reason: {err}"
+    );
+
+    // H5/H6: the TLS connector's egress policy blocks the cloud metadata endpoint pre-handshake.
+    let connector = TlsConnector::new(
+        TlsConnectorConfig::new("169.254.169.254:8081", "metadata.google.internal")
+            .with_egress_policy(EgressPolicy::local_only(["169.254.0.0/16"])),
+    )
+    .expect("TLS connector builds");
+    let err = match connector.connect().await {
+        Ok(_) => panic!("cloud metadata must be blocked by the connector egress policy"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, SdkError::EgressDenied(_)), "got {err:?}");
 }

@@ -1,0 +1,536 @@
+//! End-to-end tests for the Hue link-button pairing flow in `totem-adapter-hue`.
+//!
+//! An in-process `axum` mock bridge plays the part of a real Hue bridge: it rejects
+//! `POST /api` with the documented `type: 101` "link button not pressed" error until the
+//! configured press count is reached, records every pairing payload, and then serves the
+//! CLIP v2 resource endpoints so the paired credentials can be exercised end to end.
+
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event as AxumSseEvent, KeepAlive, Sse};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::stream;
+use parking_lot::Mutex;
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use totem_adapter_hue::{
+    pair_hue_bridge, pair_hue_bridge_with_shutdown, HueAdapter, HuePairingConfig,
+    DEFAULT_PAIRING_DEVICETYPE, HUE_APP_KEY_HEADER, HUE_ERR_LINK_BUTTON_NOT_PRESSED,
+};
+use totem_adapter_sdk::{SdkError, TestHarness};
+use totem_core::Path;
+
+const PAIRED_APP_KEY: &str = "paired-app-key-12345";
+const PAIRED_CLIENT_KEY: &str = "0123456789ABCDEF0123456789ABCDEF";
+const LIGHT_DESK_ID: &str = "00000000-0000-4000-8000-000000000301";
+
+/// Marker a failing mock bridge puts in its response body; pairing errors must never echo it.
+const BRIDGE_ERROR_BODY_MARKER: &str = "bridge-internal-detail-do-not-leak";
+
+/// How the mock bridge answers `POST /api`.
+#[derive(Debug, Clone, Copy)]
+enum PairingMode {
+    /// Rejects with `type: 101` for the first `n` attempts, then succeeds with both keys.
+    PressAfter(usize),
+    /// Never accepts pairing; always reports "link button not pressed".
+    AlwaysNotPressed,
+    /// Fails immediately with the given Hue error type.
+    Fatal(u32),
+    /// Succeeds on the first attempt without returning a `clientkey`.
+    SuccessWithoutClientKey,
+    /// Replies with a non-2xx status whose body must not reach the caller's error.
+    HttpFailure(u16),
+    /// Reports success without a usable `username`.
+    EmptyUsername,
+}
+
+#[derive(Clone)]
+struct MockHueBridge {
+    mode: PairingMode,
+    pairing_requests: Arc<Mutex<Vec<Value>>>,
+}
+
+impl MockHueBridge {
+    fn new(mode: PairingMode) -> Self {
+        Self {
+            mode,
+            pairing_requests: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn take_pairing_requests(&self) -> Vec<Value> {
+        std::mem::take(&mut *self.pairing_requests.lock())
+    }
+
+    fn pairing_request_count(&self) -> usize {
+        self.pairing_requests.lock().len()
+    }
+}
+
+fn link_button_not_pressed() -> Json<Value> {
+    Json(json!([{
+        "error": {
+            "type": HUE_ERR_LINK_BUTTON_NOT_PRESSED,
+            "address": "",
+            "description": "link button not pressed"
+        }
+    }]))
+}
+
+fn authenticated(headers: &HeaderMap) -> bool {
+    headers
+        .get(HUE_APP_KEY_HEADER)
+        .and_then(|value| value.to_str().ok())
+        == Some(PAIRED_APP_KEY)
+}
+
+async fn handle_pair(
+    State(bridge): State<MockHueBridge>,
+    Json(body): Json<Value>,
+) -> axum::response::Response {
+    let attempt = {
+        let mut requests = bridge.pairing_requests.lock();
+        requests.push(body);
+        requests.len()
+    };
+    match bridge.mode {
+        PairingMode::AlwaysNotPressed => link_button_not_pressed().into_response(),
+        PairingMode::PressAfter(presses) if attempt <= presses => {
+            link_button_not_pressed().into_response()
+        }
+        PairingMode::Fatal(error_type) => Json(json!([{
+            "error": {
+                "type": error_type,
+                "address": "/api",
+                "description": "bridge refused pairing"
+            }
+        }]))
+        .into_response(),
+        PairingMode::HttpFailure(status) => (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            Json(json!({ "detail": BRIDGE_ERROR_BODY_MARKER })),
+        )
+            .into_response(),
+        PairingMode::EmptyUsername => {
+            Json(json!([{ "success": { "username": "   " } }])).into_response()
+        }
+        PairingMode::SuccessWithoutClientKey => {
+            Json(json!([{ "success": { "username": PAIRED_APP_KEY } }])).into_response()
+        }
+        PairingMode::PressAfter(_) => Json(json!([{
+            "success": {
+                "username": PAIRED_APP_KEY,
+                "clientkey": PAIRED_CLIENT_KEY
+            }
+        }]))
+        .into_response(),
+    }
+}
+
+async fn start_mock_bridge(mode: PairingMode) -> (String, MockHueBridge) {
+    let bridge = MockHueBridge::new(mode);
+
+    let router = Router::new()
+        .route("/api", post(handle_pair))
+        .route(
+            "/clip/v2/resource/device",
+            get(|headers: HeaderMap| async move {
+                if !authenticated(&headers) {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                Json(json!({ "errors": [], "data": [] })).into_response()
+            }),
+        )
+        .route(
+            "/clip/v2/resource/room",
+            get(|headers: HeaderMap| async move {
+                if !authenticated(&headers) {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                Json(json!({ "errors": [], "data": [] })).into_response()
+            }),
+        )
+        .route(
+            "/clip/v2/resource/light",
+            get(|headers: HeaderMap| async move {
+                if !authenticated(&headers) {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                Json(json!({
+                    "errors": [],
+                    "data": [{
+                        "id": LIGHT_DESK_ID,
+                        "metadata": { "name": "Desk Lamp" },
+                        "on": { "on": true },
+                        "dimming": { "brightness": 50.0 }
+                    }]
+                }))
+                .into_response()
+            }),
+        )
+        .route(
+            "/eventstream/clip/v2",
+            get(|headers: HeaderMap| async move {
+                if !authenticated(&headers) {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                let pending = stream::pending::<Result<AxumSseEvent, Infallible>>();
+                Sse::new(pending)
+                    .keep_alive(KeepAlive::default())
+                    .into_response()
+            }),
+        )
+        .with_state(bridge.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    (format!("http://{addr}"), bridge)
+}
+
+#[tokio::test]
+async fn pairing_polls_through_link_button_errors_then_builds_a_working_adapter() {
+    let (base_url, bridge) = start_mock_bridge(PairingMode::PressAfter(2)).await;
+
+    let credentials = pair_hue_bridge(
+        HuePairingConfig::new(base_url.clone())
+            .with_poll_interval(Duration::from_millis(10))
+            .with_timeout(Duration::from_secs(5)),
+    )
+    .await
+    .expect("pairing should succeed after two link-button rejections");
+
+    let requests = bridge.take_pairing_requests();
+    assert_eq!(requests.len(), 3, "expected three POST /api attempts");
+    for body in &requests {
+        assert_eq!(body["devicetype"], json!(DEFAULT_PAIRING_DEVICETYPE));
+        assert_eq!(body["generateclientkey"], json!(true));
+    }
+
+    assert_eq!(credentials.application_key(), PAIRED_APP_KEY);
+    assert_eq!(credentials.client_key(), Some(PAIRED_CLIENT_KEY));
+
+    let rendered = format!("{credentials:?}");
+    assert!(rendered.contains("[REDACTED]"));
+    assert!(rendered.contains("client_key_present: true"));
+    assert!(!rendered.contains(PAIRED_APP_KEY));
+    assert!(!rendered.contains(PAIRED_CLIENT_KEY));
+
+    // The paired credentials must build an Adapter that authenticates and discovers Things.
+    let harness = TestHarness::new();
+    let hue = HueAdapter::build(credentials.into_adapter_config(base_url))
+        .expect("paired credentials should build a Hue adapter");
+    harness.mount_app(hue.app()).await.unwrap();
+    hue.wait_discovered().await.unwrap();
+
+    let light = harness
+        .bus()
+        .paths()
+        .resolve(&Path::new("/hue/lights/desk-lamp").unwrap());
+    assert!(
+        light.is_some(),
+        "paired adapter should mount the discovered light"
+    );
+
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn pairing_times_out_when_the_link_button_is_never_pressed() {
+    let (base_url, _bridge) = start_mock_bridge(PairingMode::AlwaysNotPressed).await;
+
+    let started = std::time::Instant::now();
+    let err = pair_hue_bridge(
+        HuePairingConfig::new(base_url)
+            .with_poll_interval(Duration::from_millis(20))
+            .with_timeout(Duration::from_millis(250)),
+    )
+    .await
+    .expect_err("pairing must time out while the link button stays unpressed");
+
+    assert!(
+        matches!(err, SdkError::Timeout(_)),
+        "expected a timeout, got {err:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn pairing_fails_fast_on_a_non_link_button_bridge_error() {
+    let (base_url, bridge) = start_mock_bridge(PairingMode::Fatal(7)).await;
+
+    let err = pair_hue_bridge(
+        HuePairingConfig::new(base_url)
+            .with_poll_interval(Duration::from_millis(20))
+            .with_timeout(Duration::from_secs(5)),
+    )
+    .await
+    .expect_err("a non-101 Hue error must not be retried");
+
+    assert_eq!(err.error_code(), "hue_pairing_error_7");
+    assert_eq!(
+        bridge.pairing_request_count(),
+        1,
+        "non-link-button errors must fail after a single attempt"
+    );
+}
+
+#[tokio::test]
+async fn pairing_refuses_public_and_cloud_metadata_targets() {
+    // Cleartext HTTP to a non-loopback host is refused before any connection is attempted, so
+    // both of these fail either as an HTTPS-policy violation or as a local-only egress denial.
+    let metadata_err = pair_hue_bridge(HuePairingConfig::new("http://169.254.169.254"))
+        .await
+        .expect_err("cloud metadata endpoint must be denied");
+    assert!(
+        matches!(
+            metadata_err,
+            SdkError::EgressDenied(_) | SdkError::InvalidUrl(_)
+        ),
+        "expected EgressDenied or InvalidUrl, got {metadata_err:?}"
+    );
+
+    let public_err = pair_hue_bridge(HuePairingConfig::new("http://203.0.113.10"))
+        .await
+        .expect_err("public address must be denied by local-only egress");
+    assert!(
+        matches!(
+            public_err,
+            SdkError::EgressDenied(_) | SdkError::InvalidUrl(_)
+        ),
+        "expected EgressDenied or InvalidUrl, got {public_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn pairing_shutdown_cancels_an_in_flight_wait() {
+    let (base_url, _bridge) = start_mock_bridge(PairingMode::AlwaysNotPressed).await;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let task = tokio::spawn(async move {
+        pair_hue_bridge_with_shutdown(
+            HuePairingConfig::new(base_url)
+                .with_poll_interval(Duration::from_millis(20))
+                .with_timeout(Duration::from_secs(30)),
+            shutdown_rx,
+        )
+        .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    shutdown_tx.send(true).unwrap();
+
+    let err = task
+        .await
+        .expect("pairing task should not panic")
+        .expect_err("shutdown must cancel pairing");
+    assert!(
+        matches!(err, SdkError::Disconnected(_)),
+        "expected Disconnected, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn pairing_respects_max_attempts() {
+    let (base_url, bridge) = start_mock_bridge(PairingMode::AlwaysNotPressed).await;
+
+    let err = pair_hue_bridge(
+        HuePairingConfig::new(base_url)
+            .with_poll_interval(Duration::from_millis(10))
+            .with_timeout(Duration::from_secs(5))
+            .with_max_attempts(Some(2)),
+    )
+    .await
+    .expect_err("max_attempts must stop the polling loop");
+
+    assert_eq!(err.error_code(), "hue_pairing_max_attempts");
+    assert_eq!(bridge.pairing_request_count(), 2);
+}
+
+#[tokio::test]
+async fn pairing_can_skip_the_client_key_and_omit_the_request_flag() {
+    let (base_url, bridge) = start_mock_bridge(PairingMode::SuccessWithoutClientKey).await;
+
+    let credentials = pair_hue_bridge(
+        HuePairingConfig::new(base_url)
+            .with_generate_client_key(false)
+            .with_poll_interval(Duration::from_millis(10))
+            .with_timeout(Duration::from_secs(2)),
+    )
+    .await
+    .expect("pairing without a client key should succeed");
+
+    let requests = bridge.take_pairing_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["devicetype"], json!(DEFAULT_PAIRING_DEVICETYPE));
+    assert!(
+        requests[0].get("generateclientkey").is_none(),
+        "generateclientkey must be omitted when disabled"
+    );
+
+    assert_eq!(credentials.application_key(), PAIRED_APP_KEY);
+    assert_eq!(credentials.client_key(), None);
+    assert!(format!("{credentials:?}").contains("client_key_present: false"));
+}
+
+#[tokio::test]
+async fn pairing_rejects_invalid_configuration_before_any_network_io() {
+    let bad_devicetype = pair_hue_bridge(
+        HuePairingConfig::new("http://127.0.0.1:1").with_devicetype("totem-adapter"),
+    )
+    .await
+    .expect_err("a devicetype without '#' must be rejected");
+    assert!(matches!(bad_devicetype, SdkError::Protocol(_)));
+
+    let empty_app_name =
+        pair_hue_bridge(HuePairingConfig::new("http://127.0.0.1:1").with_devicetype("#adapter"))
+            .await
+            .expect_err("an empty application name must be rejected");
+    assert!(matches!(empty_app_name, SdkError::Protocol(_)));
+
+    let zero_timeout =
+        pair_hue_bridge(HuePairingConfig::new("http://127.0.0.1:1").with_timeout(Duration::ZERO))
+            .await
+            .expect_err("a zero pairing timeout must be rejected");
+    assert!(matches!(zero_timeout, SdkError::Protocol(_)));
+
+    let empty_url = pair_hue_bridge(HuePairingConfig::new(""))
+        .await
+        .expect_err("an empty base_url must be rejected");
+    assert!(matches!(empty_url, SdkError::InvalidUrl(_)));
+}
+
+#[tokio::test]
+async fn pairing_rejects_a_pinned_ca_that_is_not_a_certificate() {
+    let err = pair_hue_bridge(
+        HuePairingConfig::new("http://127.0.0.1:1").with_pinned_ca_pem(b"not-a-pem".to_vec()),
+    )
+    .await
+    .expect_err("an invalid pinned CA PEM must be rejected");
+    assert!(matches!(err, SdkError::Tls(_)));
+}
+
+#[test]
+fn pairing_rejects_url_smuggling_targets() {
+    for bad in [
+        "http://127.0.0.1:2375/containers/x/kill?",
+        "http://127.0.0.1:8080/foo#",
+        "http://user:pass@127.0.0.1:8080",
+        "https://127.0.0.1/extra/path",
+    ] {
+        let err = HuePairingConfig::new(bad)
+            .validate()
+            .expect_err("a smuggled pairing URL must be rejected");
+        assert!(
+            matches!(err, SdkError::InvalidUrl(_)),
+            "{bad:?} produced {err:?}"
+        );
+    }
+}
+
+#[test]
+fn pairing_requires_https_for_non_loopback_bridges() {
+    let cleartext = HuePairingConfig::new("http://192.168.1.50")
+        .validate()
+        .expect_err("cleartext http to a LAN bridge must be rejected by default");
+    assert!(
+        matches!(cleartext, SdkError::InvalidUrl(_)),
+        "got {cleartext:?}"
+    );
+
+    assert!(HuePairingConfig::new("https://192.168.1.50")
+        .validate()
+        .is_ok());
+    assert!(HuePairingConfig::new("http://127.0.0.1:8080")
+        .validate()
+        .is_ok());
+    assert!(HuePairingConfig::new("http://192.168.1.50")
+        .with_allow_insecure_http(true)
+        .validate()
+        .is_ok());
+}
+
+#[test]
+fn pairing_rejects_public_allowed_cidrs() {
+    let err = HuePairingConfig::new("https://192.168.1.50")
+        .with_allowed_cidrs(["0.0.0.0/0"])
+        .validate()
+        .expect_err("a catch-all CIDR must be rejected");
+    assert!(matches!(err, SdkError::EgressDenied(_)), "got {err:?}");
+}
+
+#[tokio::test]
+async fn pairing_rejects_an_overflowing_timeout_without_panicking() {
+    let err =
+        pair_hue_bridge(HuePairingConfig::new("http://127.0.0.1:1").with_timeout(Duration::MAX))
+            .await
+            .expect_err("a Duration::MAX timeout must be rejected, not panic");
+    assert!(matches!(err, SdkError::Protocol(_)), "got {err:?}");
+}
+
+#[test]
+fn pairing_rejects_a_poll_interval_below_the_minimum() {
+    let err = HuePairingConfig::new("https://127.0.0.1")
+        .with_poll_interval(Duration::from_millis(1))
+        .validate()
+        .expect_err("a poll interval below the minimum must be rejected");
+    assert!(matches!(err, SdkError::Protocol(_)), "got {err:?}");
+}
+
+#[tokio::test]
+async fn pairing_never_leaks_non_2xx_response_bodies() {
+    let (base_url, _bridge) = start_mock_bridge(PairingMode::HttpFailure(503)).await;
+
+    let err = pair_hue_bridge(
+        HuePairingConfig::new(base_url)
+            .with_poll_interval(Duration::from_millis(10))
+            .with_timeout(Duration::from_secs(2)),
+    )
+    .await
+    .expect_err("a 503 from the bridge must fail pairing");
+
+    match err {
+        SdkError::HttpStatus { status, detail } => {
+            assert_eq!(status, 503);
+            assert!(
+                !detail.contains(BRIDGE_ERROR_BODY_MARKER),
+                "error detail leaked the bridge response body: {detail}"
+            );
+            assert!(
+                detail.contains("during pairing"),
+                "error detail should be a sanitized pairing message, got {detail}"
+            );
+        }
+        other => panic!("expected HttpStatus, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn pairing_rejects_an_empty_username_instead_of_polling_again() {
+    let (base_url, bridge) = start_mock_bridge(PairingMode::EmptyUsername).await;
+
+    let err = pair_hue_bridge(
+        HuePairingConfig::new(base_url)
+            .with_poll_interval(Duration::from_millis(10))
+            .with_timeout(Duration::from_secs(2)),
+    )
+    .await
+    .expect_err("a success envelope without a key must be rejected");
+
+    assert!(matches!(err, SdkError::Protocol(_)), "got {err:?}");
+    assert_eq!(
+        bridge.pairing_request_count(),
+        1,
+        "an unusable success must not be retried"
+    );
+}

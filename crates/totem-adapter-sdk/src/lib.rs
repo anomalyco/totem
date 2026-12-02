@@ -8,17 +8,21 @@
 //! - [`schemas`]: Standard reusable versioned schemas (`switch@1`, `brightness@1`, `color_temp@1`,
 //!   `temperature@1`, `humidity@1`, `occupancy@1`, `cover@1` [`totem_core::SafetyClass::Critical`],
 //!   `thermostat@1`, `sun@1`, `clock.tick@1`) and typed payload structs.
-//! - [`app`] & [`thing`]: Fluent [`AdapterApp`] builder, [`AdapterRuntime`], [`ThingHandle`], and
-//!   typed Request dispatch with automatic correlated Response/error handling.
+//! - [`app`] & [`thing`]: Fluent [`AdapterApp`] builder with typed shared state
+//!   ([`AdapterAppBuilder::with_state`]), async `on_init` startup/discovery hooks that complete
+//!   before readiness, [`AdapterRuntime`], [`ThingHandle`], and typed Request dispatch with
+//!   automatic correlated Response/error handling.
 //! - [`http`]: Hardened `reqwest` JSON REST client, SSRF/cloud-metadata egress guard,
-//!   local bridge CA pinning, line-buffered UTF-8 SSE reader with exponential backoff, and
-//!   `clock.tick@1` poller helper.
+//!   strictly validated local bridge CA pinning, line-buffered UTF-8 SSE reader with exponential
+//!   backoff, and `clock.tick@1` poller helper.
 //! - [`tcp_json`]: Pluggable TCP / `rustls` TLS (including mTLS) / in-memory duplex
-//!   newline-delimited JSON framing with size caps, tag correlation, keepalive, and reconnect.
+//!   newline-delimited JSON framing with size caps, tag correlation, keepalive, reconnect, and
+//!   per-connection generation hooks.
 //! - [`serial`]: Pluggable [`serial::ByteTransport`] & [`serial::FrameCodec`] async framed
-//!   send/recv loop with timeout, retry, and deterministic in-memory [`serial::ByteChannel`].
+//!   send/recv loop with timeout, retry, [`serial::ReplyAction`] reply classification, and
+//!   non-destructive resync over a deterministic in-memory [`serial::ByteChannel`].
 //! - [`testing`]: [`TestHarness`] booting a real hardened `totem-core` `EventBus` + `Supervisor`
-//!   for fast, deterministic Adapter integration tests.
+//!   for fast, deterministic Adapter integration tests, including Critical-Thing pinning helpers.
 
 pub mod app;
 pub mod error;
@@ -29,18 +33,21 @@ pub mod tcp_json;
 pub mod testing;
 pub mod thing;
 
-pub use app::{AdapterApp, AdapterAppBuilder, AdapterRuntime, HandlerResponse, RequestContext};
+pub use app::{
+    AdapterApp, AdapterAppBuilder, AdapterRuntime, HandlerResponse, ReadyState, RequestContext,
+};
 pub use error::{SdkError, SdkResult};
 pub use http::{
-    run_clock_poller, EgressPolicy, HttpClient, HttpClientConfig, SseConfig, SseDecoder, SseEvent,
+    run_clock_poller, validate_ca_pem_bundle, EgressPolicy, HttpClient, HttpClientConfig, SseConfig,
+    SseDecoder, SseEvent,
 };
 pub use schemas::{
     AdapterErrorPayload, BrightnessState, ClockTick, ColorTempState, CoverState, HumidityReading,
     OccupancyState, SunPosition, SwitchState, TemperatureReading, ThermostatState, TypedSchema,
 };
 pub use serial::{
-    AsyncIoByteTransport, ByteChannel, ByteTransport, FrameCodec, SerialFrameClient,
-    SerialFrameConfig,
+    AsyncIoByteTransport, ByteChannel, ByteTransport, FrameCodec, ReplyAction, SerialFrameClient,
+    SerialFrameConfig, MAX_PENDING_EXCHANGES,
 };
 pub use tcp_json::{
     AsyncStream, DuplexConnector, StreamConnector, TcpConnector, TcpJsonClient, TcpJsonConfig,

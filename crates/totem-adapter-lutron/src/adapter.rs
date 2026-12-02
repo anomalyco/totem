@@ -14,7 +14,7 @@ use totem_adapter_sdk::tcp_json::{
     DEFAULT_MAX_JSON_LINE_BYTES,
 };
 use totem_adapter_sdk::{
-    AdapterApp, AdapterRuntime, HandlerResponse, SdkError, SdkResult, ThingHandle,
+    AdapterApp, AdapterRuntime, EgressPolicy, HandlerResponse, SdkError, SdkResult, ThingHandle,
 };
 
 use crate::leap::{
@@ -170,12 +170,31 @@ impl<C: StreamConnector> StreamConnector for ObservingConnector<C> {
     }
 }
 
+/// Builds the mutual-TLS [`TlsConnector`] used by [`build_lutron_tls_adapter`].
+///
+/// The manifest's declared `egress_cidrs` are attached to the TLS config as an [`EgressPolicy`],
+/// so the policy declared to the Totem core and the policy enforced on the actual TLS dial are
+/// the same list. [`TlsConnector::connect`] resolves the host once, validates every resolved
+/// address against this policy and dials the validated [`std::net::SocketAddr`] directly, so a
+/// second DNS answer cannot redirect the connection to a public or cloud-metadata address.
+///
+/// `config.egress_cidrs` wins unconditionally: a caller cannot loosen the manifest declaration by
+/// pre-attaching a wider policy, and a stricter pre-attached policy is irrelevant because the
+/// declared list is already the authoritative bound.
+pub fn build_lutron_tls_connector(
+    config: &LutronConfig,
+    tls_config: TlsConnectorConfig,
+) -> SdkResult<TlsConnector> {
+    let policy = EgressPolicy::local_only(config.egress_cidrs.clone());
+    TlsConnector::new(tls_config.with_egress_policy(policy))
+}
+
 /// Builds a Lutron Caseta LEAP [`AdapterApp`] over a mutual-TLS [`TlsConnector`].
 pub fn build_lutron_tls_adapter(
     config: LutronConfig,
     tls_config: TlsConnectorConfig,
 ) -> SdkResult<Arc<AdapterApp>> {
-    let connector = TlsConnector::new(tls_config)?;
+    let connector = build_lutron_tls_connector(&config, tls_config)?;
     build_lutron_adapter(config, connector)
 }
 

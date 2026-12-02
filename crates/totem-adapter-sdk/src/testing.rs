@@ -325,13 +325,94 @@ impl TestHarness {
         path: impl AsRef<str>,
         schema: SchemaPattern,
     ) -> SdkResult<Uuid> {
+        let thing_id = self.resolve_thing(path)?;
+        self.pin_thing(principal, action, thing_id, schema)
+    }
+
+    /// Pins the root principal's passive `Receive` (observer) interest to the [`ThingId`] at
+    /// `path`, so Critical-Thing Facts are observable without PathGlob grant churn.
+    pub fn pin_observer(
+        &self,
+        path: impl AsRef<str>,
+        schema: SchemaPattern,
+    ) -> SdkResult<Uuid> {
+        let thing_id = self.resolve_thing(path)?;
+        self.pin_observer_thing(thing_id, schema)
+    }
+
+    /// Pins the root principal's passive `Receive` (observer) interest to an exact [`ThingId`].
+    pub fn pin_observer_thing(
+        &self,
+        thing_id: ThingId,
+        schema: SchemaPattern,
+    ) -> SdkResult<Uuid> {
+        self.pin_thing(&PrincipalId::root(), BusAction::Receive, thing_id, schema)
+    }
+
+    /// Registers a Thing on the bus and pins the root principal's `Receive`, `Emit` and
+    /// `Approve` Grants to its [`ThingId`] for every declared schema.
+    ///
+    /// Non-root principals are intentionally left unpinned, so `SafetyClass::Critical` `Ask`
+    /// enforcement still triggers for them on this Thing.
+    pub fn mount_critical_thing(
+        &self,
+        path: impl AsRef<str>,
+        schemas_emitted: Vec<SchemaName>,
+        schemas_accepted: Vec<SchemaName>,
+    ) -> SdkResult<ThingId> {
+        let thing_id = self.register_thing(
+            path,
+            schemas_emitted.clone(),
+            schemas_accepted.clone(),
+        )?;
+        let mut declared: Vec<SchemaName> = schemas_emitted;
+        for schema in schemas_accepted {
+            if !declared.contains(&schema) {
+                declared.push(schema);
+            }
+        }
+        for schema in declared {
+            let pattern = SchemaPattern::Exact(schema);
+            self.pin_observer_thing(thing_id, pattern.clone())?;
+            self.pin_thing(&PrincipalId::root(), BusAction::Emit, thing_id, pattern.clone())?;
+            self.pin_thing(
+                &PrincipalId::root(),
+                BusAction::Approve,
+                thing_id,
+                pattern,
+            )?;
+        }
+        Ok(thing_id)
+    }
+
+    /// Pins an adapter's `Emit` and `Receive` Grants plus the root observer's `Receive` Grant to
+    /// the [`ThingId`] already mounted at `path` for `schema`, returning that [`ThingId`].
+    pub fn pin_adapter_critical_thing(
+        &self,
+        adapter_principal: &PrincipalId,
+        path: impl AsRef<str>,
+        schema: SchemaName,
+    ) -> SdkResult<ThingId> {
+        let thing_id = self.resolve_thing(path)?;
+        let pattern = SchemaPattern::Exact(schema);
+        self.pin_thing(adapter_principal, BusAction::Emit, thing_id, pattern.clone())?;
+        self.pin_thing(
+            adapter_principal,
+            BusAction::Receive,
+            thing_id,
+            pattern.clone(),
+        )?;
+        self.pin_observer_thing(thing_id, pattern)?;
+        Ok(thing_id)
+    }
+
+    fn resolve_thing(&self, path: impl AsRef<str>) -> SdkResult<ThingId> {
         let parsed = Path::new(path)?;
-        let thing_id = self
+        Ok(self
             .bus
             .paths()
             .resolve(&parsed)
-            .ok_or_else(|| CoreError::PathNotFound(parsed.to_string()))?;
-        self.pin_thing(principal, action, thing_id, schema)
+            .ok_or_else(|| CoreError::PathNotFound(parsed.to_string()))?)
     }
 
     /// Mounts any [`Adapter`] under the test [`Supervisor`].
@@ -342,10 +423,17 @@ impl TestHarness {
     }
 
     /// Mounts an [`AdapterApp`] under the test [`Supervisor`] and waits deterministically
-    /// until it has registered its schemas, mounted its declared Things, and subscribed its routes.
-    pub async fn mount_app(&self, app: Arc<AdapterApp>) -> SdkResult<AdapterHandle> {
+    /// until it has registered its schemas, mounted its declared Things, subscribed its routes,
+    /// and finished every `on_init` hook.
+    pub async fn mount_app<S: Send + Sync + 'static>(
+        &self,
+        app: Arc<AdapterApp<S>>,
+    ) -> SdkResult<AdapterHandle> {
+        // Capture the generation BEFORE spawning so a restarted adapter never satisfies this
+        // wait with a stale `Ready`/`Failed` published by a previous run.
+        let prev_gen = app.run_generation();
         let handle = self.supervisor.start_root_adapter(Arc::clone(&app) as Arc<dyn Adapter>)?;
-        tokio::time::timeout(Duration::from_secs(5), app.wait_ready())
+        tokio::time::timeout(Duration::from_secs(5), app.wait_ready_after(prev_gen))
             .await
             .map_err(|_| {
                 SdkError::Timeout(format!(

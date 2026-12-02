@@ -104,6 +104,39 @@ impl Drop for IdWaiterGuard {
     }
 }
 
+/// Forwards an ALL-Link record to the ALDB walker without ever blocking the inbound router.
+///
+/// The router must stay responsive to `0x50`/`0x51` traffic at all times; blocking on a full
+/// discovery channel would stall the very frames (ACKs, status replies) whose handler may be
+/// the one draining that channel, which deadlocks the session.
+fn forward_aldb_record(tx: &mpsc::Sender<AllLinkRecord>, record: AllLinkRecord) {
+    match tx.try_send(record) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            tracing::warn!(
+                "dropping 0x57 ALL-Link record: discovery buffer full; the router must not block"
+            );
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
+    }
+}
+
+/// Forwards an unsolicited device message to the adapter event loop without blocking.
+fn forward_unsolicited(
+    tx: &mpsc::Sender<UnsolicitedInsteonMessage>,
+    message: UnsolicitedInsteonMessage,
+) {
+    match tx.try_send(message) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            tracing::warn!(
+                "dropping unsolicited Insteon message: event buffer full; the router must not block"
+            );
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
+    }
+}
+
 /// Serialized half-duplex Insteon 2413S PLM session built over [`SerialFrameClient`].
 #[derive(Clone)]
 pub struct InsteonPlmSession {
@@ -147,7 +180,7 @@ impl InsteonPlmSession {
                         };
                         match frame {
                             PlmFrame::AllLinkRecordResponse(rec) => {
-                                let _ = aldb_tx.send(rec).await;
+                                forward_aldb_record(&aldb_tx, rec);
                             }
                             PlmFrame::StandardMessageReceived(msg) => {
                                 match msg.flags.message_type() {
@@ -156,9 +189,10 @@ impl InsteonPlmSession {
                                         if let Some(tx) = waiter {
                                             let _ = tx.send(msg);
                                         } else {
-                                            let _ = unsolicited_tx
-                                                .send(UnsolicitedInsteonMessage::Standard(msg))
-                                                .await;
+                                            forward_unsolicited(
+                                                &unsolicited_tx,
+                                                UnsolicitedInsteonMessage::Standard(msg),
+                                            );
                                         }
                                     }
                                     MessageType::Broadcast => {
@@ -167,15 +201,17 @@ impl InsteonPlmSession {
                                         if let Some(tx) = waiter {
                                             let _ = tx.send(msg);
                                         } else {
-                                            let _ = unsolicited_tx
-                                                .send(UnsolicitedInsteonMessage::Standard(msg))
-                                                .await;
+                                            forward_unsolicited(
+                                                &unsolicited_tx,
+                                                UnsolicitedInsteonMessage::Standard(msg),
+                                            );
                                         }
                                     }
                                     _ => {
-                                        let _ = unsolicited_tx
-                                            .send(UnsolicitedInsteonMessage::Standard(msg))
-                                            .await;
+                                        forward_unsolicited(
+                                            &unsolicited_tx,
+                                            UnsolicitedInsteonMessage::Standard(msg),
+                                        );
                                     }
                                 }
                             }
@@ -184,9 +220,10 @@ impl InsteonPlmSession {
                                 if let Some(tx) = waiter {
                                     let _ = tx.send(msg);
                                 } else {
-                                    let _ = unsolicited_tx
-                                        .send(UnsolicitedInsteonMessage::Extended(msg))
-                                        .await;
+                                    forward_unsolicited(
+                                        &unsolicited_tx,
+                                        UnsolicitedInsteonMessage::Extended(msg),
+                                    );
                                 }
                             }
                             PlmFrame::Other { cmd, .. } => {
@@ -578,5 +615,52 @@ impl InsteonPlmSession {
                 "PLM returned 0x15 NAK for 0x62 command to {to} (cmd1=0x{cmd1:02X}, cmd2=0x{cmd2:02X}) after retries"
             ),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_record() -> AllLinkRecord {
+        AllLinkRecord {
+            record_flags: 0xA2,
+            group: 0x01,
+            address: InsteonAddress::new(0x11, 0x22, 0x33),
+            link_data: [0x01, 0x20, 0x41],
+        }
+    }
+
+    fn sample_unsolicited() -> UnsolicitedInsteonMessage {
+        UnsolicitedInsteonMessage::Standard(StandardMessage {
+            from: InsteonAddress::new(0x11, 0x22, 0x33),
+            to: InsteonAddress::new(0xAA, 0xBB, 0xCC),
+            flags: MessageFlags::direct_standard(),
+            cmd1: 0x11,
+            cmd2: 0xFF,
+        })
+    }
+
+    #[test]
+    fn router_forwarding_drops_instead_of_blocking_on_full_or_closed_buffers() {
+        let (aldb_tx, mut aldb_rx) = mpsc::channel::<AllLinkRecord>(1);
+        forward_aldb_record(&aldb_tx, sample_record());
+        // The buffer is now full: forwarding must return immediately instead of awaiting
+        // capacity, which is exactly the circular wait that deadlocked the router.
+        forward_aldb_record(&aldb_tx, sample_record());
+        assert!(aldb_rx.try_recv().is_ok());
+        assert!(aldb_rx.try_recv().is_err());
+
+        let (unsolicited_tx, mut unsolicited_rx) = mpsc::channel::<UnsolicitedInsteonMessage>(1);
+        forward_unsolicited(&unsolicited_tx, sample_unsolicited());
+        forward_unsolicited(&unsolicited_tx, sample_unsolicited());
+        assert!(unsolicited_rx.try_recv().is_ok());
+        assert!(unsolicited_rx.try_recv().is_err());
+
+        // Closed receivers are ignored rather than awaited.
+        drop(aldb_rx);
+        drop(unsolicited_rx);
+        forward_aldb_record(&aldb_tx, sample_record());
+        forward_unsolicited(&unsolicited_tx, sample_unsolicited());
     }
 }

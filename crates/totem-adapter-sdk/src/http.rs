@@ -3,7 +3,8 @@
 //! Security defaults built in:
 //! - `redirect::Policy::none()` (never auto-follows redirects, preventing redirect SSRF/token leaks)
 //! - Strict egress validation against [`totem_core::EgressRule`] plus explicit cloud metadata
-//!   blocking (`169.254.169.254`, `fd00:ec2::254`, `100.100.100.200`, `metadata.google.internal`)
+//!   blocking (`169.254.169.254`, `169.254.170.2`, `169.254.170.23`, `168.63.129.16`,
+//!   `100.100.100.200`, `192.0.0.192`, `fd00:ec2::254`, `metadata.google.internal`)
 //!   unless explicitly opted in
 //! - Configurable connect/request timeouts and streaming response body byte caps
 //! - Safe transport error formatting via `reqwest::Error::without_url()` so query tokens never leak
@@ -12,6 +13,7 @@
 //! - `clock.tick@1` polling helper so push (SSE) and pull (polling) emit identical Totem Events.
 
 use std::future::Future;
+use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,6 +22,8 @@ use futures_util::StreamExt;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT};
 use reqwest::{Certificate, Method};
+use rustls::pki_types::CertificateDer;
+use rustls::RootCertStore;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tokio::sync::watch;
@@ -94,6 +98,12 @@ impl EgressPolicy {
 
     /// Validates a host and its resolved IP addresses synchronously.
     pub fn check_host_and_ips(&self, host: &str, ips: &[IpAddr]) -> SdkResult<()> {
+        // M12: an empty resolution must fail closed, never silently pass validation.
+        if ips.is_empty() {
+            return Err(SdkError::EgressDenied(format!(
+                "host '{host}' resolved to no IP addresses; refusing to connect"
+            )));
+        }
         let normalized_host = host.trim_matches(['[', ']']).to_ascii_lowercase();
         if !self.allow_cloud_metadata && is_cloud_metadata_host(&normalized_host) {
             return Err(SdkError::EgressDenied(format!(
@@ -200,7 +210,7 @@ impl Resolve for EgressValidatingResolver {
 }
 
 /// Builder configuration for [`HttpClient`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HttpClientConfig {
     pub egress: EgressPolicy,
     pub connect_timeout: Duration,
@@ -211,6 +221,21 @@ pub struct HttpClientConfig {
     /// When `true`, disables public WebPKI root CAs and trusts ONLY `extra_root_certs_pem`
     /// (for strictly pinning a local bridge CA certificate).
     pub pin_only_custom_roots: bool,
+}
+
+impl std::fmt::Debug for HttpClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Header *values* are credentials (bridge keys, API tokens) and must never be printed.
+        f.debug_struct("HttpClientConfig")
+            .field("egress", &self.egress)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("request_timeout", &self.request_timeout)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("default_header_count", &self.default_headers.len())
+            .field("extra_root_cert_count", &self.extra_root_certs_pem.len())
+            .field("pin_only_custom_roots", &self.pin_only_custom_roots)
+            .finish()
+    }
 }
 
 impl HttpClientConfig {
@@ -246,8 +271,10 @@ impl HttpClientConfig {
     pub fn default_header(mut self, name: &str, value: &str) -> SdkResult<Self> {
         let header_name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|e| SdkError::Protocol(format!("invalid header name: {e}")))?;
-        let header_val = HeaderValue::from_str(value)
+        let mut header_val = HeaderValue::from_str(value)
             .map_err(|e| SdkError::Protocol(format!("invalid header value: {e}")))?;
+        // Credentials must never be printed by `Debug`/`log`/`tracing` instrumentation.
+        header_val.set_sensitive(true);
         self.default_headers.insert(header_name, header_val);
         Ok(self)
     }
@@ -260,11 +287,79 @@ impl HttpClientConfig {
 
     /// Pins TLS trust strictly to the supplied local bridge CA PEM certificate(s),
     /// disabling public built-in root CAs.
-    pub fn pin_local_ca_pem(mut self, pem: impl Into<Vec<u8>>) -> Self {
-        self.extra_root_certs_pem.push(pem.into());
+    ///
+    /// The bundle is validated immediately so malformed or non-certificate PEMs are rejected
+    /// at configuration time instead of surfacing as an opaque handshake failure later.
+    pub fn pin_local_ca_pem(mut self, pem: impl Into<Vec<u8>>) -> SdkResult<Self> {
+        let pem = pem.into();
+        validate_ca_pem_bundle(&pem)?;
+        self.extra_root_certs_pem.push(pem);
         self.pin_only_custom_roots = true;
-        self
+        Ok(self)
     }
+}
+
+const PEM_BEGIN_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----";
+const PEM_END_CERTIFICATE: &str = "-----END CERTIFICATE-----";
+
+/// Strictly validates a PEM certificate bundle and returns ready-to-use `reqwest` roots.
+///
+/// Rejects empty or non-UTF8 input, PEM without `BEGIN`/`END CERTIFICATE` armour, bundles whose
+/// DER payloads fail to parse, and certificates that are not structurally valid X.509 roots.
+pub fn validate_ca_pem_bundle(pem: &[u8]) -> SdkResult<Vec<Certificate>> {
+    if pem.is_empty() {
+        return Err(SdkError::Tls(
+            "CA PEM bundle is empty; refusing to trust zero certificates".to_string(),
+        ));
+    }
+    let text = std::str::from_utf8(pem)
+        .map_err(|e| SdkError::Tls(format!("CA PEM bundle is not valid UTF-8 text: {e}")))?;
+    if !text.contains(PEM_BEGIN_CERTIFICATE) || !text.contains(PEM_END_CERTIFICATE) {
+        return Err(SdkError::Tls(
+            "CA PEM bundle is missing '-----BEGIN CERTIFICATE-----' / \
+             '-----END CERTIFICATE-----' markers"
+                .to_string(),
+        ));
+    }
+
+    let mut cursor = Cursor::new(pem);
+    // M11: a CA bundle must contain ONLY certificates. Private keys or other PEM blocks are
+    // rejected outright rather than silently ignored (and never end up trusted by accident).
+    let mut ders: Vec<CertificateDer<'static>> = Vec::new();
+    for item in rustls_pemfile::read_all(&mut cursor) {
+        match item.map_err(|e| SdkError::Tls(format!("failed to parse CA PEM bundle: {e}")))? {
+            rustls_pemfile::Item::X509Certificate(der) => ders.push(der),
+            rustls_pemfile::Item::Pkcs1Key(_)
+            | rustls_pemfile::Item::Pkcs8Key(_)
+            | rustls_pemfile::Item::Sec1Key(_) => {
+                return Err(SdkError::Tls(
+                    "CA PEM bundle contains a private key; only certificates are allowed"
+                        .to_string(),
+                ));
+            }
+            _ => {
+                return Err(SdkError::Tls(
+                    "CA PEM bundle contains a non-certificate PEM block".to_string(),
+                ));
+            }
+        }
+    }
+    if ders.is_empty() {
+        return Err(SdkError::Tls(
+            "CA PEM bundle contained zero certificates".to_string(),
+        ));
+    }
+
+    let mut certs = Vec::with_capacity(ders.len());
+    for der in &ders {
+        RootCertStore::empty()
+            .add(der.clone())
+            .map_err(|e| SdkError::Tls(format!("CA certificate is not a valid X.509 cert: {e}")))?;
+        let cert = Certificate::from_der(der.as_ref())
+            .map_err(|e| SdkError::Tls(format!("failed to build TLS root certificate: {e}")))?;
+        certs.push(cert);
+    }
+    Ok(certs)
 }
 
 /// Hardened reusable HTTP JSON REST & SSE client for Totem Adapters.
@@ -461,7 +556,9 @@ impl HttpClient {
             let mut decoder = SseDecoder::new(config.max_line_bytes, config.max_event_bytes);
             let mut body_stream = response.bytes_stream();
 
-            loop {
+            // M14: the labelled loop lets a decode error break out of the WHOLE stream read and
+            // reconnect, instead of only escaping the inner `for` over the current chunk.
+            'stream: loop {
                 tokio::select! {
                     changed = shutdown.changed() => {
                         if changed.is_err() || *shutdown.borrow() {
@@ -485,7 +582,7 @@ impl HttpClient {
                                         }
                                         Err(parse_err) => {
                                             tracing::warn!(error = %parse_err, "SSE decode error; reconnecting");
-                                            break;
+                                            break 'stream;
                                         }
                                     }
                                 }
@@ -493,7 +590,7 @@ impl HttpClient {
                             Some(Err(err)) => {
                                 let safe = format_reqwest_error("SSE stream read error", err);
                                 tracing::warn!(error = %safe, "SSE stream interrupted; reconnecting");
-                                break;
+                                break 'stream;
                             }
                             None => {
                                 for ev in decoder.finish().into_iter().flatten() {
@@ -502,7 +599,7 @@ impl HttpClient {
                                     }
                                     on_event(ev).await?;
                                 }
-                                break;
+                                break 'stream;
                             }
                         }
                     }
@@ -525,6 +622,9 @@ fn build_reqwest_client(
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(config.connect_timeout)
+        // H5: an ambient `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` would route the connection through
+        // a proxy that resolves DNS itself, silently bypassing `EgressValidatingResolver`.
+        .no_proxy()
         .dns_resolver(Arc::new(EgressValidatingResolver { policy }));
 
     if let Some(timeout) = request_timeout {
@@ -534,12 +634,17 @@ fn build_reqwest_client(
         builder = builder.default_headers(config.default_headers.clone());
     }
     if config.pin_only_custom_roots {
+        if config.extra_root_certs_pem.is_empty() {
+            return Err(SdkError::Tls(
+                "pin_only_custom_roots requires at least one custom root certificate".to_string(),
+            ));
+        }
         builder = builder.tls_built_in_root_certs(false);
     }
     for pem in &config.extra_root_certs_pem {
-        let cert = Certificate::from_pem(pem)
-            .map_err(|e| SdkError::Tls(format!("invalid PEM root certificate: {e}")))?;
-        builder = builder.add_root_certificate(cert);
+        for cert in validate_ca_pem_bundle(pem)? {
+            builder = builder.add_root_certificate(cert);
+        }
     }
 
     builder
@@ -587,7 +692,7 @@ async fn read_capped_body(mut response: reqwest::Response, max_bytes: usize) -> 
 }
 
 /// Configuration for [`HttpClient::stream_sse`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SseConfig {
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
@@ -626,10 +731,26 @@ impl SseConfig {
     pub fn header(mut self, name: &str, value: &str) -> SdkResult<Self> {
         let header_name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|e| SdkError::Protocol(format!("invalid header name: {e}")))?;
-        let header_val = HeaderValue::from_str(value)
+        let mut header_val = HeaderValue::from_str(value)
             .map_err(|e| SdkError::Protocol(format!("invalid header value: {e}")))?;
+        // Credentials must never be printed by `Debug`/`log`/`tracing` instrumentation.
+        header_val.set_sensitive(true);
         self.headers.insert(header_name, header_val);
         Ok(self)
+    }
+}
+
+impl std::fmt::Debug for SseConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SseConfig")
+            .field("initial_backoff", &self.initial_backoff)
+            .field("max_backoff", &self.max_backoff)
+            .field("backoff_multiplier", &self.backoff_multiplier)
+            .field("max_line_bytes", &self.max_line_bytes)
+            .field("max_event_bytes", &self.max_event_bytes)
+            // Header values are credentials: only the count is ever printed.
+            .field("header_count", &self.headers.len())
+            .finish()
     }
 }
 
@@ -829,12 +950,13 @@ impl SseDecoder {
 ///
 /// Subscribes as a passive observer to `clock.tick@1` events matching `clock_glob`
 /// and invokes `on_tick(tick, event)` on each tick until shutdown.
-pub async fn run_clock_poller<F, Fut>(
-    rt: &AdapterRuntime,
+pub async fn run_clock_poller<S, F, Fut>(
+    rt: &AdapterRuntime<S>,
     clock_glob: impl AsRef<str>,
     mut on_tick: F,
 ) -> SdkResult<()>
 where
+    S: Send + Sync + 'static,
     F: FnMut(ClockTick, Event) -> Fut + Send,
     Fut: Future<Output = SdkResult<()>> + Send,
 {
@@ -919,7 +1041,10 @@ pub fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => {
             v4 == Ipv4Addr::new(169, 254, 169, 254)
                 || v4 == Ipv4Addr::new(169, 254, 170, 2)
+                || v4 == Ipv4Addr::new(169, 254, 170, 23)
+                || v4 == Ipv4Addr::new(168, 63, 129, 16)
                 || v4 == Ipv4Addr::new(100, 100, 100, 200)
+                || v4 == Ipv4Addr::new(192, 0, 0, 192)
         }
         IpAddr::V6(v6) => v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254),
     }

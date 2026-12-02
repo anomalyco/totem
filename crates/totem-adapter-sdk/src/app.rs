@@ -6,13 +6,16 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::task::JoinSet;
 use totem_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, CorrelationId, Delivery,
     DeliveryClass, EgressRule, Event, EventId, EventKind, Grant, GrantEffect, GrantTarget, Path,
@@ -25,10 +28,14 @@ use crate::error::{SdkError, SdkResult};
 use crate::schemas::{self, AdapterErrorPayload, TypedSchema};
 use crate::thing::ThingHandle;
 
+/// Maximum number of Request handlers that may run concurrently.
+const MAX_CONCURRENT_REQUESTS: usize = 64;
+
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-type RequestHandlerFn =
-    Arc<dyn Fn(RequestContext) -> BoxFuture<'static, SdkResult<HandlerResponse>> + Send + Sync>;
-type RunHookFn = Arc<dyn Fn(AdapterRuntime) -> BoxFuture<'static, SdkResult<()>> + Send + Sync>;
+type RequestHandlerFn<S> =
+    Arc<dyn Fn(RequestContext<S>) -> BoxFuture<'static, SdkResult<HandlerResponse>> + Send + Sync>;
+type RunHookFn<S> =
+    Arc<dyn Fn(AdapterRuntime<S>) -> BoxFuture<'static, SdkResult<()>> + Send + Sync>;
 
 /// Declarative Thing mounted automatically when [`AdapterApp`] starts.
 #[derive(Debug, Clone)]
@@ -38,10 +45,23 @@ struct ThingDecl {
     schemas_accepted: Vec<SchemaName>,
 }
 
-struct RegisteredHandler {
+struct RegisteredHandler<S> {
     path_glob: PathGlob,
     schema: SchemaPattern,
-    func: RequestHandlerFn,
+    func: RequestHandlerFn<S>,
+}
+
+/// Startup state published by [`AdapterApp`] so [`AdapterApp::wait_ready`] never hangs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadyState {
+    /// Still starting: schemas, Things, Request routes or `on_init` hooks are not finished.
+    Pending,
+    /// Schemas registered, Things mounted, Request routes subscribed, `on_init` completed.
+    Ready,
+    /// Startup failed; carries the failure message reported by [`AdapterApp::wait_ready`].
+    Failed(String),
+    /// The adapter run finished cleanly (shutdown signalled or cancelled before readiness).
+    Stopped,
 }
 
 /// Response returned by an [`AdapterApp`] Request handler.
@@ -87,26 +107,62 @@ impl From<Value> for HandlerResponse {
     }
 }
 
-/// Runtime handle provided to [`AdapterApp`] background tasks and Request handlers.
-#[derive(Clone)]
-pub struct AdapterRuntime {
+/// Runtime handle provided to [`AdapterApp`] background tasks, startup hooks and Request handlers.
+///
+/// `S` is the adapter's typed shared state (`()` when none was configured via
+/// [`AdapterAppBuilder::with_state`]); see [`AdapterRuntime::state`].
+pub struct AdapterRuntime<S = ()> {
     ctx: AdapterContext,
     shutdown: watch::Receiver<bool>,
     things: Arc<RwLock<BTreeMap<Path, ThingHandle>>>,
+    state: Arc<S>,
 }
 
-impl AdapterRuntime {
-    pub(crate) fn new(ctx: AdapterContext, shutdown: watch::Receiver<bool>) -> Self {
+impl<S> Clone for AdapterRuntime<S> {
+    fn clone(&self) -> Self {
+        Self {
+            ctx: self.ctx.clone(),
+            shutdown: self.shutdown.clone(),
+            things: Arc::clone(&self.things),
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl<S> AdapterRuntime<S> {
+    pub(crate) fn new(ctx: AdapterContext, shutdown: watch::Receiver<bool>, state: Arc<S>) -> Self {
         Self {
             ctx,
             shutdown,
             things: Arc::new(RwLock::new(BTreeMap::new())),
+            state,
         }
     }
 
     /// Returns the underlying public [`AdapterContext`].
     pub fn ctx(&self) -> &AdapterContext {
         &self.ctx
+    }
+
+    /// Returns the typed shared state configured through [`AdapterAppBuilder::with_state`].
+    pub fn state(&self) -> &S {
+        &self.state
+    }
+
+    /// Returns a cloned [`Arc`] handle to the typed shared state.
+    pub fn state_arc(&self) -> Arc<S> {
+        Arc::clone(&self.state)
+    }
+
+    /// Returns a stateless view of this runtime (same [`AdapterContext`], Things and shutdown
+    /// channel) for running handlers or hooks registered before `with_state`.
+    pub fn without_state(&self) -> AdapterRuntime<()> {
+        AdapterRuntime {
+            ctx: self.ctx.clone(),
+            shutdown: self.shutdown.clone(),
+            things: Arc::clone(&self.things),
+            state: Arc::new(()),
+        }
     }
 
     /// Returns this adapter's authoritative [`PrincipalId`].
@@ -193,14 +249,33 @@ impl AdapterRuntime {
 }
 
 /// Incoming Request context delivered to [`AdapterApp`] Request handlers.
-#[derive(Clone)]
-pub struct RequestContext {
+pub struct RequestContext<S = ()> {
     pub event: Event,
-    pub runtime: AdapterRuntime,
+    pub runtime: AdapterRuntime<S>,
     pub thing: Option<ThingHandle>,
 }
 
-impl RequestContext {
+impl<S> Clone for RequestContext<S> {
+    fn clone(&self) -> Self {
+        Self {
+            event: self.event.clone(),
+            runtime: self.runtime.clone(),
+            thing: self.thing.clone(),
+        }
+    }
+}
+
+impl<S> RequestContext<S> {
+    /// Returns the adapter's typed shared state.
+    pub fn state(&self) -> &S {
+        self.runtime.state()
+    }
+
+    /// Returns a cloned [`Arc`] handle to the adapter's typed shared state.
+    pub fn state_arc(&self) -> Arc<S> {
+        self.runtime.state_arc()
+    }
+
     /// Target [`Path`] of the incoming Request.
     pub fn path(&self) -> &Path {
         &self.event.path
@@ -260,7 +335,7 @@ impl RequestContext {
 }
 
 /// Fluent builder for constructing a validated [`AdapterApp`].
-pub struct AdapterAppBuilder {
+pub struct AdapterAppBuilder<S = ()> {
     name: String,
     version: String,
     principal: PrincipalId,
@@ -273,12 +348,14 @@ pub struct AdapterAppBuilder {
     extra_grants: Vec<Grant>,
     sandbox: Vec<SandboxCapability>,
     things: Vec<ThingDecl>,
-    handlers: Vec<RegisteredHandler>,
-    runners: Vec<RunHookFn>,
+    handlers: Vec<RegisteredHandler<S>>,
+    runners: Vec<RunHookFn<S>>,
+    inits: Vec<RunHookFn<S>>,
     request_delivery: DeliveryClass,
+    state: Arc<S>,
 }
 
-impl AdapterAppBuilder {
+impl AdapterAppBuilder<()> {
     /// Starts building an [`AdapterApp`] with `name` and `owned_prefix`.
     ///
     /// Defaults `principal` to `/adapters/{name}`, `version` to `"0.1.0"`,
@@ -312,10 +389,53 @@ impl AdapterAppBuilder {
             things: Vec::new(),
             handlers: Vec::new(),
             runners: Vec::new(),
+            inits: Vec::new(),
             request_delivery: DeliveryClass::Reliable { capacity: 128 },
+            state: Arc::new(()),
         })
     }
 
+    /// Attaches typed shared state `S` readable from `on_init`, `on_run` and Request handlers
+    /// through `rt.state()` / `req.state()`.
+    ///
+    /// Handlers, runners and init hooks registered *before* this call keep working: they are
+    /// adapted to a stateless `AdapterRuntime<()>` view that shares the same context and Things.
+    pub fn with_state<S: Send + Sync + 'static>(self, state: S) -> AdapterAppBuilder<S> {
+        AdapterAppBuilder {
+            name: self.name,
+            version: self.version,
+            principal: self.principal,
+            principal_kind: self.principal_kind,
+            subscriber_class: self.subscriber_class,
+            owned_prefix: self.owned_prefix,
+            schemas_to_register: self.schemas_to_register,
+            schemas_emitted: self.schemas_emitted,
+            schemas_accepted: self.schemas_accepted,
+            extra_grants: self.extra_grants,
+            sandbox: self.sandbox,
+            things: self.things,
+            handlers: self
+                .handlers
+                .into_iter()
+                .map(handler_without_state::<S>)
+                .collect(),
+            runners: self
+                .runners
+                .into_iter()
+                .map(hook_without_state::<S>)
+                .collect(),
+            inits: self
+                .inits
+                .into_iter()
+                .map(hook_without_state::<S>)
+                .collect(),
+            request_delivery: self.request_delivery,
+            state: Arc::new(state),
+        }
+    }
+}
+
+impl<S: Send + Sync + 'static> AdapterAppBuilder<S> {
     /// Sets the manifest version string.
     pub fn version(mut self, version: impl Into<String>) -> Self {
         self.version = version.into();
@@ -407,10 +527,10 @@ impl AdapterAppBuilder {
     }
 
     /// Declares strictly private/local CIDR egress (`EgressRule::LocalOnly`).
-    pub fn egress_local_only<I, S>(self, cidrs: I) -> Self
+    pub fn egress_local_only<I, T>(self, cidrs: I) -> Self
     where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
+        I: IntoIterator<Item = T>,
+        T: Into<String>,
     {
         self.egress(EgressRule::LocalOnly {
             cidrs: cidrs.into_iter().map(Into::into).collect(),
@@ -418,10 +538,10 @@ impl AdapterAppBuilder {
     }
 
     /// Declares host-allowlist internet egress (`EgressRule::HostPattern`).
-    pub fn egress_hosts<I, S>(self, hosts: I) -> Self
+    pub fn egress_hosts<I, T>(self, hosts: I) -> Self
     where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
+        I: IntoIterator<Item = T>,
+        T: Into<String>,
     {
         self.egress(EgressRule::HostPattern {
             hosts: hosts.into_iter().map(Into::into).collect(),
@@ -596,14 +716,14 @@ impl AdapterAppBuilder {
     ) -> SdkResult<Self>
     where
         T: DeserializeOwned + Send + 'static,
-        F: Fn(RequestContext, T) -> Fut + Send + Sync + 'static,
+        F: Fn(RequestContext<S>, T) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = SdkResult<HandlerResponse>> + Send + 'static,
     {
         let glob = PathGlob::new(path_glob)?;
         self.schemas_accepted.insert(schema.clone());
         self.schemas_emitted.insert(schema.clone());
         let handler = Arc::new(handler);
-        let func: RequestHandlerFn = Arc::new(move |req: RequestContext| {
+        let func: RequestHandlerFn<S> = Arc::new(move |req: RequestContext<S>| {
             let handler = Arc::clone(&handler);
             Box::pin(async move {
                 let typed_payload: T = serde_json::from_value(req.event.payload.clone())?;
@@ -626,7 +746,7 @@ impl AdapterAppBuilder {
     ) -> SdkResult<Self>
     where
         T: TypedSchema,
-        F: Fn(RequestContext, T) -> Fut + Send + Sync + 'static,
+        F: Fn(RequestContext<S>, T) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = SdkResult<HandlerResponse>> + Send + 'static,
     {
         self.register_schema(T::schema_descriptor())
@@ -641,7 +761,7 @@ impl AdapterAppBuilder {
         handler: F,
     ) -> SdkResult<Self>
     where
-        F: Fn(RequestContext) -> Fut + Send + Sync + 'static,
+        F: Fn(RequestContext<S>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = SdkResult<HandlerResponse>> + Send + 'static,
     {
         let glob = PathGlob::new(path_glob)?;
@@ -650,7 +770,7 @@ impl AdapterAppBuilder {
             self.schemas_emitted.insert(name.clone());
         }
         let handler = Arc::new(handler);
-        let func: RequestHandlerFn = Arc::new(move |req: RequestContext| {
+        let func: RequestHandlerFn<S> = Arc::new(move |req: RequestContext<S>| {
             let handler = Arc::clone(&handler);
             Box::pin(async move { handler(req).await })
         });
@@ -668,19 +788,40 @@ impl AdapterAppBuilder {
     /// via `rt.shutdown()` when the supervisor stops the adapter.
     pub fn on_run<F, Fut>(mut self, runner: F) -> Self
     where
-        F: Fn(AdapterRuntime) -> Fut + Send + Sync + 'static,
+        F: Fn(AdapterRuntime<S>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = SdkResult<()>> + Send + 'static,
     {
         let runner = Arc::new(runner);
-        self.runners.push(Arc::new(move |rt: AdapterRuntime| {
+        self.runners.push(Arc::new(move |rt: AdapterRuntime<S>| {
             let runner = Arc::clone(&runner);
             Box::pin(async move { runner(rt).await })
         }));
         self
     }
 
+    /// Registers an async startup/discovery hook that runs **before** the adapter signals
+    /// readiness, in registration order, after schemas are registered, declarative Things are
+    /// mounted and Request routes are subscribed.
+    ///
+    /// Ideal for initial discovery or an authenticated handshake that must finish before
+    /// callers observe the adapter as ready. Every hook is raced against shutdown, so a
+    /// supervisor stop cancels startup cleanly. If a hook returns an error, readiness is
+    /// published as failed and [`AdapterApp::wait_ready`] reports it instead of hanging.
+    pub fn on_init<F, Fut>(mut self, init: F) -> Self
+    where
+        F: Fn(AdapterRuntime<S>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = SdkResult<()>> + Send + 'static,
+    {
+        let init = Arc::new(init);
+        self.inits.push(Arc::new(move |rt: AdapterRuntime<S>| {
+            let init = Arc::clone(&init);
+            Box::pin(async move { init(rt).await })
+        }));
+        self
+    }
+
     /// Validates the manifest and constructs the runnable [`AdapterApp`].
-    pub fn build(self) -> SdkResult<AdapterApp> {
+    pub fn build(self) -> SdkResult<AdapterApp<S>> {
         let owned_glob = if self.owned_prefix.as_str() == "/" {
             PathGlob::any()
         } else {
@@ -748,7 +889,7 @@ impl AdapterAppBuilder {
         };
         manifest.validate()?;
 
-        let (ready_tx, ready_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = watch::channel((0u64, ReadyState::Pending));
 
         Ok(AdapterApp {
             manifest,
@@ -756,26 +897,33 @@ impl AdapterAppBuilder {
             things: self.things,
             handlers: Arc::new(self.handlers),
             runners: self.runners,
+            inits: self.inits,
             request_delivery: self.request_delivery,
+            state: self.state,
             ready_tx,
             ready_rx,
+            run_generation: AtomicU64::new(0),
         })
     }
 }
 
 /// Complete, ergonomic Totem [`Adapter`] implementation built via [`AdapterApp::builder`].
-pub struct AdapterApp {
+pub struct AdapterApp<S = ()> {
     manifest: AdapterManifest,
     schemas_to_register: Vec<Schema>,
     things: Vec<ThingDecl>,
-    handlers: Arc<Vec<RegisteredHandler>>,
-    runners: Vec<RunHookFn>,
+    handlers: Arc<Vec<RegisteredHandler<S>>>,
+    runners: Vec<RunHookFn<S>>,
+    inits: Vec<RunHookFn<S>>,
     request_delivery: DeliveryClass,
-    ready_tx: watch::Sender<bool>,
-    ready_rx: watch::Receiver<bool>,
+    state: Arc<S>,
+    ready_tx: watch::Sender<(u64, ReadyState)>,
+    ready_rx: watch::Receiver<(u64, ReadyState)>,
+    /// Monotonic run counter: incremented at the start of every `Adapter::run`.
+    run_generation: AtomicU64,
 }
 
-impl AdapterApp {
+impl AdapterApp<()> {
     /// Starts a fluent [`AdapterAppBuilder`] for a new Adapter.
     pub fn builder(
         name: impl Into<String>,
@@ -783,28 +931,88 @@ impl AdapterApp {
     ) -> SdkResult<AdapterAppBuilder> {
         AdapterAppBuilder::new(name, owned_prefix)
     }
+}
 
+impl<S> AdapterApp<S> {
     /// Waits until the adapter has registered its schemas, mounted its declared Things,
-    /// and subscribed all Request handler routes.
+    /// subscribed all Request handler routes and finished every `on_init` hook.
+    ///
+    /// Returns [`SdkError::Protocol`] when startup failed, and [`SdkError::Disconnected`]
+    /// when the adapter stopped (and dropped its readiness channel) before becoming ready.
     pub async fn wait_ready(&self) -> SdkResult<()> {
         let mut rx = self.ready_rx.clone();
         loop {
-            if *rx.borrow() {
-                return Ok(());
+            let state = rx.borrow_and_update().1.clone();
+            match state {
+                ReadyState::Ready => return Ok(()),
+                ReadyState::Failed(message) => return Err(SdkError::Protocol(message)),
+                ReadyState::Stopped => return Err(self.stopped_error()),
+                ReadyState::Pending => {}
             }
             if rx.changed().await.is_err() {
-                return Err(SdkError::Disconnected(format!(
-                    "adapter '{}' stopped before becoming ready",
-                    self.manifest.name
-                )));
+                return Err(self.stopped_error());
             }
         }
     }
 
+    /// Waits for readiness of a run strictly newer than `min_exclusive_gen`.
+    ///
+    /// States published by an earlier (possibly restarted) run are ignored, so a caller never
+    /// observes a stale `Ready` or `Failed` left behind by a previous generation.
+    pub async fn wait_ready_after(&self, min_exclusive_gen: u64) -> SdkResult<()> {
+        let mut rx = self.ready_rx.clone();
+        loop {
+            let (generation, state) = {
+                let current = rx.borrow_and_update();
+                (current.0, current.1.clone())
+            };
+            if generation > min_exclusive_gen {
+                match state {
+                    ReadyState::Ready => return Ok(()),
+                    ReadyState::Failed(message) => return Err(SdkError::Protocol(message)),
+                    ReadyState::Stopped => return Err(self.stopped_error()),
+                    ReadyState::Pending => {}
+                }
+            }
+            if rx.changed().await.is_err() {
+                return Err(self.stopped_error());
+            }
+        }
+    }
+
+    /// Number of times this app's `run` has started (`0` before the first run).
+    pub fn run_generation(&self) -> u64 {
+        self.run_generation.load(Ordering::SeqCst)
+    }
+
+    fn stopped_error(&self) -> SdkError {
+        SdkError::Disconnected(format!(
+            "adapter '{}' is not running (stopped before becoming ready)",
+            self.manifest.name
+        ))
+    }
+
+    /// Publishes `state` for run `generation`, unless a newer run already took over.
+    fn publish_state(&self, generation: u64, state: ReadyState) {
+        if self.run_generation.load(Ordering::SeqCst) == generation {
+            let _ = self.ready_tx.send((generation, state));
+        }
+    }
+
+    /// Returns the typed shared state configured through [`AdapterAppBuilder::with_state`].
+    pub fn state(&self) -> &S {
+        &self.state
+    }
+
+    /// Returns a cloned [`Arc`] handle to the typed shared state.
+    pub fn state_arc(&self) -> Arc<S> {
+        Arc::clone(&self.state)
+    }
+
     fn find_handler<'a>(
-        handlers: &'a [RegisteredHandler],
+        handlers: &'a [RegisteredHandler<S>],
         event: &Event,
-    ) -> Option<&'a RegisteredHandler> {
+    ) -> Option<&'a RegisteredHandler<S>> {
         handlers
             .iter()
             .filter(|h| h.path_glob.matches(&event.path) && h.schema.matches(&event.schema))
@@ -813,7 +1021,7 @@ impl AdapterApp {
 }
 
 #[async_trait]
-impl Adapter for AdapterApp {
+impl<S: Send + Sync + 'static> Adapter for AdapterApp<S> {
     fn manifest(&self) -> &AdapterManifest {
         &self.manifest
     }
@@ -821,7 +1029,78 @@ impl Adapter for AdapterApp {
     async fn run(
         &self,
         ctx: AdapterContext,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<(), CoreError> {
+        self.run_guarded(ctx, shutdown).await
+    }
+}
+
+/// RAII cleanup for one `Adapter::run` generation.
+///
+/// Aborts every spawned task on drop — including when an `on_init` hook panics — and publishes a
+/// terminal readiness state so `wait_ready()` can never hang on a dead or panicked run.
+struct RunCleanupGuard<'a> {
+    sub_tasks: Vec<tokio::task::JoinHandle<()>>,
+    runner_tasks: Vec<tokio::task::JoinHandle<()>>,
+    handler_tasks: JoinSet<()>,
+    ready_tx: &'a watch::Sender<(u64, ReadyState)>,
+    run_generation: &'a AtomicU64,
+    my_gen: u64,
+    terminal_published: bool,
+}
+
+impl Drop for RunCleanupGuard<'_> {
+    fn drop(&mut self) {
+        for task in self.sub_tasks.drain(..) {
+            task.abort();
+        }
+        for task in self.runner_tasks.drain(..) {
+            task.abort();
+        }
+        self.handler_tasks.abort_all();
+        if !self.terminal_published && self.run_generation.load(Ordering::SeqCst) == self.my_gen {
+            let _ = self.ready_tx.send((
+                self.my_gen,
+                ReadyState::Failed("adapter task exited unexpectedly or panicked".to_string()),
+            ));
+        }
+    }
+}
+
+impl<S: Send + Sync + 'static> AdapterApp<S> {
+    async fn run_guarded(
+        &self,
+        ctx: AdapterContext,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<(), CoreError> {
+        let my_gen = self.run_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.publish_state(my_gen, ReadyState::Pending);
+
+        let mut cleanup = RunCleanupGuard {
+            sub_tasks: Vec::new(),
+            runner_tasks: Vec::new(),
+            handler_tasks: JoinSet::new(),
+            ready_tx: &self.ready_tx,
+            run_generation: &self.run_generation,
+            my_gen,
+            terminal_published: false,
+        };
+
+        let outcome = self.run_app(ctx, shutdown, my_gen, &mut cleanup).await;
+        cleanup.terminal_published = true;
+        match &outcome {
+            Ok(_) => self.publish_state(my_gen, ReadyState::Stopped),
+            Err(err) => self.publish_state(my_gen, ReadyState::Failed(err.to_string())),
+        }
+        outcome
+    }
+
+    async fn run_app(
+        &self,
+        ctx: AdapterContext,
         mut shutdown: watch::Receiver<bool>,
+        my_gen: u64,
+        cleanup: &mut RunCleanupGuard<'_>,
     ) -> Result<(), CoreError> {
         // 1. Register declared schemas via public AdapterContext API.
         for schema in &self.schemas_to_register {
@@ -829,7 +1108,7 @@ impl Adapter for AdapterApp {
         }
 
         // 2. Mount declaratively specified Things before signaling ready.
-        let runtime = AdapterRuntime::new(ctx.clone(), shutdown.clone());
+        let runtime = AdapterRuntime::new(ctx.clone(), shutdown.clone(), Arc::clone(&self.state));
         for decl in &self.things {
             runtime
                 .mount_thing(
@@ -851,13 +1130,12 @@ impl Adapter for AdapterApp {
         }
 
         let (req_tx, mut req_rx) = mpsc::channel::<Delivery>(256);
-        let mut sub_tasks = Vec::new();
         for (glob, schema) in distinct_filters {
             let filter = RouteFilter::new(GrantTarget::PathGlob(glob), schema).with_retained(false);
             let sub = ctx.subscribe(filter, self.request_delivery);
             let tx = req_tx.clone();
             let mut task_shutdown = shutdown.clone();
-            sub_tasks.push(tokio::spawn(async move {
+            cleanup.sub_tasks.push(tokio::spawn(async move {
                 loop {
                     tokio::select! {
                         changed = task_shutdown.changed() => {
@@ -883,32 +1161,48 @@ impl Adapter for AdapterApp {
         }
         drop(req_tx);
 
-        // 4. Spawn background runner hooks concurrently.
-        let mut runner_tasks = Vec::with_capacity(self.runners.len());
+        // 4. Run startup/discovery hooks sequentially, awaiting each one and racing it against
+        //    shutdown. Readiness is NOT signaled until every hook has completed successfully.
+        for init in &self.inits {
+            let rt = runtime.clone();
+            let hook = Arc::clone(init);
+            match await_init_hook(&mut shutdown, hook(rt)).await {
+                InitOutcome::Completed(Ok(())) => {}
+                InitOutcome::Completed(Err(err)) => return Err(CoreError::from(err)),
+                InitOutcome::Cancelled => return Ok(()),
+            }
+        }
+
+        // 5. Spawn background runner hooks concurrently.
         let adapter_name = self.manifest.name.clone();
         for runner in &self.runners {
             let rt = runtime.clone();
             let hook = Arc::clone(runner);
             let name = adapter_name.clone();
-            runner_tasks.push(tokio::spawn(async move {
+            cleanup.runner_tasks.push(tokio::spawn(async move {
                 if let Err(err) = hook(rt).await {
                     tracing::warn!(adapter = %name, error = %err, "adapter background task exited with error");
                 }
             }));
         }
 
-        // 5. Mark ready now that schemas, Things, and Request subscriptions are active.
-        let _ = self.ready_tx.send(true);
+        // 6. Mark ready now that schemas, Things, Request subscriptions and init hooks are done.
+        self.publish_state(my_gen, ReadyState::Ready);
 
-        // 6. Dispatch incoming Request events until shutdown.
+        // 7. Dispatch incoming Request events until shutdown.
         let mut seen_order: VecDeque<EventId> = VecDeque::new();
         let mut seen_ids: HashSet<EventId> = HashSet::new();
         const MAX_SEEN_REQUESTS: usize = 2048;
+        // H3: bound concurrent handlers so a Request flood cannot exhaust tasks or file handles.
+        let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
 
         loop {
             if *shutdown.borrow() {
                 break;
             }
+            // Reap finished handlers so the JoinSet never grows without bound.
+            while cleanup.handler_tasks.try_join_next().is_some() {}
+
             tokio::select! {
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
@@ -938,37 +1232,151 @@ impl Adapter for AdapterApp {
                         }
                     }
 
+                    // Wait for a free handler slot, but never block shutdown on a busy pool.
+                    let permit = tokio::select! {
+                        biased;
+                        changed = shutdown.changed() => {
+                            let _ = changed;
+                            if let Some(ack) = delivery.ack {
+                                ack.ack();
+                            }
+                            break;
+                        }
+                        permit = Arc::clone(&permits).acquire_owned() => permit,
+                    };
+                    let Ok(permit) = permit else {
+                        break;
+                    };
+
                     let handlers = Arc::clone(&self.handlers);
                     let rt = runtime.clone();
-                    tokio::spawn(async move {
-                        dispatch_single_request(&handlers, rt, delivery).await;
+                    let mut handler_shutdown = shutdown.clone();
+                    cleanup.handler_tasks.spawn(async move {
+                        let _permit = permit;
+                        run_request_handler(&handlers, rt, delivery, &mut handler_shutdown).await;
                     });
                 }
             }
-        }
-
-        let _ = self.ready_tx.send(false);
-        for task in sub_tasks {
-            task.abort();
-        }
-        for task in runner_tasks {
-            task.abort();
         }
 
         Ok(())
     }
 }
 
-async fn dispatch_single_request(
-    handlers: &[RegisteredHandler],
-    runtime: AdapterRuntime,
+/// Runs one Request handler, abandoning it on adapter shutdown or when its deadline expires.
+async fn run_request_handler<S>(
+    handlers: &[RegisteredHandler<S>],
+    runtime: AdapterRuntime<S>,
     delivery: Delivery,
-) {
+    shutdown: &mut watch::Receiver<bool>,
+) where
+    S: Send + Sync + 'static,
+{
+    let deadline_ms = match &delivery.event.kind {
+        EventKind::Request { deadline_ms, .. } => *deadline_ms,
+        _ => 0,
+    };
+
+    let dispatch = dispatch_single_request(handlers, runtime, delivery);
+    tokio::pin!(dispatch);
+    let deadline = async move {
+        if deadline_ms == 0 {
+            std::future::pending::<()>().await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(deadline_ms)).await;
+        }
+    };
+    tokio::pin!(deadline);
+
+    tokio::select! {
+        biased;
+        _ = dispatch.as_mut() => {}
+        _ = deadline.as_mut() => {
+            tracing::warn!(
+                deadline_ms,
+                "request handler exceeded its deadline; abandoning it"
+            );
+        }
+        changed = shutdown.changed() => {
+            if changed.is_err() || *shutdown.borrow() {
+                tracing::debug!("request handler abandoned: adapter is stopping");
+            }
+        }
+    }
+}
+
+/// Outcome of awaiting one `on_init` hook while racing it against adapter shutdown.
+enum InitOutcome {
+    Completed(SdkResult<()>),
+    Cancelled,
+}
+
+async fn await_init_hook<F>(shutdown: &mut watch::Receiver<bool>, hook: F) -> InitOutcome
+where
+    F: Future<Output = SdkResult<()>>,
+{
+    // L3: honour a stop signal raised before the hook is first polled.
+    if *shutdown.borrow() {
+        return InitOutcome::Cancelled;
+    }
+    let mut hook = std::pin::pin!(hook);
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return InitOutcome::Cancelled;
+                }
+            }
+            result = hook.as_mut() => return InitOutcome::Completed(result),
+        }
+    }
+}
+
+/// Adapts a handler registered on a stateless builder to a stateful runtime.
+fn handler_without_state<S: Send + Sync + 'static>(
+    handler: RegisteredHandler<()>,
+) -> RegisteredHandler<S> {
+    RegisteredHandler {
+        path_glob: handler.path_glob,
+        schema: handler.schema,
+        func: {
+            let func = handler.func;
+            Arc::new(move |req: RequestContext<S>| {
+                let func = Arc::clone(&func);
+                Box::pin(async move {
+                    let stateless = RequestContext {
+                        event: req.event,
+                        runtime: req.runtime.without_state(),
+                        thing: req.thing,
+                    };
+                    func(stateless).await
+                })
+            })
+        },
+    }
+}
+
+/// Adapts a runner or init hook registered on a stateless builder to a stateful runtime.
+fn hook_without_state<S: Send + Sync + 'static>(hook: RunHookFn<()>) -> RunHookFn<S> {
+    Arc::new(move |rt: AdapterRuntime<S>| {
+        let hook = Arc::clone(&hook);
+        Box::pin(async move { hook(rt.without_state()).await })
+    })
+}
+
+async fn dispatch_single_request<S>(
+    handlers: &[RegisteredHandler<S>],
+    runtime: AdapterRuntime<S>,
+    delivery: Delivery,
+) where
+    S: Send + Sync + 'static,
+{
     let event = delivery.event;
     let origin = runtime.ctx().manifest().principal_kind.origin();
     let thing = runtime.thing(event.path.as_str());
 
-    let result = match AdapterApp::find_handler(handlers, &event) {
+    let result = match AdapterApp::<S>::find_handler(handlers, &event) {
         Some(handler) => {
             let req_ctx = RequestContext {
                 event: event.clone(),

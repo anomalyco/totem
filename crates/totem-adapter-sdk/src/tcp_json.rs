@@ -10,7 +10,11 @@
 //! - Optional periodic keepalive ping and exponential-backoff auto-reconnect.
 
 use std::collections::HashMap;
+use std::fmt;
+use std::future::Future;
 use std::io::Cursor;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,9 +27,11 @@ use serde_json::{Map, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
 use tokio_rustls::client::TlsStream;
 
 use crate::error::{SdkError, SdkResult};
+use crate::http::EgressPolicy;
 
 /// Default maximum byte length of a single newline-delimited JSON frame (1 MiB).
 pub const DEFAULT_MAX_JSON_LINE_BYTES: usize = 1024 * 1024;
@@ -44,10 +50,15 @@ pub trait StreamConnector: Send + Sync + 'static {
 }
 
 /// Plain TCP [`StreamConnector`] with a configurable connect timeout.
+///
+/// Set [`TcpConnector::with_egress_policy`] to force every dial through a single
+/// pre-validated DNS resolution (zero DNS-rebinding TOCTOU).
 #[derive(Debug, Clone)]
 pub struct TcpConnector {
     pub addr: String,
     pub connect_timeout: Duration,
+    /// Optional egress policy validated *after* one resolution and *before* dialling.
+    pub egress: Option<EgressPolicy>,
 }
 
 impl TcpConnector {
@@ -55,11 +66,19 @@ impl TcpConnector {
         Self {
             addr: addr.into(),
             connect_timeout: Duration::from_secs(5),
+            egress: None,
         }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = timeout;
+        self
+    }
+
+    /// Validates `addr` against `policy` before every connect (dialling only the
+    /// already-validated addresses, so a second DNS answer can never swap the target).
+    pub fn with_egress_policy(mut self, policy: EgressPolicy) -> Self {
+        self.egress = Some(policy);
         self
     }
 }
@@ -69,17 +88,81 @@ impl StreamConnector for TcpConnector {
     type Stream = TcpStream;
 
     async fn connect(&self) -> SdkResult<Self::Stream> {
-        let stream = tokio::time::timeout(self.connect_timeout, TcpStream::connect(&self.addr))
-            .await
-            .map_err(|_| SdkError::Timeout(format!("TCP connect to '{}' timed out", self.addr)))?
-            .map_err(SdkError::Io)?;
-        let _ = stream.set_nodelay(true);
-        Ok(stream)
+        connect_tcp_validated(&self.addr, self.connect_timeout, self.egress.as_ref()).await
     }
 }
 
+/// Connects to `addr` honouring an optional [`EgressPolicy`].
+///
+/// With a policy the address is split into `(host, port)`, resolved **once**, every resolved
+/// [`IpAddr`] is validated, and the validated [`SocketAddr`] slice is dialled directly. That
+/// removes the classic resolve-then-connect DNS-rebinding time-of-check/time-of-use window.
+async fn connect_tcp_validated(
+    addr: &str,
+    timeout: Duration,
+    egress: Option<&EgressPolicy>,
+) -> SdkResult<TcpStream> {
+    let Some(policy) = egress else {
+        let stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
+            .await
+            .map_err(|_| SdkError::Timeout(format!("TCP connect to '{addr}' timed out")))?
+            .map_err(SdkError::Io)?;
+        let _ = stream.set_nodelay(true);
+        return Ok(stream);
+    };
+
+    let (host, port) = split_host_port(addr)?;
+    let resolved = tokio::time::timeout(timeout, tokio::net::lookup_host((host.as_str(), port)))
+        .await
+        .map_err(|_| SdkError::Timeout(format!("DNS lookup for '{host}' timed out")))?
+        .map_err(|e| SdkError::HttpTransport(format!("DNS lookup for '{host}' failed: {e}")))?;
+    let addrs: Vec<SocketAddr> = resolved.collect();
+    if addrs.is_empty() {
+        return Err(SdkError::HttpTransport(format!(
+            "DNS lookup for '{host}' returned no addresses"
+        )));
+    }
+    let ips: Vec<IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
+    policy.check_host_and_ips(&host, &ips)?;
+
+    let stream = tokio::time::timeout(timeout, TcpStream::connect(&addrs[..]))
+        .await
+        .map_err(|_| SdkError::Timeout(format!("TCP connect to '{addr}' timed out")))?
+        .map_err(SdkError::Io)?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
+/// Splits `host:port`, `[v6]:port` or `4-octet-ip:port` into a host string and port.
+fn split_host_port(addr: &str) -> SdkResult<(String, u16)> {
+    if let Some(rest) = addr.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']').ok_or_else(|| {
+            SdkError::InvalidUrl(format!("malformed bracketed IPv6 address '{addr}'"))
+        })?;
+        let port = tail.strip_prefix(':').ok_or_else(|| {
+            SdkError::InvalidUrl(format!("address '{addr}' is missing a port"))
+        })?;
+        let port = port
+            .parse::<u16>()
+            .map_err(|_| SdkError::InvalidUrl(format!("invalid port in '{addr}'")))?;
+        return Ok((host.to_string(), port));
+    }
+    let (host, port) = addr
+        .rsplit_once(':')
+        .ok_or_else(|| SdkError::InvalidUrl(format!("address '{addr}' is missing a port")))?;
+    let port = port
+        .parse::<u16>()
+        .map_err(|_| SdkError::InvalidUrl(format!("invalid port in '{addr}'")))?;
+    if host.is_empty() {
+        return Err(SdkError::InvalidUrl(format!(
+            "address '{addr}' is missing a host"
+        )));
+    }
+    Ok((host.to_string(), port))
+}
+
 /// Configuration for [`TlsConnector`] supporting custom CA PEMs and optional mTLS client certs.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TlsConnectorConfig {
     pub addr: String,
     pub server_name: String,
@@ -88,6 +171,27 @@ pub struct TlsConnectorConfig {
     pub use_webpki_roots: bool,
     pub client_cert_pem: Option<Vec<u8>>,
     pub client_key_pem: Option<Vec<u8>>,
+    /// Optional egress policy validated *after* one resolution and *before* dialling.
+    pub egress: Option<EgressPolicy>,
+}
+
+impl fmt::Debug for TlsConnectorConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Never print private keys or client certificates: configs end up in logs and traces.
+        f.debug_struct("TlsConnectorConfig")
+            .field("addr", &self.addr)
+            .field("server_name", &self.server_name)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("extra_ca_pems", &self.extra_ca_pems.len())
+            .field("use_webpki_roots", &self.use_webpki_roots)
+            .field("client_cert_pem_set", &self.client_cert_pem.is_some())
+            .field(
+                "client_key_pem",
+                &self.client_key_pem.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("egress", &self.egress)
+            .finish()
+    }
 }
 
 impl TlsConnectorConfig {
@@ -100,11 +204,18 @@ impl TlsConnectorConfig {
             use_webpki_roots: true,
             client_cert_pem: None,
             client_key_pem: None,
+            egress: None,
         }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = timeout;
+        self
+    }
+
+    /// Validates `addr` against `policy` before every connect.
+    pub fn with_egress_policy(mut self, policy: EgressPolicy) -> Self {
+        self.egress = Some(policy);
         self
     }
 
@@ -138,6 +249,7 @@ pub struct TlsConnector {
     server_name: ServerName<'static>,
     connect_timeout: Duration,
     connector: tokio_rustls::TlsConnector,
+    egress: Option<EgressPolicy>,
 }
 
 impl TlsConnector {
@@ -200,6 +312,7 @@ impl TlsConnector {
             server_name,
             connect_timeout: config.connect_timeout,
             connector: tokio_rustls::TlsConnector::from(Arc::new(tls_config)),
+            egress: config.egress,
         })
     }
 }
@@ -209,11 +322,8 @@ impl StreamConnector for TlsConnector {
     type Stream = TlsStream<TcpStream>;
 
     async fn connect(&self) -> SdkResult<Self::Stream> {
-        let tcp = tokio::time::timeout(self.connect_timeout, TcpStream::connect(&self.addr))
-            .await
-            .map_err(|_| SdkError::Timeout(format!("TCP connect to '{}' timed out", self.addr)))?
-            .map_err(SdkError::Io)?;
-        let _ = tcp.set_nodelay(true);
+        let tcp = connect_tcp_validated(&self.addr, self.connect_timeout, self.egress.as_ref())
+            .await?;
         let tls = tokio::time::timeout(
             self.connect_timeout,
             self.connector.connect(self.server_name.clone(), tcp),
@@ -261,8 +371,14 @@ impl StreamConnector for DuplexConnector {
     }
 }
 
+/// Future returned by a [`TcpJsonConfig::on_connect`] hook.
+type ConnectHookFuture = Pin<Box<dyn Future<Output = SdkResult<()>> + Send>>;
+
+/// Boxed per-connection hook invoked after every successful connect.
+type ConnectHook = dyn Fn(TcpJsonClient, u64) -> ConnectHookFuture + Send + Sync;
+
 /// Configuration for [`TcpJsonClient`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TcpJsonConfig {
     pub max_line_bytes: usize,
     /// Top-level or dot-separated JSON path used to correlate request/response frames
@@ -274,6 +390,23 @@ pub struct TcpJsonConfig {
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
     pub notification_buffer: usize,
+    on_connect: Option<Arc<ConnectHook>>,
+}
+
+impl fmt::Debug for TcpJsonConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TcpJsonConfig")
+            .field("max_line_bytes", &self.max_line_bytes)
+            .field("tag_field", &self.tag_field)
+            .field("request_timeout", &self.request_timeout)
+            .field("keepalive_interval", &self.keepalive_interval)
+            .field("keepalive_payload", &self.keepalive_payload)
+            .field("initial_backoff", &self.initial_backoff)
+            .field("max_backoff", &self.max_backoff)
+            .field("notification_buffer", &self.notification_buffer)
+            .field("on_connect", &self.on_connect.is_some())
+            .finish()
+    }
 }
 
 impl Default for TcpJsonConfig {
@@ -287,6 +420,7 @@ impl Default for TcpJsonConfig {
             initial_backoff: Duration::from_millis(50),
             max_backoff: Duration::from_secs(10),
             notification_buffer: 128,
+            on_connect: None,
         }
     }
 }
@@ -318,11 +452,61 @@ impl TcpJsonConfig {
         self.max_backoff = max;
         self
     }
+
+    /// Registers a per-connection hook invoked after every successful connect, including
+    /// reconnects, with the [`TcpJsonClient`] and the 1-based connection generation.
+    ///
+    /// The hook runs in its own task, so it may safely issue `client.request(...)` calls
+    /// (for example a login handshake or an initial state fetch) without deadlocking the
+    /// connection loop. Any previous generation's hook is aborted when the connection drops.
+    pub fn on_connect<F, Fut>(mut self, hook: F) -> Self
+    where
+        F: Fn(TcpJsonClient, u64) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = SdkResult<()>> + Send + 'static,
+    {
+        let hook = Arc::new(hook);
+        self.on_connect = Some(Arc::new(
+            move |client: TcpJsonClient, generation: u64| -> ConnectHookFuture {
+                let hook = Arc::clone(&hook);
+                Box::pin(async move { hook(client, generation).await })
+            },
+        ));
+        self
+    }
 }
 
 struct OutboundFrame {
     payload: Value,
     write_ack: Option<oneshot::Sender<SdkResult<()>>>,
+    /// Connection generation this frame was enqueued for (`None` = not yet generation-bound).
+    enqueued_generation: Option<u64>,
+}
+
+/// Signals the connection loop that every external [`TcpJsonClient`] handle is gone.
+///
+/// Lives behind an [`Arc`] shared by all clones of one external handle family, so the loop keeps
+/// running while *any* handle exists and stops as soon as the last one is dropped.
+struct ClientLiveness {
+    closed_tx: watch::Sender<bool>,
+}
+
+impl Drop for ClientLiveness {
+    fn drop(&mut self) {
+        let _ = self.closed_tx.send(true);
+    }
+}
+
+/// Removes a request tag from the pending map when a `request()` future is dropped, cancelled or
+/// timed out, so a stale tag can never swallow a later response frame.
+struct PendingGuard {
+    pending: Arc<Mutex<HashMap<String, oneshot::Sender<SdkResult<Value>>>>>,
+    tag: String,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.pending.lock().remove(&self.tag);
+    }
 }
 
 /// Async newline-delimited JSON client with request-tag correlation, keepalive, and auto-reconnect.
@@ -332,8 +516,14 @@ pub struct TcpJsonClient {
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<SdkResult<Value>>>>>,
     next_tag: Arc<AtomicU64>,
     connected_rx: watch::Receiver<bool>,
+    connect_gen_rx: watch::Receiver<u64>,
     tag_field: String,
     request_timeout: Duration,
+    /// `Some(generation)` for hook clients bound to exactly one connection generation.
+    bound_generation: Option<u64>,
+    /// Present on external handles only; dropping the last one stops the connection loop.
+    #[allow(dead_code)] // Held purely for its `Drop` side effect.
+    _liveness: Option<Arc<ClientLiveness>>,
 }
 
 impl TcpJsonClient {
@@ -347,25 +537,39 @@ impl TcpJsonClient {
         let (outbound_tx, outbound_rx) = mpsc::channel::<OutboundFrame>(128);
         let (notif_tx, notif_rx) = mpsc::channel::<Value>(config.notification_buffer.max(1));
         let (connected_tx, connected_rx) = watch::channel(false);
+        let (connect_gen_tx, connect_gen_rx) = watch::channel(0u64);
+        let (closed_tx, closed_rx) = watch::channel(false);
         let pending: Arc<Mutex<HashMap<String, oneshot::Sender<SdkResult<Value>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let next_tag = Arc::new(AtomicU64::new(1));
 
         let client = Self {
             outbound_tx,
             pending: Arc::clone(&pending),
-            next_tag: Arc::new(AtomicU64::new(1)),
+            next_tag: Arc::clone(&next_tag),
             connected_rx,
+            connect_gen_rx,
             tag_field: config.tag_field.clone(),
             request_timeout: config.request_timeout,
+            bound_generation: None,
+            _liveness: Some(Arc::new(ClientLiveness { closed_tx })),
         };
+
+        // The loop only ever holds a WEAK sender: a strong sender or a strong client handle
+        // inside the loop would keep the channel alive forever and leak the loop itself.
+        let outbound_weak = client.outbound_tx.downgrade();
 
         tokio::spawn(run_connection_loop(
             connector,
             config,
             outbound_rx,
+            outbound_weak,
             notif_tx,
             pending,
+            next_tag,
             connected_tx,
+            connect_gen_tx,
+            closed_rx,
             shutdown,
         ));
 
@@ -375,6 +579,16 @@ impl TcpJsonClient {
     /// Returns `true` if the underlying stream is currently connected.
     pub fn is_connected(&self) -> bool {
         *self.connected_rx.borrow()
+    }
+
+    /// Returns the number of successful connections so far (`0` before the first connect).
+    pub fn connect_generation(&self) -> u64 {
+        *self.connect_gen_rx.borrow()
+    }
+
+    /// Subscribes to connection-generation changes (`1`, `2`, ... on every successful connect).
+    pub fn subscribe_connect_generation(&self) -> watch::Receiver<u64> {
+        self.connect_gen_rx.clone()
     }
 
     /// Waits until the underlying stream establishes a connection (or closes).
@@ -392,6 +606,19 @@ impl TcpJsonClient {
         }
     }
 
+    /// Connection generation a frame enqueued right now belongs to.
+    fn enqueue_generation(&self) -> Option<u64> {
+        match self.bound_generation {
+            Some(generation) => Some(generation),
+            None => {
+                let current = *self.connect_gen_rx.borrow();
+                // Pre-first-connect sends carry no generation so they may still be flushed by the
+                // initial connection; anything after that is pinned to the live generation.
+                (current > 0).then_some(current)
+            }
+        }
+    }
+
     /// Sends a single newline-delimited JSON frame without waiting for a correlated reply.
     pub async fn send(&self, payload: Value) -> SdkResult<()> {
         let (ack_tx, ack_rx) = oneshot::channel();
@@ -399,6 +626,7 @@ impl TcpJsonClient {
             .send(OutboundFrame {
                 payload,
                 write_ack: Some(ack_tx),
+                enqueued_generation: self.enqueue_generation(),
             })
             .await
             .map_err(|_| SdkError::Disconnected("tcp-json client loop closed".to_string()))?;
@@ -409,6 +637,9 @@ impl TcpJsonClient {
 
     /// Sends a JSON request frame (injecting a unique correlation tag at `tag_field` if absent)
     /// and awaits the correlated response frame within `request_timeout`.
+    ///
+    /// The whole operation — queueing, the actual write and the response wait — shares one
+    /// timeout, so a stalled peer can never wedge a caller forever.
     pub async fn request(&self, mut payload: Value) -> SdkResult<Value> {
         let tag = match extract_tag(&payload, &self.tag_field) {
             Some(existing) => existing,
@@ -421,46 +652,71 @@ impl TcpJsonClient {
 
         let (resp_tx, resp_rx) = oneshot::channel();
         self.pending.lock().insert(tag.clone(), resp_tx);
+        // RAII: removes the tag whether we return, time out, or get cancelled mid-flight.
+        let _guard = PendingGuard {
+            pending: Arc::clone(&self.pending),
+            tag: tag.clone(),
+        };
 
-        if let Err(err) = self.send(payload).await {
-            self.pending.lock().remove(&tag);
-            return Err(err);
-        }
-
-        match tokio::time::timeout(self.request_timeout, resp_rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(SdkError::Disconnected(
-                "tcp-json request waiter closed".to_string(),
-            )),
-            Err(_) => {
-                self.pending.lock().remove(&tag);
-                Err(SdkError::Timeout(format!(
-                    "tcp-json request with tag '{tag}' timed out"
-                )))
+        let exchange = async {
+            self.send(payload).await?;
+            match resp_rx.await {
+                Ok(result) => result,
+                Err(_) => Err(SdkError::Disconnected(
+                    "tcp-json request waiter closed".to_string(),
+                )),
             }
+        };
+
+        match tokio::time::timeout(self.request_timeout, exchange).await {
+            Ok(result) => result,
+            Err(_) => Err(SdkError::Timeout(format!(
+                "tcp-json request with tag '{tag}' timed out"
+            ))),
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_connection_loop<C: StreamConnector>(
     connector: C,
     config: TcpJsonConfig,
     mut outbound_rx: mpsc::Receiver<OutboundFrame>,
+    outbound_weak: mpsc::WeakSender<OutboundFrame>,
     notif_tx: mpsc::Sender<Value>,
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<SdkResult<Value>>>>>,
+    next_tag: Arc<AtomicU64>,
     connected_tx: watch::Sender<bool>,
+    connect_gen_tx: watch::Sender<u64>,
+    mut handles_closed_rx: watch::Receiver<bool>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let tag_field = config.tag_field.clone();
+    let request_timeout = config.request_timeout;
     let mut backoff = config.initial_backoff;
+    let mut connect_generation: u64 = 0;
+    let mut on_connect_task: Option<JoinHandle<()>> = None;
 
     loop {
-        if *shutdown.borrow() {
+        // Every exit condition is re-checked here so a dropped handle can never leave the loop
+        // spinning on a channel that only it still holds.
+        if *shutdown.borrow()
+            || *handles_closed_rx.borrow()
+            || outbound_weak.upgrade().is_none()
+        {
             break;
         }
 
         let stream = tokio::select! {
+            biased;
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+                continue;
+            }
+            changed = handles_closed_rx.changed() => {
+                if changed.is_err() || *handles_closed_rx.borrow() {
                     break;
                 }
                 continue;
@@ -469,13 +725,54 @@ async fn run_connection_loop<C: StreamConnector>(
                 match res {
                     Ok(s) => {
                         backoff = config.initial_backoff;
+                        // Publish connectivity first, then the generation, so a hook observer
+                        // woken by the generation always sees `is_connected() == true`.
                         let _ = connected_tx.send(true);
+                        connect_generation = connect_generation.saturating_add(1);
+                        let _ = connect_gen_tx.send(connect_generation);
+                        if let Some(previous) = on_connect_task.take() {
+                            previous.abort();
+                        }
+                        let hook_and_sender =
+                            (config.on_connect.as_ref(), outbound_weak.upgrade());
+                        if let (Some(hook), Some(outbound_tx)) = hook_and_sender {
+                            let hook = Arc::clone(hook);
+                            let generation = connect_generation;
+                            // Hook clients are generation-bound and carry no liveness handle,
+                            // so they never keep the connection loop alive by themselves.
+                            let hook_client = TcpJsonClient {
+                                outbound_tx,
+                                pending: Arc::clone(&pending),
+                                next_tag: Arc::clone(&next_tag),
+                                connected_rx: connected_tx.subscribe(),
+                                connect_gen_rx: connect_gen_tx.subscribe(),
+                                tag_field: tag_field.clone(),
+                                request_timeout,
+                                bound_generation: Some(generation),
+                                _liveness: None,
+                            };
+                            on_connect_task = Some(tokio::spawn(async move {
+                                if let Err(err) = hook(hook_client, generation).await {
+                                    tracing::warn!(
+                                        generation,
+                                        error = %err,
+                                        "tcp-json on_connect hook failed"
+                                    );
+                                }
+                            }));
+                        }
                         s
                     }
                     Err(err) => {
                         let _ = connected_tx.send(false);
                         tracing::warn!(error = %err, "tcp-json connect failed; backing off");
-                        if wait_delay_or_shutdown(&mut shutdown, backoff).await {
+                        if wait_delay_or_closed(
+                            &mut shutdown,
+                            &mut handles_closed_rx,
+                            backoff,
+                        )
+                        .await
+                        {
                             break;
                         }
                         backoff = backoff.saturating_mul(2).min(config.max_backoff);
@@ -489,23 +786,37 @@ async fn run_connection_loop<C: StreamConnector>(
         let mut reader = BufReader::new(read_half);
         let mut line_buf = Vec::new();
 
-        let mut keepalive_timer = config.keepalive_interval.map(|dur| {
-            let mut iv = tokio::time::interval(dur);
-            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            iv
-        });
+        // M6: a zero interval would panic inside `tokio::time::interval`, so treat it as off.
+        let mut keepalive_timer = config
+            .keepalive_interval
+            .filter(|dur| !dur.is_zero())
+            .map(|dur| {
+                let mut iv = tokio::time::interval(dur);
+                iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                iv
+            });
         if let Some(ref mut iv) = keepalive_timer {
             // Skip immediate tick at t=0.
             iv.tick().await;
         }
 
+        // `true` when the loop must stop for good (handle dropped / shutdown), `false` merely
+        // means "this connection ended, reconnect after the backoff".
+        let mut terminate = false;
+
         loop {
             tokio::select! {
+                biased;
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
-                        let _ = connected_tx.send(false);
-                        fail_all_pending(&pending, "adapter shutting down");
-                        return;
+                        terminate = true;
+                        break;
+                    }
+                }
+                changed = handles_closed_rx.changed() => {
+                    if changed.is_err() || *handles_closed_rx.borrow() {
+                        terminate = true;
+                        break;
                     }
                 }
                 read_res = read_capped_line(&mut reader, &mut line_buf, config.max_line_bytes) => {
@@ -524,7 +835,17 @@ async fn run_connection_loop<C: StreamConnector>(
                                         })
                                         .is_some();
                                     if !handled {
-                                        let _ = notif_tx.send(val).await;
+                                        // C3: never block the read loop on a slow notification
+                                        // consumer; drop the frame instead of deadlocking.
+                                        match notif_tx.try_send(val) {
+                                            Ok(()) => {}
+                                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                                tracing::warn!(
+                                                    "tcp-json notification buffer full; dropping frame"
+                                                );
+                                            }
+                                            Err(mpsc::error::TrySendError::Closed(_)) => {}
+                                        }
                                     }
                                 }
                                 Err(err) => {
@@ -544,29 +865,63 @@ async fn run_connection_loop<C: StreamConnector>(
                 }
                 maybe_out = outbound_rx.recv() => {
                     let Some(frame) = maybe_out else {
-                        let _ = connected_tx.send(false);
-                        fail_all_pending(&pending, "client handle dropped");
-                        return;
+                        terminate = true;
+                        break;
                     };
-                    let res = write_json_line(&mut write_half, &frame.payload, config.max_line_bytes).await;
-                    let failed = res.is_err();
-                    if let Some(ack) = frame.write_ack {
-                        let _ = ack.send(res);
+                    let OutboundFrame {
+                        payload,
+                        write_ack,
+                        enqueued_generation,
+                    } = frame;
+
+                    // H2: a frame enqueued for an older connection must never be replayed onto
+                    // the current one (it may reference state the peer has already forgotten).
+                    if let Some(enqueued_for) = enqueued_generation {
+                        if enqueued_for != connect_generation {
+                            if let Some(ack) = write_ack {
+                                let _ = ack.send(Err(SdkError::Disconnected(
+                                    "stale tcp-json frame from prior connection generation"
+                                        .to_string(),
+                                )));
+                            }
+                            continue;
+                        }
+                    }
+
+                    let outcome = write_frame_watched(
+                        &mut write_half,
+                        &payload,
+                        config.max_line_bytes,
+                        config.request_timeout,
+                        &mut shutdown,
+                        &mut handles_closed_rx,
+                    )
+                    .await;
+                    let (result, stop) = outcome.into_result();
+                    let failed = result.is_err();
+                    if let Some(ack) = write_ack {
+                        let _ = ack.send(result);
                     }
                     if failed {
+                        terminate = stop;
                         break;
                     }
                 }
-                _ = async {
-                    if let Some(ref mut iv) = keepalive_timer {
-                        iv.tick().await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {
+                _ = keepalive_tick(&mut keepalive_timer) => {
                     if let Some(ref ping) = config.keepalive_payload {
-                        if let Err(err) = write_json_line(&mut write_half, ping, config.max_line_bytes).await {
+                        let outcome = write_frame_watched(
+                            &mut write_half,
+                            ping,
+                            config.max_line_bytes,
+                            config.request_timeout,
+                            &mut shutdown,
+                            &mut handles_closed_rx,
+                        )
+                        .await;
+                        let (result, stop) = outcome.into_result();
+                        if let Err(err) = result {
                             tracing::warn!(error = %err, "tcp-json keepalive write failed; reconnecting");
+                            terminate = stop;
                             break;
                         }
                     }
@@ -574,16 +929,117 @@ async fn run_connection_loop<C: StreamConnector>(
             }
         }
 
+        if let Some(task) = on_connect_task.take() {
+            task.abort();
+        }
         let _ = connected_tx.send(false);
+        // H2: anything still queued belongs to the connection that just died; fail it now rather
+        // than replaying it onto the next connection.
+        drain_outbound(&mut outbound_rx, "tcp-json connection dropped");
         fail_all_pending(&pending, "tcp-json connection dropped");
-        if wait_delay_or_shutdown(&mut shutdown, backoff).await {
+        if terminate {
+            break;
+        }
+        if wait_delay_or_closed(&mut shutdown, &mut handles_closed_rx, backoff).await {
             break;
         }
         backoff = backoff.saturating_mul(2).min(config.max_backoff);
     }
 
+    if let Some(task) = on_connect_task.take() {
+        task.abort();
+    }
     let _ = connected_tx.send(false);
+    drain_outbound(&mut outbound_rx, "tcp-json client stopped");
     fail_all_pending(&pending, "tcp-json client stopped");
+}
+
+/// Result of writing one frame while watching shutdown and external-handle liveness.
+enum WriteWatchOutcome {
+    Wrote(SdkResult<()>),
+    TimedOut,
+    Shutdown,
+    Closed,
+}
+
+impl WriteWatchOutcome {
+    /// Maps the outcome to the acknowledgement result and whether the loop must stop for good.
+    fn into_result(self) -> (SdkResult<()>, bool) {
+        match self {
+            Self::Wrote(result) => (result, false),
+            Self::TimedOut => (
+                Err(SdkError::Timeout(
+                    "tcp-json write timed out; reconnecting".to_string(),
+                )),
+                false,
+            ),
+            Self::Shutdown => (
+                Err(SdkError::Disconnected(
+                    "tcp-json adapter is shutting down".to_string(),
+                )),
+                true,
+            ),
+            Self::Closed => (
+                Err(SdkError::Disconnected(
+                    "tcp-json client handle dropped".to_string(),
+                )),
+                true,
+            ),
+        }
+    }
+}
+
+/// Writes one JSON line while racing adapter shutdown, external-handle liveness and a hard
+/// timeout, so a stalled peer can never wedge the connection loop (or its callers) forever.
+async fn write_frame_watched<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    value: &Value,
+    max_bytes: usize,
+    timeout: Duration,
+    shutdown: &mut watch::Receiver<bool>,
+    handles_closed_rx: &mut watch::Receiver<bool>,
+) -> WriteWatchOutcome {
+    let write = write_json_line(writer, value, max_bytes);
+    tokio::pin!(write);
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return WriteWatchOutcome::Shutdown;
+                }
+            }
+            changed = handles_closed_rx.changed() => {
+                if changed.is_err() || *handles_closed_rx.borrow() {
+                    return WriteWatchOutcome::Closed;
+                }
+            }
+            _ = &mut deadline => return WriteWatchOutcome::TimedOut,
+            result = &mut write => return WriteWatchOutcome::Wrote(result),
+        }
+    }
+}
+
+/// Waits for the next keepalive tick, or forever when keepalive is disabled.
+async fn keepalive_tick(timer: &mut Option<tokio::time::Interval>) {
+    match timer {
+        Some(interval) => {
+            interval.tick().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Fails every still-queued outbound frame so callers never wait on a dead connection.
+fn drain_outbound(rx: &mut mpsc::Receiver<OutboundFrame>, reason: &str) {
+    while let Ok(frame) = rx.try_recv() {
+        if let Some(ack) = frame.write_ack {
+            let _ = ack.send(Err(SdkError::Disconnected(reason.to_string())));
+        }
+    }
 }
 
 fn fail_all_pending(
@@ -596,22 +1052,39 @@ fn fail_all_pending(
     }
 }
 
-async fn wait_delay_or_shutdown(shutdown: &mut watch::Receiver<bool>, delay: Duration) -> bool {
+async fn wait_delay_or_closed(
+    shutdown: &mut watch::Receiver<bool>,
+    handles_closed_rx: &mut watch::Receiver<bool>,
+    delay: Duration,
+) -> bool {
     tokio::select! {
         changed = shutdown.changed() => changed.is_err() || *shutdown.borrow(),
-        _ = tokio::time::sleep(delay) => *shutdown.borrow(),
+        changed = handles_closed_rx.changed() => {
+            changed.is_err() || *handles_closed_rx.borrow()
+        }
+        _ = tokio::time::sleep(delay) => *shutdown.borrow() || *handles_closed_rx.borrow(),
     }
 }
 
 /// Reads a single `\n`-terminated UTF-8 line while enforcing `max_bytes` strictly before buffering.
+///
+/// Cancel-safe across [`tokio::select!`] iterations: `buf` is never cleared on entry (only on
+/// exit paths), and every byte is either committed to `buf` or left in the reader, so a partially
+/// read line spanning many `fill_buf` cycles survives a cancelled poll intact.
 pub async fn read_capped_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     max_bytes: usize,
 ) -> SdkResult<Option<String>> {
-    buf.clear();
     loop {
-        let available = reader.fill_buf().await.map_err(SdkError::Io)?;
+        let available = match reader.fill_buf().await {
+            Ok(available) => available,
+            Err(err) => {
+                // Clear on error so a retry can never splice stale bytes into a later frame.
+                buf.clear();
+                return Err(SdkError::Io(err));
+            }
+        };
         if available.is_empty() {
             if buf.is_empty() {
                 return Ok(None);

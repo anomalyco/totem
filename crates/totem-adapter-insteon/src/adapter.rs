@@ -28,6 +28,10 @@ use crate::protocol::{
     CMD_THERMOSTAT_HUMIDITY_CHANGE, CMD_THERMOSTAT_MODE_CHANGE, CMD_THERMOSTAT_STATUS,
     CMD_THERMOSTAT_TEMP_CHANGE,
 };
+use crate::serial_port::{SerialPortConfig, SerialPortTransport};
+
+/// Hardware specification reported by an Adapter built without a concrete device path.
+const DEFAULT_HARDWARE_SPEC: &str = "serial:insteon-2413s";
 
 /// Configuration for building an [`InsteonAdapter`].
 #[derive(Debug, Clone)]
@@ -43,7 +47,7 @@ impl Default for InsteonConfig {
         Self {
             name: "insteon-plm".to_string(),
             owned_prefix: "/insteon".to_string(),
-            hardware_spec: "serial:insteon-2413s".to_string(),
+            hardware_spec: DEFAULT_HARDWARE_SPEC.to_string(),
             session: PlmSessionConfig::default(),
         }
     }
@@ -91,15 +95,96 @@ pub struct InsteonAdapter {
     discovery_rx: watch::Receiver<Option<Result<DiscoverySummary, String>>>,
 }
 
+/// [`ByteTransport`] wrapper that lets [`InsteonAdapter`] hold either an in-memory test channel
+/// or a real serial port behind one `dyn` slot, so both constructors share a single runtime path.
+struct BoxedTransport(Box<dyn ByteTransport>);
+
+impl BoxedTransport {
+    fn new<T: ByteTransport>(transport: T) -> Self {
+        Self(Box::new(transport))
+    }
+}
+
+#[async_trait::async_trait]
+impl ByteTransport for BoxedTransport {
+    async fn read(&self, buf: &mut [u8]) -> SdkResult<usize> {
+        self.0.read(buf).await
+    }
+
+    async fn write_all(&self, data: &[u8]) -> SdkResult<()> {
+        self.0.write_all(data).await
+    }
+
+    async fn flush(&self) -> SdkResult<()> {
+        self.0.flush().await
+    }
+}
+
+/// Opens a fresh transport every time the Supervisor starts the adapter.
+type TransportOpener = Arc<dyn Fn() -> SdkResult<BoxedTransport> + Send + Sync>;
+
 impl InsteonAdapter {
     /// Builds a validated [`InsteonAdapter`] over any [`ByteTransport`].
     pub fn build<T: ByteTransport>(transport: T, config: InsteonConfig) -> SdkResult<Self> {
+        Self::build_app(config, Some(BoxedTransport::new(transport)), None)
+    }
+
+    /// Opens a real OS serial port carrying a SmartLabs Insteon 2413S Serial PLM (19200 8N1)
+    /// and builds an [`InsteonAdapter`] over it.
+    ///
+    /// The device node is **not** opened here. The path is validated, the manifest's hardware
+    /// capability is bound to it, and the manifest is validated; the OS device itself is opened
+    /// lazily by the startup hook once the Supervisor starts the adapter (and again on every
+    /// restart), so a bad manifest or a busy host fails at mount time with a clear error rather
+    /// than during configuration.
+    ///
+    /// When `config.hardware_spec` is still the placeholder default it is replaced with
+    /// `serial:<path>`; an explicit spec that names a different path is rejected so the
+    /// manifest can never advertise hardware other than the port actually opened.
+    pub fn open_serial(path: impl AsRef<str>, mut config: InsteonConfig) -> SdkResult<Self> {
+        // 1. Validate the device path and bind it to the manifest's hardware capability.
+        let port_cfg = SerialPortConfig::new(path.as_ref());
+        port_cfg.validate()?;
+
+        let expected_spec = format!("serial:{}", port_cfg.path);
+        if config.hardware_spec == DEFAULT_HARDWARE_SPEC {
+            config.hardware_spec = expected_spec;
+        } else if config.hardware_spec != expected_spec {
+            return Err(SdkError::Protocol(format!(
+                "InsteonConfig.hardware_spec '{}' does not match serial path '{}'",
+                config.hardware_spec, port_cfg.path
+            )));
+        }
+
+        // 2. The OS device is opened by the `on_init` hook, i.e. only after `manifest.validate()`
+        //    has succeeded and the Supervisor actually starts the adapter.
+        let opener: TransportOpener = Arc::new(move || {
+            Ok(BoxedTransport::new(SerialPortTransport::open_config(
+                &port_cfg,
+            )?))
+        });
+        Self::build_app(config, None, Some(opener))
+    }
+
+    /// Shared builder: `initial_transport` is used verbatim (mock/test channels) while `opener`
+    /// supplies a fresh transport from an `on_init` hook (real serial ports).
+    fn build_app(
+        config: InsteonConfig,
+        initial_transport: Option<BoxedTransport>,
+        opener: Option<TransportOpener>,
+    ) -> SdkResult<Self> {
+        let InsteonConfig {
+            name,
+            owned_prefix,
+            hardware_spec,
+            session,
+        } = config;
         let state = Arc::new(AdapterState::default());
         let (discovery_tx, discovery_rx) =
             watch::channel::<Option<Result<DiscoverySummary, String>>>(None);
-        let transport_slot = Arc::new(Mutex::new(Some(transport)));
+        let transport_slot = Arc::new(Mutex::new(initial_transport));
 
-        let prefix = config.owned_prefix.trim_end_matches('/').to_string();
+        let prefix = owned_prefix.trim_end_matches('/').to_string();
         let all_glob = format!("{prefix}/**");
         let dimmer_glob = format!("{prefix}/dimmer/**");
         let thermostat_glob = format!("{prefix}/thermostat/**");
@@ -109,10 +194,11 @@ impl InsteonAdapter {
         let thermo_state = Arc::clone(&state);
         let run_state = Arc::clone(&state);
         let run_prefix = prefix.clone();
-        let run_session_cfg = config.session.clone();
+        let run_session_cfg = session;
+        let init_slot = Arc::clone(&transport_slot);
 
-        let app = AdapterApp::builder(config.name, config.owned_prefix)?
-            .hardware(config.hardware_spec)
+        let app = AdapterApp::builder(name, owned_prefix)?
+            .hardware(hardware_spec)
             .emit_typed_schema::<TemperatureReading>()
             .emit_typed_schema::<HumidityReading>()
             .on_request_typed::<SwitchState, _, _>(all_glob, move |req, desired| {
@@ -127,6 +213,17 @@ impl InsteonAdapter {
                 let state = Arc::clone(&thermo_state);
                 async move { handle_thermostat_request(state, req, desired).await }
             })?
+            .on_init(move |_rt| {
+                let transport_slot = Arc::clone(&init_slot);
+                let opener = opener.clone();
+                async move {
+                    if let Some(opener) = opener {
+                        let transport = opener()?;
+                        *transport_slot.lock() = Some(transport);
+                    }
+                    Ok::<(), SdkError>(())
+                }
+            })
             .on_run(move |rt| {
                 let transport_slot = Arc::clone(&transport_slot);
                 let state = Arc::clone(&run_state);

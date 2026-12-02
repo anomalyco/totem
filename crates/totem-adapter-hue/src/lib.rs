@@ -15,8 +15,11 @@
 //! - Bidirectional outbound control handling `switch@1`, `brightness@1`, and `color_temp@1`
 //!   Requests via `PUT /clip/v2/resource/light/<id>` (and `grouped_light/<id>` for rooms),
 //!   emitting causally linked Facts and correlated Responses.
+//! - Link-button pairing (`POST /api`) that polls the local bridge under a hard deadline,
+//!   honours shutdown, and returns [`HueCredentials`] whose `Debug` output redacts both keys.
 
 pub mod clip;
+pub mod pairing;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -39,6 +42,12 @@ use crate::clip::{
     short_id_suffix, slugify_segment, ClipColorTemperature, ClipDevice, ClipDimming,
     ClipEventContainer, ClipLight, ClipLightUpdate, ClipMirekSchema, ClipOn, ClipResourceRef,
     ClipResponse, ClipRoom,
+};
+
+pub use crate::pairing::{
+    pair_hue_bridge, pair_hue_bridge_with_shutdown, HueCredentials, HuePairingConfig,
+    DEFAULT_PAIRING_DEVICETYPE, DEFAULT_PAIRING_POLL_INTERVAL, DEFAULT_PAIRING_TIMEOUT,
+    HUE_ERR_LINK_BUTTON_NOT_PRESSED, MIN_PAIRING_POLL_INTERVAL,
 };
 
 /// Default HTTP header name used by Philips Hue CLIP v2 bridges for application authentication.
@@ -90,7 +99,7 @@ impl fmt::Debug for HueAdapterConfig {
         f.debug_struct("HueAdapterConfig")
             .field("adapter_name", &self.adapter_name)
             .field("owned_prefix", &self.owned_prefix)
-            .field("base_url", &self.base_url)
+            .field("base_url", &crate::pairing::sanitized_url(&self.base_url))
             .field("application_key", &"[REDACTED]")
             .field("secret_mode", &self.secret_mode)
             .field("allowed_cidrs", &self.allowed_cidrs)
@@ -184,7 +193,7 @@ impl HueAdapter {
                     "pinned CA PEM is missing a CERTIFICATE block".to_string(),
                 ));
             }
-            http_cfg = http_cfg.pin_local_ca_pem(pem.clone());
+            http_cfg = http_cfg.pin_local_ca_pem(pem.clone())?;
         }
         let http = HttpClient::new(http_cfg)?;
 

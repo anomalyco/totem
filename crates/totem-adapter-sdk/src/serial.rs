@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bytes::BytesMut;
+use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
 use tokio::time::Instant;
@@ -22,6 +22,18 @@ use crate::error::{SdkError, SdkResult};
 
 /// Default maximum inbound reassembly buffer size (64 KiB).
 pub const DEFAULT_MAX_SERIAL_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Maximum number of half-duplex exchanges queued behind the active one.
+pub const MAX_PENDING_EXCHANGES: usize = 64;
+
+/// `Instant::now() + d`, saturating instead of panicking on overflow.
+fn deadline_after(d: Duration) -> Instant {
+    Instant::now().checked_add(d).unwrap_or_else(|| {
+        Instant::now()
+            .checked_add(Duration::from_secs(86_400 * 365))
+            .unwrap_or_else(Instant::now)
+    })
+}
 
 /// Pluggable async byte transport (real serial port stream, USB/UART bridge, or test channel).
 #[async_trait]
@@ -186,7 +198,22 @@ impl SerialFrameConfig {
     }
 }
 
-type FramePredicate<F> = Box<dyn Fn(&F) -> bool + Send + Sync>;
+/// Classification of an inbound frame while a command/reply exchange is active.
+///
+/// Lets hardware protocols that answer a command with either a positive acknowledgement or a
+/// negative acknowledgement (NAK) retry the command without leaking protocol replies into the
+/// unsolicited inbound stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplyAction {
+    /// Resolve the pending exchange with this frame.
+    Accept,
+    /// Consume this frame and retry the command (up to the configured retry budget).
+    Retry,
+    /// Treat this frame as unsolicited and forward it to the inbound stream.
+    Ignore,
+}
+
+type ReplyClassifier<F> = Box<dyn Fn(&F) -> ReplyAction + Send + Sync>;
 
 enum SerialCommand<F> {
     Send {
@@ -195,14 +222,14 @@ enum SerialCommand<F> {
     },
     Exchange {
         frame: F,
-        is_reply: FramePredicate<F>,
+        classify: ReplyClassifier<F>,
         reply: oneshot::Sender<SdkResult<F>>,
     },
 }
 
 struct ActiveExchange<F> {
     encoded_bytes: Vec<u8>,
-    is_reply: FramePredicate<F>,
+    classify: ReplyClassifier<F>,
     reply: oneshot::Sender<SdkResult<F>>,
     retries_remaining: usize,
     deadline: Instant,
@@ -259,11 +286,31 @@ impl<F: Send + Sync + 'static> SerialFrameClient<F> {
     where
         P: Fn(&F) -> bool + Send + Sync + 'static,
     {
+        self.exchange_with(frame, move |candidate| {
+            if is_reply(candidate) {
+                ReplyAction::Accept
+            } else {
+                ReplyAction::Ignore
+            }
+        })
+        .await
+    }
+
+    /// Encodes and writes `frame`, then classifies every inbound frame with `classify` until the
+    /// exchange resolves, the timeout budget is exhausted, or retries run out.
+    ///
+    /// A [`ReplyAction::Retry`] reply consumes the frame (it is never forwarded to the inbound
+    /// stream) and resends the command, immediately when `retry_delay` is zero. Exhausting the
+    /// retry budget resolves the exchange with [`SdkError::Protocol`].
+    pub async fn exchange_with<P>(&self, frame: F, classify: P) -> SdkResult<F>
+    where
+        P: Fn(&F) -> ReplyAction + Send + Sync + 'static,
+    {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
             .send(SerialCommand::Exchange {
                 frame,
-                is_reply: Box::new(is_reply),
+                classify: Box::new(classify),
                 reply: reply_tx,
             })
             .await
@@ -297,17 +344,22 @@ async fn run_serial_loop<T, C, F>(
             break;
         }
 
-        // Start next queued exchange if idle.
-        if active.is_none() {
-            if let Some(mut next_ex) = pending_exchanges.pop_front() {
-                if let Err(err) = write_and_flush(&transport, &next_ex.encoded_bytes).await {
-                    let _ = next_ex.reply.send(Err(err));
-                } else {
-                    next_ex.deadline = Instant::now() + config.command_timeout;
-                    next_ex.waiting_retry_delay = false;
-                    active = Some(next_ex);
-                }
+        // Start next queued exchange if idle. Skipping closed waiters and continuing after a
+        // failed write keeps one dead exchange from starving every queued exchange behind it.
+        while active.is_none() {
+            let Some(mut next_ex) = pending_exchanges.pop_front() else {
+                break;
+            };
+            if next_ex.reply.is_closed() {
+                continue;
             }
+            if let Err(err) = write_and_flush(&transport, &next_ex.encoded_bytes).await {
+                let _ = next_ex.reply.send(Err(err));
+                continue;
+            }
+            next_ex.deadline = deadline_after(config.command_timeout);
+            next_ex.waiting_retry_delay = false;
+            active = Some(next_ex);
         }
 
         let next_timer = active.as_ref().map(|ex| ex.deadline);
@@ -325,34 +377,94 @@ async fn run_serial_loop<T, C, F>(
                         break;
                     }
                     Ok(n) => {
-                        if rx_buf.len().saturating_add(n) > config.max_buffer_bytes {
+                        let total = rx_buf.len().saturating_add(n);
+                        if total > config.max_buffer_bytes {
                             tracing::warn!(
                                 limit = config.max_buffer_bytes,
-                                "serial rx buffer exceeded cap; clearing resync buffer"
+                                "serial rx buffer exceeded cap; dropping oldest bytes only"
                             );
-                            rx_buf.clear();
-                            continue;
+                            let drop_existing = total - config.max_buffer_bytes;
+                            if drop_existing >= rx_buf.len() {
+                                // The incoming chunk alone overflows the cap: keep its newest bytes.
+                                rx_buf.clear();
+                                let keep_newest = config.max_buffer_bytes.min(n);
+                                rx_buf.extend_from_slice(&read_scratch[n - keep_newest..n]);
+                            } else {
+                                rx_buf.advance(drop_existing);
+                                rx_buf.extend_from_slice(&read_scratch[..n]);
+                            }
+                        } else {
+                            rx_buf.extend_from_slice(&read_scratch[..n]);
                         }
-                        rx_buf.extend_from_slice(&read_scratch[..n]);
                         loop {
+                            let len_before = rx_buf.len();
                             match codec.decode(&mut rx_buf) {
                                 Ok(Some(frame)) => {
-                                    let matched = active
-                                        .as_ref()
-                                        .is_some_and(|ex| !ex.waiting_retry_delay && (ex.is_reply)(&frame));
-                                    if matched {
-                                        if let Some(ex) = active.take() {
-                                            let _ = ex.reply.send(Ok(frame));
+                                    // H10: while a retry is armed, stray/late NAKs must not eat
+                                    // retry budget — they are treated as unsolicited traffic.
+                                    let action = match active.as_ref() {
+                                        Some(ex) if ex.waiting_retry_delay => ReplyAction::Ignore,
+                                        Some(ex) => (ex.classify)(&frame),
+                                        None => ReplyAction::Ignore,
+                                    };
+                                    match action {
+                                        ReplyAction::Accept => {
+                                            if let Some(ex) = active.take() {
+                                                let _ = ex.reply.send(Ok(frame));
+                                            } else {
+                                                forward_inbound(&inbound_tx, frame);
+                                            }
                                         }
-                                    } else {
-                                        let _ = inbound_tx.send(frame).await;
+                                        ReplyAction::Retry => {
+                                            // Consume the NAK: never forward it to the inbound stream.
+                                            let Some(mut ex) = active.take() else {
+                                                continue;
+                                            };
+                                            if ex.retries_remaining == 0 {
+                                                let _ = ex.reply.send(Err(SdkError::Protocol(
+                                                    "serial frame exchange rejected (NAK) after retries"
+                                                        .to_string(),
+                                                )));
+                                                continue;
+                                            }
+                                            ex.retries_remaining -= 1;
+                                            if let Some(next) =
+                                                schedule_retry(&transport, &config, ex).await
+                                            {
+                                                active = Some(next);
+                                            }
+                                        }
+                                        ReplyAction::Ignore => {
+                                            forward_inbound(&inbound_tx, frame);
+                                        }
+                                    }
+
+                                    // M8: a codec that yields a frame without consuming input
+                                    // would spin forever; force progress instead.
+                                    if rx_buf.len() == len_before && !rx_buf.is_empty() {
+                                        tracing::warn!(
+                                            buffered = rx_buf.len(),
+                                            "serial codec made no progress; dropping one byte"
+                                        );
+                                        rx_buf.advance(1);
                                     }
                                 }
                                 Ok(None) => break,
                                 Err(err) => {
-                                    tracing::warn!(error = %err, "serial frame decode error; clearing buffer");
-                                    rx_buf.clear();
-                                    break;
+                                    // Non-destructive resync: keep every byte the codec did not
+                                    // consume (later valid frames usually follow a corrupt one) and
+                                    // drop a single byte only when no progress was made.
+                                    tracing::warn!(
+                                        error = %err,
+                                        buffered = len_before,
+                                        "serial frame decode error; resynchronising"
+                                    );
+                                    if rx_buf.len() == len_before {
+                                        if rx_buf.is_empty() {
+                                            break;
+                                        }
+                                        rx_buf.advance(1);
+                                    }
                                 }
                             }
                         }
@@ -378,33 +490,29 @@ async fn run_serial_loop<T, C, F>(
                     }
                     SerialCommand::Exchange {
                         frame,
-                        is_reply,
+                        classify,
                         reply,
                     } => {
+                        // H3: bound the queue so a burst of Requests can never grow without limit.
+                        if pending_exchanges.len() >= MAX_PENDING_EXCHANGES {
+                            let _ = reply.send(Err(SdkError::Protocol(
+                                "serial exchange queue full".to_string(),
+                            )));
+                            continue;
+                        }
                         tx_buf.clear();
                         if let Err(err) = codec.encode(&frame, &mut tx_buf) {
                             let _ = reply.send(Err(err));
                             continue;
                         }
-                        let encoded_bytes = tx_buf.to_vec();
-
-                        let ex = ActiveExchange {
-                            encoded_bytes,
-                            is_reply,
+                        pending_exchanges.push_back(ActiveExchange {
+                            encoded_bytes: tx_buf.to_vec(),
+                            classify,
                             reply,
                             retries_remaining: config.max_retries,
-                            deadline: Instant::now() + config.command_timeout,
+                            deadline: deadline_after(config.command_timeout),
                             waiting_retry_delay: false,
-                        };
-                        if active.is_none() {
-                            if let Err(err) = write_and_flush(&transport, &ex.encoded_bytes).await {
-                                let _ = ex.reply.send(Err(err));
-                            } else {
-                                active = Some(ex);
-                            }
-                        } else {
-                            pending_exchanges.push_back(ex);
-                        }
+                        });
                     }
                 }
             }
@@ -421,22 +529,13 @@ async fn run_serial_loop<T, C, F>(
                             let _ = ex.reply.send(Err(err));
                         } else {
                             ex.waiting_retry_delay = false;
-                            ex.deadline = Instant::now() + config.command_timeout;
+                            ex.deadline = deadline_after(config.command_timeout);
                             active = Some(ex);
                         }
                     } else if ex.retries_remaining > 0 {
                         ex.retries_remaining -= 1;
-                        if config.retry_delay.is_zero() {
-                            if let Err(err) = write_and_flush(&transport, &ex.encoded_bytes).await {
-                                let _ = ex.reply.send(Err(err));
-                            } else {
-                                ex.deadline = Instant::now() + config.command_timeout;
-                                active = Some(ex);
-                            }
-                        } else {
-                            ex.waiting_retry_delay = true;
-                            ex.deadline = Instant::now() + config.retry_delay;
-                            active = Some(ex);
+                        if let Some(next) = schedule_retry(&transport, &config, ex).await {
+                            active = Some(next);
                         }
                     } else {
                         let _ = ex.reply.send(Err(SdkError::Timeout(
@@ -463,4 +562,50 @@ async fn run_serial_loop<T, C, F>(
 async fn write_and_flush<T: ByteTransport>(transport: &T, bytes: &[u8]) -> SdkResult<()> {
     transport.write_all(bytes).await?;
     transport.flush().await
+}
+
+/// Forwards an unsolicited frame to the inbound stream without ever blocking the I/O loop.
+///
+/// A slow (or absent) consumer must never deadlock command/reply exchanges, so a full buffer
+/// drops the frame and logs instead of awaiting capacity.
+fn forward_inbound<F: Send + 'static>(inbound_tx: &mpsc::Sender<F>, frame: F) {
+    match inbound_tx.try_send(frame) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            tracing::warn!("serial inbound buffer full; dropping unsolicited frame");
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
+    }
+}
+
+/// Resends an active exchange immediately or arms the retry delay before resending.
+///
+/// Returns `None` when the write fails; the caller's exchange has already been answered with
+/// the write error.
+async fn schedule_retry<T, F>(
+    transport: &T,
+    config: &SerialFrameConfig,
+    mut exchange: ActiveExchange<F>,
+) -> Option<ActiveExchange<F>>
+where
+    T: ByteTransport,
+    F: Send + Sync + 'static,
+{
+    if config.retry_delay.is_zero() {
+        match write_and_flush(transport, &exchange.encoded_bytes).await {
+            Ok(()) => {
+                exchange.waiting_retry_delay = false;
+                exchange.deadline = deadline_after(config.command_timeout);
+                Some(exchange)
+            }
+            Err(err) => {
+                let _ = exchange.reply.send(Err(err));
+                None
+            }
+        }
+    } else {
+        exchange.waiting_retry_delay = true;
+        exchange.deadline = deadline_after(config.retry_delay);
+        Some(exchange)
+    }
 }

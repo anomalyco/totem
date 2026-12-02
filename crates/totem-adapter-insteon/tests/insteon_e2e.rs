@@ -20,14 +20,17 @@ use totem_adapter_insteon::protocol::{
 use totem_adapter_insteon::{
     compute_i2cs_checksum, AllLinkRecord, DeviceCategory, InsteonAdapter, InsteonAddress,
     InsteonConfig, InsteonPlmCodec, InsteonPlmSession, ModemInfo, PlmFrame, PlmSessionConfig,
-    DEVCAT_DIMMER, DEVCAT_SWITCH, DEVCAT_THERMOSTAT, PLM_ACK, PLM_NAK, STX,
+    SerialPortConfig, SerialPortTransport, DEVCAT_DIMMER, DEVCAT_SWITCH, DEVCAT_THERMOSTAT,
+    DEFAULT_PLM_BAUD_RATE, PLM_ACK, PLM_NAK, STX,
 };
 use totem_adapter_sdk::schemas::{
     self, AdapterErrorPayload, BrightnessState, HumidityReading, SwitchState, TemperatureReading,
     ThermostatState,
 };
-use totem_adapter_sdk::{ByteChannel, FrameCodec, SerialFrameConfig, TestHarness};
-use totem_core::{EventKind, Path, PrincipalKind, RejectionReason, SubscriberClass};
+use totem_adapter_sdk::{ByteChannel, FrameCodec, SdkError, SerialFrameConfig, TestHarness};
+use totem_core::{
+    Adapter, EventKind, Path, PrincipalKind, RejectionReason, SandboxCapability, SubscriberClass,
+};
 
 const MODEM_ADDR: InsteonAddress = InsteonAddress::new(0xAA, 0xBB, 0xCC);
 const DIMMER_ADDR: InsteonAddress = InsteonAddress::new(0x11, 0x22, 0x33);
@@ -1172,4 +1175,127 @@ async fn extended_0x62_send_nak_exhaustion_empty_aldb_and_standard_thermostat_re
 
         harness.shutdown();
     }
+}
+
+#[test]
+fn open_serial_binds_the_default_hardware_spec_to_the_serial_path() {
+    let adapter = InsteonAdapter::open_serial("/dev/ttyUSB0", InsteonConfig::default())
+        .expect("a valid serial path must not be opened during construction");
+
+    assert_eq!(
+        adapter.app().manifest().sandbox,
+        vec![SandboxCapability::Hardware(
+            "serial:/dev/ttyUSB0".to_string()
+        )]
+    );
+}
+
+#[test]
+fn open_serial_accepts_an_explicit_hardware_spec_for_the_same_path() {
+    let config = InsteonConfig {
+        hardware_spec: "serial:/dev/ttyUSB0".to_string(),
+        ..InsteonConfig::default()
+    };
+
+    let adapter = InsteonAdapter::open_serial("/dev/ttyUSB0", config)
+        .expect("a hardware_spec naming the same port must be accepted");
+    assert_eq!(
+        adapter.app().manifest().sandbox,
+        vec![SandboxCapability::Hardware(
+            "serial:/dev/ttyUSB0".to_string()
+        )]
+    );
+}
+
+#[test]
+fn open_serial_rejects_a_hardware_spec_that_names_a_different_port() {
+    let config = InsteonConfig {
+        hardware_spec: "serial:/dev/ttyS0".to_string(),
+        ..InsteonConfig::default()
+    };
+
+    let err = match InsteonAdapter::open_serial("/dev/ttyUSB0", config) {
+        Ok(_) => panic!("a mismatched hardware_spec must not produce an adapter"),
+        Err(err) => err,
+    };
+    match err {
+        SdkError::Protocol(message) => {
+            assert!(
+                message.contains("does not match serial path"),
+                "unexpected message: {message}"
+            );
+        }
+        other => panic!("expected a protocol error, got {other:?}"),
+    }
+}
+
+#[test]
+fn open_serial_validates_the_manifest_before_any_os_open() {
+    // The path does not exist, so any premature `open(2)` would surface as an I/O error.
+    // An invalid adapter name must win, proving `AdapterManifest::validate()` runs first.
+    let config = InsteonConfig {
+        name: "invalid/name".to_string(),
+        ..InsteonConfig::default()
+    };
+
+    let err = match InsteonAdapter::open_serial("/dev/totem-nonexistent-serial-port-xyz", config) {
+        Ok(_) => panic!("an invalid adapter name must fail manifest validation"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, SdkError::Manifest(_)), "unexpected error: {err:?}");
+}
+
+#[test]
+fn open_serial_rejects_invalid_serial_paths_eagerly() {
+    for path in [
+        "ttyUSB0",
+        "/dev/../etc/passwd",
+        "/dev/console",
+        "/dev/ptmx",
+        "/dev/pts/0",
+        "/dev/null",
+    ] {
+        let err = match InsteonAdapter::open_serial(path, InsteonConfig::default()) {
+            Ok(_) => panic!("serial path {path:?} must be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, SdkError::Protocol(_)),
+            "expected a protocol error for {path:?}, got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn open_serial_opens_the_device_lazily_and_fails_cleanly_at_mount() {
+    let missing = "/dev/totem-nonexistent-serial-port-xyz";
+
+    // Lazy open: building the adapter over a missing node succeeds because no OS open happens
+    // until the Supervisor starts it.
+    let adapter = InsteonAdapter::open_serial(missing, InsteonConfig::default())
+        .expect("adapter construction must not open the serial device");
+
+    let harness = TestHarness::new();
+    let err = harness
+        .mount_app(adapter.app())
+        .await
+        .expect_err("mounting onto a missing serial device must fail");
+    match err {
+        SdkError::Protocol(message) => assert!(
+            message.contains("i/o error") || message.contains("No such file"),
+            "unexpected startup failure: {message}"
+        ),
+        other => panic!("expected a protocol startup failure, got {other:?}"),
+    }
+    harness.shutdown();
+
+    // A direct transport open still reports the missing device as an I/O error.
+    let err = SerialPortTransport::open_plm(missing)
+        .expect_err("a nonexistent serial device must not open");
+    assert!(matches!(err, SdkError::Io(_)), "unexpected error: {err:?}");
+
+    // The PLM line speed is fixed: 19200 8N1 with no flow control.
+    let config = SerialPortConfig::new(missing);
+    assert_eq!(config.baud_rate, DEFAULT_PLM_BAUD_RATE);
+    assert!(config.validate().is_ok());
 }
