@@ -512,16 +512,13 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, overlays: &mut Vec
 }
 
 fn totem_mark(_k: &Kit, dark: bool) -> El {
-    let gem = theme::glass_active_lens(
+    let accent = rune_theme_opencode::brand(dark);
+    theme::glass_pill_secondary(
         el().key("totem-mark").size(24.0, 24.0).center(),
         dark,
         7.0,
-    );
-    gem.child(
-        icon(&icons::CUBE, 13.0)
-            .color(theme::aqua_text(dark))
-            .a11y_hidden(),
     )
+    .child(icon(&icons::CUBE, 13.0).color(accent).a11y_hidden())
     .a11y_hidden()
 }
 

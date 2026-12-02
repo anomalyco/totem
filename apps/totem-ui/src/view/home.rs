@@ -414,14 +414,9 @@ fn device_row(
                                 .shrink(),
                         )
                         .children(subtitle.map(|sub| {
-                            let is_active_state = sub.starts_with("On") || sub.starts_with("Open");
                             text(sub)
                                 .font(k.ty.text_xsmall)
-                                .color(if is_active_state {
-                                    theme::aqua_text(dark)
-                                } else {
-                                    k.c.text_muted
-                                })
+                                .color(k.c.text_muted)
                                 .truncate()
                                 .shrink()
                         })),
