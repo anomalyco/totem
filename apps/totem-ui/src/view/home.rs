@@ -16,7 +16,6 @@ use crate::state::{
 use crate::view::controls::{
     cover_position_pill, dimmer_pill, pill_action_button, thermostat_pill,
 };
-use crate::view::floorplan;
 use crate::view::{
     GUTTER, error_banner, signal_danger, signal_warn, status_dot, ty_device_title, ty_mono_strong,
     ty_section_title, workspace_header,
@@ -109,9 +108,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         body = body.child(inline_request_banner(k, dark, first, pending.len()));
     }
 
-    if s.home_layout == HomeLayout::Floorplan {
-        body = body.child(floorplan::view(s, k, dark));
-    } else if groups.is_empty() {
+    if groups.is_empty() {
         body = body.child(
             col()
                 .key("home-empty")
@@ -441,13 +438,8 @@ pub(super) fn human_state_subtitle(s: &State, thing: &ThingRecord) -> Option<Str
         };
     }
     if accepts("cover@1") {
-        let val = s.latest_value(path, "cover@1");
-        let pos = s
-            .cover_drag
-            .get(path)
-            .map(|p| f64::from(*p))
-            .or_else(|| val.and_then(|v| v.get("position")).and_then(Value::as_f64));
-        let state = val.and_then(|v| v.get("state")).and_then(Value::as_str);
+        let (state, base_pos) = cover_state_and_position(s, path);
+        let pos = s.cover_drag.get(path).map(|p| f64::from(*p)).or(base_pos);
         return match (state, pos) {
             (_, Some(p)) if (p * 100.0).round() as u32 == 0 => Some("Closed · 0%".to_owned()),
             (_, Some(p)) => Some(format!("Open · {:.0}%", (p.clamp(0.0, 1.0) * 100.0).round())),
@@ -564,17 +556,11 @@ fn project_consumer_control(
 
     // 4. Garage / Cover: clean full-pill position fill-bar slider (matching dimmer geometry).
     if accepts("cover@1") {
-        let val = s.latest_value(path, "cover@1");
-        let base_pos = val
-            .and_then(|v| v.get("position"))
-            .and_then(Value::as_f64)
-            .map(|p| p as f32)
-            .unwrap_or_else(|| {
-                match val.and_then(|v| v.get("state")).and_then(Value::as_str) {
-                    Some("open" | "opening") => 1.0,
-                    _ => 0.0,
-                }
-            });
+        let (state, raw_pos) = cover_state_and_position(s, path);
+        let base_pos = raw_pos.map(|p| p as f32).unwrap_or_else(|| match state {
+            Some("open" | "opening") => 1.0,
+            _ => 0.0,
+        });
         let pos = s.cover_drag.get(path).copied().unwrap_or(base_pos);
         return cover_position_pill(k, dark, path, name, pos, slot_w);
     }
@@ -646,4 +632,29 @@ fn project_consumer_control(
         .min_w(0.0)
         .shrink()
         .truncate()
+}
+
+/// Resolves `(state, position)` for a `cover@1` Thing, falling back gracefully to `state@1`
+/// if `cover@1` has not yet been emitted (e.g. before Critical Thing onboarding).
+fn cover_state_and_position<'a>(s: &'a State, path: &str) -> (Option<&'a str>, Option<f64>) {
+    if let Some(val) = s.latest_value(path, "cover@1") {
+        let state = val.get("state").and_then(Value::as_str);
+        let pos = val.get("position").and_then(Value::as_f64);
+        return (state, pos);
+    }
+    if let Some(val) = s.latest_value(path, "state@1") {
+        let state = val.get("state").and_then(Value::as_str);
+        let pos = val
+            .get("attributes")
+            .and_then(|a| a.get("current_position"))
+            .and_then(Value::as_f64)
+            .map(|raw| (raw / 100.0).clamp(0.0, 1.0))
+            .or(match state {
+                Some("closed") => Some(0.0),
+                Some("open") => Some(1.0),
+                _ => None,
+            });
+        return (state, pos);
+    }
+    (None, None)
 }

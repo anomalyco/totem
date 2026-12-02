@@ -10,7 +10,6 @@ use serde_json::{Value, json};
 
 use crate::client::{ConnectionConfig, ServerSnapshot, run_effects};
 use crate::fixtures::build_preview_bundle;
-use crate::floorplan::FloorplanLayout;
 use crate::protocol::{
     ApprovalDecisionRequest, Causality, Event, EventKind, Grant, GrantApprovalPayload,
     GrantAskPayload, Origin, Provenance, SafetyClass, SchemaDescriptor, StreamControl,
@@ -26,21 +25,19 @@ pub const THERMOSTAT_MIN_C: f64 = 10.0;
 pub const THERMOSTAT_MAX_C: f64 = 30.0;
 pub const THERMOSTAT_STEP_C: f64 = 0.5;
 
-/// Spatial layout mode for the Home view.
+/// Spatial layout mode for the Home view (`Grid` default, or single-column `List`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HomeLayout {
-    Floorplan,
     #[default]
     Grid,
     List,
 }
 
 impl HomeLayout {
-    pub const ALL: [HomeLayout; 3] = [HomeLayout::Floorplan, HomeLayout::Grid, HomeLayout::List];
+    pub const ALL: [HomeLayout; 2] = [HomeLayout::Grid, HomeLayout::List];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Floorplan => "Floorplan",
             Self::Grid => "Grid",
             Self::List => "List",
         }
@@ -579,41 +576,6 @@ pub enum Msg {
     ToggleFlow {
         flow_id: String,
     },
-    // Floorplan interactions & layout editor
-    SelectFloorplanPin(Option<String>),
-    ToggleFloorplanEditMode,
-    SelectFloorplanEditRoom(Option<String>),
-    BeginFloorplanPinDrag {
-        path: String,
-    },
-    DragFloorplanPin {
-        path: String,
-        dx_norm: f32,
-        dy_norm: f32,
-    },
-    EndFloorplanPinDrag {
-        cancelled: bool,
-    },
-    MoveFloorplanPin {
-        path: String,
-        x: f32,
-        y: f32,
-    },
-    RemoveFloorplanPin(String),
-    AddFloorplanRoom,
-    ResizeFloorplanRoom {
-        room_id: String,
-        dw: f32,
-        dh: f32,
-    },
-    MoveFloorplanRoom {
-        room_id: String,
-        dx: f32,
-        dy: f32,
-    },
-    RemoveFloorplanRoom(String),
-    ResetFloorplanLayout,
-    ToggleFloorplanJson,
     // Visual Routine builder
     OpenNewRoutine,
     EditRoutine(String),
@@ -691,13 +653,6 @@ pub struct State {
     pub adapters: Vec<AdapterSummary>,
     pub discovered: Vec<DiscoveredBridge>,
     pub setup_modal: SetupModalState,
-    pub floorplan: FloorplanLayout,
-    pub floorplan_selected_pin: Option<String>,
-    pub pin_drag_origin: Option<(String, f32, f32)>,
-    pub floorplan_edit_mode: bool,
-    pub floorplan_selected_room: Option<String>,
-    pub floorplan_new_room_name: TextEdit,
-    pub floorplan_json_open: bool,
     pub routine_builder: RoutineBuilderState,
     pub next_flow_seq: u64,
     pub homes: Vec<HomeProfile>,
@@ -767,13 +722,6 @@ impl State {
             adapters: bundle.adapters,
             discovered: bundle.discovered,
             setup_modal: SetupModalState::default(),
-            floorplan: FloorplanLayout::default_home(),
-            floorplan_selected_pin: None,
-            pin_drag_origin: None,
-            floorplan_edit_mode: false,
-            floorplan_selected_room: None,
-            floorplan_new_room_name: TextEdit::new(""),
-            floorplan_json_open: false,
             routine_builder: RoutineBuilderState::default(),
             next_flow_seq: 1,
             homes: vec![default_home],
@@ -1358,106 +1306,6 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             }
             Vec::new()
         }
-        Msg::SelectFloorplanPin(path) => {
-            if state.floorplan_selected_pin == path {
-                state.floorplan_selected_pin = None;
-            } else {
-                state.floorplan_selected_pin = path;
-            }
-            Vec::new()
-        }
-        Msg::ToggleFloorplanEditMode => {
-            state.floorplan_edit_mode = !state.floorplan_edit_mode;
-            state.pin_drag_origin = None;
-            if state.floorplan_edit_mode {
-                state.floorplan_selected_pin = None;
-                if state.floorplan_selected_room.is_none() {
-                    state.floorplan_selected_room =
-                        state.floorplan.rooms.first().map(|r| r.id.clone());
-                }
-            } else {
-                state.floorplan_selected_room = None;
-                state.floorplan_json_open = false;
-            }
-            Vec::new()
-        }
-        Msg::SelectFloorplanEditRoom(room_id) => {
-            state.floorplan_selected_room = room_id;
-            Vec::new()
-        }
-        Msg::BeginFloorplanPinDrag { path } => {
-            if let Some(pin) = state.floorplan.pins.iter().find(|p| p.path == path) {
-                state.pin_drag_origin = Some((path.clone(), pin.x, pin.y));
-                state.floorplan_selected_pin = Some(path);
-            }
-            Vec::new()
-        }
-        Msg::DragFloorplanPin {
-            path,
-            dx_norm,
-            dy_norm,
-        } => {
-            if let Some((orig_path, ox, oy)) = &state.pin_drag_origin
-                && orig_path == &path
-            {
-                let (nx, ny) = (ox + dx_norm, oy + dy_norm);
-                state.floorplan.set_pin_position(&path, nx, ny);
-            }
-            Vec::new()
-        }
-        Msg::EndFloorplanPinDrag { cancelled } => {
-            if cancelled
-                && let Some((path, ox, oy)) = state.pin_drag_origin.take()
-            {
-                state.floorplan.set_pin_position(&path, ox, oy);
-            } else {
-                state.pin_drag_origin = None;
-            }
-            Vec::new()
-        }
-        Msg::MoveFloorplanPin { path, x, y } => {
-            state.floorplan.set_pin_position(&path, x, y);
-            Vec::new()
-        }
-        Msg::RemoveFloorplanPin(path) => {
-            state.floorplan.remove_pin(&path);
-            if state.floorplan_selected_pin.as_deref() == Some(path.as_str()) {
-                state.floorplan_selected_pin = None;
-            }
-            Vec::new()
-        }
-        Msg::AddFloorplanRoom => {
-            let name = state.floorplan_new_room_name.text.trim().to_owned();
-            let id = state.floorplan.add_room(&name);
-            state.floorplan_selected_room = Some(id);
-            state.floorplan_new_room_name.clear();
-            Vec::new()
-        }
-        Msg::ResizeFloorplanRoom { room_id, dw, dh } => {
-            state.floorplan.resize_room(&room_id, dw, dh);
-            Vec::new()
-        }
-        Msg::MoveFloorplanRoom { room_id, dx, dy } => {
-            state.floorplan.move_room(&room_id, dx, dy);
-            Vec::new()
-        }
-        Msg::RemoveFloorplanRoom(room_id) => {
-            state.floorplan.remove_room(&room_id);
-            if state.floorplan_selected_room.as_deref() == Some(room_id.as_str()) {
-                state.floorplan_selected_room =
-                    state.floorplan.rooms.first().map(|r| r.id.clone());
-            }
-            Vec::new()
-        }
-        Msg::ResetFloorplanLayout => {
-            state.floorplan = FloorplanLayout::default_home();
-            state.floorplan_selected_room = state.floorplan.rooms.first().map(|r| r.id.clone());
-            Vec::new()
-        }
-        Msg::ToggleFloorplanJson => {
-            state.floorplan_json_open = !state.floorplan_json_open;
-            Vec::new()
-        }
         Msg::OpenNewRoutine => {
             let spec = RoutineSpec {
                 trigger_kind: TriggerKind::Sunset,
@@ -1733,7 +1581,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                     state.values.clear();
                     state.events.clear();
                     state.approvals.clear();
-                    state.floorplan_selected_pin = None;
+                    state.selected_room = None;
                 }
                 state.connection = ConnectionStatus::Connecting;
                 return vec![Effect::Bootstrap];
@@ -1783,7 +1631,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.values.clear();
             state.events.clear();
             state.approvals.clear();
-            state.floorplan_selected_pin = None;
+            state.selected_room = None;
             state.connection = ConnectionStatus::Connecting;
             vec![Effect::Bootstrap]
         }
@@ -1813,11 +1661,12 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.setup_modal.bridge_id = None;
             state.setup_modal.token_input.clear();
             state.setup_modal.pairing_code.clear();
-            state.floorplan = FloorplanLayout::from_things(&state.things);
-            state.floorplan_selected_pin = None;
-            state.pin_drag_origin = None;
-            state.floorplan_edit_mode = false;
             state.selected_event_id = None;
+            if let Some(selected) = state.selected_room.as_deref()
+                && !state.rooms().iter().any(|r| r.prefix == selected)
+            {
+                state.selected_room = None;
+            }
             state.adapters = derive_adapters_from_snapshot(&state.things, &state.grants);
             vec![Effect::StartSse]
         }
@@ -2305,11 +2154,23 @@ pub fn human_event_context(ev: &Event) -> String {
     }
 }
 
+/// Returns `true` when `thing` accepts at least one controllable consumer device schema.
+pub fn is_controllable_thing(thing: &ThingRecord) -> bool {
+    thing.schemas_accepted.iter().any(|sc| {
+        matches!(
+            sc.as_str(),
+            "switch@1" | "brightness@1" | "thermostat@1" | "lock@1" | "cover@1"
+        )
+    })
+}
+
 /// Returns `true` when `thing` represents a consumer household device/sensor for the Home view.
 ///
-/// Filters out internal adapters, bus/system internals, and Home Assistant diagnostic/utility
-/// entities (`automation.*`, `update.*`, `tts.*`, `backup.*`, `hassio.*`, etc.) which belong in
-/// System or Routines rather than Home rooms.
+/// Filters out internal adapters, bus/system internals, Home Assistant diagnostic/utility
+/// entities (`automation.*`, `update.*`, `tts.*`, `backup.*`, `hassio.*`, `sun.*`, `weather.*`,
+/// phone/kiosk telemetry, etc.), and any non-controllable `Unassigned` noise so Home and the
+/// ROOMS sidebar stay focused on real household rooms & devices (all paths remain visible under
+/// System -> Paths & Schemas).
 pub fn is_home_thing(thing: &ThingRecord) -> bool {
     let lower = thing.primary_path.to_ascii_lowercase();
     const INFRA_PREFIXES: &[&str] = &[
@@ -2370,11 +2231,24 @@ pub fn is_home_thing(thing: &ThingRecord) -> bool {
         "update_",
         "tts.",
         "tts_",
+        "stt.",
+        "stt_",
         "backup.",
         "backup_",
         "hassio.",
         "hassio_",
         "script.",
+        "scene.",
+        "todo.",
+        "zone.",
+        "sun.",
+        "sun_",
+        "weather.",
+        "weather_",
+        "person.",
+        "device_tracker.",
+        "conversation.",
+        "persistent_notification.",
         "diagnostics.",
         "button.reboot",
         "button.restart",
@@ -2396,7 +2270,49 @@ pub fn is_home_thing(thing: &ThingRecord) -> bool {
         "/clock/",
         "/flow/",
     ];
-    !UTILITY_SEGMENTS.iter().any(|seg| lower.contains(seg))
+    if UTILITY_SEGMENTS.iter().any(|seg| lower.contains(seg)) {
+        return false;
+    }
+
+    let controllable = is_controllable_thing(thing);
+
+    // Hide non-controllable Unassigned sensors/diagnostics completely from Home & ROOMS sidebar.
+    if room_leaf == "unassigned" && !controllable {
+        return false;
+    }
+
+    // Filter diagnostic/telemetry sensors (phone battery, SIM, kiosk, geocoded, sun-next, etc.)
+    // when the Thing is not controllable.
+    if !controllable {
+        const DIAGNOSTIC_KEYWORDS: &[&str] = &[
+            "battery",
+            "kiosk",
+            "geocoded",
+            "sim_",
+            "_sim",
+            "sun_next",
+            "next_dawn",
+            "next_dusk",
+            "next_midnight",
+            "next_noon",
+            "next_rising",
+            "next_setting",
+            "last_update_trigger",
+            "ssid",
+            "bssid",
+            "storage",
+            "uptime",
+            "weather",
+            "backup",
+            "update",
+            "tts",
+        ];
+        if DIAGNOSTIC_KEYWORDS.iter().any(|kw| leaf.contains(kw)) {
+            return false;
+        }
+    }
+
+    true
 }
 
 /// Converts `/home/entry/front-lock` -> `"Front Lock"` and strips leading HA domain prefixes

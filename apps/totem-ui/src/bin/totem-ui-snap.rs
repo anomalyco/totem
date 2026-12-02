@@ -40,11 +40,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let shots = [
-        ("floorplan-dark", "dark", "floorplan-dark.png"),
-        ("floorplan-light", "light", "floorplan-light.png"),
-        ("floorplan-edit-dark", "dark", "floorplan-edit-dark.png"),
-        ("routines-dark", "dark", "routines-dark.png"),
         ("home-dark", "dark", "home-dark.png"),
+        ("home-light", "light", "home-light.png"),
+        ("timeline-dark", "dark", "timeline-dark.png"),
+        ("routines-dark", "dark", "routines-dark.png"),
         ("system-dark", "dark", "system-dark.png"),
         ("system-setup-dark", "dark", "system-setup-dark.png"),
     ];

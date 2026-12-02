@@ -369,7 +369,7 @@ pub fn pill_action_button(
     )
 }
 
-/// Compact 30 pt full-pill action button (`Edit layout`, `+ New routine`, `Save routine`, `Set up`).
+/// Compact 30 pt full-pill action button (`+ New routine`, `Save routine`, `Set up`).
 #[allow(clippy::too_many_arguments)]
 pub fn pill_action_button_compact(
     k: &Kit,

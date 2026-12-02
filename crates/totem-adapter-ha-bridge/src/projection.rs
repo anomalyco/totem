@@ -123,6 +123,67 @@ pub struct HaServiceCall {
     pub service_data: Option<Value>,
 }
 
+/// Returns `true` when an HA domain is a primary controllable household device that should
+/// still be bridged even if it has not yet been assigned to an HA area.
+pub fn is_controllable_domain(domain: &str) -> bool {
+    matches!(
+        domain.trim().to_ascii_lowercase().as_str(),
+        "light" | "switch" | "cover" | "lock" | "climate" | "fan" | "media_player"
+    )
+}
+
+/// Returns `true` when an HA domain is a room-relevant physical or sensor domain that should
+/// be bridged when assigned to a real (non-unassigned) HA area.
+pub fn is_room_relevant_domain(domain: &str) -> bool {
+    is_controllable_domain(domain)
+        || matches!(
+            domain.trim().to_ascii_lowercase().as_str(),
+            "remote" | "vacuum" | "valve" | "humidifier" | "sensor" | "binary_sensor"
+        )
+}
+
+/// Pure source-level filter deciding whether a Home Assistant entity should be mounted as a
+/// Totem Thing.
+///
+/// By default (`include_diagnostics = false`, `include_meta_domains = false`):
+/// 1. Skips entities marked `hidden_by` or categorized `"diagnostic"` / `"config"` in HA's
+///    entity registry.
+/// 2. Skips HA internal/meta domains (`automation`, `script`, `scene`, `update`, `tts`, `stt`,
+///    `todo`, `zone`, `sun`, `backup`, `hassio`, `conversation`, `persistent_notification`,
+///    `number`, `select`, `event`, `weather`, `person`, `device_tracker`, `button`, etc.).
+/// 3. Keeps primary controllable domains (`light`, `switch`, `cover`, `lock`, `climate`, `fan`,
+///    `media_player`) even if unassigned, and keeps room-relevant domains (`remote`, `vacuum`,
+///    `valve`, `humidifier`, `sensor`, `binary_sensor`) only when assigned to a real HA area.
+pub fn should_bridge_entity(
+    domain_raw: &str,
+    registry: Option<&HaRegistryItem>,
+    area_name: Option<&str>,
+    include_diagnostics: bool,
+    include_meta_domains: bool,
+) -> bool {
+    if !include_diagnostics {
+        if let Some(reg) = registry {
+            if reg.is_hidden() || reg.is_diagnostic_or_config() {
+                return false;
+            }
+        }
+    }
+
+    if include_meta_domains {
+        return true;
+    }
+
+    let has_real_area = area_name
+        .and_then(slugify_friendly_name)
+        .is_some_and(|slug| slug != "unassigned");
+
+    if is_controllable_domain(domain_raw) {
+        return true;
+    }
+
+    has_real_area && is_room_relevant_domain(domain_raw)
+}
+
 /// Computes a stable identity key used to pin a Home Assistant object to an immutable `ThingId`.
 ///
 /// Prefers the remote registry `unique_id` (scoped by platform or domain so distinct domains
@@ -1174,6 +1235,8 @@ mod tests {
             original_name: None,
             platform: Some("zigbee".to_string()),
             disabled_by: None,
+            entity_category: None,
+            hidden_by: None,
         };
         assert_eq!(
             stable_ha_key("light.renamed_lamp", Some(&reg)),
@@ -1420,6 +1483,8 @@ mod tests {
             original_name: Some("Original Name".to_string()),
             platform: Some("insteon".to_string()),
             disabled_by: None,
+            entity_category: None,
+            hidden_by: None,
         };
 
         // 1. friendly_name wins when present.

@@ -258,7 +258,7 @@ pub struct HaStateChangedData {
 }
 
 /// One record returned by `config/entity_registry/list`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HaRegistryItem {
     #[serde(rename = "entity_id")]
     pub ha_id: String,
@@ -276,6 +276,25 @@ pub struct HaRegistryItem {
     pub platform: Option<String>,
     #[serde(default)]
     pub disabled_by: Option<Value>,
+    #[serde(default)]
+    pub entity_category: Option<String>,
+    #[serde(default)]
+    pub hidden_by: Option<Value>,
+}
+
+impl HaRegistryItem {
+    /// Returns `true` when this entity is hidden by the user or integration in Home Assistant.
+    pub fn is_hidden(&self) -> bool {
+        self.hidden_by.as_ref().is_some_and(|v| !v.is_null())
+    }
+
+    /// Returns `true` when this entity is categorized as `"diagnostic"` or `"config"` in HA.
+    pub fn is_diagnostic_or_config(&self) -> bool {
+        self.entity_category.as_deref().is_some_and(|cat| {
+            let trimmed = cat.trim();
+            trimmed.eq_ignore_ascii_case("diagnostic") || trimmed.eq_ignore_ascii_case("config")
+        })
+    }
 }
 
 /// One record returned by `config/device_registry/list`.

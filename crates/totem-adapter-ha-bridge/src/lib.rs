@@ -21,9 +21,10 @@ pub use adapter::{
 pub use error::BridgeError;
 pub use projection::{
     build_thing_path, build_thing_path_with_leaf, celsius_to_ha_unit,
-    detect_state_temperature_unit, light_supports_brightness, normalize_temperature_celsius,
-    project_ha_state, project_ha_state_with_context, resolve_leaf_segment, sanitize_path_segment,
-    schemas_for_state, service_confirmation_payload, slugify_friendly_name, stable_ha_key,
+    detect_state_temperature_unit, is_controllable_domain, is_room_relevant_domain,
+    light_supports_brightness, normalize_temperature_celsius, project_ha_state,
+    project_ha_state_with_context, resolve_leaf_segment, sanitize_path_segment, schemas_for_state,
+    service_confirmation_payload, should_bridge_entity, slugify_friendly_name, stable_ha_key,
     strip_sensitive_fields, translate_request_to_service, translate_request_to_service_with_unit,
     HaDomain, HaServiceCall, ProjectedFact, TemperatureUnit,
 };

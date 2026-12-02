@@ -21,12 +21,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use totem_core::{
     is_strictly_local_cidr, Adapter, AdapterContext, AdapterManifest, BusAction, CoreError,
-    DeliveryClass, EgressRule, Event, EventKind, Grant, GrantEffect, GrantTarget, Origin, Path,
-    PathGlob, PrincipalId, PrincipalKind, RouteFilter, SandboxCapability, SchemaPattern,
-    SecretMode, SubscriberClass, Subscription, ThingId,
+    DeliveryClass, EgressRule, Event, EventBus, EventKind, Grant, GrantEffect, GrantTarget, Origin,
+    Path, PathGlob, PrincipalId, PrincipalKind, RouteFilter, SafetyClass, SandboxCapability,
+    SchemaName, SchemaPattern, SecretMode, SubscriberClass, Subscription, ThingId,
 };
 use tracing::{debug, info, warn};
 
@@ -34,7 +34,7 @@ use crate::error::BridgeError;
 use crate::projection::{
     build_thing_path_with_leaf, detect_state_temperature_unit, light_supports_brightness,
     project_ha_state_with_context, resolve_leaf_segment, sanitize_path_segment, schemas_for_state,
-    service_confirmation_payload, slugify_friendly_name, stable_ha_key,
+    service_confirmation_payload, should_bridge_entity, slugify_friendly_name, stable_ha_key,
     translate_request_to_service_with_unit, HaDomain, HaServiceCall, TemperatureUnit,
 };
 use crate::protocol::{
@@ -43,7 +43,7 @@ use crate::protocol::{
 };
 use crate::schemas::{
     accepted_schema_names, emitted_schema_names, register_standard_schemas, schema_brightness,
-    schema_ha_confirmation, schema_ha_error,
+    schema_cover, schema_ha_confirmation, schema_ha_error, schema_lock,
 };
 use crate::transport::{TungsteniteTransport, WsConnection, WsTransport};
 
@@ -220,6 +220,12 @@ pub struct HaBridgeConfig {
     pub pong_timeout: Duration,
     /// Optional domain allow-list; `None` bridges all domains.
     pub domain_filter: Option<Vec<HaDomain>>,
+    /// Include entities marked `hidden_by` or `entity_category` `"diagnostic"` / `"config"`
+    /// in Home Assistant's entity registry (defaults to `false`).
+    pub include_diagnostics: bool,
+    /// Include Home Assistant internal/meta domains (`automation`, `update`, `tts`, `todo`,
+    /// `sun`, `weather`, `person`, etc.) and unassigned read-only sensors (defaults to `false`).
+    pub include_meta_domains: bool,
 }
 
 impl HaBridgeConfig {
@@ -244,6 +250,8 @@ impl HaBridgeConfig {
             keepalive_interval: Some(Duration::from_secs(30)),
             pong_timeout: Duration::from_secs(10),
             domain_filter: None,
+            include_diagnostics: false,
+            include_meta_domains: false,
         }
     }
 
@@ -280,6 +288,18 @@ impl HaBridgeConfig {
 
     pub fn with_domain_filter(mut self, domains: Vec<HaDomain>) -> Self {
         self.domain_filter = Some(domains);
+        self
+    }
+
+    /// Opts into bridging HA `hidden_by`, `"diagnostic"`, and `"config"` registry entities.
+    pub fn with_include_diagnostics(mut self, include: bool) -> Self {
+        self.include_diagnostics = include;
+        self
+    }
+
+    /// Opts into bridging HA internal/meta domains and unassigned read-only sensors.
+    pub fn with_include_meta_domains(mut self, include: bool) -> Self {
+        self.include_meta_domains = include;
         self
     }
 
@@ -525,6 +545,9 @@ struct BridgeRegistryState {
     ha_id_to_key: HashMap<String, String>,
     thing_id_to_key: HashMap<ThingId, String>,
     path_to_key: HashMap<Path, String>,
+    /// Latest `SafetyClass::Critical` Facts (`cover@1` / `lock@1`) whose initial emit was
+    /// rejected before the newly mounted `ThingId` was pinned with `GrantTarget::Thing`.
+    pending_critical_facts: HashMap<(ThingId, SchemaName), Event>,
 }
 
 fn non_empty_str(opt: Option<&str>) -> Option<&str> {
@@ -606,6 +629,7 @@ pub struct HaBridgeAdapter {
     transport: Arc<dyn WsTransport>,
     status_tx: watch::Sender<BridgeStatus>,
     status_rx: watch::Receiver<BridgeStatus>,
+    retry_pending_emit: Arc<Notify>,
 }
 
 impl HaBridgeAdapter {
@@ -632,6 +656,7 @@ impl HaBridgeAdapter {
             transport,
             status_tx,
             status_rx,
+            retry_pending_emit: Arc::new(Notify::new()),
         }
     }
 
@@ -647,6 +672,71 @@ impl HaBridgeAdapter {
     /// Returns a watch receiver tracking live bridge connection and sync status transitions.
     pub fn status_watcher(&self) -> watch::Receiver<BridgeStatus> {
         self.status_rx.clone()
+    }
+
+    /// Signals the running bridge task to immediately re-attempt emitting any queued
+    /// `SafetyClass::Critical` Facts (`cover@1` / `lock@1`) whose initial emit waited for
+    /// ThingId-pinned grants.
+    pub fn retry_pending_emits(&self) {
+        self.retry_pending_emit.notify_one();
+    }
+
+    /// Idempotently onboards every `SafetyClass::Critical` Thing currently owned by this bridge
+    /// adapter by installing ThingId-pinned `Emit` + `Receive` grants (`GrantTarget::Thing`)
+    /// with real current timestamps, then immediately flushes queued critical Facts (`cover@1`,
+    /// `lock@1`) without needing a policy adapter or waiting for a new HA `state_changed` event.
+    ///
+    /// External callers (e.g. LLM agents or unpinned clients) remain governed by `totem-core`'s
+    /// fail-closed Critical grant checks. Returns the number of newly installed grants.
+    pub fn onboard_critical_things(&self, bus: &EventBus) -> Result<usize, CoreError> {
+        let now = Utc::now();
+        let existing = bus.grants().list_for_principal(&self.manifest.principal);
+        let mut installed = 0usize;
+
+        for rec in bus.paths().list() {
+            if rec.owner.as_ref() != Some(&self.manifest.principal) {
+                continue;
+            }
+            let mut critical_schemas: Vec<SchemaName> = Vec::new();
+            for schema in rec
+                .schemas_emitted
+                .iter()
+                .chain(rec.schemas_accepted.iter())
+            {
+                if bus.schemas().safety_class(schema) == SafetyClass::Critical
+                    && !critical_schemas.contains(schema)
+                {
+                    critical_schemas.push(schema.clone());
+                }
+            }
+            for schema in critical_schemas {
+                let target = GrantTarget::Thing(rec.thing_id);
+                let pattern = SchemaPattern::Exact(schema);
+                for action in [BusAction::Emit, BusAction::Receive] {
+                    let already_pinned = existing.iter().any(|g| {
+                        g.action == action
+                            && g.effect == GrantEffect::Allow
+                            && !g.is_expired(now)
+                            && g.target == target
+                            && g.schema == pattern
+                    });
+                    if !already_pinned {
+                        bus.grants().add_grant(Grant::new(
+                            self.manifest.principal.clone(),
+                            action,
+                            target.clone(),
+                            pattern.clone(),
+                            GrantEffect::Allow,
+                            PrincipalId::root(),
+                        ))?;
+                        installed += 1;
+                    }
+                }
+            }
+        }
+
+        self.retry_pending_emits();
+        Ok(installed)
     }
 
     /// Builds the declarative [`AdapterManifest`] for `config`.
@@ -907,6 +997,7 @@ impl Adapter for HaBridgeAdapter {
             let mut pending_ping: Option<(u64, tokio::time::Instant)> = None;
 
             // Live streaming + keepalive + outbound Request handling loop.
+            self.flush_pending_critical_facts(&ctx, &mut registry_state);
             let disconnect_reason: Option<String> = loop {
                 tokio::select! {
                     _ = shutdown.changed() => {
@@ -918,6 +1009,9 @@ impl Adapter for HaBridgeAdapter {
                             self.set_status(BridgeStatus::Stopped);
                             return Ok(());
                         }
+                    }
+                    _ = self.retry_pending_emit.notified() => {
+                        self.flush_pending_critical_facts(&ctx, &mut registry_state);
                     }
                     _ = async {
                         if let Some(ref mut timer) = keepalive_timer {
@@ -1207,7 +1301,8 @@ impl HaBridgeAdapter {
         state: &mut BridgeRegistryState,
         snapshot: &HaStateObject,
     ) {
-        let domain = HaDomain::parse(snapshot.domain().unwrap_or("unknown"));
+        let domain_raw = snapshot.domain().unwrap_or("unknown");
+        let domain = HaDomain::parse(domain_raw);
         if !self.domain_allowed(&domain) {
             return;
         }
@@ -1249,6 +1344,21 @@ impl HaBridgeAdapter {
         let reg_item = state.registry.get(&snapshot.ha_id);
         let device_item = state.device_for(&snapshot.ha_id);
         let area_name = state.area_for(&snapshot.ha_id).map(str::to_owned);
+
+        // Filter out hidden/diagnostic/config entities, internal HA meta domains, and
+        // unassigned non-controllable sensors at the source before mounting any Thing.
+        if resolved_key.is_none()
+            && !should_bridge_entity(
+                domain_raw,
+                reg_item,
+                area_name.as_deref(),
+                self.config.include_diagnostics,
+                self.config.include_meta_domains,
+            )
+        {
+            return;
+        }
+
         let base_leaf = resolve_leaf_segment(snapshot, reg_item, device_item);
         let supports_brightness = domain == HaDomain::Light && light_supports_brightness(snapshot);
 
@@ -1382,20 +1492,82 @@ impl HaBridgeAdapter {
             self.is_external_untrusted(),
         );
         for fact in facts {
+            let fact_schema = fact.schema;
+            let is_critical = fact_schema == schema_cover() || fact_schema == schema_lock();
             let event = Event::fact(
                 binding.thing_id,
                 binding.path.clone(),
-                fact.schema,
+                fact_schema.clone(),
                 fact.payload,
                 ctx.principal().clone(),
                 origin,
             );
-            if let Err(err) = ctx.emit(event) {
-                warn!(
-                    path = %binding.path,
-                    error = %err,
-                    "failed to emit projected Fact Event"
-                );
+            match ctx.emit(event.clone()) {
+                Ok(_) => {
+                    state
+                        .pending_critical_facts
+                        .remove(&(binding.thing_id, fact_schema));
+                }
+                Err(CoreError::Denied(msg)) if is_critical => {
+                    debug!(
+                        path = %binding.path,
+                        schema = %fact_schema,
+                        error = %msg,
+                        "queued SafetyClass::Critical Fact pending ThingId-pinned onboarding"
+                    );
+                    state
+                        .pending_critical_facts
+                        .insert((binding.thing_id, fact_schema), event);
+                }
+                Err(err) => {
+                    warn!(
+                        path = %binding.path,
+                        error = %err,
+                        "failed to emit projected Fact Event"
+                    );
+                }
+            }
+        }
+    }
+
+    fn flush_pending_critical_facts(
+        &self,
+        ctx: &AdapterContext,
+        state: &mut BridgeRegistryState,
+    ) {
+        if state.pending_critical_facts.is_empty() {
+            return;
+        }
+        let origin = self.manifest.principal_kind.origin();
+        let keys: Vec<(ThingId, SchemaName)> = state.pending_critical_facts.keys().cloned().collect();
+        for key in keys {
+            let Some(pending) = state.pending_critical_facts.get(&key) else {
+                continue;
+            };
+            let current_path = state
+                .binding_by_thing(pending.thing_id)
+                .map(|b| b.path.clone())
+                .unwrap_or_else(|| pending.path.clone());
+            let fresh = Event::fact(
+                pending.thing_id,
+                current_path,
+                pending.schema.clone(),
+                pending.payload.clone(),
+                ctx.principal().clone(),
+                origin,
+            );
+            match ctx.emit(fresh) {
+                Ok(_) => {
+                    state.pending_critical_facts.remove(&key);
+                }
+                Err(err) => {
+                    debug!(
+                        thing_id = %key.0,
+                        schema = %key.1,
+                        error = %err,
+                        "pending SafetyClass::Critical Fact still awaiting pinned grant"
+                    );
+                }
             }
         }
     }

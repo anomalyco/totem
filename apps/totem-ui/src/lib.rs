@@ -6,7 +6,6 @@
 
 pub mod client;
 pub mod fixtures;
-pub mod floorplan;
 pub mod protocol;
 pub mod sse;
 pub mod state;
@@ -22,24 +21,6 @@ pub type SceneEntry = (&'static str, fn(&mut State));
 
 /// Named headless scenes used by `--snap` and `totem-ui-snap`.
 pub const SCENES: &[SceneEntry] = &[
-    ("floorplan-dark", |s| {
-        s.color_scheme = ColorScheme::Dark;
-        s.section = Section::Home;
-        s.home_layout = HomeLayout::Floorplan;
-        s.floorplan_selected_pin = Some("/home/living/ceiling".to_owned());
-    }),
-    ("floorplan-light", |s| {
-        s.color_scheme = ColorScheme::Light;
-        s.section = Section::Home;
-        s.home_layout = HomeLayout::Floorplan;
-        s.floorplan_selected_pin = Some("/home/living/ceiling".to_owned());
-    }),
-    ("floorplan-edit-dark", |s| {
-        s.color_scheme = ColorScheme::Dark;
-        s.section = Section::Home;
-        s.home_layout = HomeLayout::Floorplan;
-        let _ = update(s, Msg::ToggleFloorplanEditMode);
-    }),
     ("home-dark", |s| {
         s.color_scheme = ColorScheme::Dark;
         s.section = Section::Home;
@@ -209,37 +190,27 @@ mod tests {
     }
 
     #[test]
-    fn switching_to_floorplan_and_clicking_pin_opens_inline_popover() {
+    fn home_defaults_to_grid_and_toggles_cleanly_between_grid_and_list() {
         let mut rt = make_runtime(true);
-        let (fx, fy) = rt
-            .find("home-layout-Floorplan")
-            .expect("Floorplan layout toggle button");
-        rt.pointer_down(fx, fy);
-        rt.pointer_up(fx, fy);
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.home_layout, HomeLayout::Floorplan);
-        assert!(rt.find("floorplan-popover").is_none());
+        assert_eq!(rt.state.home_layout, HomeLayout::Grid);
+        assert!(rt.find("home-layout-Grid").is_some());
+        assert!(rt.find("home-layout-List").is_some());
+        assert!(rt.find("home-layout-Floorplan").is_none());
+        assert!(rt.find("home-room-grid").is_some());
 
-        let (px, py) = rt
-            .find("fp-pin-/home/living/ceiling")
-            .expect("living ceiling pin");
-        rt.pointer_down(px, py);
-        rt.pointer_up(px, py);
+        let (lx, ly) = rt.find("home-layout-List").expect("List layout toggle");
+        rt.pointer_down(lx, ly);
+        rt.pointer_up(lx, ly);
         rt.frame(1.0 / 60.0);
-        assert!(rt.find("floorplan-popover").is_some());
-        assert_eq!(
-            rt.state.floorplan_selected_pin.as_deref(),
-            Some("/home/living/ceiling")
-        );
+        assert_eq!(rt.state.home_layout, HomeLayout::List);
+        assert!(rt.find("home-room-grid").is_none());
 
-        let (ex, ey) = rt
-            .find("floorplan-edit-toggle")
-            .expect("Edit layout button");
-        rt.pointer_down(ex, ey);
-        rt.pointer_up(ex, ey);
+        let (gx, gy) = rt.find("home-layout-Grid").expect("Grid layout toggle");
+        rt.pointer_down(gx, gy);
+        rt.pointer_up(gx, gy);
         rt.frame(1.0 / 60.0);
-        assert!(rt.state.floorplan_edit_mode);
-        assert!(rt.find("floorplan-popover").is_none());
+        assert_eq!(rt.state.home_layout, HomeLayout::Grid);
+        assert!(rt.find("home-room-grid").is_some());
     }
 
     #[test]
@@ -420,6 +391,62 @@ mod tests {
             })),
             "—"
         );
+    }
+
+    #[test]
+    fn unassigned_diagnostic_noise_is_hidden_from_home_and_rooms_sidebar() {
+        let mk = |id: &str, path: &str, accepted: &[&str]| crate::protocol::ThingRecord {
+            thing_id: crate::protocol::ThingId {
+                id: id.to_owned(),
+                generation: 1,
+            },
+            primary_path: path.to_owned(),
+            aliases: Vec::new(),
+            schemas_emitted: vec!["state@1".to_owned()],
+            schemas_accepted: accepted.iter().map(|s| (*s).to_owned()).collect(),
+            owner: Some("/adapters/ha-bridge".to_owned()),
+            created_at: String::new(),
+            mount_timestamps: std::collections::BTreeMap::new(),
+        };
+
+        let mut s = State::default();
+        let initial_things = s.things.len();
+        s.things.extend([
+            mk("u1", "/home/unassigned/phone_battery_level", &[]),
+            mk("u2", "/home/unassigned/kiosk_screen_brightness", &[]),
+            mk("u3", "/home/unassigned/sim_1_carrier", &[]),
+            mk("u4", "/home/unassigned/geocoded_location", &[]),
+            mk("u5", "/home/unassigned/sun_next_dawn", &[]),
+            mk("u6", "/home/unassigned/update.core", &[]),
+            mk("u7", "/home/unassigned/backup.automatic", &[]),
+            mk("u8", "/home/unassigned/tts.cloud", &[]),
+            mk("u9", "/home/unassigned/weather.forecast_home", &[]),
+        ]);
+
+        // System -> Paths still sees every Thing (all paths preserved).
+        assert_eq!(s.things.len(), initial_things + 9);
+
+        // Home rooms & ROOMS sidebar hide Unassigned completely when 0 controllable devices remain.
+        assert!(
+            !s.rooms().iter().any(|r| r.label == "Unassigned"),
+            "Unassigned must be hidden from ROOMS sidebar when it has 0 controllable devices"
+        );
+        assert!(
+            !s.grouped_things()
+                .iter()
+                .any(|(prefix, _)| prefix.ends_with("/unassigned")),
+            "Unassigned diagnostic sensors must not appear in Home"
+        );
+
+        // Adding a real controllable device in Unassigned surfaces Unassigned with count 1.
+        s.things
+            .push(mk("u10", "/home/unassigned/porch_plug", &["switch@1"]));
+        let unassigned = s
+            .rooms()
+            .into_iter()
+            .find(|r| r.label == "Unassigned")
+            .expect("Unassigned appears when it has a controllable device");
+        assert_eq!(unassigned.count, 1);
     }
 
     #[test]

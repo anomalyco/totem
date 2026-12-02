@@ -5,7 +5,6 @@
 //! Timeline, and plain-English approval requests.
 
 mod controls;
-mod floorplan;
 mod home;
 mod requests;
 mod routines;
