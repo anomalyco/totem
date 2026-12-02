@@ -3706,6 +3706,7 @@ dependencies = [
  "totem-adapter-state",
  "totem-adapter-sun",
  "totem-adapter-vault",
+ "totem-adapter-weather",
  "totem-adapter-zwave",
  "totem-core",
  "totem-protocol",

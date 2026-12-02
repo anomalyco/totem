@@ -21,7 +21,8 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use totem_adapter_aladdin::{build_aladdin_adapter, AladdinConfig};
+use totem_adapter_aladdin::{build_aladdin_adapter, AladdinApiMode, AladdinConfig};
+use totem_adapter_weather::{build_weather_adapter, WeatherConfig, WeatherProvider};
 use totem_adapter_clock::{build_clock_adapter, ClockConfig, ClockDriver, TickSchedule};
 use totem_adapter_discovery::{
     DiscoveryAdapter, DiscoveryAdapterConfig, DiscoveryListener, UdpMdnsListener, UdpSsdpListener,
@@ -557,6 +558,11 @@ impl DaemonRuntime {
         if let Some(energy) = config.energy.as_ref().filter(|section| section.enabled) {
             start_energy_adapter(&supervisor, grants.as_ref(), energy)?;
             enabled_adapters.push("energy");
+        }
+
+        if let Some(weather) = config.weather.as_ref().filter(|section| section.enabled) {
+            start_weather_adapter(&supervisor, grants.as_ref(), weather, vault_store.as_ref())?;
+            enabled_adapters.push("weather");
         }
 
         if let Some(federation) = config.federation.as_ref() {
@@ -1454,17 +1460,64 @@ fn start_aladdin_adapter(
             hosts: aladdin.allowed_hosts.clone(),
         }
     };
+    let mode = match aladdin.api_mode.trim().to_ascii_lowercase().as_str() {
+        "" | "legacy_rest" => AladdinApiMode::LegacyRest,
+        "genie_oauth2" => AladdinApiMode::GenieOAuth2,
+        other => {
+            return Err(adapter_failed(
+                "aladdin",
+                format!("unsupported aladdin.api_mode '{other}' (expected legacy_rest or genie_oauth2)"),
+            ));
+        }
+    };
     let config = AladdinConfig::new(
         aladdin.api_base_url.clone(),
         aladdin.secret_handle.clone(),
         egress,
     )
     .map_err(|err| adapter_failed("aladdin", err))?
+    .with_api_mode(mode)
     .with_clock_glob(aladdin.clock_glob.clone());
     let config = config
         .with_initial_doors(aladdin.initial_doors.clone())
         .map_err(|err| adapter_failed("aladdin", err))?;
     let app = build_aladdin_adapter(config).map_err(|err| adapter_failed("aladdin", err))?;
+    start_guarded_root_adapter(supervisor, grants, Arc::new(app) as Arc<dyn Adapter>)?;
+    Ok(())
+}
+
+fn start_weather_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    weather: &crate::config::WeatherSection,
+    vault_store: Option<&Arc<VaultStore>>,
+) -> Result<(), DaemonError> {
+    let provider = match weather.provider.trim().to_ascii_lowercase().as_str() {
+        "" | "metno" => WeatherProvider::MetNo {
+            latitude: weather.latitude,
+            longitude: weather.longitude,
+        },
+        "nws" => WeatherProvider::Nws {
+            forecast_path: weather.forecast_path.clone().ok_or_else(|| {
+                adapter_failed("weather", "weather.forecast_path is required for provider = \"nws\"")
+            })?,
+        },
+        other => {
+            return Err(adapter_failed(
+                "weather",
+                format!("unsupported weather.provider '{other}' (expected metno or nws)"),
+            ));
+        }
+    };
+    let mut cfg = WeatherConfig::new(provider)
+        .map_err(|err| adapter_failed("weather", err))?
+        .with_poll_interval(Duration::from_secs(weather.poll_interval_secs.max(60)));
+    cfg.owned_prefix = weather.owned_prefix.clone();
+    let store = vault_store
+        .cloned()
+        .unwrap_or_else(|| Arc::new(VaultStore::in_memory()));
+    let broker = Arc::new(EgressBroker::new(store));
+    let app = build_weather_adapter(cfg, broker).map_err(|err| adapter_failed("weather", err))?;
     start_guarded_root_adapter(supervisor, grants, Arc::new(app) as Arc<dyn Adapter>)?;
     Ok(())
 }

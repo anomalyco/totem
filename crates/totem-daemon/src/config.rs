@@ -348,6 +348,8 @@ pub struct DaemonConfig {
     pub clock: Option<ClockSection>,
     /// Optional sun Adapter section.
     pub sun: Option<SunSection>,
+    /// Optional weather Adapter section (Met.no / NWS).
+    pub weather: Option<WeatherSection>,
     /// Declarative Flow definitions.
     pub flows: FlowsSection,
     /// Optional HA bridge Adapter section.
@@ -1701,13 +1703,49 @@ impl fmt::Debug for MqttSection {
     }
 }
 
+/// Weather Adapter settings (public Met.no Locationforecast 2.0 or NWS).
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct WeatherSection {
+    /// Whether the Adapter is started.
+    pub enabled: bool,
+    /// Provider name: `"metno"` (default) or `"nws"`.
+    pub provider: String,
+    /// Latitude in degrees (`-90.0..=90.0`), used by Met.no.
+    pub latitude: f64,
+    /// Longitude in degrees (`-180.0..=180.0`), used by Met.no.
+    pub longitude: f64,
+    /// NWS forecast endpoint path (e.g. `"/gridpoints/EXAMPLE/1,1/forecast"`), used by NWS.
+    pub forecast_path: Option<String>,
+    /// Path prefix owned on the bus (default `"/weather"`).
+    pub owned_prefix: String,
+    /// Poll interval in seconds (clamped to `>= 60`, default `600`).
+    pub poll_interval_secs: u64,
+}
+
+impl Default for WeatherSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: "metno".to_string(),
+            latitude: 0.0,
+            longitude: 0.0,
+            forecast_path: None,
+            owned_prefix: "/weather".to_string(),
+            poll_interval_secs: 600,
+        }
+    }
+}
+
 /// Aladdin garage-door Adapter settings.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct AladdinSection {
     /// Whether the Adapter is started.
     pub enabled: bool,
-    /// Local API base URL of the bridge.
+    /// API dialect: `"legacy_rest"` (default) or `"genie_oauth2"`.
+    pub api_mode: String,
+    /// API base URL of the bridge or Genie cloud endpoint.
     pub api_base_url: String,
     /// Vault reference holding the account secret handle.
     pub secret_handle: String,
@@ -1723,6 +1761,7 @@ impl Default for AladdinSection {
     fn default() -> Self {
         Self {
             enabled: false,
+            api_mode: "legacy_rest".to_string(),
             api_base_url: String::new(),
             secret_handle: "secret://vault/aladdin".to_string(),
             allowed_hosts: Vec::new(),

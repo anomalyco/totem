@@ -60,6 +60,7 @@ totem-adapter-aladdin = { path = "../totem-adapter-aladdin" }
 totem-adapter-notify = { path = "../totem-adapter-notify" }
 totem-adapter-presence = { path = "../totem-adapter-presence" }
 totem-adapter-energy = { path = "../totem-adapter-energy" }
+totem-adapter-weather = { path = "../totem-adapter-weather" }
 totem-adapter-discovery = { path = "../totem-adapter-discovery" }
 totem-adapter-setup = { path = "../totem-adapter-setup" }
 totem-adapter-federation = { path = "../totem-adapter-federation" }
