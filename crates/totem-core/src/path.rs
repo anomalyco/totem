@@ -4,9 +4,10 @@
 //! UUIDv7 identifier plus a monotonic generation counter. Paths are mutable
 //! mounts pointing at a `ThingId`, and a single Thing may have multiple aliases.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
 
 use chrono::{DateTime, TimeZone, Utc};
 use parking_lot::RwLock;
@@ -16,6 +17,7 @@ use uuid::Uuid;
 
 use crate::error::CoreError;
 use crate::grant::PrincipalId;
+use crate::kernel::{KernelPathState, PathLookup};
 use crate::schema::SchemaName;
 
 static LAST_UTC_NANOS: AtomicI64 = AtomicI64::new(0);
@@ -428,49 +430,14 @@ pub struct ReplacementResult {
     pub rebound_paths: Vec<Path>,
 }
 
-#[derive(Debug, Default)]
-struct PathTreeState {
-    path_to_id: BTreeMap<Path, ThingId>,
-    things: HashMap<ThingId, ThingRecord>,
-    /// Reverse index of `path_to_id`, maintained by every mutation so lookups by
-    /// `ThingId` are O(1) instead of a scan over every mount. Each per-Thing vector is
-    /// kept sorted by `Path`, so it yields the same lexicographic order that iterating
-    /// `path_to_id` produced. An entry is dropped as soon as its last mount goes away.
-    id_to_paths: HashMap<ThingId, Vec<Path>>,
-}
-
-impl PathTreeState {
-    /// Records `path` as a mount of `id`, keeping the per-Thing vector sorted by `Path`.
-    fn index_mount(&mut self, id: ThingId, path: Path) {
-        let paths = self.id_to_paths.entry(id).or_default();
-        if let Err(pos) = paths.binary_search(&path) {
-            paths.insert(pos, path);
-        }
-    }
-
-    /// Drops `path` from the mounts of `id`, removing the entry once no mounts remain.
-    fn index_unmount(&mut self, id: ThingId, path: &Path) {
-        let now_empty = match self.id_to_paths.get_mut(&id) {
-            Some(paths) => {
-                if let Ok(pos) = paths.binary_search(path) {
-                    paths.remove(pos);
-                }
-                paths.is_empty()
-            }
-            None => false,
-        };
-        if now_empty {
-            self.id_to_paths.remove(&id);
-        }
-    }
-}
-
 /// In-memory mapping between mutable `Path` mounts and immutable `ThingId`s.
 ///
-/// Stores nothing on disk.
+/// Stores nothing on disk. This is the imperative shell around
+/// [`KernelPathState`]: it supplies the ambient clock and identity, and delegates every
+/// mount mutation to the pure core.
 #[derive(Debug, Default)]
 pub struct PathTree {
-    state: RwLock<PathTreeState>,
+    state: RwLock<KernelPathState>,
 }
 
 impl PathTree {
@@ -507,107 +474,45 @@ impl PathTree {
         schemas_accepted: Vec<SchemaName>,
         owner: Option<PrincipalId>,
     ) -> Result<ThingId, CoreError> {
+        // Identity and time are drawn here, in the shell — but only once the guard is held,
+        // so a mount is never stamped before it is actually visible (H3).
         let mut guard = self.state.write();
-        if guard.path_to_id.contains_key(&primary_path) {
-            return Err(CoreError::PathAlreadyMounted(primary_path.to_string()));
-        }
         let thing_id = ThingId::mint();
         let now = monotonic_utc_now();
-        let mut mount_timestamps = BTreeMap::new();
-        mount_timestamps.insert(primary_path.as_str().to_string(), now);
-        let record = ThingRecord {
-            thing_id,
-            primary_path: primary_path.clone(),
-            aliases: Vec::new(),
+        guard.register(
+            primary_path,
             schemas_emitted,
             schemas_accepted,
             owner,
-            created_at: now,
-            mount_timestamps,
-        };
-        guard.index_mount(thing_id, primary_path.clone());
-        guard.path_to_id.insert(primary_path, thing_id);
-        guard.things.insert(thing_id, record);
-        Ok(thing_id)
+            thing_id,
+            now,
+        )
     }
 
     /// Returns the registered owner principal for `thing_id`, if any.
     pub fn owner_of(&self, thing_id: ThingId) -> Option<PrincipalId> {
-        self.state
-            .read()
-            .things
-            .get(&thing_id)
-            .and_then(|rec| rec.owner.clone())
+        self.state.read().owner_of(thing_id)
     }
 
     /// Adds an additional alias path pointing to an existing `ThingId`.
     pub fn mount_alias(&self, thing_id: ThingId, alias: Path) -> Result<(), CoreError> {
         let mut guard = self.state.write();
-        if guard.path_to_id.contains_key(&alias) {
-            return Err(CoreError::PathAlreadyMounted(alias.to_string()));
-        }
-        let record = guard
-            .things
-            .get_mut(&thing_id)
-            .ok_or_else(|| CoreError::ThingNotFound(thing_id.to_string()))?;
         let now = monotonic_utc_now();
-        record.aliases.push(alias.clone());
-        record
-            .mount_timestamps
-            .insert(alias.as_str().to_string(), now);
-        guard.index_mount(thing_id, alias.clone());
-        guard.path_to_id.insert(alias, thing_id);
-        Ok(())
+        guard.mount_alias(thing_id, alias, now)
     }
 
     /// Moves a mounted path `from` to `to`, keeping the exact same `ThingId`.
     pub fn rename(&self, from: &Path, to: Path) -> Result<ThingId, CoreError> {
         let mut guard = self.state.write();
-        if guard.path_to_id.contains_key(&to) {
-            return Err(CoreError::PathAlreadyMounted(to.to_string()));
-        }
-        let thing_id = guard
-            .path_to_id
-            .remove(from)
-            .ok_or_else(|| CoreError::PathNotFound(from.to_string()))?;
         let now = monotonic_utc_now();
-        if let Some(record) = guard.things.get_mut(&thing_id) {
-            if &record.primary_path == from {
-                record.primary_path = to.clone();
-            } else {
-                record.aliases.retain(|p| p != from);
-                record.aliases.push(to.clone());
-            }
-            record.mount_timestamps.remove(from.as_str());
-            record.mount_timestamps.insert(to.as_str().to_string(), now);
-        }
-        guard.index_unmount(thing_id, from);
-        guard.index_mount(thing_id, to.clone());
-        guard.path_to_id.insert(to, thing_id);
-        Ok(thing_id)
+        guard.rename(from, to, now)
     }
 
     /// Removes a single path mount. If the primary path is removed and an alias
     /// exists, the first alias becomes primary; if no mounts remain, the Thing
     /// stays recorded by `ThingId` with no active mounts.
     pub fn unmount(&self, path: &Path) -> Result<ThingId, CoreError> {
-        let mut guard = self.state.write();
-        let thing_id = guard
-            .path_to_id
-            .remove(path)
-            .ok_or_else(|| CoreError::PathNotFound(path.to_string()))?;
-        guard.index_unmount(thing_id, path);
-        if let Some(record) = guard.things.get_mut(&thing_id) {
-            record.mount_timestamps.remove(path.as_str());
-            if &record.primary_path == path {
-                if !record.aliases.is_empty() {
-                    record.primary_path = record.aliases.remove(0);
-                }
-            } else {
-                record.aliases.retain(|p| p != path);
-            }
-        }
-        Ok(thing_id)
+        self.state.write().unmount(path)
     }
 
     /// Explicitly replaces the backing hardware mounted at `path`.
@@ -616,146 +521,93 @@ impl PathTree {
     /// and rebinds `path` and its aliases to the new identity. Old grants pinned
     /// to `previous_id` are never transferred.
     pub fn replace_hardware(&self, path: &Path) -> Result<ReplacementResult, CoreError> {
+        // Only the fresh identity bits come from the shell; the pure core derives the
+        // generation under the same guard that reads the previous identity, so two concurrent
+        // replacements can never install the same generation or move it backwards.
         let mut guard = self.state.write();
-        let previous_id = *guard
-            .path_to_id
-            .get(path)
-            .ok_or_else(|| CoreError::PathNotFound(path.to_string()))?;
-        let previous = guard
-            .things
-            .get(&previous_id)
-            .cloned()
-            .ok_or_else(|| CoreError::ThingNotFound(previous_id.to_string()))?;
-
-        let new_id = previous_id.mint_replacement();
+        let new_uuid = Uuid::now_v7();
         let now = monotonic_utc_now();
-
-        let mut rebound_paths = Vec::with_capacity(1 + previous.aliases.len());
-        rebound_paths.push(previous.primary_path.clone());
-        rebound_paths.extend(previous.aliases.iter().cloned());
-
-        let mut mount_timestamps = BTreeMap::new();
-        for p in &rebound_paths {
-            if let Some(previous_owner) = guard.path_to_id.insert(p.clone(), new_id) {
-                if previous_owner != previous_id {
-                    // The record's path list can name a path another Thing has since taken
-                    // over (a record keeps its `primary_path` after its last mount is
-                    // removed). Keep the reverse index an exact inverse of `path_to_id`, so
-                    // `paths_for` / `has_mounts` never report a mount that no longer exists.
-                    guard.index_unmount(previous_owner, p);
-                }
-            }
-            guard.index_mount(new_id, p.clone());
-            mount_timestamps.insert(p.as_str().to_string(), now);
-        }
-        // Invariant 1: the replaced Thing keeps NO active mounts, so its reverse-index
-        // entry goes away with them.
-        guard.id_to_paths.remove(&previous_id);
-
-        let new_record = ThingRecord {
-            thing_id: new_id,
-            primary_path: previous.primary_path,
-            aliases: previous.aliases,
-            schemas_emitted: previous.schemas_emitted,
-            schemas_accepted: previous.schemas_accepted,
-            owner: previous.owner,
-            created_at: now,
-            mount_timestamps,
-        };
-        guard.things.insert(new_id, new_record);
-
-        // Invariant 1: the replaced Thing keeps NO active mounts. `path_to_id` no longer points
-        // at `previous_id` and its reverse-index entry was dropped above, so `paths_for(previous_id)`
-        // is empty; clearing its aliases and per-mount timestamps makes `mounted_at(previous_id, ..)`
-        // return `None` as well, so no stale retained state or mount metadata from the
-        // decommissioned hardware can leak.
-        if let Some(previous_record) = guard.things.get_mut(&previous_id) {
-            previous_record.aliases.clear();
-            previous_record.mount_timestamps.clear();
-        }
-
-        Ok(ReplacementResult {
-            previous_id,
-            new_id,
-            rebound_paths,
-        })
+        guard.replace_hardware(path, new_uuid, now)
     }
 
     /// Resolves a path to its currently mounted `ThingId`.
     pub fn resolve(&self, path: &Path) -> Option<ThingId> {
-        self.state.read().path_to_id.get(path).copied()
+        self.state.read().resolve(path)
     }
 
     /// Returns all currently mounted paths (primary + aliases) for `thing_id`.
     ///
-    /// O(1) in the number of mounts in the tree: one hash lookup plus a clone of this
-    /// Thing's own paths. The order is lexicographic by `Path`, identical to the order a
-    /// scan of the path index produced.
+    /// O(log n) in the number of Things plus a clone of this Thing's own paths. The order is
+    /// lexicographic by `Path`.
     pub fn paths_for(&self, thing_id: ThingId) -> Vec<Path> {
-        let guard = self.state.read();
-        guard.id_to_paths.get(&thing_id).cloned().unwrap_or_default()
+        self.state.read().paths_for(thing_id)
     }
 
     /// Returns the primary path of `thing_id`, or `None` if it is not registered.
-    ///
-    /// Cheaper than `get`: one hash lookup and one `Path` clone, no record clone.
     pub fn primary_path_of(&self, thing_id: ThingId) -> Option<Path> {
-        self.state
-            .read()
-            .things
-            .get(&thing_id)
-            .map(|rec| rec.primary_path.clone())
+        self.state.read().primary_path_of(thing_id)
     }
 
     /// Returns `true` if `thing_id` currently has at least one mounted path.
-    ///
-    /// O(1) via the reverse index; equivalent to `!paths_for(thing_id).is_empty()`.
     pub fn has_mounts(&self, thing_id: ThingId) -> bool {
-        self.state
-            .read()
-            .id_to_paths
-            .get(&thing_id)
-            .is_some_and(|paths| !paths.is_empty())
+        self.state.read().has_mounts(thing_id)
     }
 
     /// Returns the `ThingRecord` for `thing_id`, if registered.
     pub fn get(&self, thing_id: ThingId) -> Option<ThingRecord> {
-        self.state.read().things.get(&thing_id).cloned()
+        self.state.read().get(thing_id)
     }
 
     /// Returns the timestamp at which `thing_id` was mounted at `path`, or `None` if
     /// `thing_id` is unknown or not currently mounted at `path` (which `GrantTable`
     /// treats fail-safely as newly mounted).
     pub fn mounted_at(&self, thing_id: ThingId, path: &Path) -> Option<DateTime<Utc>> {
-        let guard = self.state.read();
-        let record = guard.things.get(&thing_id)?;
-        record.mount_timestamps.get(path.as_str()).copied()
+        self.state.read().mounted_at(thing_id, path)
     }
 
     /// Lists all active Thing records that currently have at least one mounted path.
     pub fn list(&self) -> Vec<ThingRecord> {
-        let guard = self.state.read();
-        guard
-            .things
-            .values()
-            .filter(|rec| {
-                guard
-                    .id_to_paths
-                    .get(&rec.thing_id)
-                    .is_some_and(|paths| !paths.is_empty())
-            })
-            .cloned()
-            .collect()
+        self.state.read().list()
     }
 
     /// Returns all `(Path, ThingId)` mounts matching `glob`.
     pub fn match_glob(&self, glob: &PathGlob) -> Vec<(Path, ThingId)> {
-        let guard = self.state.read();
-        guard
-            .path_to_id
-            .iter()
-            .filter(|(p, _)| glob.matches(p))
-            .map(|(p, id)| (p.clone(), *id))
-            .collect()
+        self.state.read().match_glob(glob)
+    }
+}
+
+impl PathLookup for PathTree {
+    fn resolve(&self, path: &Path) -> Option<ThingId> {
+        PathTree::resolve(self, path)
+    }
+    fn paths_for(&self, thing_id: ThingId) -> Vec<Path> {
+        PathTree::paths_for(self, thing_id)
+    }
+    fn primary_path_of(&self, thing_id: ThingId) -> Option<Path> {
+        PathTree::primary_path_of(self, thing_id)
+    }
+    fn mounted_at(&self, thing_id: ThingId, path: &Path) -> Option<DateTime<Utc>> {
+        PathTree::mounted_at(self, thing_id, path)
+    }
+    fn has_mounts(&self, thing_id: ThingId) -> bool {
+        PathTree::has_mounts(self, thing_id)
+    }
+}
+
+impl PathLookup for Arc<PathTree> {
+    fn resolve(&self, path: &Path) -> Option<ThingId> {
+        PathTree::resolve(self, path)
+    }
+    fn paths_for(&self, thing_id: ThingId) -> Vec<Path> {
+        PathTree::paths_for(self, thing_id)
+    }
+    fn primary_path_of(&self, thing_id: ThingId) -> Option<Path> {
+        PathTree::primary_path_of(self, thing_id)
+    }
+    fn mounted_at(&self, thing_id: ThingId, path: &Path) -> Option<DateTime<Utc>> {
+        PathTree::mounted_at(self, thing_id, path)
+    }
+    fn has_mounts(&self, thing_id: ThingId) -> bool {
+        PathTree::has_mounts(self, thing_id)
     }
 }

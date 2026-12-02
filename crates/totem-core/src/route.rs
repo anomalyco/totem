@@ -164,8 +164,11 @@ impl Route {
     }
 
     /// Returns `true` if this route is allowed to act as a request handler.
+    ///
+    /// Delegates to the pure core's single definition so the shell and the core can never
+    /// drift on the M4 handler predicate.
     pub fn is_request_handler(&self) -> bool {
-        self.role == RouteRole::Handler && self.subscriber_class != SubscriberClass::Storage
+        crate::kernel::route_is_request_handler(self.role, self.subscriber_class)
     }
 }
 

@@ -7,16 +7,15 @@
 //! - `SafetyClass`: distinguishing `Standard` vs `Critical` schemas for
 //!   newly mounted Thing protection under path-glob grants.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use utoipa::ToSchema;
 
 use crate::error::CoreError;
+use crate::kernel::{KernelSchemaState, SchemaLookup};
 
 /// Validated versioned schema identifier in the form `name@major` (e.g. `reading@1`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
@@ -293,12 +292,12 @@ impl Schema {
 
 /// In-memory registry of versioned schemas.
 ///
-/// Descriptors are stored behind `Arc` so hot-path callers can share a descriptor with a
-/// cheap reference-count bump instead of deep-cloning the JSON Schema and description on
-/// every emit and every route delivery check.
+/// Stores nothing on disk. This is the imperative shell around [`KernelSchemaState`]:
+/// descriptors are shared behind `Arc` so hot-path callers pay a reference-count bump instead
+/// of deep-cloning a JSON Schema, and every registration decision is the pure core's.
 #[derive(Debug)]
 pub struct SchemaRegistry {
-    schemas: RwLock<BTreeMap<SchemaName, Arc<Schema>>>,
+    schemas: RwLock<KernelSchemaState>,
 }
 
 impl Default for SchemaRegistry {
@@ -310,70 +309,20 @@ impl Default for SchemaRegistry {
 impl SchemaRegistry {
     /// Creates a `SchemaRegistry` pre-populated with core system schemas.
     pub fn new() -> Self {
-        let mut map = BTreeMap::new();
-        let builtins = [
-            Schema::new(
-                SchemaName::grant_ask(),
-                json!({ "type": "object", "required": ["approval_id", "correlation_id", "payload_hash", "expires_at"] }),
-            )
-            .with_description("Emitted when a request suspends waiting for explicit human approval"),
-            Schema::new(
-                SchemaName::grant_approved(),
-                json!({ "type": "object", "required": ["approval_id", "correlation_id", "payload_hash", "expires_at", "approved"] }),
-            )
-            .with_description("Emitted by an authorized approver to release a suspended Ask request"),
-            Schema::new(
-                SchemaName::grant_denied(),
-                json!({ "type": "object", "required": ["approval_id", "correlation_id", "payload_hash", "expires_at", "approved"] }),
-            )
-            .with_description("Emitted by an authorized approver to reject a suspended Ask request"),
-            Schema::new(
-                SchemaName::grant_revoked(),
-                json!({ "type": "object", "required": ["principal", "grant_epoch"] }),
-            )
-            .with_description("Emitted when a principal's grant epoch advances due to revocation"),
-            Schema::new(
-                SchemaName::request_rejected(),
-                json!({ "type": "object", "required": ["correlation_id", "reason"] }),
-            )
-            .with_description("Synthetically emitted by the bus when a request cannot be satisfied"),
-            Schema::new(
-                SchemaName::adapter_health(),
-                json!({ "type": "object", "required": ["adapter", "status"] }),
-            )
-            .with_retained(true)
-            .with_description("Retained adapter lifecycle status"),
-            Schema::new(
-                SchemaName::path_mount(),
-                json!({ "type": "object" }),
-            )
-            .with_description("Reserved schema used when evaluating BusAction::Mount grants"),
-        ];
-        for schema in builtins {
-            map.insert(schema.name.clone(), Arc::new(schema));
-        }
         Self {
-            schemas: RwLock::new(map),
+            schemas: RwLock::new(KernelSchemaState::new()),
         }
     }
 
     /// Registers a schema. Re-registering an identical descriptor is idempotent;
     /// re-registering with conflicting metadata or JSON schema fails.
     pub fn register(&self, schema: Schema) -> Result<(), CoreError> {
-        let mut guard = self.schemas.write();
-        if let Some(existing) = guard.get(&schema.name) {
-            if **existing == schema {
-                return Ok(());
-            }
-            return Err(CoreError::SchemaConflict(schema.name.to_string()));
-        }
-        guard.insert(schema.name.clone(), Arc::new(schema));
-        Ok(())
+        self.schemas.write().register(schema)
     }
 
     /// Looks up a schema by exact `SchemaName`.
     pub fn get(&self, name: &SchemaName) -> Option<Schema> {
-        self.schemas.read().get(name).map(|s| (**s).clone())
+        self.schemas.read().get(name)
     }
 
     /// Looks up a schema by exact `SchemaName` and shares it without deep-cloning the
@@ -382,37 +331,38 @@ impl SchemaRegistry {
     /// Used on the per-event hot path where the caller only needs to read the descriptor's
     /// flags and JSON Schema, never to own a mutable copy.
     pub(crate) fn get_arc(&self, name: &SchemaName) -> Option<Arc<Schema>> {
-        self.schemas.read().get(name).cloned()
+        self.schemas.read().get_arc(name)
     }
 
     /// Lists all registered schemas in deterministic sorted order.
     pub fn list(&self) -> Vec<Schema> {
-        self.schemas
-            .read()
-            .values()
-            .map(|s| (**s).clone())
-            .collect()
+        self.schemas.read().list()
     }
 
     /// Returns `true` if the schema is registered as `retained` and NOT `ephemeral`.
     pub fn is_retained(&self, name: &SchemaName) -> bool {
-        self.schemas
-            .read()
-            .get(name)
-            .is_some_and(|s| s.retained && !s.ephemeral)
+        self.schemas.read().is_retained(name)
     }
 
     /// Returns `true` if the schema is registered as `ephemeral`.
     pub fn is_ephemeral(&self, name: &SchemaName) -> bool {
-        self.schemas.read().get(name).is_some_and(|s| s.ephemeral)
+        self.schemas.read().is_ephemeral(name)
     }
 
     /// Returns the `SafetyClass` of a schema (defaults to `Standard` if unregistered).
     pub fn safety_class(&self, name: &SchemaName) -> SafetyClass {
-        self.schemas
-            .read()
-            .get(name)
-            .map(|s| s.safety)
-            .unwrap_or(SafetyClass::Standard)
+        self.schemas.read().safety_class(name)
+    }
+}
+
+impl SchemaLookup for SchemaRegistry {
+    fn schema_arc(&self, name: &SchemaName) -> Option<Arc<Schema>> {
+        self.schemas.read().get_arc(name)
+    }
+}
+
+impl SchemaLookup for Arc<SchemaRegistry> {
+    fn schema_arc(&self, name: &SchemaName) -> Option<Arc<Schema>> {
+        self.schemas.read().get_arc(name)
     }
 }

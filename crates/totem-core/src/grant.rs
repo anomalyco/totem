@@ -23,10 +23,9 @@
 //!    downgrades to `Ask` (or `Deny` if the policy adapter is inactive).
 //! 6. **Default `Deny`:** if no grant matches, access is denied.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -43,7 +42,8 @@ use uuid::Uuid;
 
 use crate::error::{CoreError, ManifestError};
 use crate::event::{Origin, Provenance};
-use crate::path::{monotonic_utc_now, Path, PathGlob, PathTree, ThingId};
+use crate::kernel::{GrantEvaluator, IdGen, KernelGrantState, PathLookup};
+use crate::path::{monotonic_utc_now, Path, PathGlob, ThingId};
 use crate::route::RouteFilter;
 use crate::schema::{SafetyClass, SchemaName, SchemaPattern, SubscriberClass};
 
@@ -454,7 +454,10 @@ impl GrantTarget {
     }
 
     /// Conservative subset check used in monotonic child delegation and token scoping.
-    pub fn is_subset_of(&self, parent: &GrantTarget, tree: &PathTree) -> bool {
+    ///
+    /// Takes any pure mount lookup ([`PathLookup`]): the shared `PathTree` shell or the pure
+    /// [`crate::kernel::KernelPathState`].
+    pub fn is_subset_of<P: PathLookup + ?Sized>(&self, parent: &GrantTarget, tree: &P) -> bool {
         match (self, parent) {
             (Self::Thing(c), Self::Thing(p)) => c == p,
             (Self::Thing(c), Self::ExactPath(p)) => tree.paths_for(*c).iter().any(|cp| cp == p),
@@ -472,7 +475,7 @@ impl GrantTarget {
 
     /// Conservative overlap check: returns `true` if there could exist a `(ThingId, Path)`
     /// matched by both `self` and `other`.
-    pub fn may_overlap(&self, other: &GrantTarget, tree: &PathTree) -> bool {
+    pub fn may_overlap<P: PathLookup + ?Sized>(&self, other: &GrantTarget, tree: &P) -> bool {
         match (self, other) {
             (Self::Thing(a), Self::Thing(b)) => a == b,
             (Self::Thing(t), Self::ExactPath(p)) | (Self::ExactPath(p), Self::Thing(t)) => {
@@ -520,16 +523,6 @@ fn path_globs_may_overlap(a: &PathGlob, b: &PathGlob) -> bool {
         .iter()
         .zip(b_core.iter())
         .all(|(x, y)| *x == "*" || *y == "*" || x == y)
-}
-
-fn schema_patterns_may_overlap(a: &SchemaPattern, b: &SchemaPattern) -> bool {
-    match (a, b) {
-        (SchemaPattern::Any, _) | (_, SchemaPattern::Any) => true,
-        (SchemaPattern::Family(fa), SchemaPattern::Family(fb)) => fa == fb,
-        (SchemaPattern::Family(f), SchemaPattern::Exact(e))
-        | (SchemaPattern::Exact(e), SchemaPattern::Family(f)) => e.family() == f,
-        (SchemaPattern::Exact(ea), SchemaPattern::Exact(eb)) => ea == eb,
-    }
 }
 
 /// Rate limit and cooldown policy attached to a Grant (Invariant 3).
@@ -810,7 +803,7 @@ impl StreamCapabilityToken {
     }
 
     /// Returns `true` if this token's `(target, schema)` scope covers the entire `RouteFilter` (M8).
-    pub fn allows_filter(&self, filter: &RouteFilter, paths: &PathTree) -> bool {
+    pub fn allows_filter<P: PathLookup + ?Sized>(&self, filter: &RouteFilter, paths: &P) -> bool {
         filter.target.is_subset_of(&self.target, paths) && filter.schema.is_subset_of(&self.schema)
     }
 
@@ -921,115 +914,46 @@ pub struct EffectiveChildGrants {
     pub parent_links: Vec<(Uuid, Uuid)>,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct PrincipalMeta {
-    kind: PrincipalKind,
-    subscriber_class: SubscriberClass,
-}
-
-/// Effect rank used as the final tie-breaker of grant specificity ordering.
-fn effect_rank(effect: GrantEffect) -> u8 {
-    match effect {
-        GrantEffect::Allow => 0u8,
-        GrantEffect::Ask => 1u8,
-        GrantEffect::Deny => 2u8,
-    }
-}
-
-/// A grant plus its precomputed evaluation keys, as stored in the per-principal index.
-///
-/// The keys are exactly the ones [`compare_grant_specificity`] derives from a `Grant`, so
-/// winner selection on the evaluation hot path never calls `GrantTarget::specificity()`,
-/// `PathGlob::segments()` or `SchemaPattern::specificity()`.
-struct IndexedGrant {
-    grant: Arc<Grant>,
-    /// Precomputed `GrantTarget::specificity()`.
-    target_specificity: (u8, u8, usize, usize, usize),
-    /// Precomputed `SchemaPattern::specificity()`.
-    schema_specificity: u8,
-    /// Precomputed [`effect_rank`] of `grant.effect`.
-    effect_rank: u8,
-}
-
-impl IndexedGrant {
-    fn new(grant: Arc<Grant>) -> Self {
-        let target_specificity = grant.target.specificity();
-        let schema_specificity = grant.schema.specificity();
-        let effect_rank = effect_rank(grant.effect);
-        Self {
-            grant,
-            target_specificity,
-            schema_specificity,
-            effect_rank,
-        }
-    }
-
-    /// Ordering identical to [`compare_grant_specificity`], from precomputed keys.
-    fn cmp_specificity(&self, other: &Self) -> std::cmp::Ordering {
-        self.target_specificity
-            .cmp(&other.target_specificity)
-            .then_with(|| self.schema_specificity.cmp(&other.schema_specificity))
-            .then_with(|| self.effect_rank.cmp(&other.effect_rank))
-    }
-}
-
 struct GrantTableState {
-    /// Flat list in insertion order; source of truth for listing and revocation.
-    grants: Vec<Arc<Grant>>,
-    /// Per-principal index over `grants`, each list in the same insertion order as `grants`,
-    /// so evaluation scans only the grants owned by the evaluated principal and still sees
-    /// them in the order the flat list would have produced.
-    by_principal: HashMap<PrincipalId, Vec<IndexedGrant>>,
-    policy_active: bool,
-    policy_principals: Vec<PrincipalId>,
-    principals: HashMap<PrincipalId, PrincipalMeta>,
+    /// The pure grant state: evaluation, mutation, cascading revocation, delegation, epochs.
+    kernel: KernelGrantState,
     /// Per-principal epoch senders. A sender is created on first use and is NEVER removed or
     /// replaced (including by `unregister_principal`), so a `watch::Receiver` obtained from
     /// `watch_epoch` keeps observing the authoritative epoch for the life of the process.
     /// Long-lived streams rely on this: comparing the watched epoch against the epoch a
     /// capability token was minted at is equivalent to re-verifying the token's live epoch.
     principal_epochs: HashMap<PrincipalId, watch::Sender<GrantEpoch>>,
-    /// Maps parent grant ID -> derived child grant IDs for cascading revocation (H1).
-    derived_grants: HashMap<Uuid, Vec<Uuid>>,
-    /// Maps parent principal -> child principals for cascading Deny propagation (H1).
-    child_principals: HashMap<PrincipalId, Vec<PrincipalId>>,
-    /// Maps child principal -> parent principal for runtime full-ancestry evaluation (H1).
-    parent_of: HashMap<PrincipalId, PrincipalId>,
 }
 
 impl GrantTableState {
-    /// Appends `grant` to the flat list AND the per-principal index, keeping both in sync
-    /// and preserving insertion order in each.
-    fn push_grant(&mut self, grant: Grant) {
-        let grant = Arc::new(grant);
-        let indexed = IndexedGrant::new(Arc::clone(&grant));
-        let principal = grant.principal.clone();
-        self.grants.push(grant);
-        self.by_principal.entry(principal).or_default().push(indexed);
-    }
-
-    /// Drops every indexed grant whose id appears in `ids`, keeping the index in sync with a
-    /// flat-list removal of exactly those ids.
-    fn prune_index(&mut self, ids: &HashSet<Uuid>) {
-        if ids.is_empty() {
-            return;
-        }
-        for list in self.by_principal.values_mut() {
-            if list.iter().any(|indexed| ids.contains(&indexed.grant.id)) {
-                list.retain(|indexed| !ids.contains(&indexed.grant.id));
+    /// Publishes pure epoch bumps to the per-principal broadcast channels.
+    fn publish_epochs(&mut self, bumps: &[(PrincipalId, GrantEpoch)]) {
+        for (principal, epoch) in bumps {
+            if let Some(tx) = self.principal_epochs.get(principal) {
+                tx.send_replace(*epoch);
+            } else {
+                let (tx, _rx) = watch::channel(*epoch);
+                self.principal_epochs.insert(principal.clone(), tx);
             }
         }
-        // Drop principals that no longer hold any grant so a long-lived table cannot
-        // accumulate one empty entry per churned principal (child adapters, per-client
-        // principals).
-        self.by_principal.retain(|_, list| !list.is_empty());
+    }
+
+    /// Ensures a broadcast channel exists for `principal`.
+    fn ensure_epoch_channel(&mut self, principal: &PrincipalId) {
+        let epoch = self.kernel.current_epoch(principal);
+        self.principal_epochs
+            .entry(principal.clone())
+            .or_insert_with(|| watch::channel(epoch).0);
     }
 }
 
 /// Fail-closed in-memory Grant enforcement table.
+///
+/// This is the imperative shell around [`KernelGrantState`]: it owns the per-principal epoch
+/// broadcast channels and the ephemeral token-signing key, and delegates every decision to
+/// the pure core. Nothing about evaluation, mutation or delegation is duplicated here.
 pub struct GrantTable {
     state: RwLock<GrantTableState>,
-    global_epoch: AtomicU64,
     /// Ephemeral per-process HMAC key generated from OS CSPRNG (never persisted to disk, M8).
     token_secret: [u8; 32],
 }
@@ -1038,9 +962,9 @@ impl fmt::Debug for GrantTable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let guard = self.state.read();
         f.debug_struct("GrantTable")
-            .field("grant_count", &guard.grants.len())
-            .field("policy_active", &guard.policy_active)
-            .field("global_epoch", &self.global_epoch.load(Ordering::Relaxed))
+            .field("grant_count", &guard.kernel.grants().len())
+            .field("policy_active", &guard.kernel.is_policy_active())
+            .field("global_epoch", &guard.kernel.global_epoch())
             .finish()
     }
 }
@@ -1059,29 +983,11 @@ impl GrantTable {
         getrandom::fill(&mut token_secret)
             .expect("OS CSPRNG failed to generate ephemeral token secret");
 
-        let mut principals = HashMap::new();
-        principals.insert(
-            PrincipalId::root(),
-            PrincipalMeta {
-                kind: PrincipalKind::Human,
-                subscriber_class: SubscriberClass::Standard,
-            },
-        );
-
         Self {
             state: RwLock::new(GrantTableState {
-                grants: Vec::new(),
-                by_principal: HashMap::new(),
-                // M2: Start fail-closed on Ask until a policy adapter registers.
-                policy_active: false,
-                policy_principals: Vec::new(),
-                principals,
+                kernel: KernelGrantState::new(),
                 principal_epochs: HashMap::new(),
-                derived_grants: HashMap::new(),
-                child_principals: HashMap::new(),
-                parent_of: HashMap::new(),
             }),
-            global_epoch: AtomicU64::new(1),
             token_secret,
         }
     }
@@ -1095,53 +1001,30 @@ impl GrantTable {
         kind: PrincipalKind,
         subscriber_class: SubscriberClass,
     ) {
-        let fixed_class = if kind == PrincipalKind::LlmAgent {
-            SubscriberClass::Agent
-        } else {
-            subscriber_class
-        };
         let mut guard = self.state.write();
-        guard.principals.insert(
-            principal.clone(),
-            PrincipalMeta {
-                kind,
-                subscriber_class: fixed_class,
-            },
-        );
         guard
-            .principal_epochs
-            .entry(principal)
-            .or_insert_with(|| watch::channel(GrantEpoch(1)).0);
+            .kernel
+            .register_principal(principal.clone(), kind, subscriber_class);
+        guard.ensure_epoch_channel(&principal);
     }
 
     /// Returns the registered [`PrincipalKind`] for `principal`, defaulting fail-safely to
     /// [`PrincipalKind::Adapter`] (never `Human`).
     pub fn principal_kind(&self, principal: &PrincipalId) -> PrincipalKind {
-        self.state
-            .read()
-            .principals
-            .get(principal)
-            .map(|m| m.kind)
-            .unwrap_or(PrincipalKind::Adapter)
+        self.state.read().kernel.principal_kind(principal)
     }
 
     /// Returns the fixed [`SubscriberClass`] for `principal` (defaults to `Standard` if unregistered).
     pub fn subscriber_class(&self, principal: &PrincipalId) -> SubscriberClass {
-        self.state
-            .read()
-            .principals
-            .get(principal)
-            .map(|m| m.subscriber_class)
-            .unwrap_or(SubscriberClass::Standard)
+        self.state.read().kernel.subscriber_class(principal)
     }
 
     /// Returns `Some(SubscriberClass)` if `principal` was explicitly registered.
     pub fn registered_subscriber_class(&self, principal: &PrincipalId) -> Option<SubscriberClass> {
         self.state
             .read()
-            .principals
-            .get(principal)
-            .map(|m| m.subscriber_class)
+            .kernel
+            .registered_subscriber_class(principal)
     }
 
     /// Returns the registered [`PrincipalKind`] and, when `principal` is explicitly
@@ -1154,16 +1037,12 @@ impl GrantTable {
         &self,
         principal: &PrincipalId,
     ) -> (PrincipalKind, Option<SubscriberClass>) {
-        let guard = self.state.read();
-        match guard.principals.get(principal) {
-            Some(meta) => (meta.kind, Some(meta.subscriber_class)),
-            None => (PrincipalKind::Adapter, None),
-        }
+        self.state.read().kernel.principal_meta(principal)
     }
 
     /// Returns `true` if `principal` is explicitly registered in the table.
     pub fn is_principal_registered(&self, principal: &PrincipalId) -> bool {
-        self.state.read().principals.contains_key(principal)
+        self.state.read().kernel.is_principal_registered(principal)
     }
 
     /// Removes a stopped non-root adapter's registration and parent/child links so the name
@@ -1172,32 +1051,17 @@ impl GrantTable {
         if principal.is_root() {
             return;
         }
-        let mut guard = self.state.write();
-        guard.principals.remove(principal);
-        if let Some(parent) = guard.parent_of.remove(principal) {
-            if let Some(siblings) = guard.child_principals.get_mut(&parent) {
-                siblings.retain(|c| c != principal);
-            }
-        }
+        self.state.write().kernel.unregister_principal(principal);
     }
 
     /// Clears any stale parent link when starting a top-level root adapter.
     pub(crate) fn clear_parent_link(&self, principal: &PrincipalId) {
-        let mut guard = self.state.write();
-        if let Some(parent) = guard.parent_of.remove(principal) {
-            if let Some(siblings) = guard.child_principals.get_mut(&parent) {
-                siblings.retain(|c| c != principal);
-            }
-        }
+        self.state.write().kernel.clear_parent_link(principal);
     }
 
     /// Returns `true` if `principal` currently holds any grants (including expired/Deny).
     pub fn has_any_grants(&self, principal: &PrincipalId) -> bool {
-        self.state
-            .read()
-            .grants
-            .iter()
-            .any(|g| &g.principal == principal)
+        self.state.read().kernel.has_any_grants(principal)
     }
 
     /// Marks whether a policy adapter / approval handler is currently active.
@@ -1205,37 +1069,32 @@ impl GrantTable {
     /// When set to `false` (policy adapter absent, crashed, or removed), the core keeps
     /// enforcing the last compiled grants and fails closed on `Ask` and unknowns.
     pub fn set_policy_active(&self, active: bool) {
-        self.state.write().policy_active = active;
+        self.state.write().kernel.set_policy_active(active);
     }
 
     /// Returns whether a policy adapter is currently active.
     pub fn is_policy_active(&self) -> bool {
-        self.state.read().policy_active
+        self.state.read().kernel.is_policy_active()
     }
 
     /// Returns `true` if `principal` is a registered policy adapter.
     pub fn is_policy_principal(&self, principal: &PrincipalId) -> bool {
-        self.state.read().policy_principals.contains(principal)
+        self.state.read().kernel.is_policy_principal(principal)
     }
 
     /// Registers a principal as a policy adapter so self-elevation checks apply to it
     /// and marks `policy_active = true`.
     pub fn register_policy_principal(&self, principal: PrincipalId) {
-        let mut guard = self.state.write();
-        if !guard.policy_principals.contains(&principal) {
-            guard.policy_principals.push(principal);
-        }
-        guard.policy_active = true;
+        self.state.write().kernel.register_policy_principal(principal);
     }
 
     /// Unregisters a stopped policy adapter; transitions to fail-closed (`policy_active = false`)
     /// if no policy adapters remain registered.
     pub fn unregister_policy_principal(&self, principal: &PrincipalId) {
-        let mut guard = self.state.write();
-        guard.policy_principals.retain(|p| p != principal);
-        if guard.policy_principals.is_empty() {
-            guard.policy_active = false;
-        }
+        self.state
+            .write()
+            .kernel
+            .unregister_policy_principal(principal);
     }
 
     /// Adds a grant to the table, enforcing policy-adapter self-elevation prevention.
@@ -1243,41 +1102,23 @@ impl GrantTable {
     /// A policy adapter can NEVER grant or widen permissions for itself or for root;
     /// only `PrincipalId::root()` can modify a policy adapter's grants.
     pub fn add_grant(&self, grant: Grant) -> Result<Uuid, CoreError> {
-        let mut guard = self.state.write();
-        Self::check_grant_mutation_allowed(&guard, &grant.issued_by, &grant.principal)?;
-        let id = grant.id;
         let principal = grant.principal.clone();
-        if let Some(parent_id) = grant.parent_grant_id {
-            guard.derived_grants.entry(parent_id).or_default().push(id);
-        }
-        guard.push_grant(grant);
-        guard
-            .principal_epochs
-            .entry(principal)
-            .or_insert_with(|| watch::channel(GrantEpoch(1)).0);
+        let mut guard = self.state.write();
+        // The clock is read under the guard, so the H3 ceiling is at least as late as the
+        // grant becomes visible.
+        let now = monotonic_utc_now();
+        let id = guard.kernel.add_grant(grant, now)?;
+        guard.ensure_epoch_channel(&principal);
         Ok(id)
     }
 
     /// Authenticated grant addition deriving `issued_by` strictly from `actor` (M2).
-    pub fn add_grant_as(&self, actor: &PrincipalId, mut grant: Grant) -> Result<Uuid, CoreError> {
-        let mut guard = self.state.write();
-        if !actor.is_root() && !guard.policy_principals.contains(actor) {
-            return Err(CoreError::Denied(format!(
-                "principal '{actor}' is not authorized to add grants"
-            )));
-        }
-        grant.issued_by = actor.clone();
-        Self::check_grant_mutation_allowed(&guard, actor, &grant.principal)?;
-        let id = grant.id;
+    pub fn add_grant_as(&self, actor: &PrincipalId, grant: Grant) -> Result<Uuid, CoreError> {
         let principal = grant.principal.clone();
-        if let Some(parent_id) = grant.parent_grant_id {
-            guard.derived_grants.entry(parent_id).or_default().push(id);
-        }
-        guard.push_grant(grant);
-        guard
-            .principal_epochs
-            .entry(principal)
-            .or_insert_with(|| watch::channel(GrantEpoch(1)).0);
+        let mut guard = self.state.write();
+        let now = monotonic_utc_now();
+        let id = guard.kernel.add_grant_as(actor, grant, now)?;
+        guard.ensure_epoch_channel(&principal);
         Ok(id)
     }
 
@@ -1290,78 +1131,10 @@ impl GrantTable {
         effective: &EffectiveChildGrants,
     ) -> Result<(), CoreError> {
         let mut guard = self.state.write();
-        for grant in &effective.bus_grants {
-            if grant.principal != *child {
-                return Err(CoreError::Denied(format!(
-                    "delegated grant principal '{}' does not match child '{child}'",
-                    grant.principal
-                )));
-            }
-            if grant.principal.is_root() || guard.policy_principals.contains(&grant.principal) {
-                return Err(CoreError::PolicySelfElevation(format!(
-                    "cannot delegate grants onto protected principal '{}'",
-                    grant.principal
-                )));
-            }
-        }
-
-        if parent == child {
-            return Err(CoreError::Denied(format!(
-                "principal '{child}' cannot be its own parent"
-            )));
-        }
-
-        let child_list = guard.child_principals.entry(parent.clone()).or_default();
-        if !child_list.contains(child) {
-            child_list.push(child.clone());
-        }
-        guard.parent_of.insert(child.clone(), parent.clone());
-
-        for grant in &effective.bus_grants {
-            if let Some(pid) = grant.parent_grant_id {
-                guard
-                    .derived_grants
-                    .entry(pid)
-                    .or_default()
-                    .push(grant.id);
-            }
-            guard.push_grant(grant.clone());
-        }
-        for &(parent_gid, child_gid) in &effective.parent_links {
-            let children = guard.derived_grants.entry(parent_gid).or_default();
-            if !children.contains(&child_gid) {
-                children.push(child_gid);
-            }
-        }
         guard
-            .principal_epochs
-            .entry(child.clone())
-            .or_insert_with(|| watch::channel(GrantEpoch(1)).0);
-        Ok(())
-    }
-
-    fn check_grant_mutation_allowed(
-        guard: &GrantTableState,
-        actor: &PrincipalId,
-        target_principal: &PrincipalId,
-    ) -> Result<(), CoreError> {
-        if !actor.is_root() {
-            if target_principal == actor && guard.policy_principals.contains(actor) {
-                return Err(CoreError::PolicySelfElevation(format!(
-                    "policy adapter '{actor}' cannot modify its own grants"
-                )));
-            }
-            if target_principal.is_root() {
-                return Err(CoreError::PolicySelfElevation(format!(
-                    "principal '{actor}' cannot modify root grants"
-                )));
-            }
-            if guard.policy_principals.contains(target_principal) {
-                return Err(CoreError::PolicySelfElevation(format!(
-                    "only root may modify grants for policy adapter '{target_principal}'"
-                )));
-            }
-        }
+            .kernel
+            .install_delegated_grants(parent, child, effective)?;
+        guard.ensure_epoch_channel(child);
         Ok(())
     }
 
@@ -1369,44 +1142,9 @@ impl GrantTable {
     /// derived child grants (H1), and advancing `GrantEpoch` for every affected principal.
     pub fn revoke_grant(&self, grant_id: Uuid, actor: &PrincipalId) -> Result<GrantEpoch, CoreError> {
         let mut guard = self.state.write();
-        if !actor.is_root() && !guard.policy_principals.contains(actor) {
-            return Err(CoreError::Denied(format!(
-                "principal '{actor}' is not authorized to revoke grants"
-            )));
-        }
-        let pos = guard
-            .grants
-            .iter()
-            .position(|g| g.id == grant_id)
-            .ok_or_else(|| CoreError::Denied(format!("grant '{grant_id}' not found")))?;
-
-        let target_principal = guard.grants[pos].principal.clone();
-        Self::check_grant_mutation_allowed(&guard, actor, &target_principal)?;
-
-        // H1: BFS cascade-revoke all transitively derived child grants.
-        let to_remove = Self::collect_cascade_grant_ids(&guard, &[grant_id]);
-        let mut affected_principals: HashSet<PrincipalId> = HashSet::new();
-        affected_principals.insert(target_principal.clone());
-        for g in &guard.grants {
-            if to_remove.contains(&g.id) {
-                affected_principals.insert(g.principal.clone());
-            }
-        }
-
-        guard.grants.retain(|g| !to_remove.contains(&g.id));
-        guard.prune_index(&to_remove);
-        for id in &to_remove {
-            guard.derived_grants.remove(id);
-        }
-
-        let mut target_epoch = GrantEpoch(1);
-        for p in affected_principals {
-            let ep = self.bump_epoch_locked(&mut guard, &p);
-            if p == target_principal {
-                target_epoch = ep;
-            }
-        }
-        Ok(target_epoch)
+        let (epoch, bumps) = guard.kernel.revoke_grant_detailed(grant_id, actor)?;
+        guard.publish_epochs(&bumps);
+        Ok(epoch)
     }
 
     /// Revokes all grants for `principal`, cascading revocation to all derived child
@@ -1417,158 +1155,50 @@ impl GrantTable {
         actor: &PrincipalId,
     ) -> Result<GrantEpoch, CoreError> {
         let mut guard = self.state.write();
-        if !actor.is_root() && !guard.policy_principals.contains(actor) {
-            return Err(CoreError::Denied(format!(
-                "principal '{actor}' is not authorized to revoke grants"
-            )));
-        }
-        Self::check_grant_mutation_allowed(&guard, actor, principal)?;
-
-        let root_ids: Vec<Uuid> = guard
-            .grants
-            .iter()
-            .filter(|g| &g.principal == principal)
-            .map(|g| g.id)
-            .collect();
-        let to_remove = Self::collect_cascade_grant_ids(&guard, &root_ids);
-
-        let mut affected_principals: HashSet<PrincipalId> = HashSet::new();
-        affected_principals.insert(principal.clone());
-        for g in &guard.grants {
-            if to_remove.contains(&g.id) {
-                affected_principals.insert(g.principal.clone());
-            }
-        }
-
-        guard
-            .grants
-            .retain(|g| &g.principal != principal && !to_remove.contains(&g.id));
-        // Every grant dropped above is either owned by `principal` (all of which are seeds of
-        // `to_remove`) or in `to_remove`, so pruning by id keeps the index exact.
-        guard.prune_index(&to_remove);
-        for id in &to_remove {
-            guard.derived_grants.remove(id);
-        }
-
-        let mut target_epoch = GrantEpoch(1);
-        for p in affected_principals {
-            let ep = self.bump_epoch_locked(&mut guard, &p);
-            if &p == principal {
-                target_epoch = ep;
-            }
-        }
-        Ok(target_epoch)
+        let (epoch, bumps) = guard.kernel.revoke_all_for_principal_detailed(principal, actor)?;
+        guard.publish_epochs(&bumps);
+        Ok(epoch)
     }
 
     /// Adds an explicit `Deny` grant, propagates it to all transitive child principals (H1),
     /// and advances `GrantEpoch` for all affected principals so live streams/tokens terminate.
-    pub fn add_revoking_deny(&self, mut deny_grant: Grant) -> Result<GrantEpoch, CoreError> {
-        deny_grant.effect = GrantEffect::Deny;
-        let principal = deny_grant.principal.clone();
-        let parent_id = self.add_grant(deny_grant.clone())?;
-
+    pub fn add_revoking_deny(&self, deny_grant: Grant) -> Result<GrantEpoch, CoreError> {
+        // Identity is drawn here, in the shell; the propagation decision is pure.
+        let mut ids = IdGen::from_uuid(Uuid::now_v7());
         let mut guard = self.state.write();
-        // Propagate Deny to all transitive child principals (H1).
-        let mut queue = VecDeque::new();
-        let mut visited_children = HashSet::new();
-        queue.push_back(principal.clone());
-        while let Some(curr) = queue.pop_front() {
-            if let Some(children) = guard.child_principals.get(&curr).cloned() {
-                for child in children {
-                    if visited_children.insert(child.clone()) {
-                        queue.push_back(child);
-                    }
-                }
-            }
-        }
-
-        for child in &visited_children {
-            let mut child_deny = deny_grant.clone();
-            child_deny.id = Uuid::now_v7();
-            child_deny.principal = child.clone();
-            child_deny.parent_grant_id = Some(parent_id);
-            guard
-                .derived_grants
-                .entry(parent_id)
-                .or_default()
-                .push(child_deny.id);
-            guard.push_grant(child_deny);
-            self.bump_epoch_locked(&mut guard, child);
-        }
-
-        Ok(self.bump_epoch_locked(&mut guard, &principal))
-    }
-
-    fn collect_cascade_grant_ids(guard: &GrantTableState, seeds: &[Uuid]) -> HashSet<Uuid> {
-        let mut visited = HashSet::new();
-        let mut queue = VecDeque::new();
-        for &id in seeds {
-            if visited.insert(id) {
-                queue.push_back(id);
-            }
-        }
-        while let Some(curr) = queue.pop_front() {
-            if let Some(children) = guard.derived_grants.get(&curr) {
-                for &child_id in children {
-                    if visited.insert(child_id) {
-                        queue.push_back(child_id);
-                    }
-                }
-            }
-        }
-        visited
-    }
-
-    fn bump_epoch_locked(
-        &self,
-        guard: &mut GrantTableState,
-        principal: &PrincipalId,
-    ) -> GrantEpoch {
-        let next = GrantEpoch(self.global_epoch.fetch_add(1, Ordering::SeqCst) + 1);
-        if let Some(tx) = guard.principal_epochs.get(principal) {
-            tx.send_replace(next);
-        } else {
-            let (tx, _rx) = watch::channel(next);
-            guard.principal_epochs.insert(principal.clone(), tx);
-        }
-        next
+        let now = monotonic_utc_now();
+        let (epoch, bumps) = guard
+            .kernel
+            .add_revoking_deny_detailed(deny_grant, &mut ids, now)?;
+        guard.publish_epochs(&bumps);
+        Ok(epoch)
     }
 
     /// Returns the current `GrantEpoch` for `principal`.
     pub fn current_epoch(&self, principal: &PrincipalId) -> GrantEpoch {
-        let guard = self.state.read();
-        guard
-            .principal_epochs
-            .get(principal)
-            .map(|tx| *tx.borrow())
-            .unwrap_or(GrantEpoch(1))
+        self.state.read().kernel.current_epoch(principal)
     }
 
     /// Subscribes to `GrantEpoch` updates for `principal` so live streams terminate on revocation.
     pub fn watch_epoch(&self, principal: &PrincipalId) -> watch::Receiver<GrantEpoch> {
         let mut guard = self.state.write();
+        guard.ensure_epoch_channel(principal);
         guard
             .principal_epochs
-            .entry(principal.clone())
-            .or_insert_with(|| watch::channel(GrantEpoch(1)).0)
+            .get(principal)
+            .expect("channel ensured above")
             .subscribe()
     }
 
     /// Lists all non-expired grants owned by `principal`.
     pub fn list_for_principal(&self, principal: &PrincipalId) -> Vec<Grant> {
         let now = Utc::now();
-        self.state
-            .read()
-            .grants
-            .iter()
-            .filter(|g| &g.principal == principal && !g.is_expired(now))
-            .map(|g| (**g).clone())
-            .collect()
+        self.state.read().kernel.list_for_principal(principal, now)
     }
 
     /// Deterministic fail-closed evaluation of a bus action against the compiled grant table.
     pub fn evaluate(&self, req: &GrantCheck<'_>) -> GrantDecision {
-        self.evaluate_with_limits(req).0
+        self.state.read().kernel.evaluate(req)
     }
 
     /// Evaluates a grant check across the principal AND its full parent/ancestor chain (H1),
@@ -1578,444 +1208,33 @@ impl GrantTable {
         &self,
         req: &GrantCheck<'_>,
     ) -> (GrantDecision, Vec<(PrincipalId, Uuid, RateLimit)>) {
-        let guard = self.state.read();
-
-        let (mut combined_decision, mut combined_limits) = Self::evaluate_single(&guard, req);
-        if matches!(combined_decision, GrantDecision::Deny(_)) {
-            return (combined_decision, Vec::new());
-        }
-
-        // H1: Walk the full ancestry chain (parent -> grandparent -> ...) on the exact same
-        // GrantCheck, combining with strictest effect (Deny > Ask > Allow) and combined
-        // constraints + rate limits across child AND every ancestor.
-        //
-        // Ancestry chains are short, so a Vec of ids borrowed from the state replaces the
-        // HashSet and removes the per-step PrincipalId clone. `Vec::new()` does not allocate,
-        // so a principal without a parent never allocates here.
-        let mut visited: Vec<&PrincipalId> = Vec::new();
-        let mut current: &PrincipalId = req.principal;
-
-        while let Some(ancestor) = guard.parent_of.get(current) {
-            // Cycle detection (including a chain looping back onto `req.principal`) is
-            // fail-closed exactly as before.
-            if ancestor == req.principal || visited.contains(&ancestor) {
-                return (
-                    GrantDecision::Deny(DenyReason::NoMatchingGrant),
-                    Vec::new(),
-                );
-            }
-            visited.push(ancestor);
-            let ancestor_class = guard
-                .principals
-                .get(ancestor)
-                .map(|m| m.subscriber_class)
-                .unwrap_or(SubscriberClass::Standard);
-            let effective_class = match (req.subscriber_class, ancestor_class) {
-                (SubscriberClass::Storage, _) | (_, SubscriberClass::Storage) => {
-                    SubscriberClass::Storage
-                }
-                (SubscriberClass::Agent, _) | (_, SubscriberClass::Agent) => {
-                    SubscriberClass::Agent
-                }
-                _ => SubscriberClass::Standard,
-            };
-            let ancestor_req = GrantCheck {
-                principal: ancestor,
-                subscriber_class: effective_class,
-                action: req.action,
-                thing_id: req.thing_id,
-                path: req.path,
-                schema: req.schema,
-                schema_ephemeral: req.schema_ephemeral,
-                schema_safety: req.schema_safety,
-                thing_mounted_at: req.thing_mounted_at,
-                provenance: req.provenance,
-                hop_count: req.hop_count,
-                now: req.now,
-            };
-
-            let (anc_decision, anc_limits) = Self::evaluate_single(&guard, &ancestor_req);
-            match anc_decision {
-                GrantDecision::Deny(reason) => {
-                    return (GrantDecision::Deny(reason), Vec::new());
-                }
-                GrantDecision::Ask {
-                    grant_id: anc_gid,
-                    reason: anc_reason,
-                    constraints: anc_constraints,
-                } => {
-                    combined_limits.extend(anc_limits);
-                    combined_decision = match combined_decision {
-                        GrantDecision::Allow { constraints, .. } => GrantDecision::Ask {
-                            grant_id: anc_gid,
-                            reason: anc_reason,
-                            constraints: constraints.intersect(&anc_constraints),
-                        },
-                        GrantDecision::Ask {
-                            grant_id,
-                            reason,
-                            constraints,
-                        } => {
-                            let (best_gid, best_reason) = if reason == AskReason::ExplicitAsk {
-                                (grant_id, reason)
-                            } else if anc_reason == AskReason::ExplicitAsk {
-                                (anc_gid, anc_reason)
-                            } else {
-                                (grant_id, reason)
-                            };
-                            GrantDecision::Ask {
-                                grant_id: best_gid,
-                                reason: best_reason,
-                                constraints: constraints.intersect(&anc_constraints),
-                            }
-                        }
-                        GrantDecision::Deny(r) => GrantDecision::Deny(r),
-                    };
-                }
-                GrantDecision::Allow {
-                    constraints: anc_constraints,
-                    ..
-                } => {
-                    combined_limits.extend(anc_limits);
-                    combined_decision = match combined_decision {
-                        GrantDecision::Allow {
-                            grant_id,
-                            constraints,
-                        } => GrantDecision::Allow {
-                            grant_id,
-                            constraints: constraints.intersect(&anc_constraints),
-                        },
-                        GrantDecision::Ask {
-                            grant_id,
-                            reason,
-                            constraints,
-                        } => GrantDecision::Ask {
-                            grant_id,
-                            reason,
-                            constraints: constraints.intersect(&anc_constraints),
-                        },
-                        GrantDecision::Deny(r) => GrantDecision::Deny(r),
-                    };
-                }
-            }
-            current = ancestor;
-        }
-
-        // Deduplicate rate-limit buckets by (owner_principal, grant_id), keeping the FIRST
-        // occurrence. With at most one bucket there is nothing to drop, so the pass (and its
-        // set) is skipped entirely on the common path.
-        if combined_limits.len() > 1 {
-            let mut seen_buckets: HashSet<(PrincipalId, Uuid)> = HashSet::new();
-            combined_limits.retain(|(owner, gid, _)| seen_buckets.insert((owner.clone(), *gid)));
-        }
-
-        (combined_decision, combined_limits)
-    }
-
-    fn evaluate_single(
-        guard: &GrantTableState,
-        req: &GrantCheck<'_>,
-    ) -> (GrantDecision, Vec<(PrincipalId, Uuid, RateLimit)>) {
-        // 1. Hard invariant (Invariant 11): ephemeral schemas can NEVER reach Storage or Agent.
-        if req.action == BusAction::Receive
-            && req.schema_ephemeral
-            && matches!(
-                req.subscriber_class,
-                SubscriberClass::Storage | SubscriberClass::Agent
-            )
-        {
-            return (GrantDecision::Deny(DenyReason::EphemeralRestricted), Vec::new());
-        }
-
-        // Only this principal's grants can match, in the same order the flat grant list
-        // would have yielded them.
-        let candidates = match guard.by_principal.get(req.principal) {
-            Some(candidates) => candidates.as_slice(),
-            None => {
-                return (GrantDecision::Deny(DenyReason::NoMatchingGrant), Vec::new());
-            }
-        };
-
-        // Single pass over the candidate grants: matching, monotone Deny, constraint
-        // combination (M1), rate-bucket collection, and winner selection. Nothing is
-        // collected into an intermediate Vec.
-        let mut combined_constraints = GrantConstraints::default();
-        let mut rate_limits: Option<Vec<(PrincipalId, Uuid, RateLimit)>> = None;
-        let mut tainted_blocker: Option<Uuid> = None;
-        let mut hops_blocker: Option<(Uuid, u8)> = None;
-        let mut winner: Option<&IndexedGrant> = None;
-
-        for indexed in candidates {
-            let g = &*indexed.grant;
-            if g.action != req.action
-                || g.is_expired(req.now)
-                || !g.target.matches(req.thing_id, req.path)
-                || !g.schema.matches(req.schema)
-            {
-                continue;
-            }
-
-            // 2. Monotone Deny wins: cannot be carved out by a narrower Allow.
-            // The first matching Deny grant in insertion order is the one reported.
-            if g.effect == GrantEffect::Deny {
-                return (
-                    GrantDecision::Deny(DenyReason::ExplicitDeny { grant_id: g.id }),
-                    Vec::new(),
-                );
-            }
-
-            // 3. M1: Combine restrictive constraints across ALL matching grants (most restrictive wins!).
-            combined_constraints = combined_constraints.intersect(&g.constraints);
-            if g.constraints.deny_tainted_llm && tainted_blocker.is_none() {
-                tainted_blocker = Some(g.id);
-            }
-            if let Some(mh) = g.constraints.max_hops {
-                if req.hop_count > mh {
-                    hops_blocker = match hops_blocker {
-                        Some((id, prev)) if prev <= mh => Some((id, prev)),
-                        _ => Some((g.id, mh)),
-                    };
-                }
-            }
-            if let Some(rl) = g.constraints.max_rate {
-                rate_limits
-                    .get_or_insert_with(Vec::new)
-                    .push((g.principal.clone(), g.id, rl));
-            }
-
-            // 4. Most-specific Allow/Ask wins (Thing > ExactPath > PathGlob, then Schema,
-            // then Ask > Allow). `Iterator::max_by` keeps the current element only when it
-            // compares strictly `Greater`, so a later equal-or-more-specific grant replaces
-            // the current winner (the LAST maximum wins, exactly as `max_by` does).
-            winner = match winner {
-                None => Some(indexed),
-                Some(best) if best.cmp_specificity(indexed) != std::cmp::Ordering::Greater => {
-                    Some(indexed)
-                }
-                Some(best) => Some(best),
-            };
-        }
-
-        // No matching non-Deny grant at all: default deny.
-        let Some(winner) = winner else {
-            return (GrantDecision::Deny(DenyReason::NoMatchingGrant), Vec::new());
-        };
-        let winner = &*winner.grant;
-        let rate_limits = rate_limits.unwrap_or_default();
-
-        // Constraint check: deny_tainted_llm across ALL matching grants (Invariant 9, M1).
-        if let Some(grant_id) = tainted_blocker {
-            if req.provenance.is_tainted_llm() {
-                return (
-                    GrantDecision::Deny(DenyReason::TaintedLlmBlocked { grant_id }),
-                    Vec::new(),
-                );
-            }
-        }
-
-        // Constraint check: max_hops across ALL matching grants (Invariant 2, M1).
-        if let Some((grant_id, max_hops)) = hops_blocker {
-            return (
-                GrantDecision::Deny(DenyReason::MaxHopsExceeded { grant_id, max_hops }),
-                Vec::new(),
-            );
-        }
-
-        // 5. Newly mounted Thing protection for non-pinned grants (C1, H3):
-        // Unknown mount time (`None`) is treated fail-safely as newly mounted.
-        // `BusAction::Spawn` targets a child adapter namespace prefix rather than a mounted
-        // hardware Thing, so an explicit Allow on ExactPath does not downgrade to Ask.
-        let is_newly_mounted = match req.thing_mounted_at {
-            Some(mounted_at) => mounted_at > winner.created_at,
-            None => true,
-        };
-
-        let downgraded_to_ask = req.action != BusAction::Spawn
-            && winner.effect == GrantEffect::Allow
-            && !winner.target.is_thing_pinned()
-            && is_newly_mounted
-            && (req.schema_safety == SafetyClass::Critical || !winner.follow_new);
-
-        if winner.effect == GrantEffect::Ask || downgraded_to_ask {
-            if !guard.policy_active {
-                return (GrantDecision::Deny(DenyReason::PolicyUnavailable), Vec::new());
-            }
-            let reason = if downgraded_to_ask {
-                AskReason::NewThingOnProtectedGrant
-            } else {
-                AskReason::ExplicitAsk
-            };
-            return (
-                GrantDecision::Ask {
-                    grant_id: winner.id,
-                    reason,
-                    constraints: combined_constraints,
-                },
-                rate_limits,
-            );
-        }
-
-        (
-            GrantDecision::Allow {
-                grant_id: winner.id,
-                constraints: combined_constraints,
-            },
-            rate_limits,
-        )
+        self.state.read().kernel.evaluate_with_limits(req)
     }
 
     /// Monotonic child delegation: computes `effective(child) = effective(parent) ∩ child_manifest` (H1).
     ///
-    /// - Any child grant not covered by a parent `Allow`/`Ask` grant is dropped.
-    /// - Child effect matches `parent.evaluate()` on the child target (most-specific covering
-    ///   parent grant wins, so a narrower parent `Ask` is NEVER overridden by a broader parent `Allow`).
-    /// - Narrower or overlapping parent `Ask` grants propagate / downgrade monotonically.
-    /// - Constraints tighten across ALL covering parent grants + child constraints (M1).
-    /// - `created_at` is preserved from covering parent grants (never reset to now!).
-    /// - All parent `Deny` grants propagate monotonically onto the child with parent links.
-    /// - Sandbox capabilities are intersected (`LocalOnly ∩ HostPattern = None`) and validated.
-    pub fn delegate_for_child(
+    /// The decision is the pure core's; only the clock and the identity seed are drawn here.
+    pub fn delegate_for_child<P: PathLookup + ?Sized>(
         &self,
         parent: &PrincipalId,
         child: &PrincipalId,
         requested_bus_grants: &[Grant],
         requested_sandbox: &[SandboxCapability],
         parent_sandbox: &[SandboxCapability],
-        tree: &PathTree,
+        tree: &P,
     ) -> Result<EffectiveChildGrants, CoreError> {
         let now = Utc::now();
-        let parent_grants = self.list_for_principal(parent);
-        let mut effective_bus = Vec::new();
-        let mut parent_links = Vec::new();
-
-        // Always propagate parent Deny grants monotonically onto the child.
-        for pg in parent_grants
-            .iter()
-            .filter(|g| g.effect == GrantEffect::Deny && !g.is_expired(now))
-        {
-            let mut propagated = pg.clone();
-            propagated.id = Uuid::now_v7();
-            propagated.principal = child.clone();
-            propagated.issued_by = parent.clone();
-            propagated.parent_grant_id = Some(pg.id);
-            parent_links.push((pg.id, propagated.id));
-            effective_bus.push(propagated);
-        }
-
-        for cg in requested_bus_grants {
-            if cg.effect == GrantEffect::Deny {
-                let mut child_deny = cg.clone();
-                child_deny.id = Uuid::now_v7();
-                child_deny.principal = child.clone();
-                child_deny.issued_by = parent.clone();
-                child_deny.parent_grant_id = None;
-                effective_bus.push(child_deny);
-                continue;
-            }
-
-            // Find ALL parent Allow/Ask grants that cover this child grant's action, target, and schema.
-            let covering: Vec<&Grant> = parent_grants
-                .iter()
-                .filter(|pg| {
-                    pg.effect != GrantEffect::Deny
-                        && pg.action == cg.action
-                        && !pg.is_expired(now)
-                        && cg.target.is_subset_of(&pg.target, tree)
-                        && cg.schema.is_subset_of(&pg.schema)
-                })
-                .collect();
-
-            if covering.is_empty() {
-                // Outside parent's effective grant set -> omitted from intersection.
-                continue;
-            }
-
-            // H1: Match parent's `evaluate()` specificity ordering (Thing > ExactPath > PathGlob,
-            // then Schema, then Ask > Allow) — NEVER pick a broad Allow over a narrower Ask!
-            let winning_parent = covering
-                .iter()
-                .copied()
-                .max_by(|a, b| compare_grant_specificity(a, b))
-                .expect("covering is non-empty");
-
-            // Combine constraints across ALL covering parent grants + child constraints (M1).
-            let mut constraints = cg.constraints.clone();
-            let mut earliest_created_at = winning_parent.created_at;
-            let mut combined_follow_new = cg.follow_new;
-            for pg in &covering {
-                constraints = constraints.intersect(&pg.constraints);
-                if pg.created_at < earliest_created_at {
-                    earliest_created_at = pg.created_at;
-                }
-                combined_follow_new = combined_follow_new && pg.follow_new;
-                // H1(c) defense-in-depth: an ExactPath child under an ID-pinned parent
-                // must never follow hardware replacements.
-                if matches!(cg.target, GrantTarget::ExactPath(_)) && pg.target.is_thing_pinned() {
-                    combined_follow_new = false;
-                }
-            }
-
-            let mut effect = match (winning_parent.effect, cg.effect) {
-                (GrantEffect::Ask, _) | (_, GrantEffect::Ask) => GrantEffect::Ask,
-                _ => GrantEffect::Allow,
-            };
-
-            // Also check parent Ask grants that are narrower than or overlap with this child Allow grant!
-            let mut narrower_parent_asks: Vec<&Grant> = Vec::new();
-            if effect == GrantEffect::Allow {
-                for pg in parent_grants.iter().filter(|pg| {
-                    pg.effect == GrantEffect::Ask && pg.action == cg.action && !pg.is_expired(now)
-                }) {
-                    if pg.target.is_subset_of(&cg.target, tree)
-                        && pg.schema.is_subset_of(&cg.schema)
-                    {
-                        narrower_parent_asks.push(pg);
-                    } else if pg.target.may_overlap(&cg.target, tree)
-                        && schema_patterns_may_overlap(&pg.schema, &cg.schema)
-                    {
-                        // Partial overlap with a parent Ask -> conservatively downgrade to Ask.
-                        effect = GrantEffect::Ask;
-                    }
-                }
-            }
-
-            let child_grant_id = Uuid::now_v7();
-            let mut granted = cg.clone();
-            granted.id = child_grant_id;
-            granted.principal = child.clone();
-            granted.effect = effect;
-            granted.constraints = constraints;
-            granted.follow_new = combined_follow_new;
-            // H1: Preserve parent's created_at (never reset to now!).
-            granted.created_at = earliest_created_at;
-            granted.issued_by = parent.clone();
-            granted.parent_grant_id = Some(winning_parent.id);
-
-            for pg in &covering {
-                parent_links.push((pg.id, child_grant_id));
-            }
-            effective_bus.push(granted);
-
-            // Propagate narrower parent Ask grants within child's granted scope.
-            for pg in narrower_parent_asks {
-                let mut propagated_ask = pg.clone();
-                propagated_ask.id = Uuid::now_v7();
-                propagated_ask.principal = child.clone();
-                propagated_ask.issued_by = parent.clone();
-                propagated_ask.parent_grant_id = Some(pg.id);
-                parent_links.push((pg.id, propagated_ask.id));
-                effective_bus.push(propagated_ask);
-            }
-        }
-
-        let effective_sandbox =
-            intersect_sandbox_capabilities(parent_sandbox, requested_sandbox)?;
-
-        Ok(EffectiveChildGrants {
-            bus_grants: effective_bus,
-            sandbox: effective_sandbox,
-            parent_links,
-        })
+        let mut ids = IdGen::from_uuid(Uuid::now_v7());
+        self.state.read().kernel.delegate_for_child(
+            parent,
+            child,
+            requested_bus_grants,
+            requested_sandbox,
+            parent_sandbox,
+            tree,
+            now,
+            &mut ids,
+        )
     }
 
     /// Mints a short-lived `StreamCapabilityToken` bound to `(principal, current_epoch, target, schema, expires_at)`.
@@ -2133,10 +1352,32 @@ impl GrantTable {
     }
 }
 
-fn compare_grant_specificity(a: &Grant, b: &Grant) -> std::cmp::Ordering {
-    a.target
-        .specificity()
-        .cmp(&b.target.specificity())
-        .then_with(|| a.schema.specificity().cmp(&b.schema.specificity()))
-        .then_with(|| effect_rank(a.effect).cmp(&effect_rank(b.effect)))
+impl GrantEvaluator for GrantTable {
+    fn evaluate_check_with_limits(
+        &self,
+        req: &GrantCheck<'_>,
+    ) -> (GrantDecision, Vec<(PrincipalId, Uuid, RateLimit)>) {
+        self.evaluate_with_limits(req)
+    }
+    fn principal_meta_of(
+        &self,
+        principal: &PrincipalId,
+    ) -> (PrincipalKind, Option<SubscriberClass>) {
+        self.principal_meta(principal)
+    }
+}
+
+impl GrantEvaluator for Arc<GrantTable> {
+    fn evaluate_check_with_limits(
+        &self,
+        req: &GrantCheck<'_>,
+    ) -> (GrantDecision, Vec<(PrincipalId, Uuid, RateLimit)>) {
+        GrantTable::evaluate_with_limits(self, req)
+    }
+    fn principal_meta_of(
+        &self,
+        principal: &PrincipalId,
+    ) -> (PrincipalKind, Option<SubscriberClass>) {
+        GrantTable::principal_meta(self, principal)
+    }
 }

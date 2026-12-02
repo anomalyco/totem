@@ -8,31 +8,38 @@
 //!   bus-enforced `hop_count`, and `visited_buses` (Invariants 2 & 9, C4, M3)
 //! - pending request waiters (owner-bound, H2, M4) and suspended `Ask` approvals
 //!   with RAII drop guards and per-principal caps (Invariants 6 & 8, C3, H5, M5).
+//!
+//! # Imperative shell around the pure core
+//!
+//! Every decision this bus makes is [`crate::kernel`]'s: validation, causality and
+//! provenance enforcement, grant evaluation, per-subscriber delivery, retained replay
+//! projection, taint, approval binding and rate limiting. This file only supplies what the
+//! pure core refuses to do — read a clock, draw entropy, hand an event to a waiting task —
+//! and performs the effects the core reports. Simulation and formal verification therefore
+//! run on the production decision logic itself, never on a parallel model.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::{Duration as StdDuration, Instant};
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::error::{CoreError, RejectionReason};
 use crate::event::{
-    compute_request_payload_hash, BusId, Causality, CorrelationId, Event, EventId, EventKind,
-    GrantApprovalPayload, GrantAskPayload, Origin, Provenance, DEFAULT_HOP_COUNT,
+    BusId, CorrelationId, Event, EventId, EventKind, GrantApprovalPayload, GrantAskPayload,
 };
-use crate::grant::{
-    BusAction, GrantCheck, GrantDecision, GrantTable, GrantTarget, PrincipalId, PrincipalKind,
-    RateLimit,
+use crate::grant::{GrantDecision, GrantTable, PrincipalId, PrincipalKind};
+use crate::kernel::{
+    self, ApprovalInputs, CausalityInputs, EmitInputs, FanoutInputs, KernelCausalityRing,
+    KernelCorrelationRing, KernelRateLimiter, PendingRequestBinding, RetainedMap,
+    RetainedReplayInputs, RouteView,
 };
 use crate::path::{monotonic_utc_now, Path, PathTree, ThingId};
-use crate::route::{Delivery, PushOutcome, Route, RouteId, RouteQueue, RouteRole};
-use crate::schema::{SafetyClass, Schema, SchemaName, SchemaRegistry, SubscriberClass};
-
-const MAX_CAUSALITY_CACHE: usize = 8192;
-const MAX_SEEN_CORRELATIONS: usize = 16384;
+use crate::route::{Delivery, PushOutcome, Route, RouteId, RouteQueue};
+use crate::schema::{Schema, SchemaName, SchemaRegistry, SubscriberClass};
 
 /// Number of independent serialization stripes for retained emits.
 ///
@@ -42,155 +49,9 @@ const MAX_SEEN_CORRELATIONS: usize = 16384;
 /// fully parallel instead of serializing the whole bus behind one guard.
 const RETAINED_ORDER_STRIPES: usize = 64;
 
-/// Upper bound on any single request deadline to prevent arithmetic overflow panics (H5).
-pub const MAX_REQUEST_DEADLINE_MS: u64 = 300_000;
-
-/// Maximum concurrent pending requests allowed per principal (H5).
-pub const MAX_PENDING_REQUESTS_PER_PRINCIPAL: usize = 64;
-
-/// Maximum concurrent suspended `Ask` approvals allowed per principal (H5).
-pub const MAX_PENDING_ASKS_PER_PRINCIPAL: usize = 32;
-
-#[derive(Debug)]
-struct RateBucket {
-    timestamps: VecDeque<Instant>,
-    last_event: Option<Instant>,
-}
-
-/// In-memory sliding-window rate limiter and cooldown tracker per `(PrincipalId, GrantId)`.
-#[derive(Debug, Default)]
-struct RateLimiter {
-    buckets: HashMap<(PrincipalId, Uuid), RateBucket>,
-}
-
-impl RateLimiter {
-    /// Atomically checks ALL matching `(owner_principal, grant_id, RateLimit)` buckets
-    /// across the principal AND its ancestor chain before recording (M1, H1).
-    ///
-    /// If ANY matching grant's rate limit or cooldown is exceeded, no buckets are modified
-    /// and the strictest `retry_after_ms` is returned.
-    fn check_and_record_all(
-        &mut self,
-        limits: &[(PrincipalId, Uuid, RateLimit)],
-        now: Instant,
-    ) -> Result<(), u64> {
-        if limits.is_empty() {
-            return Ok(());
-        }
-
-        // Phase 1: check all buckets without mutating timestamps/last_event (except pruning expired).
-        let mut max_retry: Option<u64> = None;
-        for (owner, grant_id, limit) in limits {
-            let entry = self
-                .buckets
-                .entry((owner.clone(), *grant_id))
-                .or_insert_with(|| RateBucket {
-                    timestamps: VecDeque::new(),
-                    last_event: None,
-                });
-
-            if let Some(cooldown_ms) = limit.cooldown_ms {
-                if let Some(last) = entry.last_event {
-                    let elapsed = now.saturating_duration_since(last).as_millis() as u64;
-                    if elapsed < cooldown_ms {
-                        let retry = cooldown_ms.saturating_sub(elapsed).max(1);
-                        max_retry = Some(max_retry.map_or(retry, |prev| prev.max(retry)));
-                    }
-                }
-            }
-
-            let window = StdDuration::from_millis(limit.window_ms.max(1));
-            while let Some(&front) = entry.timestamps.front() {
-                if now.saturating_duration_since(front) >= window {
-                    entry.timestamps.pop_front();
-                } else {
-                    break;
-                }
-            }
-
-            if entry.timestamps.len() >= limit.max_events as usize {
-                let retry = entry
-                    .timestamps
-                    .front()
-                    .map(|&oldest| {
-                        let elapsed = now.saturating_duration_since(oldest).as_millis() as u64;
-                        limit.window_ms.saturating_sub(elapsed).max(1)
-                    })
-                    .unwrap_or(limit.window_ms.max(1));
-                max_retry = Some(max_retry.map_or(retry, |prev| prev.max(retry)));
-            }
-        }
-
-        if let Some(retry_after_ms) = max_retry {
-            return Err(retry_after_ms);
-        }
-
-        // Phase 2: all passed -> record `now` in every matching bucket.
-        for (owner, grant_id, _) in limits {
-            if let Some(entry) = self.buckets.get_mut(&(owner.clone(), *grant_id)) {
-                entry.timestamps.push_back(now);
-                entry.last_event = Some(now);
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone)]
-struct CausalityRecord {
-    provenance: Provenance,
-    remaining_hop_count: u8,
-    trace_id: Uuid,
-    pre_dispatch_visited_buses: Vec<BusId>,
-}
-
-#[derive(Debug, Default)]
-struct CausalityRing {
-    order: VecDeque<EventId>,
-    entries: HashMap<EventId, CausalityRecord>,
-}
-
-impl CausalityRing {
-    fn record(&mut self, id: EventId, record: CausalityRecord) {
-        if self.entries.contains_key(&id) {
-            return;
-        }
-        if self.order.len() >= MAX_CAUSALITY_CACHE {
-            if let Some(oldest) = self.order.pop_front() {
-                self.entries.remove(&oldest);
-            }
-        }
-        self.order.push_back(id);
-        self.entries.insert(id, record);
-    }
-
-    fn get(&self, id: EventId) -> Option<&CausalityRecord> {
-        self.entries.get(&id)
-    }
-}
-
-#[derive(Debug, Default)]
-struct CorrelationRing {
-    order: VecDeque<CorrelationId>,
-    seen: HashSet<CorrelationId>,
-}
-
-impl CorrelationRing {
-    /// Returns `false` if `id` was already seen (duplicate correlation_id, H2).
-    fn insert_unique(&mut self, id: CorrelationId) -> bool {
-        if self.seen.contains(&id) {
-            return false;
-        }
-        if self.order.len() >= MAX_SEEN_CORRELATIONS {
-            if let Some(oldest) = self.order.pop_front() {
-                self.seen.remove(&oldest);
-            }
-        }
-        self.order.push_back(id);
-        self.seen.insert(id);
-        true
-    }
-}
+pub use crate::kernel::{
+    MAX_PENDING_ASKS_PER_PRINCIPAL, MAX_PENDING_REQUESTS_PER_PRINCIPAL, MAX_REQUEST_DEADLINE_MS,
+};
 
 #[derive(Debug)]
 enum AskOutcome {
@@ -209,7 +70,7 @@ struct PendingRequestEntry {
     requester: PrincipalId,
     thing_id: ThingId,
     path: Path,
-    allowed_responders: HashSet<PrincipalId>,
+    allowed_responders: BTreeSet<PrincipalId>,
     responder: oneshot::Sender<Event>,
 }
 
@@ -315,10 +176,10 @@ pub struct EventBus {
     paths: Arc<PathTree>,
     schemas: Arc<SchemaRegistry>,
     grants: Arc<GrantTable>,
-    /// In-memory last-value map (Invariant 5), keyed by `ThingId` then `SchemaName` so a
-    /// lookup never has to clone a `SchemaName` key. Values are shared behind `Arc`, so a
-    /// retained emit and every fan-out copy reference one immutable event.
-    retained: RwLock<HashMap<ThingId, HashMap<SchemaName, Arc<Event>>>>,
+    /// In-memory last-value map (Invariant 5), keyed by `ThingId` then `SchemaName`.
+    /// Values are shared behind `Arc`, so a retained emit and every fan-out copy reference one
+    /// immutable event.
+    retained: RwLock<RetainedMap>,
     /// Serializes retained emits that share a `(ThingId, SchemaName)` key, so the order a
     /// subscriber observes always matches the order the retained map was updated in.
     ///
@@ -328,9 +189,11 @@ pub struct EventBus {
     /// cycle with the `retained` -> `routes` order.
     retained_order: Box<[RwLock<()>]>,
     routes: RwLock<HashMap<RouteId, Arc<RouteEntry>>>,
-    rate_limiter: RwLock<RateLimiter>,
-    causality_ring: RwLock<CausalityRing>,
-    seen_correlations: RwLock<CorrelationRing>,
+    rate_limiter: RwLock<KernelRateLimiter>,
+    /// Monotonic origin for the pure rate limiter's millisecond scale.
+    rate_epoch: Instant,
+    causality_ring: RwLock<KernelCausalityRing>,
+    seen_correlations: RwLock<KernelCorrelationRing>,
     /// Per-principal sticky session taint set whenever a non-Human principal receives a
     /// `tainted_by_external` event (C4). Only a registered Human may clear an entry.
     tainted_principals: RwLock<HashSet<PrincipalId>>,
@@ -354,22 +217,12 @@ impl EventBus {
         schemas: Arc<SchemaRegistry>,
         grants: Arc<GrantTable>,
     ) -> Arc<Self> {
-        let system_path = Path::new("/system/bus").expect("static bus path is valid");
+        let system_path = kernel::system_bus_path();
         let system_thing_id = paths
             .resolve(&system_path)
             .or_else(|| {
                 paths
-                    .register(
-                        system_path,
-                        vec![
-                            SchemaName::grant_ask(),
-                            SchemaName::request_rejected(),
-                            SchemaName::grant_revoked(),
-                            SchemaName::grant_approved(),
-                            SchemaName::grant_denied(),
-                        ],
-                        vec![],
-                    )
+                    .register(system_path, kernel::system_bus_schemas(), vec![])
                     .ok()
             })
             .unwrap_or_else(ThingId::mint);
@@ -380,15 +233,16 @@ impl EventBus {
             paths,
             schemas,
             grants,
-            retained: RwLock::new(HashMap::new()),
+            retained: RwLock::new(RetainedMap::new()),
             retained_order: (0..RETAINED_ORDER_STRIPES)
                 .map(|_| RwLock::new(()))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             routes: RwLock::new(HashMap::new()),
-            rate_limiter: RwLock::new(RateLimiter::default()),
-            causality_ring: RwLock::new(CausalityRing::default()),
-            seen_correlations: RwLock::new(CorrelationRing::default()),
+            rate_limiter: RwLock::new(KernelRateLimiter::default()),
+            rate_epoch: Instant::now(),
+            causality_ring: RwLock::new(KernelCausalityRing::default()),
+            seen_correlations: RwLock::new(KernelCorrelationRing::default()),
             tainted_principals: RwLock::new(HashSet::new()),
             pending_requests: RwLock::new(HashMap::new()),
             pending_asks: RwLock::new(HashMap::new()),
@@ -432,16 +286,12 @@ impl EventBus {
 
     /// Returns a snapshot of the in-memory retained event for `(thing_id, schema)`, if any.
     pub fn retained_event(&self, thing_id: ThingId, schema: &SchemaName) -> Option<Event> {
-        self.retained
-            .read()
-            .get(&thing_id)?
-            .get(schema)
-            .map(|shared| (**shared).clone())
+        kernel::retained_get(&self.retained.read(), thing_id, schema)
     }
 
     /// Eagerly evicts all in-memory retained events belonging to `thing_id` (e.g. after hardware replacement).
     pub(crate) fn evict_retained_for_thing(&self, thing_id: ThingId) {
-        self.retained.write().remove(&thing_id);
+        kernel::retained_remove_thing(&mut self.retained.write(), thing_id);
     }
 
     /// Returns a snapshot of a pending `Ask` payload by `approval_id`.
@@ -466,35 +316,21 @@ impl EventBus {
         actor: &PrincipalId,
         target: &PrincipalId,
     ) -> Result<bool, CoreError> {
-        let actor_kind = self.grants.principal_kind(actor);
-        if actor_kind != PrincipalKind::Human {
-            return Err(CoreError::Denied(format!(
-                "principal '{actor}' is registered as {actor_kind:?}, not Human; cannot clear session taint"
-            )));
-        }
+        kernel::authorize_clear_taint(actor, self.grants.principal_kind(actor))?;
         Ok(self.tainted_principals.write().remove(target))
     }
 
-    fn mark_session_tainted_if_non_human(&self, principal: &PrincipalId, event: &Event) {
-        // Fast path: an untainted event can never mark a session, so no guard is taken.
-        if !event.provenance.tainted_by_external {
-            return;
-        }
-        if matches!(event.kind, EventKind::Rejection { .. }) {
-            return;
-        }
-        let (kind, _) = self.grants.principal_meta(principal);
-        if kind != PrincipalKind::Human {
-            self.tainted_principals.write().insert(principal.clone());
-        }
+    /// Current nanosecond reading on the pure rate limiter's monotonic scale.
+    fn rate_now_ns(&self) -> u64 {
+        self.rate_epoch.elapsed().as_nanos() as u64
     }
 
-    fn principal_base_provenance(&self, principal: &PrincipalId) -> Provenance {
-        let mut prov = Provenance::from_origin(self.grants.principal_kind(principal).origin());
-        if self.tainted_principals.read().contains(principal) {
-            prov.tainted_by_external = true;
-        }
-        prov
+    /// Returns the pure `(kind, registered class)` of `principal` under one state read.
+    fn principal_view(
+        &self,
+        principal: &PrincipalId,
+    ) -> (PrincipalKind, Option<SubscriberClass>) {
+        self.grants.principal_meta(principal)
     }
 
     /// Registers a schema on behalf of `principal`, gated behind `BusAction::RegisterSchema` (C5).
@@ -503,35 +339,23 @@ impl EventBus {
         principal: &PrincipalId,
         schema: Schema,
     ) -> Result<(), CoreError> {
-        if schema.name.is_reserved_bus_schema() && !principal.is_root() {
-            return Err(CoreError::Denied(format!(
-                "schema '{}' is reserved strictly for the bus",
-                schema.name
-            )));
-        }
-
-        let bus_path = Path::new("/system/bus").expect("static bus path is valid");
+        let bus_path = kernel::system_bus_path();
         let mounted_at = self.paths.mounted_at(self.system_thing_id, &bus_path);
-        let check = GrantCheck {
-            principal,
-            subscriber_class: self.grants.subscriber_class(principal),
-            action: BusAction::RegisterSchema,
-            thing_id: self.system_thing_id,
-            path: &bus_path,
-            schema: &schema.name,
-            schema_ephemeral: schema.ephemeral,
-            schema_safety: schema.safety,
-            thing_mounted_at: mounted_at,
-            provenance: self.principal_base_provenance(principal),
-            hop_count: 1,
-            now: Utc::now(),
-        };
-        if !matches!(self.grants.evaluate(&check), GrantDecision::Allow { .. }) {
-            return Err(CoreError::Denied(format!(
-                "principal '{principal}' lacks RegisterSchema grant for '{}'",
-                schema.name
-            )));
-        }
+        let (kind, registered_class) = self.principal_view(principal);
+        kernel::authorize_register_schema(
+            &self.grants,
+            kernel::RegisterSchemaInputs {
+                principal,
+                principal_kind: kind,
+                principal_class: kernel::principal_subscriber_class(registered_class),
+                session_tainted: self.is_session_tainted(principal),
+                system_thing_id: self.system_thing_id,
+                bus_path: &bus_path,
+                thing_mounted_at: mounted_at,
+                now: Utc::now(),
+            },
+            &schema,
+        )?;
         self.schemas.register(schema)
     }
 
@@ -547,7 +371,7 @@ impl EventBus {
             .paths
             .get(thing_id)
             .ok_or_else(|| CoreError::ThingNotFound(thing_id.to_string()))?;
-        self.check_mount_permission(principal, thing_id, &record.primary_path, &destination)?;
+        self.check_mount_permission(principal, thing_id, kernel::mount_source_path(&record), &destination)?;
         self.paths.mount_alias(thing_id, destination)
     }
 
@@ -573,51 +397,21 @@ impl EventBus {
         source_path: &Path,
         destination_path: &Path,
     ) -> Result<(), CoreError> {
-        let now = Utc::now();
-        let mount_schema = SchemaName::path_mount();
-        let mounted_at = self.paths.mounted_at(thing_id, source_path);
-        let provenance = self.principal_base_provenance(principal);
-
-        let src_check = GrantCheck {
-            principal,
-            subscriber_class: self.grants.subscriber_class(principal),
-            action: BusAction::Mount,
-            thing_id,
-            path: source_path,
-            schema: &mount_schema,
-            schema_ephemeral: false,
-            schema_safety: SafetyClass::Standard,
-            thing_mounted_at: mounted_at,
-            provenance,
-            hop_count: 1,
-            now,
-        };
-        if !matches!(self.grants.evaluate(&src_check), GrantDecision::Allow { .. }) {
-            return Err(CoreError::Denied(format!(
-                "principal '{principal}' lacks Mount grant on source '{source_path}' ({thing_id})"
-            )));
-        }
-
-        let dst_check = GrantCheck {
-            principal,
-            subscriber_class: self.grants.subscriber_class(principal),
-            action: BusAction::Mount,
-            thing_id,
-            path: destination_path,
-            schema: &mount_schema,
-            schema_ephemeral: false,
-            schema_safety: SafetyClass::Standard,
-            thing_mounted_at: mounted_at,
-            provenance,
-            hop_count: 1,
-            now,
-        };
-        if !matches!(self.grants.evaluate(&dst_check), GrantDecision::Allow { .. }) {
-            return Err(CoreError::Denied(format!(
-                "principal '{principal}' lacks Mount grant on destination '{destination_path}'"
-            )));
-        }
-        Ok(())
+        let (kind, registered_class) = self.principal_view(principal);
+        kernel::authorize_mount(
+            &self.grants,
+            kernel::MountInputs {
+                principal,
+                principal_kind: kind,
+                principal_class: kernel::principal_subscriber_class(registered_class),
+                session_tainted: self.is_session_tainted(principal),
+                thing_id,
+                source_path,
+                destination_path,
+                thing_mounted_at: self.paths.mounted_at(thing_id, source_path),
+                now: Utc::now(),
+            },
+        )
     }
 
     /// Attaches a `Route` and replays matching in-memory `retained` events that pass the
@@ -629,18 +423,14 @@ impl EventBus {
     ///   becomes visible in `self.routes`, holding `retained.read()` then `routes.write()` —
     ///   the exact acquisition order `emit` uses — so a concurrent live `emit` can neither land
     ///   ahead of the older retained snapshot nor be delivered twice (boot race, N2).
-    /// - Retained state is replayed only for Things that still have a live mount, projected onto
-    ///   that live mount path, so replaced/unmounted hardware never leaks stale state and a
-    ///   renamed path keeps its retained replay.
-    pub fn subscribe(self: &Arc<Self>, mut route: Route) -> Subscription {
-        // C5: Enforce fixed SubscriberClass registered for this principal.
-        if let Some(fixed_class) = self.grants.registered_subscriber_class(&route.subscriber) {
-            route.subscriber_class = fixed_class;
-        }
-        // M4: Storage subscribers are always passive observers.
-        if route.subscriber_class == SubscriberClass::Storage {
-            route.role = RouteRole::Observer;
-        }
+    /// - The replay decision itself is [`kernel::decide_retained_replay`]: retained state is
+    ///   replayed only for Things that still have a live mount, projected onto that live mount
+    ///   path, so replaced/unmounted hardware never leaks stale state and a renamed path keeps
+    ///   its retained replay (BUG-1, BUG-2).
+    pub fn subscribe(self: &Arc<Self>, route: Route) -> Subscription {
+        // C5 + M4: attach-time normalization is the pure core's single definition.
+        let registered_class = self.grants.registered_subscriber_class(&route.subscriber);
+        let route = kernel::normalize_route(route, registered_class);
 
         let route_id = route.id;
         let queue =
@@ -654,40 +444,25 @@ impl EventBus {
             // never stall live bus traffic during the retained scan.
             let retained_guard = self.retained.read();
 
-            let mut snapshot: Vec<Arc<Event>> = retained_guard
-                .values()
-                .flat_map(|per_schema| per_schema.values())
-                .filter(|ev| route.filter.schema.matches(&ev.schema))
-                .cloned()
-                .collect();
-            snapshot.sort_by_key(|ev| ev.timestamp);
-            let mut live_paths_cache: HashMap<ThingId, Vec<Path>> = HashMap::new();
-            let now = Utc::now();
-            for ev in snapshot {
-                let live_paths = live_paths_cache
-                    .entry(ev.thing_id)
-                    .or_insert_with(|| self.paths.paths_for(ev.thing_id));
-                if live_paths.is_empty() {
-                    // Thing was unmounted or its hardware replaced: never replay its stale state.
-                    stale_retained.push((ev.thing_id, ev.schema.clone()));
-                    continue;
-                }
-                // Match the route target against the Thing's CURRENT mount(s) and replay the
-                // retained snapshot projected onto that live path, so renames keep replay and
-                // unmounted paths stop matching.
-                let Some(live_path) =
-                    self.preferred_live_path(ev.thing_id, live_paths, &route.filter.target)
-                else {
-                    continue;
-                };
-                // Only the projected copy is materialized; the retained entry itself stays shared.
-                let mut replayed = (*ev).clone();
-                replayed.path = live_path;
-                if self.can_deliver_to_route(&route, &replayed, now) {
-                    let outcome = queue.push_retained(Arc::new(replayed.clone()));
-                    if matches!(outcome, PushOutcome::Enqueued | PushOutcome::Deduplicated) {
-                        self.mark_session_tainted_if_non_human(&route.subscriber, &replayed);
-                    }
+            let plan = kernel::decide_retained_replay(
+                &self.grants,
+                &self.paths,
+                &self.schemas,
+                RetainedReplayInputs {
+                    route: &route,
+                    retained: &retained_guard,
+                    now: Utc::now(),
+                },
+            );
+            stale_retained = plan.stale;
+            for delivery in plan.deliveries {
+                let outcome = queue.push_retained(delivery.event);
+                if matches!(outcome, PushOutcome::Enqueued | PushOutcome::Deduplicated)
+                    && delivery.taints_subscriber
+                {
+                    self.tainted_principals
+                        .write()
+                        .insert(route.subscriber.clone());
                 }
             }
 
@@ -719,17 +494,11 @@ impl EventBus {
         // Lazily evict retained state belonging to Things that no longer have any active mount,
         // re-checking liveness under the write guard in case the Thing was re-mounted meanwhile.
         if !stale_retained.is_empty() {
-            let mut retained_guard = self.retained.write();
-            for (thing_id, schema) in stale_retained {
-                if !self.paths.has_mounts(thing_id) {
-                    if let Some(per_schema) = retained_guard.get_mut(&thing_id) {
-                        per_schema.remove(&schema);
-                        if per_schema.is_empty() {
-                            retained_guard.remove(&thing_id);
-                        }
-                    }
-                }
-            }
+            kernel::evict_stale_retained(
+                &mut self.retained.write(),
+                &stale_retained,
+                &self.paths,
+            );
         }
 
         Subscription {
@@ -739,25 +508,19 @@ impl EventBus {
         }
     }
 
-    /// Picks the live mount path of `thing_id` that `target` selects, preferring the Thing's
-    /// primary path over its aliases for deterministic replay.
-    fn preferred_live_path(
-        &self,
-        thing_id: ThingId,
-        live_paths: &[Path],
-        target: &GrantTarget,
-    ) -> Option<Path> {
-        let primary = self.paths.primary_path_of(thing_id);
-        live_paths
-            .iter()
-            .filter(|candidate| Some(*candidate) == primary.as_ref())
-            .chain(
-                live_paths
-                    .iter()
-                    .filter(|candidate| Some(*candidate) != primary.as_ref()),
-            )
-            .find(|candidate| target.matches(thing_id, candidate))
-            .cloned()
+    /// Builds one borrowed route view the pure fan-out decision runs over.
+    ///
+    /// Lazily mapped per route and free of principal metadata, so a fan-out never materializes
+    /// a view buffer and a non-matching route never touches the grant state.
+    fn route_view<'a>(entry: &'a RouteEntry) -> RouteView<'a> {
+        let route = &entry.route;
+        RouteView {
+            id: route.id,
+            subscriber: &route.subscriber,
+            subscriber_class: route.subscriber_class,
+            filter: &route.filter,
+            role: route.role,
+        }
     }
 
     /// Removes a subscribed route.
@@ -769,130 +532,87 @@ impl EventBus {
 
     /// Emits a `Fact` or `Response` event onto the bus.
     ///
-    /// Enforces:
+    /// The whole authorization decision is [`kernel::decide_emit`], which enforces:
     /// - C1: Authoritative `paths.resolve(&event.path)` check (rejects unknown paths / forged `thing_id`)
     /// - C3 / H2: Rejects non-bus `Rejection` events and reserved `grant.*` / `request.rejected@1` schemas
     /// - C4 / M3: Bus-stamped `Origin` from `PrincipalKind`, bus-enforced `hop_count` & `visited_buses`
-    /// - C5: Rejects unregistered schemas; runs `can_deliver_to_route` (Receive + ephemeral) on Responses
+    /// - C5: Rejects unregistered schemas; runs the per-route `Receive` + ephemeral check on delivery
     /// - H2: Accepts `Response` ONLY from the authorized thing/path owner matching `(thing_id, path)`
-    /// - N1: Isolates `Reliable` backpressure strictly to the lagging route (never fails the emitter)
-    /// - M1 & H1: Atomic rate-limit enforcement across ALL matching child + ancestor grants.
-    pub fn emit(&self, mut event: Event) -> Result<EventId, CoreError> {
-        // H2: Only the bus may emit synthetic Rejection events.
-        if matches!(event.kind, EventKind::Rejection { .. }) {
-            return Err(CoreError::Denied(
-                "only the bus may emit EventKind::Rejection".to_string(),
-            ));
-        }
+    ///
+    /// This shell then performs the effects: atomic rate-limit enforcement (M1 & H1), retained
+    /// state update, isolated fan-out (N1), and pending-waiter resolution.
+    pub fn emit(&self, event: Event) -> Result<EventId, CoreError> {
+        // Everything rejectable without state is rejected before a single guard is taken.
+        kernel::precheck_emit(&event)?;
 
-        // C3: Reserve `grant.*` and `request.rejected@1` strictly for the bus.
-        if event.schema.is_reserved_bus_schema() {
-            return Err(CoreError::Denied(format!(
-                "schema '{}' is reserved strictly for the bus",
-                event.schema
-            )));
-        }
+        let schema_desc = self.schemas.get_arc(&event.schema);
+        let resolved_id = self.paths.resolve(&event.path);
+        let (emitter_kind, registered_class) = self.principal_view(&event.emitter);
+        let emitter_session_tainted = self.is_session_tainted(&event.emitter);
+        let parent = event
+            .causality
+            .caused_by
+            .and_then(|id| self.causality_ring.read().get(id).cloned());
 
-        // C5: Reject unregistered schemas. The descriptor is shared behind `Arc`, so this
-        // costs one reference-count bump instead of a deep clone of its JSON Schema.
-        let schema_desc = self
-            .schemas
-            .get_arc(&event.schema)
-            .ok_or_else(|| CoreError::SchemaNotFound(event.schema.to_string()))?;
-
-        // C1: Resolve path authoritatively and reject unknown paths or spoofed ThingIds.
-        let resolved_id = self
-            .paths
-            .resolve(&event.path)
-            .ok_or_else(|| CoreError::PathNotFound(event.path.to_string()))?;
-        if event.thing_id != resolved_id {
-            return Err(CoreError::Denied(format!(
-                "thing_id mismatch for path '{}': event carries {}, path resolves to {}",
-                event.path, event.thing_id, resolved_id
-            )));
-        }
-
-        // C4 & M3: Bus-enforced provenance and causality.
-        let pre_dispatch_visited = self.enforce_causality_and_provenance(&mut event)?;
-
-        // H2: If this is a Response to an active request, verify owner & target BEFORE committing.
-        if let EventKind::Response { correlation_id } = event.kind {
-            let pending = self.pending_requests.read();
-            if let Some(waiter) = pending.get(&correlation_id) {
-                if event.thing_id != waiter.thing_id || event.path != waiter.path {
-                    return Err(CoreError::Denied(format!(
-                        "response target ({}, '{}') does not match pending request ({}, '{}')",
-                        event.thing_id, event.path, waiter.thing_id, waiter.path
-                    )));
-                }
-                if !waiter.allowed_responders.contains(&event.emitter) {
-                    return Err(CoreError::Denied(format!(
-                        "principal '{}' is not an authorized owner/handler for correlation_id {correlation_id}",
-                        event.emitter
-                    )));
-                }
-            }
-        }
-
-        let now = Utc::now();
-        let mounted_at = self.paths.mounted_at(event.thing_id, &event.path);
-
-        let check = GrantCheck {
-            principal: &event.emitter,
-            subscriber_class: self.grants.subscriber_class(&event.emitter),
-            action: BusAction::Emit,
-            thing_id: event.thing_id,
-            path: &event.path,
-            schema: &event.schema,
-            schema_ephemeral: schema_desc.ephemeral,
-            schema_safety: schema_desc.safety,
-            thing_mounted_at: mounted_at,
-            provenance: event.provenance,
-            hop_count: event.causality.hop_count,
-            now,
+        // H2: only a Response can be bound to a pending request, so a Fact never takes this
+        // guard, and the guard is released before the decision runs.
+        let pending_request = match event.kind {
+            EventKind::Response { correlation_id } => self
+                .pending_requests
+                .read()
+                .get(&correlation_id)
+                .map(|waiter| PendingRequestBinding {
+                    thing_id: waiter.thing_id,
+                    path: waiter.path.clone(),
+                    allowed_responders: waiter.allowed_responders.clone(),
+                }),
+            _ => None,
         };
 
-        let (decision, rate_limits) = self.grants.evaluate_with_limits(&check);
-        match decision {
-            GrantDecision::Allow { .. } => {
-                if !rate_limits.is_empty() {
-                    if let Err(retry_after_ms) = self
-                        .rate_limiter
-                        .write()
-                        .check_and_record_all(&rate_limits, Instant::now())
-                    {
-                        return Err(CoreError::RateLimited { retry_after_ms });
-                    }
-                }
-            }
-            GrantDecision::Ask { reason, .. } => {
-                return Err(CoreError::Denied(format!(
-                    "emit cannot suspend for Ask: {reason}"
-                )));
-            }
-            GrantDecision::Deny(reason) => {
-                return Err(CoreError::Denied(reason.to_string()));
+        let mounted_at = self.paths.mounted_at(event.thing_id, &event.path);
+        let now = Utc::now();
+
+        let decision = kernel::decide_emit(
+            &self.grants,
+            EmitInputs {
+                bus_id: &self.bus_id,
+                schema: schema_desc,
+                resolved_thing_id: resolved_id,
+                emitter_kind,
+                emitter_class: kernel::principal_subscriber_class(registered_class),
+                emitter_session_tainted,
+                parent,
+                pending_request,
+                thing_mounted_at: mounted_at,
+                now,
+            },
+            event,
+        )?;
+
+        // M1 & H1: Atomic rate-limit enforcement across ALL matching child + ancestor grants.
+        if !decision.rate_limits.is_empty() {
+            if let Err(retry_after_ms) = self
+                .rate_limiter
+                .write()
+                .check_and_record_all(&decision.rate_limits, self.rate_now_ns())
+            {
+                return Err(kernel::rate_limited_error(retry_after_ms));
             }
         }
 
         // N1: Record causality, update retained state, fan out to all routes (isolating any
         // lagging Reliable route to its own queue so it NEVER fails emits/responses for anyone
         // else), and resolve pending request waiters immediately.
-        let event_id = event.id;
-        self.causality_ring.write().record(
-            event_id,
-            CausalityRecord {
-                provenance: event.provenance,
-                remaining_hop_count: event.causality.hop_count.saturating_sub(1),
-                trace_id: event.causality.trace_id,
-                pre_dispatch_visited_buses: pre_dispatch_visited,
-            },
-        );
+        let event_id = decision.event.id;
+        self.causality_ring
+            .write()
+            .record(event_id, decision.causality_record);
 
         // The event is immutable from here on, so every consumer shares one allocation:
         // the retained map, the dispatched copy and each route queue hold `Arc`s.
-        let original = Arc::new(event);
-        let dispatched = Arc::new(self.prepare_dispatched_copy(&original));
+        let original = Arc::new(decision.event);
+        let dispatched = Arc::new(kernel::prepare_dispatched_copy(&self.bus_id, &original));
+        let schema_desc = decision.schema;
 
         // Retained state + route snapshot + fan-out.
         //
@@ -905,7 +625,7 @@ impl EventBus {
         //
         // A non-retained schema never enters the retained map and can never be replayed, so it
         // needs no retained guard at all — the fast path never touches it.
-        if schema_desc.retained && !schema_desc.ephemeral {
+        if kernel::is_retained_schema(&schema_desc) {
             // Same-key retained emits are serialized end to end so the order a subscriber
             // observes matches the order the retained map was updated in (last value wins).
             let stripe = self.retained_stripe(original.thing_id, &original.schema);
@@ -913,21 +633,12 @@ impl EventBus {
             let entries: Vec<Arc<RouteEntry>> = {
                 let mut retained_guard = self.retained.write();
                 // Invariant 1: never keep retained state for a Thing that lost its last mount
-                // (hardware replaced or unmounted) while this emit was in flight, so replaced
-                // hardware can never leak stale state to a later subscriber. Any entry left by
-                // an earlier emit is dropped too, so the retained map never reports a value
-                // older than one a live subscriber has already received.
-                if self.paths.has_mounts(original.thing_id) {
-                    retained_guard
-                        .entry(original.thing_id)
-                        .or_default()
-                        .insert(original.schema.clone(), Arc::clone(&original));
-                } else if let Some(per_schema) = retained_guard.get_mut(&original.thing_id) {
-                    per_schema.remove(&original.schema);
-                    if per_schema.is_empty() {
-                        retained_guard.remove(&original.thing_id);
-                    }
-                }
+                // (hardware replaced or unmounted) while this emit was in flight.
+                let update = kernel::decide_retained_update(
+                    &schema_desc,
+                    self.paths.has_mounts(original.thing_id),
+                );
+                kernel::apply_retained_update(&mut retained_guard, &original, update);
                 self.routes.read().values().cloned().collect()
             };
             let fanout_mounted_at = self.paths.mounted_at(original.thing_id, &original.path);
@@ -955,9 +666,14 @@ impl EventBus {
             let waiter = {
                 let mut pending = self.pending_requests.write();
                 let authorized = pending.get(&correlation_id).is_some_and(|w| {
-                    w.thing_id == original.thing_id
-                        && w.path == original.path
-                        && w.allowed_responders.contains(&original.emitter)
+                    kernel::is_authorized_response(
+                        &PendingRequestBinding {
+                            thing_id: w.thing_id,
+                            path: w.path.clone(),
+                            allowed_responders: w.allowed_responders.clone(),
+                        },
+                        &original,
+                    )
                 });
                 if authorized {
                     pending.remove(&correlation_id)
@@ -966,23 +682,33 @@ impl EventBus {
                 }
             };
             if let Some(waiter) = waiter {
-                // C5: Enforce Receive grant + ephemeral protection on Response delivery!
-                if self.can_deliver_to_principal(&waiter.requester, &dispatched, now) {
-                    // C4: Sticky session taint when a non-Human requester receives a tainted Response.
-                    self.mark_session_tainted_if_non_human(&waiter.requester, &dispatched);
-                    let _ = waiter.responder.send((*dispatched).clone());
-                } else {
-                    let rejection = self.build_synthetic_rejection(
-                        &original,
-                        correlation_id,
-                        RejectionReason::Denied {
-                            detail: format!(
-                                "requester '{}' is not permitted to receive response schema '{}'",
-                                waiter.requester, original.schema
-                            ),
-                        },
-                    );
-                    let _ = waiter.responder.send(rejection);
+                let (_requester_kind, requester_class) = self.principal_view(&waiter.requester);
+                let waiter_mounted_at = self
+                    .paths
+                    .mounted_at(dispatched.thing_id, &dispatched.path);
+                match kernel::decide_response_delivery(
+                    &self.grants,
+                    &waiter.requester,
+                    kernel::principal_subscriber_class(requester_class),
+                    &dispatched,
+                    now,
+                    &schema_desc,
+                    waiter_mounted_at,
+                ) {
+                    Ok(()) => {
+                        // C4: Sticky session taint when a non-Human requester receives a
+                        // tainted Response.
+                        if kernel::taints_session(_requester_kind, &dispatched) {
+                            self.tainted_principals
+                                .write()
+                                .insert(waiter.requester.clone());
+                        }
+                        let _ = waiter.responder.send((*dispatched).clone());
+                    }
+                    Err(reason) => {
+                        let rejection = self.synthetic_rejection(&original, correlation_id, reason);
+                        let _ = waiter.responder.send(rejection);
+                    }
                 }
             }
         }
@@ -993,7 +719,10 @@ impl EventBus {
     /// Submits a correlated `Request` event and awaits the owning adapter's `Response`
     /// or a synthetic bus `Rejection` (`NoRoute | Denied | Timeout | LoopDetected | RateLimited`).
     pub async fn request(&self, mut event: Event) -> Result<Event, CoreError> {
-        let (correlation_id, raw_deadline_ms) = match event.kind {
+        let request_schema = self.schemas.get_arc(&event.schema);
+        let request_resolved = self.paths.resolve(&event.path);
+        let schema_desc = kernel::validate_request_shape(&mut event, request_schema, request_resolved)?;
+        let (correlation_id, deadline_ms) = match event.kind {
             EventKind::Request {
                 correlation_id,
                 deadline_ms,
@@ -1001,51 +730,30 @@ impl EventBus {
             _ => return Err(CoreError::NotARequest),
         };
 
-        // H5: Clamp deadline_ms and use checked arithmetic (zero panics on u64::MAX).
-        let deadline_ms = raw_deadline_ms.clamp(1, MAX_REQUEST_DEADLINE_MS);
-        event.kind = EventKind::Request {
-            correlation_id,
-            deadline_ms,
-        };
-
-        // C3: Reserve bus schemas strictly for the bus.
-        if event.schema.is_reserved_bus_schema() {
-            return Err(CoreError::Denied(format!(
-                "schema '{}' is reserved strictly for the bus",
-                event.schema
-            )));
-        }
-
-        // C5: Reject unregistered schemas.
-        let schema_desc = self
-            .schemas
-            .get(&event.schema)
-            .ok_or_else(|| CoreError::SchemaNotFound(event.schema.to_string()))?;
-
-        // C1: Resolve path authoritatively and reject unknown paths or spoofed ThingIds.
-        let resolved_id = self
-            .paths
-            .resolve(&event.path)
-            .ok_or_else(|| CoreError::PathNotFound(event.path.to_string()))?;
-        if event.thing_id != resolved_id {
-            return Err(CoreError::Denied(format!(
-                "thing_id mismatch for path '{}': request carries {}, path resolves to {}",
-                event.path, event.thing_id, resolved_id
-            )));
-        }
-
         // H2: Reject duplicate correlation_ids.
         if !self.seen_correlations.write().insert_unique(correlation_id) {
-            return Err(CoreError::Denied(format!(
-                "duplicate correlation_id {correlation_id}"
-            )));
+            return Err(kernel::duplicate_correlation_error(correlation_id));
         }
 
         let start = Instant::now();
         let total_deadline = StdDuration::from_millis(deadline_ms);
 
         // C4 & M3: Causality loop check + bus-stamped provenance & hop_count.
-        let pre_dispatch_visited = match self.enforce_causality_and_provenance(&mut event) {
+        let (emitter_kind, registered_class) = self.principal_view(&event.emitter);
+        let emitter_class = registered_class.unwrap_or(SubscriberClass::Standard);
+        let parent = event
+            .causality
+            .caused_by
+            .and_then(|id| self.causality_ring.read().get(id).cloned());
+        let pre_dispatch_visited = match kernel::enforce_causality_and_provenance(
+            CausalityInputs {
+                bus_id: &self.bus_id,
+                emitter_kind,
+                emitter_session_tainted: self.is_session_tainted(&event.emitter),
+                parent,
+            },
+            &mut event,
+        ) {
             Ok(visited) => visited,
             Err(CoreError::LoopDetected(detail)) => {
                 return Ok(self.emit_synthetic_rejection(
@@ -1054,29 +762,34 @@ impl EventBus {
                     RejectionReason::LoopDetected { detail },
                 ));
             }
-            Err(other) => return Err(other),
+            // Causality enforcement only ever yields `LoopDetected`, handled above. Any future
+            // variant is surfaced to the requester as a rejection rather than abandoning a
+            // half-applied transition, exactly as the pure core does.
+            Err(other) => {
+                return Ok(self.emit_synthetic_rejection(
+                    &event,
+                    correlation_id,
+                    RejectionReason::Denied {
+                        detail: other.to_string(),
+                    },
+                ));
+            }
         };
 
         let now = Utc::now();
         let mounted_at = self.paths.mounted_at(event.thing_id, &event.path);
 
-        let check = GrantCheck {
-            principal: &event.emitter,
-            subscriber_class: self.grants.subscriber_class(&event.emitter),
-            action: BusAction::Request,
-            thing_id: event.thing_id,
-            path: &event.path,
-            schema: &event.schema,
-            schema_ephemeral: schema_desc.ephemeral,
-            schema_safety: schema_desc.safety,
-            thing_mounted_at: mounted_at,
-            provenance: event.provenance,
-            hop_count: event.causality.hop_count,
-            now,
-        };
-
         // Grant evaluation + Ask suspension (Invariants 3, 8, 9, H3, H5, M1, M5).
-        let (decision, mut rate_limits) = self.grants.evaluate_with_limits(&check);
+        let (decision, mut rate_limits) = kernel::decide_request_grant(
+            &self.grants,
+            kernel::RequestGrantInputs {
+                emitter_class,
+                schema: &schema_desc,
+                thing_mounted_at: mounted_at,
+                now,
+            },
+            &event,
+        );
         match decision {
             GrantDecision::Allow { .. } => {}
             GrantDecision::Deny(reason) => {
@@ -1090,42 +803,21 @@ impl EventBus {
             }
             GrantDecision::Ask { reason, .. } => {
                 let approval_id = Uuid::now_v7();
-                let payload_hash = compute_request_payload_hash(
-                    event.thing_id,
-                    &event.schema,
-                    &event.payload,
-                );
-                // H5: Checked arithmetic for expires_at.
-                let expires_at = now
-                    .checked_add_signed(Duration::milliseconds(deadline_ms as i64))
-                    .unwrap_or(now);
-
-                let ask_payload = GrantAskPayload {
+                let ask_payload = kernel::build_ask_payload(
                     approval_id,
+                    &event,
                     correlation_id,
-                    payload_hash,
-                    expires_at,
-                    principal: event.emitter.clone(),
-                    thing_id: event.thing_id,
-                    path: event.path.clone(),
-                    schema: event.schema.clone(),
-                    request_event_id: event.id,
-                    reason: reason.to_string(),
-                };
+                    now,
+                    deadline_ms,
+                    &reason.to_string(),
+                );
 
                 let (ask_tx, ask_rx) = oneshot::channel();
                 {
                     let mut pending = self.pending_asks.write();
-                    let active_for_principal = pending
-                        .values()
-                        .filter(|e| e.ask.principal == event.emitter)
-                        .count();
-                    if active_for_principal >= MAX_PENDING_ASKS_PER_PRINCIPAL {
-                        return Err(CoreError::ResourceExhausted(format!(
-                            "principal '{}' exceeded max pending asks ({MAX_PENDING_ASKS_PER_PRINCIPAL})",
-                            event.emitter
-                        )));
-                    }
+                    let active_for_principal =
+                        kernel::count_pending_asks(pending.values().map(|e| &e.ask), &event.emitter);
+                    kernel::check_pending_ask_cap(active_for_principal, &event.emitter)?;
                     pending.insert(
                         approval_id,
                         PendingAskEntry {
@@ -1151,49 +843,31 @@ impl EventBus {
                 let remaining = total_deadline.saturating_sub(start.elapsed());
                 match tokio::time::timeout(remaining, ask_rx).await {
                     Ok(Ok(AskOutcome::Approved)) => {
-                        // M5: Re-verify path binding AND re-evaluate grants after Ask approval!
-                        if self.paths.resolve(&event.path) != Some(event.thing_id) {
-                            return Ok(self.emit_synthetic_rejection(
-                                &event,
-                                correlation_id,
-                                RejectionReason::Denied {
-                                    detail: "target thing changed or unmounted during Ask wait"
-                                        .to_string(),
-                                },
-                            ));
-                        }
-                        let recheck_now = Utc::now();
-                        let recheck_mounted_at = self.paths.mounted_at(event.thing_id, &event.path);
-                        let recheck = GrantCheck {
-                            principal: &event.emitter,
-                            subscriber_class: self.grants.subscriber_class(&event.emitter),
-                            action: BusAction::Request,
-                            thing_id: event.thing_id,
-                            path: &event.path,
-                            schema: &event.schema,
-                            schema_ephemeral: schema_desc.ephemeral,
-                            schema_safety: schema_desc.safety,
-                            thing_mounted_at: recheck_mounted_at,
-                            provenance: event.provenance,
-                            hop_count: event.causality.hop_count,
-                            now: recheck_now,
-                        };
-                        let (recheck_decision, recheck_limits) =
-                            self.grants.evaluate_with_limits(&recheck);
-                        match recheck_decision {
-                            GrantDecision::Deny(reason) => {
+                        // M5: Re-verify path binding AND re-evaluate grants after Ask approval.
+                        // The emitter's class is re-read here, so the re-check sees the live
+                        // registration rather than a pre-wait snapshot.
+                        let (_kind, live_class) = self.principal_view(&event.emitter);
+                        match kernel::recheck_ask(
+                            &self.grants,
+                            kernel::AskRecheckInputs {
+                                emitter_class: kernel::principal_subscriber_class(live_class),
+                                schema: &schema_desc,
+                                thing_mounted_at: self
+                                    .paths
+                                    .mounted_at(event.thing_id, &event.path),
+                                path_still_bound: self.paths.resolve(&event.path)
+                                    == Some(event.thing_id),
+                                now: Utc::now(),
+                            },
+                            &event,
+                        ) {
+                            Ok(recheck_limits) => rate_limits = recheck_limits,
+                            Err(reason) => {
                                 return Ok(self.emit_synthetic_rejection(
                                     &event,
                                     correlation_id,
-                                    RejectionReason::Denied {
-                                        detail: format!(
-                                            "grant revoked or denied during Ask wait: {reason}"
-                                        ),
-                                    },
+                                    reason,
                                 ));
-                            }
-                            GrantDecision::Allow { .. } | GrantDecision::Ask { .. } => {
-                                rate_limits = recheck_limits;
                             }
                         }
                     }
@@ -1220,45 +894,48 @@ impl EventBus {
             if let Err(retry_after_ms) = self
                 .rate_limiter
                 .write()
-                .check_and_record_all(&rate_limits, Instant::now())
+                .check_and_record_all(&rate_limits, self.rate_now_ns())
             {
                 return Ok(self.emit_synthetic_rejection(
                     &event,
                     correlation_id,
-                    RejectionReason::RateLimited { retry_after_ms },
+                    kernel::rate_limited_rejection(retry_after_ms),
                 ));
             }
         }
 
-        let dispatched = Arc::new(self.prepare_dispatched_copy(&event));
+        let dispatched = Arc::new(kernel::prepare_dispatched_copy(&self.bus_id, &event));
         let dispatch_now = Utc::now();
 
         // M4 & H2: Identify eligible request handlers vs passive observers before dispatching.
         let explicit_owner = self.paths.owner_of(event.thing_id);
-        let candidate_routes: Vec<Arc<RouteEntry>> = self
-            .routes
-            .read()
-            .values()
-            .filter(|e| {
-                e.route.filter.matches(&dispatched)
-                    && self.can_deliver_to_route(&e.route, &dispatched, dispatch_now)
-            })
-            .cloned()
-            .collect();
+        let entries: Vec<Arc<RouteEntry>> = self.routes.read().values().cloned().collect();
+        let inputs = FanoutInputs {
+            event: &dispatched,
+            now: dispatch_now,
+            schema: &schema_desc,
+            thing_mounted_at: self.paths.mounted_at(dispatched.thing_id, &dispatched.path),
+        };
+        let mut candidate_routes: Vec<Arc<RouteEntry>> = Vec::new();
+        let mut candidate_decisions = Vec::new();
+        let views = entries.iter().map(|entry| Self::route_view(entry));
+        kernel::for_each_request_delivery(
+            &self.grants,
+            views,
+            inputs,
+            explicit_owner.as_ref(),
+            |decision| {
+                candidate_routes.push(Arc::clone(&entries[decision.route_index]));
+                candidate_decisions.push(decision);
+            },
+        );
 
-        let mut handler_responders = HashSet::new();
-        for entry in &candidate_routes {
-            let route = &entry.route;
-            if route.is_request_handler() {
-                if let Some(ref owner) = explicit_owner {
-                    if &route.subscriber == owner {
-                        handler_responders.insert(route.subscriber.clone());
-                    }
-                } else {
-                    handler_responders.insert(route.subscriber.clone());
-                }
-            }
-        }
+        let handler_responders = kernel::collect_handler_responders(
+            candidate_routes
+                .iter()
+                .zip(candidate_decisions.iter())
+                .map(|(entry, decision)| (&entry.route.subscriber, decision.counts_as_handler)),
+        );
 
         if handler_responders.is_empty() {
             return Ok(self.emit_synthetic_rejection(
@@ -1272,16 +949,9 @@ impl EventBus {
         let (resp_tx, resp_rx) = oneshot::channel();
         {
             let mut pending = self.pending_requests.write();
-            let active_for_principal = pending
-                .values()
-                .filter(|w| w.requester == event.emitter)
-                .count();
-            if active_for_principal >= MAX_PENDING_REQUESTS_PER_PRINCIPAL {
-                return Err(CoreError::ResourceExhausted(format!(
-                    "principal '{}' exceeded max pending requests ({MAX_PENDING_REQUESTS_PER_PRINCIPAL})",
-                    event.emitter
-                )));
-            }
+            let active_for_principal =
+                kernel::count_pending_requests(pending.values().map(|w| &w.requester), &event.emitter);
+            kernel::check_pending_request_cap(active_for_principal, &event.emitter)?;
             pending.insert(
                 correlation_id,
                 PendingRequestEntry {
@@ -1302,7 +972,7 @@ impl EventBus {
         // Record causality/provenance for the request so responses and downstream hops inherit it.
         self.causality_ring.write().record(
             event.id,
-            CausalityRecord {
+            kernel::CausalityRecord {
                 provenance: event.provenance,
                 remaining_hop_count: dispatched.causality.hop_count,
                 trace_id: event.causality.trace_id,
@@ -1311,16 +981,15 @@ impl EventBus {
         );
 
         let mut delivered_to_handler = 0usize;
-        for entry in &candidate_routes {
-            let route = &entry.route;
+        for (entry, decision) in candidate_routes.iter().zip(candidate_decisions.iter()) {
             let outcome = entry.queue.push(Arc::clone(&dispatched));
             if matches!(outcome, PushOutcome::Enqueued | PushOutcome::Deduplicated) {
-                self.mark_session_tainted_if_non_human(&route.subscriber, &dispatched);
-                if route.is_request_handler()
-                    && explicit_owner
-                        .as_ref()
-                        .is_none_or(|owner| owner == &route.subscriber)
-                {
+                if decision.taints_subscriber {
+                    self.tainted_principals
+                        .write()
+                        .insert(entry.route.subscriber.clone());
+                }
+                if decision.counts_as_handler {
                     delivered_to_handler += 1;
                 }
             }
@@ -1347,7 +1016,7 @@ impl EventBus {
 
     /// Submits a human approval or denial for a suspended `Ask` request (C3).
     ///
-    /// Enforces:
+    /// Enforces (all via the pure core):
     /// - Approver MUST be registered as [`PrincipalKind::Human`].
     /// - Approver MUST NOT equal the requester (no self-approval).
     /// - Approver MUST hold an explicit [`BusAction::Approve`] grant on the target.
@@ -1371,77 +1040,35 @@ impl EventBus {
         approval: GrantApprovalPayload,
         caused_by: Option<EventId>,
     ) -> Result<EventId, CoreError> {
-        // C3: Approver must be registered as PrincipalKind::Human.
-        let approver_kind = self.grants.principal_kind(approver);
-        if approver_kind != PrincipalKind::Human {
-            return Err(CoreError::Denied(format!(
-                "principal '{approver}' is registered as {approver_kind:?}, not Human; cannot approve Ask requests"
-            )));
-        }
-
-        // C3 & C4: Compute authoritative approval provenance and reject LLM/external taint.
-        let mut prov = Provenance::from_origin(approver_kind.origin());
-        if let Some(parent_id) = caused_by {
-            if let Some(parent_rec) = self.causality_ring.read().get(parent_id) {
-                prov = prov.merge_parent(&parent_rec.provenance);
-            } else {
-                // Unknown or evicted caused_by defaults to tainted (C4).
-                prov.tainted_by_external = true;
-            }
-        }
-        if prov.origin != Origin::Human || prov.llm_derived || prov.tainted_by_external {
-            return Err(CoreError::Denied(
-                "LLM-derived or externally tainted approvals are forbidden".to_string(),
-            ));
-        }
-
-        let now = Utc::now();
+        let (approver_kind, approver_class) = self.principal_view(approver);
+        let parent = caused_by.and_then(|id| self.causality_ring.read().get(id).cloned());
         let ask_snapshot = {
             let guard = self.pending_asks.read();
-            let Some(entry) = guard.get(&approval.approval_id) else {
-                return Err(CoreError::ApprovalNotFound(approval.approval_id));
-            };
-            entry.ask.clone()
+            guard.get(&approval.approval_id).map(|entry| entry.ask.clone())
         };
+        let schema_desc = ask_snapshot
+            .as_ref()
+            .and_then(|ask| self.schemas.get_arc(&ask.schema));
+        let thing_mounted_at = ask_snapshot
+            .as_ref()
+            .and_then(|ask| self.paths.mounted_at(ask.thing_id, &ask.path));
+        let now = Utc::now();
 
-        // C3: Approver MUST NOT equal the requester.
-        if approver == &ask_snapshot.principal {
-            return Err(CoreError::Denied(format!(
-                "principal '{approver}' cannot approve its own Ask request"
-            )));
-        }
-
-        // C3: Approver MUST hold an explicit BusAction::Approve grant on the target.
-        let schema_desc = self
-            .schemas
-            .get(&ask_snapshot.schema)
-            .ok_or_else(|| CoreError::SchemaNotFound(ask_snapshot.schema.to_string()))?;
-        let mounted_at = self
-            .paths
-            .mounted_at(ask_snapshot.thing_id, &ask_snapshot.path);
-        let approve_check = GrantCheck {
-            principal: approver,
-            subscriber_class: self.grants.subscriber_class(approver),
-            action: BusAction::Approve,
-            thing_id: ask_snapshot.thing_id,
-            path: &ask_snapshot.path,
-            schema: &ask_snapshot.schema,
-            schema_ephemeral: schema_desc.ephemeral,
-            schema_safety: schema_desc.safety,
-            thing_mounted_at: mounted_at,
-            provenance: prov,
-            hop_count: 1,
-            now,
-        };
-        if !matches!(
-            self.grants.evaluate(&approve_check),
-            GrantDecision::Allow { .. }
-        ) {
-            return Err(CoreError::Denied(format!(
-                "principal '{approver}' lacks Approve grant for '{}' ({})",
-                ask_snapshot.path, ask_snapshot.schema
-            )));
-        }
+        kernel::authorize_approval(
+            &self.grants,
+            ApprovalInputs {
+                approver,
+                approver_kind,
+                approver_class: kernel::principal_subscriber_class(approver_class),
+                caused_by,
+                parent,
+                ask: ask_snapshot.as_ref(),
+                schema: schema_desc.as_deref(),
+                thing_mounted_at,
+                now,
+            },
+            &approval,
+        )?;
 
         // Verify exact binding and consume atomically (single-use).
         let entry = {
@@ -1449,178 +1076,31 @@ impl EventBus {
             let Some(entry) = guard.get(&approval.approval_id) else {
                 return Err(CoreError::ApprovalNotFound(approval.approval_id));
             };
-
-            if approval.correlation_id != entry.ask.correlation_id {
-                return Err(CoreError::InvalidApproval {
-                    approval_id: approval.approval_id,
-                    reason: format!(
-                        "correlation_id mismatch: expected {}, got {}",
-                        entry.ask.correlation_id, approval.correlation_id
-                    ),
-                });
+            if let Err(binding) = kernel::verify_approval_binding(&entry.ask, &approval, now) {
+                if binding.consume_pending {
+                    guard.remove(&approval.approval_id);
+                }
+                return Err(binding.error);
             }
-
-            if approval.payload_hash != entry.ask.payload_hash {
-                return Err(CoreError::InvalidApproval {
-                    approval_id: approval.approval_id,
-                    reason: "payload_hash mismatch (approval bound to a different request payload)"
-                        .to_string(),
-                });
-            }
-
-            if approval.expires_at != entry.ask.expires_at {
-                return Err(CoreError::InvalidApproval {
-                    approval_id: approval.approval_id,
-                    reason: "expires_at mismatch (approval bound to a different expiration timestamp)"
-                        .to_string(),
-                });
-            }
-
-            if now > entry.ask.expires_at || now > approval.expires_at {
-                guard.remove(&approval.approval_id);
-                return Err(CoreError::InvalidApproval {
-                    approval_id: approval.approval_id,
-                    reason: "approval expired".to_string(),
-                });
-            }
-
             guard
                 .remove(&approval.approval_id)
                 .expect("entry verified above")
         };
 
-        let schema = if approval.approved {
-            SchemaName::grant_approved()
-        } else {
-            SchemaName::grant_denied()
-        };
         let audit_payload = serde_json::to_value(&approval).unwrap_or_default();
-        let audit_event = self.emit_system_event(schema, audit_payload, None, EventKind::Fact);
+        let audit_event = self.emit_system_event(
+            kernel::approval_audit_schema(approval.approved),
+            audit_payload,
+            None,
+            EventKind::Fact,
+        );
 
-        let outcome = if approval.approved {
-            AskOutcome::Approved
-        } else {
-            AskOutcome::Denied(
-                approval
-                    .reason
-                    .unwrap_or_else(|| "denied by approver".to_string()),
-            )
+        let outcome = match kernel::approval_denial_detail(&approval) {
+            None => AskOutcome::Approved,
+            Some(detail) => AskOutcome::Denied(detail),
         };
         let _ = entry.responder.send(outcome);
         Ok(audit_event.id)
-    }
-
-    /// Enforces C4 (authoritative PrincipalKind origin + sticky session taint + unknown `caused_by` tainted)
-    /// and M3 (bus-derived `hop_count = parent.hop_count - 1` + `visited_buses` loop detection).
-    ///
-    /// Returns the `pre_dispatch_visited_buses` list to record for downstream causal children.
-    fn enforce_causality_and_provenance(
-        &self,
-        event: &mut Event,
-    ) -> Result<Vec<BusId>, CoreError> {
-        // C4: Stamp Origin strictly from registered PrincipalKind (never caller-supplied!).
-        let stamped_origin = self.grants.principal_kind(&event.emitter).origin();
-        let mut prov = Provenance::from_origin(stamped_origin);
-        // C4: Inherit sticky session taint even when `caused_by: None`!
-        if self.tainted_principals.read().contains(&event.emitter) {
-            prov.tainted_by_external = true;
-        }
-        // Allow callers to monotonically add taint flags, never strip them or forge Origin.
-        prov.tainted_by_external |= event.provenance.tainted_by_external;
-        prov.llm_derived |= event.provenance.llm_derived;
-
-        let pre_dispatch_visited = if let Some(parent_id) = event.causality.caused_by {
-            if let Some(parent_rec) = self.causality_ring.read().get(parent_id).cloned() {
-                // C4: Merge known parent provenance monotonically.
-                prov = prov.merge_parent(&parent_rec.provenance);
-
-                // M3: Enforce bus-derived hop_count strictly from parent's remaining budget.
-                if parent_rec.remaining_hop_count == 0 {
-                    return Err(CoreError::LoopDetected(
-                        "causality hop_count exhausted from causal parent".to_string(),
-                    ));
-                }
-                if event.causality.hop_count == 0 {
-                    return Err(CoreError::LoopDetected(
-                        "causality hop_count exhausted (reached 0)".to_string(),
-                    ));
-                }
-                event.causality.hop_count =
-                    event.causality.hop_count.min(parent_rec.remaining_hop_count);
-                event.causality.trace_id = parent_rec.trace_id;
-
-                // M3: Preserve remote visited_buses from parent; detect federation loop-back.
-                let mut merged_visited = parent_rec.pre_dispatch_visited_buses.clone();
-                if let Some(pos) = event
-                    .causality
-                    .visited_buses
-                    .iter()
-                    .position(|b| b == &self.bus_id)
-                {
-                    // If ANY other bus appears AFTER self.bus_id, this event left this bus
-                    // and looped back via federation!
-                    if event.causality.visited_buses[pos + 1..]
-                        .iter()
-                        .any(|b| b != &self.bus_id)
-                    {
-                        return Err(CoreError::LoopDetected(format!(
-                            "bus '{}' already present in federated visited_buses",
-                            self.bus_id
-                        )));
-                    }
-                }
-                for b in &event.causality.visited_buses {
-                    if b != &self.bus_id && !merged_visited.contains(b) {
-                        merged_visited.push(b.clone());
-                    }
-                }
-                event.causality.visited_buses = merged_visited.clone();
-                merged_visited
-            } else {
-                // C4: Unknown or evicted caused_by defaults to tainted!
-                prov.tainted_by_external = true;
-
-                if event.causality.hop_count == 0 {
-                    return Err(CoreError::LoopDetected(
-                        "causality hop_count exhausted (reached 0)".to_string(),
-                    ));
-                }
-                event.causality.hop_count = event.causality.hop_count.min(DEFAULT_HOP_COUNT);
-                if event.causality.visited_buses.contains(&self.bus_id) {
-                    return Err(CoreError::LoopDetected(format!(
-                        "bus '{}' already present in visited_buses",
-                        self.bus_id
-                    )));
-                }
-                event.causality.visited_buses.clone()
-            }
-        } else {
-            if event.causality.hop_count == 0 {
-                return Err(CoreError::LoopDetected(
-                    "causality hop_count exhausted (reached 0)".to_string(),
-                ));
-            }
-            event.causality.hop_count = event.causality.hop_count.min(DEFAULT_HOP_COUNT);
-            if event.causality.visited_buses.contains(&self.bus_id) {
-                return Err(CoreError::LoopDetected(format!(
-                    "bus '{}' already present in visited_buses",
-                    self.bus_id
-                )));
-            }
-            event.causality.visited_buses.clone()
-        };
-
-        event.provenance = prov;
-        Ok(pre_dispatch_visited)
-    }
-
-    fn prepare_dispatched_copy(&self, event: &Event) -> Event {
-        let mut dispatched = event.clone();
-        dispatched.causality.hop_count = dispatched.causality.hop_count.saturating_sub(1);
-        if !dispatched.causality.visited_buses.contains(&self.bus_id) {
-            dispatched.causality.visited_buses.push(self.bus_id.clone());
-        }
-        dispatched
     }
 
     /// Picks the serialization stripe for a `(ThingId, SchemaName)` retained key.
@@ -1633,76 +1113,10 @@ impl EventBus {
         &self.retained_order[index]
     }
 
-    fn can_deliver_to_principal(
-        &self,
-        principal: &PrincipalId,
-        event: &Event,
-        now: DateTime<Utc>,
-    ) -> bool {
-        let subscriber_class = self.grants.subscriber_class(principal);
-        self.can_deliver_with_class(principal, subscriber_class, event, now)
-    }
-
-    fn can_deliver_to_route(&self, route: &Route, event: &Event, now: DateTime<Utc>) -> bool {
-        let effective_class = self
-            .grants
-            .registered_subscriber_class(&route.subscriber)
-            .unwrap_or(route.subscriber_class);
-        self.can_deliver_with_class(&route.subscriber, effective_class, event, now)
-    }
-
-    fn can_deliver_with_class(
-        &self,
-        principal: &PrincipalId,
-        subscriber_class: SubscriberClass,
-        event: &Event,
-        now: DateTime<Utc>,
-    ) -> bool {
-        let Some(schema_desc) = self.schemas.get_arc(&event.schema) else {
-            return false;
-        };
-        let mounted_at = self.paths.mounted_at(event.thing_id, &event.path);
-        self.can_deliver_with_class_cached(
-            principal,
-            subscriber_class,
-            event,
-            now,
-            &schema_desc,
-            mounted_at,
-        )
-    }
-
-    /// Same decision as [`Self::can_deliver_with_class`], reusing a schema descriptor and
-    /// mount timestamp the caller already resolved for this event. On the fan-out path this
-    /// removes one schema lookup and one path-tree lookup per route per event.
-    fn can_deliver_with_class_cached(
-        &self,
-        principal: &PrincipalId,
-        subscriber_class: SubscriberClass,
-        event: &Event,
-        now: DateTime<Utc>,
-        schema_desc: &Schema,
-        thing_mounted_at: Option<DateTime<Utc>>,
-    ) -> bool {
-        let check = GrantCheck {
-            principal,
-            subscriber_class,
-            action: BusAction::Receive,
-            thing_id: event.thing_id,
-            path: &event.path,
-            schema: &event.schema,
-            schema_ephemeral: schema_desc.ephemeral,
-            schema_safety: schema_desc.safety,
-            thing_mounted_at,
-            provenance: event.provenance,
-            hop_count: event.causality.hop_count,
-            now,
-        };
-        matches!(self.grants.evaluate(&check), GrantDecision::Allow { .. })
-    }
-
     /// Fans `event` out to an already-snapshotted route list.
     ///
+    /// The per-route decision (filter match, `Receive` grant + ephemeral isolation, sticky
+    /// taint) is [`kernel::for_each_delivery`]; this method only performs the queue push.
     /// Called with NO bus-level guard held: grant evaluation and queue pushes must never run
     /// under the retained or routes guard.
     fn dispatch_to_entries(
@@ -1713,45 +1127,40 @@ impl EventBus {
         schema_desc: &Schema,
         mounted_at: Option<DateTime<Utc>>,
     ) -> DispatchOutcome {
-        let mut delivered = 0usize;
-        let mut lagged_routes = 0usize;
-        for entry in entries {
-            let route = &entry.route;
-            if !route.filter.matches(event) {
-                continue;
-            }
-            let effective_class = self
-                .grants
-                .registered_subscriber_class(&route.subscriber)
-                .unwrap_or(route.subscriber_class);
-            if !self.can_deliver_with_class_cached(
-                &route.subscriber,
-                effective_class,
-                event,
-                now,
-                schema_desc,
-                mounted_at,
-            ) {
-                continue;
-            }
+        let inputs = FanoutInputs {
+            event,
+            now,
+            schema: schema_desc,
+            thing_mounted_at: mounted_at,
+        };
+        let mut outcome = DispatchOutcome {
+            delivered: 0,
+            lagged_routes: 0,
+        };
+        let views = entries.iter().map(|entry| Self::route_view(entry));
+        kernel::for_each_delivery(&self.grants, views, inputs, |decision| {
+            let entry = &entries[decision.route_index];
             match entry.queue.push(Arc::clone(event)) {
                 PushOutcome::Enqueued | PushOutcome::Deduplicated => {
-                    self.mark_session_tainted_if_non_human(&route.subscriber, event);
-                    delivered += 1;
+                    // The core already decided whether this delivery taints the session (C4);
+                    // the shell only applies it once the enqueue is accepted.
+                    if decision.taints_subscriber {
+                        self.tainted_principals
+                            .write()
+                            .insert(entry.route.subscriber.clone());
+                    }
+                    outcome.delivered += 1;
                 }
                 PushOutcome::QueueFull => {
                     // N1: Backpressure is isolated strictly to this lagging route (queue
                     // already recorded dropped_count & lagged=true without poisoning
                     // idempotency keys); healthy routes and the emitter proceed normally.
-                    lagged_routes += 1;
+                    outcome.lagged_routes += 1;
                 }
                 PushOutcome::Closed => {}
             }
-        }
-        DispatchOutcome {
-            delivered,
-            lagged_routes,
-        }
+        });
+        outcome
     }
 
     fn dispatch_to_routes(&self, event: &Arc<Event>, now: DateTime<Utc>) -> DispatchOutcome {
@@ -1766,37 +1175,21 @@ impl EventBus {
         self.dispatch_to_entries(&entries, event, now, &schema_desc, mounted_at)
     }
 
-    fn build_synthetic_rejection(
+    /// Supplies the ambient identity and timestamp for the pure rejection builder.
+    fn synthetic_rejection(
         &self,
         request: &Event,
         correlation_id: CorrelationId,
         reason: RejectionReason,
     ) -> Event {
-        let payload = serde_json::json!({
-            "correlation_id": correlation_id,
-            "reason": reason,
-        });
-        Event {
-            id: EventId::mint(),
-            thing_id: request.thing_id,
-            path: request.path.clone(),
-            schema: SchemaName::request_rejected(),
-            timestamp: monotonic_utc_now(),
-            payload,
-            kind: EventKind::Rejection {
-                correlation_id,
-                reason,
-            },
-            causality: Causality {
-                trace_id: request.causality.trace_id,
-                caused_by: Some(request.id),
-                hop_count: request.causality.hop_count.saturating_sub(1),
-                visited_buses: vec![self.bus_id.clone()],
-            },
-            provenance: request.provenance,
-            emitter: PrincipalId::new("/system/bus").expect("static bus principal is valid"),
-            idempotency_key: None,
-        }
+        kernel::build_synthetic_rejection(
+            request,
+            correlation_id,
+            reason,
+            &self.bus_id,
+            EventId::mint(),
+            monotonic_utc_now(),
+        )
     }
 
     fn emit_synthetic_rejection(
@@ -1805,7 +1198,7 @@ impl EventBus {
         correlation_id: CorrelationId,
         reason: RejectionReason,
     ) -> Event {
-        let rejection = self.build_synthetic_rejection(request, correlation_id, reason);
+        let rejection = self.synthetic_rejection(request, correlation_id, reason);
         let _ = self.dispatch_to_routes(&Arc::new(rejection.clone()), Utc::now());
         rejection
     }
@@ -1817,28 +1210,17 @@ impl EventBus {
         parent: Option<&Event>,
         kind: EventKind,
     ) -> Event {
-        let causality = match parent {
-            Some(p) => Causality {
-                trace_id: p.causality.trace_id,
-                caused_by: Some(p.id),
-                hop_count: p.causality.hop_count.saturating_sub(1),
-                visited_buses: vec![self.bus_id.clone()],
-            },
-            None => Causality::root(),
-        };
-        let event = Event {
-            id: EventId::mint(),
-            thing_id: self.system_thing_id,
-            path: Path::new("/system/bus").expect("static bus path is valid"),
+        let event = kernel::build_system_event(
             schema,
-            timestamp: monotonic_utc_now(),
             payload,
+            parent,
             kind,
-            causality,
-            provenance: Provenance::from_origin(Origin::Adapter),
-            emitter: PrincipalId::new("/system/bus").expect("static bus principal is valid"),
-            idempotency_key: None,
-        };
+            &self.bus_id,
+            self.system_thing_id,
+            EventId::mint(),
+            Uuid::now_v7(),
+            monotonic_utc_now(),
+        );
         let _ = self.dispatch_to_routes(&Arc::new(event.clone()), Utc::now());
         event
     }

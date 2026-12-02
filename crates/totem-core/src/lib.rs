@@ -15,6 +15,7 @@ pub mod bus;
 pub mod error;
 pub mod event;
 pub mod grant;
+pub mod kernel;
 pub mod path;
 pub mod route;
 pub mod schema;
@@ -37,6 +38,14 @@ pub use grant::{
     AskReason, BusAction, DenyReason, EffectiveChildGrants, EgressRule, Grant, GrantCheck,
     GrantConstraints, GrantDecision, GrantEffect, GrantEpoch, GrantTable, GrantTarget, PrincipalId,
     PrincipalKind, RateLimit, SandboxCapability, SecretMode, StreamCapabilityToken,
+};
+pub use kernel::{
+    step, ApprovalBindingError, ApprovalInputs, CausalityInputs, CausalityRecord, DeliveryDecision,
+    EmitDecision, EmitInputs, FanoutInputs, GrantEvaluator, IdGen, KernelCausalityRing,
+    KernelCorrelationRing, KernelEffect, KernelGrantState, KernelInput, KernelPathState,
+    KernelRateLimiter, KernelSchemaState, KernelState, MonotonicClock, MountInputs, PathLookup,
+    PendingAsk, PendingRequest, PendingRequestBinding, RegisterSchemaInputs, RetainedMap,
+    RetainedReplayInputs, RetainedReplayPlan, RetainedUpdate, RouteView, SchemaLookup,
 };
 pub use path::{monotonic_utc_now, Path, PathGlob, PathTree, ReplacementResult, ThingId, ThingRecord};
 pub use route::{
