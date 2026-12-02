@@ -2994,6 +2994,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-adapter-config"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "parking_lot",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+ "totem-adapter-sdk",
+ "totem-core",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "totem-adapter-diagnostics"
 version = "0.1.0"
 dependencies = [
