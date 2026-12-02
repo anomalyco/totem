@@ -108,6 +108,9 @@ pub fn run_effects(
             Effect::SendRequest { body, rollback } => {
                 spawn_request(handle.clone(), config.clone(), body, rollback);
             }
+            Effect::SendManagementRequest { body } => {
+                spawn_management_request(handle.clone(), config.clone(), body);
+            }
             Effect::SubmitApproval { approval_id, body } => {
                 spawn_approval(handle.clone(), config.clone(), approval_id, body);
             }
@@ -312,6 +315,30 @@ mod native {
                         },
                         false,
                     );
+                }
+            }
+        });
+    }
+
+    /// Posts one Flow/Scene management request. Failures arrive as
+    /// [`Msg::ManagementRequestFailed`] so they never raise the global error banner.
+    pub fn spawn_management_request(
+        handle: AppHandle<State>,
+        config: ConnectionConfig,
+        body: SubmitRequestBody,
+    ) {
+        let _ = rune::task::spawn("totem-management", move || {
+            let timeout = Duration::from_millis(body.deadline_ms.saturating_add(15_000));
+            let http = agent(timeout);
+            let url = format!("{}/v1/requests", config.base_url.trim_end_matches('/'));
+            let result: Result<RequestResponse, String> =
+                post_json(&http, &url, config.token.as_deref(), &body);
+            match result {
+                Ok(resp) => {
+                    deliver_msg(&handle, Msg::EventReceived(Box::new(resp.outcome)), false);
+                }
+                Err(message) => {
+                    deliver_msg(&handle, Msg::ManagementRequestFailed { message }, false);
                 }
             }
         });
@@ -579,6 +606,39 @@ mod web {
         });
     }
 
+    /// Posts one Flow/Scene management request. Failures arrive as
+    /// [`Msg::ManagementRequestFailed`] so they never raise the global error banner.
+    pub fn spawn_management_request(
+        handle: AppHandle<State>,
+        config: ConnectionConfig,
+        body: SubmitRequestBody,
+    ) {
+        let payload = match serde_json::to_string(&body) {
+            Ok(p) => p,
+            Err(e) => {
+                deliver_msg(
+                    &handle,
+                    Msg::ManagementRequestFailed {
+                        message: e.to_string(),
+                    },
+                    false,
+                );
+                return;
+            }
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            let url = format!("{}/v1/requests", config.base_url.trim_end_matches('/'));
+            let result: Result<RequestResponse, String> =
+                fetch_json("POST", &url, config.token.as_deref(), Some(payload)).await;
+            match result {
+                Ok(resp) => deliver_msg(&handle, Msg::EventReceived(Box::new(resp.outcome)), false),
+                Err(message) => {
+                    deliver_msg(&handle, Msg::ManagementRequestFailed { message }, false)
+                }
+            }
+        });
+    }
+
     pub fn spawn_approval(
         handle: AppHandle<State>,
         config: ConnectionConfig,
@@ -643,6 +703,6 @@ mod web {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-use native::{spawn_approval, spawn_bootstrap, spawn_request, spawn_sse};
+use native::{spawn_approval, spawn_bootstrap, spawn_management_request, spawn_request, spawn_sse};
 #[cfg(target_arch = "wasm32")]
-use web::{spawn_approval, spawn_bootstrap, spawn_request, spawn_sse};
+use web::{spawn_approval, spawn_bootstrap, spawn_management_request, spawn_request, spawn_sse};

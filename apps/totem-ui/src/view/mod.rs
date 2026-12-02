@@ -8,6 +8,8 @@ mod controls;
 mod home;
 mod requests;
 mod routines;
+mod routines_dryrun;
+mod routines_scenes;
 mod system;
 mod timeline;
 

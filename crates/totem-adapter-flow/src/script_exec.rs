@@ -1,0 +1,1433 @@
+//! Live asynchronous executor for multi-step Script actions.
+//!
+//! [`execute_script`] runs a validated [`ScriptStep`] tree against an abstract
+//! [`ScriptHost`], so the whole executor is unit-testable with zero bus access:
+//! the production host is implemented on top of `totem_core::AdapterContext`,
+//! while tests inject a fake host plus a [`crate::clock::VirtualFlowClock`].
+//!
+//! Security invariants enforced here:
+//!
+//! * **Causality** — every emitted Event is built with `Event::derived_from`, so
+//!   `trace_id`, `caused_by` and the remaining `hop_count` of the trigger survive.
+//! * **Monotonic provenance** — the accumulated provenance only ever grows via
+//!   `merge_parent`. Installer provenance, and the provenance of any Event a
+//!   `WaitForEvent` step awaited, taint every later emission. A run can never
+//!   launder taint.
+//! * **Authoritative identity** — a target `Path` that does not resolve is
+//!   skipped and counted as an error; no `ThingId` is ever substituted.
+//! * **Bounded everything** — a wall-clock deadline, a total step budget, caps on
+//!   retained traces and errors, defensive caps on branches, retry attempts and
+//!   nesting depth, and truncated detail/error strings.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::Poll;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::watch;
+use totem_core::{
+    CorrelationId, Event, EventKind, Origin, Path, PrincipalId, Provenance, RejectionReason,
+    RouteFilter, SchemaName, ThingId,
+};
+
+use crate::clock::FlowClock;
+use crate::eval::{evaluate_predicate_on_payload, render_string_template, render_template};
+use crate::script::{
+    ScriptStep, MAX_SCRIPT_BACKOFF_MS, MAX_SCRIPT_BRANCHES, MAX_SCRIPT_DELAY_MS,
+    MAX_SCRIPT_DEPTH, MAX_SCRIPT_RETRY_ATTEMPTS, MAX_SCRIPT_RUN_MS, MAX_SCRIPT_TOTAL_STEPS,
+};
+use crate::spec::{MAX_FLOW_REQUEST_DEADLINE_MS, MIN_FLOW_REQUEST_DEADLINE_MS};
+
+/// Maximum retained per-run trace entries.
+pub const MAX_SCRIPT_TRACES: usize = 128;
+
+/// Maximum retained per-run error strings.
+pub const MAX_SCRIPT_ERRORS: usize = 32;
+
+/// Maximum characters retained in a single trace detail string.
+const MAX_TRACE_DETAIL_CHARS: usize = 256;
+
+/// Maximum characters retained in a single error string.
+const MAX_ERROR_CHARS: usize = 512;
+
+/// Everything the executor needs from the outside world.
+#[async_trait]
+pub trait ScriptHost: Send + Sync + 'static {
+    /// Injectable monotonic clock driving Delay and Retry backoff.
+    fn clock(&self) -> Arc<dyn FlowClock>;
+
+    /// Authoritative Path -> ThingId resolution; None means "not mounted".
+    fn resolve_path(&self, path: &Path) -> Option<ThingId>;
+
+    /// Emits a derived Fact.
+    fn emit_fact(&self, event: Event) -> Result<(), String>;
+
+    /// Submits a derived correlated Request and awaits the owning adapter's outcome.
+    async fn submit_request(&self, event: Event) -> Result<Event, String>;
+
+    /// Awaits the next Event matching `route`, or None on timeout / cancellation.
+    async fn wait_for_event(
+        &self,
+        route: &RouteFilter,
+        timeout_ms: u64,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Option<Event>;
+}
+
+/// One bounded observability record for a step that ran.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptTrace {
+    /// Index of the step inside the step list that contains it.
+    pub step_index: usize,
+    /// Stable lowercase step label.
+    pub kind: String,
+    /// Bounded human-readable detail.
+    pub detail: String,
+    /// Monotonic milliseconds since the run started.
+    pub at_ms: u64,
+    /// Whether the step succeeded.
+    pub ok: bool,
+}
+
+/// Result of one Script run.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ScriptRunOutcome {
+    /// Payload after the last emitting-free mutation (unchanged by today's steps).
+    pub payload: Value,
+    /// Provenance accumulated monotonically across the whole run.
+    pub provenance: Provenance,
+    /// Number of steps the executor started.
+    pub steps_executed: usize,
+    /// The run hit its wall-clock deadline.
+    pub timed_out: bool,
+    /// The run was cancelled.
+    pub cancelled: bool,
+    /// The run hit [`MAX_SCRIPT_TOTAL_STEPS`].
+    pub budget_exhausted: bool,
+    /// Bounded observability records.
+    pub traces: Vec<ScriptTrace>,
+    /// Bounded error strings.
+    pub errors: Vec<String>,
+}
+
+/// Truncates `raw` to `max_chars` characters, appending an ellipsis when cut.
+fn bound_text(raw: &str, max_chars: usize) -> String {
+    if raw.chars().count() <= max_chars {
+        return raw.to_string();
+    }
+    let mut out: String = raw.chars().take(max_chars).collect();
+    out.push('\u{2026}');
+    out
+}
+
+/// Run-wide state shared by every branch of one Script run.
+#[derive(Debug, Default)]
+struct RunShared {
+    steps_executed: usize,
+    traces: Vec<ScriptTrace>,
+    errors: Vec<String>,
+    cancelled: bool,
+    timed_out: bool,
+    budget_exhausted: bool,
+}
+
+impl RunShared {
+    fn halted(&self) -> bool {
+        self.cancelled || self.timed_out || self.budget_exhausted
+    }
+
+    fn push_trace(&mut self, trace: ScriptTrace) {
+        if self.traces.len() < MAX_SCRIPT_TRACES {
+            self.traces.push(trace);
+        }
+    }
+
+    fn push_error(&mut self, message: String) {
+        if self.errors.len() < MAX_SCRIPT_ERRORS {
+            self.errors.push(bound_text(&message, MAX_ERROR_CHARS));
+        }
+    }
+}
+
+/// How a single step finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepStatus {
+    /// The step succeeded.
+    Ok,
+    /// The step failed; a `Retry` may try again and a sequence keeps going.
+    Failed,
+    /// The run must stop (cancelled, timed out or out of budget).
+    Stop,
+}
+
+/// Outcome of one step: its status plus the provenance it accumulated.
+#[derive(Debug, Clone, Copy)]
+struct StepResult {
+    status: StepStatus,
+    provenance: Provenance,
+    /// `false` when the step's outcome is UNKNOWN (a submission error or a deadline
+    /// timeout): the command may already have been applied, so a `Retry` must not
+    /// resend it and risk a double apply.
+    retryable: bool,
+}
+
+impl StepResult {
+    fn new(status: StepStatus, provenance: Provenance) -> Self {
+        Self {
+            status,
+            provenance,
+            retryable: true,
+        }
+    }
+
+    fn unknown(status: StepStatus, provenance: Provenance) -> Self {
+        Self {
+            status,
+            provenance,
+            retryable: false,
+        }
+    }
+}
+
+type StepFuture<'a> = Pin<Box<dyn Future<Output = StepResult> + Send + 'a>>;
+
+/// Immutable per-run context shared by every step and branch.
+struct RunCtx<'c> {
+    host: &'c dyn ScriptHost,
+    trigger: &'c Event,
+    emitter: &'c PrincipalId,
+    extra: &'c [Provenance],
+    clock: Arc<dyn FlowClock>,
+    started_at: Duration,
+    deadline: Duration,
+    shared: Mutex<RunShared>,
+}
+
+impl<'c> RunCtx<'c> {
+    fn elapsed_ms(&self) -> u64 {
+        let elapsed = self.clock.now().saturating_sub(self.started_at);
+        u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn trace(&self, step_index: usize, kind: &str, detail: impl Into<String>, ok: bool) {
+        let trace = ScriptTrace {
+            step_index,
+            kind: kind.to_string(),
+            detail: bound_text(&detail.into(), MAX_TRACE_DETAIL_CHARS),
+            at_ms: self.elapsed_ms(),
+            ok,
+        };
+        self.shared.lock().push_trace(trace);
+    }
+
+    fn error(&self, message: impl Into<String>) {
+        self.shared.lock().push_error(message.into());
+    }
+
+    fn halted(&self) -> bool {
+        self.shared.lock().halted()
+    }
+
+    fn mark_cancelled(&self) {
+        self.shared.lock().cancelled = true;
+    }
+
+    fn remaining_ms(&self) -> u64 {
+        let remaining = self.deadline.saturating_sub(self.clock.now());
+        u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
+/// Builds a derived Event preserving the trigger's causality envelope.
+fn build_derived_event(
+    ctx: &RunCtx<'_>,
+    thing_id: ThingId,
+    target_path: &Path,
+    schema: &SchemaName,
+    body: Value,
+    kind: EventKind,
+) -> Event {
+    Event::derived_from(
+        ctx.trigger,
+        thing_id,
+        target_path.clone(),
+        schema.clone(),
+        body,
+        kind,
+        ctx.emitter.clone(),
+        Origin::Adapter,
+    )
+}
+
+/// Monotonically merges the accumulated and installer provenances into `event`.
+///
+/// Provenance is never rebuilt from scratch: taint can only ever be added.
+fn stamp_provenance(ctx: &RunCtx<'_>, event: &mut Event, accumulated: &Provenance) {
+    event.provenance = event.provenance.merge_parent(accumulated);
+    for extra in ctx.extra {
+        event.provenance = event.provenance.merge_parent(extra);
+    }
+}
+
+/// Sleeps on the host clock until `deadline`, returning `false` when cancelled.
+async fn sleep_or_cancel(
+    ctx: &RunCtx<'_>,
+    deadline: Duration,
+    cancel: &mut watch::Receiver<bool>,
+) -> bool {
+    loop {
+        let sleep = ctx.clock.sleep_until(deadline);
+        tokio::select! {
+            _ = sleep => return true,
+            changed = cancel.changed() => {
+                // A dropped sender can never signal a future cancellation, so
+                // treat it as cancelled instead of spinning on the select.
+                if changed.is_err() || *cancel.borrow() {
+                    ctx.mark_cancelled();
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+/// Runs a sequence of steps, threading accumulated provenance through them.
+///
+/// A failed step does not abort the sequence (the failure is recorded); only a
+/// `Stop` status (cancel, deadline or budget) ends the run.
+fn run_steps<'a, 'c: 'a>(
+    ctx: &'a RunCtx<'c>,
+    steps: &'a [ScriptStep],
+    payload: &'a Value,
+    prov: Provenance,
+    depth: usize,
+    cancel: watch::Receiver<bool>,
+) -> StepFuture<'a> {
+    Box::pin(async move {
+        let mut prov = prov;
+        let mut status = StepStatus::Ok;
+        for (index, step) in steps.iter().enumerate() {
+            let res = run_step(ctx, step, index, payload, prov, depth, cancel.clone()).await;
+            prov = prov.merge_parent(&res.provenance);
+            match res.status {
+                StepStatus::Stop => {
+                    return StepResult::new(StepStatus::Stop, prov)
+                }
+                StepStatus::Failed => status = StepStatus::Failed,
+                StepStatus::Ok => {}
+            }
+        }
+        StepResult::new(status, prov)
+    })
+}
+
+/// Runs exactly one step, recursing into `Condition` / `Parallel` / `Retry` bodies.
+fn run_step<'a, 'c: 'a>(
+    ctx: &'a RunCtx<'c>,
+    step: &'a ScriptStep,
+    index: usize,
+    payload: &'a Value,
+    prov: Provenance,
+    depth: usize,
+    cancel: watch::Receiver<bool>,
+) -> StepFuture<'a> {
+    Box::pin(async move {
+        // Pre-step guards, in order: cancellation, budget, wall deadline.
+        // A dropped cancellation sender can never signal a future cancellation,
+        // so it is treated as cancelled rather than letting the run continue.
+        if *cancel.borrow() || cancel.has_changed().is_err() {
+            ctx.mark_cancelled();
+            return StepResult::new(StepStatus::Stop, prov);
+        }
+        {
+            let mut shared = ctx.shared.lock();
+            if shared.halted() {
+                return StepResult::new(StepStatus::Stop, prov);
+            }
+            if shared.steps_executed >= MAX_SCRIPT_TOTAL_STEPS {
+                shared.budget_exhausted = true;
+                let message =
+                    format!("script step budget exhausted ({MAX_SCRIPT_TOTAL_STEPS} steps)");
+                shared.push_error(message);
+                return StepResult::new(StepStatus::Stop, prov);
+            }
+            shared.steps_executed = shared.steps_executed.saturating_add(1);
+        }
+        if ctx.clock.now() >= ctx.deadline {
+            ctx.shared.lock().timed_out = true;
+            return StepResult::new(StepStatus::Stop, prov);
+        }
+
+        if depth > MAX_SCRIPT_DEPTH {
+            let detail = format!(
+                "script nesting depth exceeded at {} step {index}",
+                step.label()
+            );
+            ctx.trace(index, step.label(), detail.clone(), false);
+            ctx.error(detail);
+            return StepResult::new(StepStatus::Failed, prov);
+        }
+
+        match step {
+            ScriptStep::EmitFact {
+                target_path,
+                schema,
+                payload_override,
+                idempotency_key_template,
+            } => {
+                let Some(thing_id) = ctx.host.resolve_path(target_path) else {
+                    let detail = format!("unresolved target path {}", target_path.as_str());
+                    ctx.trace(index, step.label(), detail.clone(), false);
+                    ctx.error(format!("script emit_fact skipped: {detail}"));
+                    return StepResult::new(StepStatus::Failed, prov);
+                };
+                let body = match payload_override {
+                    Some(template) => render_template(template, ctx.trigger, payload),
+                    None => payload.clone(),
+                };
+                let mut event =
+                    build_derived_event(ctx, thing_id, target_path, schema, body, EventKind::Fact);
+                stamp_provenance(ctx, &mut event, &prov);
+                if let Some(template) = idempotency_key_template {
+                    event = event.with_idempotency_key(render_string_template(
+                        template,
+                        ctx.trigger,
+                        payload,
+                    ));
+                }
+                match ctx.host.emit_fact(event) {
+                    Ok(()) => {
+                        ctx.trace(
+                            index,
+                            step.label(),
+                            format!("emitted fact to {}", target_path.as_str()),
+                            true,
+                        );
+                        StepResult::new(StepStatus::Ok, prov)
+                    }
+                    Err(err) => {
+                        let detail = format!("emit_fact failed for {}: {err}", target_path.as_str());
+                        ctx.trace(index, step.label(), detail.clone(), false);
+                        ctx.error(detail);
+                        StepResult::new(StepStatus::Failed, prov)
+                    }
+                }
+            }
+
+            ScriptStep::EmitRequest {
+                target_path,
+                schema,
+                deadline_ms,
+                payload_override,
+                idempotency_key_template,
+            } => {
+                let Some(thing_id) = ctx.host.resolve_path(target_path) else {
+                    let detail = format!("unresolved target path {}", target_path.as_str());
+                    ctx.trace(index, step.label(), detail.clone(), false);
+                    ctx.error(format!("script emit_request skipped: {detail}"));
+                    return StepResult::new(StepStatus::Failed, prov);
+                };
+                let body = match payload_override {
+                    Some(template) => render_template(template, ctx.trigger, payload),
+                    None => payload.clone(),
+                };
+                // Clamp to the flow request deadline bounds and to the remaining run
+                // budget so a single step can never outlive the run.
+                let bounded_deadline_ms = (*deadline_ms)
+                    .clamp(MIN_FLOW_REQUEST_DEADLINE_MS, MAX_FLOW_REQUEST_DEADLINE_MS)
+                    .min(ctx.remaining_ms().max(MIN_FLOW_REQUEST_DEADLINE_MS));
+                let kind = EventKind::Request {
+                    correlation_id: CorrelationId::mint(),
+                    deadline_ms: bounded_deadline_ms,
+                };
+                let mut event = build_derived_event(ctx, thing_id, target_path, schema, body, kind);
+                stamp_provenance(ctx, &mut event, &prov);
+                if let Some(template) = idempotency_key_template {
+                    event = event.with_idempotency_key(render_string_template(
+                        template,
+                        ctx.trigger,
+                        payload,
+                    ));
+                }
+                // A cancellation signal (or a dropped sender) aborts an in-flight
+                // submission instead of letting it outlive the flow.
+                let mut cancel = cancel;
+                let submitted = tokio::select! {
+                    changed = cancel.changed() => {
+                        let _ = changed;
+                        ctx.mark_cancelled();
+                        ctx.trace(
+                            index,
+                            step.label(),
+                            "cancelled before the request completed",
+                            false,
+                        );
+                        return StepResult::new(StepStatus::Stop, prov);
+                    }
+                    response = ctx.host.submit_request(event) => response,
+                };
+                match submitted {
+                    Ok(response) => match response.kind {
+                        EventKind::Response { .. } => {
+                            ctx.trace(
+                                index,
+                                step.label(),
+                                format!("request confirmed for {}", target_path.as_str()),
+                                true,
+                            );
+                            StepResult::new(StepStatus::Ok, prov)
+                        }
+                        EventKind::Rejection { reason, .. } => {
+                            let detail = format!(
+                                "request rejected for {}: {reason:?}",
+                                target_path.as_str()
+                            );
+                            ctx.trace(index, step.label(), detail.clone(), false);
+                            ctx.error(detail);
+                            // A deadline timeout leaves the outcome unknown; a definite
+                            // refusal (denied, no route, rate limited) is safe to retry.
+                            if matches!(reason, RejectionReason::Timeout) {
+                                StepResult::unknown(StepStatus::Failed, prov)
+                            } else {
+                                StepResult::new(StepStatus::Failed, prov)
+                            }
+                        }
+                        EventKind::Fact | EventKind::Request { .. } => {
+                            ctx.trace(
+                                index,
+                                step.label(),
+                                format!("request accepted by {}", target_path.as_str()),
+                                true,
+                            );
+                            StepResult::new(StepStatus::Ok, prov)
+                        }
+                    },
+                    Err(err) => {
+                        let detail =
+                            format!("submit_request failed for {}: {err}", target_path.as_str());
+                        ctx.trace(index, step.label(), detail.clone(), false);
+                        ctx.error(detail);
+                        // The outcome is unknown: the command may already have been applied.
+                        StepResult::unknown(StepStatus::Failed, prov)
+                    }
+                }
+            }
+
+            ScriptStep::Delay { ms } => {
+                let mut cancel = cancel;
+                // Runtime clamp: a step can never sleep past the documented cap or
+                // past the remaining wall-clock budget of the run.
+                let bounded_ms = (*ms).min(MAX_SCRIPT_DELAY_MS).min(ctx.remaining_ms());
+                if bounded_ms == 0 {
+                    ctx.shared.lock().timed_out = true;
+                    ctx.trace(
+                        index,
+                        step.label(),
+                        "delay skipped: run budget exhausted",
+                        false,
+                    );
+                    return StepResult::new(StepStatus::Stop, prov);
+                }
+                let deadline = ctx
+                    .clock
+                    .now()
+                    .saturating_add(Duration::from_millis(bounded_ms));
+                if !sleep_or_cancel(ctx, deadline, &mut cancel).await {
+                    return StepResult::new(StepStatus::Stop, prov);
+                }
+                ctx.trace(index, step.label(), format!("delayed {bounded_ms} ms"), true);
+                StepResult::new(StepStatus::Ok, prov)
+            }
+
+            ScriptStep::WaitForEvent { route, timeout_ms } => {
+                let mut cancel = cancel;
+                let effective = (*timeout_ms).min(ctx.remaining_ms());
+                match ctx
+                    .host
+                    .wait_for_event(route, effective, &mut cancel)
+                    .await
+                {
+                    Some(event) => {
+                        // An awaited Event taints every later emission.
+                        let merged = prov.merge_parent(&event.provenance);
+                        ctx.trace(
+                            index,
+                            step.label(),
+                            format!("awaited event {}", event.id),
+                            true,
+                        );
+                        StepResult::new(StepStatus::Ok, merged)
+                    }
+                    None => {
+                        if *cancel.borrow() || cancel.has_changed().is_err() {
+                            ctx.mark_cancelled();
+                            ctx.trace(index, step.label(), "cancelled while waiting", false);
+                            return StepResult::new(StepStatus::Stop, prov);
+                        }
+                        ctx.trace(index, step.label(), "timed out waiting for an event", false);
+                        StepResult::new(StepStatus::Ok, prov)
+                    }
+                }
+            }
+
+            ScriptStep::Condition {
+                predicate,
+                then_steps,
+                else_steps,
+            } => {
+                let outcome = evaluate_predicate_on_payload(predicate, ctx.trigger, payload);
+                ctx.trace(
+                    index,
+                    step.label(),
+                    format!("predicate evaluated to {outcome}"),
+                    true,
+                );
+                let branch = if outcome { then_steps } else { else_steps };
+                let res = run_steps(ctx, branch, payload, prov, depth.saturating_add(1), cancel).await;
+                StepResult {
+                    status: res.status,
+                    provenance: res.provenance,
+                    retryable: res.retryable,
+                }
+            }
+
+            ScriptStep::Parallel { branches } => {
+                let selected: &[Vec<ScriptStep>] = if branches.len() > MAX_SCRIPT_BRANCHES {
+                    let dropped = branches.len().saturating_sub(MAX_SCRIPT_BRANCHES);
+                    ctx.error(format!(
+                        "script parallel branches ({}) exceeds cap ({MAX_SCRIPT_BRANCHES}); dropped {dropped}",
+                        branches.len()
+                    ));
+                    &branches[..MAX_SCRIPT_BRANCHES]
+                } else {
+                    branches.as_slice()
+                };
+                if selected.is_empty() {
+                    ctx.trace(index, step.label(), "parallel declared no branches", false);
+                    ctx.error("script parallel declared no branches");
+                    return StepResult::new(StepStatus::Failed, prov);
+                }
+                let mut cancel = cancel;
+
+                // Every branch starts from a clone of the current payload and the
+                // current accumulated provenance.
+                let branch_payloads: Vec<Value> =
+                    selected.iter().map(|_| payload.clone()).collect();
+                // The element lifetime is deliberately inferred: branch futures
+                // borrow the cloned payloads held by this block.
+                let mut slots = Vec::with_capacity(selected.len());
+                for (branch, branch_payload) in selected.iter().zip(branch_payloads.iter()) {
+                    slots.push(Some(run_steps(
+                        ctx,
+                        branch,
+                        branch_payload,
+                        prov,
+                        depth.saturating_add(1),
+                        cancel.clone(),
+                    )));
+                }
+
+                let mut results: Vec<StepResult> = Vec::with_capacity(slots.len());
+                let mut aborted = false;
+                loop {
+                    let join = std::future::poll_fn(|cx| {
+                        if ctx.halted() {
+                            // Abort every outstanding branch by dropping its future.
+                            for slot in slots.iter_mut() {
+                                *slot = None;
+                            }
+                            return Poll::Ready(());
+                        }
+                        let mut pending = false;
+                        for slot in slots.iter_mut() {
+                            if let Some(fut) = slot {
+                                match fut.as_mut().poll(cx) {
+                                    Poll::Ready(res) => {
+                                        results.push(res);
+                                        *slot = None;
+                                    }
+                                    Poll::Pending => pending = true,
+                                }
+                            }
+                        }
+                        if pending {
+                            Poll::Pending
+                        } else {
+                            Poll::Ready(())
+                        }
+                    });
+                    tokio::select! {
+                        _ = join => break,
+                        changed = cancel.changed() => {
+                            if changed.is_err() || *cancel.borrow() {
+                                ctx.mark_cancelled();
+                                aborted = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if aborted {
+                    for slot in slots.iter_mut() {
+                        *slot = None;
+                    }
+                }
+
+                let mut merged = prov;
+                let mut any_failed = false;
+                let mut stopped = false;
+                for res in &results {
+                    merged = merged.merge_parent(&res.provenance);
+                    match res.status {
+                        StepStatus::Stop => stopped = true,
+                        StepStatus::Failed => any_failed = true,
+                        StepStatus::Ok => {}
+                    }
+                }
+                if stopped || ctx.halted() {
+                    return StepResult::new(StepStatus::Stop, merged);
+                }
+                ctx.trace(
+                    index,
+                    step.label(),
+                    format!("ran {} branches concurrently", selected.len()),
+                    !any_failed,
+                );
+                StepResult {
+                    status: if any_failed {
+                        StepStatus::Failed
+                    } else {
+                        StepStatus::Ok
+                    },
+                    provenance: merged,
+                    retryable: true,
+                }
+            }
+
+            ScriptStep::Retry {
+                max_attempts,
+                backoff_ms,
+                step: inner_step,
+            } => {
+                let attempts = (*max_attempts).clamp(1, MAX_SCRIPT_RETRY_ATTEMPTS);
+                if attempts != *max_attempts {
+                    ctx.error(format!(
+                        "script retry max_attempts ({max_attempts}) capped at {MAX_SCRIPT_RETRY_ATTEMPTS}"
+                    ));
+                }
+                let mut cancel = cancel;
+                let mut prov = prov;
+                let mut status = StepStatus::Failed;
+                let bounded_backoff_ms = (*backoff_ms).min(MAX_SCRIPT_BACKOFF_MS);
+                for attempt in 1..=attempts {
+                    let res = run_step(
+                        ctx,
+                        inner_step.as_ref(),
+                        0,
+                        payload,
+                        prov,
+                        depth.saturating_add(1),
+                        cancel.clone(),
+                    )
+                    .await;
+                    prov = prov.merge_parent(&res.provenance);
+                    let ok = matches!(res.status, StepStatus::Ok);
+                    ctx.trace(
+                        index,
+                        step.label(),
+                        format!(
+                            "attempt {attempt}/{attempts} {}",
+                            if ok { "succeeded" } else { "failed" }
+                        ),
+                        ok,
+                    );
+                    match res.status {
+                        StepStatus::Stop => {
+                            return StepResult::new(StepStatus::Stop, prov)
+                        }
+                        StepStatus::Ok => {
+                            status = StepStatus::Ok;
+                            break;
+                        }
+                        StepStatus::Failed => {
+                            if !res.retryable {
+                                ctx.trace(
+                                    index,
+                                    step.label(),
+                                    "stopped retrying: the previous outcome is unknown",
+                                    false,
+                                );
+                                status = StepStatus::Failed;
+                                break;
+                            }
+                            if attempt < attempts {
+                                let backoff = bounded_backoff_ms.min(ctx.remaining_ms());
+                                if backoff == 0 {
+                                    ctx.shared.lock().timed_out = true;
+                                    return StepResult::new(StepStatus::Stop, prov);
+                                }
+                                let deadline = ctx
+                                    .clock
+                                    .now()
+                                    .saturating_add(Duration::from_millis(backoff));
+                                if !sleep_or_cancel(ctx, deadline, &mut cancel).await {
+                                    return StepResult::new(StepStatus::Stop, prov);
+                                }
+                            }
+                        }
+                    }
+                }
+                StepResult::new(status, prov)
+            }
+        }
+    })
+}
+
+/// Runs `steps` sequentially (recursing into branches) and returns the final payload + accumulated provenance.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_script(
+    host: &dyn ScriptHost,
+    steps: &[ScriptStep],
+    trigger: &Event,
+    payload: Value,
+    provenance: Provenance,
+    emitter: &PrincipalId,
+    extra_provenances: &[Provenance],
+    cancel: &mut watch::Receiver<bool>,
+) -> ScriptRunOutcome {
+    let clock = host.clock();
+    let started_at = clock.now();
+    let deadline = started_at.saturating_add(Duration::from_millis(MAX_SCRIPT_RUN_MS));
+
+    let mut accumulated = provenance;
+    for extra in extra_provenances {
+        accumulated = accumulated.merge_parent(extra);
+    }
+
+    let ctx = RunCtx {
+        host,
+        trigger,
+        emitter,
+        extra: extra_provenances,
+        clock,
+        started_at,
+        deadline,
+        shared: Mutex::new(RunShared::default()),
+    };
+
+    let result = run_steps(&ctx, steps, &payload, accumulated, 0, cancel.clone()).await;
+    let final_provenance = accumulated.merge_parent(&result.provenance);
+
+    // Cancellation is authoritative: if the signal arrived while the last step was
+    // finishing (a trailing wait or request), the run must NOT report success, or a
+    // removed or restarted flow would still fire its terminal emit_actions.
+    if *cancel.borrow() || cancel.has_changed().is_err() {
+        ctx.shared.lock().cancelled = true;
+    }
+
+    let shared = ctx.shared.into_inner();
+    ScriptRunOutcome {
+        payload,
+        provenance: final_provenance,
+        steps_executed: shared.steps_executed,
+        timed_out: shared.timed_out,
+        cancelled: shared.cancelled,
+        budget_exhausted: shared.budget_exhausted,
+        traces: shared.traces,
+        errors: shared.errors,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use serde_json::json;
+    use totem_core::{GrantTarget, PathGlob, RejectionReason, SchemaPattern};
+
+    use crate::clock::VirtualFlowClock;
+    use crate::script::MAX_SCRIPT_DELAY_MS;
+    use crate::spec::FilterPredicate;
+
+    /// Upper bound on virtual-clock driver rounds before a real-time fallback.
+    const MAX_DRIVER_ROUNDS: u32 = 20_000;
+
+    /// Queued outcome for the next `submit_request` call.
+    enum RequestOutcome {
+        Confirm,
+        Reject(RejectionReason),
+        Fail(String),
+    }
+
+    struct FakeHost {
+        clock: Arc<VirtualFlowClock>,
+        mounted: Mutex<Vec<(Path, ThingId)>>,
+        facts: Mutex<Vec<Event>>,
+        fact_attempts: Mutex<Vec<Event>>,
+        requests: Mutex<Vec<Event>>,
+        fact_failures: AtomicUsize,
+        request_outcomes: Mutex<VecDeque<RequestOutcome>>,
+        awaited: Mutex<VecDeque<Event>>,
+    }
+
+    impl FakeHost {
+        fn new(clock: Arc<VirtualFlowClock>) -> Self {
+            Self {
+                clock,
+                mounted: Mutex::new(Vec::new()),
+                facts: Mutex::new(Vec::new()),
+                fact_attempts: Mutex::new(Vec::new()),
+                requests: Mutex::new(Vec::new()),
+                fact_failures: AtomicUsize::new(0),
+                request_outcomes: Mutex::new(VecDeque::new()),
+                awaited: Mutex::new(VecDeque::new()),
+            }
+        }
+
+        fn mount(&self, raw: &str) {
+            self.mounted
+                .lock()
+                .push((Path::new(raw).unwrap(), ThingId::mint()));
+        }
+
+        fn fail_next_facts(&self, count: usize) {
+            self.fact_failures.store(count, Ordering::SeqCst);
+        }
+
+        fn push_awaited(&self, event: Event) {
+            self.awaited.lock().push_back(event);
+        }
+
+        fn push_request_outcome(&self, outcome: RequestOutcome) {
+            self.request_outcomes.lock().push_back(outcome);
+        }
+
+        fn facts(&self) -> Vec<Event> {
+            self.facts.lock().clone()
+        }
+
+        fn fact_attempts(&self) -> usize {
+            self.fact_attempts.lock().len()
+        }
+
+        fn requests(&self) -> Vec<Event> {
+            self.requests.lock().clone()
+        }
+    }
+
+    #[async_trait]
+    impl ScriptHost for FakeHost {
+        fn clock(&self) -> Arc<dyn FlowClock> {
+            self.clock.clone()
+        }
+
+        fn resolve_path(&self, path: &Path) -> Option<ThingId> {
+            self.mounted
+                .lock()
+                .iter()
+                .find(|(mounted, _)| mounted == path)
+                .map(|(_, id)| *id)
+        }
+
+        fn emit_fact(&self, event: Event) -> Result<(), String> {
+            self.fact_attempts.lock().push(event.clone());
+            let remaining = self.fact_failures.load(Ordering::SeqCst);
+            if remaining > 0 {
+                self.fact_failures.store(remaining - 1, Ordering::SeqCst);
+                return Err("simulated emit failure".to_string());
+            }
+            self.facts.lock().push(event);
+            Ok(())
+        }
+
+        async fn submit_request(&self, event: Event) -> Result<Event, String> {
+            self.requests.lock().push(event.clone());
+            let outcome = self.request_outcomes.lock().pop_front();
+            match outcome {
+                Some(RequestOutcome::Fail(err)) => Err(err),
+                Some(RequestOutcome::Reject(reason)) => {
+                    let mut rejection = Event::response_to(
+                        &event,
+                        event.schema.clone(),
+                        json!({ "rejected": true }),
+                        event.emitter.clone(),
+                        Origin::Adapter,
+                    );
+                    rejection.kind = EventKind::Rejection {
+                        correlation_id: event
+                            .correlation_id()
+                            .unwrap_or_else(CorrelationId::mint),
+                        reason,
+                    };
+                    Ok(rejection)
+                }
+                Some(RequestOutcome::Confirm) | None => Ok(Event::response_to(
+                    &event,
+                    event.schema.clone(),
+                    json!({ "ok": true }),
+                    event.emitter.clone(),
+                    Origin::Adapter,
+                )),
+            }
+        }
+
+        async fn wait_for_event(
+            &self,
+            _route: &RouteFilter,
+            timeout_ms: u64,
+            cancel: &mut watch::Receiver<bool>,
+        ) -> Option<Event> {
+            let next = self.awaited.lock().pop_front();
+            if next.is_some() {
+                return next;
+            }
+            let deadline = self
+                .clock
+                .now()
+                .saturating_add(Duration::from_millis(timeout_ms));
+            tokio::select! {
+                _ = self.clock.sleep_until(deadline) => None,
+                _ = cancel.changed() => None,
+            }
+        }
+    }
+
+    fn path(raw: &str) -> Path {
+        Path::new(raw).unwrap()
+    }
+
+    fn schema(raw: &str) -> SchemaName {
+        SchemaName::parse(raw).unwrap()
+    }
+
+    fn emitter() -> PrincipalId {
+        PrincipalId::new("/adapters/flow").unwrap()
+    }
+
+    fn trigger_event() -> Event {
+        Event::fact(
+            ThingId::mint(),
+            path("/sensors/zone-a"),
+            schema("reading@1"),
+            json!({ "level": 7 }),
+            emitter(),
+            Origin::Adapter,
+        )
+    }
+
+    fn tainted_event() -> Event {
+        Event::fact(
+            ThingId::mint(),
+            path("/sensors/zone-b"),
+            schema("reading@1"),
+            json!({ "level": 1 }),
+            emitter(),
+            Origin::ExternalUntrusted,
+        )
+    }
+
+    fn route() -> RouteFilter {
+        RouteFilter::new(
+            GrantTarget::PathGlob(PathGlob::new("/sensors/**").unwrap()),
+            SchemaPattern::Exact(schema("reading@1")),
+        )
+    }
+
+    fn emit_fact(target: &str) -> ScriptStep {
+        ScriptStep::EmitFact {
+            target_path: path(target),
+            schema: schema("valve.state@1"),
+            payload_override: None,
+            idempotency_key_template: None,
+        }
+    }
+
+    fn emit_request(target: &str) -> ScriptStep {
+        ScriptStep::EmitRequest {
+            target_path: path(target),
+            schema: schema("valve.set.request@1"),
+            deadline_ms: 2_000,
+            payload_override: None,
+            idempotency_key_template: None,
+        }
+    }
+
+    async fn tick(clock: &Arc<VirtualFlowClock>) {
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        clock.advance(Duration::from_millis(250));
+    }
+
+    /// Polls `fut` while advancing the virtual clock so timers make progress.
+    async fn drive<F>(clock: &Arc<VirtualFlowClock>, fut: F) -> F::Output
+    where
+        F: Future,
+    {
+        let mut fut = Box::pin(fut);
+        let mut rounds: u32 = 0;
+        loop {
+            if rounds >= MAX_DRIVER_ROUNDS {
+                return tokio::time::timeout(Duration::from_secs(20), fut)
+                    .await
+                    .expect("script run did not finish under the virtual clock");
+            }
+            rounds = rounds.saturating_add(1);
+            tokio::select! {
+                out = &mut fut => return out,
+                _ = tick(clock) => {}
+            }
+        }
+    }
+
+    async fn run(
+        host: &FakeHost,
+        steps: &[ScriptStep],
+        trigger: &Event,
+        payload: Value,
+        extra: &[Provenance],
+    ) -> ScriptRunOutcome {
+        let (_tx, mut rx) = watch::channel(false);
+        drive(
+            &host.clock,
+            execute_script(
+                host,
+                steps,
+                trigger,
+                payload,
+                trigger.provenance,
+                &emitter(),
+                extra,
+                &mut rx,
+            ),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn delay_advances_the_virtual_clock_and_preserves_causality() {
+        let clock = Arc::new(VirtualFlowClock::new());
+        let host = FakeHost::new(clock.clone());
+        host.mount("/actuators/valve-1");
+        let trigger = trigger_event();
+        let steps = vec![ScriptStep::Delay { ms: 5_000 }, emit_fact("/actuators/valve-1")];
+
+        let outcome = run(&host, &steps, &trigger, json!({ "open": true }), &[]).await;
+
+        assert!(!outcome.cancelled);
+        assert!(!outcome.timed_out);
+        assert!(!outcome.budget_exhausted);
+        assert_eq!(outcome.steps_executed, 2);
+        assert!(clock.now() >= Duration::from_millis(5_000));
+        assert!(outcome.traces.iter().any(|t| t.kind == "delay" && t.ok));
+
+        let facts = host.facts();
+        assert_eq!(facts.len(), 1);
+        let emitted = &facts[0];
+        assert_eq!(emitted.causality.trace_id, trigger.causality.trace_id);
+        assert_eq!(emitted.causality.caused_by, Some(trigger.id));
+        assert_eq!(emitted.causality.hop_count, trigger.causality.hop_count);
+        assert_eq!(emitted.path.as_str(), "/actuators/valve-1");
+    }
+
+    #[tokio::test]
+    async fn awaited_event_taints_every_later_emission() {
+        let clock = Arc::new(VirtualFlowClock::new());
+        let host = FakeHost::new(clock);
+        host.mount("/actuators/valve-1");
+        let trigger = trigger_event();
+        assert!(!trigger.provenance.tainted_by_external);
+        host.push_awaited(tainted_event());
+
+        let steps = vec![
+            ScriptStep::WaitForEvent {
+                route: route(),
+                timeout_ms: 5_000,
+            },
+            emit_fact("/actuators/valve-1"),
+        ];
+        let outcome = run(&host, &steps, &trigger, json!({}), &[]).await;
+
+        let facts = host.facts();
+        assert_eq!(facts.len(), 1);
+        assert!(facts[0].provenance.tainted_by_external);
+        assert!(outcome.provenance.tainted_by_external);
+        assert!(outcome
+            .traces
+            .iter()
+            .any(|t| t.kind == "wait_for_event" && t.ok));
+    }
+
+    #[tokio::test]
+    async fn condition_runs_then_or_else_branch() {
+        let clock = Arc::new(VirtualFlowClock::new());
+        let host = FakeHost::new(clock);
+        host.mount("/actuators/valve-1");
+        host.mount("/actuators/valve-2");
+        let trigger = trigger_event();
+        let steps = vec![ScriptStep::Condition {
+            predicate: FilterPredicate::FieldEquals {
+                pointer: "mode".to_string(),
+                value: json!("movie"),
+            },
+            then_steps: vec![emit_fact("/actuators/valve-1")],
+            else_steps: vec![emit_fact("/actuators/valve-2")],
+        }];
+
+        let then_outcome = run(&host, &steps, &trigger, json!({ "mode": "movie" }), &[]).await;
+        assert!(then_outcome.traces.iter().any(|t| t.kind == "condition"));
+        assert_eq!(host.facts().len(), 1);
+        assert_eq!(host.facts()[0].path.as_str(), "/actuators/valve-1");
+
+        let else_outcome = run(&host, &steps, &trigger, json!({ "mode": "away" }), &[]).await;
+        assert!(!else_outcome.cancelled);
+        assert_eq!(host.facts().len(), 2);
+        assert_eq!(host.facts()[1].path.as_str(), "/actuators/valve-2");
+    }
+
+    #[tokio::test]
+    async fn parallel_runs_every_branch_and_merges_provenance() {
+        let clock = Arc::new(VirtualFlowClock::new());
+        let host = FakeHost::new(clock);
+        host.mount("/actuators/valve-1");
+        host.mount("/actuators/valve-2");
+        let trigger = trigger_event();
+        host.push_awaited(tainted_event());
+
+        let steps = vec![
+            ScriptStep::Parallel {
+                branches: vec![
+                    vec![ScriptStep::WaitForEvent {
+                        route: route(),
+                        timeout_ms: 5_000,
+                    }],
+                    vec![emit_fact("/actuators/valve-1")],
+                ],
+            },
+            emit_fact("/actuators/valve-2"),
+        ];
+        let outcome = run(&host, &steps, &trigger, json!({}), &[]).await;
+
+        assert!(!outcome.cancelled);
+        let facts = host.facts();
+        assert_eq!(facts.len(), 2);
+        let paths: Vec<&str> = facts.iter().map(|ev| ev.path.as_str()).collect();
+        assert!(paths.contains(&"/actuators/valve-1"));
+        assert!(paths.contains(&"/actuators/valve-2"));
+
+        // The branch that awaited a tainted Event taints the whole run.
+        assert!(outcome.provenance.tainted_by_external);
+        let later = facts
+            .iter()
+            .find(|ev| ev.path.as_str() == "/actuators/valve-2")
+            .unwrap();
+        assert!(later.provenance.tainted_by_external);
+        assert!(outcome.traces.iter().any(|t| t.kind == "parallel"));
+    }
+
+    #[tokio::test]
+    async fn retry_retries_a_failing_step_and_stops_on_success() {
+        let clock = Arc::new(VirtualFlowClock::new());
+        let host = FakeHost::new(clock.clone());
+        host.mount("/actuators/valve-1");
+        host.fail_next_facts(1);
+        let trigger = trigger_event();
+        let steps = vec![ScriptStep::Retry {
+            max_attempts: 3,
+            backoff_ms: 10,
+            step: Box::new(emit_fact("/actuators/valve-1")),
+        }];
+
+        let outcome = run(&host, &steps, &trigger, json!({}), &[]).await;
+
+        assert_eq!(host.fact_attempts(), 2);
+        assert_eq!(host.facts().len(), 1);
+        let retry_traces: Vec<&ScriptTrace> = outcome
+            .traces
+            .iter()
+            .filter(|t| t.kind == "retry")
+            .collect();
+        assert_eq!(retry_traces.len(), 2);
+        assert!(retry_traces[0].detail.contains("attempt 1"));
+        assert!(!retry_traces[0].ok);
+        assert!(retry_traces[1].detail.contains("attempt 2"));
+        assert!(retry_traces[1].ok);
+        assert_eq!(outcome.errors.len(), 1);
+
+        // An always-failing step stops exactly at max_attempts.
+        let always_failing = FakeHost::new(clock);
+        always_failing.mount("/actuators/valve-1");
+        always_failing.fail_next_facts(8);
+        let bounded = vec![ScriptStep::Retry {
+            max_attempts: 2,
+            backoff_ms: 10,
+            step: Box::new(emit_fact("/actuators/valve-1")),
+        }];
+        let bounded_outcome = run(&always_failing, &bounded, &trigger, json!({}), &[]).await;
+
+        assert_eq!(always_failing.fact_attempts(), 2);
+        assert!(always_failing.facts().is_empty());
+        assert_eq!(bounded_outcome.errors.len(), 2);
+        assert_eq!(
+            bounded_outcome
+                .traces
+                .iter()
+                .filter(|t| t.kind == "retry")
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn unresolved_target_path_is_skipped_and_never_emitted() {
+        let clock = Arc::new(VirtualFlowClock::new());
+        let host = FakeHost::new(clock);
+        let trigger = trigger_event();
+        let steps = vec![emit_fact("/actuators/not-mounted")];
+
+        let outcome = run(&host, &steps, &trigger, json!({}), &[]).await;
+
+        assert!(host.facts().is_empty());
+        assert!(host.requests().is_empty());
+        assert_eq!(host.fact_attempts(), 0);
+        assert_eq!(outcome.errors.len(), 1);
+        assert!(outcome.errors[0].contains("unresolved target path"));
+        assert!(outcome
+            .traces
+            .iter()
+            .any(|t| !t.ok && t.detail.contains("unresolved target path")));
+    }
+
+    #[tokio::test]
+    async fn cancellation_stops_a_run_blocked_in_a_long_delay() {
+        let clock = Arc::new(VirtualFlowClock::new());
+        let host = FakeHost::new(clock);
+        let trigger = trigger_event();
+        let steps = vec![ScriptStep::Delay {
+            ms: MAX_SCRIPT_DELAY_MS,
+        }];
+        let (tx, mut rx) = watch::channel(false);
+        let run_emitter = emitter();
+
+        let mut fut = Box::pin(execute_script(
+            &host,
+            &steps,
+            &trigger,
+            json!({}),
+            trigger.provenance,
+            &run_emitter,
+            &[],
+            &mut rx,
+        ));
+        let mut outcome = None;
+        for _ in 0..64 {
+            tokio::select! {
+                out = &mut fut => {
+                    outcome = Some(out);
+                    break;
+                }
+                _ = async {
+                    for _ in 0..4 {
+                        tokio::task::yield_now().await;
+                    }
+                    let _ = tx.send(true);
+                } => {}
+            }
+        }
+        let outcome = match outcome {
+            Some(out) => out,
+            None => fut.await,
+        };
+
+        assert!(outcome.cancelled);
+        assert!(!outcome.timed_out);
+        assert!(!outcome.traces.iter().any(|t| t.kind == "delay"));
+    }
+
+    #[tokio::test]
+    async fn worst_case_script_stops_when_the_step_budget_is_exhausted() {
+        let clock = Arc::new(VirtualFlowClock::new());
+        let host = FakeHost::new(clock);
+        let trigger = trigger_event();
+        let branch: Vec<ScriptStep> = (0..40).map(|_| ScriptStep::Delay { ms: 1 }).collect();
+        let steps = vec![ScriptStep::Parallel {
+            branches: (0..MAX_SCRIPT_BRANCHES).map(|_| branch.clone()).collect(),
+        }];
+
+        let outcome = run(&host, &steps, &trigger, json!({}), &[]).await;
+
+        assert!(outcome.budget_exhausted);
+        assert_eq!(outcome.steps_executed, MAX_SCRIPT_TOTAL_STEPS);
+        assert!(outcome
+            .errors
+            .iter()
+            .any(|e| e.contains("budget exhausted")));
+        assert!(outcome.traces.len() <= MAX_SCRIPT_TRACES);
+    }
+
+    #[tokio::test]
+    async fn extra_provenance_can_never_be_laundered() {
+        let clock = Arc::new(VirtualFlowClock::new());
+        let host = FakeHost::new(clock);
+        host.mount("/actuators/valve-1");
+        let trigger = trigger_event();
+        assert!(!trigger.provenance.llm_derived);
+        let extra = [Provenance {
+            origin: Origin::LlmDerived,
+            tainted_by_external: false,
+            llm_derived: true,
+        }];
+        let steps = vec![emit_fact("/actuators/valve-1")];
+
+        let outcome = run(&host, &steps, &trigger, json!({}), &extra).await;
+
+        let facts = host.facts();
+        assert_eq!(facts.len(), 1);
+        assert!(facts[0].provenance.llm_derived);
+        assert!(outcome.provenance.llm_derived);
+    }
+
+    #[tokio::test]
+    async fn confirmed_and_rejected_requests_are_traced() {
+        let clock = Arc::new(VirtualFlowClock::new());
+        let host = FakeHost::new(clock);
+        host.mount("/actuators/valve-1");
+        let trigger = trigger_event();
+        let steps = vec![emit_request("/actuators/valve-1")];
+
+        host.push_request_outcome(RequestOutcome::Confirm);
+        let confirmed = run(&host, &steps, &trigger, json!({ "open": true }), &[]).await;
+        assert_eq!(host.requests().len(), 1);
+        assert!(confirmed.errors.is_empty());
+        assert!(confirmed.traces.iter().any(|t| t.ok));
+
+        host.push_request_outcome(RequestOutcome::Fail("bus closed".to_string()));
+        let failed = run(&host, &steps, &trigger, json!({ "open": true }), &[]).await;
+        assert_eq!(host.requests().len(), 2);
+        assert!(failed
+            .errors
+            .iter()
+            .any(|e| e.contains("submit_request failed")));
+
+        host.push_request_outcome(RequestOutcome::Reject(RejectionReason::Denied {
+            detail: "policy".to_string(),
+        }));
+        let rejected = run(&host, &steps, &trigger, json!({ "open": true }), &[]).await;
+        assert_eq!(host.requests().len(), 3);
+        assert!(rejected
+            .errors
+            .iter()
+            .any(|e| e.contains("request rejected")));
+        assert!(rejected
+            .traces
+            .iter()
+            .any(|t| !t.ok && t.detail.contains("Denied")));
+    }
+}

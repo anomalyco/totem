@@ -8,6 +8,62 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Path of the Flow Engine Adapter's management Thing.
+pub const FLOW_MANAGEMENT_PATH: &str = "/adapters/flow";
+
+/// Request schema listing the declarative flows installed on the hub.
+pub const FLOW_LIST_REQUEST_SCHEMA: &str = "flow.list.request@1";
+/// Response schema carrying the installed flow specifications as JSON documents.
+pub const FLOW_LIST_RESPONSE_SCHEMA: &str = "flow.list.response@1";
+/// Request schema adding or replacing one declarative flow.
+pub const FLOW_UPSERT_REQUEST_SCHEMA: &str = "flow.upsert.request@1";
+/// Response schema confirming a flow upsert.
+pub const FLOW_UPSERT_RESPONSE_SCHEMA: &str = "flow.upsert.response@1";
+/// Request schema removing one installed flow by id.
+pub const FLOW_REMOVE_REQUEST_SCHEMA: &str = "flow.remove.request@1";
+/// Response schema confirming a flow removal.
+pub const FLOW_REMOVE_RESPONSE_SCHEMA: &str = "flow.remove.response@1";
+/// Request schema replaying recent events through a flow without emitting anything.
+pub const FLOW_SIMULATE_REQUEST_SCHEMA: &str = "flow.simulate.request@1";
+/// Response schema carrying the dry-run actions, traces and suppressions.
+pub const FLOW_SIMULATE_RESPONSE_SCHEMA: &str = "flow.simulate.response@1";
+/// Request schema listing captured scenes.
+pub const SCENE_LIST_REQUEST_SCHEMA: &str = "scene.list.request@1";
+/// Response schema carrying the captured scenes.
+pub const SCENE_LIST_RESPONSE_SCHEMA: &str = "scene.list.response@1";
+/// Request schema capturing current thing states into a named scene.
+pub const SCENE_CAPTURE_REQUEST_SCHEMA: &str = "scene.capture.request@1";
+/// Response schema confirming a scene capture.
+pub const SCENE_CAPTURE_RESPONSE_SCHEMA: &str = "scene.capture.response@1";
+/// Request schema re-applying a captured scene.
+pub const SCENE_ACTIVATE_REQUEST_SCHEMA: &str = "scene.activate.request@1";
+/// Response schema reporting how many scene entries were confirmed, rejected or unresolved.
+pub const SCENE_ACTIVATE_RESPONSE_SCHEMA: &str = "scene.activate.response@1";
+
+/// Maximum number of recent events replayed into a dry-run simulation.
+pub const MAX_DRY_RUN_EVENTS: usize = 32;
+
+/// Returns `true` when `(path, schema)` is Flow/Scene management traffic on the adapter's own
+/// management Thing, which must never surface as thing state or in the Timeline.
+pub fn is_management_traffic(path: &str, schema: &str) -> bool {
+    let on_management_thing = path == FLOW_MANAGEMENT_PATH || path.starts_with("/adapters/flow/");
+    on_management_thing && (schema.starts_with("flow.") || schema.starts_with("scene."))
+}
+
+/// Plain-English label for a versioned schema name (`thermostat@1` -> `"Thermostat"`).
+pub fn human_schema_label(schema: &str) -> String {
+    let words: Vec<String> = schema
+        .split(['@', '.', '_', '-'])
+        .filter(|part| !part.is_empty())
+        .map(title_case_word)
+        .collect();
+    if words.is_empty() {
+        "Update".to_owned()
+    } else {
+        words.join(" ")
+    }
+}
+
 /// Immutable Thing identity (`UUIDv7` + monotonic `generation`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ThingId {

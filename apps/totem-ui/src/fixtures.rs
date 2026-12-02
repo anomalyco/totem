@@ -726,6 +726,7 @@ pub fn build_preview_bundle() -> FixtureBundle {
             trigger_summary: sunset_spec.trigger_summary(),
             action_summary: sunset_spec.action_summary(),
             active: true,
+            raw_spec: None,
             spec: Some(sunset_spec),
         },
         FlowSummary {
@@ -734,6 +735,7 @@ pub fn build_preview_bundle() -> FixtureBundle {
             trigger_summary: exterior_off_spec.trigger_summary(),
             action_summary: exterior_off_spec.action_summary(),
             active: true,
+            raw_spec: None,
             spec: Some(exterior_off_spec),
         },
         FlowSummary {
@@ -742,6 +744,7 @@ pub fn build_preview_bundle() -> FixtureBundle {
             trigger_summary: garage_motion_spec.trigger_summary(),
             action_summary: garage_motion_spec.action_summary(),
             active: true,
+            raw_spec: None,
             spec: Some(garage_motion_spec),
         },
         FlowSummary {
@@ -750,6 +753,7 @@ pub fn build_preview_bundle() -> FixtureBundle {
             trigger_summary: garage_vacant_spec.trigger_summary(),
             action_summary: garage_vacant_spec.action_summary(),
             active: true,
+            raw_spec: None,
             spec: Some(garage_vacant_spec),
         },
         FlowSummary {
@@ -758,6 +762,7 @@ pub fn build_preview_bundle() -> FixtureBundle {
             trigger_summary: lock_night_spec.trigger_summary(),
             action_summary: lock_night_spec.action_summary(),
             active: false,
+            raw_spec: None,
             spec: Some(lock_night_spec),
         },
     ];

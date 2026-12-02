@@ -1,9 +1,10 @@
-//! Visual Routine (Flow) workspace: a calm list of household routines beside a two-step
-//! "WHEN → THEN" builder.
+//! Routines workspace: a calm list of household routines beside a two-step "WHEN → THEN"
+//! builder, plus the Scenes and Dry-run sub-views selected from the header tabs.
 //!
 //! The builder is deliberately single-level: each step shows one contextual control for the
 //! chosen trigger or action, so a routine reads as a sentence instead of a form. Every value is
-//! edited through [`crate::state::Msg`] and previewed live in plain English.
+//! edited through [`crate::state::Msg`] and previewed live in plain English. All three sub-views
+//! share this pane's header, gutter, padding and scroll behaviour.
 
 use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{
@@ -12,13 +13,13 @@ use rune_kit::{
 use rune_theme_opencode::icons;
 
 use crate::state::{
-    ActionKind, FlowSummary, Msg, RoutineSpec, State, TriggerKind, dispatch, format_time_12h,
-    human_room_name, human_thing_name, parent_prefix,
+    ActionKind, FlowSummary, Msg, RoutineSpec, RoutinesTab, State, TriggerKind, dispatch,
+    format_time_12h, human_room_name, human_thing_name, parent_prefix,
 };
 use crate::view::controls::pill_action_button_compact;
 use crate::view::{
-    GUTTER, error_banner, ty_device_title, ty_mono_strong, ty_overline, ty_section_title,
-    workspace_header,
+    GUTTER, error_banner, signal_ok, status_dot, ty_device_title, ty_mono_strong, ty_overline,
+    ty_section_title, workspace_header,
 };
 
 /// Household light groups always offered for the `Light` action, ahead of discovered Things.
@@ -26,31 +27,189 @@ const HOUSEHOLD_LIGHTS: [&str; 2] = ["Exterior Lights", "Garage Lights"];
 /// Brightness choices shown when a light is turned on.
 const BRIGHTNESS_CHOICES: [u8; 4] = [25, 50, 80, 100];
 
-/// Routines workspace: header, routine list, and the optional visual step builder.
+/// Routines workspace: header, sub-view tabs, quiet status strip, and the active sub-view body.
 pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
-    let active_count = s.flows.iter().filter(|flow| flow.active).count();
+    let body = match s.routines_tab {
+        RoutinesTab::Routines => routines_workspace(s, k, dark),
+        RoutinesTab::Scenes => super::routines_scenes::view(s, k, dark),
+        RoutinesTab::DryRun => super::routines_dryrun::view(s, k, dark),
+    };
 
-    let trailing = row()
+    col()
+        .key("routines-pane")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .child(workspace_header(
+            k,
+            s.routines_tab.label(),
+            header_controls(s, k, dark),
+        ))
+        .children(error_banner(s, k))
+        .child(status_strip(s, k))
+        .child(
+            col()
+                .key("routines-body")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .px(GUTTER)
+                .py(20.0)
+                .child(body),
+        )
+}
+
+/// Trailing header cluster: sub-view tabs, refresh, and the Routines-only count + new button.
+fn header_controls(s: &State, k: &Kit, dark: bool) -> El {
+    let mut controls = row()
         .key("routines-hdr-controls")
         .center_y()
-        .gap(12.0)
+        .gap(10.0)
+        .child(routines_tabs(s, k))
         .child(
-            text(format!("{active_count} active"))
-                .font(k.ty.text_xsmall_medium)
-                .color(k.c.text_muted),
-        )
-        .child(pill_action_button_compact(
-            k,
-            dark,
-            "routine-new-btn".to_owned(),
-            "New routine",
-            Some(&icons::PLUS),
-            true,
-            false,
-            |s: &mut State, tx| dispatch(s, Msg::OpenNewRoutine, tx),
-        ));
+            IconButton::new(&icons::REFRESH)
+                .label("Refresh routines")
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::RefreshRoutines, tx))
+                .build(k)
+                .key("routines-refresh-btn"),
+        );
 
-    let workspace = if s.routine_builder.open {
+    if s.routines_tab == RoutinesTab::Routines {
+        let active_count = s.flows.iter().filter(|flow| flow.active).count();
+        controls = controls
+            .child(
+                text(format!("{active_count} active"))
+                    .key("routines-active-count")
+                    .font(k.ty.text_xsmall_medium)
+                    .color(k.c.text_muted),
+            )
+            .child(pill_action_button_compact(
+                k,
+                dark,
+                "routine-new-btn".to_owned(),
+                "New routine",
+                Some(&icons::PLUS),
+                true,
+                false,
+                |s: &mut State, tx| dispatch(s, Msg::OpenNewRoutine, tx),
+            ));
+    }
+
+    controls
+}
+
+/// Quiet segmented control switching between Routines, Scenes and Dry-run.
+fn routines_tabs(s: &State, k: &Kit) -> El {
+    let mut tabs = row()
+        .key("routines-tabs")
+        .role("tablist")
+        .label("Routines views")
+        .center_y()
+        .gap(2.0)
+        .padding(2.0)
+        .radius(14.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted);
+
+    for tab in RoutinesTab::ALL {
+        let active = s.routines_tab == tab;
+        tabs = tabs.child(
+            el().key(tab.key())
+                .role("tab")
+                .label(tab.label())
+                .checked(active)
+                .focusable(true)
+                .h(24.0)
+                .px(12.0)
+                .center()
+                .radius(12.0)
+                .fill(if active {
+                    k.c.layer_03
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(if active {
+                    Color::TRANSPARENT
+                } else {
+                    k.c.hover
+                })
+                .press(k.c.pressed)
+                .on_press_tx(move |s: &mut State, tx| {
+                    dispatch(s, Msg::SelectRoutinesTab(tab), tx);
+                })
+                .child(
+                    text(tab.label())
+                        .font(k.ty.text_xsmall)
+                        .color(if active {
+                            k.c.text_base
+                        } else {
+                            k.c.text_muted
+                        })
+                        .a11y_hidden(),
+                ),
+        );
+    }
+
+    tabs
+}
+
+/// One quiet line under the header: where the data comes from, plus any soft status note.
+fn status_strip(s: &State, k: &Kit) -> El {
+    let live = s.routines_live && s.connection.is_connected();
+
+    row()
+        .key("routines-status-strip")
+        .w_full()
+        .px(GUTTER)
+        .py(7.0)
+        .center_y()
+        .gap(8.0)
+        .child(status_dot(if live {
+            signal_ok(k)
+        } else {
+            k.c.icon_faint
+        }))
+        .child(
+            text(if live {
+                "Live from hub"
+            } else {
+                "Preview data"
+            })
+            .key("routines-live-affordance")
+            .font(k.ty.text_xsmall)
+            .color(k.c.text_muted),
+        )
+        .children(s.routines_status.as_deref().map(|status| {
+            row()
+                .key("routines-status-note")
+                .center_y()
+                .gap(8.0)
+                .min_w(0.0)
+                .child(
+                    el().key("routines-status-dot")
+                        .size(3.0, 3.0)
+                        .radius(1.5)
+                        .fill(k.c.border_strong)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(status)
+                        .key("routines-status-text")
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted)
+                        .min_w(0.0)
+                        .truncate()
+                        .shrink(),
+                )
+        }))
+}
+
+/// Routines list beside the optional visual step builder.
+fn routines_workspace(s: &State, k: &Kit, dark: bool) -> El {
+    if s.routine_builder.open {
         row()
             .key("routines-workspace")
             .w_full()
@@ -69,26 +228,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
             .key("routines-workspace")
             .w_full()
             .child(routines_card(s, k, false))
-    };
-
-    col()
-        .key("routines-pane")
-        .grow(1.0)
-        .min_w(0.0)
-        .h_full()
-        .child(workspace_header(k, "Routines", trailing))
-        .children(error_banner(s, k))
-        .child(
-            col()
-                .key("routines-body")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .px(GUTTER)
-                .py(20.0)
-                .child(workspace),
-        )
+    }
 }
 
 /// Routines list card; grows beside the builder or stays a comfortable single column.
@@ -603,7 +743,14 @@ fn toggle_segments(k: &Kit, dark: bool, key: &str, options: [(&str, bool, Msg); 
 }
 
 /// Quiet pill used for trigger, action, room, target and brightness choices.
-fn choice_chip(k: &Kit, dark: bool, key: String, label: &str, selected: bool, msg: Msg) -> El {
+pub(super) fn choice_chip(
+    k: &Kit,
+    dark: bool,
+    key: String,
+    label: &str,
+    selected: bool,
+    msg: Msg,
+) -> El {
     let unselected_fill = if dark { k.c.layer_01 } else { k.c.white };
     el().key(key)
         .role("radio")

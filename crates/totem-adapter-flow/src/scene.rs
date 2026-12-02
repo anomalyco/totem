@@ -1,0 +1,1104 @@
+//! Scenes — snapshot current Thing states and atomically restore a multi-Thing
+//! Scene on demand.
+//!
+//! A [`SceneSpec`] is a named, bounded set of [`SceneEntry`] values: one captured
+//! `(path, schema, payload)` observation per Thing, together with the monotonic
+//! [`Provenance`] of the observation it came from. Capturing a Scene records what
+//! Things currently report; activating a Scene derives one correlated `Request`
+//! per entry so every participating adapter restores its own Thing.
+//!
+//! Everything here is pure data plus bounded in-memory bookkeeping:
+//! - [`SceneStateCache`] keeps the latest observed Fact per `(path, schema)` with
+//!   least-recently-observed eviction so state tracking can never grow without bound.
+//! - [`SceneStore`] keeps at most [`MAX_SCENES`] Scenes, evicting the oldest insert.
+//! - [`build_scene_activation_events`] resolves each entry's `ThingId`
+//!   authoritatively from its path and *skips* (never substitutes) unresolved
+//!   targets, while preserving causality and monotonically merging provenance so
+//!   activating a Scene captured from untrusted input can never launder taint.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use totem_core::{
+    CorrelationId, Event, EventKind, GrantTarget, Origin, Path, PrincipalId, Provenance,
+    SafetyClass, Schema, SchemaName, SchemaPattern, ThingId,
+};
+
+use crate::spec::{MAX_FLOW_REQUEST_DEADLINE_MS, MIN_FLOW_REQUEST_DEADLINE_MS};
+
+/// Management schema names owned by the Scene surface of the Flow Engine Adapter.
+pub const SCENE_CAPTURE_REQUEST_SCHEMA: &str = "scene.capture.request@1";
+pub const SCENE_CAPTURE_RESPONSE_SCHEMA: &str = "scene.capture.response@1";
+pub const SCENE_ACTIVATE_REQUEST_SCHEMA: &str = "scene.activate.request@1";
+pub const SCENE_ACTIVATE_RESPONSE_SCHEMA: &str = "scene.activate.response@1";
+pub const SCENE_LIST_REQUEST_SCHEMA: &str = "scene.list.request@1";
+pub const SCENE_LIST_RESPONSE_SCHEMA: &str = "scene.list.response@1";
+pub const SCENE_REMOVE_REQUEST_SCHEMA: &str = "scene.remove.request@1";
+pub const SCENE_REMOVE_RESPONSE_SCHEMA: &str = "scene.remove.response@1";
+
+/// Maximum number of Scenes retained by a [`SceneStore`].
+pub const MAX_SCENES: usize = 64;
+
+/// Maximum number of entries in a single Scene.
+pub const MAX_SCENE_ENTRIES: usize = 64;
+
+/// Maximum length of a Scene id in characters.
+pub const MAX_SCENE_ID_LEN: usize = 64;
+
+/// Maximum length of a Scene display name in characters.
+pub const MAX_SCENE_NAME_LEN: usize = 96;
+
+/// Maximum serialized size of one captured entry payload in bytes.
+pub const MAX_SCENE_ENTRY_PAYLOAD_BYTES: usize = 8 * 1024;
+
+/// Maximum number of `(path, schema)` keys tracked by a [`SceneStateCache`].
+pub const MAX_SCENE_STATE_KEYS: usize = 4_096;
+
+/// Default number of concurrent activation Requests dispatched per Scene.
+pub const DEFAULT_SCENE_ACTIVATE_CONCURRENCY: usize = 4;
+
+/// Hard cap on concurrent activation Requests dispatched per Scene.
+pub const MAX_SCENE_ACTIVATE_CONCURRENCY: usize = 8;
+
+pub fn scene_capture_request_schema_name() -> SchemaName {
+    SchemaName::parse(SCENE_CAPTURE_REQUEST_SCHEMA).expect("static schema valid")
+}
+
+pub fn scene_capture_response_schema_name() -> SchemaName {
+    SchemaName::parse(SCENE_CAPTURE_RESPONSE_SCHEMA).expect("static schema valid")
+}
+
+pub fn scene_activate_request_schema_name() -> SchemaName {
+    SchemaName::parse(SCENE_ACTIVATE_REQUEST_SCHEMA).expect("static schema valid")
+}
+
+pub fn scene_activate_response_schema_name() -> SchemaName {
+    SchemaName::parse(SCENE_ACTIVATE_RESPONSE_SCHEMA).expect("static schema valid")
+}
+
+pub fn scene_list_request_schema_name() -> SchemaName {
+    SchemaName::parse(SCENE_LIST_REQUEST_SCHEMA).expect("static schema valid")
+}
+
+pub fn scene_remove_request_schema_name() -> SchemaName {
+    SchemaName::parse(SCENE_REMOVE_REQUEST_SCHEMA).expect("static schema valid")
+}
+
+pub fn scene_remove_response_schema_name() -> SchemaName {
+    SchemaName::parse(SCENE_REMOVE_RESPONSE_SCHEMA).expect("static schema valid")
+}
+
+pub fn scene_list_response_schema_name() -> SchemaName {
+    SchemaName::parse(SCENE_LIST_RESPONSE_SCHEMA).expect("static schema valid")
+}
+
+/// Returns all Scene schema descriptors registered by the Flow Engine Adapter.
+pub fn scene_management_schemas() -> Vec<Schema> {
+    vec![
+        Schema::new(
+            scene_capture_request_schema_name(),
+            json!({ "type": "object", "required": ["id", "name"] }),
+        )
+        .with_safety(SafetyClass::Standard)
+        .with_description("Request to snapshot current Thing states into a named Scene"),
+        Schema::new(
+            scene_capture_response_schema_name(),
+            json!({ "type": "object", "required": ["ok", "id", "entries", "scenes"] }),
+        )
+        .with_safety(SafetyClass::Standard)
+        .with_description("Confirmation response reporting how many entries a Scene captured"),
+        Schema::new(
+            scene_activate_request_schema_name(),
+            json!({ "type": "object", "required": ["id"] }),
+        )
+        .with_safety(SafetyClass::Standard)
+        .with_description("Request to restore every Thing state recorded in a stored Scene"),
+        Schema::new(
+            scene_activate_response_schema_name(),
+            json!({
+                "type": "object",
+                "required": ["ok", "id", "requested", "confirmed", "rejected", "unresolved"]
+            }),
+        )
+        .with_safety(SafetyClass::Standard)
+        .with_description("Confirmation response reporting the outcome of a Scene activation"),
+        Schema::new(
+            scene_list_request_schema_name(),
+            json!({ "type": "object" }),
+        )
+        .with_safety(SafetyClass::Standard)
+        .with_description("Request to list every Scene currently stored"),
+        Schema::new(
+            scene_list_response_schema_name(),
+            json!({ "type": "object", "required": ["ok", "scenes"] }),
+        )
+        .with_safety(SafetyClass::Standard)
+        .with_description("Response containing every Scene currently stored"),
+        Schema::new(
+            scene_remove_request_schema_name(),
+            json!({ "type": "object", "required": ["id"] }),
+        )
+        .with_safety(SafetyClass::Standard)
+        .with_description("Request to delete a captured Scene by id"),
+        Schema::new(
+            scene_remove_response_schema_name(),
+            json!({ "type": "object", "required": ["ok", "id", "removed", "scenes"] }),
+        )
+        .with_description("Confirmation response for scene.remove.request@1"),
+    ]
+}
+
+/// One captured Thing state inside a Scene.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SceneEntry {
+    pub target_path: Path,
+    pub schema: SchemaName,
+    pub payload: Value,
+    /// Monotonic provenance of the observation this entry was captured from, so
+    /// activating a Scene captured from untrusted input can never launder taint.
+    #[serde(default)]
+    pub provenance: Provenance,
+}
+
+/// A named, bounded snapshot of Thing states that can be restored on demand.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SceneSpec {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub entries: Vec<SceneEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_at: Option<DateTime<Utc>>,
+    /// Principal that captured this Scene, so an activation can be attributed and one
+    /// principal cannot silently overwrite another principal's Scene.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_by: Option<PrincipalId>,
+    /// Provenance of the capturing request, merged monotonically into every activation
+    /// so a Scene authored by a tainted or LLM-derived principal can never activate clean.
+    #[serde(default)]
+    pub capture_provenance: Provenance,
+}
+
+impl SceneSpec {
+    /// Validates only the Scene identity fields, so a caller can reject a malformed
+    /// request BEFORE reading any state.
+    pub fn validate_identity(id: &str, name: &str) -> Result<(), String> {
+        validate_scene_identity(id, name)
+    }
+
+    /// Validates the Scene id, display name, entry count and every entry payload bound.
+    pub fn validate(&self) -> Result<(), String> {
+        validate_scene_identity(&self.id, &self.name)?;
+        if self.entries.len() > MAX_SCENE_ENTRIES {
+            return Err(format!(
+                "scene entries ({}) exceeds cap ({MAX_SCENE_ENTRIES})",
+                self.entries.len()
+            ));
+        }
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if entry.target_path.as_str().trim().is_empty() {
+                return Err(format!("scene entry {idx} target_path must be non-empty"));
+            }
+            let encoded_len = match serde_json::to_vec(&entry.payload) {
+                Ok(bytes) => bytes.len(),
+                Err(err) => {
+                    return Err(format!(
+                        "scene entry {idx} payload is not serializable: {err}"
+                    ));
+                }
+            };
+            if encoded_len > MAX_SCENE_ENTRY_PAYLOAD_BYTES {
+                return Err(format!(
+                    "scene entry {idx} payload bytes ({encoded_len}) exceeds cap ({MAX_SCENE_ENTRY_PAYLOAD_BYTES})"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Shared identity validation for Scene ids and display names.
+fn validate_scene_identity(id: &str, name: &str) -> Result<(), String> {
+    if id.is_empty() {
+        return Err("scene id must be non-empty".to_string());
+    }
+    if id.chars().count() > MAX_SCENE_ID_LEN {
+        return Err(format!(
+            "scene id length ({}) exceeds cap ({MAX_SCENE_ID_LEN})",
+            id.chars().count()
+        ));
+    }
+    if !id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err("scene id must contain only ASCII letters, digits, '.', '_' or '-'".to_string());
+    }
+    if name.trim().is_empty() {
+        return Err("scene name must be non-empty".to_string());
+    }
+    if name.chars().count() > MAX_SCENE_NAME_LEN {
+        return Err(format!(
+            "scene name length ({}) exceeds cap ({MAX_SCENE_NAME_LEN})",
+            name.chars().count()
+        ));
+    }
+    Ok(())
+}
+
+/// Payload of `scene.capture.request@1`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SceneCaptureRequest {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<GrantTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schemas: Option<Vec<SchemaPattern>>,
+}
+
+/// Payload of `scene.capture.response@1`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SceneCaptureResponse {
+    pub ok: bool,
+    pub id: String,
+    pub entries: usize,
+    pub scenes: usize,
+    /// `true` when the capture hit the entry cap while more states were available.
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Payload of `scene.remove.request@1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneRemoveRequest {
+    pub id: String,
+}
+
+/// Payload of `scene.remove.response@1`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SceneRemoveResponse {
+    pub ok: bool,
+    pub id: String,
+    pub removed: bool,
+    pub scenes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Payload of `scene.activate.request@1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneActivateRequest {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
+}
+
+/// Payload of `scene.activate.response@1`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SceneActivateResponse {
+    pub ok: bool,
+    pub id: String,
+    pub requested: usize,
+    pub confirmed: usize,
+    pub rejected: usize,
+    pub unresolved: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Payload of `scene.list.request@1`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SceneListRequest {}
+
+/// Payload of `scene.list.response@1`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SceneListResponse {
+    pub ok: bool,
+    pub scenes: Vec<SceneSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Latest observed state for one `(path, schema)` pair.
+#[derive(Debug, Clone)]
+struct ObservedState {
+    path: Path,
+    schema: SchemaName,
+    thing_id: ThingId,
+    payload: Value,
+    provenance: Provenance,
+    observed_seq: u64,
+}
+
+/// Bounded latest-observed-state cache used to capture Scenes.
+///
+/// Keys on `(path, schema)`, stores the observed `ThingId` (so capture can match
+/// a [`GrantTarget`] that pins identity) plus payload and provenance, and evicts
+/// the least-recently-observed key once `capacity` is reached.
+#[derive(Debug)]
+pub struct SceneStateCache {
+    capacity: usize,
+    sequence: u64,
+    entries: BTreeMap<(String, String), ObservedState>,
+    /// Schema names that must never be cached (ephemeral schemas are live-only).
+    blocked_schemas: BTreeSet<String>,
+}
+
+impl Default for SceneStateCache {
+    fn default() -> Self {
+        Self::new(MAX_SCENE_STATE_KEYS)
+    }
+}
+
+impl SceneStateCache {
+    /// Creates a cache bounded by `capacity` (clamped to `[1, MAX_SCENE_STATE_KEYS]`).
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.clamp(1, MAX_SCENE_STATE_KEYS),
+            sequence: 0,
+            entries: BTreeMap::new(),
+            blocked_schemas: BTreeSet::new(),
+        }
+    }
+
+    /// Replaces the set of schema names that are never cached.
+    ///
+    /// `ephemeral` schemas are live-only (RULES.md Rule 4): caching one would let a
+    /// later Scene capture republish it inside a non-ephemeral response.
+    pub fn set_blocked_schemas(&mut self, schemas: impl IntoIterator<Item = String>) {
+        self.blocked_schemas = schemas.into_iter().collect();
+        // Purge anything already cached under a newly blocked schema.
+        let blocked = self.blocked_schemas.clone();
+        self.entries
+            .retain(|(_, schema), _| !blocked.contains(schema.as_str()));
+    }
+
+    /// Returns `true` when `schema` is blocked from caching.
+    pub fn is_blocked(&self, schema: &str) -> bool {
+        self.blocked_schemas.contains(schema)
+    }
+
+    /// Records the latest Fact payload per `(path, schema)` together with its provenance.
+    /// Non-Fact events are ignored. Payloads larger than
+    /// [`MAX_SCENE_ENTRY_PAYLOAD_BYTES`] are skipped.
+    pub fn observe(&mut self, event: &Event) {
+        if !matches!(event.kind, EventKind::Fact) {
+            return;
+        }
+        if self.blocked_schemas.contains(event.schema.as_str()) {
+            return;
+        }
+
+        let payload_bytes = match serde_json::to_vec(&event.payload) {
+            Ok(bytes) => bytes.len(),
+            Err(err) => {
+                tracing::debug!(
+                    path = %event.path,
+                    schema = %event.schema,
+                    error = %err,
+                    "skipped scene state observation with unserializable payload"
+                );
+                return;
+            }
+        };
+        if payload_bytes > MAX_SCENE_ENTRY_PAYLOAD_BYTES {
+            tracing::debug!(
+                path = %event.path,
+                schema = %event.schema,
+                bytes = payload_bytes,
+                "skipped scene state observation larger than the per-entry cap"
+            );
+            return;
+        }
+
+        self.sequence = self.sequence.saturating_add(1);
+        let record = ObservedState {
+            path: event.path.clone(),
+            schema: event.schema.clone(),
+            thing_id: event.thing_id,
+            payload: event.payload.clone(),
+            provenance: event.provenance,
+            observed_seq: self.sequence,
+        };
+
+        let key = (
+            event.path.as_str().to_string(),
+            event.schema.as_str().to_string(),
+        );
+        if let Some(slot) = self.entries.get_mut(&key) {
+            *slot = record;
+            return;
+        }
+
+        if self.entries.len() >= self.capacity {
+            if let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, state)| state.observed_seq)
+                .map(|(key, _)| key.clone())
+            {
+                self.entries.remove(&lru_key);
+            }
+        }
+        self.entries.insert(key, record);
+    }
+
+    /// Deterministic snapshot of entries matching `target` and any of `schemas`,
+    /// capped at `limit` (and never above [`MAX_SCENE_ENTRIES`]).
+    ///
+    /// An empty `schemas` slice means "any schema". Results are ordered by path
+    /// then schema.
+    pub fn capture(
+        &self,
+        target: &GrantTarget,
+        schemas: &[SchemaPattern],
+        limit: usize,
+    ) -> Vec<SceneEntry> {
+        self.capture_with_truncation(target, schemas, limit).0
+    }
+
+    /// Like [`Self::capture`], also reporting whether more matching states were
+    /// available beyond the cap.
+    pub fn capture_with_truncation(
+        &self,
+        target: &GrantTarget,
+        schemas: &[SchemaPattern],
+        limit: usize,
+    ) -> (Vec<SceneEntry>, bool) {
+        let cap = limit.min(MAX_SCENE_ENTRIES);
+        let mut out: Vec<SceneEntry> = Vec::new();
+        let mut truncated = false;
+        for state in self.entries.values() {
+            if !target.matches(state.thing_id, &state.path) {
+                continue;
+            }
+            if !schemas.is_empty() && !schemas.iter().any(|p| p.matches(&state.schema)) {
+                continue;
+            }
+            if out.len() >= cap {
+                truncated = true;
+                break;
+            }
+            out.push(SceneEntry {
+                target_path: state.path.clone(),
+                schema: state.schema.clone(),
+                payload: state.payload.clone(),
+                provenance: state.provenance,
+            });
+        }
+        (out, truncated)
+    }
+
+    /// Number of tracked `(path, schema)` keys.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when nothing has been observed yet.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Drops every observed state.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// Bounded in-memory Scene registry (insertion-ordered eviction when full).
+#[derive(Debug)]
+pub struct SceneStore {
+    capacity: usize,
+    scenes: Vec<SceneSpec>,
+}
+
+impl Default for SceneStore {
+    fn default() -> Self {
+        Self::new(MAX_SCENES)
+    }
+}
+
+impl SceneStore {
+    /// Creates a store bounded by `capacity` (clamped to `[1, MAX_SCENES]`).
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.clamp(1, MAX_SCENES),
+            scenes: Vec::new(),
+        }
+    }
+
+    /// Validates then inserts. Returns `(replaced, scene_count)`.
+    ///
+    /// An invalid Scene is rejected without mutating the store. Replacing an
+    /// existing id keeps its insertion position; a new id at capacity evicts the
+    /// oldest inserted Scene.
+    pub fn upsert(&mut self, scene: SceneSpec) -> Result<(bool, usize), String> {
+        scene.validate()?;
+        if let Some(slot) = self.scenes.iter_mut().find(|s| s.id == scene.id) {
+            *slot = scene;
+            return Ok((true, self.scenes.len()));
+        }
+        if self.scenes.len() >= self.capacity {
+            self.scenes.remove(0);
+        }
+        self.scenes.push(scene);
+        Ok((false, self.scenes.len()))
+    }
+
+    /// Returns the stored Scene with `id`, if any.
+    pub fn get(&self, id: &str) -> Option<&SceneSpec> {
+        self.scenes.iter().find(|s| s.id == id)
+    }
+
+    /// Removes the Scene with `id`, returning whether anything was removed.
+    pub fn remove(&mut self, id: &str) -> bool {
+        let before = self.scenes.len();
+        self.scenes.retain(|s| s.id != id);
+        self.scenes.len() != before
+    }
+
+    /// Returns every stored Scene in insertion order.
+    pub fn list(&self) -> Vec<SceneSpec> {
+        self.scenes.clone()
+    }
+
+    /// Number of stored Scenes.
+    pub fn len(&self) -> usize {
+        self.scenes.len()
+    }
+
+    /// Returns `true` when no Scene is stored.
+    pub fn is_empty(&self) -> bool {
+        self.scenes.is_empty()
+    }
+}
+
+/// Derived activation Requests for every resolvable Scene entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneActivationPlan {
+    pub events: Vec<Event>,
+    pub unresolved: usize,
+}
+
+/// Builds one derived activation `Request` per resolvable Scene entry.
+///
+/// - Target `ThingId` is resolved authoritatively from each entry's path; an
+///   unresolved path is skipped and counted in [`SceneActivationPlan::unresolved`]
+///   (never substituted with another `ThingId`).
+/// - Causality (`trace_id`, `caused_by`, remaining `hop_count`, `visited_buses`)
+///   is inherited from `cause`.
+/// - Provenance is merged monotonically: the cause's provenance (via
+///   `derived_from`), the provenance of the observation each entry was captured
+///   from, and every provenance in `extra_provenances`.
+/// - `deadline_ms` is clamped into the flow request deadline bounds and the
+///   number of emitted Requests is bounded by [`MAX_SCENE_ENTRIES`].
+pub fn build_scene_activation_events(
+    scene: &SceneSpec,
+    cause: &Event,
+    emitter: &PrincipalId,
+    resolve_thing: &dyn Fn(&Path) -> Option<ThingId>,
+    extra_provenances: &[Provenance],
+    deadline_ms: u64,
+) -> SceneActivationPlan {
+    let bounded_deadline_ms =
+        deadline_ms.clamp(MIN_FLOW_REQUEST_DEADLINE_MS, MAX_FLOW_REQUEST_DEADLINE_MS);
+
+    let total = scene.entries.len();
+    let mut events: Vec<Event> = Vec::with_capacity(total.min(MAX_SCENE_ENTRIES));
+    let mut unresolved = 0usize;
+
+    for entry in scene.entries.iter().take(MAX_SCENE_ENTRIES) {
+        let Some(thing_id) = resolve_thing(&entry.target_path) else {
+            unresolved = unresolved.saturating_add(1);
+            tracing::debug!(
+                scene_id = %scene.id,
+                path = %entry.target_path,
+                "skipped scene entry because target path is not mounted"
+            );
+            continue;
+        };
+
+        let mut ev = Event::derived_from(
+            cause,
+            thing_id,
+            entry.target_path.clone(),
+            entry.schema.clone(),
+            entry.payload.clone(),
+            EventKind::Request {
+                correlation_id: CorrelationId::mint(),
+                deadline_ms: bounded_deadline_ms,
+            },
+            emitter.clone(),
+            Origin::Adapter,
+        );
+
+        // Monotonic: an entry captured from untrusted input taints every activation,
+        // and so does the provenance of whoever authored the Scene itself.
+        ev.provenance = ev.provenance.merge_parent(&entry.provenance);
+        ev.provenance = ev.provenance.merge_parent(&scene.capture_provenance);
+        for extra in extra_provenances {
+            ev.provenance = ev.provenance.merge_parent(extra);
+        }
+
+        events.push(ev);
+    }
+
+    if total > MAX_SCENE_ENTRIES {
+        tracing::warn!(
+            scene_id = %scene.id,
+            entries = total,
+            cap = MAX_SCENE_ENTRIES,
+            "truncated scene activation to the per-scene entry cap"
+        );
+    }
+
+    SceneActivationPlan { events, unresolved }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use totem_core::{Causality, PathGlob};
+
+    fn path(raw: &str) -> Path {
+        Path::new(raw).unwrap()
+    }
+
+    fn schema(raw: &str) -> SchemaName {
+        SchemaName::parse(raw).unwrap()
+    }
+
+    fn fact(p: &str, s: &str, payload: Value, origin: Origin) -> Event {
+        Event::fact(
+            ThingId::mint(),
+            path(p),
+            schema(s),
+            payload,
+            PrincipalId::root(),
+            origin,
+        )
+    }
+
+    fn entry(p: &str, s: &str, payload: Value) -> SceneEntry {
+        SceneEntry {
+            target_path: path(p),
+            schema: schema(s),
+            payload,
+            provenance: Provenance::from_origin(Origin::Human),
+        }
+    }
+
+    fn scene(id: &str, entries: Vec<SceneEntry>) -> SceneSpec {
+        SceneSpec {
+            id: id.to_string(),
+            name: "Movie Night".to_string(),
+            entries,
+            captured_at: None,
+            captured_by: None,
+            capture_provenance: Provenance::from_origin(Origin::Human),
+        }
+    }
+
+    fn any_target() -> GrantTarget {
+        GrantTarget::PathGlob(PathGlob::any())
+    }
+
+    #[test]
+    fn capture_returns_observed_facts_in_deterministic_order_with_provenance() {
+        let mut cache = SceneStateCache::new(8);
+        assert!(cache.is_empty());
+
+        cache.observe(&fact(
+            "/rooms/office/lamp",
+            "state@1",
+            json!({ "on": true }),
+            Origin::Human,
+        ));
+        cache.observe(&fact(
+            "/actuators/valve-1",
+            "state@1",
+            json!({ "open": false }),
+            Origin::ExternalUntrusted,
+        ));
+        // A Request is not an observation and must never be captured.
+        let req = Event::request(
+            ThingId::mint(),
+            path("/actuators/valve-1"),
+            schema("valve.set.request@1"),
+            json!({ "open": true }),
+            1_000,
+            PrincipalId::root(),
+            Origin::Adapter,
+        );
+        cache.observe(&req);
+        assert_eq!(cache.len(), 2);
+
+        let captured = cache.capture(&any_target(), &[], MAX_SCENE_ENTRIES);
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0].target_path, path("/actuators/valve-1"));
+        assert_eq!(captured[0].schema, schema("state@1"));
+        assert_eq!(captured[1].target_path, path("/rooms/office/lamp"));
+
+        // Provenance of each observation is preserved verbatim.
+        assert!(captured[0].provenance.tainted_by_external);
+        assert!(!captured[1].provenance.tainted_by_external);
+
+        // Latest observation for a key wins.
+        cache.observe(&fact(
+            "/rooms/office/lamp",
+            "state@1",
+            json!({ "on": false }),
+            Origin::Human,
+        ));
+        let recaptured = cache.capture(&any_target(), &[], MAX_SCENE_ENTRIES);
+        assert_eq!(recaptured.len(), 2);
+        assert_eq!(
+            recaptured[1].payload,
+            json!({ "on": false }),
+            "capture must reflect the latest observed payload"
+        );
+    }
+
+    #[test]
+    fn capture_honours_target_schemas_and_limit() {
+        let mut cache = SceneStateCache::new(16);
+        cache.observe(&fact(
+            "/rooms/office/lamp",
+            "state@1",
+            json!({ "on": true }),
+            Origin::Adapter,
+        ));
+        cache.observe(&fact(
+            "/rooms/office/lamp",
+            "level@1",
+            json!({ "level": 40 }),
+            Origin::Adapter,
+        ));
+        cache.observe(&fact(
+            "/sensors/zone-a",
+            "reading@1",
+            json!({ "value": 21.5 }),
+            Origin::Adapter,
+        ));
+
+        let rooms = GrantTarget::PathGlob(PathGlob::new("/rooms/**").unwrap());
+        let room_entries = cache.capture(&rooms, &[], MAX_SCENE_ENTRIES);
+        assert_eq!(room_entries.len(), 2);
+        assert!(room_entries
+            .iter()
+            .all(|e| e.target_path.as_str().starts_with("/rooms/")));
+
+        let state_only = cache.capture(&rooms, &[SchemaPattern::Exact(schema("state@1"))], 8);
+        assert_eq!(state_only.len(), 1);
+        assert_eq!(state_only[0].schema, schema("state@1"));
+
+        let family = cache.capture(
+            &any_target(),
+            &[SchemaPattern::Family("reading".to_string())],
+            8,
+        );
+        assert_eq!(family.len(), 1);
+        assert_eq!(family[0].target_path, path("/sensors/zone-a"));
+
+        let limited = cache.capture(&any_target(), &[], 1);
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].target_path, path("/rooms/office/lamp"));
+
+        assert!(cache.capture(&any_target(), &[], 0).is_empty());
+        assert!(cache
+            .capture(&any_target(), &[SchemaPattern::Exact(schema("nope@1"))], 8)
+            .is_empty());
+    }
+
+    #[test]
+    fn activation_skips_unresolved_paths_and_inherits_causality() {
+        let lamp_thing = ThingId::mint();
+        let spec = scene(
+            "movie-night",
+            vec![
+                entry("/rooms/office/lamp", "state@1", json!({ "on": true })),
+                entry("/actuators/valve-1", "state@1", json!({ "open": true })),
+            ],
+        );
+        assert!(spec.validate().is_ok());
+
+        let cause = fact(
+            "/adapters/flow",
+            "scene.activate.request@1",
+            json!({ "id": "movie-night" }),
+            Origin::Human,
+        )
+        .with_causality(Causality::with_hops(7));
+
+        let resolve = |p: &Path| -> Option<ThingId> {
+            if p.as_str() == "/rooms/office/lamp" {
+                Some(lamp_thing)
+            } else {
+                None
+            }
+        };
+
+        let plan = build_scene_activation_events(
+            &spec,
+            &cause,
+            &PrincipalId::root(),
+            &resolve,
+            &[],
+            2_000,
+        );
+        assert_eq!(plan.unresolved, 1);
+        assert_eq!(plan.events.len(), 1);
+
+        let ev = &plan.events[0];
+        assert_eq!(ev.thing_id, lamp_thing);
+        assert_eq!(ev.path, path("/rooms/office/lamp"));
+        assert_eq!(ev.payload, json!({ "on": true }));
+        assert_eq!(ev.causality.trace_id, cause.causality.trace_id);
+        assert_eq!(ev.causality.caused_by, Some(cause.id));
+        assert_eq!(ev.causality.hop_count, cause.causality.hop_count);
+        match &ev.kind {
+            EventKind::Request { deadline_ms, .. } => assert_eq!(*deadline_ms, 2_000),
+            other => panic!("expected a derived Request, got {other:?}"),
+        }
+
+        // Deadlines are clamped into the flow request bounds.
+        let clamped =
+            build_scene_activation_events(&spec, &cause, &PrincipalId::root(), &resolve, &[], 0);
+        match &clamped.events[0].kind {
+            EventKind::Request { deadline_ms, .. } => {
+                assert_eq!(*deadline_ms, MIN_FLOW_REQUEST_DEADLINE_MS)
+            }
+            other => panic!("expected a derived Request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn activation_never_launders_taint_from_a_captured_entry() {
+        let mut cache = SceneStateCache::new(4);
+        cache.observe(&fact(
+            "/rooms/office/lamp",
+            "state@1",
+            json!({ "on": true }),
+            Origin::ExternalUntrusted,
+        ));
+        let captured = cache.capture(&any_target(), &[], MAX_SCENE_ENTRIES);
+        assert_eq!(captured.len(), 1);
+        assert!(captured[0].provenance.tainted_by_external);
+
+        let spec = scene("movie-night", captured);
+        let cause = fact(
+            "/adapters/flow",
+            "scene.activate.request@1",
+            json!({ "id": "movie-night" }),
+            Origin::Human,
+        );
+        let resolve = |_: &Path| -> Option<ThingId> { Some(ThingId::mint()) };
+
+        let plan = build_scene_activation_events(
+            &spec,
+            &cause,
+            &PrincipalId::root(),
+            &resolve,
+            &[],
+            1_500,
+        );
+        assert_eq!(plan.events.len(), 1);
+        assert!(
+            plan.events[0].provenance.tainted_by_external,
+            "activating a scene captured from untrusted input must stay tainted"
+        );
+        assert!(!plan.events[0].provenance.llm_derived);
+
+        // Extra provenances are merged monotonically too.
+        let llm = Provenance::from_origin(Origin::LlmDerived);
+        let tainted = build_scene_activation_events(
+            &spec,
+            &cause,
+            &PrincipalId::root(),
+            &resolve,
+            &[llm],
+            1_500,
+        );
+        assert!(tainted.events[0].provenance.llm_derived);
+        assert!(tainted.events[0].provenance.tainted_by_external);
+    }
+
+    #[test]
+    fn scene_spec_validate_enforces_bounds() {
+        let good = scene(
+            "movie-night",
+            vec![entry(
+                "/rooms/office/lamp",
+                "state@1",
+                json!({ "on": true }),
+            )],
+        );
+        assert!(good.validate().is_ok());
+
+        let mut bad = good.clone();
+        bad.id = String::new();
+        assert!(bad.validate().is_err());
+
+        let mut bad = good.clone();
+        bad.id = "has spaces".to_string();
+        assert!(bad.validate().is_err());
+
+        let mut bad = good.clone();
+        bad.id = "a".repeat(MAX_SCENE_ID_LEN + 1);
+        assert!(bad.validate().is_err());
+
+        let mut bad = good.clone();
+        bad.name = "   ".to_string();
+        assert!(bad.validate().is_err());
+
+        let mut bad = good.clone();
+        bad.name = "n".repeat(MAX_SCENE_NAME_LEN + 1);
+        assert!(bad.validate().is_err());
+
+        let mut bad = good.clone();
+        bad.entries = (0..(MAX_SCENE_ENTRIES + 1))
+            .map(|i| entry(&format!("/actuators/valve-{i}"), "state@1", json!({})))
+            .collect();
+        assert!(bad.validate().is_err());
+
+        let mut bad = good.clone();
+        bad.entries = vec![entry(
+            "/rooms/office/lamp",
+            "state@1",
+            json!({ "blob": "x".repeat(MAX_SCENE_ENTRY_PAYLOAD_BYTES) }),
+        )];
+        assert!(bad.validate().is_err());
+
+        // Serde round trip keeps the entry provenance.
+        let encoded = serde_json::to_value(&good).unwrap();
+        let decoded: SceneSpec = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, good);
+    }
+
+    #[test]
+    fn scene_store_evicts_oldest_and_reports_replaced() {
+        let mut store = SceneStore::new(2);
+        assert!(store.is_empty());
+
+        let (replaced, count) = store.upsert(scene("first", vec![])).unwrap();
+        assert!(!replaced);
+        assert_eq!(count, 1);
+
+        let (replaced, count) = store.upsert(scene("second", vec![])).unwrap();
+        assert!(!replaced);
+        assert_eq!(count, 2);
+
+        // Replacing an existing id does not grow the store.
+        let mut updated = scene(
+            "first",
+            vec![entry("/rooms/office/lamp", "state@1", json!({}))],
+        );
+        updated.name = "Goodnight".to_string();
+        let (replaced, count) = store.upsert(updated).unwrap();
+        assert!(replaced);
+        assert_eq!(count, 2);
+        assert_eq!(
+            store.get("first").map(|s| s.name.as_str()),
+            Some("Goodnight")
+        );
+
+        // A new id at capacity evicts the oldest insert ("first").
+        let (replaced, count) = store.upsert(scene("third", vec![])).unwrap();
+        assert!(!replaced);
+        assert_eq!(count, 2);
+        assert!(store.get("first").is_none());
+        assert!(store.get("second").is_some());
+        assert!(store.get("third").is_some());
+
+        // Invalid scenes are rejected without mutating the store.
+        let mut invalid = scene("fourth", vec![]);
+        invalid.id = "not valid".to_string();
+        assert!(store.upsert(invalid).is_err());
+        assert_eq!(store.len(), 2);
+
+        assert_eq!(store.list().len(), 2);
+        assert!(store.remove("second"));
+        assert!(!store.remove("second"));
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn scene_management_schemas_cover_every_scene_name() {
+        let schemas = scene_management_schemas();
+        assert_eq!(schemas.len(), 8);
+        let names: Vec<String> = schemas
+            .iter()
+            .map(|s| s.name.as_str().to_string())
+            .collect();
+        for expected in [
+            SCENE_CAPTURE_REQUEST_SCHEMA,
+            SCENE_CAPTURE_RESPONSE_SCHEMA,
+            SCENE_ACTIVATE_REQUEST_SCHEMA,
+            SCENE_ACTIVATE_RESPONSE_SCHEMA,
+            SCENE_LIST_REQUEST_SCHEMA,
+            SCENE_LIST_RESPONSE_SCHEMA,
+            SCENE_REMOVE_REQUEST_SCHEMA,
+            SCENE_REMOVE_RESPONSE_SCHEMA,
+        ] {
+            assert!(names.iter().any(|n| n == expected), "missing {expected}");
+        }
+        assert!(schemas.iter().all(|s| s.safety == SafetyClass::Standard));
+        assert!(schemas.iter().all(|s| !s.description.trim().is_empty()));
+    }
+
+    #[test]
+    fn state_cache_evicts_least_recently_observed_key() {
+        let mut cache = SceneStateCache::new(2);
+        cache.observe(&fact(
+            "/sensors/zone-a",
+            "reading@1",
+            json!({ "v": 1 }),
+            Origin::Adapter,
+        ));
+        cache.observe(&fact(
+            "/sensors/zone-b",
+            "reading@1",
+            json!({ "v": 2 }),
+            Origin::Adapter,
+        ));
+        // Refresh zone-a so zone-b becomes least-recently-observed.
+        cache.observe(&fact(
+            "/sensors/zone-a",
+            "reading@1",
+            json!({ "v": 3 }),
+            Origin::Adapter,
+        ));
+        cache.observe(&fact(
+            "/sensors/zone-c",
+            "reading@1",
+            json!({ "v": 4 }),
+            Origin::Adapter,
+        ));
+
+        assert_eq!(cache.len(), 2);
+        let captured = cache.capture(&any_target(), &[], MAX_SCENE_ENTRIES);
+        let paths: Vec<String> = captured
+            .iter()
+            .map(|e| e.target_path.as_str().to_string())
+            .collect();
+        assert_eq!(paths, vec!["/sensors/zone-a", "/sensors/zone-c"]);
+
+        cache.clear();
+        assert!(cache.is_empty());
+
+        // Oversized payloads are skipped rather than stored.
+        let mut cache = SceneStateCache::new(4);
+        cache.observe(&fact(
+            "/sensors/zone-a",
+            "reading@1",
+            json!({ "blob": "x".repeat(MAX_SCENE_ENTRY_PAYLOAD_BYTES) }),
+            Origin::Adapter,
+        ));
+        assert!(cache.is_empty());
+    }
+}

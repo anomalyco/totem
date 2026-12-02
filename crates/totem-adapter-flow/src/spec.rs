@@ -8,6 +8,8 @@ use totem_core::{
     SchemaName, MAX_REQUEST_DEADLINE_MS,
 };
 
+use crate::script::{validate_script, ExecutionMode, ScriptStep};
+
 /// Management request/response schema names owned by the Flow Engine Adapter.
 pub const FLOW_UPSERT_REQUEST_SCHEMA: &str = "flow.upsert.request@1";
 pub const FLOW_UPSERT_RESPONSE_SCHEMA: &str = "flow.upsert.response@1";
@@ -15,6 +17,8 @@ pub const FLOW_REMOVE_REQUEST_SCHEMA: &str = "flow.remove.request@1";
 pub const FLOW_REMOVE_RESPONSE_SCHEMA: &str = "flow.remove.response@1";
 pub const FLOW_LIST_REQUEST_SCHEMA: &str = "flow.list.request@1";
 pub const FLOW_LIST_RESPONSE_SCHEMA: &str = "flow.list.response@1";
+/// Fact emitted on the adapter's own path whenever a multi-step Script run finishes.
+pub const FLOW_SCRIPT_RUN_SCHEMA: &str = "flow.script.run@1";
 
 /// Minimum allowed debounce window in milliseconds.
 pub const MIN_DEBOUNCE_WINDOW_MS: u64 = 1;
@@ -70,9 +74,17 @@ pub fn flow_list_response_schema_name() -> SchemaName {
     SchemaName::parse(FLOW_LIST_RESPONSE_SCHEMA).expect("static schema valid")
 }
 
+pub fn flow_script_run_schema_name() -> SchemaName {
+    SchemaName::parse(FLOW_SCRIPT_RUN_SCHEMA).expect("static schema valid")
+}
+
 /// Returns all schema descriptors registered by the Flow Engine Adapter.
+///
+/// This covers Flow management (`flow.*`), Scene management (`scene.*`) and the
+/// dry-run simulator (`flow.simulate.*`): every one of them is a versioned schema
+/// registered on the bus, never a private endpoint (RULES.md Rule 7).
 pub fn flow_management_schemas() -> Vec<Schema> {
-    vec![
+    let mut schemas = vec![
         Schema::new(
             flow_upsert_request_schema_name(),
             json!({ "type": "object", "required": ["spec"] }),
@@ -104,7 +116,17 @@ pub fn flow_management_schemas() -> Vec<Schema> {
             json!({ "type": "object", "required": ["flows"] }),
         )
         .with_description("Response containing active declarative FlowSpecs"),
-    ]
+    ];
+    schemas.push(
+        Schema::new(
+            flow_script_run_schema_name(),
+            json!({ "type": "object", "required": ["flow_id", "status"] }),
+        )
+        .with_description("Observability fact describing one finished multi-step Script run"),
+    );
+    schemas.extend(crate::scene::scene_management_schemas());
+    schemas.extend(crate::simulate::simulation_schemas());
+    schemas
 }
 
 fn default_enabled() -> bool {
@@ -121,6 +143,9 @@ pub struct TriggerRoute {
     pub filter: RouteFilter,
     #[serde(default)]
     pub delivery: DeliveryClass,
+    /// How overlapping multi-step Script runs are handled (defaults to `Single`).
+    #[serde(default)]
+    pub execution_mode: ExecutionMode,
 }
 
 impl TriggerRoute {
@@ -128,11 +153,18 @@ impl TriggerRoute {
         Self {
             filter,
             delivery: DeliveryClass::Latest { capacity: 64 },
+            execution_mode: ExecutionMode::Single,
         }
     }
 
     pub fn with_delivery(mut self, delivery: DeliveryClass) -> Self {
         self.delivery = delivery;
+        self
+    }
+
+    /// Declares how this Flow handles a trigger arriving while a Script run is in flight.
+    pub fn with_execution_mode(mut self, execution_mode: ExecutionMode) -> Self {
+        self.execution_mode = execution_mode;
         self
     }
 }
@@ -371,6 +403,11 @@ pub enum TransformSpec {
     },
     /// Chains multiple transforms sequentially.
     Pipeline { steps: Vec<TransformSpec> },
+    /// Runs a bounded multi-step Script (`Delay`, `WaitForEvent`, `Condition`,
+    /// `Parallel`, `Retry`, `EmitRequest`, `EmitFact`) before the Flow's terminal
+    /// `emit_actions` run. Every Script emission preserves the trigger's causality
+    /// and monotonically merges provenance.
+    Script { steps: Vec<ScriptStep> },
 }
 
 /// Output action emitted by a Flow when triggered and transformed.
@@ -466,8 +503,100 @@ impl FlowSpec {
         for pred in &self.filter_predicates {
             validate_predicate(pred, 0)?;
         }
+        self.trigger_route
+            .execution_mode
+            .validate()
+            .map_err(|msg| format!("flow '{}': {msg}", self.id))?;
         validate_transform(&self.transform, 0)?;
+        validate_script_placement(&self.transform, true, &mut 0)?;
         Ok(())
+    }
+}
+
+/// Public wrapper around the recursive predicate validator (used by Script steps).
+pub fn validate_predicate_public(pred: &FilterPredicate) -> Result<(), String> {
+    validate_predicate(pred, 0)
+}
+
+/// Returns `true` when `spec`'s transform pipeline contains a multi-step Script.
+pub fn flow_has_script(spec: &FlowSpec) -> bool {
+    transform_has_script(&spec.transform)
+}
+
+/// Collects every emission target path declared by Script steps anywhere in `spec`'s
+/// transform pipeline, so manager policies cover Script targets exactly like
+/// `emit_actions` targets.
+pub fn collect_script_paths(spec: &FlowSpec, out: &mut Vec<Path>) {
+    collect_transform_script_paths(&spec.transform, out);
+}
+
+/// Collects the target selector of every `WaitForEvent` step in `spec`'s transform
+/// pipeline, so a scoped manager cannot observe events outside its trigger policy.
+pub fn collect_script_wait_targets(spec: &FlowSpec, out: &mut Vec<GrantTarget>) {
+    collect_transform_wait_targets(&spec.transform, out);
+}
+
+fn collect_transform_wait_targets(spec: &TransformSpec, out: &mut Vec<GrantTarget>) {
+    match spec {
+        TransformSpec::Script { steps } => crate::script::collect_wait_targets(steps, out),
+        TransformSpec::Pipeline { steps } => {
+            for step in steps {
+                collect_transform_wait_targets(step, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// At most one Script per transform, and it must be the final step of every pipeline
+/// that contains it: a Script's own steps and the flow's `emit_actions` run after it.
+fn validate_script_placement(
+    spec: &TransformSpec,
+    is_last: bool,
+    seen: &mut usize,
+) -> Result<(), String> {
+    match spec {
+        TransformSpec::Script { .. } => {
+            *seen = seen.saturating_add(1);
+            if *seen > 1 {
+                return Err("a flow transform may declare at most one script".to_string());
+            }
+            if !is_last {
+                return Err(
+                    "a script step must be the final step of every pipeline that contains it"
+                        .to_string(),
+                );
+            }
+            Ok(())
+        }
+        TransformSpec::Pipeline { steps } => {
+            for (idx, step) in steps.iter().enumerate() {
+                let step_is_last = is_last && idx + 1 == steps.len();
+                validate_script_placement(step, step_is_last, seen)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn collect_transform_script_paths(spec: &TransformSpec, out: &mut Vec<Path>) {
+    match spec {
+        TransformSpec::Script { steps } => crate::script::collect_target_paths(steps, out),
+        TransformSpec::Pipeline { steps } => {
+            for step in steps {
+                collect_transform_script_paths(step, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn transform_has_script(spec: &TransformSpec) -> bool {
+    match spec {
+        TransformSpec::Script { .. } => true,
+        TransformSpec::Pipeline { steps } => steps.iter().any(transform_has_script),
+        _ => false,
     }
 }
 
@@ -562,6 +691,7 @@ fn validate_transform(spec: &TransformSpec, depth: usize) -> Result<(), String> 
             }
             Ok(())
         }
+        TransformSpec::Script { steps } => validate_script(steps),
         _ => Ok(()),
     }
 }

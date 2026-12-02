@@ -15,6 +15,7 @@ use crate::spec::{
     DebounceMode, EmitAction, EventKindMatch, FilterPredicate, FlowSpec, MapOp, TimeZoneSpec,
     TransformSpec,
 };
+use crate::script::ScriptStep;
 
 /// Maximum number of distinct keys tracked per flow in coalesce or debounce state.
 pub const MAX_STATE_KEYS: usize = 4_096;
@@ -430,6 +431,15 @@ pub enum TransformOutcome {
     },
     /// Immediately cancels an armed `Hold` timer because its predicate evaluated `false`.
     HoldCancelled { key: String },
+    /// Hands a bounded multi-step Script to the runtime executor (live) or to the
+    /// dry-run simulator, carrying the current payload, monotonically accumulated
+    /// provenance, and any remaining pipeline steps to apply afterwards.
+    Script {
+        steps: Vec<ScriptStep>,
+        payload: Value,
+        provenance: Provenance,
+        remaining_steps: Vec<TransformSpec>,
+    },
 }
 
 /// Pure transform step over `(state, event, payload)` using the current local monotonic `Instant`.
@@ -688,6 +698,12 @@ fn apply_transform_inner(
                 TransformOutcome::HoldCancelled { key: deferred_key }
             }
         }
+        TransformSpec::Script { steps } => TransformOutcome::Script {
+            steps: steps.clone(),
+            payload: input_payload,
+            provenance: base_provenance,
+            remaining_steps: Vec::new(),
+        },
         TransformSpec::Pipeline { steps } => {
             let mut current_payload = input_payload;
             let mut current_provenance = base_provenance;
@@ -761,6 +777,20 @@ fn apply_transform_inner(
                     }
                     TransformOutcome::HoldCancelled { key } => {
                         return TransformOutcome::HoldCancelled { key };
+                    }
+                    TransformOutcome::Script {
+                        steps: script_steps,
+                        payload,
+                        provenance,
+                        mut remaining_steps,
+                    } => {
+                        remaining_steps.extend(steps[idx + 1..].iter().cloned());
+                        return TransformOutcome::Script {
+                            steps: script_steps,
+                            payload,
+                            provenance: current_provenance.merge_parent(&provenance),
+                            remaining_steps,
+                        };
                     }
                 }
             }

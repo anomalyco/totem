@@ -11,22 +11,26 @@
 
 pub mod clock;
 pub mod eval;
+pub mod scene;
+pub mod script;
+pub mod script_exec;
+pub mod simulate;
 pub mod spec;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::sync::{watch, Semaphore};
-use tokio::task::JoinHandle;
+use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::task::{JoinHandle, JoinSet};
 use totem_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, DeliveryClass, EgressRule,
     Event, EventKind, Grant, GrantEffect, GrantTarget, Origin, Path, PathGlob, PrincipalId,
-    PrincipalKind, Provenance, RejectionReason, RouteFilter, SandboxCapability, SchemaName,
-    SchemaPattern, SubscriberClass, Subscription, ThingId,
+    PrincipalKind, PrincipalSession, Provenance, RejectionReason, RouteFilter, SandboxCapability,
+    SchemaName, SchemaPattern, SubscriberClass, Subscription, ThingId,
 };
 
 pub use clock::{FlowClock, SystemFlowClock, VirtualFlowClock};
@@ -36,10 +40,44 @@ pub use eval::{
     render_template, resolve_field, BoundedLru, BuiltOutputs, FlowRuntimeState, TransformOutcome,
     MAX_COALESCE_ENTRY_BYTES, MAX_COALESCE_FIELDS, MAX_STATE_KEYS,
 };
+pub use scene::{
+    build_scene_activation_events, scene_activate_request_schema_name,
+    scene_activate_response_schema_name, scene_capture_request_schema_name,
+    scene_capture_response_schema_name, scene_list_request_schema_name,
+    scene_list_response_schema_name, scene_management_schemas,
+    scene_remove_request_schema_name, scene_remove_response_schema_name, SceneActivateRequest,
+    SceneActivateResponse, SceneActivationPlan, SceneCaptureRequest, SceneCaptureResponse,
+    SceneEntry, SceneListRequest, SceneListResponse, SceneRemoveRequest, SceneRemoveResponse,
+    SceneSpec, SceneStateCache, SceneStore,
+    DEFAULT_SCENE_ACTIVATE_CONCURRENCY, MAX_SCENE_ACTIVATE_CONCURRENCY, MAX_SCENE_ENTRIES,
+    MAX_SCENE_ENTRY_PAYLOAD_BYTES, MAX_SCENE_ID_LEN, MAX_SCENE_NAME_LEN, MAX_SCENE_STATE_KEYS,
+    MAX_SCENES, SCENE_ACTIVATE_REQUEST_SCHEMA, SCENE_ACTIVATE_RESPONSE_SCHEMA,
+    SCENE_CAPTURE_REQUEST_SCHEMA, SCENE_CAPTURE_RESPONSE_SCHEMA, SCENE_LIST_REQUEST_SCHEMA,
+    SCENE_LIST_RESPONSE_SCHEMA, SCENE_REMOVE_REQUEST_SCHEMA, SCENE_REMOVE_RESPONSE_SCHEMA,
+};
+pub use script::{
+    collect_target_paths, validate_script, ExecutionMode, ScriptStep, DEFAULT_PARALLEL_CONCURRENT,
+    DEFAULT_QUEUED_DEPTH, MAX_PARALLEL_CONCURRENT, MAX_QUEUED_DEPTH, MAX_SCRIPT_BACKOFF_MS,
+    MAX_SCRIPT_BRANCHES, MAX_SCRIPT_DELAY_MS, MAX_SCRIPT_DEPTH, MAX_SCRIPT_RETRY_ATTEMPTS,
+    MAX_SCRIPT_RUN_MS, MAX_SCRIPT_STEPS, MAX_SCRIPT_TOTAL_STEPS, MAX_SCRIPT_WAIT_TIMEOUT_MS,
+    MIN_SCRIPT_DELAY_MS, MIN_SCRIPT_WAIT_TIMEOUT_MS,
+};
+pub use script_exec::{
+    execute_script, ScriptHost, ScriptRunOutcome, ScriptTrace, MAX_SCRIPT_ERRORS,
+    MAX_SCRIPT_TRACES,
+};
+pub use simulate::{
+    flow_simulate_request_schema_name, flow_simulate_response_schema_name, simulate,
+    simulate_request, simulation_schemas, ConditionTrace, PredictedAction, SimulationOptions,
+    SimulationReport, SimulationRequest, SuppressedTrigger, FLOW_SIMULATE_REQUEST_SCHEMA,
+    FLOW_SIMULATE_RESPONSE_SCHEMA, MAX_SIMULATED_ACTIONS, MAX_SIMULATION_EVENTS,
+    MAX_SIMULATION_SUPPRESSED, MAX_SIMULATION_TRACES,
+};
 pub use spec::{
-    flow_list_request_schema_name, flow_list_response_schema_name, flow_management_schemas,
-    flow_remove_request_schema_name, flow_remove_response_schema_name,
-    flow_upsert_request_schema_name, flow_upsert_response_schema_name, DebounceMode, EmitAction,
+    collect_script_paths, collect_script_wait_targets, flow_has_script, flow_script_run_schema_name, flow_list_request_schema_name,
+    flow_list_response_schema_name, flow_management_schemas, flow_remove_request_schema_name,
+    flow_remove_response_schema_name, flow_upsert_request_schema_name,
+    flow_upsert_response_schema_name, validate_predicate_public, DebounceMode, EmitAction,
     EventKindMatch, FieldMapping, FilterPredicate, FlowListRequest, FlowListResponse,
     FlowManagerPolicy, FlowRemoveRequest, FlowRemoveResponse, FlowSpec, FlowUpsertRequest,
     FlowUpsertResponse, MapOp, TimeZoneSpec, TransformSpec, TriggerRoute, FLOW_LIST_REQUEST_SCHEMA,
@@ -52,6 +90,18 @@ pub use spec::{
 
 /// Default cap on concurrent in-flight `EmitRequest` tasks spawned by the Flow Engine.
 pub const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 64;
+
+/// Default deadline used for Scene activation requests.
+pub const DEFAULT_SCENE_DEADLINE_MS: u64 = 5_000;
+
+/// Maximum number of distinct schema patterns a Scene capture subscription may watch.
+pub const MAX_SCENE_CAPTURE_PATTERNS: usize = 8;
+
+/// Overall wall-clock budget for one Scene activation (all entries together).
+pub const MAX_SCENE_ACTIVATE_TOTAL_MS: u64 = 30_000;
+
+/// Maximum number of Script runs a single Flow may have in flight or queued.
+pub const MAX_FLOW_SCRIPT_RUNS: usize = MAX_PARALLEL_CONCURRENT + MAX_QUEUED_DEPTH;
 
 /// Atomic observability counters exposed by [`FlowEngineAdapter`].
 #[derive(Debug, Default)]
@@ -66,6 +116,15 @@ pub struct FlowEngineStats {
     unresolved_targets: AtomicU64,
     loop_terminations: AtomicU64,
     emit_errors: AtomicU64,
+    script_runs_started: AtomicU64,
+    script_runs_completed: AtomicU64,
+    script_runs_cancelled: AtomicU64,
+    script_runs_suppressed: AtomicU64,
+    script_steps_executed: AtomicU64,
+    scene_captures: AtomicU64,
+    scene_activations: AtomicU64,
+    scene_entries_unresolved: AtomicU64,
+    simulations_run: AtomicU64,
 }
 
 /// Snapshot of [`FlowEngineStats`] values.
@@ -81,6 +140,15 @@ pub struct FlowEngineStatsSnapshot {
     pub unresolved_targets: u64,
     pub loop_terminations: u64,
     pub emit_errors: u64,
+    pub script_runs_started: u64,
+    pub script_runs_completed: u64,
+    pub script_runs_cancelled: u64,
+    pub script_runs_suppressed: u64,
+    pub script_steps_executed: u64,
+    pub scene_captures: u64,
+    pub scene_activations: u64,
+    pub scene_entries_unresolved: u64,
+    pub simulations_run: u64,
 }
 
 impl FlowEngineStats {
@@ -98,6 +166,15 @@ impl FlowEngineStats {
             unresolved_targets: self.unresolved_targets.load(Ordering::Relaxed),
             loop_terminations: self.loop_terminations.load(Ordering::Relaxed),
             emit_errors: self.emit_errors.load(Ordering::Relaxed),
+            script_runs_started: self.script_runs_started.load(Ordering::Relaxed),
+            script_runs_completed: self.script_runs_completed.load(Ordering::Relaxed),
+            script_runs_cancelled: self.script_runs_cancelled.load(Ordering::Relaxed),
+            script_runs_suppressed: self.script_runs_suppressed.load(Ordering::Relaxed),
+            script_steps_executed: self.script_steps_executed.load(Ordering::Relaxed),
+            scene_captures: self.scene_captures.load(Ordering::Relaxed),
+            scene_activations: self.scene_activations.load(Ordering::Relaxed),
+            scene_entries_unresolved: self.scene_entries_unresolved.load(Ordering::Relaxed),
+            simulations_run: self.simulations_run.load(Ordering::Relaxed),
         }
     }
 }
@@ -116,6 +193,12 @@ pub struct FlowEngineConfig {
     pub max_concurrent_requests: usize,
     /// Injectable monotonic clock driving `Hold` and `Debounce` timers (defaults to [`SystemFlowClock`]).
     pub clock: Arc<dyn FlowClock>,
+    /// Target selector observed to keep the bounded latest-state cache used by Scene capture.
+    pub scene_capture_target: GrantTarget,
+    /// Schema patterns observed for Scene capture (empty means any schema).
+    pub scene_capture_schemas: Vec<SchemaPattern>,
+    /// Maximum concurrent in-flight Scene activation requests.
+    pub scene_activate_concurrency: usize,
 }
 
 impl Default for FlowEngineConfig {
@@ -135,12 +218,32 @@ impl FlowEngineConfig {
             manager_policies: Vec::new(),
             max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
             clock: Arc::new(SystemFlowClock::new()),
+            scene_capture_target: GrantTarget::PathGlob(PathGlob::any()),
+            scene_capture_schemas: Vec::new(),
+            scene_activate_concurrency: DEFAULT_SCENE_ACTIVATE_CONCURRENCY,
         }
     }
 
     /// Injects a custom [`FlowClock`] (e.g. [`VirtualFlowClock`] for millisecond hold timer tests).
     pub fn with_clock(mut self, clock: Arc<dyn FlowClock>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Restricts which targets and schemas feed the Scene capture state cache.
+    pub fn with_scene_capture(
+        mut self,
+        target: GrantTarget,
+        schemas: Vec<SchemaPattern>,
+    ) -> Self {
+        self.scene_capture_target = target;
+        self.scene_capture_schemas = schemas.into_iter().take(MAX_SCENE_CAPTURE_PATTERNS).collect();
+        self
+    }
+
+    /// Sets the cap on concurrent in-flight Scene activation requests.
+    pub fn with_scene_activate_concurrency(mut self, cap: usize) -> Self {
+        self.scene_activate_concurrency = cap.clamp(1, MAX_SCENE_ACTIVATE_CONCURRENCY);
         self
     }
 
@@ -224,6 +327,13 @@ pub struct FlowEngineAdapter {
     config: FlowEngineConfig,
     stats: Arc<FlowEngineStats>,
     request_semaphore: Arc<Semaphore>,
+    scene_semaphore: Arc<Semaphore>,
+    scene_cache: Arc<parking_lot::Mutex<SceneStateCache>>,
+    scene_store: Arc<parking_lot::Mutex<SceneStore>>,
+    /// Scene ids with an activation currently in flight (at most one per Scene).
+    scene_activating: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
+    /// Single permit: one dry-run replay at a time, off the async runtime.
+    simulate_semaphore: Arc<Semaphore>,
     ready_tx: watch::Sender<bool>,
     ready_rx: watch::Receiver<bool>,
 }
@@ -236,12 +346,24 @@ impl FlowEngineAdapter {
         }
         let manifest = Self::build_manifest(&config)?;
         let request_semaphore = Arc::new(Semaphore::new(config.max_concurrent_requests.max(1)));
+        let scene_semaphore = Arc::new(Semaphore::new(
+            config
+                .scene_activate_concurrency
+                .clamp(1, MAX_SCENE_ACTIVATE_CONCURRENCY),
+        ));
         let (ready_tx, ready_rx) = watch::channel(false);
         Ok(Self {
             manifest,
             config,
             stats: Arc::new(FlowEngineStats::default()),
             request_semaphore,
+            scene_semaphore,
+            scene_cache: Arc::new(parking_lot::Mutex::new(SceneStateCache::new(
+                MAX_SCENE_STATE_KEYS,
+            ))),
+            scene_store: Arc::new(parking_lot::Mutex::new(SceneStore::new(MAX_SCENES))),
+            scene_activating: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
+            simulate_semaphore: Arc::new(Semaphore::new(1)),
             ready_tx,
             ready_rx,
         })
@@ -282,74 +404,52 @@ impl FlowEngineAdapter {
                 config.principal.clone(),
                 BusAction::RegisterSchema,
                 GrantTarget::ExactPath(bus_path.clone()),
+                SchemaPattern::Exact(schema.name.clone()),
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            ));
+            // Every management schema is either a request this adapter receives or a
+            // response it emits; both are covered explicitly (no wildcard shortcuts).
+            let action = if schema.name.as_str().ends_with(".request@1") {
+                BusAction::Receive
+            } else {
+                BusAction::Emit
+            };
+            bus_grants.push(Grant::new(
+                config.principal.clone(),
+                action,
+                GrantTarget::PathGlob(own_glob.clone()),
                 SchemaPattern::Exact(schema.name),
                 GrantEffect::Allow,
                 PrincipalId::root(),
             ));
         }
 
-        bus_grants.extend([
-            Grant::new(
-                config.principal.clone(),
-                BusAction::Receive,
-                GrantTarget::PathGlob(own_glob.clone()),
-                SchemaPattern::Exact(flow_upsert_request_schema_name()),
-                GrantEffect::Allow,
-                PrincipalId::root(),
-            ),
-            Grant::new(
-                config.principal.clone(),
-                BusAction::Receive,
-                GrantTarget::PathGlob(own_glob.clone()),
-                SchemaPattern::Exact(flow_remove_request_schema_name()),
-                GrantEffect::Allow,
-                PrincipalId::root(),
-            ),
-            Grant::new(
-                config.principal.clone(),
-                BusAction::Receive,
-                GrantTarget::PathGlob(own_glob.clone()),
-                SchemaPattern::Exact(flow_list_request_schema_name()),
-                GrantEffect::Allow,
-                PrincipalId::root(),
-            ),
-            Grant::new(
-                config.principal.clone(),
-                BusAction::Emit,
-                GrantTarget::PathGlob(own_glob.clone()),
-                SchemaPattern::Exact(flow_upsert_response_schema_name()),
-                GrantEffect::Allow,
-                PrincipalId::root(),
-            ),
-            Grant::new(
-                config.principal.clone(),
-                BusAction::Emit,
-                GrantTarget::PathGlob(own_glob.clone()),
-                SchemaPattern::Exact(flow_remove_response_schema_name()),
-                GrantEffect::Allow,
-                PrincipalId::root(),
-            ),
-            Grant::new(
-                config.principal.clone(),
-                BusAction::Emit,
-                GrantTarget::PathGlob(own_glob.clone()),
-                SchemaPattern::Exact(flow_list_response_schema_name()),
-                GrantEffect::Allow,
-                PrincipalId::root(),
-            ),
-            Grant::new(
-                config.principal.clone(),
-                BusAction::Emit,
-                GrantTarget::PathGlob(own_glob),
-                SchemaPattern::Exact(SchemaName::adapter_health()),
-                GrantEffect::Allow,
-                PrincipalId::root(),
-            ),
-        ]);
+        bus_grants.push(Grant::new(
+            config.principal.clone(),
+            BusAction::Emit,
+            GrantTarget::PathGlob(own_glob),
+            SchemaPattern::Exact(SchemaName::adapter_health()),
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ));
 
         for mut g in config.extra_grants.clone() {
             g.principal = config.principal.clone();
             bus_grants.push(g);
+        }
+
+        // Declare every management schema in the manifest (RULES.md: an adapter ships a
+        // manifest with its schemas, grants and sandbox capabilities): requests are
+        // accepted, responses are emitted.
+        let mut schemas_accepted = Vec::new();
+        let mut schemas_emitted = vec![SchemaName::adapter_health()];
+        for schema in flow_management_schemas() {
+            if schema.name.as_str().ends_with(".request@1") {
+                schemas_accepted.push(schema.name);
+            } else {
+                schemas_emitted.push(schema.name);
+            }
         }
 
         Ok(AdapterManifest {
@@ -360,20 +460,271 @@ impl FlowEngineAdapter {
             subscriber_class: SubscriberClass::Standard,
             owned_prefix: config.owned_prefix.clone(),
             is_policy_adapter: false,
-            schemas_emitted: vec![
-                flow_upsert_response_schema_name(),
-                flow_remove_response_schema_name(),
-                flow_list_response_schema_name(),
-                SchemaName::adapter_health(),
-            ],
-            schemas_accepted: vec![
-                flow_upsert_request_schema_name(),
-                flow_remove_request_schema_name(),
-                flow_list_request_schema_name(),
-            ],
+            schemas_emitted,
+            schemas_accepted,
             bus_grants,
             sandbox: vec![SandboxCapability::Egress(EgressRule::None)],
         })
+    }
+
+    /// Returns `true` for a non-tainted root request (the only principal allowed to
+    /// overwrite another principal's Scene).
+    fn is_untainted_root(&self, req: &Event) -> bool {
+        req.emitter.is_root()
+            && !req.provenance.llm_derived
+            && !req.provenance.tainted_by_external
+    }
+
+    /// Enforces a scoped manager's READ scope over a Scene capture target: it must be
+    /// covered by both the trigger and emit target policies, so a manager can never use
+    /// Scene capture as an oracle for state outside its policy.
+    fn authorize_scene_read(&self, req: &Event, target: &GrantTarget) -> Result<(), String> {
+        if req.emitter.is_root() {
+            return Ok(());
+        }
+        let Some(policy) = self
+            .config
+            .manager_policies
+            .iter()
+            .find(|p| p.principal == req.emitter)
+        else {
+            return Err(format!(
+                "unauthorized: principal '{}' is not permitted to capture scenes",
+                req.emitter
+            ));
+        };
+        if !target_covered_by(target, &policy.allowed_trigger_targets)
+            || !target_covered_by(target, &policy.allowed_emit_targets)
+        {
+            // Never echo the requested path: that would let a scoped manager enumerate
+            // mounted paths by narrowing the target glob.
+            return Err(format!(
+                "unauthorized: principal '{}' is not permitted to capture that scene target",
+                req.emitter
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns whether a single captured path is inside the caller's emit policy.
+    fn path_allowed_for_scene(&self, req: &Event, path: &Path) -> bool {
+        if req.emitter.is_root() {
+            return true;
+        }
+        let Some(policy) = self
+            .config
+            .manager_policies
+            .iter()
+            .find(|p| p.principal == req.emitter)
+        else {
+            return false;
+        };
+        target_covered_by(
+            &GrantTarget::ExactPath(path.clone()),
+            &policy.allowed_emit_targets,
+        )
+    }
+
+    /// Returns whether every entry of `scene` is inside the caller's emit policy, so
+    /// `scene.list` never leaks state payloads outside a scoped manager's policy.
+    fn scene_visible_to(&self, req: &Event, scene: &SceneSpec) -> bool {
+        if req.emitter.is_root() {
+            return true;
+        }
+        scene
+            .entries
+            .iter()
+            .all(|entry| self.path_allowed_for_scene(req, &entry.target_path))
+    }
+
+    /// Handles `scene.capture.request@1` end to end.
+    ///
+    /// Ordering is deliberate: identity validation and authorization happen BEFORE any
+    /// state is read, and no lock is ever re-entered inside a `match` scrutinee.
+    fn handle_scene_capture(
+        &self,
+        ctx: &AdapterContext,
+        req: &Event,
+        parsed: SceneCaptureRequest,
+    ) -> SceneCaptureResponse {
+        // The scene count is read once, in its own statement, so no guard is ever alive
+        // while a rejection response is built. Re-locking a non-reentrant mutex inside a
+        // rejection path would wedge the whole management loop.
+        let scene_count = self.scene_store.lock().len();
+        let fail = |id: String, message: String| SceneCaptureResponse {
+            ok: false,
+            id,
+            entries: 0,
+            scenes: scene_count,
+            truncated: false,
+            error: Some(message),
+        };
+
+        if let Err(msg) = SceneSpec::validate_identity(&parsed.id, &parsed.name) {
+            return fail(parsed.id, msg);
+        }
+
+        let target = parsed
+            .target
+            .clone()
+            .unwrap_or_else(|| self.config.scene_capture_target.clone());
+        let schemas: Vec<SchemaPattern> = parsed
+            .schemas
+            .clone()
+            .unwrap_or_else(|| self.config.scene_capture_schemas.clone())
+            .into_iter()
+            .take(MAX_SCENE_CAPTURE_PATTERNS)
+            .collect();
+
+        if let Err(msg) = self.authorize_scene_read(req, &target) {
+            return fail(parsed.id, msg);
+        }
+
+        // Ownership: never overwrite another principal's Scene, and never evict one by
+        // filling the bounded store. The decision is computed inside the locked scope and
+        // acted on only after the guard has been dropped.
+        let ownership: Result<(), String> = {
+            let store = self.scene_store.lock();
+            match store.get(&parsed.id) {
+                Some(existing) => {
+                    let owned_by_other = existing
+                        .captured_by
+                        .as_ref()
+                        .is_some_and(|owner| owner != &req.emitter);
+                    if owned_by_other && !self.is_untainted_root(req) {
+                        Err(format!(
+                            "unauthorized: principal '{}' cannot overwrite a scene captured by another principal",
+                            req.emitter
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+                None => {
+                    if store.len() >= MAX_SCENES {
+                        Err(format!("scene store is full ({MAX_SCENES} scenes)"))
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
+        };
+        if let Err(msg) = ownership {
+            return fail(parsed.id, msg);
+        }
+
+        // Ephemerality is decided against the LIVE schema registry, not a startup
+        // snapshot: adapters that register ephemeral schemas later must still be
+        // excluded, and a failed lookup fails closed.
+        let known_schemas = ctx
+            .mint_stream_token(
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Any,
+                60,
+            )
+            .ok()
+            .and_then(|token| ctx.open_session(&token).ok())
+            .and_then(|session| session.list_schemas().ok());
+        let Some(known_schemas) = known_schemas else {
+            return fail(
+                parsed.id,
+                "scene capture refused: the schema registry could not be read".to_string(),
+            );
+        };
+        let ephemeral: Vec<String> = known_schemas
+            .iter()
+            .filter(|schema| schema.ephemeral)
+            .map(|schema| schema.name.as_str().to_string())
+            .collect();
+        if !ephemeral.is_empty() {
+            self.scene_cache.lock().set_blocked_schemas(ephemeral);
+        }
+        let allowed: std::collections::HashSet<&str> = known_schemas
+            .iter()
+            .map(|schema| schema.name.as_str())
+            .collect();
+
+        let (mut entries, truncated) = self.scene_cache.lock().capture_with_truncation(
+            &target,
+            &schemas,
+            MAX_SCENE_ENTRIES,
+        );
+        // Fail closed: an entry whose schema is unknown or ephemeral never becomes part
+        // of a Scene, so a Scene can never republish live-only data.
+        entries.retain(|entry| allowed.contains(entry.schema.as_str()));
+        // Drop anything outside the caller's policy instead of failing on the first
+        // uncovered path (which would echo that path back to the caller).
+        entries.retain(|entry| self.path_allowed_for_scene(req, &entry.target_path));
+        for entry in entries.iter_mut() {
+            // The capturing request's provenance travels with every captured entry.
+            entry.provenance = entry.provenance.merge_parent(&req.provenance);
+        }
+
+        let scene = SceneSpec {
+            id: parsed.id.clone(),
+            name: parsed.name.clone(),
+            entries,
+            captured_at: Some(chrono::Utc::now()),
+            captured_by: Some(req.emitter.clone()),
+            capture_provenance: req.provenance,
+        };
+        let entry_count = scene.entries.len();
+
+        let validated = scene.validate();
+        let upserted = match validated {
+            Ok(()) => self.scene_store.lock().upsert(scene),
+            Err(msg) => Err(msg),
+        };
+        match upserted {
+            Ok((_replaced, scenes)) => {
+                self.stats.scene_captures.fetch_add(1, Ordering::Relaxed);
+                SceneCaptureResponse {
+                    ok: true,
+                    id: parsed.id,
+                    entries: entry_count,
+                    scenes,
+                    truncated,
+                    error: None,
+                }
+            }
+            Err(msg) => fail(parsed.id, msg),
+        }
+    }
+
+    /// Authorizes and resolves a `scene.activate.request@1`, returning the Scene to
+    /// activate plus the bounded per-entry deadline.
+    fn prepare_scene_activation(
+        &self,
+        req: &Event,
+        parsed: &SceneActivateRequest,
+    ) -> Result<(SceneSpec, u64), SceneActivateResponse> {
+        let fail = |message: String| SceneActivateResponse {
+            ok: false,
+            id: parsed.id.clone(),
+            requested: 0,
+            confirmed: 0,
+            rejected: 0,
+            unresolved: 0,
+            error: Some(message),
+        };
+        let scene = match self.scene_store.lock().get(&parsed.id).cloned() {
+            Some(scene) => scene,
+            None => return Err(fail(format!("unknown scene '{}'", parsed.id))),
+        };
+        let entry_paths: Vec<Path> = scene
+            .entries
+            .iter()
+            .map(|entry| entry.target_path.clone())
+            .collect();
+        if let Err(msg) = self.authorize_scene_paths(req, &entry_paths) {
+            return Err(fail(msg));
+        }
+        let deadline_ms = parsed
+            .deadline_ms
+            .unwrap_or(DEFAULT_SCENE_DEADLINE_MS)
+            .clamp(MIN_FLOW_REQUEST_DEADLINE_MS, MAX_FLOW_REQUEST_DEADLINE_MS)
+            .min(MAX_SCENE_ACTIVATE_TOTAL_MS);
+        Ok((scene, deadline_ms))
     }
 
     fn authorize_upsert(
@@ -478,13 +829,15 @@ impl FlowEngineAdapter {
         Ok(())
     }
 
-    fn authorize_list(&self, req: &Event) -> Result<(), String> {
+    /// Fail-closed authorization for read-only and side-effect-free management requests
+    /// (`flow.list`, `scene.list`, `flow.simulate`).
+    fn authorize_management(&self, req: &Event, action: &str) -> Result<(), String> {
         let is_tainted = req.provenance.llm_derived || req.provenance.tainted_by_external;
         if req.emitter.is_root() {
             if is_tainted {
-                return Err(
-                    "unauthorized: tainted or llm-derived request cannot list flows".to_string(),
-                );
+                return Err(format!(
+                    "unauthorized: tainted or llm-derived request cannot {action}"
+                ));
             }
             return Ok(());
         }
@@ -496,18 +849,77 @@ impl FlowEngineAdapter {
             .find(|p| p.principal == req.emitter)
         else {
             return Err(format!(
-                "unauthorized: principal '{}' is not permitted to list flows",
+                "unauthorized: principal '{}' is not permitted to {action}",
                 req.emitter
             ));
         };
 
         if is_tainted && !policy.allow_tainted_or_llm {
             return Err(format!(
-                "unauthorized: tainted or llm-derived principal '{}' cannot list flows",
+                "unauthorized: tainted or llm-derived principal '{}' cannot {action}",
                 req.emitter
             ));
         }
 
+        Ok(())
+    }
+
+    fn authorize_list(&self, req: &Event) -> Result<(), String> {
+        self.authorize_management(req, "list flows")
+    }
+
+    /// Enforces that a scoped manager may only capture or activate Scene entries whose
+    /// target paths fall inside its allowed emit targets.
+    fn authorize_scene_paths(&self, req: &Event, paths: &[Path]) -> Result<(), String> {
+        if req.emitter.is_root() {
+            return Ok(());
+        }
+        let Some(policy) = self
+            .config
+            .manager_policies
+            .iter()
+            .find(|p| p.principal == req.emitter)
+        else {
+            return Err(format!(
+                "unauthorized: principal '{}' is not permitted to manage scenes",
+                req.emitter
+            ));
+        };
+        for path in paths {
+            let candidate = GrantTarget::ExactPath(path.clone());
+            if !target_covered_by(&candidate, &policy.allowed_emit_targets) {
+                return Err(format!(
+                    "unauthorized: principal '{}' is not permitted for scene target '{}'",
+                    req.emitter, path
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Enforces a scoped manager's emit-target policy over a whole `FlowSpec`, including
+    /// every Script step target.
+    fn authorize_spec_targets(&self, req: &Event, spec: &FlowSpec) -> Result<(), String> {
+        if req.emitter.is_root() {
+            return Ok(());
+        }
+        let Some(policy) = self
+            .config
+            .manager_policies
+            .iter()
+            .find(|p| p.principal == req.emitter)
+        else {
+            return Err(format!(
+                "unauthorized: principal '{}' is not permitted to manage flows",
+                req.emitter
+            ));
+        };
+        if !policy_covers_flow(policy, spec) {
+            return Err(format!(
+                "unauthorized: principal '{}' is not permitted for flow '{}' trigger or emit targets",
+                req.emitter, spec.id
+            ));
+        }
         Ok(())
     }
 
@@ -574,10 +986,25 @@ fn policy_covers_flow(policy: &FlowManagerPolicy, spec: &FlowSpec) -> bool {
     if !trigger_ok {
         return false;
     }
-    spec.emit_actions.iter().all(|action| {
-        let candidate = GrantTarget::ExactPath(action.target_path().clone());
+    let mut paths: Vec<Path> = spec
+        .emit_actions
+        .iter()
+        .map(|action| action.target_path().clone())
+        .collect();
+    collect_script_paths(spec, &mut paths);
+    if !paths.iter().all(|path| {
+        let candidate = GrantTarget::ExactPath(path.clone());
         target_covered_by(&candidate, &policy.allowed_emit_targets)
-    })
+    }) {
+        return false;
+    }
+    // A Script's WaitForEvent routes are reads: they must stay inside the trigger policy,
+    // otherwise a scoped manager could observe events it may not subscribe to.
+    let mut wait_targets = Vec::new();
+    collect_script_wait_targets(spec, &mut wait_targets);
+    wait_targets
+        .iter()
+        .all(|target| target_covered_by(target, &policy.allowed_trigger_targets))
 }
 
 fn target_covered_by(candidate: &GrantTarget, allowed: &[GrantTarget]) -> bool {
@@ -594,6 +1021,458 @@ fn target_covered_by(candidate: &GrantTarget, allowed: &[GrantTarget]) -> bool {
     })
 }
 
+/// Live [`ScriptHost`] backed by the public `AdapterContext` API only (zero private core hooks).
+struct FlowScriptHost {
+    ctx: AdapterContext,
+    stats: Arc<FlowEngineStats>,
+    clock: Arc<dyn FlowClock>,
+    request_semaphore: Arc<Semaphore>,
+    session: Option<PrincipalSession>,
+    flow_id: String,
+}
+
+impl FlowScriptHost {
+    fn new(
+        ctx: AdapterContext,
+        stats: Arc<FlowEngineStats>,
+        clock: Arc<dyn FlowClock>,
+        request_semaphore: Arc<Semaphore>,
+        flow_id: String,
+    ) -> Self {
+        let session = ctx
+            .mint_stream_token(
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Any,
+                60,
+            )
+            .ok()
+            .and_then(|token| ctx.open_session(&token).ok());
+        Self {
+            ctx,
+            stats,
+            clock,
+            request_semaphore,
+            session,
+            flow_id,
+        }
+    }
+}
+
+#[async_trait]
+impl ScriptHost for FlowScriptHost {
+    fn clock(&self) -> Arc<dyn FlowClock> {
+        Arc::clone(&self.clock)
+    }
+
+    fn resolve_path(&self, path: &Path) -> Option<ThingId> {
+        self.session.as_ref().and_then(|s| s.resolve_path(path))
+    }
+
+    fn emit_fact(&self, event: Event) -> Result<(), String> {
+        match self.ctx.emit(event) {
+            Ok(_) => {
+                self.stats.facts_emitted.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(CoreError::LoopDetected(detail)) => {
+                self.stats.loop_terminations.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    flow_id = %self.flow_id,
+                    detail = %detail,
+                    "script fact emission cleanly terminated by core hop_count"
+                );
+                Err(format!("loop detected: {detail}"))
+            }
+            Err(err) => {
+                self.stats.emit_errors.fetch_add(1, Ordering::Relaxed);
+                Err(err.to_string())
+            }
+        }
+    }
+
+    async fn submit_request(&self, event: Event) -> Result<Event, String> {
+        let Ok(permit) = Arc::clone(&self.request_semaphore).try_acquire_owned() else {
+            self.stats
+                .requests_dropped_backpressure
+                .fetch_add(1, Ordering::Relaxed);
+            return Err("max concurrent in-flight request cap reached".to_string());
+        };
+        let _permit = permit;
+        self.stats.requests_sent.fetch_add(1, Ordering::Relaxed);
+        match self.ctx.request(event).await {
+            Ok(resp) => {
+                match resp.kind {
+                    EventKind::Response { .. } => {
+                        self.stats
+                            .requests_confirmed
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    EventKind::Rejection {
+                        reason: RejectionReason::LoopDetected { .. },
+                        ..
+                    } => {
+                        self.stats
+                            .loop_terminations
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    EventKind::Rejection { .. } => {
+                        self.stats
+                            .requests_rejected
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    EventKind::Fact | EventKind::Request { .. } => {}
+                }
+                Ok(resp)
+            }
+            Err(CoreError::LoopDetected(detail)) => {
+                self.stats.loop_terminations.fetch_add(1, Ordering::Relaxed);
+                Err(format!("loop detected: {detail}"))
+            }
+            Err(err) => {
+                self.stats.emit_errors.fetch_add(1, Ordering::Relaxed);
+                Err(err.to_string())
+            }
+        }
+    }
+
+    async fn wait_for_event(
+        &self,
+        route: &RouteFilter,
+        timeout_ms: u64,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Option<Event> {
+        if *cancel.borrow() {
+            return None;
+        }
+        // Retained replay is disabled: a Script step waits for a NEW event, never for
+        // a stale retained snapshot that would satisfy the wait instantly.
+        let sub = self.ctx.subscribe_observer(
+            route.clone().with_retained(false),
+            DeliveryClass::Latest { capacity: 8 },
+        );
+        let deadline = self
+            .clock
+            .now()
+            .saturating_add(Duration::from_millis(timeout_ms));
+        tokio::select! {
+            changed = cancel.changed() => {
+                if changed.is_err() || *cancel.borrow() {
+                    return None;
+                }
+                None
+            }
+            _ = self.clock.sleep_until(deadline) => None,
+            maybe_delivery = sub.recv() => maybe_delivery.map(|delivery| {
+                let event = delivery.event;
+                if let Some(ack) = delivery.ack {
+                    ack.ack();
+                }
+                event
+            }),
+        }
+    }
+}
+
+/// Sends the run id on drop, so a panicking or aborted run still frees its slot.
+struct RunDoneGuard {
+    tx: mpsc::UnboundedSender<u64>,
+    run_id: u64,
+}
+
+impl Drop for RunDoneGuard {
+    fn drop(&mut self) {
+        let _ = self.tx.send(self.run_id);
+    }
+}
+
+/// Emits the `flow.script.run@1` observability fact for a finished Script run
+/// (RULES.md Rule 4: if a feature does something, it emits an event saying so).
+fn emit_script_run_fact(
+    ctx: &AdapterContext,
+    spec: &FlowSpec,
+    trigger: &Event,
+    outcome: &ScriptRunOutcome,
+) {
+    let owned_prefix = ctx.manifest().owned_prefix.clone();
+    let session = ctx
+        .mint_stream_token(
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Any,
+            60,
+        )
+        .ok()
+        .and_then(|token| ctx.open_session(&token).ok());
+    let Some(thing_id) = session.as_ref().and_then(|s| s.resolve_path(&owned_prefix)) else {
+        tracing::debug!(flow_id = %spec.id, "skipped script run fact: adapter path is not mounted");
+        return;
+    };
+    let status = if outcome.cancelled {
+        "cancelled"
+    } else if outcome.timed_out {
+        "timed_out"
+    } else if outcome.budget_exhausted {
+        "budget_exhausted"
+    } else {
+        "completed"
+    };
+    let mut event = Event::derived_from(
+        trigger,
+        thing_id,
+        owned_prefix,
+        flow_script_run_schema_name(),
+        serde_json::json!({
+            "flow_id": spec.id,
+            "status": status,
+            "steps_executed": outcome.steps_executed,
+            "timed_out": outcome.timed_out,
+            "cancelled": outcome.cancelled,
+            "budget_exhausted": outcome.budget_exhausted,
+            "traces": outcome.traces.iter().take(32).collect::<Vec<_>>(),
+            "errors": outcome.errors.iter().take(16).collect::<Vec<_>>(),
+        }),
+        EventKind::Fact,
+        ctx.principal().clone(),
+        Origin::Adapter,
+    );
+    event.provenance = event.provenance.merge_parent(&outcome.provenance);
+    let _ = ctx.emit(event);
+}
+
+/// One admitted multi-step Script run awaiting execution.
+struct ScriptRunRequest {
+    steps: Vec<ScriptStep>,
+    trigger: Event,
+    payload: Value,
+    provenance: Provenance,
+    remaining_steps: Vec<TransformSpec>,
+}
+
+/// Outcome of applying a Flow's [`ExecutionMode`] to a new trigger.
+enum RunAdmission {
+    Start,
+    Queue,
+    Drop(&'static str),
+}
+
+fn admit_script_run(mode: ExecutionMode, active: usize, queued: usize) -> RunAdmission {
+    match mode {
+        ExecutionMode::Single => {
+            if active == 0 {
+                RunAdmission::Start
+            } else {
+                RunAdmission::Drop("mode_single_busy")
+            }
+        }
+        ExecutionMode::Restart => RunAdmission::Start,
+        ExecutionMode::Queued { max_depth } => {
+            let cap = max_depth.clamp(1, MAX_QUEUED_DEPTH);
+            if active == 0 {
+                RunAdmission::Start
+            } else if queued < cap {
+                RunAdmission::Queue
+            } else {
+                RunAdmission::Drop("mode_queue_full")
+            }
+        }
+        ExecutionMode::Parallel { max_concurrent } => {
+            let cap = max_concurrent.clamp(1, MAX_PARALLEL_CONCURRENT);
+            if active < cap {
+                RunAdmission::Start
+            } else {
+                RunAdmission::Drop("mode_parallel_cap")
+            }
+        }
+    }
+}
+
+/// Spawns one Script run and returns its cancellation sender.
+#[allow(clippy::too_many_arguments)]
+fn spawn_script_run(
+    ctx: AdapterContext,
+    stats: Arc<FlowEngineStats>,
+    request_semaphore: Arc<Semaphore>,
+    clock: Arc<dyn FlowClock>,
+    spec: FlowSpec,
+    install_provenance: Provenance,
+    request: ScriptRunRequest,
+    run_id: u64,
+    done_tx: mpsc::UnboundedSender<u64>,
+    tasks: &mut JoinSet<()>,
+) -> watch::Sender<bool> {
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    stats.script_runs_started.fetch_add(1, Ordering::Relaxed);
+    let task_stats = Arc::clone(&stats);
+    tasks.spawn(async move {
+        let _done_guard = RunDoneGuard {
+            tx: done_tx,
+            run_id,
+        };
+        let host = FlowScriptHost::new(
+            ctx.clone(),
+            Arc::clone(&task_stats),
+            Arc::clone(&clock),
+            Arc::clone(&request_semaphore),
+            spec.id.clone(),
+        );
+        let emitter = ctx.principal().clone();
+        let outcome = execute_script(
+            &host,
+            &request.steps,
+            &request.trigger,
+            request.payload.clone(),
+            request.provenance,
+            &emitter,
+            &[install_provenance],
+            &mut cancel_rx,
+        )
+        .await;
+
+        task_stats
+            .script_steps_executed
+            .fetch_add(outcome.steps_executed as u64, Ordering::Relaxed);
+        for err in &outcome.errors {
+            tracing::debug!(flow_id = %spec.id, error = %err, "script step reported an error");
+        }
+
+        if outcome.cancelled || *cancel_rx.borrow() {
+            task_stats
+                .script_runs_cancelled
+                .fetch_add(1, Ordering::Relaxed);
+        } else {
+            task_stats
+                .script_runs_completed
+                .fetch_add(1, Ordering::Relaxed);
+            let resolved = if request.remaining_steps.is_empty() {
+                Some((outcome.payload.clone(), outcome.provenance))
+            } else {
+                let mut state = FlowRuntimeState::new();
+                let tail = TransformSpec::Pipeline {
+                    steps: request.remaining_steps.clone(),
+                };
+                match apply_transform_at_elapsed(
+                    &tail,
+                    &mut state,
+                    &request.trigger,
+                    outcome.payload.clone(),
+                    outcome.provenance,
+                    clock.now(),
+                ) {
+                    TransformOutcome::Emit {
+                        payload,
+                        provenance,
+                    } => Some((payload, provenance)),
+                    TransformOutcome::Suppressed => None,
+                    other => {
+                        tracing::warn!(
+                            flow_id = %spec.id,
+                            outcome = ?other,
+                            "post-script transform steps did not produce an immediate emission"
+                        );
+                        None
+                    }
+                }
+            };
+            if let Some((payload, transform_prov)) = resolved {
+                dispatch_outputs(
+                    &ctx,
+                    &task_stats,
+                    &request_semaphore,
+                    &spec,
+                    &request.trigger,
+                    &payload,
+                    install_provenance,
+                    transform_prov,
+                );
+            }
+        }
+        emit_script_run_fact(&ctx, &spec, &request.trigger, &outcome);
+    });
+    cancel_tx
+}
+
+/// Applies the Flow's [`ExecutionMode`] to a new Script run: start it, queue it, or drop it.
+#[allow(clippy::too_many_arguments)]
+fn admit_or_queue_script_run(
+    ctx: &AdapterContext,
+    stats: &Arc<FlowEngineStats>,
+    request_semaphore: &Arc<Semaphore>,
+    clock: &Arc<dyn FlowClock>,
+    spec: &FlowSpec,
+    install_provenance: Provenance,
+    mode: ExecutionMode,
+    active_runs: &mut Vec<(u64, watch::Sender<bool>)>,
+    queued_runs: &mut VecDeque<ScriptRunRequest>,
+    next_run_id: &mut u64,
+    outstanding_runs: &mut usize,
+    done_tx: &mpsc::UnboundedSender<u64>,
+    tasks: &mut JoinSet<()>,
+    request: ScriptRunRequest,
+) {
+    // Hard cap on runs this flow may have spawned and not yet joined, including
+    // Restart-superseded runs that are still winding down.
+    if *outstanding_runs >= MAX_FLOW_SCRIPT_RUNS {
+        stats
+            .script_runs_suppressed
+            .fetch_add(1, Ordering::Relaxed);
+        tracing::debug!(
+            flow_id = %spec.id,
+            reason = "mode_run_cap",
+            "dropped script trigger because the flow run cap is reached"
+        );
+        return;
+    }
+    match admit_script_run(mode, active_runs.len(), queued_runs.len()) {
+        RunAdmission::Start => {
+            if matches!(mode, ExecutionMode::Restart) {
+                for (_, cancel) in active_runs.drain(..) {
+                    let _ = cancel.send(true);
+                }
+                queued_runs.clear();
+            }
+            let run_id = *next_run_id;
+            *next_run_id = next_run_id.saturating_add(1);
+            let cancel = spawn_script_run(
+                ctx.clone(),
+                Arc::clone(stats),
+                Arc::clone(request_semaphore),
+                Arc::clone(clock),
+                spec.clone(),
+                install_provenance,
+                request,
+                run_id,
+                done_tx.clone(),
+                tasks,
+            );
+            active_runs.push((run_id, cancel));
+            *outstanding_runs = outstanding_runs.saturating_add(1);
+        }
+        RunAdmission::Queue => {
+            if queued_runs.len() < MAX_QUEUED_DEPTH {
+                queued_runs.push_back(request);
+            } else {
+                stats
+                    .script_runs_suppressed
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    flow_id = %spec.id,
+                    reason = "mode_queue_full",
+                    "dropped script trigger because the run queue is full"
+                );
+            }
+        }
+        RunAdmission::Drop(reason) => {
+            stats
+                .script_runs_suppressed
+                .fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(
+                flow_id = %spec.id,
+                reason = reason,
+                "dropped script trigger because of the flow execution mode"
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_flow_loop(
     ctx: AdapterContext,
@@ -607,6 +1486,16 @@ async fn run_flow_loop(
 ) {
     let mut state = FlowRuntimeState::new();
     let mut deferred: HashMap<String, DeferredEntry> = HashMap::new();
+    let mode = spec.trigger_route.execution_mode;
+    let mut active_runs: Vec<(u64, watch::Sender<bool>)> = Vec::new();
+    let mut queued_runs: VecDeque<ScriptRunRequest> = VecDeque::new();
+    let mut next_run_id: u64 = 1;
+    let mut outstanding_runs: usize = 0;
+    let mut run_tasks: JoinSet<()> = JoinSet::new();
+    let (run_done_tx, mut run_done_rx) = mpsc::unbounded_channel::<u64>();
+    // Keep one sender alive for the lifetime of the loop so `recv()` never resolves
+    // to `None` (which would spin the select loop).
+    let _run_done_keepalive = run_done_tx.clone();
 
     loop {
         if *cancel_rx.borrow() {
@@ -619,6 +1508,50 @@ async fn run_flow_loop(
             changed = cancel_rx.changed() => {
                 if changed.is_err() || *cancel_rx.borrow() {
                     break;
+                }
+            }
+            maybe_done = run_done_rx.recv() => {
+                // Remove exactly the run that reported completion: a Restart-cancelled run
+                // reports done AFTER its replacement was registered, so positional removal
+                // would drop the replacement's cancellation sender and kill it.
+                if let Some(finished_id) = maybe_done {
+                    active_runs.retain(|(run_id, _)| *run_id != finished_id);
+                    outstanding_runs = outstanding_runs.saturating_sub(1);
+                }
+                // Reap finished run tasks so their allocations are released while the
+                // flow is still running, not only at teardown.
+                while let Some(joined) = run_tasks.try_join_next() {
+                    if let Err(err) = joined {
+                        tracing::debug!(
+                            flow_id = %spec.id,
+                            error = %err,
+                            "script run task ended abnormally"
+                        );
+                    }
+                }
+                while active_runs.is_empty() {
+                    let Some(next) = queued_runs.pop_front() else {
+                        break;
+                    };
+                    if outstanding_runs >= MAX_FLOW_SCRIPT_RUNS {
+                        break;
+                    }
+                    let run_id = next_run_id;
+                    next_run_id = next_run_id.saturating_add(1);
+                    let cancel = spawn_script_run(
+                        ctx.clone(),
+                        Arc::clone(&stats),
+                        Arc::clone(&request_semaphore),
+                        Arc::clone(&clock),
+                        spec.clone(),
+                        install_provenance,
+                        next,
+                        run_id,
+                        run_done_tx.clone(),
+                        &mut run_tasks,
+                    );
+                    active_runs.push((run_id, cancel));
+                    outstanding_runs = outstanding_runs.saturating_add(1);
                 }
             }
             _ = async {
@@ -724,6 +1657,36 @@ async fn run_flow_loop(
                                 }
                                 TransformOutcome::HoldCancelled { key: nested_key } => {
                                     deferred.remove(&nested_key);
+                                    None
+                                }
+                                TransformOutcome::Script {
+                                    steps,
+                                    payload,
+                                    provenance,
+                                    remaining_steps,
+                                } => {
+                                    admit_or_queue_script_run(
+                                        &ctx,
+                                        &stats,
+                                        &request_semaphore,
+                                        &clock,
+                                        &spec,
+                                        install_provenance,
+                                        mode,
+                                        &mut active_runs,
+                                        &mut queued_runs,
+                                        &mut next_run_id,
+                                        &mut outstanding_runs,
+                                        &run_done_tx,
+                                        &mut run_tasks,
+                                        ScriptRunRequest {
+                                            steps,
+                                            trigger: entry.trigger.clone(),
+                                            payload,
+                                            provenance,
+                                            remaining_steps,
+                                        },
+                                    );
                                     None
                                 }
                             }
@@ -856,6 +1819,35 @@ async fn run_flow_loop(
                     TransformOutcome::HoldCancelled { key } => {
                         deferred.remove(&key);
                     }
+                    TransformOutcome::Script {
+                        steps,
+                        payload,
+                        provenance,
+                        remaining_steps,
+                    } => {
+                        admit_or_queue_script_run(
+                            &ctx,
+                            &stats,
+                            &request_semaphore,
+                            &clock,
+                            &spec,
+                            install_provenance,
+                            mode,
+                            &mut active_runs,
+                            &mut queued_runs,
+                            &mut next_run_id,
+                            &mut outstanding_runs,
+                            &run_done_tx,
+                            &mut run_tasks,
+                            ScriptRunRequest {
+                                steps,
+                                trigger: incoming,
+                                payload,
+                                provenance,
+                                remaining_steps,
+                            },
+                        );
+                    }
                 }
 
                 if let Some(ack) = delivery.ack {
@@ -863,6 +1855,23 @@ async fn run_flow_loop(
                 }
             }
         }
+    }
+
+    // Flow removal or shutdown cancels every in-flight Script run, drops queued ones, and
+    // waits briefly for the tasks so no run outlives the flow that started it.
+    for (_, cancel) in active_runs.drain(..) {
+        let _ = cancel.send(true);
+    }
+    queued_runs.clear();
+    let drained = async {
+        while run_tasks.join_next().await.is_some() {}
+    };
+    if tokio::time::timeout(Duration::from_secs(5), drained)
+        .await
+        .is_err()
+    {
+        tracing::warn!(flow_id = %spec.id, "script runs did not stop in time; aborting them");
+        run_tasks.abort_all();
     }
 }
 
@@ -1037,11 +2046,22 @@ impl Adapter for FlowEngineAdapter {
                 flow_upsert_response_schema_name(),
                 flow_remove_response_schema_name(),
                 flow_list_response_schema_name(),
+                scene_capture_response_schema_name(),
+                scene_activate_response_schema_name(),
+                scene_list_response_schema_name(),
+                scene_remove_response_schema_name(),
+                flow_simulate_response_schema_name(),
+                flow_script_run_schema_name(),
             ],
             vec![
                 flow_upsert_request_schema_name(),
                 flow_remove_request_schema_name(),
                 flow_list_request_schema_name(),
+                scene_capture_request_schema_name(),
+                scene_activate_request_schema_name(),
+                scene_list_request_schema_name(),
+                scene_remove_request_schema_name(),
+                flow_simulate_request_schema_name(),
             ],
         )?;
 
@@ -1054,6 +2074,71 @@ impl Adapter for FlowEngineAdapter {
             .with_retained(false),
             DeliveryClass::Reliable { capacity: 128 },
         );
+
+        // `ephemeral` schemas are live-only (RULES.md Rule 4): never cache them, or a
+        // later Scene capture would republish them inside a non-ephemeral response.
+        let ephemeral_schemas: Vec<String> = ctx
+            .mint_stream_token(
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Any,
+                60,
+            )
+            .ok()
+            .and_then(|token| ctx.open_session(&token).ok())
+            .and_then(|session| session.list_schemas().ok())
+            .map(|schemas| {
+                schemas
+                    .into_iter()
+                    .filter(|schema| schema.ephemeral)
+                    .map(|schema| schema.name.as_str().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !ephemeral_schemas.is_empty() {
+            self.scene_cache.lock().set_blocked_schemas(ephemeral_schemas);
+        }
+
+        // Scene capture observes the latest Thing states as a passive Observer (M4):
+        // it must never count as a request owner for anyone else's request paths.
+        let scene_patterns: Vec<SchemaPattern> = if self.config.scene_capture_schemas.is_empty() {
+            vec![SchemaPattern::Any]
+        } else {
+            self.config
+                .scene_capture_schemas
+                .iter()
+                .take(MAX_SCENE_CAPTURE_PATTERNS)
+                .cloned()
+                .collect()
+        };
+        for pattern in scene_patterns {
+            let sub = ctx.subscribe_observer(
+                RouteFilter::new(self.config.scene_capture_target.clone(), pattern)
+                    .with_retained(true),
+                DeliveryClass::Latest { capacity: 256 },
+            );
+            let cache = Arc::clone(&self.scene_cache);
+            let mut observer_shutdown = shutdown.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        changed = observer_shutdown.changed() => {
+                            if changed.is_err() || *observer_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        maybe_delivery = sub.recv() => {
+                            let Some(delivery) = maybe_delivery else {
+                                break;
+                            };
+                            cache.lock().observe(&delivery.event);
+                            if let Some(ack) = delivery.ack {
+                                ack.ack();
+                            }
+                        }
+                    }
+                }
+            });
+        }
 
         let mut active: BTreeMap<String, RunningFlow> = BTreeMap::new();
         for spec in &self.config.initial_flows {
@@ -1074,6 +2159,11 @@ impl Adapter for FlowEngineAdapter {
         let upsert_schema = flow_upsert_request_schema_name();
         let remove_schema = flow_remove_request_schema_name();
         let list_schema = flow_list_request_schema_name();
+        let scene_capture_schema = scene_capture_request_schema_name();
+        let scene_activate_schema = scene_activate_request_schema_name();
+        let scene_list_schema = scene_list_request_schema_name();
+        let scene_remove_schema = scene_remove_request_schema_name();
+        let simulate_schema = flow_simulate_request_schema_name();
 
         loop {
             if *shutdown.borrow() {
@@ -1233,6 +2323,336 @@ impl Adapter for FlowEngineAdapter {
                             Origin::Adapter,
                         );
                         let _ = ctx.emit(resp_ev);
+                    } else if req.schema == scene_list_schema {
+                        let response_payload = match self.authorize_management(&req, "list scenes") {
+                            Ok(()) => {
+                                let scenes: Vec<SceneSpec> = self
+                                    .scene_store
+                                    .lock()
+                                    .list()
+                                    .into_iter()
+                                    .filter(|scene| self.scene_visible_to(&req, scene))
+                                    .collect();
+                                SceneListResponse {
+                                    ok: true,
+                                    scenes,
+                                    error: None,
+                                }
+                            }
+                            Err(msg) => SceneListResponse {
+                                ok: false,
+                                scenes: Vec::new(),
+                                error: Some(msg),
+                            },
+                        };
+                        let resp_ev = Event::response_to(
+                            &req,
+                            scene_list_response_schema_name(),
+                            serde_json::to_value(&response_payload).unwrap_or_default(),
+                            ctx.principal().clone(),
+                            Origin::Adapter,
+                        );
+                        let _ = ctx.emit(resp_ev);
+                    } else if req.schema == scene_capture_schema {
+                        let response_payload = match self.authorize_management(&req, "capture scenes")
+                        {
+                            Ok(()) => match serde_json::from_value::<SceneCaptureRequest>(
+                                req.payload.clone(),
+                            ) {
+                                Ok(parsed) => self.handle_scene_capture(&ctx, &req, parsed),
+                                Err(err) => SceneCaptureResponse {
+                                    ok: false,
+                                    id: String::new(),
+                                    entries: 0,
+                                    scenes: self.scene_store.lock().len(),
+                                    truncated: false,
+                                    error: Some(format!(
+                                        "invalid scene.capture.request@1 payload: {err}"
+                                    )),
+                                },
+                            },
+                            Err(msg) => SceneCaptureResponse {
+                                ok: false,
+                                id: String::new(),
+                                entries: 0,
+                                scenes: self.scene_store.lock().len(),
+                                truncated: false,
+                                error: Some(msg),
+                            },
+                        };
+                        let resp_ev = Event::response_to(
+                            &req,
+                            scene_capture_response_schema_name(),
+                            serde_json::to_value(&response_payload).unwrap_or_default(),
+                            ctx.principal().clone(),
+                            Origin::Adapter,
+                        );
+                        let _ = ctx.emit(resp_ev);
+                    } else if req.schema == scene_activate_schema {
+                        let prepared = match serde_json::from_value::<SceneActivateRequest>(
+                            req.payload.clone(),
+                        ) {
+                            Ok(parsed) => match self.authorize_management(&req, "activate scenes") {
+                                Ok(()) => self.prepare_scene_activation(&req, &parsed),
+                                Err(msg) => Err(SceneActivateResponse {
+                                    ok: false,
+                                    id: parsed.id.clone(),
+                                    requested: 0,
+                                    confirmed: 0,
+                                    rejected: 0,
+                                    unresolved: 0,
+                                    error: Some(msg),
+                                }),
+                            },
+                            Err(err) => Err(SceneActivateResponse {
+                                ok: false,
+                                id: String::new(),
+                                requested: 0,
+                                confirmed: 0,
+                                rejected: 0,
+                                unresolved: 0,
+                                error: Some(format!(
+                                    "invalid scene.activate.request@1 payload: {err}"
+                                )),
+                            }),
+                        };
+                        match prepared {
+                            Ok((scene, deadline_ms)) => {
+                                // At most one activation per Scene at a time, and the
+                                // activation itself runs in its own task so the management
+                                // loop stays responsive and shutdown is still observed.
+                                let reserved = self
+                                    .scene_activating
+                                    .lock()
+                                    .insert(scene.id.clone());
+                                if !reserved {
+                                    let resp_ev = Event::response_to(
+                                        &req,
+                                        scene_activate_response_schema_name(),
+                                        serde_json::to_value(SceneActivateResponse {
+                                            ok: false,
+                                            id: scene.id.clone(),
+                                            requested: 0,
+                                            confirmed: 0,
+                                            rejected: 0,
+                                            unresolved: 0,
+                                            error: Some(
+                                                "scene activation already in progress".to_string(),
+                                            ),
+                                        })
+                                        .unwrap_or_default(),
+                                        ctx.principal().clone(),
+                                        Origin::Adapter,
+                                    );
+                                    let _ = ctx.emit(resp_ev);
+                                } else {
+                                    spawn_scene_activation(
+                                        ctx.clone(),
+                                        Arc::clone(&self.scene_semaphore),
+                                        Arc::clone(&self.stats),
+                                        Arc::clone(&self.scene_activating),
+                                        req.clone(),
+                                        scene,
+                                        deadline_ms,
+                                        shutdown.clone(),
+                                    );
+                                }
+                            }
+                            Err(response_payload) => {
+                                let resp_ev = Event::response_to(
+                                    &req,
+                                    scene_activate_response_schema_name(),
+                                    serde_json::to_value(&response_payload).unwrap_or_default(),
+                                    ctx.principal().clone(),
+                                    Origin::Adapter,
+                                );
+                                let _ = ctx.emit(resp_ev);
+                            }
+                        }
+                    } else if req.schema == scene_remove_schema {
+                        let response_payload = match serde_json::from_value::<SceneRemoveRequest>(
+                            req.payload.clone(),
+                        ) {
+                            Ok(parsed) => match self.authorize_management(&req, "remove scenes") {
+                                Ok(()) => {
+                                    // Only the capturing principal, or an untainted root,
+                                    // may delete a Scene.
+                                    let owned = self
+                                        .scene_store
+                                        .lock()
+                                        .get(&parsed.id)
+                                        .and_then(|scene| scene.captured_by.clone());
+                                    let permitted = match &owned {
+                                        None => self.is_untainted_root(&req),
+                                        Some(owner) => {
+                                            owner == &req.emitter || self.is_untainted_root(&req)
+                                        }
+                                    };
+                                    if !permitted {
+                                        SceneRemoveResponse {
+                                            ok: false,
+                                            id: parsed.id.clone(),
+                                            removed: false,
+                                            scenes: self.scene_store.lock().len(),
+                                            error: Some(format!(
+                                                "unauthorized: principal '{}' cannot remove a scene captured by another principal",
+                                                req.emitter
+                                            )),
+                                        }
+                                    } else {
+                                        let removed = self.scene_store.lock().remove(&parsed.id);
+                                        SceneRemoveResponse {
+                                            ok: true,
+                                            id: parsed.id,
+                                            removed,
+                                            scenes: self.scene_store.lock().len(),
+                                            error: None,
+                                        }
+                                    }
+                                }
+                                Err(msg) => SceneRemoveResponse {
+                                    ok: false,
+                                    id: parsed.id,
+                                    removed: false,
+                                    scenes: self.scene_store.lock().len(),
+                                    error: Some(msg),
+                                },
+                            },
+                            Err(err) => SceneRemoveResponse {
+                                ok: false,
+                                id: String::new(),
+                                removed: false,
+                                scenes: self.scene_store.lock().len(),
+                                error: Some(format!(
+                                    "invalid scene.remove.request@1 payload: {err}"
+                                )),
+                            },
+                        };
+                        let resp_ev = Event::response_to(
+                            &req,
+                            scene_remove_response_schema_name(),
+                            serde_json::to_value(&response_payload).unwrap_or_default(),
+                            ctx.principal().clone(),
+                            Origin::Adapter,
+                        );
+                        let _ = ctx.emit(resp_ev);
+                    } else if req.schema == simulate_schema {
+                        // Dry-run replay is PURE: it never emits, requests or subscribes.
+                        // The only event produced is this request's own response, and the
+                        // replay runs on the blocking pool behind a single permit so it can
+                        // never stall the management loop or starve the async runtime.
+                        let events_len = req
+                            .payload
+                            .get("events")
+                            .and_then(Value::as_array)
+                            .map(|events| events.len())
+                            .unwrap_or(0);
+                        let response_payload = if events_len > MAX_SIMULATION_EVENTS {
+                            SimulationReport {
+                                ok: false,
+                                flow_id: String::new(),
+                                actions: Vec::new(),
+                                traces: Vec::new(),
+                                suppressed: Vec::new(),
+                                events_considered: 0,
+                                triggers_matched: 0,
+                                truncated: true,
+                                error: Some(format!(
+                                    "simulation input ({events_len} events) exceeds cap ({MAX_SIMULATION_EVENTS})"
+                                )),
+                            }
+                        } else {
+                            match self.authorize_management(&req, "simulate flows") {
+                                Ok(()) => match serde_json::from_value::<SimulationRequest>(
+                                    req.payload.clone(),
+                                ) {
+                                    Ok(parsed) => {
+                                        match self.authorize_spec_targets(&req, &parsed.spec) {
+                                            Ok(()) => match Arc::clone(&self.simulate_semaphore)
+                                                .try_acquire_owned()
+                                            {
+                                                Ok(permit) => {
+                                                    self.stats
+                                                        .simulations_run
+                                                        .fetch_add(1, Ordering::Relaxed);
+                                                    spawn_simulation(
+                                                        ctx.clone(),
+                                                        req.clone(),
+                                                        parsed,
+                                                        permit,
+                                                    );
+                                                    // The response is emitted by the task,
+                                                    // but this delivery must still be acked
+                                                    // or it is retained in the Reliable queue
+                                                    // for the lifetime of the adapter.
+                                                    if let Some(ack) = delivery.ack {
+                                                        ack.ack();
+                                                    }
+                                                    continue;
+                                                }
+                                                Err(_) => SimulationReport {
+                                                    ok: false,
+                                                    flow_id: parsed.spec.id.clone(),
+                                                    actions: Vec::new(),
+                                                    traces: Vec::new(),
+                                                    suppressed: Vec::new(),
+                                                    events_considered: 0,
+                                                    triggers_matched: 0,
+                                                    truncated: false,
+                                                    error: Some(
+                                                        "a dry-run replay is already running"
+                                                            .to_string(),
+                                                    ),
+                                                },
+                                            },
+                                            Err(msg) => SimulationReport {
+                                                ok: false,
+                                                flow_id: parsed.spec.id.clone(),
+                                                actions: Vec::new(),
+                                                traces: Vec::new(),
+                                                suppressed: Vec::new(),
+                                                events_considered: 0,
+                                                triggers_matched: 0,
+                                                truncated: false,
+                                                error: Some(msg),
+                                            },
+                                        }
+                                    }
+                                    Err(err) => SimulationReport {
+                                        ok: false,
+                                        flow_id: String::new(),
+                                        actions: Vec::new(),
+                                        traces: Vec::new(),
+                                        suppressed: Vec::new(),
+                                        events_considered: 0,
+                                        triggers_matched: 0,
+                                        truncated: false,
+                                        error: Some(format!(
+                                            "invalid flow.simulate.request@1 payload: {err}"
+                                        )),
+                                    },
+                                },
+                                Err(msg) => SimulationReport {
+                                    ok: false,
+                                    flow_id: String::new(),
+                                    actions: Vec::new(),
+                                    traces: Vec::new(),
+                                    suppressed: Vec::new(),
+                                    events_considered: 0,
+                                    triggers_matched: 0,
+                                    truncated: false,
+                                    error: Some(msg),
+                                },
+                            }
+                        };
+                        let resp_ev = Event::response_to(
+                            &req,
+                            flow_simulate_response_schema_name(),
+                            serde_json::to_value(&response_payload).unwrap_or_default(),
+                            ctx.principal().clone(),
+                            Origin::Adapter,
+                        );
+                        let _ = ctx.emit(resp_ev);
                     }
 
                     if let Some(ack) = delivery.ack {
@@ -1249,4 +2669,204 @@ impl Adapter for FlowEngineAdapter {
 
         Ok(())
     }
+}
+
+/// Runs one Scene activation off the management loop and emits its response.
+#[allow(clippy::too_many_arguments)]
+fn spawn_scene_activation(
+    ctx: AdapterContext,
+    semaphore: Arc<Semaphore>,
+    stats: Arc<FlowEngineStats>,
+    activating: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
+    req: Event,
+    scene: SceneSpec,
+    deadline_ms: u64,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        // RAII: the reservation is released even if this task panics or is aborted.
+        struct ActivationGuard {
+            set: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
+            id: String,
+        }
+        impl Drop for ActivationGuard {
+            fn drop(&mut self) {
+                self.set.lock().remove(&self.id);
+            }
+        }
+        let scene_id = scene.id.clone();
+        let _reservation = ActivationGuard {
+            set: Arc::clone(&activating),
+            id: scene_id.clone(),
+        };
+        let session = ctx
+            .mint_stream_token(
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Any,
+                60,
+            )
+            .ok()
+            .and_then(|token| ctx.open_session(&token).ok());
+        let resolve = |path: &Path| -> Option<ThingId> {
+            session.as_ref().and_then(|s| s.resolve_path(path))
+        };
+        let plan = build_scene_activation_events(
+            &scene,
+            &req,
+            ctx.principal(),
+            &resolve,
+            &[req.provenance],
+            deadline_ms,
+        );
+        stats.scene_activations.fetch_add(1, Ordering::Relaxed);
+        stats
+            .scene_entries_unresolved
+            .fetch_add(plan.unresolved as u64, Ordering::Relaxed);
+        let requested = plan.events.len();
+        let (confirmed, rejected) = dispatch_scene_activation(
+            &ctx,
+            semaphore,
+            Arc::clone(&stats),
+            plan.events,
+            Duration::from_millis(MAX_SCENE_ACTIVATE_TOTAL_MS),
+            &mut shutdown,
+        )
+        .await;
+        let resp_ev = Event::response_to(
+            &req,
+            scene_activate_response_schema_name(),
+            serde_json::to_value(SceneActivateResponse {
+                ok: true,
+                id: scene_id,
+                requested,
+                confirmed,
+                rejected,
+                unresolved: plan.unresolved,
+                error: None,
+            })
+            .unwrap_or_default(),
+            ctx.principal().clone(),
+            Origin::Adapter,
+        );
+        let _ = ctx.emit(resp_ev);
+    });
+}
+
+/// Runs one dry-run replay on the blocking pool and emits its response.
+fn spawn_simulation(
+    ctx: AdapterContext,
+    req: Event,
+    parsed: SimulationRequest,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    tokio::spawn(async move {
+        let _permit = permit;
+        let report = match tokio::task::spawn_blocking(move || simulate_request(&parsed)).await {
+            Ok(report) => report,
+            Err(err) => SimulationReport {
+                ok: false,
+                flow_id: String::new(),
+                actions: Vec::new(),
+                traces: Vec::new(),
+                suppressed: Vec::new(),
+                events_considered: 0,
+                triggers_matched: 0,
+                truncated: false,
+                error: Some(format!("dry-run replay task failed: {err}")),
+            },
+        };
+        let resp_ev = Event::response_to(
+            &req,
+            flow_simulate_response_schema_name(),
+            serde_json::to_value(&report).unwrap_or_default(),
+            ctx.principal().clone(),
+            Origin::Adapter,
+        );
+        let _ = ctx.emit(resp_ev);
+    });
+}
+
+/// Submits every Scene activation Request with bounded concurrency, returning
+/// `(confirmed, rejected)`.
+async fn dispatch_scene_activation(
+    ctx: &AdapterContext,
+    semaphore: Arc<Semaphore>,
+    stats: Arc<FlowEngineStats>,
+    events: Vec<Event>,
+    total_deadline: Duration,
+    shutdown: &mut watch::Receiver<bool>,
+) -> (usize, usize) {
+    let mut set = JoinSet::new();
+    for event in events {
+        let ctx = ctx.clone();
+        let semaphore = Arc::clone(&semaphore);
+        let stats = Arc::clone(&stats);
+        set.spawn(async move {
+            let Ok(permit) = semaphore.acquire_owned().await else {
+                return false;
+            };
+            let _permit = permit;
+            stats.requests_sent.fetch_add(1, Ordering::Relaxed);
+            match ctx.request(event).await {
+                Ok(resp) => match resp.kind {
+                    EventKind::Response { .. } => {
+                        stats.requests_confirmed.fetch_add(1, Ordering::Relaxed);
+                        true
+                    }
+                    EventKind::Rejection {
+                        reason: RejectionReason::LoopDetected { .. },
+                        ..
+                    } => {
+                        stats.loop_terminations.fetch_add(1, Ordering::Relaxed);
+                        false
+                    }
+                    EventKind::Rejection { .. } => {
+                        stats.requests_rejected.fetch_add(1, Ordering::Relaxed);
+                        false
+                    }
+                    EventKind::Fact | EventKind::Request { .. } => false,
+                },
+                Err(CoreError::LoopDetected(_)) => {
+                    stats.loop_terminations.fetch_add(1, Ordering::Relaxed);
+                    false
+                }
+                Err(err) => {
+                    stats.emit_errors.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(error = %err, "scene activation request failed");
+                    false
+                }
+            }
+        });
+    }
+
+    let mut confirmed = 0usize;
+    let mut rejected = 0usize;
+    // The whole activation is bounded by one overall deadline and by adapter shutdown,
+    // so a Scene whose targets never answer can never stall the adapter.
+    let drain = async {
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok(true) => confirmed = confirmed.saturating_add(1),
+                Ok(false) => rejected = rejected.saturating_add(1),
+                Err(err) => {
+                    rejected = rejected.saturating_add(1);
+                    tracing::warn!(error = %err, "scene activation task failed");
+                }
+            }
+        }
+    };
+    tokio::select! {
+        _ = drain => {}
+        _ = tokio::time::sleep(total_deadline) => {
+            tracing::warn!("scene activation exceeded its overall deadline; aborting remaining requests");
+            set.abort_all();
+        }
+        changed = shutdown.changed() => {
+            if changed.is_err() || *shutdown.borrow() {
+                tracing::warn!("scene activation aborted because the adapter is shutting down");
+                set.abort_all();
+            }
+        }
+    }
+    (confirmed, rejected)
 }
