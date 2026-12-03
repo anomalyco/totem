@@ -22,8 +22,8 @@ const DEFAULT_URL: &str = "http://127.0.0.1:8787";
 const MISSING_TOKEN: &str = "totem-mcp needs an access token for the assistant. Create one on \
 the hub's machine with\n  totemd access mint --id /principals/assistant --role agent --name \
 Assistant\nthen set TOTEM_AGENT_TOKEN to it (or pass --token). The hub's own access token is \
-never used here: an assistant acts as itself, so changes such as unlocking a door wait for your \
-approval.";
+never used here: an assistant acts as itself, with only the access you gave it, and changes \
+you asked to approve wait for you.";
 
 /// Lets an AI assistant see and control your Totem home over the Model Context Protocol (stdio).
 #[derive(Debug, Parser)]

@@ -70,11 +70,11 @@ const INSTRUCTIONS: &str = "You are connected to a Totem home hub as an assistan
 see the home's devices and rooms (list_devices, list_rooms), change devices (control_device), \
 list routines, list and activate scenes, check the hub (hub_status) and see what is waiting \
 for a person's approval (list_approvals). Everything you do is marked as coming from an \
-assistant and is checked against the access this assistant was given. Some changes, such as \
-unlocking a door, opening the garage or disarming the alarm, need a person's approval: the \
-result then says \"pending_approval\" and the change waits until a person allows it in the \
-Totem app. You cannot approve anything yourself, and you should not repeat a change that is \
-waiting.";
+assistant and is checked against the access this assistant was given. Some changes need a \
+person's approval: the result then says \"pending_approval\" and the change waits until a person \
+allows it in the Totem app. Some devices, often locks, doors and the alarm, may be off limits: \
+the result then says the change was refused. You cannot approve anything yourself, and you \
+should not repeat a change that is waiting or was refused.";
 
 struct AskWatcherState {
     active: bool,
@@ -440,7 +440,7 @@ impl McpServer {
             }),
             json!({
                 "name": "control_device",
-                "description": "Change a device: turn it on or off, set brightness, temperature, position, volume or speed, lock or unlock it, open or close it, or arm or disarm an alarm. Some changes (such as unlocking a door, opening the garage or disarming the alarm) need a person's approval: the result then has status \"pending_approval\" and the change waits until a person allows it. Do not repeat a change that is waiting. Waits up to a minute for the device.",
+                "description": "Change a device: turn it on or off, set brightness, temperature, position, volume or speed, lock or unlock it, open or close it, or arm or disarm an alarm. Some changes need a person's approval: the result then has status \"pending_approval\" and the change waits until a person allows it. Some devices, often locks, doors and the alarm, may be off limits to this assistant: the result then has status \"denied\". Do not repeat a change that is waiting or was refused. Waits up to a minute for the device.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
