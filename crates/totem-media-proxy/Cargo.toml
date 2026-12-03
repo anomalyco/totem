@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Out-of-band camera and media stream proxy for Totem, enforcing Invariant #10 with capability tokens, live Grant checks and instant mid-stream revocation."
+description = "Carries camera video for a Totem hub with short-lived access links."
 
 [dependencies]
 async-trait.workspace = true

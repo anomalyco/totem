@@ -1,32 +1,73 @@
 # Totem
 
-Research for a home automation and "connect anything" platform written in Rust. Everything is a plugin.
+Totem is a home hub you run on your own computer. It connects the lights, locks, sensors and
+other devices in your home, and you control them from an app on your Mac or in a web browser.
 
-Totem is an early design study, not working software yet. The idea:
+![The Totem app showing the demo home](docs/images/home-light.png)
 
-- A small Rust core that is just an event stream, a graph of things, and a plugin supervisor.
-- Every provider, protocol, adapter, storage backend, auth method, automation engine and API surface is a plugin. Built-ins are plugins that ship in the box.
-- One general model covers a light bulb, a Zigbee stick, a car, a phone, a calendar, a bank feed, a 3D printer, a weather service, an LLM, a robot and a person.
-- It is agent-first: MCP, a CLI and Code Mode scripting are generated from the same schema as the core API, so clients and dashboards are built on top.
-- A bridge plugin brings in what Home Assistant already supports.
+*The app showing the demo home, a set of sample devices you can explore without any hardware.*
 
-Start with [PRINCIPLES.md](PRINCIPLES.md), then [RULES.md](RULES.md) for how anything gets added. Agents: read [AGENTS.md](AGENTS.md).
+## What works today
 
-## Research
+- **The hub** (`totemd`) starts with no setup: it writes its own configuration, creates an
+  access token and a vault key, and serves the app on `http://127.0.0.1:8787`. It listens on
+  your computer only until you choose otherwise.
+- **The app** runs in a web browser (served by the hub) and as a macOS app. It shows your
+  rooms and devices, activity, routines and scenes, and the hub's integrations.
+- **Integrations.** The hub has 52 built-in integrations, listed in
+  [docs/integrations.md](docs/integrations.md). Two have been run against real equipment in a
+  home: **Home Assistant** and **Lutron Caseta**. Every other integration, including Philips
+  Hue, Insteon, Z-Wave, Zigbee, Matter and Genie Aladdin Connect, has only been tested against
+  simulated devices built from each maker's published protocol. Expect rough edges with real
+  hardware, and please report them.
+- **You add devices in a configuration file** today. Adding integrations from the app is
+  being built and is not in this version.
+- **Also in the hub:** encrypted backups, an Apple Home bridge, routines and scenes, and
+  access tokens for family members that need your approval before they unlock a door, move a
+  garage door or change the alarm.
 
-| Document | What it is |
-| --- | --- |
-| [research/BRIEF.md](research/BRIEF.md) | The prompt every researcher was given |
-| [research/opus/architecture.md](research/opus/architecture.md) | Architecture proposal from Claude Opus 5.5, with 10 diagrams in [research/opus/diagrams](research/opus/diagrams) |
-| [research/neon/architecture.md](research/neon/architecture.md) | Architecture proposal from Gemini 4 Neon, with 7 diagrams in [research/neon/diagrams](research/neon/diagrams) |
-| [research/swarm/architecture.md](research/swarm/architecture.md) | Hardened Adapters & Flows architecture synthesis (DeepSeek + Fable 5.2 + Gemini 4 Neon swarm), with 10 diagrams in [research/swarm/diagrams](research/swarm/diagrams) |
-| [research/swarm/security-model.md](research/swarm/security-model.md) | Red-team-hardened security model & 6-gate review-free trust pipeline, with 5 diagrams in [research/swarm/diagrams](research/swarm/diagrams) |
-| [research/swarm/mind-meld.md](research/swarm/mind-meld.md) | Cross-proposal convergence, Principles 1–12 scorecard, and Top 5 Mind-Meld Decisions across Opus, Neon, and Swarm, with 2 diagrams in [research/swarm/diagrams](research/swarm/diagrams) |
+## Install and first run
 
-The proposals were written independently from the same brief, so they disagree in places. Their working names have been changed to Totem.
+You need [Rust](https://rustup.rs) and `git`. On macOS or Linux:
 
-Topic research lives in [research/topics/](research/topics/).
+```sh
+git clone https://github.com/anomalyco/totem.git && cd totem
+cargo install --locked --path crates/totem-daemon
+rustup target add wasm32-unknown-unknown
+cargo install --locked wasm-bindgen-cli --version 0.2.130
+apps/totem-ui/web/build.sh "${CARGO_HOME:-$HOME/.cargo}/share/totem/ui"
+totemd
+```
 
-## Status
+The first build takes a while. When the hub says `Totem 0.1.0 is running`, open a second
+terminal and run:
 
-Research only. Nothing here is a commitment to a design.
+```sh
+totemd token
+```
+
+Open the sign-in link it prints. The app opens in your browser, already signed in. Your home is
+empty until you add devices.
+
+Prefer a container or a service that starts at boot? See
+[Install with Docker](docs/install-docker.md) and [Install as a service](docs/install-systemd.md).
+
+## Where to go next
+
+- [First run and signing in](docs/first-run.md)
+- [Add your first devices](docs/adding-devices.md)
+- [The user guide](docs/README.md): every topic, from backups to troubleshooting
+- [Security in plain words](docs/security.md)
+
+## Design and research
+
+How Totem is built, and why: [PRINCIPLES.md](PRINCIPLES.md) for the founding principles,
+[RULES.md](RULES.md) for how features are added, and [research/](research/) for the
+architecture studies and topic notes behind it. Contributors start with
+[docs/contributing/](docs/contributing/) and [AGENTS.md](AGENTS.md).
+
+## License
+
+Totem is available under either the [MIT license](LICENSE-MIT) or the
+[Apache License 2.0](LICENSE-APACHE), at your option. Report security problems as described in
+[SECURITY.md](SECURITY.md).

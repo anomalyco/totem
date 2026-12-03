@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room ONVIF/RTSP camera adapter for Totem: retained camera.info@1, short-lived stream offers redeemed out of band at totem-media-proxy, motion/detection/doorbell events and PTZ control."
+description = "Totem integration for ONVIF cameras: live view, motion alerts and pan and tilt."
 
 [dependencies]
 async-trait.workspace = true

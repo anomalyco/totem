@@ -1,4 +1,4 @@
-# 0001 — Shared immutable events and per-key retained ordering in the core
+# 0001, Shared immutable events and per-key retained ordering in the core
 
 Status: proposed (needs both founders' sign-off before merge)
 
@@ -6,8 +6,8 @@ Status: proposed (needs both founders' sign-off before merge)
 
 The core fanned an event out by deep-cloning it for every subscriber. A 64-subscriber
 deployment therefore paid roughly 1,000 heap allocations per emitted event, and the
-`retained` write guard was held across the whole fan-out — grant evaluation, route
-matching and every queue push — so a single emit serialized the entire bus.
+`retained` write guard was held across the whole fan-out, grant evaluation, route
+matching and every queue push, so a single emit serialized the entire bus.
 
 Measured on `crates/totem-core/tests/perf_report.rs` before this change (debug build):
 

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Household multi-user access plus an end-to-end encrypted remote relay for Totem (metadata remains visible to the relay)."
+description = "Household access and an opt-in end-to-end encrypted relay for reaching a Totem hub from outside."
 
 [dependencies]
 async-trait.workspace = true

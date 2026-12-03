@@ -1,0 +1,234 @@
+# Configuration reference
+
+The hub reads one file, `totem.toml`, when it starts. This page covers the hub's own sections.
+Device integrations are in the [integrations reference](integrations.md).
+
+- `totemd check` validates the file and lists what will start. Run it after every edit.
+- The hub never writes to this file. Restart the hub to apply a change.
+- A setting the hub does not know is an error, and `check` lists the settings that are allowed.
+- Passwords and keys never go in the file. Write `"${VARIABLE}"` to read one from the
+  environment, or `"secret://<name>"` for one saved in the vault. A section with
+  `enabled = false` never needs its variables.
+- Every example here is loaded by the hub's own configuration loader in an automated test.
+
+For where the file lives, see [First run and signing in](first-run.md#where-the-hub-looks-for-its-configuration).
+
+## Hub
+
+`[daemon]`. Where the hub listens and keeps its data.
+
+```toml
+[daemon]
+bus_id = "home"
+bind_addr = "0.0.0.0:8787"
+data_dir = "/var/lib/totem"
+state_db = "/var/lib/totem/state.db"
+log_level = "info"
+log_format = "json"
+ui_dir = "/opt/totem/ui"
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `bus_id` | `"totem"` | The hub's name. Linked hubs use it to tell each other apart. |
+| `bind_addr` | `"127.0.0.1:8787"` | Where the app connects. `127.0.0.1` is this computer only; `0.0.0.0` is every network this computer is on. |
+| `data_dir` | `"totem-data"` | The data folder. Use a full folder name, such as `/var/lib/totem`; backups require one. |
+| `state_db` | `"totem-data/state.db"` | The file with your devices, rooms, routines and access. Keep it inside `data_dir`. |
+| `root_token_file` | `<data_dir>/access-token` | Where the access token is kept. Created on first start. |
+| `root_token` | none | Use an access token from the environment instead, as `"${VARIABLE}"`. |
+| `log_level` | `"info"` | `"error"`, `"warn"`, `"info"`, `"debug"` or `"trace"`. |
+| `log_format` | `"human"` | `"human"` or `"json"` (one JSON object per line). |
+| `ui_dir` | found next to `totemd` | The web app's folder. |
+| `safety_profile` | `"standard"` | `"side_by_side_readonly"` lets only integrations that read start, and keeps Home Assistant read only. |
+
+## Vault
+
+`[vault]`. An encrypted file for the passwords and keys your integrations use. Save values with
+`totemd vault seal-secret` and list them with `totemd vault list`; values are never shown.
+
+By default the vault is locked with a key file, `<data_dir>/vault.key`, created on first start.
+You can use a passphrase from the environment instead. Choose before the first start: a vault
+locked with the key file cannot be opened with a passphrase later.
+
+```toml
+[vault]
+enabled = true
+path = "/var/lib/totem/vault.bin"
+passphrase = "${TOTEM_VAULT_PASSPHRASE}"
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `enabled` | off | Turn the vault on. The starter configuration turns it on. |
+| `path` | `"totem-data/vault.db"` | The vault file. |
+| `passphrase` | none | `"${VARIABLE}"`. Without it, the hub uses `vault.key`. |
+
+## Activity history
+
+`[recorder]`. Keeps the history shown under Activity.
+
+```toml
+[recorder]
+enabled = true
+max_age_days = 90
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `db_path` | `<data_dir>/recorder.db` | The history file. |
+| `max_age_days` | `30` | Forget entries older than this. |
+| `max_events` | `1000000` | Keep at most this many entries. |
+| `purge_interval_secs` | `3600` | How often old entries are removed. |
+
+## Clock
+
+`[clock]`. Ticks that drive routines and integrations that read devices on a timer. Keep the
+`minute` schedule from the starter configuration.
+
+```toml
+[clock]
+enabled = true
+
+[[clock.schedules]]
+name = "minute"
+interval_ms = 60000
+```
+
+## Routines and scenes
+
+`[flows]`. Runs routines and scenes. See [Routines and scenes](routines-and-scenes.md).
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `enabled` | off | The starter configuration turns it on. |
+| `definitions` | none | Routines written in this file. |
+| `max_concurrent_requests` | `64` | How many actions may be in progress at once. |
+
+## Device discovery
+
+`[discovery]`. Looks for supported devices on your network with mDNS and SSDP. It only listens and
+reports what it finds; it does not add anything.
+
+```toml
+[discovery]
+enabled = true
+mdns = true
+ssdp = true
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `mdns` | `true` | Look for devices that announce themselves with mDNS (Bonjour). |
+| `ssdp` | `true` | Look for devices that announce themselves with SSDP (UPnP). The starter turns it off. |
+| `max_active_candidates` | `64` | How many found devices to keep track of. |
+
+## Guided setup
+
+`[setup]`. Step-by-step pairing for some integrations, driven through the API. Off by default.
+The app does not use it in this version.
+
+```toml
+[setup]
+enabled = true
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `allowed_cidrs` | home network ranges | Which addresses pairing may contact. |
+| `max_active_flows` | `32` | How many pairings may run at once. |
+
+## Home layout files
+
+`[config]`. Keeps your home's name, rooms and routines as plain files in `<data_dir>/config`
+(`home.toml`, `rooms.toml` and one file per routine), which tools and assistants can edit through
+the API.
+
+```toml
+[config]
+enabled = true
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `root` | `<data_dir>/config` | The folder. Must be a full folder name and not the data folder itself. |
+
+## Backups
+
+`[backup]`. Lets apps and routines make and check encrypted backups through the API. You do not
+need it for `totemd backup`, which works on its own; see [Backup and restore](backup-and-restore.md).
+It needs a full folder name for `data_dir`, and the vault file at `<data_dir>/vault.bin`.
+
+```toml
+[daemon]
+data_dir = "/var/lib/totem"
+state_db = "/var/lib/totem/state.db"
+
+[vault]
+path = "/var/lib/totem/vault.bin"
+
+[backup]
+enabled = true
+passphrase = "${TOTEM_BACKUP_PASSPHRASE}"
+retention_keep = 7
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `passphrase` | none | `"${VARIABLE}"`, at least 12 characters. Required. |
+| `archive_dir` | `<data_dir>/backups` | Where backups go. |
+| `retention_keep` | `5` | How many of the newest backups to keep. |
+| `include_recorder` | `false` | Also back up activity history. |
+| `restore_roots` | none | Folders a restore through the API may write to. Empty means restore through the API is refused. |
+
+## Diagnostics
+
+`[diagnostics]`. Watches for devices that stop reporting and can produce a support bundle with
+all secrets removed. It only observes.
+
+```toml
+[diagnostics]
+enabled = true
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `stale_after_ms` | `300000` | A device quiet this long (5 minutes) is marked stale. |
+| `offline_after_ms` | `1800000` | A device quiet this long (30 minutes) is marked offline. |
+
+## Linked hubs
+
+`[federation]`. Links two Totem hubs, for example one in your house and one in a cabin, so one
+shows the other's devices. One hub listens (`[federation.hub]`), the other connects to it
+(`[federation.edge]`). Both are off by default.
+
+On the main hub:
+
+```toml
+[federation.hub]
+enabled = true
+bind_addr = "0.0.0.0:8790"
+
+[[federation.hub.peers]]
+principal = "/principals/cabin"
+mount_prefix = "/cabin"
+remote_prefix = "/home"
+```
+
+On the other hub, with an access token from the main hub (`totemd access mint`) in
+`TOTEM_LINK_TOKEN`:
+
+```toml
+[federation.edge]
+enabled = true
+hub_url = "wss://192.168.1.40:8790/federation"
+bearer_token = "${TOTEM_LINK_TOKEN}"
+local_prefix = "/home"
+remote_prefix = "/main"
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `hub.bind_addr` | `"127.0.0.1:8790"` | Where the main hub listens for linked hubs. |
+| `hub.peers` | none | Each linked hub: its access ID and where its devices appear. |
+| `edge.hub_url` | none | The main hub's address. Use `wss://` across networks. |
+| `edge.bearer_token` | none | The access token, as `"${VARIABLE}"`. |

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room local UPS adapter for Totem over the Network UPS Tools (NUT) upsd line protocol on TCP port 3493: a pure-functional wire codec and reducer (ups.status@1, battery@1, power@1) plus a thin async totem-core Adapter shell with LAN-only egress and no credential."
+description = "Totem integration that reads battery backups through Network UPS Tools."
 
 [features]
 default = ["host"]

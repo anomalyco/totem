@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room Meross LAN adapter: a pure-functional signed-JSON codec (switch@1, outlet@1, brightness@1, color@1, color_temp@1, power@1, cover@1) for local plugs, strips, bulbs and MSG100/MSG200 garage door openers, plus a thin local-HTTP totem-core shell."
+description = "Totem integration for Meross plugs, bulbs and garage door openers on your home network."
 
 [features]
 default = ["host"]

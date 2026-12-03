@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room local robot vacuum adapter for robots running Valetudo (Roborock, Dreame, Viomi): a pure-functional Valetudo REST v2 and MQTT state/command codec mapping one robot to vacuum@1 and battery@1, plus a thin HTTP/MQTT shell with strictly local egress."
+description = "Totem integration for robot vacuums running Valetudo."
 
 [features]
 default = ["host"]

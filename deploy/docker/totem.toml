@@ -1,0 +1,41 @@
+# Totem hub configuration for the container image.
+#
+# It needs no environment variables. On first start the hub creates its access token
+# (/var/lib/totem/access-token) and vault key (/var/lib/totem/vault.key) in the data volume.
+# Run `docker exec totem totemd token` for a sign-in link. The web app is served from
+# /usr/share/totem/ui inside the image.
+#
+# To change a setting, copy this file out of the image, edit it, and mount it over
+# /etc/totem/totem.toml. Every setting is described in docs/configuration.md.
+
+[daemon]
+bus_id = "home"
+# All interfaces inside the container. Who can reach it from outside is decided by how
+# you publish the port: -p 127.0.0.1:8787:8787 is this computer only.
+bind_addr = "0.0.0.0:8787"
+data_dir = "/var/lib/totem"
+state_db = "/var/lib/totem/state.db"
+log_level = "info"
+
+[vault]
+enabled = true
+path = "/var/lib/totem/vault.bin"
+
+[recorder]
+enabled = true
+
+[clock]
+enabled = true
+
+[[clock.schedules]]
+name = "minute"
+interval_ms = 60000
+
+[flows]
+enabled = true
+
+[discovery]
+# Finds devices only when the container shares the host's network (network_mode: host).
+enabled = true
+mdns = true
+ssdp = false

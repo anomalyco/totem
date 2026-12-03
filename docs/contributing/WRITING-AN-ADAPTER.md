@@ -46,7 +46,7 @@ What the scaffold gives you:
   carries the marker file, holds no symlinks, has nothing at the top level but the entries this
   command generates (plus `target` and `Cargo.lock`; a `.git` entry is refused outright, because
   that is a real project with history), and holds nothing under `src/` or `tests/` but the files
-  generated for the requested kind — an operator's own sources are never deleted unseen. Output is
+  generated for the requested kind, an operator's own sources are never deleted unseen. Output is
   deterministic: grant ids derived from the adapter name, fixed timestamps, no random values.
 - `[lib] crate-type = ["cdylib"]` is deliberate, and `cdylib` only: adding `rlib` makes the built
   wasm32-wasip2 component import `wasi:clocks/wall-clock`, an interface
@@ -138,7 +138,7 @@ template's crate root denies `unsafe_code`.
 
 `totem adapter verify` takes the package manifest, not `manifest.json`. The template's `sandbox` is
 empty: no egress, no hardware, no secrets. Its single emit grant is the exact path
-`/adapters/template/state`, the only path the shell emits on — not a glob over the owned prefix.
+`/adapters/template/state`, the only path the shell emits on, not a glob over the owned prefix.
 `package.json` ships with a 64-zero placeholder
 `artifact_sha256` and no signature; `totem adapter sign --kind package --artifact <wasm>` overwrites
 the digest and byte length with the real values and adds the Ed25519 signature
@@ -168,7 +168,7 @@ use adapter::{step, Input, Output, Tally, INPUT_SCHEMA, OUTPUT_SCHEMA};
 
 `#[allow(dead_code)]` keeps the included module's unused public items from tripping
 `-D warnings`. The included `src/lib.rs` is the same source the Wasm component is built from, so
-the tests still exercise the shipped fold — they simply do not go through an `rlib`.
+the tests still exercise the shipped fold, they simply do not go through an `rlib`.
 
 `tests/bus.rs` boots `totem_adapter_sdk::TestHarness`, mounts the core through
 `ReducerInterpreter` and asserts that a Fact arrives on the bus, causally linked to the input event
@@ -208,9 +208,9 @@ exiting `64` on a malformed command line, while `--help` and `--version` still e
 **Exfiltration Triangle.** A secret declared `direct_local_only` can never coexist with an egress
 rule that permits internet egress: not a `host_pattern`, and not a `local_only` rule holding a
 non-private CIDR. Separately, every `local_only` CIDR must be strictly private, loopback, link-local
-or ULA, or one of the four explicit discovery multicast endpoints the registry allows — mDNS
+or ULA, or one of the four explicit discovery multicast endpoints the registry allows, mDNS
 `224.0.0.251/32` and `ff02::fb/128`, SSDP `239.255.255.250/32` and `ff02::c/128`, each at its
-exact host prefix — and must not cover the cloud metadata addresses `169.254.169.254` or
+exact host prefix, and must not cover the cloud metadata addresses `169.254.169.254` or
 `fd00:ec2::254`; those addresses and the well-known metadata hostnames are refused in egress host
 patterns too.
 
@@ -225,17 +225,17 @@ and args, closed stdin, sink stdout and stderr, no filesystem preopens, no socke
 
 That gap is the invariant to remember: the host linker decides what exists, and its list is
 shorter than the gate's. A component importing `wasi:clocks/wall-clock` or `wasi:random/*` passes
-the registry allowlist — both are on the always-allowed list — and a component importing
+the registry allowlist, both are on the always-allowed list, and a component importing
 `wasi:http/*` passes it whenever the manifest declares an egress rule, yet none of them can
 instantiate in the host, because `crates/totem-wasm-host/src/runtime.rs` never links them.
 `wasi:filesystem/*` and `wasi:sockets/*` are never linked either; they are also refused outright
 by the gate (`ForbiddenWasmImport`), so they are caught earlier. In short: of the five interfaces
-the host refuses to link, two — `wasi:clocks/wall-clock` and `wasi:random/*` — sail through the
+the host refuses to link, two, `wasi:clocks/wall-clock` and `wasi:random/*`, sail through the
 allowlist, and a `wasi:http/*` import sails through with a declared egress rule. Passing the gate
 is not the same as being runnable. The `verify-adapter` workflow closes that gap for the reference
 adapter: it re-reads the verify report's own `wasm_imports` and fails unless every import module
-starts with one of the prefixes the host links — `totem:adapter/host`, `totem:adapter/types`,
-`wasi:cli/`, `wasi:io/`, `wasi:clocks/monotonic-clock` — on top of denying `wasi:filesystem`,
+starts with one of the prefixes the host links, `totem:adapter/host`, `totem:adapter/types`,
+`wasi:cli/`, `wasi:io/`, `wasi:clocks/monotonic-clock`, on top of denying `wasi:filesystem`,
 `wasi:sockets`, `wasi:http`, `wasi:random` and `wasi:clocks/wall-clock` outright.
 
 This is why `[lib] crate-type` must be `["cdylib"]` alone: with `rlib` added, the Rust
@@ -257,7 +257,7 @@ two core manifests, never a mix.
 
 ## Shipping
 
-`deploy/github/verify-adapter.yml` (copy into `.github/workflows/verify-adapter.yml` to enable on GitHub Actions) runs, in order: checkout with full history; stable toolchain
+`.github/workflows/verify-adapter.yml` runs, in order: checkout with full history; stable toolchain
 with the wasm32-wasip2 target; cargo source cache; build the adapter artifact; the adapter's native
 tests; `totem-registry` tests; `totem-cli` tests; clippy with `-D warnings` on both trust crates;
 build the `totem` and `totem-registry` binaries; generate ephemeral role-separated package and
@@ -265,7 +265,7 @@ revocation keys outside the checkout; assert no key material in the workspace; a
 shape; fill provenance from the CI context; build and sign a fresh revocation list; sign the package
 with the artifact; the `totem-registry verify` gate; the `totem adapter verify` gate; an independent
 `jq` re-assertion of the Exfiltration Triangle; an independent assertion over the verify report's
-own import list — the report must list `wasm_magic_and_import_allowlist` in `checks_passed` and
+own import list, the report must list `wasm_magic_and_import_allowlist` in `checks_passed` and
 carry a `wasm_format` and a `wasm_imports` array, no import may start with `wasi:filesystem`,
 `wasi:sockets`, `wasi:http`, `wasi:random` or `wasi:clocks/wall-clock`, and every import module must
 start with one the host links (`totem:adapter/host`, `totem:adapter/types`, `wasi:cli/`, `wasi:io/`
@@ -280,7 +280,7 @@ attestation model, not about this repository, and is not verified here.
 
 The diff gate fails on `escalation_required` from either binary, and that is the line between the
 two kinds of release. Zero human review: `safe_patch`, and `minor_expansion` passes the gate too.
-Escalation: anything that widens the security boundary — a new egress host or local CIDR, a
+Escalation: anything that widens the security boundary, a new egress host or local CIDR, a
 new secret or an opaque handle escalated to direct, a new hardware handle, a removed or narrowed
 Deny grant, a weakened guardrail (Ask to Allow, `follow_new` on, `deny_tainted_llm` off, a looser
 rate limit, a larger `max_hops`, an extended expiry), a new Mount or Spawn grant, a wildcard schema
@@ -303,8 +303,7 @@ approve inside the pipeline today.
   unsafe local-only CIDR (`UnsafeLocalEgressCidr`).
 - A revocation list that has expired or sits below the floor (`RevocationListExpired`,
   `RevocationListRollback`).
-- A digest or byte length that does not match the artifact (`DigestMismatch`, `ArtifactSizeMismatch`)
-  — usually a stale signature or a rebuilt artifact.
+- A digest or byte length that does not match the artifact (`DigestMismatch`, `ArtifactSizeMismatch`), usually a stale signature or a rebuilt artifact.
 - A signing key that is unknown, inactive, or not authorized for the role or the trust tier
   (`UntrustedKey`, `KeyInactive`, `KeyNotAuthorizedForRole`, `KeyNotAuthorizedForTier`).
 - A package version that differs from the manifest version, a malformed package id, or invalid
@@ -312,13 +311,13 @@ approve inside the pipeline today.
 
 ## Where to look next
 
-- `examples/wasm-adapter-template/` — the reference adapter (`src/lib.rs`, `src/guest.rs`,
+- `examples/wasm-adapter-template/`, the reference adapter (`src/lib.rs`, `src/guest.rs`,
   `tests/pure.rs`, `tests/bus.rs`, `manifest.json`, `package.json`, `Cargo.toml`, `README.md`).
-- `crates/totem-cli/src/cli.rs`, `crates/totem-cli/src/adapter/` — the `totem adapter` surface.
-- `crates/totem-registry/src/` — `verify.rs` (gate order), `wasm.rs` (import allowlist), `diff.rs`
+- `crates/totem-cli/src/cli.rs`, `crates/totem-cli/src/adapter/`, the `totem adapter` surface.
+- `crates/totem-registry/src/`, `verify.rs` (gate order), `wasm.rs` (import allowlist), `diff.rs`
   (capability levels), `manifest.rs` (package, revocation list, index), `crypto.rs` (digest,
   canonical JSON, keyring authorization).
-- `crates/totem-core/src/grant.rs` — sandbox capabilities and the Exfiltration Triangle invariant.
-- `crates/totem-wasm-host/src/runtime.rs` — what the host linker provides.
-- `deploy/github/verify-adapter.yml`, `RULES.md`, `PRINCIPLES.md` — the gate order and why it
+- `crates/totem-core/src/grant.rs`, sandbox capabilities and the Exfiltration Triangle invariant.
+- `crates/totem-wasm-host/src/runtime.rs`, what the host linker provides.
+- `.github/workflows/verify-adapter.yml`, `RULES.md`, `PRINCIPLES.md`, the gate order and why it
   exists.

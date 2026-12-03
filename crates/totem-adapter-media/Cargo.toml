@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room normalized media_player@1 adapter: a pure StreamAdapter codec plus a pluggable MediaTransport (generic HTTP/JSON control and a deterministic mock for TVs, speakers, Apple TV, Sonos and Cast), executed by totem-adapter-sdk::interpreter."
+description = "Totem integration for media players with a web control interface."
 
 [features]
 default = ["host"]

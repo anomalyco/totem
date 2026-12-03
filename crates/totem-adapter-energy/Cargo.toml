@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room pure-Rust energy metering and time-of-use tariff Adapter built on totem-adapter-sdk (zero network egress)."
+description = "Adds up energy use, production and cost from a Totem home's meters."
 
 [dependencies]
 chrono.workspace = true

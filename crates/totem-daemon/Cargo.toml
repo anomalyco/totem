@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "The Totem home hub (totemd): runs your integrations, routines and the local app connection."
+description = "The Totem home hub (totemd): runs your integrations, routines and the app connection."
 
 [lib]
 name = "totem_daemon"

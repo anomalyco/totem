@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Removable Totem built-in Helpers & Virtual Groups Adapter: input helpers (boolean/number/select/counter/timer), virtual light/switch/binary-sensor groups with bounded fan-out, and derived sensors (utility meter, min/max/mean aggregate), built strictly on totem-adapter-sdk over totem-core's six primitives."
+description = "Virtual switches, numbers, counters, timers, groups and meters for a Totem home."
 
 [dependencies]
 chrono.workspace = true

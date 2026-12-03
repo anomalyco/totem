@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room Bambu Lab LAN-mode 3D printer adapter (X1C, P1S, P1P, A1, A1 Mini) over local MQTT device/{serial}/report and device/{serial}/request: a pure-functional JSON report and command codec (printer3d@1, temperature@1, switch@1) plus a thin async totem-core Adapter shell."
+description = "Totem integration for Bambu Lab 3D printers in LAN mode."
 
 [features]
 default = ["host"]

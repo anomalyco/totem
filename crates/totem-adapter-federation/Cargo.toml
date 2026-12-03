@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room bidirectional federation adapter bridging Totem EventBus instances over outbound WebSocket with path remapping, loop prevention, grant enforcement, and retained state resync."
+description = "Links two Totem hubs so one can show and control the other's devices."
 
 [dependencies]
 async-trait.workspace = true

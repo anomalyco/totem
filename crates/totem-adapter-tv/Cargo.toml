@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room local-first Smart TV adapter for Totem (LG webOS SSAP, Samsung Tizen remote WebSocket, Sony Bravia JSON-RPC, Roku ECP and Wake-on-LAN): a pure functional codec for all four dialects plus a thin async HTTP/WS/UDP shell that maps every television to media_player@1 and tv@1."
+description = "Totem integration for LG, Samsung, Sony and Roku televisions on your home network."
 
 [features]
 default = ["host"]

@@ -7,7 +7,7 @@ name = "totem-adapter-template"
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "Reference pure A -> B Totem adapter: the smallest project a new author copies"
+description = "Template for a new Totem integration packaged as WebAssembly."
 
 [lib]
 # `cdylib` only, deliberately. Adding `rlib` makes the built wasm32-wasip2 component import

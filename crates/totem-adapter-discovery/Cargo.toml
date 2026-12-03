@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room passive LAN auto-discovery adapter (mDNS/DNS-SD + SSDP/UPnP) with declarative catalog matching for Totem"
+description = "Finds supported devices on your home network for Totem with mDNS and SSDP."
 
 [dependencies]
 totem-core = { path = "../totem-core" }

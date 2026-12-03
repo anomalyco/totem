@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room Apple HomeKit HAP-IP Controller (client) Adapter projecting a paired accessory/bridge into Totem Things."
+description = "Totem integration that pairs with HomeKit accessories and controls them."
 
 [dependencies]
 ed25519-dalek = { version = "2", features = ["rand_core"] }

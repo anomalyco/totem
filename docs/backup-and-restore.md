@@ -1,0 +1,97 @@
+# Backup and restore
+
+`totemd backup` writes one encrypted file with everything you need to rebuild your hub:
+
+- your configuration file,
+- devices, rooms, routines and access tokens for other people and apps,
+- the vault with your devices' passwords,
+- the vault key and the hub's access token,
+- the Apple Home pairing, if you use Apple Home.
+
+Activity history is not included.
+
+The file is locked with a passphrase you choose. Without the passphrase nobody can read it,
+including you, so keep the passphrase somewhere safe outside the hub.
+
+## Make a backup
+
+```sh
+mkdir -p ~/totem-backups
+totemd backup create --passphrase-stdin --output ~/totem-backups/home-2026-12-03.totembak
+```
+
+Type the passphrase (at least 12 characters), press Enter, then Ctrl+D.
+
+```text
+Backup saved to ~/totem-backups/home-2026-12-03.totembak
+  Contains: configuration, devices and rooms, 3 routines, vault, 2 key files
+```
+
+You can make a backup while the hub runs. To use a passphrase from the environment instead,
+set `TOTEM_BACKUP_PASSPHRASE` and leave out `--passphrase-stdin`.
+
+Copy backups to another computer or drive. A backup on the same disk as the hub does not survive
+that disk failing.
+
+With the service install, run the commands as the hub's user:
+
+```sh
+sudo -u totem totemd backup create --config /etc/totem/totem.toml --passphrase-stdin --output /var/lib/totem/backups/home.totembak
+```
+
+With Docker:
+
+```sh
+docker compose exec -T totem totemd backup create --passphrase-stdin --output /var/lib/totem/backups/home.totembak
+docker compose cp totem:/var/lib/totem/backups/home.totembak .
+```
+
+## List and check backups
+
+```sh
+totemd backup list --dir ~/totem-backups
+totemd backup verify --passphrase-stdin --archive ~/totem-backups/home-2026-12-03.totembak
+```
+
+`list` shows files ending in `.totembak`, newest first. `verify` opens the backup with the
+passphrase and checks that nothing is damaged, without changing anything.
+
+## Restore
+
+Restoring writes the backup's files into an empty folder. You then put them in place. The hub
+must be stopped: `restore` refuses while a hub is running with the same data folder.
+
+1. Stop the hub.
+
+2. Unpack the backup into a new folder:
+
+   ```sh
+   totemd backup restore --passphrase-stdin --archive ~/totem-backups/home-2026-12-03.totembak --target-dir ~/totem-restore
+   ```
+
+   The folder then holds `totem.toml`, `state.db`, `vault.bin`, the Apple Home pairing if there
+   was one, and `keys/` with `vault.key` and `access-token`.
+
+3. Move your current data folder aside and put the restored files in a fresh one. With the
+   default locations:
+
+   ```sh
+   mv ~/.local/share/totem ~/.local/share/totem.before-restore
+   mkdir -m 700 ~/.local/share/totem
+   cp ~/totem-restore/state.db ~/totem-restore/vault.bin ~/totem-restore/keys/* ~/.local/share/totem/
+   cp ~/totem-restore/totem.toml ~/.config/totem/totem.toml
+   ```
+
+   If there is a `homekit-pairings.json`, copy it into the data folder too. On a different
+   computer, check that `data_dir` and the other file names in the restored `totem.toml` match
+   the new machine.
+
+4. Run `totemd check`, then start the hub. Your devices, routines and sign-in are back. The
+   access token is the same as before, so the app stays signed in.
+
+When everything works, delete `~/.local/share/totem.before-restore` and `~/totem-restore`.
+
+## Backups from the app or a routine
+
+The `[backup]` section lets apps and routines create and check backups through the API, and
+prunes old ones. See [configuration.md](configuration.md#backups).

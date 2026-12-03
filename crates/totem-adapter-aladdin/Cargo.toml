@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room pure-functional cloud garage door PollAdapter (cover@1, SafetyClass::Critical) executed by totem-adapter-sdk::interpreter."
+description = "Totem integration for Genie garage door openers through Aladdin Connect."
 
 [features]
 default = ["host"]

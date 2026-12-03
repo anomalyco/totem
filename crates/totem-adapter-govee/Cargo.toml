@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room local-first Govee lights Adapter for Totem over the LAN UDP multicast protocol (239.255.255.250:4001 scan, :4002 listen, :4003 commands): a pure-functional JSON datagram codec (switch@1, brightness@1, color@1, color_temp@1) plus a thin tokio UDP shell. Zero cloud."
+description = "Totem integration for Govee lights over their local network protocol."
 
 [dependencies]
 parking_lot.workspace = true

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Removable Totem built-in Clock Adapter emitting clock.tick@1 events on intervals and manual triggers."
+description = "Timer ticks that drive Totem routines and integrations that read devices on a schedule."
 
 [dependencies]
 async-trait.workspace = true

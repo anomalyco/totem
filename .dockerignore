@@ -1,25 +1,22 @@
-# Build-context exclusions for the `totemd` image (see `Dockerfile`).
-#
-# The builder needs exactly four things from the context: `Cargo.toml`, `Cargo.lock`,
-# `crates/` and `wit/`. Everything else only inflates the context, slows the daemon build
-# and risks baking local state into a layer, so it is excluded here.
+# Build context for the Totem image (see Dockerfile). The build needs Cargo.toml, Cargo.lock,
+# rust-toolchain.toml, crates/, examples/ (a workspace member), wit/, apps/totem-ui/ and
+# deploy/docker/. Everything else is left out so local state never ends up in a layer.
 
-# Build output and per-crate build directories.
+# Build output.
 target/
 **/target/
+apps/totem-ui/dist/
 
 # Version control and CI metadata.
 .git/
-.gitignore
-.gitattributes
 .github/
 
-# Local secrets and daemon runtime state.
+# Local secrets and hub data.
 .env
 *.env
 *.env.*
-totem.env
 totem.toml
+totem-data/
 *.db
 *.db-*
 *.sqlite
@@ -27,12 +24,11 @@ totem.toml
 *.pem
 *.key
 *.p12
+*.totembak
 
-# Not needed to compile the daemon.
+# Not needed to build or run the hub.
 research/
 docs/
-examples/
-ui/
 
 # Editor and OS noise.
 .idea/

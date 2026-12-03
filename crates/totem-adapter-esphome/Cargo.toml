@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room ESPHome Native API (TCP 6053) Adapter with plaintext and Noise_NNpsk0_25519_ChaChaPoly_SHA256 transports, built strictly on totem-adapter-sdk."
+description = "Totem integration for ESPHome devices over their native connection."
 
 [dependencies]
 totem-adapter-sdk = { path = "../totem-adapter-sdk" }

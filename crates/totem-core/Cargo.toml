@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room event-driven core primitives for Totem: Event, Path, Schema, Adapter, Route, and Grant."
+description = "The core of the Totem home hub: devices, messages, permissions and routing."
 
 [dependencies]
 async-trait.workspace = true

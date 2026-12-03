@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room pure-functional iCalendar (RFC 5545 .ics / CalDAV) PollAdapter emitting calendar.event@1 with ExternalUntrusted provenance, executed by totem-adapter-sdk::interpreter."
+description = "Totem integration that reads calendar feeds (.ics and CalDAV)."
 
 [features]
 default = ["host"]

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Removable zero-core-knowledge secret vault, OAuth token broker, and Capability-Gated Egress Broker for Totem"
+description = "Encrypted storage for the passwords and keys a Totem hub's integrations use."
 
 [dependencies]
 totem-core = { path = "../totem-core" }

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room Guided Setup Flows Adapter: discovery-driven, multi-step adapter pairing that seals credentials straight into VaultStore (ephemeral step inputs)."
+description = "Step-by-step pairing for Totem integrations, with passwords saved straight to the vault."
 
 [dependencies]
 async-trait.workspace = true

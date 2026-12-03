@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room local EV charger adapter for Totem: an OCPP 1.6J central system over a local WebSocket (pure RFC 6455 + OCPP-J CALL/CALLRESULT/CALLERROR codec) and an OpenEVSE local HTTP JSON codec (/status, /override, /rapi), projecting ev_charger@1, power@1, energy@1 and switch@1 for solar-surplus and off-peak load shifting."
+description = "Totem integration for EV chargers: OpenEVSE and OCPP 1.6 chargers on your home network."
 
 [features]
 default = ["host"]

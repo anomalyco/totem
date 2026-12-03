@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room Alarmo-parity security and alarm panel adapter for Totem: a pure-functional alarm reducer (disarmed/armed_home/armed_away/armed_night/armed_vacation/arming/pending/triggered/panic, configurable perimeter/interior/24h zones, salted-SHA-256 PIN slots with constant-time verification and lockout, explicit-tick exit and entry delays) plus a thin async totem-core Adapter shell that emits HomeKit Security System 7E compatible security_system@1 state and alarm.event@1 facts."
+description = "Totem alarm panel: arm, disarm and sirens driven by your door, window and motion sensors."
 
 [features]
 default = ["host"]

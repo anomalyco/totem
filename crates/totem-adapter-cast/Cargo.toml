@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room local-first Google Cast (CastV2) adapter: a pure-functional protobuf wire codec and CastV2 namespace reducer plus a thin async TCP/TLS shell that maps Chromecast and Nest receivers to media_player@1, cast.announce@1, cast.control@1 and cast.status@1."
+description = "Totem integration for Chromecast and Google Nest speakers and displays on your home network."
 
 [features]
 default = ["host"]

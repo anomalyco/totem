@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room pure-functional Shelly Gen2/Gen3 local JSON-RPC PollAdapter (switch@1, brightness@1, cover@1, power.watts@1, energy.kwh@1, temperature@1) executed by totem-adapter-sdk::interpreter."
+description = "Totem integration for Shelly Gen2 and Gen3 relays, dimmers and shutters."
 
 [features]
 default = ["host"]

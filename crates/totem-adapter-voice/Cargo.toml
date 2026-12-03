@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Four-stage local voice assistant pipeline for Totem: wake satellite, ephemeral STT, sub-50ms offline intent matcher with a guarded agent fallback, and TTS replies."
+description = "Local voice control for Totem: speech to text, phrase matching and spoken replies."
 
 [dependencies]
 async-trait.workspace = true

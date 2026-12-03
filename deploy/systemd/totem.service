@@ -1,0 +1,83 @@
+# systemd unit for the Totem hub. deploy/install.sh installs it as
+# /etc/systemd/system/totem.service together with the hub, the web app and a starter
+# configuration; deploy/uninstall.sh removes it again.
+#
+# The hub needs no environment variables. It keeps its data, access token and vault key in
+# /var/lib/totem (created by systemd as StateDirectory) and reads /etc/totem/totem.toml,
+# which it never writes. If you prefer a vault passphrase to the key file, put it in
+# /etc/totem/totem.env as TOTEM_VAULT_PASSPHRASE=... and reference it from [vault].
+
+[Unit]
+Description=Totem home hub
+Documentation=https://github.com/anomalyco/totem/tree/dev/docs
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=totem
+Group=totem
+WorkingDirectory=/var/lib/totem
+
+# /var/lib/totem: the hub's data (state.db, recorder.db, vault, access token, backups).
+StateDirectory=totem
+StateDirectoryMode=0700
+
+# /etc/totem: your configuration (read only for the hub).
+ConfigurationDirectory=totem
+ConfigurationDirectoryMode=0750
+
+# Optional: only needed for secrets you choose to pass as ${VARIABLES}.
+EnvironmentFile=-/etc/totem/totem.env
+ExecStart=/usr/local/bin/totemd run --config /etc/totem/totem.toml
+
+# Exit code 2 means the configuration is wrong: restarting cannot fix that.
+Restart=on-failure
+RestartSec=5s
+RestartPreventExitStatus=2
+KillSignal=SIGTERM
+TimeoutStopSec=30s
+
+# ---------------------------------------------------------------------------
+# Hardening
+# ---------------------------------------------------------------------------
+# These defaults suit integrations that reach devices over the network. Two need more:
+#   * Insteon on a USB modem needs `PrivateDevices=no`, `PrivateUsers=no`,
+#     `DeviceAllow=/dev/ttyUSB0 rw` (or the name your system gives the modem) and
+#     `SupplementaryGroups=dialout`.
+#   * Bluetooth sensors read from a local radio need the same kind of device access.
+# Put such changes in a drop-in (`systemctl edit totem`) so upgrades keep them.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+DevicePolicy=closed
+PrivateUsers=yes
+RemoveIPC=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+LimitNOFILE=65536
+TasksMax=256
+MemoryMax=512M
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

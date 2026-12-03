@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Wasmtime Component Model (WIT) and core module sandbox host for Totem adapters"
+description = "Runs Totem integrations packaged as WebAssembly in a sandbox."
 
 [dependencies]
 totem-core = { path = "../totem-core" }

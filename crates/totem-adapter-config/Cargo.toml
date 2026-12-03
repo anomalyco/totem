@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Removable Agent-Writable Modular Configuration Adapter for Totem: git-friendly TOML config (home.toml, rooms.toml, flows/<id>.toml) with atomic writes, no-plaintext-secrets validation, path-traversal defence and versioned snapshot/rollback, exposed over versioned Request schemas with causal config.changed@1 audit facts."
+description = "Keeps a Totem home's name, rooms and routines as plain files that tools can edit."
 
 [dependencies]
 async-trait.workspace = true

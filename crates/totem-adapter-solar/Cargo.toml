@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room local solar and smart-meter adapter for Totem (Enphase Envoy / IQ Gateway local HTTPS JSON, SunSpec Modbus TCP inverter and meter models, DSMR P1 telegrams): a pure-functional codec (power@1, energy@1, battery@1) plus a thin async totem-core Adapter shell with LAN-only egress."
+description = "Totem integration that reads solar gateways, inverters and smart meters on your home network."
 
 [features]
 default = ["host"]

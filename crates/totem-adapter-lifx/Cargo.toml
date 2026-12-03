@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room LIFX local LAN UDP binary Adapter for Totem (switch@1, brightness@1, color@1, color_temp@1): a pure-functional little-endian packet codec and reducer plus a thin tokio UDP shell."
+description = "Totem integration for LIFX lights over their local network protocol."
 
 [dependencies]
 parking_lot.workspace = true

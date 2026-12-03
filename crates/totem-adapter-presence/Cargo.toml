@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room Multi-Source Presence & Zone Fusion Adapter: GPS geofence webhooks, Wi-Fi/router and BLE room occupancy fused into presence@1 and house occupancy"
+description = "Works out who is home for Totem from phone locations and other presence readings."
 
 [dependencies]
 totem-adapter-sdk = { path = "../totem-adapter-sdk" }
