@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room unified HTTP Push Webhook (HMAC) and clock-driven Pull Poller adapter proving Totem Principle 5"
+description = "Totem integration for web requests: reads JSON addresses and receives signed webhooks."
 
 [dependencies]
 totem-core = { path = "../totem-core" }

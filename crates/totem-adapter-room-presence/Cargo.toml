@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room room-level BLE trilateration and room-presence Adapter: log-distance path-loss ranging, per-scanner calibration, RSSI smoothing, stale-reading expiry and dwell/margin room hysteresis, all in a pure functional core that consumes ble.advertisement@1 and emits presence.room@1 plus canonical occupancy@1, behind a thin async totem-core Adapter shell."
+description = "Works out which room a phone or tag is in for Totem from Bluetooth signal strength."
 
 [dependencies]
 parking_lot.workspace = true

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room passive Bluetooth Low Energy sensor decoder Adapter for Totem (BTHome v2, RuuviTag RAWv2, SwitchBot, Xiaomi MiBeacon): allocation-free advertisement codecs and a pure reducer that map decoded readings to temperature@1, humidity@1, pressure@1, illuminance@1, contact@1, motion@1, co2@1, battery@1 and button@1, plus a thin async shell over a pluggable advertisement source."
+description = "Totem integration that reads Bluetooth thermometers and sensors from their broadcasts."
 
 [dependencies]
 async-trait.workspace = true

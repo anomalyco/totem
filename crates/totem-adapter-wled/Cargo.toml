@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room pure-functional WLED addressable LED local adapter (HTTP JSON + WebSocket push) mapping the master strip and every segment to switch@1, brightness@1, color@1, color_temp@1 and wled.effect@1."
+description = "Totem integration for LED strips running WLED."
 
 [features]
 default = ["host"]

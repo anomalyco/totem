@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room bus-wide Circadian Adaptive Lighting adapter: a pure-functional curve/reducer that turns sun@1, clock.tick@1 and light state facts into brightness@1 / color_temp@1 Requests, plus a thin async totem-core AdapterApp shell with zero network egress."
+description = "Totem integration that shifts your lights' brightness and warmth through the day."
 
 [features]
 default = ["host"]

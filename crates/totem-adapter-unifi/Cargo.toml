@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room local-first UniFi OS adapter for Totem: UniFi Network Wi-Fi client presence (presence@1) and UniFi Protect cameras, doorbells and smart detections (motion@1, detection@1, doorbell.ring@1, camera.status@1) over LAN HTTPS plus the Protect binary updates WebSocket, with a pure-functional codec and a thin async shell."
+description = "Totem integration that reads UniFi Wi-Fi presence and UniFi Protect cameras."
 
 [dependencies]
 async-trait.workspace = true

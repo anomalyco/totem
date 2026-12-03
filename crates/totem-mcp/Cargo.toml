@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room Model Context Protocol (MCP) JSON-RPC 2.0 stdio server for Totem operating as an authenticated Agent principal."
+description = "Lets assistants use a Totem hub over the Model Context Protocol."
 
 [[bin]]
 name = "totem-mcp"

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "HTTP + SSE API surface implemented strictly as a Totem Adapter over totem-core."
+description = "The Totem hub's HTTP API and web app server."
 
 [dependencies]
 async-trait.workspace = true

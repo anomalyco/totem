@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room smart-home hygiene and diagnostics adapter for Totem: battery inventory, low-battery alerts and shopping lists, stale-Thing watchdog, orphan/dangling-reference auditor and time-in-state tracking, built around a pure-functional HealthAuditorReducer and a thin async totem-core Adapter shell."
+description = "Tracks a Totem home's batteries, quiet devices and devices missing a room."
 
 [dependencies]
 chrono.workspace = true

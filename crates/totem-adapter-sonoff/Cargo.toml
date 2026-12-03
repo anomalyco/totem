@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room Sonoff LAN / eWeLink DIY local adapter (HTTP 8081, mDNS _ewelink._tcp, AES-128-CBC sealed payloads): a pure-functional codec (switch@1, outlet@1, brightness@1, power@1, temperature@1, humidity@1) plus a thin async totem-core Adapter shell. Zero cloud at runtime."
+description = "Totem integration for Sonoff switches and plugs in LAN mode."
 
 [features]
 default = ["host"]

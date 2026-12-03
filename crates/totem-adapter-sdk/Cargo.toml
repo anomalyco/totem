@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Consolidated adapter SDK: pure A -> B adapter algebra (totem_adapter_sdk::pure, zero I/O), the capability-injecting effect interpreter that runs those pure adapters as totem-core Adapters (totem_adapter_sdk::interpreter, default feature), plus reusable protocol helpers (HTTP/SSE, TCP/TLS-JSON, Serial-Frame), common schemas, and an integration TestHarness for building Totem Adapters strictly over totem-core's public API."
+description = "Toolkit for writing Totem integrations."
 
 [features]
 default = ["interpreter"]

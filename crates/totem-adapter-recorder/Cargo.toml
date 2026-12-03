@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Removable rolling-retention SQLite storage sink Adapter for Totem subscribing as SubscriberClass::Storage."
+description = "Keeps a Totem hub's activity history."
 
 [dependencies]
 async-trait.workspace = true

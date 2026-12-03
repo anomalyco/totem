@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Schema-first public client-server API contract and OpenAPI 3.1 generator for Totem."
+description = "The Totem hub's HTTP API types and its OpenAPI description."
 
 [dependencies]
 chrono.workspace = true

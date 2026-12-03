@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room Matter Controller Sidecar WebSocket Adapter (matterjs-server / Matter Server JSON-WS API) built on totem-adapter-sdk."
+description = "Totem integration for Matter devices through a Matter server."
 
 [dependencies]
 totem-adapter-sdk = { path = "../totem-adapter-sdk" }

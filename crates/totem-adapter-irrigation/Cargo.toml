@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room local OpenSprinkler HTTP/JSON adapter for Totem: a pure-functional codec (valve@1 per irrigation zone, valve.request@1, irrigation.status@1, irrigation.control@1) plus a thin async totem-core Adapter shell with LAN-only egress, a bounded maximum run duration and vault-held device credentials."
+description = "Totem integration for OpenSprinkler irrigation controllers."
 
 [features]
 default = ["host"]

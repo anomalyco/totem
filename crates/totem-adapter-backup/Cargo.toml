@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Removable encrypted backup and disaster-recovery adapter for Totem: atomic AEAD .totembak archives, authenticated manifests, verified restore and retention pruning"
+description = "Encrypted backups of a Totem hub's configuration, devices and vault."
 
 [dependencies]
 totem-core = { path = "../totem-core" }

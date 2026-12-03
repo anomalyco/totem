@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room local Apple TV and AirPlay 2 adapter: pure functional codecs (binary property lists, Companion Link framing and control messages, AirPlay HTTP commands, LAN-only endpoint validation, mDNS fingerprints) plus a thin async HTTP/TCP shell that maps Apple TVs to media_player@1 and appletv.remote@1."
+description = "Totem integration for Apple TV and AirPlay 2 devices on your home network."
 
 [features]
 default = ["host"]

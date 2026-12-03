@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room local Sonos UPnP/SOAP audio adapter: a pure functional codec (SSDP, SOAP AVTransport/RenderingControl/ZoneGroupTopology, GENA LastChange) plus a thin async HTTP/GENA shell that maps speakers to media_player@1 with TTS/doorbell/intercom announcements."
+description = "Totem integration for Sonos speakers on your home network."
 
 [features]
 default = ["host"]

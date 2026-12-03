@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Local simulated Totem house with a live HomeKit Bridge, printed setup payload and HTTP/SSE API."
+description = "A simulated Totem home with sample devices, for trying the app without hardware."
 publish = false
 
 [lib]

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Removable passive liveness watchdog and redacted diagnostics exporter for Totem: per-Thing health facts, bus/system telemetry and secret-free support bundles"
+description = "Notices Totem devices that stop reporting and builds support bundles with secrets removed."
 
 [dependencies]
 totem-core = { path = "../totem-core" }

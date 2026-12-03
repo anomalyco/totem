@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room Tuya local LAN adapter (TCP 6668, protocol v3.3/v3.4/v3.5: 0x000055AA CRC-32 and 0x00006699 AES-GCM framing, session-key negotiation, configurable DPS mapping to switch@1, outlet@1, brightness@1, color@1, color_temp@1, blind@1, fan@1 and power@1): a pure-functional framing, DPS and reducer core plus a thin async totem-core Adapter shell."
+description = "Totem integration for Tuya Wi-Fi devices without the Tuya cloud."
 
 [features]
 default = ["host"]

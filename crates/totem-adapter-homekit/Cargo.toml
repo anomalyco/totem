@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room Apple HomeKit HAP-IP Bridge Adapter exposing Totem Things over totem-core's public API."
+description = "Shows a Totem home's devices in Apple Home as a HomeKit bridge."
 
 [dependencies]
 async-trait.workspace = true

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room pure-functional Met.no Locationforecast 2.0 and NWS forecast PollAdapter projecting normalized weather@1, executed by totem-adapter-sdk::interpreter."
+description = "Totem integration for weather forecasts from Met.no and the US National Weather Service."
 
 [features]
 default = ["host"]

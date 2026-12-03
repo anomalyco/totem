@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room Google Nest Smart Device Management (SDM) REST + Cloud Pub/Sub pull adapter: a pure-functional codec (thermostat@1, temperature@1, humidity@1, motion@1, detection@1, doorbell.ring@1, sound@1) plus a thin async totem-core Adapter shell that authenticates only through the vault OAuthBroker and EgressBroker."
+description = "Totem integration for Google Nest thermostats, cameras and doorbells."
 
 [features]
 default = ["host"]

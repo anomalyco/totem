@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room TP-Link Kasa (TCP/UDP 9999 XOR autokey) and Tapo KLAP v2 (HTTP 80, SHA-256 handshake, AES-128-CBC session) local adapter: a pure-functional codec (switch@1, outlet@1, brightness@1, color@1, color_temp@1, power@1) plus a thin async totem-core Adapter shell."
+description = "Totem integration for TP-Link Kasa and Tapo plugs, switches and bulbs."
 
 [features]
 default = ["host"]

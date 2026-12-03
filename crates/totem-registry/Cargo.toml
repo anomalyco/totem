@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Signed adapter marketplace registry, zero-human-review verification, capability-diff engine, revocation kill-switch, and auto-discovery matcher for Totem."
+description = "Signing and checking of Totem integration packages."
 
 [[bin]]
 name = "totem-registry"

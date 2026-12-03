@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room weekly time-block Scheduler and Waste Collection Schedule adapter for Totem: a pure-functional calendar engine (weekday masks, HH:MM slots, holiday exceptions, biweekly/monthly-nth-weekday recurrences, holiday shifts) plus a thin clock.tick@1-driven totem-core Adapter shell."
+description = "Weekly timetables and waste collection days for a Totem home."
 
 [features]
 default = ["host"]

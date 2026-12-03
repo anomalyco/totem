@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Removable durable State Adapter for Totem: persists Thing mounts, Grants, principals and Flows with a redacted SHA-256 token index."
+description = "Stores a Totem hub's devices, rooms, routines and access on disk."
 
 [dependencies]
 async-trait.workspace = true

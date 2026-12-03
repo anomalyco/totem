@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room Insteon 2413S Serial PLM binary protocol Adapter built on totem-adapter-sdk."
+description = "Totem integration for Insteon devices through a 2413S PowerLinc modem."
 
 [dependencies]
 totem-adapter-sdk = { path = "../totem-adapter-sdk" }

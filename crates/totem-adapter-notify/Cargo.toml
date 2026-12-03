@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room Notification Adapter built on totem-adapter-sdk: notify.send.request@1 -> ntfy / Pushover / HMAC-signed Webhook / mock sinks with priority handling, bounded rate limiting, dedup, SSRF-safe HTTP, and secret redaction."
+description = "Sends Totem notifications through ntfy, Pushover or signed webhooks."
 
 [dependencies]
 totem-adapter-sdk = { path = "../totem-adapter-sdk" }

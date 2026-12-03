@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room Philips Hue CLIP v2 local HTTPS/SSE Adapter for Totem built on totem-adapter-sdk."
+description = "Totem integration for Philips Hue bridges on your home network."
 
 [dependencies]
 totem-adapter-sdk = { path = "../totem-adapter-sdk" }
