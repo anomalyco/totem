@@ -10,6 +10,7 @@ use rune::{Align, Color, Drag, El, Icon, Key, KeyEvent, Phase, TextStyle, Tx, el
 use rune_kit::Kit;
 use rune_theme_opencode::icons;
 
+use crate::protocol::NO_DATA;
 use crate::state::{Msg, State, THERMOSTAT_STEP_C, dispatch};
 
 pub const PILL_HEIGHT: f32 = 34.0;
@@ -573,7 +574,7 @@ pub fn thermostat_pill(k: &Kit, dark: bool, path: &str, name: &str, target: Opti
     let cap_bg = if dark { k.c.layer_03 } else { k.c.white };
     let label_text = match target {
         Some(t) => format!("{t:.1}°"),
-        None => "—".to_owned(),
+        None => NO_DATA.to_owned(),
     };
     let path_dec = path.to_owned();
     let path_inc = path.to_owned();

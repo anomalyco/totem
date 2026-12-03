@@ -9,7 +9,12 @@ use rune::{AppHandle, ColorScheme, TextEdit, Tx};
 use serde_json::{Value, json};
 
 use crate::client::{ConnectionConfig, ServerSnapshot, run_effects};
+use crate::connection::{
+    DEFAULT_HUB_URL, SavedConnection, display_host, normalize_address, reconnect_delay_ms,
+};
 use crate::fixtures::build_preview_bundle;
+use crate::hub_error::{HubError, Plain, describe};
+use crate::integrations::{HubInfo, INTEGRATION_PATH_PREFIX, INTEGRATION_STATUS_SCHEMA};
 use crate::protocol::{
     ApprovalDecisionRequest, Causality, Event, EventKind, FLOW_LIST_REQUEST_SCHEMA,
     FLOW_LIST_RESPONSE_SCHEMA, FLOW_MANAGEMENT_PATH, FLOW_REMOVE_REQUEST_SCHEMA,
@@ -38,7 +43,7 @@ pub const MAX_EVENTS: usize = 500;
 /// Maximum number of emit actions described in a routine's plain-English action summary.
 const MAX_DESCRIBED_ACTIONS: usize = 3;
 /// Status shown when a routine could only be kept on this computer.
-const LOCAL_ONLY_STATUS: &str = "Saved on this computer only — no matching live thing yet";
+const LOCAL_ONLY_STATUS: &str = "Saved on this computer only. None of its devices are on the hub yet.";
 /// Thermostat setpoint bounds and step increment in degrees Celsius.
 pub const THERMOSTAT_MIN_C: f64 = 10.0;
 pub const THERMOSTAT_MAX_C: f64 = 30.0;
@@ -96,10 +101,10 @@ impl Section {
     pub fn title(self) -> &'static str {
         match self {
             Self::Home => "Home",
-            Self::Requests => "Requests",
-            Self::Timeline => "Timeline",
+            Self::Requests => "Approvals",
+            Self::Timeline => "Activity",
             Self::Routines => "Routines",
-            Self::System => "System",
+            Self::System => "Settings",
         }
     }
 
@@ -109,41 +114,60 @@ impl Section {
             Self::Requests => "nav-requests",
             Self::Timeline => "nav-timeline",
             Self::Routines => "nav-routines",
-            Self::System => "nav-system",
+            Self::System => "nav-settings",
         }
     }
 }
 
-/// Sub-tabs inside the System view (where technical Paths, Schemas, Adapters, and Grants live).
+/// Sub-tabs inside Settings. Raw paths, schemas and grants live under Developer only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SystemTab {
     #[default]
-    Adapters,
-    Paths,
-    Grants,
+    Integrations,
+    General,
+    About,
+    Developer,
 }
 
 impl SystemTab {
-    pub const ALL: [SystemTab; 3] = [SystemTab::Adapters, SystemTab::Paths, SystemTab::Grants];
+    pub const ALL: [SystemTab; 4] = [
+        SystemTab::Integrations,
+        SystemTab::General,
+        SystemTab::About,
+        SystemTab::Developer,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Adapters => "Adapters",
-            Self::Paths => "Paths & Schemas",
-            Self::Grants => "Grants",
+            Self::Integrations => "Integrations",
+            Self::General => "General",
+            Self::About => "About",
+            Self::Developer => "Developer",
         }
     }
+}
+
+/// Collapsible tables under Settings › Developer, all closed by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DevPanel {
+    Parts,
+    Paths,
+    Grants,
 }
 
 /// Live connection state against `/v1/*`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionStatus {
+    /// No hub chosen yet, or signed out: the Connect screen is the whole window.
+    SignedOut,
     Connecting,
     Connected {
         bus_id: String,
         principal: String,
         grant_epoch: u64,
     },
+    /// `preview: true` is the demo home, chosen explicitly on the Connect screen; `reason` is
+    /// a plain sentence when the hub dropped.
     Offline {
         preview: bool,
         reason: Option<String>,
@@ -157,9 +181,10 @@ impl ConnectionStatus {
 
     pub fn label(&self) -> &'static str {
         match self {
+            Self::SignedOut => "Not connected",
             Self::Connecting => "Connecting",
             Self::Connected { .. } => "Connected",
-            Self::Offline { preview: true, .. } => "Preview mode",
+            Self::Offline { preview: true, .. } => "Demo home",
             Self::Offline { preview: false, .. } => "Offline",
         }
     }
@@ -217,7 +242,7 @@ impl EventFilter {
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "All",
-            Self::Activity => "Activity",
+            Self::Activity => "Changes",
             Self::Requests => "Requests",
         }
     }
@@ -646,7 +671,7 @@ impl RoutineSpec {
             (TriggerKind::VacantFor, ActionKind::Light) if !self.turn_on => {
                 format!("{} off after {} min vacant", self.target, self.vacant_minutes)
             }
-            _ => format!("{} · {}", self.target, self.trigger_kind.label()),
+            _ => format!("{}: {}", self.target, self.trigger_kind.label()),
         }
     }
 }
@@ -1006,60 +1031,46 @@ pub struct DryRunState {
     pub error: Option<String>,
 }
 
-/// Discovered local network bridge kind for guided onboarding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DiscoveryKind {
-    PhilipsHue,
-    LutronCaseta,
-    HomeKit,
-    HomeAssistant,
+/// The Connect screen: where a person enters the hub's address and access token.
+pub struct ConnectForm {
+    /// `true` while the Connect screen covers the window.
+    pub open: bool,
+    pub address: TextEdit,
+    pub token: TextEdit,
+    /// Why the last attempt failed, in plain words.
+    pub notice: Option<String>,
+    /// `true` between pressing Connect and the hub's answer.
+    pub submitting: bool,
 }
 
-/// Local bridge discovered on the user's network in System -> Adapters.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiscoveredBridge {
-    pub id: String,
-    pub kind: DiscoveryKind,
-    pub name: String,
-    pub protocol: String,
-    pub detail: String,
-    pub adapter_name: String,
-    pub configured: bool,
-    pub read_only_mirror: bool,
-}
-
-/// Modal setup state for guided local bridge onboarding.
-pub struct SetupModalState {
-    pub bridge_id: Option<String>,
-    pub host_input: TextEdit,
-    pub token_input: TextEdit,
-    pub pairing_code: TextEdit,
-    pub read_only_mirror: bool,
-}
-
-impl Default for SetupModalState {
-    fn default() -> Self {
+impl ConnectForm {
+    fn new(address: &str) -> Self {
         Self {
-            bridge_id: None,
-            host_input: TextEdit::new("http://homeassistant.local:8123"),
-            token_input: TextEdit::new(""),
-            pairing_code: TextEdit::new(""),
-            read_only_mirror: true,
+            open: false,
+            address: TextEdit::new(address),
+            token: TextEdit::new(""),
+            notice: None,
+            submitting: false,
         }
+    }
+
+    /// Both fields are filled and nothing is in flight.
+    pub fn can_submit(&self) -> bool {
+        !self.submitting
+            && !self.address.text.trim().is_empty()
+            && !self.token.text.trim().is_empty()
     }
 }
 
-impl SetupModalState {
-    /// Returns whether the required fields for `bridge` are present to proceed with setup.
-    pub fn can_submit(&self, bridge: &DiscoveredBridge) -> bool {
-        match bridge.kind {
-            DiscoveryKind::HomeAssistant => {
-                !self.host_input.text.trim().is_empty() && !self.token_input.text.trim().is_empty()
-            }
-            DiscoveryKind::HomeKit => !self.pairing_code.text.trim().is_empty(),
-            DiscoveryKind::PhilipsHue | DiscoveryKind::LutronCaseta => true,
-        }
-    }
+/// Automatic reconnect bookkeeping after the hub drops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Reconnect {
+    /// Attempts since the last success; picks the next delay.
+    pub attempt: u32,
+    /// Bumped by every manual retry or success, so a stale timer cannot fire a second loop.
+    pub generation: u64,
+    /// Delay of the attempt currently scheduled, if any.
+    pub scheduled_ms: Option<u64>,
 }
 
 /// Adapter health state.
@@ -1142,6 +1153,17 @@ pub enum Effect {
         approval_id: String,
         body: ApprovalDecisionRequest,
     },
+    /// Delivers [`Msg::ReconnectDue`] with `generation` after `delay_ms`.
+    ScheduleReconnect {
+        delay_ms: u64,
+        generation: u64,
+    },
+    /// Keeps the working connection for the next launch.
+    SaveConnection(SavedConnection),
+    /// Removes the saved connection (sign out).
+    ForgetConnection,
+    /// Keeps the display preferences (temperature unit) for the next launch.
+    SavePreferences(crate::connection::Preferences),
 }
 
 /// Messages driving every state transition in `totem-ui`.
@@ -1248,8 +1270,10 @@ pub enum Msg {
     DeleteScene(String),
     /// Re-captures the inspected scene under its edited name and kept devices.
     SaveSceneEdits,
-    /// Expands or collapses one adapter row in System -> Adapters.
+    /// Expands or collapses one row in Settings › Developer › Running parts.
     ToggleAdapterExpanded(String),
+    /// Opens or closes one table under Settings › Developer.
+    ToggleDevPanel(DevPanel),
     SelectDryRunFlow(String),
     RunDryRun,
     ClearDryRun,
@@ -1297,11 +1321,25 @@ pub enum Msg {
     DiscardRoutineProposal,
     SaveRoutine,
     DeleteRoutine(String),
-    // Guided device discovery & setup sheet
-    OpenDeviceSetup(String),
-    CloseDeviceSetup,
-    ToggleSetupReadOnlyMirror,
-    CompleteDeviceSetup,
+    // Connect screen and connection lifecycle
+    /// Connects with the address and token typed on the Connect screen.
+    SubmitConnect,
+    /// Loads the demo home instead of connecting to a hub.
+    ExploreDemo,
+    /// Shows the Connect screen (from the demo home or the home switcher).
+    OpenConnect,
+    /// Forgets the saved connection and returns to the Connect screen.
+    SignOut,
+    /// A scheduled reconnect attempt is due.
+    ReconnectDue(u64),
+    /// `GET /v1/hub` answered.
+    HubInfoLoaded(HubInfo),
+    /// `GET /v1/integrations` answered with `integration.status@1` payloads.
+    IntegrationsLoaded(Vec<Value>),
+    /// `GET /v1/approvals` answered: the hub's own list of what is waiting.
+    ApprovalsLoaded(Vec<crate::integrations::HubApproval>),
+    /// Opens or closes the room list of a narrow window.
+    ToggleRoomPicker,
     // Multi-home switcher
     OpenHomeSwitcher,
     CloseHomeSwitcher,
@@ -1317,12 +1355,16 @@ pub enum Msg {
         approval_id: String,
         approved: bool,
     },
-    TransportOffline(String),
+    TransportOffline(HubError),
     RequestFailed {
         message: String,
         rollback: Option<OptimisticRollback>,
         approval_id: Option<String>,
     },
+    /// A device control on Home (see [`crate::devices::ui::DeviceMsg`]).
+    Device(crate::devices::ui::DeviceMsg),
+    /// Settings > General: the unit every temperature is shown in. Saved for the next launch.
+    SetTempUnit(crate::devices::format::TempUnit),
 }
 
 /// Complete UI application state.
@@ -1369,8 +1411,6 @@ pub struct State {
     pub grants: Vec<Grant>,
     pub flows: Vec<FlowSummary>,
     pub adapters: Vec<AdapterSummary>,
-    pub discovered: Vec<DiscoveredBridge>,
-    pub setup_modal: SetupModalState,
     pub routine_builder: RoutineBuilderState,
     /// The natural-language proposal awaiting review, if any.
     pub routine_proposal: Option<RoutineProposal>,
@@ -1385,8 +1425,10 @@ pub struct State {
     pub scene_name: TextEdit,
     /// Scenes removed optimistically, restored in place if the hub rejects the removal.
     pub scene_removed: BTreeMap<String, RemovedScene>,
-    /// Principals whose adapter row is expanded in System -> Adapters.
+    /// Principals whose row is expanded in Settings › Developer › Running parts.
     pub expanded_adapters: BTreeSet<String>,
+    /// Open tables under Settings › Developer.
+    pub dev_panels: BTreeSet<DevPanel>,
     /// Scene id awaiting a second tap because activating it touches a `SafetyClass::Critical`
     /// schema.
     pub scene_activate_armed: Option<String>,
@@ -1404,6 +1446,8 @@ pub struct State {
     pub homes: Vec<HomeProfile>,
     pub active_home_id: String,
     pub home_switcher_open: bool,
+    /// The room list sheet of a narrow window.
+    pub room_picker_open: bool,
     pub add_home_open: bool,
     pub add_home_name: TextEdit,
     pub add_home_url: TextEdit,
@@ -1411,26 +1455,67 @@ pub struct State {
     pub next_home_seq: u64,
     pub timeline_lag_note: Option<String>,
     pub last_error: Option<String>,
+    /// `true` for the demo home: every device and event is sample data and nothing reaches a hub.
     pub preview_mode: bool,
+    /// The Connect screen.
+    pub connect: ConnectForm,
+    /// Why the hub is unreachable right now, for the offline banner.
+    pub connection_problem: Option<Plain>,
+    pub reconnect: Reconnect,
+    /// `GET /v1/hub`, once it answers.
+    pub hub_info: Option<HubInfo>,
+    /// `false` when the connection came from `TOTEM_URL` / `TOTEM_TOKEN`, which must not be
+    /// written to the saved connection.
+    pub persist_connection: bool,
+    /// Device control state: in-flight commands, failures, confirms, keypad, display unit.
+    pub devices: crate::devices::ui::DeviceUi,
 }
 
 impl Default for State {
+    /// The demo home. Tests and headless scenes start here; a real launch goes through
+    /// [`State::new`], which never shows sample data unless the person asks for it.
     fn default() -> Self {
         Self::new_preview(ConnectionConfig::default())
     }
 }
 
 impl State {
-    /// Creates a live-ready state preloaded with deterministic offline preview until `/v1/*` answers.
-    pub fn new(config: ConnectionConfig, app_handle: Option<AppHandle<State>>) -> Self {
-        let mut s = Self::new_preview(config);
+    /// The state a real launch starts in: connecting to `config` when there is one, otherwise
+    /// the Connect screen with the default address. Never sample data.
+    pub fn new(config: Option<ConnectionConfig>, app_handle: Option<AppHandle<State>>) -> Self {
+        let suggested = config
+            .as_ref()
+            .map_or_else(|| DEFAULT_HUB_URL.to_owned(), |c| c.base_url.clone());
+        let mut s = Self::new_preview(config.clone().unwrap_or_else(|| ConnectionConfig {
+            base_url: suggested.clone(),
+            token: None,
+        }));
         s.app_handle = app_handle;
+        clear_hub_derived_state(&mut s);
+        s.preview_mode = false;
+        s.connect = ConnectForm::new(&suggested);
+        if config.is_some() {
+            s.connection = ConnectionStatus::Connecting;
+        } else {
+            s.connection = ConnectionStatus::SignedOut;
+            s.connect.open = true;
+        }
         s
     }
 
-    /// Creates deterministic offline preview state used for headless snaps and offline startup.
+    /// Effects to run once the window is up: connect when a connection is known.
+    pub fn startup_effects(&self) -> Vec<Effect> {
+        if self.connection == ConnectionStatus::Connecting {
+            vec![Effect::Bootstrap]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The demo home: deterministic sample data, labelled Demo everywhere it shows.
     pub fn new_preview(config: ConnectionConfig) -> Self {
         let bundle = build_preview_bundle();
+        let connect = ConnectForm::new(&config.base_url);
         let default_home = HomeProfile {
             id: "home-primary".to_owned(),
             name: "Home".to_owned(),
@@ -1443,7 +1528,7 @@ impl State {
             color_scheme: ColorScheme::Dark,
             section: Section::Home,
             home_layout: HomeLayout::Grid,
-            system_tab: SystemTab::Adapters,
+            system_tab: SystemTab::Integrations,
             selected_room: None,
             connection: ConnectionStatus::Offline {
                 preview: true,
@@ -1471,8 +1556,6 @@ impl State {
             grants: bundle.grants,
             flows: bundle.flows,
             adapters: bundle.adapters,
-            discovered: bundle.discovered,
-            setup_modal: SetupModalState::default(),
             routine_builder: RoutineBuilderState::default(),
             routine_proposal: None,
             next_flow_seq: 1,
@@ -1482,6 +1565,7 @@ impl State {
             scene_name: TextEdit::new(""),
             scene_removed: BTreeMap::new(),
             expanded_adapters: BTreeSet::new(),
+            dev_panels: BTreeSet::new(),
             scene_activate_armed: None,
             dry_run: DryRunState::default(),
             routines_status: None,
@@ -1492,6 +1576,7 @@ impl State {
             homes: vec![default_home],
             active_home_id: "home-primary".to_owned(),
             home_switcher_open: false,
+            room_picker_open: false,
             add_home_open: false,
             add_home_name: TextEdit::new(""),
             add_home_url: TextEdit::new(""),
@@ -1500,6 +1585,36 @@ impl State {
             timeline_lag_note: None,
             last_error: None,
             preview_mode: true,
+            connect,
+            connection_problem: None,
+            reconnect: Reconnect::default(),
+            hub_info: None,
+            persist_connection: true,
+            devices: crate::devices::ui::DeviceUi::default(),
+        }
+    }
+
+    /// `true` while a real hub is out of reach: what Home shows is the last state it reported,
+    /// and nothing can be sent until it is back.
+    pub fn showing_stale_state(&self) -> bool {
+        !self.preview_mode && !self.connection.is_connected()
+    }
+
+    /// The display choices to save for the next launch.
+    pub fn preferences(&self) -> crate::connection::Preferences {
+        crate::connection::Preferences {
+            temperature_unit: Some(self.devices.unit.key().to_owned()),
+        }
+    }
+
+    /// Applies saved display choices (launch).
+    pub fn apply_preferences(&mut self, prefs: &crate::connection::Preferences) {
+        if let Some(unit) = prefs
+            .temperature_unit
+            .as_deref()
+            .and_then(crate::devices::format::TempUnit::from_key)
+        {
+            self.devices.unit = unit;
         }
     }
 
@@ -1532,7 +1647,7 @@ impl State {
     pub fn rooms(&self) -> Vec<RoomNode> {
         let mut by_label: BTreeMap<String, (Vec<String>, usize)> = BTreeMap::new();
         for thing in &self.things {
-            if !is_home_thing(thing) {
+            if !self.is_home_row(thing) {
                 continue;
             }
             let prefix = parent_prefix(&thing.primary_path);
@@ -1564,9 +1679,15 @@ impl State {
         human_room_name(&parent_prefix(path)).eq_ignore_ascii_case(label)
     }
 
-    /// Count of consumer household Things displayed in Home.
+    /// Count of rows Home shows across every room.
     pub fn home_things_count(&self) -> usize {
-        self.things.iter().filter(|t| is_home_thing(t)).count()
+        self.things.iter().filter(|t| self.is_home_row(t)).count()
+    }
+
+    /// `true` when Home gives this Thing its own row. A printer's temperature probes or a
+    /// sensor's battery show on their device's row instead, so they are not counted either.
+    pub fn is_home_row(&self, thing: &ThingRecord) -> bool {
+        is_home_thing(thing) && !crate::devices::is_folded_into_sibling(self, thing)
     }
 
     /// Returns Things filtered by active room and search query, grouped by room prefix.
@@ -1574,7 +1695,7 @@ impl State {
         let query = self.thing_search.text.trim().to_ascii_lowercase();
         let mut groups: BTreeMap<String, Vec<&ThingRecord>> = BTreeMap::new();
         for thing in &self.things {
-            if !is_home_thing(thing) {
+            if !self.is_home_row(thing) {
                 continue;
             }
             if let Some(room) = &self.selected_room
@@ -1929,8 +2050,8 @@ impl State {
             }
             if covers(&entry.target_path) {
                 return Err(format!(
-                    "{} sits under the same path as the devices you are keeping, so it cannot be \
-                     left out by re-capturing. Delete this scene and capture a new one instead.",
+                    "{} is grouped with the devices you are keeping, so saving again can't leave \
+                     it out. Delete this scene and save a new one instead.",
                     entry.label()
                 ));
             }
@@ -1960,8 +2081,8 @@ impl State {
                     .any(|entry| entry.target_path == thing.primary_path && &entry.schema == schema);
                 if !already_kept {
                     return Err(format!(
-                        "{} also matches this scene's path and schema, so re-capturing would add \
-                         it. Delete this scene and capture a new one instead.",
+                        "Saving again would also add {}. Delete this scene and save a new one \
+                         instead.",
                         thing_label(thing)
                     ));
                 }
@@ -1986,7 +2107,9 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
     tick_pending(state);
     tick_lock_confirm(state);
     tick_cover_confirm(state);
+    crate::devices::ui::tick(state);
     match msg {
+        Msg::Device(msg) => crate::devices::ui::update(state, msg),
         Msg::SelectSection(sec) => {
             state.section = sec;
             if sec != Section::Timeline {
@@ -1994,7 +2117,12 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             }
             Vec::new()
         }
+        Msg::ToggleRoomPicker => {
+            state.room_picker_open = !state.room_picker_open;
+            Vec::new()
+        }
         Msg::SelectRoom(room) => {
+            state.room_picker_open = false;
             // Accept either a path prefix or an already-resolved room label, so callers can pass
             // whichever they hold and a merged room is always selected as one.
             state.selected_room =
@@ -2021,6 +2149,10 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 ColorScheme::Light | ColorScheme::System => ColorScheme::Dark,
             };
             Vec::new()
+        }
+        Msg::SetTempUnit(unit) => {
+            state.devices.unit = unit;
+            vec![Effect::SavePreferences(state.preferences())]
         }
         Msg::SetEventFilter(filter) => {
             state.event_filter = filter;
@@ -2069,13 +2201,19 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::RetryConnect => {
+            if state.preview_mode {
+                return Vec::new();
+            }
             state.last_error = None;
+            state.reconnect.generation += 1;
+            state.reconnect.attempt = 0;
+            state.reconnect.scheduled_ms = None;
             state.connection = ConnectionStatus::Connecting;
             vec![Effect::Bootstrap]
         }
         Msg::ToggleSwitch { path, on } => {
             if !state.preview_mode && !state.connection.is_connected() {
-                state.last_error = Some("Offline — unable to update device".to_owned());
+                row_offline(state, &path);
                 return Vec::new();
             }
             let target_schema = state
@@ -2136,7 +2274,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
         } => {
             if !state.preview_mode && !state.connection.is_connected() {
                 if commit {
-                    state.last_error = Some("Offline — unable to update light".to_owned());
+                    row_offline(state, &path);
                 }
                 return Vec::new();
             }
@@ -2270,7 +2408,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
         }
         Msg::StepThermostat { path, delta_c } => {
             if !state.preview_mode && !state.connection.is_connected() {
-                state.last_error = Some("Offline — unable to update thermostat".to_owned());
+                row_offline(state, &path);
                 return Vec::new();
             }
             let key = (path.clone(), "thermostat@1".to_owned());
@@ -2320,7 +2458,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
         Msg::RequestLock { path, locked } => send_lock_request(state, path, locked),
         Msg::ArmLockConfirm { path, locked } => {
             if !state.preview_mode && !state.connection.is_connected() {
-                state.last_error = Some("Offline — unable to update lock".to_owned());
+                row_offline(state, &path);
                 return Vec::new();
             }
             let observed_locked = state
@@ -2328,9 +2466,11 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 .and_then(|v| v.get("locked"))
                 .and_then(Value::as_bool);
             if observed_locked.is_none() {
-                state.last_error = Some(
-                    "This lock's state is unknown — nothing was sent".to_owned(),
+                let sentence = format!(
+                    "{} hasn't said whether it's locked, so nothing was sent.",
+                    human_thing_name(&path)
                 );
+                row_failure(state, &path, sentence);
                 return Vec::new();
             }
             state.lock_confirm = Some(LockConfirm {
@@ -2352,11 +2492,11 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             // The confirm names its own path and target, so a strip left on screen can never
             // actuate a different lock or the opposite direction.
             if confirm.path != path || confirm.target_locked != locked {
-                state.last_error = Some("That confirmation no longer matches — nothing was sent".to_owned());
+                row_failure(state, &path, "That confirmation no longer matches. Nothing was sent.");
                 return Vec::new();
             }
             if confirm.ticks_left == 0 {
-                state.last_error = Some("That confirmation expired — nothing was sent".to_owned());
+                row_failure(state, &path, "That confirmation expired. Nothing was sent.");
                 return Vec::new();
             }
             // Fire-time precondition re-check: the lock must still be where it was when armed.
@@ -2366,15 +2506,18 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 .and_then(|v| v.get("locked"))
                 .and_then(Value::as_bool);
             if current.is_none() || current != confirm.observed_locked {
-                state.last_error =
-                    Some("The lock changed since you asked — nothing was sent".to_owned());
+                let sentence = format!(
+                    "{} changed since you asked. Nothing was sent.",
+                    human_thing_name(&path)
+                );
+                row_failure(state, &path, sentence);
                 return Vec::new();
             }
             send_lock_request(state, confirm.path, confirm.target_locked)
         }
         Msg::ArmCoverConfirm { path, position } => {
             if !state.preview_mode && !state.connection.is_connected() {
-                state.last_error = Some("Offline — unable to move door".to_owned());
+                row_offline(state, &path);
                 return Vec::new();
             }
             let observed_position = state
@@ -2412,8 +2555,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             if confirm.path != path
                 || (confirm.target_position - position.clamp(0.0, 1.0)).abs() > CAS_TOLERANCE
             {
-                state.last_error =
-                    Some("That confirmation no longer matches — nothing was sent".to_owned());
+                row_failure(state, &path, "That confirmation no longer matches. Nothing was sent.");
                 return Vec::new();
             }
             let current = state
@@ -2427,8 +2569,11 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 })
                 .map(|raw| raw.clamp(0.0, 1.0) as f32);
             if confirm.observed_position.is_some() && current != confirm.observed_position {
-                state.last_error =
-                    Some("The door moved since you asked — nothing was sent".to_owned());
+                let sentence = format!(
+                    "{} moved since you asked. Nothing was sent.",
+                    human_thing_name(&path)
+                );
+                row_failure(state, &path, sentence);
                 return Vec::new();
             }
             state.cover_drag.remove(&confirm.path);
@@ -2455,7 +2600,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
         } => {
             if !state.preview_mode && !state.connection.is_connected() {
                 if commit {
-                    state.last_error = Some("Offline — unable to move door".to_owned());
+                    row_offline(state, &path);
                 }
                 return Vec::new();
             }
@@ -2470,9 +2615,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             // only sender is `Msg::ConfirmCover`, behind the inline confirm strip.
             if commit && state.is_critical_schema(target_schema) {
                 state.cover_confirm = None;
-                state.last_error = Some(
-                    "Confirm the move first — nothing was sent".to_owned(),
-                );
+                row_failure(state, &path, "Confirm the move first. Nothing was sent.");
                 return Vec::new();
             }
             let label = if clamped <= 0.01 { "closed" } else { "open" };
@@ -2526,7 +2669,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             };
             if approved && state.approvals[pos].payload.is_none() {
                 state.last_error = Some(
-                    "Cannot allow without the originating request payload (blind approval blocked)"
+                    "This app didn't receive the exact change, so it can't be allowed from here. Deny it, or ask for it again."
                         .to_owned(),
                 );
                 return Vec::new();
@@ -2542,15 +2685,15 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                         expires_at: ask.expires_at.clone(),
                         approved,
                         reason: Some(if approved {
-                            "Allowed via Totem".to_owned()
+                            "Allowed in the Totem app".to_owned()
                         } else {
-                            "Dismissed via Totem".to_owned()
+                            "Denied in the Totem app".to_owned()
                         }),
                     },
                 }];
             }
             if !state.preview_mode {
-                state.last_error = Some("Offline — unable to send decision".to_owned());
+                state.last_error = Some("The hub is offline, so your answer wasn't sent. Reconnect, then try again.".to_owned());
                 return Vec::new();
             }
             let item = state.approvals.remove(pos);
@@ -2651,7 +2794,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             if !armed && scene_touches_critical(state, &scene_id) {
                 state.scene_activate_armed = Some(scene_id);
                 state.routines_status = Some(
-                    "This scene changes a lock or door — confirm to activate it".to_owned(),
+                    "This scene changes a lock or door. Press it again to confirm.".to_owned(),
                 );
                 return Vec::new();
             }
@@ -2704,7 +2847,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             // The two-step is enforced here, not only by which control the view offers.
             if !state.scene_inspector.delete_armed || state.scene_inspector.id != id {
                 state.routines_status =
-                    Some("Confirm the delete first — nothing was removed".to_owned());
+                    Some("Confirm the delete first. Nothing was removed.".to_owned());
                 return Vec::new();
             }
             let removed = state
@@ -2761,6 +2904,12 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
         Msg::ToggleAdapterExpanded(principal) => {
             if !state.expanded_adapters.remove(&principal) {
                 state.expanded_adapters.insert(principal);
+            }
+            Vec::new()
+        }
+        Msg::ToggleDevPanel(panel) => {
+            if !state.dev_panels.remove(&panel) {
+                state.dev_panels.insert(panel);
             }
             Vec::new()
         }
@@ -3061,7 +3210,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 // A stale proposal fails closed: it may be discarded, never applied.
                 state.routine_proposal = Some(proposal);
                 state.routines_status = Some(
-                    "That proposal is out of date — describe the routine again".to_owned(),
+                    "That suggestion is out of date. Describe the routine again.".to_owned(),
                 );
                 return Vec::new();
             }
@@ -3206,80 +3355,112 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             }
             Vec::new()
         }
-        Msg::OpenDeviceSetup(bridge_id) => {
-            if let Some(bridge) = state.discovered.iter().find(|d| d.id == bridge_id) {
-                state.setup_modal.bridge_id = Some(bridge_id);
-                state.setup_modal.read_only_mirror =
-                    bridge.kind == DiscoveryKind::HomeAssistant && bridge.read_only_mirror;
-                state.setup_modal.pairing_code.clear();
-                state.setup_modal.token_input.clear();
-            }
-            Vec::new()
-        }
-        Msg::CloseDeviceSetup => {
-            state.setup_modal.bridge_id = None;
-            state.setup_modal.token_input.clear();
-            state.setup_modal.pairing_code.clear();
-            Vec::new()
-        }
-        Msg::ToggleSetupReadOnlyMirror => {
-            state.setup_modal.read_only_mirror = !state.setup_modal.read_only_mirror;
-            Vec::new()
-        }
-        Msg::CompleteDeviceSetup => {
-            let Some(bridge_id) = state.setup_modal.bridge_id.clone() else {
+        Msg::SubmitConnect => {
+            if !state.connect.can_submit() {
                 return Vec::new();
+            }
+            let base_url = match normalize_address(&state.connect.address.text) {
+                Ok(url) => url,
+                Err(err) => {
+                    state.connect.notice = Some(describe(&err, "").sentence());
+                    return Vec::new();
+                }
             };
-            let Some(pos) = state.discovered.iter().position(|d| d.id == bridge_id) else {
-                state.setup_modal.bridge_id = None;
-                return Vec::new();
+            state.connect.address = TextEdit::new(&base_url);
+            state.connect.notice = None;
+            state.connect.submitting = true;
+            state.config = ConnectionConfig {
+                base_url,
+                token: Some(state.connect.token.text.trim().to_owned()),
             };
-            if !state.setup_modal.can_submit(&state.discovered[pos]) {
-                state.last_error = Some("Enter the required local pairing credentials first.".to_owned());
+            if let Some(home) = state.homes.iter_mut().find(|h| h.id == state.active_home_id) {
+                home.url = state.config.base_url.clone();
+                home.token = state.config.token.clone();
+            }
+            clear_hub_derived_state(state);
+            state.last_error = None;
+            begin_connecting(state);
+            vec![Effect::Bootstrap]
+        }
+        Msg::ExploreDemo => {
+            let mut demo = State::new_preview(state.config.clone());
+            demo.app_handle = state.app_handle.take();
+            demo.color_scheme = state.color_scheme;
+            demo.reconnect.generation = state.reconnect.generation + 1;
+            demo.persist_connection = state.persist_connection;
+            demo.devices.unit = state.devices.unit;
+            demo.connect.address = std::mem::replace(&mut state.connect.address, TextEdit::new(""));
+            *state = demo;
+            Vec::new()
+        }
+        Msg::OpenConnect => {
+            state.home_switcher_open = false;
+            state.add_home_open = false;
+            state.connect.open = true;
+            state.connect.submitting = false;
+            state.connect.notice = None;
+            if state.preview_mode {
+                // Leaving the demo: none of its sample data may follow the person to a real hub.
+                clear_hub_derived_state(state);
+                state.preview_mode = false;
+                state.connection = ConnectionStatus::SignedOut;
+            }
+            Vec::new()
+        }
+        Msg::SignOut => {
+            clear_hub_derived_state(state);
+            state.preview_mode = false;
+            state.hub_info = None;
+            state.connection_problem = None;
+            state.last_error = None;
+            state.reconnect = Reconnect {
+                generation: state.reconnect.generation + 1,
+                ..Reconnect::default()
+            };
+            state.config.token = None;
+            for home in &mut state.homes {
+                home.token = None;
+            }
+            state.section = Section::Home;
+            state.connect.open = true;
+            state.connect.submitting = false;
+            state.connect.notice = None;
+            state.connect.token.clear();
+            state.connect.address = TextEdit::new(&state.config.base_url);
+            state.connection = ConnectionStatus::SignedOut;
+            vec![Effect::ForgetConnection]
+        }
+        Msg::ReconnectDue(generation) => {
+            let offline = matches!(state.connection, ConnectionStatus::Offline { preview: false, .. });
+            if generation != state.reconnect.generation || !offline || state.preview_mode {
                 return Vec::new();
             }
-            if !state.preview_mode {
-                state.setup_modal.bridge_id = None;
-                state.setup_modal.token_input.clear();
-                state.setup_modal.pairing_code.clear();
-                state.last_error = Some(
-                    "Live adapter pairing is not yet exposed by this hub endpoint.".to_owned(),
-                );
-                return Vec::new();
-            }
-            state.setup_modal.bridge_id = None;
-            state.setup_modal.token_input.clear();
-            state.setup_modal.pairing_code.clear();
-            let bridge = &mut state.discovered[pos];
-            bridge.configured = true;
-            bridge.read_only_mirror =
-                bridge.kind == DiscoveryKind::HomeAssistant && state.setup_modal.read_only_mirror;
-            let principal = format!("/adapters/{}", bridge.adapter_name);
-            let sandbox =
-                if bridge.kind == DiscoveryKind::HomeAssistant && bridge.read_only_mirror {
-                    "Local network · Read-only mirror".to_owned()
-                } else {
-                    "Local network only".to_owned()
+            state.reconnect.scheduled_ms = None;
+            state.connection = ConnectionStatus::Connecting;
+            vec![Effect::Bootstrap]
+        }
+        Msg::ApprovalsLoaded(list) => {
+            apply_hub_approvals(state, list);
+            Vec::new()
+        }
+        Msg::HubInfoLoaded(info) => {
+            state.hub_info = Some(info);
+            Vec::new()
+        }
+        Msg::IntegrationsLoaded(list) => {
+            for payload in list {
+                let Some(id) = payload.get("id").and_then(Value::as_str) else {
+                    continue;
                 };
-            let grants = if bridge.kind == DiscoveryKind::HomeAssistant && bridge.read_only_mirror {
-                2
-            } else {
-                3
-            };
-            let adapter_name = bridge.adapter_name.clone();
-            if let Some(existing) = state.adapters.iter_mut().find(|a| a.principal == principal) {
-                existing.sandbox = sandbox;
-                existing.grants = grants;
-                existing.health = AdapterHealthKind::Running;
-            } else {
-                state.adapters.push(AdapterSummary {
-                    name: adapter_name,
-                    principal,
-                    mounted_paths: 4,
-                    sandbox,
-                    grants,
-                    health: AdapterHealthKind::Running,
-                });
+                if id.is_empty() || id.contains('/') {
+                    continue;
+                }
+                let key = (
+                    format!("{INTEGRATION_PATH_PREFIX}{id}"),
+                    INTEGRATION_STATUS_SCHEMA.to_owned(),
+                );
+                // A retained fact that already arrived over the stream is at least as new.
+                state.values.entry(key).or_insert(payload);
             }
             Vec::new()
         }
@@ -3315,24 +3496,21 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 state.add_home_open = false;
                 state.add_home_token.clear();
                 state.last_error = None;
-                if switching_hub {
+                if switching_hub || state.preview_mode {
                     clear_hub_derived_state(state);
                 }
-                state.connection = ConnectionStatus::Connecting;
+                begin_connecting(state);
                 return vec![Effect::Bootstrap];
             }
             Vec::new()
         }
         Msg::SubmitAddHome => {
             let name = state.add_home_name.text.trim().to_owned();
-            let raw_url = state.add_home_url.text.trim().trim_end_matches('/').to_owned();
-            if name.is_empty() || raw_url.is_empty() {
+            if name.is_empty() {
                 return Vec::new();
             }
-            let url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
-                raw_url
-            } else {
-                format!("http://{raw_url}")
+            let Ok(url) = normalize_address(&state.add_home_url.text) else {
+                return Vec::new();
             };
             let token = {
                 let t = state.add_home_token.text.trim();
@@ -3363,13 +3541,26 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.add_home_token.clear();
             state.last_error = None;
             clear_hub_derived_state(state);
-            state.connection = ConnectionStatus::Connecting;
+            begin_connecting(state);
             vec![Effect::Bootstrap]
         }
         Msg::SnapshotLoaded(snap) => {
+            if state.connect.open && !state.connect.submitting {
+                // A late answer for a connection the person already walked away from.
+                return Vec::new();
+            }
             state.preview_mode = false;
             state.last_error = None;
             state.timeline_lag_note = None;
+            state.connect.open = false;
+            state.connect.submitting = false;
+            state.connect.notice = None;
+            state.connect.token.clear();
+            state.connection_problem = None;
+            state.reconnect = Reconnect {
+                generation: state.reconnect.generation + 1,
+                ..Reconnect::default()
+            };
             state.connection = ConnectionStatus::Connected {
                 bus_id: snap.health.bus_id.clone(),
                 principal: snap.grants.principal.clone(),
@@ -3415,10 +3606,6 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.routines_live = false;
             state.flow_rollback.clear();
             state.flow_removed.clear();
-            state.discovered.clear();
-            state.setup_modal.bridge_id = None;
-            state.setup_modal.token_input.clear();
-            state.setup_modal.pairing_code.clear();
             state.selected_event_id = None;
             if let Some(selected) = state.selected_room.as_deref()
                 && !state.rooms().iter().any(|r| r.label == selected)
@@ -3428,6 +3615,12 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.adapters = derive_adapters_from_snapshot(&state.things, &state.grants);
             let mut effects = vec![Effect::StartSse];
             effects.extend(routines_list_effects());
+            if state.persist_connection {
+                effects.push(Effect::SaveConnection(SavedConnection {
+                    url: state.config.base_url.clone(),
+                    token: state.config.token.clone(),
+                }));
+            }
             effects
         }
         Msg::SseControl(ctrl) => {
@@ -3444,16 +3637,13 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                         };
                     }
                 }
-                StreamControl::Revoked { reason } => {
-                    state.connection = ConnectionStatus::Offline {
-                        preview: state.preview_mode,
-                        reason: Some(reason.clone()),
-                    };
-                    state.last_error = Some(format!("Session revoked: {reason}"));
+                StreamControl::Revoked { .. } => {
+                    // The hub's own reason names internals; the person only needs to sign in again.
+                    return update(state, Msg::TransportOffline(HubError::SessionEnded));
                 }
                 StreamControl::Lagged { dropped } => {
                     // Surface lag quietly in Timeline rather than showing an alarming error banner.
-                    state.timeline_lag_note = Some(format!("{dropped} earlier events omitted"));
+                    state.timeline_lag_note = Some(format!("{dropped} earlier items not shown"));
                 }
                 StreamControl::Heartbeat { .. } => {}
             }
@@ -3483,19 +3673,57 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             }
             Vec::new()
         }
-        Msg::TransportOffline(reason) => {
+        Msg::TransportOffline(err) => {
+            if state.preview_mode || (state.connect.open && !state.connect.submitting) {
+                // Nothing is connected: a late failure from an abandoned attempt.
+                return Vec::new();
+            }
+            let plain = describe(&err, display_host(&state.config.base_url));
+            if state.connect.open || err.needs_new_token() {
+                // A failed first connection, or a token the hub no longer accepts: back to the
+                // Connect screen, with the reason beside the field to fix.
+                state.connect.open = true;
+                state.connect.submitting = false;
+                state.connect.notice = Some(plain.sentence());
+                state.connect.address = TextEdit::new(&state.config.base_url);
+                state.connection = ConnectionStatus::SignedOut;
+                state.connection_problem = None;
+                if err.needs_new_token() {
+                    state.connect.token.clear();
+                    state.config.token = None;
+                    if state.persist_connection {
+                        // A token the hub refuses must not be offered again on the next launch.
+                        return vec![Effect::ForgetConnection];
+                    }
+                }
+                return Vec::new();
+            }
             state.connection = ConnectionStatus::Offline {
-                preview: state.preview_mode,
-                reason: Some(reason),
+                preview: false,
+                reason: Some(plain.sentence()),
             };
-            Vec::new()
+            state.connection_problem = Some(plain);
+            if !err.is_transient() {
+                // Waiting will not fix a wrong address or an old hub; Retry stays available.
+                state.reconnect.scheduled_ms = None;
+                return Vec::new();
+            }
+            let delay_ms = reconnect_delay_ms(state.reconnect.attempt);
+            state.reconnect.attempt = state.reconnect.attempt.saturating_add(1);
+            state.reconnect.scheduled_ms = Some(delay_ms);
+            vec![Effect::ScheduleReconnect {
+                delay_ms,
+                generation: state.reconnect.generation,
+            }]
         }
         Msg::RequestFailed {
             message,
             rollback,
             approval_id,
         } => {
-            state.last_error = Some(message);
+            if !crate::devices::ui::observe_request_failed(state, rollback.as_ref()) {
+                state.last_error = Some(message);
+            }
             if let Some(rb) = rollback {
                 let is_dimmer = rb.schema == "brightness@1";
                 let rb_path = rb.path.clone();
@@ -3561,9 +3789,9 @@ fn apply_incoming_event(state: &mut State, event: Event) -> Vec<Effect> {
         effects = apply_management_response(state, &event);
     } else {
         if let EventKind::Rejection { ref reason, .. } = event.kind {
-            state.last_error = Some(format!(
-                "{} could not be updated: {reason}",
-                human_thing_name(&event.path)
+            state.last_error = Some(crate::hub_error::rejection_sentence(
+                &human_thing_name(&event.path),
+                reason,
             ));
             // A rejection ends any compare-and-set hold on this Thing so the real state wins.
             clear_pending_for_path(state, &event.path);
@@ -3585,9 +3813,10 @@ fn apply_incoming_event(state: &mut State, event: Event) -> Vec<Effect> {
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("the adapter could not carry out that request");
-            state.last_error = Some(format!(
-                "{} could not be updated: {message} ({code})",
-                human_thing_name(&event.path)
+            state.last_error = Some(crate::hub_error::device_failure_sentence(
+                &human_thing_name(&event.path),
+                code,
+                message,
             ));
             clear_pending_for_path(state, &event.path);
             rollback_inflight(state, &event.path);
@@ -3606,6 +3835,10 @@ fn apply_incoming_event(state: &mut State, event: Event) -> Vec<Effect> {
                 // A stale intermediate while a compare-and-set is in flight: recorded in the
                 // Timeline, but never allowed to bounce the control the person is holding.
             }
+        }
+        // A device command's answer is shown on its own row, not in the global banner.
+        if crate::devices::ui::observe_event(state, &event) {
+            state.last_error = None;
         }
 
         if event.schema == "grant.ask@1"
@@ -3684,6 +3917,75 @@ fn apply_incoming_event(state: &mut State, event: Event) -> Vec<Effect> {
     effects
 }
 
+/// Replaces the pending approvals with the hub's list, which survives reconnects.
+///
+/// An approval this app already saw live keeps what it learned then (the exact change, so it
+/// can be allowed); one only known from the list can still be denied.
+fn apply_hub_approvals(state: &mut State, list: Vec<crate::integrations::HubApproval>) {
+    let mut next = Vec::with_capacity(list.len());
+    for item in list {
+        if let Some(known) = state.approvals.iter().find(|a| a.ask.approval_id == item.id) {
+            next.push(known.clone());
+            continue;
+        }
+        let thing_id = state
+            .things
+            .iter()
+            .find(|t| t.primary_path == item.device_path)
+            .map(|t| t.thing_id.clone())
+            .unwrap_or(ThingId {
+                id: String::new(),
+                generation: 0,
+            });
+        let name = if item.device_name.trim().is_empty() {
+            human_thing_name(&item.device_path)
+        } else {
+            item.device_name.clone()
+        };
+        let actor = if item.requested_by.trim().is_empty() {
+            human_actor_name(&item.principal)
+        } else {
+            item.requested_by.clone()
+        };
+        let headline = describe_approval_headline(&item.principal, &item.device_path, &item.schema, None)
+            .replacen(&human_actor_name(&item.principal), &actor, 1)
+            .replace(&human_thing_name(&item.device_path), &name);
+        next.push(PendingApproval {
+            ask: GrantAskPayload {
+                approval_id: item.id,
+                correlation_id: item.correlation_id,
+                payload_hash: item.payload_hash,
+                expires_at: item.expires_at,
+                principal: item.principal,
+                thing_id,
+                path: item.device_path,
+                schema: item.schema,
+                request_event_id: String::new(),
+                reason: item.reason,
+            },
+            provenance: Provenance::default(),
+            payload: None,
+            headline,
+            submitting: false,
+        });
+    }
+    state.approvals = next;
+}
+
+/// Starts a fresh connection attempt to `state.config`: leaves the demo, cancels any scheduled
+/// reconnect and forgets the previous hub's identity and problem.
+fn begin_connecting(state: &mut State) {
+    state.preview_mode = false;
+    state.persist_connection = true;
+    state.hub_info = None;
+    state.connection_problem = None;
+    state.reconnect = Reconnect {
+        generation: state.reconnect.generation + 1,
+        ..Reconnect::default()
+    };
+    state.connection = ConnectionStatus::Connecting;
+}
+
 /// Drops everything derived from the hub the client was previously connected to.
 ///
 /// A switch that fails to reach the new hub must not keep showing the old hub's routines,
@@ -3717,6 +4019,7 @@ fn clear_hub_derived_state(state: &mut State) {
     state.cover_confirm = None;
     state.drag_origin.clear();
     state.cover_drag.clear();
+    state.devices.clear_hub_state();
     state.expanded_adapters.clear();
     state.scene_activate_armed = None;
     state.expanded_request_traces.clear();
@@ -3901,13 +4204,46 @@ fn pending_numeric_value(schema: &str, payload: &Value) -> Option<f32> {
 }
 
 /// Sends one `lock@1` request, or applies it locally in preview mode.
+/// Puts a failure sentence on the device's own row (the same place the device controls use).
+fn row_failure(state: &mut State, path: &str, sentence: impl Into<String>) {
+    state.devices.failures.insert(path.to_owned(), sentence.into());
+}
+
+/// The row sentence for a control pressed while the hub is unreachable.
+fn row_offline(state: &mut State, path: &str) {
+    let sentence = crate::devices::command::failure_sentence(
+        "hub_offline",
+        "",
+        &crate::devices::command::DeviceAction::TurnOn,
+    );
+    row_failure(state, path, sentence);
+}
+
+/// A rollback that only names the device, so a transport failure lands on its row without
+/// overwriting anything the hub reported.
+fn row_rollback(state: &State, path: &str, schema: &str) -> OptimisticRollback {
+    OptimisticRollback {
+        path: path.to_owned(),
+        schema: schema.to_owned(),
+        previous: state.latest_value(path, schema).cloned(),
+        optimistic: None,
+    }
+}
+
 fn send_lock_request(state: &mut State, path: String, locked: bool) -> Vec<Effect> {
     if !state.preview_mode && !state.connection.is_connected() {
-        state.last_error = Some("Offline — unable to update lock".to_owned());
+        row_offline(state, &path);
         return Vec::new();
     }
     let payload = json!({ "locked": locked });
     if state.connection.is_connected() {
+        let rollback = row_rollback(state, &path, "lock@1");
+        let action = if locked {
+            crate::devices::command::DeviceAction::Lock
+        } else {
+            crate::devices::command::DeviceAction::Unlock
+        };
+        state.devices.mark_pending(&path, action);
         vec![Effect::SendRequest {
             body: SubmitRequestBody {
                 path,
@@ -3916,7 +4252,7 @@ fn send_lock_request(state: &mut State, path: String, locked: bool) -> Vec<Effec
                 deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
                 caused_by: None,
             },
-            rollback: None,
+            rollback: Some(rollback),
         }]
     } else {
         state
@@ -4806,7 +5142,7 @@ fn describe_emit_action(action: &Value) -> String {
     let schema = str_field(action, "schema").unwrap_or_default();
     let payload = action.get("payload_override");
     let name = if target.trim().is_empty() {
-        "a thing".to_owned()
+        "a device".to_owned()
     } else {
         human_thing_name(target)
     };
@@ -5015,19 +5351,19 @@ fn outcome_flag(value: Option<&Value>) -> bool {
 /// Human summary of a provenance field, accepting either an object or a plain label.
 fn provenance_summary(value: Option<&Value>) -> String {
     let Some(value) = value else {
-        return "adapter".to_owned();
+        return "Integration".to_owned();
     };
     if let Some(text) = value.as_str() {
         let trimmed = text.trim();
         return if trimmed.is_empty() {
-            "adapter".to_owned()
+            "Integration".to_owned()
         } else {
             trimmed.to_owned()
         };
     }
     serde_json::from_value::<Provenance>(value.clone())
         .map(|provenance| provenance.summary().to_owned())
-        .unwrap_or_else(|_| "adapter".to_owned())
+        .unwrap_or_else(|_| "Integration".to_owned())
 }
 
 /// Lowercase, dash-separated slug bounded in length (`"Movie Night"` -> `"movie-night"`).
@@ -5510,7 +5846,7 @@ fn cover_request_payload(state: &State, path: &str, clamped: f64) -> (&'static s
 /// Sends one cover or blind position request.
 fn send_cover_request(state: &mut State, path: String, position: f32) -> Vec<Effect> {
     if !state.preview_mode && !state.connection.is_connected() {
-        state.last_error = Some("Offline — unable to move door".to_owned());
+        row_offline(state, &path);
         return Vec::new();
     }
     let clamped = (f64::from(position.clamp(0.0, 1.0)) * 100.0).round() / 100.0;
@@ -5535,6 +5871,11 @@ fn send_cover_request(state: &mut State, path: String, position: f32) -> Vec<Eff
             optimistic: None,
         },
     );
+    let rollback = row_rollback(state, &path, target_schema);
+    let pct = (clamped * 100.0).round() as u32;
+    state
+        .devices
+        .mark_pending(&path, crate::devices::command::DeviceAction::MoveCover(pct));
     vec![Effect::SendRequest {
         body: SubmitRequestBody {
             path,
@@ -5543,7 +5884,7 @@ fn send_cover_request(state: &mut State, path: String, position: f32) -> Vec<Eff
             deadline_ms: COVER_REQUEST_DEADLINE_MS,
             caused_by: None,
         },
-        rollback: None,
+        rollback: Some(rollback),
     }]
 }
 
@@ -5577,7 +5918,7 @@ fn thing_label(thing: &ThingRecord) -> String {
     )
 }
 
-fn push_local_preview_event(state: &mut State, path: &str, schema: &str, payload: Value) {
+pub(crate) fn push_local_preview_event(state: &mut State, path: &str, schema: &str, payload: Value) {
     if !state.preview_mode {
         return;
     }
@@ -5649,7 +5990,7 @@ fn derive_adapters_from_snapshot(things: &[ThingRecord], grants: &[Grant]) -> Ve
             AdapterSummary {
                 name,
                 mounted_paths: owners.get(&principal).copied().unwrap_or(0),
-                sandbox: "—".to_owned(),
+                sandbox: "Not reported".to_owned(),
                 grants: grant_counts.get(&principal).copied().unwrap_or(0),
                 principal,
                 health: AdapterHealthKind::Running,
@@ -5664,7 +6005,8 @@ pub fn human_actor_name(principal: &str) -> String {
         "/principals/root" => "You".to_owned(),
         "/principals/home-agent" => "Assistant".to_owned(),
         "/adapters/flow-engine" => "Routine".to_owned(),
-        "/adapters/http-webhook" => "External message".to_owned(),
+        "/adapters/http-webhook" => "Outside message".to_owned(),
+        "/adapters/homekit-controller" => "HomeKit".to_owned(),
         "/adapters/presence" => "Presence sensor".to_owned(),
         "/system/bus" => "Totem".to_owned(),
         other => human_thing_name(other),
@@ -5701,7 +6043,7 @@ pub fn human_event_headline(ev: &Event) -> String {
     match ev.schema.as_str() {
         "grant.ask@1" => "Paused for your approval".to_owned(),
         "grant.approved@1" => "Allowed by you".to_owned(),
-        "grant.denied@1" => "Dismissed by you".to_owned(),
+        "grant.denied@1" => "Denied by you".to_owned(),
         "webhook.inbound@1" => {
             if let Some(note) = ev.payload.get("note").and_then(Value::as_str) {
                 format!("Delivery notice: \"{note}\"")
@@ -5813,7 +6155,7 @@ pub fn human_event_headline(ev: &Event) -> String {
                 Some("unlocked") => "Unlocked".to_owned(),
                 _ => {
                     let fallback = crate::protocol::human_fallback_value(&ev.payload);
-                    if fallback == "—" {
+                    if fallback == crate::protocol::NO_DATA {
                         "Updated".to_owned()
                     } else {
                         fallback
@@ -5827,7 +6169,7 @@ pub fn human_event_headline(ev: &Event) -> String {
                 .get("target_celsius")
                 .and_then(Value::as_f64)
                 .map(|t| format!("{t:.1}°"))
-                .unwrap_or_else(|| "—".to_owned());
+                .unwrap_or_else(|| "an unknown temperature".to_owned());
             let verb = match ev.payload.get("mode").and_then(Value::as_str) {
                 Some("cool") => "Cooling to",
                 Some("heat") => "Heating to",
@@ -5841,7 +6183,7 @@ pub fn human_event_headline(ev: &Event) -> String {
                 .get("celsius")
                 .and_then(Value::as_f64)
                 .map(|t| format!("{t:.1}°"))
-                .unwrap_or_else(|| "—".to_owned());
+                .unwrap_or_else(|| "with no reading".to_owned());
             format!("Temperature {c}")
         }
         "motion@1" => {
@@ -5863,7 +6205,7 @@ pub fn human_event_headline(ev: &Event) -> String {
                 return "Confirmed".to_owned();
             }
             let summary = crate::protocol::summarize_payload(&ev.schema, &ev.payload);
-            if summary == "—" || summary.starts_with('{') || summary.starts_with('[') {
+            if summary == crate::protocol::NO_DATA || summary.starts_with('{') || summary.starts_with('[') {
                 match ev.kind {
                     EventKind::Request { .. } => format!("{actor} requested update"),
                     EventKind::Response { .. } => "Confirmed".to_owned(),
@@ -5880,12 +6222,12 @@ pub fn human_event_headline(ev: &Event) -> String {
 pub fn human_event_context(ev: &Event) -> String {
     let room = human_room_name(&parent_prefix(&ev.path));
     if ev.provenance.is_tainted_llm() {
-        format!("{room} · Triggered by an external message")
+        format!("In {room}, started by an outside message")
     } else if ev.provenance.tainted_by_external {
-        "External webhook · Untrusted source".to_owned()
+        "From an outside message the hub doesn't trust".to_owned()
     } else {
         let actor = human_actor_name(&ev.emitter);
-        format!("{room} · {actor}")
+        format!("In {room}, by {actor}")
     }
 }
 
@@ -5894,7 +6236,26 @@ pub fn is_controllable_thing(thing: &ThingRecord) -> bool {
     thing.schemas_accepted.iter().any(|sc| {
         matches!(
             sc.as_str(),
-            "switch@1" | "brightness@1" | "thermostat@1" | "lock@1" | "cover@1"
+            "switch@1"
+                | "brightness@1"
+                | "thermostat@1"
+                | "lock@1"
+                | "cover@1"
+                | "blind@1"
+                | "outlet@1"
+                | "fan@1"
+                | "color@1"
+                | "color_temp@1"
+                | "media_player@1"
+                | "tv.request@1"
+                | "vacuum@1"
+                | "valve@1"
+                | "valve.request@1"
+                | "irrigation.control@1"
+                | "security_system@1"
+                | "security_system.request@1"
+                | "alarm.control@1"
+                | "printer3d@1"
         )
     })
 }
@@ -6145,7 +6506,7 @@ pub fn format_time_12h(hour: u8, minute: u8) -> String {
     format!("{h12}:{minute:02} {suffix}")
 }
 
-fn lowercase_first(input: &str) -> String {
+pub(crate) fn lowercase_first(input: &str) -> String {
     let mut chars = input.chars();
     match chars.next() {
         Some(first) => format!("{}{}", first.to_ascii_lowercase(), chars.as_str()),
@@ -6585,13 +6946,14 @@ mod tests {
             ))),
         );
 
+        let row = s.devices.failures.get(path).map(String::as_str);
         assert!(
-            s.last_error
-                .as_deref()
-                .is_some_and(|message| message.contains("confirmation_timeout")),
-            "an unconfirmed move must be reported, got {:?}",
-            s.last_error
+            row.is_some_and(|message| message.contains("didn't confirm")
+                && !message.contains("confirmation_timeout")),
+            "an unconfirmed move must be reported in words on the door's row, got {row:?}"
         );
+        assert_eq!(s.last_error, None, "the row says it; the banner stays quiet");
+        assert!(s.devices.pending.is_empty(), "the door is no longer shown as moving");
         assert!(
             !s.pending_sets
                 .keys()
@@ -6659,9 +7021,13 @@ mod tests {
         assert!(s.flows.is_empty());
         assert!(s.scenes.is_empty());
         assert!(!s.routines_live);
-        assert_eq!(effects.len(), 3);
+        assert_eq!(effects.len(), 4);
         assert_eq!(effects[0], Effect::StartSse);
-        for effect in &effects[1..] {
+        assert!(
+            matches!(&effects[3], Effect::SaveConnection(saved) if saved.url == s.config.base_url),
+            "a working connection is saved for the next launch"
+        );
+        for effect in &effects[1..3] {
             match effect {
                 Effect::SendManagementRequest { body } => {
                     assert_eq!(body.path, FLOW_MANAGEMENT_PATH);
@@ -6930,7 +7296,7 @@ mod tests {
             report.actions[0].at_timestamp.as_deref(),
             Some("2026-12-01T19:00:00Z")
         );
-        assert_eq!(report.actions[0].provenance, "adapter");
+        assert_eq!(report.actions[0].provenance, "Integration");
         assert!(!report.actions[0].unresolved);
         assert_eq!(report.traces.len(), 1);
         assert_eq!(report.traces[0].stage, "predicate");
@@ -7493,7 +7859,13 @@ mod tests {
             effects.is_empty(),
             "a changed precondition must cancel the request"
         );
-        assert!(s.last_error.is_some());
+        assert!(
+            s.devices
+                .failures
+                .get("/home/entry/front-lock")
+                .is_some_and(|m| m.contains("changed since you asked")),
+            "the refusal is said on the lock's own row"
+        );
 
         // An unanswered strip disarms itself.
         let _ = update(

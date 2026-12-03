@@ -1,4 +1,5 @@
-//! Headless snapshot runner rendering verification PNGs at 1280x800 @2x with zero display server.
+//! Headless snapshot runner: renders every scene in `totem_ui::snapshot_plan` to a PNG at 2x,
+//! with no display server.
 //!
 //! Usage:
 //! `cargo run --manifest-path apps/totem-ui/Cargo.toml --bin totem-ui-snap -- <out-dir>`
@@ -39,24 +40,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
 
-    let shots = [
-        ("home-dark", "dark", "home-dark.png"),
-        ("home-light", "light", "home-light.png"),
-        ("timeline-dark", "dark", "timeline-dark.png"),
-        ("routines-dark", "dark", "routines-dark.png"),
-        ("system-dark", "dark", "system-dark.png"),
-        ("system-setup-dark", "dark", "system-setup-dark.png"),
-    ];
+    // Every scene, each at its own theme and window size (`totem_ui::snapshot_plan`).
+    let all_shots = totem_ui::snapshot_plan().into_iter().map(|(scene, dark, (w, h))| {
+        (
+            scene,
+            if dark { "dark" } else { "light" },
+            out_dir.join(format!("{scene}.png")),
+            format!("{w}x{h}"),
+        )
+    });
 
-    for (scene, theme, file_name) in shots {
-        let out_path = out_dir.join(file_name);
+    for (scene, theme, out_path, size) in all_shots {
         let status = Command::new(&ui_bin)
             .arg("--snap")
             .arg(&out_path)
             .arg("--scene")
             .arg(scene)
             .arg("--size")
-            .arg("1280x800")
+            .arg(&size)
             .arg("--scale")
             .arg("2")
             .arg("--theme")

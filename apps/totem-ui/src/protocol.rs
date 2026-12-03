@@ -153,10 +153,10 @@ pub enum Origin {
 impl Origin {
     pub fn short_label(self) -> &'static str {
         match self {
-            Self::Human => "human",
-            Self::Adapter => "adapter",
-            Self::ExternalUntrusted => "external",
-            Self::LlmDerived => "llm",
+            Self::Human => "Person",
+            Self::Adapter => "Integration",
+            Self::ExternalUntrusted => "Outside message",
+            Self::LlmDerived => "Assistant",
         }
     }
 }
@@ -178,11 +178,11 @@ impl Provenance {
 
     pub fn summary(self) -> &'static str {
         if self.is_tainted_llm() {
-            "llm · tainted"
+            "Assistant, from an outside message"
         } else if self.tainted_by_external {
-            "external · tainted"
+            "From an outside message"
         } else if self.llm_derived {
-            "llm"
+            "Assistant"
         } else {
             self.origin.short_label()
         }
@@ -669,7 +669,7 @@ pub fn summarize_payload(schema: &str, payload: &Value) -> String {
             if parts.is_empty() {
                 human_fallback_value(payload)
             } else {
-                parts.join(" · ")
+                parts.join(", ")
             }
         }
         "lock@1" => match payload.get("locked").and_then(Value::as_bool) {
@@ -682,7 +682,7 @@ pub fn summarize_payload(schema: &str, payload: &Value) -> String {
             let pos = payload.get("position").and_then(Value::as_f64);
             match (state, pos) {
                 (Some(s), Some(p)) => format!(
-                    "{} · {:.0}%",
+                    "{}, {:.0}%",
                     title_case_word(s),
                     (p.clamp(0.0, 1.0) * 100.0).round()
                 ),
@@ -737,7 +737,7 @@ pub fn summarize_payload(schema: &str, payload: &Value) -> String {
             if parts.is_empty() {
                 human_fallback_value(payload)
             } else {
-                parts.join(" · ")
+                parts.join(", ")
             }
         }
         "state@1" => human_fallback_value(payload),
@@ -781,8 +781,11 @@ pub fn human_fallback_value(payload: &Value) -> String {
             return format!("{p:.0}%");
         }
     }
-    "—".to_owned()
+    NO_DATA.to_owned()
 }
+
+/// What a missing reading says: never a lone dash, never a made-up Off or Closed.
+pub const NO_DATA: &str = "No data";
 
 fn truncate_human(s: String, max_chars: usize) -> String {
     let chars: Vec<char> = s.chars().collect();

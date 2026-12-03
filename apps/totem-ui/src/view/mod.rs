@@ -1,10 +1,13 @@
 //! Pure functional Rune view layer (`fn view(&State, &mut Cx<State>) -> El`).
 //!
-//! Modern consumer-first home app with a clean 4-item left rail (Home, Timeline,
-//! Routines, System), human room list, tactile full-pill controls, visual vertical
-//! Timeline, and plain-English approval requests.
+//! Home app shell: a 4-item left rail (Home, Activity, Routines, Settings), the room list,
+//! the connection banner, and the Connect screen that replaces the shell until a hub (or the
+//! demo home) is chosen.
 
+mod connect;
 mod controls;
+mod controls_devices;
+mod empty;
 mod home;
 mod requests;
 mod routines;
@@ -52,9 +55,34 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = rune_theme_opencode::kit(dark);
     let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
 
+    if s.connect.open {
+        let screen = col()
+            .w_full()
+            .h_full()
+            .pt(safe_top)
+            .pr(safe_right)
+            .pb(safe_bottom)
+            .pl(safe_left)
+            .fill(k.c.bg_base)
+            .child(connect::view(s, k, dark));
+        return rune_kit::root(screen, Vec::new());
+    }
+
+    let window_w = cx.window_size().0;
+    let narrow = window_w < home::NARROW_WIDTH;
+    CHROME.with(|c| {
+        c.set(Chrome {
+            narrow,
+            dark,
+            demo: s.preview_mode,
+            room_picker: room_filter_applies(s.section),
+            room_picker_open: s.room_picker_open,
+        });
+    });
+
     let mut overlays = Vec::new();
     let main_pane = match s.section {
-        Section::Home => home::view(s, k, dark),
+        Section::Home => home::view(s, k, dark, window_w),
         Section::Requests => requests::view(s, k, dark),
         Section::Timeline => timeline::view(s, k, dark),
         Section::Routines => routines::view(s, k, dark),
@@ -63,6 +91,33 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     if s.home_switcher_open {
         build_home_switcher_dialog(s, k, dark, &mut overlays);
+    }
+
+    if narrow {
+        // A phone-width window: no rail. Sections move to a bar along the bottom, and the
+        // header's title opens the room list (see `workspace_header`).
+        if s.room_picker_open && room_filter_applies(s.section) {
+            build_room_picker_dialog(s, k, window_w, &mut overlays);
+        }
+        let shell = col()
+            .key("totem-shell")
+            .role("main")
+            .w_full()
+            .h_full()
+            .pt(safe_top)
+            .pr(safe_right)
+            .pl(safe_left)
+            .fill(k.c.bg_base)
+            .child(
+                row()
+                    .key("compact-pane")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .child(main_pane),
+            )
+            .child(bottom_nav(s, k, dark, safe_bottom));
+        return rune_kit::root(shell, overlays);
     }
 
     let shell = row()
@@ -103,7 +158,8 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
                         .key("brand-name")
                         .font(ty_page_title())
                         .color(k.c.text_base),
-                ),
+                )
+                .children(s.preview_mode.then(|| demo_tag(k))),
         )
         .child(
             IconButton::new(&icons::APPEARANCE)
@@ -135,7 +191,7 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
             ),
             Section::Timeline => (&icons::WAVEFORM, None, false),
             Section::Routines => (&icons::BRANCH, None, false),
-            Section::System => (&icons::SERVER, None, false),
+            Section::System => (&icons::SETTINGS_GEAR, None, false),
             Section::Requests => (&icons::SHIELD, None, false),
         };
         nav = nav.child(nav_row(k, dark, section, glyph, selected, trailing_count, attention));
@@ -166,10 +222,7 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
             ),
     );
 
-    let room_filter_active = matches!(
-        s.section,
-        Section::Home | Section::Requests | Section::Timeline
-    );
+    let room_filter_active = room_filter_applies(s.section);
 
     rooms = rooms.child(room_row(
         k,
@@ -195,8 +248,9 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
 
     let (status_color, status_sub) = match &s.connection {
         ConnectionStatus::Connected { .. } => (k.c.text_muted, "Connected"),
-        ConnectionStatus::Connecting => (signal_warn(k, dark), "Connecting…"),
-        ConnectionStatus::Offline { preview: true, .. } => (k.c.text_muted, "Preview"),
+        ConnectionStatus::Connecting => (k.c.text_muted, "Connecting…"),
+        ConnectionStatus::SignedOut => (k.c.text_muted, "Not connected"),
+        ConnectionStatus::Offline { preview: true, .. } => (k.c.text_muted, "Sample devices"),
         ConnectionStatus::Offline { preview: false, .. } => (signal_danger(k), "Offline"),
     };
 
@@ -267,6 +321,172 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
         .child(rooms)
         .child(el().key("rail-ftr-sep").w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
         .child(footer)
+}
+
+/// Sections whose lists follow the selected room.
+fn room_filter_applies(section: Section) -> bool {
+    matches!(section, Section::Home | Section::Requests | Section::Timeline)
+}
+
+/// What the current frame's chrome looks like, set once at the top of [`view`] so the shared
+/// header can switch to its compact form without every view passing the window size along.
+#[derive(Debug, Clone, Copy, Default)]
+struct Chrome {
+    narrow: bool,
+    dark: bool,
+    demo: bool,
+    room_picker: bool,
+    room_picker_open: bool,
+}
+
+thread_local! {
+    static CHROME: std::cell::Cell<Chrome> = const {
+        std::cell::Cell::new(Chrome {
+            narrow: false,
+            dark: true,
+            demo: false,
+            room_picker: false,
+            room_picker_open: false,
+        })
+    };
+}
+
+/// `true` while the current frame is laid out for a phone-width window.
+pub(super) fn is_narrow() -> bool {
+    CHROME.with(|c| c.get().narrow)
+}
+
+/// The section bar along the bottom of a narrow window: the rail's four sections.
+fn bottom_nav(s: &State, k: &Kit, dark: bool, safe_bottom: f32) -> El {
+    let mut bar = row()
+        .key("bottom-nav")
+        .role("tablist")
+        .label("Sections")
+        .w_full()
+        .h(56.0 + safe_bottom)
+        .pb(safe_bottom)
+        .px(6.0)
+        .center_y()
+        .fill(k.c.bg_deep);
+    for section in Section::RAIL {
+        let selected = s.section == section
+            || (section == Section::Home && s.section == Section::Requests);
+        let glyph = match section {
+            Section::Home => &icons::CUBE,
+            Section::Timeline => &icons::WAVEFORM,
+            Section::Routines => &icons::BRANCH,
+            Section::System | Section::Requests => &icons::SETTINGS_GEAR,
+        };
+        let waiting = (section == Section::Home && !s.approvals.is_empty())
+            .then_some(s.approvals.len());
+        let tint = if selected { k.c.text_base } else { k.c.text_muted };
+        let label = match waiting {
+            Some(n) => format!("{}, {n} waiting for approval", section.title()),
+            None => section.title().to_owned(),
+        };
+        bar = bar.child(
+            col()
+                .key(format!("bottom-{}", section.key()))
+                .role("tab")
+                .label(label)
+                .checked(selected)
+                .focusable(true)
+                .grow(1.0)
+                .min_w(0.0)
+                .h(48.0)
+                .center()
+                .gap(3.0)
+                .radius(k.radius.lg)
+                .fill(if selected { k.c.layer_02 } else { Color::TRANSPARENT })
+                .hover(k.c.hover)
+                .press(k.c.pressed)
+                .on_press_tx(move |s: &mut State, tx| dispatch(s, Msg::SelectSection(section), tx))
+                .child(
+                    row()
+                        .center_y()
+                        .gap(4.0)
+                        .child(icon(glyph, 16.0).color(if selected { k.c.icon_base } else { k.c.icon_muted }).a11y_hidden())
+                        .children(waiting.map(|n| {
+                            text(n.to_string())
+                                .font(ty_mono_sm())
+                                .color(signal_warn(k, dark))
+                                .a11y_hidden()
+                        })),
+                )
+                .child(
+                    text(section.title())
+                        .font(k.ty.text_xsmall)
+                        .color(tint)
+                        .truncate()
+                        .shrink()
+                        .a11y_hidden(),
+                ),
+        );
+    }
+    col()
+        .key("bottom-nav-wrap")
+        .w_full()
+        .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
+        .child(bar)
+}
+
+/// The room list as a sheet, for windows too narrow for the rail.
+fn build_room_picker_dialog(s: &State, k: &Kit, window_w: f32, overlays: &mut Vec<El>) {
+    let mut list = col().key("room-picker-list").w_full().gap(2.0);
+    list = list.child(room_row(
+        k,
+        "picker-room-all",
+        "All rooms",
+        s.home_things_count(),
+        s.selected_room.is_none(),
+        None,
+    ));
+    for room in s.rooms() {
+        let selected = s.selected_room.as_deref() == Some(room.label.as_str());
+        list = list.child(room_row(
+            k,
+            &format!("picker-room-{}", room.label),
+            &room.label,
+            room.count,
+            selected,
+            Some(room.label.clone()),
+        ));
+    }
+    Dialog::new("room-picker", "Rooms")
+        .open(true)
+        .fit()
+        .width((window_w - 32.0).clamp(240.0, 360.0))
+        .on_close(|s: &mut State| {
+            let _ = crate::state::update(s, Msg::ToggleRoomPicker);
+        })
+        .child(
+            col()
+                .w_full()
+                .px(10.0)
+                .pb(14.0)
+                .max_h(480.0)
+                .scroll(ScrollSpec::default())
+                .child(list),
+        )
+        .build(k, overlays);
+}
+
+/// The persistent mark that every device and event on screen is sample data.
+fn demo_tag(k: &Kit) -> El {
+    el().key("demo-tag")
+        .role("status")
+        .label("Demo home: sample devices only")
+        .h(20.0)
+        .px(7.0)
+        .center()
+        .radius(10.0)
+        .border(1.0, k.c.border_base)
+        .child(
+            text("Demo")
+                .font(k.ty.text_xsmall_medium)
+                .color(k.c.text_base)
+                .a11y_hidden(),
+        )
 }
 
 fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, overlays: &mut Vec<El>) {
@@ -357,7 +577,7 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, overlays: &mut Vec
 
     if s.add_home_open {
         let can_add = !s.add_home_name.text.trim().is_empty()
-            && !s.add_home_url.text.trim().is_empty();
+            && crate::connection::normalize_address(&s.add_home_url.text).is_ok();
         body = body.child(
             col()
                 .key("add-home-form")
@@ -391,14 +611,14 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, overlays: &mut Vec
                         .w_full()
                         .gap(4.0)
                         .child(
-                            text("Server URL")
+                            text("Hub address")
                                 .font(k.ty.text_xsmall)
                                 .color(k.c.text_muted),
                         )
                         .child(
                             TextInput::new(&s.add_home_url)
-                                .label("Server URL")
-                                .placeholder("http://totem.local:7777")
+                                .label("Hub address")
+                                .placeholder(crate::connection::DEFAULT_HUB_URL)
                                 .width(None)
                                 .on_edit(|s: &mut State| &mut s.add_home_url)
                                 .build(k)
@@ -410,14 +630,14 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, overlays: &mut Vec
                         .w_full()
                         .gap(4.0)
                         .child(
-                            text("Access token (optional)")
+                            text("Access token")
                                 .font(k.ty.text_xsmall)
                                 .color(k.c.text_muted),
                         )
                         .child(
                             TextInput::new(&s.add_home_token)
                                 .label("Access token")
-                                .placeholder("Paste Totem access token…")
+                                .placeholder("Paste the access token")
                                 .secure()
                                 .width(None)
                                 .on_edit(|s: &mut State| &mut s.add_home_token)
@@ -471,7 +691,15 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, overlays: &mut Vec
                     false,
                     |s: &mut State, tx| dispatch(s, Msg::ToggleAddHomeForm, tx),
                 ))
-                .children((!s.connection.is_connected()).then(|| {
+                .children(s.preview_mode.then(|| {
+                    Button::new("Connect to your hub")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Regular)
+                        .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::OpenConnect, tx))
+                        .build(k)
+                        .key("home-switcher-connect")
+                }))
+                .children((!s.preview_mode && !s.connection.is_connected()).then(|| {
                     Button::new("Reconnect")
                         .icon(&icons::REFRESH)
                         .variant(ButtonVariant::GhostMuted)
@@ -490,7 +718,7 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, overlays: &mut Vec
         .open(true)
         .fit()
         .width(420.0)
-        .description("Choose a Totem hub or add another home.")
+        .description("Choose a hub, or add another one.")
         .on_close(|s: &mut State| {
             let _ = crate::state::update(s, Msg::CloseHomeSwitcher);
         })
@@ -498,7 +726,7 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, overlays: &mut Vec
         .build(k, overlays);
 }
 
-fn totem_mark(k: &Kit, _dark: bool) -> El {
+pub(super) fn totem_mark(k: &Kit, _dark: bool) -> El {
     static MARK_PIXELS: std::sync::OnceLock<rune::Pixels> = std::sync::OnceLock::new();
     let pixels = MARK_PIXELS.get_or_init(|| {
         let p = rune::Pixels::new();
@@ -634,6 +862,10 @@ fn room_row(
 /// Shared top header bar, the same total height as the left rail header so both bottom rules
 /// meet on one continuous line.
 pub(super) fn workspace_header(k: &Kit, title: &str, trailing: El) -> El {
+    let chrome = CHROME.with(std::cell::Cell::get);
+    if chrome.narrow {
+        return compact_header(k, chrome, title, trailing);
+    }
     let left = row()
         .key("hdr-left")
         .center_y()
@@ -665,46 +897,225 @@ pub(super) fn workspace_header(k: &Kit, title: &str, trailing: El) -> El {
         .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
 }
 
-/// Optional dismissible error bar rendered beneath the header when a transport/API error occurs.
+/// The header of a narrow window: the app bar (brand, Demo tag, theme), then the page title,
+/// which opens the room list wherever lists follow the selected room.
+fn compact_header(k: &Kit, chrome: Chrome, title: &str, trailing: El) -> El {
+    let app_bar = row()
+        .key("compact-app-bar")
+        .w_full()
+        .h(44.0 + TITLEBAR_INSET)
+        .pt(TITLEBAR_INSET)
+        .px(14.0)
+        .center_y()
+        .justify_between()
+        .window_drag()
+        .child(
+            row()
+                .key("brand")
+                .center_y()
+                .gap(9.0)
+                .child(totem_mark(k, chrome.dark))
+                .child(
+                    text("Totem")
+                        .key("brand-name")
+                        .font(ty_page_title())
+                        .color(k.c.text_base),
+                )
+                .children(chrome.demo.then(|| demo_tag(k))),
+        )
+        .child(
+            IconButton::new(&icons::APPEARANCE)
+                .label(if chrome.dark {
+                    "Switch to light theme"
+                } else {
+                    "Switch to dark theme"
+                })
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::ToggleColorScheme, tx))
+                .build(k)
+                .key("theme-toggle"),
+        );
+
+    let title_el = if chrome.room_picker {
+        row()
+            .key("room-picker-btn")
+            .role("button")
+            .label(format!("{title}. Choose a room"))
+            .expanded(chrome.room_picker_open)
+            .focusable(true)
+            .h(30.0)
+            .px(8.0)
+            .ml(-8.0)
+            .min_w(0.0)
+            .shrink()
+            .center_y()
+            .gap(6.0)
+            .radius(k.radius.lg)
+            .hover(k.c.hover)
+            .press(k.c.pressed)
+            .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::ToggleRoomPicker, tx))
+            .child(
+                text(title)
+                    .key("hdr-title")
+                    .font(ty_page_title())
+                    .color(k.c.text_base)
+                    .truncate()
+                    .shrink()
+                    .a11y_hidden(),
+            )
+            .child(icon(&icons::CHEVRON_DOWN, 12.0).color(k.c.icon_muted).a11y_hidden())
+    } else {
+        text(title)
+            .key("hdr-title")
+            .font(ty_page_title())
+            .color(k.c.text_base)
+            .truncate()
+            .shrink()
+    };
+
+    col()
+        .key("workspace-header")
+        .w_full()
+        .child(app_bar)
+        .child(
+            row()
+                .key("compact-title-row")
+                .w_full()
+                .h(40.0)
+                .px(14.0)
+                .center_y()
+                .child(title_el),
+        )
+        // The page's own controls get a full row: beside the title they would squeeze it away.
+        .child(
+            row()
+                .key("compact-controls-row")
+                .w_full()
+                .px(14.0)
+                .pb(10.0)
+                .center_y()
+                .flex_wrap()
+                .gap(8.0)
+                .child(trailing),
+        )
+        .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
+}
+
+/// Banners under the header: the hub connection when it is down, then the last error.
+///
+/// Every workspace view places this right below its header, so the offline banner and its
+/// Retry are on every screen, not only Home.
 pub(super) fn error_banner(s: &State, k: &Kit) -> Option<El> {
-    let msg = s.last_error.as_deref()?;
+    let offline = offline_banner(s, k);
+    let error = s.last_error.as_deref().map(|msg| error_strip(k, msg));
+    match (offline, error) {
+        (None, None) => None,
+        (Some(one), None) | (None, Some(one)) => Some(one),
+        (Some(a), Some(b)) => Some(col().key("banners").w_full().child(a).child(b)),
+    }
+}
+
+/// "Can't reach the hub at …" with what to do and a Retry, while the hub is unreachable.
+fn offline_banner(s: &State, k: &Kit) -> Option<El> {
+    if s.preview_mode {
+        return None;
+    }
+    let connecting = s.connection == ConnectionStatus::Connecting;
+    let problem = s.connection_problem.as_ref()?;
+    let next = if s.reconnect.scheduled_ms.is_some() {
+        format!("{} Trying again automatically.", problem.next)
+    } else {
+        problem.next.clone()
+    };
     Some(
         col()
-            .key("error-banner")
+            .key("offline-banner")
             .role("alert")
             .w_full()
-            .fill(k.c.danger.bg)
+            .fill(k.c.layer_01)
             .child(
                 row()
                     .w_full()
                     .px(GUTTER)
-                    .py(8.0)
+                    .py(10.0)
                     .center_y()
                     .justify_between()
-                    .gap(12.0)
+                    .gap(16.0)
                     .child(
-                        text(msg)
-                            .font(k.ty.text_xsmall)
-                            .color(k.c.danger.fg)
+                        col()
                             .grow(1.0)
                             .min_w(0.0)
-                            .truncate()
-                            .shrink(),
+                            .gap(2.0)
+                            .child(
+                                text(&problem.what)
+                                    .key("offline-what")
+                                    .font(k.ty.text_xsmall_medium)
+                                    .color(k.c.text_base)
+                                    .w_full()
+                                    .wrap(),
+                            )
+                            .child(
+                                text(next)
+                                    .key("offline-next")
+                                    .font(k.ty.text_xsmall)
+                                    .color(k.c.text_muted)
+                                    .w_full()
+                                    .wrap(),
+                            ),
                     )
                     .child(
-                        Button::new("Dismiss")
-                            .variant(ButtonVariant::GhostMuted)
+                        Button::new(if connecting { "Connecting…" } else { "Retry" })
+                            .icon(&icons::REFRESH)
+                            .variant(ButtonVariant::Neutral)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::DismissError, tx))
+                            .disabled(connecting)
+                            .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::RetryConnect, tx))
                             .build(k)
-                            .key("error-dismiss")
-                            // A long error truncates; the action never does. Without an explicit
-                            // minimum the label was squeezed to "Dismi" beside a long message.
-                            .min_w(80.0),
+                            .key("offline-retry")
+                            .min_w(92.0),
                     ),
             )
-            .child(el().w_full().h(1.0).fill(k.c.danger.border).a11y_hidden()),
+            .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden()),
     )
+}
+
+/// Dismissible red bar for the last failed action.
+fn error_strip(k: &Kit, msg: &str) -> El {
+    col()
+        .key("error-banner")
+        .role("alert")
+        .w_full()
+        .fill(k.c.danger.bg)
+        .child(
+            row()
+                .w_full()
+                .px(GUTTER)
+                .py(8.0)
+                .center_y()
+                .justify_between()
+                .gap(12.0)
+                .child(
+                    text(msg)
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.danger.fg)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                )
+                .child(
+                    Button::new("Dismiss")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::DismissError, tx))
+                        .build(k)
+                        .key("error-dismiss")
+                        // The message wraps; the action never shrinks. Without an explicit
+                        // minimum the label was squeezed to "Dismi" beside a long message.
+                        .min_w(80.0),
+                ),
+        )
+        .child(el().w_full().h(1.0).fill(k.c.danger.border).a11y_hidden())
 }
 
 pub(super) fn signal_ok(k: &Kit) -> Color {

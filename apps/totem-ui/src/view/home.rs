@@ -9,7 +9,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Switch, TextInput};
 use rune_theme_opencode::icons;
 use serde_json::Value;
 
-use crate::protocol::{ThingRecord, summarize_payload, title_case_word};
+use crate::protocol::{NO_DATA, ThingRecord, summarize_payload, title_case_word};
 use crate::state::{
     HomeLayout, Msg, PendingApproval, Section, State, dispatch, human_thing_name,
 };
@@ -17,6 +17,8 @@ use crate::view::controls::{
     CoverBadgeTone, cover_position_pill, cover_status_badge_keyed, dimmer_pill,
     pill_action_button, pill_action_button_compact, thermostat_pill,
 };
+use crate::devices::model::{DeviceKind, Presence, Tone};
+use crate::view::controls_devices;
 use crate::view::{
     GUTTER, error_banner, signal_danger, signal_warn, ty_device_title, ty_mono_strong,
     ty_section_title, workspace_header,
@@ -24,14 +26,22 @@ use crate::view::{
 
 const CONTROL_SLOT_GRID: f32 = 184.0;
 const CONTROL_SLOT_LIST: f32 = 224.0;
+const CONTROL_SLOT_NARROW: f32 = 184.0;
+/// Below this window width Home drops to one column and tighter margins.
+pub(super) const NARROW_WIDTH: f32 = 720.0;
+/// Below this window width a two-column room grid no longer fits beside the rail.
+const ONE_COLUMN_WIDTH: f32 = 1000.0;
 
-pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
+pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
     let groups = s.grouped_things();
     let pending = s.filtered_approvals();
+    let narrow = window_w < NARROW_WIDTH;
     // `selected_room` already holds a human room label, so merged rooms title correctly.
     let active_room = s.selected_room.clone();
-    let use_grid =
-        s.home_layout == HomeLayout::Grid && s.selected_room.is_none() && groups.len() > 1;
+    let use_grid = s.home_layout == HomeLayout::Grid
+        && s.selected_room.is_none()
+        && groups.len() > 1
+        && window_w >= ONE_COLUMN_WIDTH;
 
     let layout_toggle = HomeLayout::ALL.into_iter().fold(
         row()
@@ -87,8 +97,8 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         .child(
             TextInput::new(&s.thing_search)
                 .label("Search home")
-                .placeholder("Search rooms or devices…")
-                .width(Some(212.0))
+                .placeholder(if narrow { "Search" } else { "Search rooms or devices…" })
+                .width(Some(if narrow { 120.0 } else { 212.0 }))
                 .on_edit(|s: &mut State| &mut s.thing_search)
                 .build(k)
                 .key("home-search"),
@@ -101,16 +111,23 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .clip_fade(0.0, 0.0, 0.0, 16.0)
-        .px(GUTTER)
+        .px(if narrow { 14.0 } else { GUTTER })
         .py(20.0)
         .gap(20.0);
 
-    // Calm inline pending request banner at the top of Home.
-    if let Some(first) = pending.first() {
-        body = body.child(inline_request_banner(k, dark, first, pending.len()));
+    // Safety first: smoke, CO, a leak or a triggered alarm leads Home, wherever it is.
+    if let Some(banner) = safety_banner(s, k, dark) {
+        body = body.child(banner);
     }
 
-    if groups.is_empty() {
+    // Calm inline pending request banner at the top of Home.
+    if let Some(first) = pending.first() {
+        body = body.child(inline_request_banner(k, dark, first, pending.len(), narrow));
+    }
+
+    if groups.is_empty() && s.home_things_count() == 0 {
+        body = body.child(crate::view::empty::no_devices(s, k, dark));
+    } else if groups.is_empty() {
         body = body.child(
             col()
                 .key("home-empty")
@@ -126,7 +143,10 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                 .child(
                     text("Try another room or clear the search field.")
                         .font(k.ty.text_xsmall)
-                        .color(k.c.text_muted),
+                        .color(k.c.text_muted)
+                        .align(rune::Align::Center)
+                        .w_full()
+                        .wrap(),
                 ),
         );
     } else if use_grid {
@@ -167,7 +187,11 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                 dark,
                 &room_prefix,
                 &items,
-                CONTROL_SLOT_LIST,
+                if narrow {
+                    CONTROL_SLOT_NARROW
+                } else {
+                    CONTROL_SLOT_LIST
+                },
             ));
         }
     }
@@ -189,6 +213,7 @@ fn inline_request_banner(
     dark: bool,
     item: &PendingApproval,
     total_pending: usize,
+    narrow: bool,
 ) -> El {
     let id = item.ask.approval_id.clone();
     let id_deny = id.clone();
@@ -207,20 +232,24 @@ fn inline_request_banner(
         "Details".to_owned()
     };
 
-    row()
+    // A phone-width window stacks the sentence above the actions, so neither is cut short.
+    let banner = if narrow {
+        col().gap(12.0)
+    } else {
+        row().center_y().justify_between().gap(18.0)
+    };
+    banner
         .key(format!("home-req-banner-{id}"))
         .w_full()
         .px(18.0)
         .py(14.0)
-        .center_y()
-        .justify_between()
-        .gap(18.0)
         .fill(k.c.layer_01)
         .radius(14.0)
         .border(1.0, k.c.border_base)
         .child(
             col()
-                .grow(1.0)
+                .grow(if narrow { 0.0 } else { 1.0 })
+                .w_full()
                 .min_w(0.0)
                 .gap(3.0)
                 .child(
@@ -232,26 +261,25 @@ fn inline_request_banner(
                                 .color(dot_color)
                                 .a11y_hidden(),
                         )
-                        .child(
-                            text(&item.headline)
+                        .child({
+                            let t = text(&item.headline)
                                 .font(ty_device_title())
-                                .color(k.c.text_base)
-                                .truncate()
-                                .shrink(),
-                        ),
+                                .color(k.c.text_base);
+                            if narrow { t.grow(1.0).min_w(0.0).wrap() } else { t.truncate().shrink() }
+                        }),
                 )
-                .child(
-                    text(&item.ask.reason)
+                .child({
+                    let t = text(&item.ask.reason)
                         .pl(22.0)
                         .font(k.ty.text_xsmall)
-                        .color(k.c.text_muted)
-                        .truncate()
-                        .shrink(),
-                ),
+                        .color(k.c.text_muted);
+                    if narrow { t.w_full().wrap() } else { t.truncate().shrink() }
+                }),
         )
         .child(
             row()
                 .center_y()
+                .justify_end()
                 .gap(8.0)
                 .child(
                     Button::new(review_label)
@@ -266,8 +294,8 @@ fn inline_request_banner(
                 .child(pill_action_button(
                     k,
                     dark,
-                    format!("home-req-dismiss-{id}"),
-                    "Dismiss",
+                    format!("home-req-deny-{id}"),
+                    "Deny",
                     None,
                     false,
                     item.submitting,
@@ -315,6 +343,13 @@ fn room_section(
     // `grouped_things` keys groups by human room name, so rooms merged across adapters
     // render one heading.
     let room_name = prefix.to_owned();
+    // A printer's temperature probes, or a sensor's battery Thing, show on the device itself.
+    let items: Vec<&ThingRecord> = items
+        .iter()
+        .copied()
+        .filter(|t| !crate::devices::is_folded_into_sibling(s, t))
+        .collect();
+    let items = items.as_slice();
     let mut card = col()
         .key(format!("room-card-{prefix}"))
         .w_full()
@@ -356,18 +391,37 @@ fn device_row(
 ) -> El {
     let path = &thing.primary_path;
     let name = human_thing_name(path);
-    let subtitle = human_state_subtitle(s, thing);
-    let energy = energy_weather_readout(s, thing);
-    // A read-only Thing already shows its live power / energy / weather reading in the control
-    // slot, so never print the same string twice; next to a real control the reading is appended.
-    let subtitle = match (subtitle, energy) {
-        (Some(base), Some(extra)) if base == extra => None,
-        (Some(base), Some(extra)) => Some(format!("{base} · {extra}")),
-        (Some(base), None) => Some(base),
-        (None, Some(extra)) => Some(extra),
-        (None, None) => None,
+    let view = crate::devices::view_for(s, thing);
+    let pending = s.devices.pending_label(path);
+    let subtitle = pending.clone().or_else(|| match (view.kind, &view.presence) {
+        // Doors and blinds keep their own live words (moving, obstructed, fault) and positions.
+        (DeviceKind::GarageDoor | DeviceKind::Cover | DeviceKind::Blind, Presence::Live) => {
+            human_state_subtitle(s, thing)
+        }
+        _ => view.subtitle.clone(),
+    });
+    let subtitle_tone = if pending.is_some() {
+        Tone::Neutral
+    } else {
+        match (&view.presence, &view.alert) {
+            (Presence::Live, Some(alert)) => alert.tone,
+            _ => Tone::Neutral,
+        }
     };
-    let control = project_consumer_control(s, k, dark, thing, &name, control_slot_w);
+    let control = controls_devices::slot_control(s, k, dark, thing, &view, &name, control_slot_w)
+        .unwrap_or_else(|| {
+            if view.kind == DeviceKind::Cover {
+                // A shade or awning that reports a position gets the position pill; it still
+                // arms the two-step confirm on release, exactly like a door.
+                let (_, raw) = cover_state_and_position(s, path);
+                let pos = s
+                    .effective_cover_position(path)
+                    .or_else(|| s.cover_drag.get(path.as_str()).copied())
+                    .unwrap_or(raw.unwrap_or(0.0) as f32);
+                return cover_position_pill(k, dark, path, &name, pos, control_slot_w);
+            }
+            project_consumer_control(s, k, dark, thing, &name, control_slot_w)
+        });
     // An armed lock change renders as a full-width strip beneath the row rather than inside the
     // fixed control slot: the slot is narrower than the two actions, and clipping a safety
     // confirmation is never acceptable.
@@ -384,6 +438,60 @@ fn device_row(
                     cover_confirm_strip(k, dark, path, &name, confirm.target_position)
                 })
         });
+    let strips = controls_devices::strips(s, k, dark, thing, &view, &name);
+    // While the hub is out of reach the row keeps its last known state, but its controls are
+    // dimmed and take no input until the hub is back.
+    let stale = s.showing_stale_state();
+    let inert = |el: El| if stale { el.opacity(0.38).inert() } else { el };
+
+    let mut title = row().center_y().gap(6.0).min_w(0.0).child(
+        text(&name)
+            .font(ty_device_title())
+            .color(if view.operable() { k.c.text_base } else { k.c.text_muted })
+            .truncate()
+            .shrink(),
+    );
+    if controls_devices::has_details(&view) {
+        let open = s.devices.expanded.contains(path.as_str());
+        let toggle_path = path.clone();
+        title = title.child(
+            el().key(format!("device-more-{path}"))
+                .role("button")
+                .label(format!(
+                    "{} {}",
+                    if open { "Hide" } else { "Show" },
+                    controls_devices::disclosure_label(view.kind).to_lowercase()
+                ))
+                .checked(open)
+                .focusable(true)
+                .size(22.0, 22.0)
+                .radius(11.0)
+                .center()
+                .hover(k.c.hover)
+                .press(k.c.pressed)
+                .on_press_tx(move |s: &mut State, tx| {
+                    dispatch(
+                        s,
+                        Msg::Device(crate::devices::ui::DeviceMsg::ToggleExpanded(
+                            toggle_path.clone(),
+                        )),
+                        tx,
+                    );
+                })
+                .child(
+                    icon(
+                        if open {
+                            &icons::CHEVRON_DOWN
+                        } else {
+                            &icons::CHEVRON_RIGHT
+                        },
+                        11.0,
+                    )
+                    .color(k.c.icon_base)
+                    .a11y_hidden(),
+                ),
+        );
+    }
 
     col()
         .key(format!("device-row-{path}"))
@@ -403,29 +511,20 @@ fn device_row(
                         .grow(1.0)
                         .min_w(0.0)
                         .gap(2.0)
-                        .child(
-                            row()
-                                .center_y()
-                                .gap(8.0)
-                                .child(
-                                    text(&name)
-                                        .font(ty_device_title())
-                                        .color(k.c.text_base)
-                                        .truncate()
-                                        .shrink(),
-                                ),
-                        )
+                        .child(title)
                         .children(subtitle.map(|sub| {
                             text(sub)
-                                .font(k.ty.text_xsmall)
-                                .color(k.c.text_muted)
+                                .key(format!("device-subtitle-{path}"))
+                                .font(k.ty.text_xsmall.features("'tnum' 1"))
+                                .color(controls_devices::tone_color(k, dark, subtitle_tone))
                                 .truncate()
                                 .shrink()
                         })),
                 )
                 // Strict uniform control slot so every slider, stepper, button, toggle, and readout shares one spine.
-                .child(
+                .child(inert(
                     row()
+                        .key(format!("device-slot-{path}"))
                         .w(control_slot_w)
                         .max_w(control_slot_w)
                         .min_w(0.0)
@@ -433,9 +532,83 @@ fn device_row(
                         .center_y()
                         .justify_end()
                         .child(control),
-                ),
+                )),
         )
-        .children(confirm)
+        .children(confirm.map(inert))
+        .children(strips.into_iter().map(inert))
+}
+
+/// The safety facts that lead Home: smoke, carbon monoxide, a leak, a triggered alarm.
+fn safety_banner(s: &State, k: &Kit, dark: bool) -> Option<El> {
+    // What happened, and where: two texts side by side, never joined by a separator glyph.
+    let mut lines: Vec<(String, String)> = Vec::new();
+    for thing in s
+        .things
+        .iter()
+        .filter(|t| crate::state::is_home_thing(t))
+    {
+        let view = crate::devices::view_for(s, thing);
+        if view.presence != Presence::Live {
+            continue;
+        }
+        if let Some(alert) = view.alert.filter(|a| a.tone == Tone::Danger) {
+            let room = crate::state::human_room_name(&crate::state::parent_prefix(
+                &thing.primary_path,
+            ));
+            lines.push((
+                alert.text,
+                format!("{} in {room}", human_thing_name(&thing.primary_path)),
+            ));
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let danger = signal_danger(k);
+    let _ = dark;
+    Some(
+        col()
+            .key("home-safety-banner")
+            .role("alert")
+            .label(
+                lines
+                    .iter()
+                    .map(|(what, place)| format!("{what}. {place}."))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
+            .w_full()
+            .px(18.0)
+            .py(12.0)
+            .gap(4.0)
+            .radius(14.0)
+            .fill(k.c.danger.bg.alpha(0.14))
+            .border(1.0, k.c.danger.border)
+            .children(lines.into_iter().enumerate().map(|(i, (what, place))| {
+                row()
+                    .key(format!("home-safety-line-{i}"))
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .child(icon(&icons::WARNING, 14.0).color(danger).a11y_hidden())
+                    .child(
+                        text(what)
+                            .font(ty_device_title())
+                            .color(k.c.text_base)
+                            .truncate()
+                            .shrink()
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        text(place)
+                            .font(k.ty.ui)
+                            .color(k.c.text_muted)
+                            .truncate()
+                            .shrink()
+                            .a11y_hidden(),
+                    )
+            })),
+    )
 }
 
 /// Matches a Thing accepting either the canonical schema (`"switch@1"`) or its explicit
@@ -449,7 +622,7 @@ fn accepts_schema(thing: &ThingRecord, family: &str) -> bool {
         .any(|x| x == &direct || x == &req)
 }
 
-/// Calm, clean state subtitle under a device title (`"On · 72%"`, `"Off"`, `"Locked"`, `"21.2° · Heating"`).
+/// Calm, clean state subtitle under a device title (`"On, 72%"`, `"Off"`, `"Locked"`, `"Heating, now 21.2°"`).
 pub(super) fn human_state_subtitle(s: &State, thing: &ThingRecord) -> Option<String> {
     let path = &thing.primary_path;
 
@@ -471,7 +644,7 @@ pub(super) fn human_state_subtitle(s: &State, thing: &ThingRecord) -> Option<Str
                 Some("Off".to_owned())
             }
             (true, Some(l)) => Some(format!(
-                "On · {:.0}%",
+                "On, {:.0}%",
                 (crate::state::normalize_brightness_unit(l) * 100.0).round()
             )),
             (true, None) => Some("On".to_owned()),
@@ -516,10 +689,10 @@ pub(super) fn human_state_subtitle(s: &State, thing: &ThingRecord) -> Option<Str
             return CoverLive::read(s, path).subtitle(pos);
         }
         return match (state, pos) {
-            (_, Some(p)) if (p * 100.0).round() as u32 == 0 => Some("Closed · 0%".to_owned()),
-            (_, Some(p)) => Some(format!("Open · {:.0}%", (p.clamp(0.0, 1.0) * 100.0).round())),
+            (_, Some(p)) if (p * 100.0).round() as u32 == 0 => Some("Closed".to_owned()),
+            (_, Some(p)) => Some(format!("Open, {:.0}%", (p.clamp(0.0, 1.0) * 100.0).round())),
             (Some(st), None) => Some(title_case_word(st)),
-            (None, None) => Some("Unknown".to_owned()),
+            (None, None) => Some(NO_DATA.to_owned()),
         };
     }
     if accepts_schema(thing, "thermostat") {
@@ -549,7 +722,7 @@ pub(super) fn human_state_subtitle(s: &State, thing: &ThingRecord) -> Option<Str
                     })
             });
         return match (current, mode_label) {
-            (Some(c), Some(m)) => Some(format!("{c:.1}° · {m}")),
+            (Some(c), Some(m)) => Some(format!("{m}, now {c:.1}°")),
             (Some(c), None) => Some(format!("{c:.1}°")),
             (None, Some(m)) => Some(m.to_owned()),
             (None, None) => Some("Standby".to_owned()),
@@ -608,7 +781,7 @@ fn energy_weather_parts(s: &State, thing: &ThingRecord) -> Vec<String> {
 /// The energy and weather line for a Thing, or `None` when it emits neither.
 fn energy_weather_readout(s: &State, thing: &ThingRecord) -> Option<String> {
     let parts = energy_weather_parts(s, thing);
-    (!parts.is_empty()).then(|| parts.join(" · "))
+    (!parts.is_empty()).then(|| parts.join(", "))
 }
 
 /// `true` when this Thing's `weather@1` reading already carries `field`, so a separate
@@ -702,7 +875,7 @@ fn project_consumer_control(
             label,
             Some(&icons::LOCK),
             !locked,
-            false,
+            s.devices.pending.contains_key(path.as_str()),
             move |s, tx| {
                 dispatch(
                     s,
@@ -799,11 +972,11 @@ fn project_consumer_control(
             .schemas_emitted
             .first()
             .and_then(|sc| s.latest_value(path, sc).map(|v| summarize_payload(sc, v)))
-            .unwrap_or_else(|| "—".to_owned());
+            .unwrap_or_else(|| NO_DATA.to_owned());
         parts.push(fallback);
     }
 
-    text(parts.join(" · "))
+    text(parts.join(", "))
         .font(ty_mono_strong())
         .color(k.c.text_muted)
         .min_w(0.0)
@@ -849,7 +1022,7 @@ fn cover_action_control(s: &State, k: &Kit, dark: bool, path: &str) -> El {
             label,
             None,
             true,
-            false,
+            s.devices.pending.contains_key(path),
             move |s: &mut State, tx| {
                 dispatch(
                     s,
@@ -1065,7 +1238,7 @@ impl CoverLive {
             _ => match position {
                 Some(p) if p <= 0.01 => ("Closed".to_owned(), CoverBadgeTone::Resting),
                 Some(_) => ("Open".to_owned(), CoverBadgeTone::Resting),
-                None => ("Unknown".to_owned(), CoverBadgeTone::Resting),
+                None => (NO_DATA.to_owned(), CoverBadgeTone::Resting),
             },
         }
     }
@@ -1076,18 +1249,26 @@ impl CoverLive {
             return Some("Obstructed".to_owned());
         }
         if let Some(fault) = self.fault.as_deref() {
-            return Some(format!("Fault · {fault}"));
+            // The integration's fault token stays out of sight; the person gets what it means.
+            return Some(
+                match fault {
+                    "closed_timeout" => "Didn't finish closing",
+                    "open_timeout" => "Didn't finish opening",
+                    _ => "Fault: check the door",
+                }
+                .to_owned(),
+            );
         }
         let pct = position.map(|p| (p.clamp(0.0, 1.0) * 100.0).round());
         match (self.state.as_deref(), pct) {
-            (Some("opening"), Some(p)) => Some(format!("Opening · {p:.0}%")),
+            (Some("opening"), Some(p)) => Some(format!("Opening, {p:.0}%")),
             (Some("opening"), None) => Some("Opening".to_owned()),
-            (Some("closing"), Some(p)) => Some(format!("Closing · {p:.0}%")),
+            (Some("closing"), Some(p)) => Some(format!("Closing, {p:.0}%")),
             (Some("closing"), None) => Some("Closing".to_owned()),
-            (_, Some(0.0)) => Some("Closed · 0%".to_owned()),
-            (_, Some(p)) => Some(format!("Open · {p:.0}%")),
+            (_, Some(0.0)) => Some("Closed".to_owned()),
+            (_, Some(p)) => Some(format!("Open, {p:.0}%")),
             (Some(st), None) => Some(title_case_word(st)),
-            (None, None) => Some("Unknown".to_owned()),
+            (None, None) => Some(NO_DATA.to_owned()),
         }
     }
 }
@@ -1181,7 +1362,7 @@ mod tests {
         );
         assert_eq!(
             live(None, false, None).status_badge(None),
-            ("Unknown".to_owned(), CoverBadgeTone::Resting)
+            (NO_DATA.to_owned(), CoverBadgeTone::Resting)
         );
     }
 
@@ -1190,11 +1371,11 @@ mod tests {
         // A door caught mid-travel reports the midpoint; the subtitle must say it is moving.
         assert_eq!(
             live(Some("closing"), false, None).subtitle(Some(0.5)),
-            Some("Closing · 50%".to_owned())
+            Some("Closing, 50%".to_owned())
         );
         assert_eq!(
             live(Some("opening"), false, None).subtitle(Some(0.5)),
-            Some("Opening · 50%".to_owned())
+            Some("Opening, 50%".to_owned())
         );
         assert_eq!(
             live(Some("closing"), false, None).subtitle(None),
@@ -1210,7 +1391,7 @@ mod tests {
         );
         assert_eq!(
             live(Some("closed"), false, Some("device reported fault code 2")).subtitle(Some(0.0)),
-            Some("Fault · device reported fault code 2".to_owned())
+            Some("Fault: check the door".to_owned())
         );
     }
 
@@ -1218,16 +1399,16 @@ mod tests {
     fn a_resting_door_keeps_its_position_subtitle() {
         assert_eq!(
             live(Some("closed"), false, None).subtitle(Some(0.0)),
-            Some("Closed · 0%".to_owned())
+            Some("Closed".to_owned())
         );
         assert_eq!(
             live(Some("open"), false, None).subtitle(Some(1.0)),
-            Some("Open · 100%".to_owned())
+            Some("Open, 100%".to_owned())
         );
         assert_eq!(
             live(Some("unknown"), false, None).subtitle(None),
             Some("Unknown".to_owned())
         );
-        assert_eq!(live(None, false, None).subtitle(None), Some("Unknown".to_owned()));
+        assert_eq!(live(None, false, None).subtitle(None), Some(NO_DATA.to_owned()));
     }
 }

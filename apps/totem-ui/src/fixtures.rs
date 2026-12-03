@@ -1,4 +1,4 @@
-//! Deterministic offline preview fixture dataset for headless snapshots and preview mode.
+//! The demo home: deterministic sample data for headless snapshots and "Explore a demo home".
 //!
 //! Contains zero personal data, zero local paths, and zero real network addresses.
 
@@ -11,8 +11,8 @@ use crate::protocol::{
     Provenance, SafetyClass, SchemaDescriptor, SchemaPattern, ThingId, ThingRecord,
 };
 use crate::state::{
-    ActionKind, AdapterHealthKind, AdapterSummary, DiscoveredBridge, DiscoveryKind, FlowSummary,
-    PendingApproval, RoutineSpec, TriggerKind,
+    ActionKind, AdapterHealthKind, AdapterSummary, FlowSummary, PendingApproval, RoutineSpec,
+    TriggerKind,
 };
 
 /// Structured bundle returned by [`build_preview_bundle`].
@@ -25,7 +25,6 @@ pub struct FixtureBundle {
     pub grants: Vec<Grant>,
     pub flows: Vec<FlowSummary>,
     pub adapters: Vec<AdapterSummary>,
-    pub discovered: Vec<DiscoveredBridge>,
 }
 
 pub fn build_preview_bundle() -> FixtureBundle {
@@ -298,7 +297,7 @@ pub fn build_preview_bundle() -> FixtureBundle {
         path: "/home/entry/front-lock".to_owned(),
         schema: "lock@1".to_owned(),
         request_event_id: ev_agent_lock_req.clone(),
-        reason: "Triggered by an external delivery message — review carefully before allowing"
+        reason: "Started by an outside delivery message. Check it before you allow it."
             .to_owned(),
     };
 
@@ -312,7 +311,7 @@ pub fn build_preview_bundle() -> FixtureBundle {
         path: "/home/garage/main-door".to_owned(),
         schema: "cover@1".to_owned(),
         request_event_id: ev_garage_req.clone(),
-        reason: "Main Door was recently added to Garage — confirm before opening".to_owned(),
+        reason: "Main Door was added to Garage recently, so opening it needs your approval.".to_owned(),
     };
 
     let events = vec![
@@ -782,49 +781,6 @@ pub fn build_preview_bundle() -> FixtureBundle {
         },
     ];
 
-    let discovered = vec![
-        DiscoveredBridge {
-            id: "disc-hue".to_owned(),
-            kind: DiscoveryKind::PhilipsHue,
-            name: "Philips Hue Bridge".to_owned(),
-            protocol: "Hue v2 · Local network".to_owned(),
-            detail: "Press the link button to pair lights and dimmers locally.".to_owned(),
-            adapter_name: "hue-bridge".to_owned(),
-            configured: false,
-            read_only_mirror: false,
-        },
-        DiscoveredBridge {
-            id: "disc-lutron".to_owned(),
-            kind: DiscoveryKind::LutronCaseta,
-            name: "Lutron Caséta Smart Bridge".to_owned(),
-            protocol: "LEAP · Local network".to_owned(),
-            detail: "Pair wall switches, dimmers, and Pico remotes over local TLS.".to_owned(),
-            adapter_name: "lutron-leap".to_owned(),
-            configured: false,
-            read_only_mirror: false,
-        },
-        DiscoveredBridge {
-            id: "disc-homekit".to_owned(),
-            kind: DiscoveryKind::HomeKit,
-            name: "HomeKit Accessory".to_owned(),
-            protocol: "HAP · Local mDNS".to_owned(),
-            detail: "Pair a new HomeKit accessory directly with its 8-digit setup code.".to_owned(),
-            adapter_name: "homekit-accessory".to_owned(),
-            configured: false,
-            read_only_mirror: false,
-        },
-        DiscoveredBridge {
-            id: "disc-ha".to_owned(),
-            kind: DiscoveryKind::HomeAssistant,
-            name: "Home Assistant".to_owned(),
-            protocol: "Side-by-side bridge · Local network".to_owned(),
-            detail: "Mirror existing devices and states without changing your HA setup.".to_owned(),
-            adapter_name: "ha-bridge".to_owned(),
-            configured: false,
-            read_only_mirror: true,
-        },
-    ];
-
     let adapters = vec![
         AdapterSummary {
             name: "homekit-controller".to_owned(),
@@ -854,13 +810,15 @@ pub fn build_preview_bundle() -> FixtureBundle {
             name: "recorder".to_owned(),
             principal: "/adapters/recorder".to_owned(),
             mounted_paths: 0,
-            sandbox: "Egress: none · Storage".to_owned(),
+            sandbox: "No network, storage only".to_owned(),
             grants: 1,
             health: AdapterHealthKind::Running,
         },
     ];
 
-    FixtureBundle {
+    values.extend(demo_integrations());
+
+    let mut bundle = FixtureBundle {
         schemas,
         things,
         values,
@@ -869,6 +827,34 @@ pub fn build_preview_bundle() -> FixtureBundle {
         grants,
         flows,
         adapters,
-        discovered,
-    }
+    };
+    // One of every other device kind, so each Home control can be reviewed in the demo.
+    crate::devices::demo::extend(&mut bundle);
+    bundle
+}
+
+/// Integration status facts for the demo home, shaped exactly like the hub's retained
+/// `integration.status@1` facts so Settings reads them through the same path.
+fn demo_integrations() -> Vec<((String, String), Value)> {
+    use crate::integrations::{INTEGRATION_PATH_PREFIX, INTEGRATION_STATUS_SCHEMA};
+    [
+        json!({ "id": "homekit", "name": "HomeKit", "state": "running" }),
+        json!({ "id": "weather", "name": "Weather", "state": "running" }),
+        json!({
+            "id": "hue", "name": "Philips Hue", "state": "failed",
+            "message": "Could not reach the bridge at 192.0.2.10"
+        }),
+    ]
+    .into_iter()
+    .map(|payload| {
+        let id = payload["id"].as_str().unwrap_or_default().to_owned();
+        (
+            (
+                format!("{INTEGRATION_PATH_PREFIX}{id}"),
+                INTEGRATION_STATUS_SCHEMA.to_owned(),
+            ),
+            payload,
+        )
+    })
+    .collect()
 }
