@@ -1,0 +1,1494 @@
+# Integrations reference
+
+Every built-in integration, in one place. Each entry says what it connects to, what you need, a
+working example and the settings you are most likely to change. To turn one on, paste its example
+into your configuration file, adjust the addresses, run `totemd check` and restart the hub. The
+steps are in [Add your first devices](adding-devices.md).
+
+Every example on this page is loaded by the hub's own configuration loader in an automated test,
+so it is valid for this version. Addresses like `192.168.1.11` are placeholders for your own.
+
+**Tested with real equipment.** Home Assistant and Lutron Caseta have been run against real
+equipment in a home. Every other integration has been tested only against simulated devices
+built from the maker's published protocol. If one misbehaves with your hardware, please report
+it.
+
+**Common settings.** Most sections have:
+
+| Setting | What it does |
+| --- | --- |
+| `enabled` | `true` starts the integration. Off when left out. |
+| `allowed_cidrs` | The only network addresses the integration may contact, like `"192.168.1.11/32"` for one address or `"192.168.1.0/24"` for your whole home network. Only home network addresses are accepted. |
+| `allowed_hosts` | For cloud services: the only host names it may contact. |
+| `name` | A short name for this integration, used when you save its password in the vault. |
+| `owned_prefix` | Where its devices appear inside the hub. Leave the default unless you run two of the same kind. |
+| `secret_handle` | A password or key saved in the vault, written `"secret://<name>"`. |
+
+Save a password or key in the vault with:
+
+```sh
+totemd vault seal-secret --adapter /adapters/<name> --name <secret name> --kind password --allowed-host <device address>
+```
+
+`<name>` is the integration's `name` setting (or the section name when it has none). Use
+`--kind api-key` or `--kind bearer-token` when the maker calls it that. The command reads the
+value from what you type, or from an environment variable with `--value-env VAR`.
+
+Contents: [Lights and switches](#lights-and-switches), [Hubs and bridges](#hubs-and-bridges),
+[Climate and energy](#climate-and-energy), [Security and cameras](#security-and-cameras),
+[Media](#media), [People and presence](#people-and-presence),
+[Outdoors and appliances](#outdoors-and-appliances), [Helpers and automation](#helpers-and-automation),
+[Notifications and web](#notifications-and-web).
+
+## Lights and switches
+
+### Philips Hue
+
+`[hue]`. Connects to a Philips Hue bridge on your home network.
+
+**You need:** the bridge's address and an application key from the bridge.
+[Add your first devices](adding-devices.md#4-store-the-key-or-password) shows how to get the key
+by pressing the bridge's link button.
+
+**Devices that appear:** every light, grouped by the rooms you set up in the Hue app, with
+on and off, brightness and color temperature. Changes made in the Hue app show up right away.
+
+```toml
+[hue]
+enabled = true
+base_url = "https://192.168.1.11"
+application_key = "secret://hue-key"
+allowed_cidrs = ["192.168.1.11/32"]
+```
+
+```sh
+totemd vault seal-secret --adapter /adapters/hue --name hue-key --kind api-key --allowed-host 192.168.1.11
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `base_url` | none | The bridge's address, starting with `https://`. |
+| `application_key` | none | The bridge key: `"secret://<name>"` from the vault, or `"${VARIABLE}"`. |
+| `pinned_ca_pem_path` | none | A certificate file to trust for the bridge, if you have one. |
+
+### Lutron Caseta
+
+`[lutron]`. Connects to a Lutron Caseta Smart Bridge on your home network. Run against real
+equipment.
+
+**You need:** the bridge's address and three certificate files that let the hub sign in to the
+bridge: the bridge's certificate, and a client certificate and key paired with the bridge.
+
+**Devices that appear:** dimmers and switches with on, off and brightness, and occupancy
+sensors.
+
+```toml
+[lutron]
+enabled = true
+host = "192.168.1.12"
+ca_cert_path = "/etc/totem/lutron-ca.pem"
+client_cert_path = "/etc/totem/lutron-client.pem"
+client_key_path = "/etc/totem/lutron-client-key.pem"
+allowed_cidrs = ["192.168.1.12/32"]
+friendly_paths = true
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `host` | none | The bridge's address. |
+| `ca_cert_path`, `client_cert_path`, `client_key_path` | `certs/lutron-*.pem` | The three certificate files. The hub must be able to read them. |
+| `server_name` | `"lutron-processor"` | The name in the bridge's certificate. |
+| `friendly_paths` | `false` | `true` names devices after their Lutron room and name. |
+
+### Insteon
+
+`[insteon]`. Connects to an Insteon 2413S PowerLinc modem plugged into the hub's computer by USB
+or serial cable.
+
+**You need:** the modem's serial port, such as `/dev/ttyUSB0` on Linux. With the service
+install, allow the hub to use the port as shown in
+[Install as a service](install-systemd.md#the-service-is-locked-down).
+
+**Devices that appear:** dimmers, on and off switches and modules, and thermostats linked to the
+modem. Pressing a paddle on a wall switch shows up right away.
+
+```toml
+[insteon]
+enabled = true
+serial_port = "/dev/ttyUSB0"
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `serial_port` | `"/dev/ttyUSB0"` | The modem's serial port. |
+| `devices` | none | Optional names for devices, by Insteon address. |
+| `poll_initial_status` | `true` | Ask every device for its state when the hub starts. |
+
+### Shelly
+
+`[shelly]`. Connects to Shelly Gen2 and Gen3 relays, dimmers and roller shutters over your home
+network. One entry per device.
+
+**You need:** each device's address, and its password if you set one.
+
+**Devices that appear:** switches, lights with brightness, covers (shutters and blinds), power
+and energy readings, and temperature.
+
+```toml
+[shelly]
+enabled = true
+
+[[shelly.devices]]
+name = "kitchen-relay"
+family = "switch"
+device_base_url = "http://192.168.1.21"
+owned_prefix = "/shelly/kitchen-relay"
+initial_channels = [0]
+allowed_cidrs = ["192.168.1.21/32"]
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `name` | none | A short name for the device. |
+| `family` | `"switch"` | `"switch"`, `"light"` or `"cover"`. |
+| `device_base_url` | none | The device's address, `http://` or `https://`. With a password, use `https://`. |
+| `initial_channels` | none | The device's channel numbers, starting at 0. Needed for covers. |
+| `secret_handle` | none | The device password from the vault. |
+| `request_timeout_secs` | `5` | How long to wait for the device. |
+
+### TP-Link Kasa and Tapo
+
+`[tplink]`. Connects to TP-Link Kasa and Tapo plugs, power strips, switches and bulbs on your home
+network, with no cloud account. One entry per device.
+
+**You need:** each device's address. Tapo devices also need your TP-Link account email and
+password, saved in the vault.
+
+**Devices that appear:** plugs and outlets, dimmers, bulbs with brightness, color and color
+temperature, and power readings.
+
+```toml
+[tplink]
+enabled = true
+
+[[tplink.devices]]
+name = "desk-plug"
+transport = "kasa"
+host = "192.168.1.22"
+owned_prefix = "/tplink/desk-plug"
+allowed_cidrs = ["192.168.1.22/32"]
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `transport` | `"kasa"` | `"kasa"` for older Kasa devices, `"klap"` for Tapo and newer Kasa. |
+| `host` | none | The device's address. |
+| `family` | detected | Force `"plug"`, `"outlet"`, `"dimmer"` or `"bulb"`. |
+| `secret_handle` | none | Sign-in for `"klap"` devices, from the vault. |
+| `poll_interval_secs` | `15` | How often to read the device. |
+
+### WLED
+
+`[wled]`. Connects to LED strips running WLED on your home network. One entry per controller.
+
+**You need:** each controller's address.
+
+**Devices that appear:** the whole strip and each segment, with on and off, brightness, color,
+color temperature and effect.
+
+```toml
+[wled]
+enabled = true
+
+[[wled.devices]]
+name = "shelf-leds"
+device_base_url = "http://192.168.1.91"
+owned_prefix = "/wled/shelf-leds"
+allowed_cidrs = ["192.168.1.91/32"]
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `device_base_url` | none | The controller's address. |
+| `initial_segments` | none | Segment numbers to show from the start. |
+| `websocket` | `true` | Get changes as they happen. `false` reads the strip every `poll_interval_secs`. |
+
+### LIFX
+
+`[lifx]`. Finds and controls LIFX bulbs on your home network, with no cloud account.
+
+**You need:** nothing. The bulbs must be on the same network as the hub.
+
+**Devices that appear:** every LIFX bulb, with on and off, brightness, color and color
+temperature.
+
+```toml
+[lifx]
+enabled = true
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `static_targets` | none | Bulb addresses to ask directly, like `"192.168.1.40:56700"`, if they are not found on their own. |
+| `transition_ms` | built in | How long a change of color or brightness takes. |
+| `discovery_interval_secs` | `30` | How often to look for new bulbs. |
+| `poll_interval_secs` | `15` | How often to read each bulb. |
+
+### Govee
+
+`[govee]`. Finds and controls Govee lights on your home network, with no cloud account.
+
+**You need:** "LAN Control" turned on for each light in the Govee app.
+
+**Devices that appear:** every Govee light with local control, with on and off, brightness,
+color and color temperature.
+
+```toml
+[govee]
+enabled = true
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `static_targets` | none | Light addresses to ask directly if they are not found on their own. |
+| `discovery_interval_secs` | built in | How often to look for new lights. |
+| `poll_interval_secs` | built in | How often to read each light. |
+
+### Sonoff
+
+`[sonoff]`. Connects to Sonoff switches and plugs in DIY (LAN) mode, with no cloud account. One
+entry per device.
+
+**You need:** each device's address and device ID. Devices that encrypt their messages also
+need their device key, saved in the vault.
+
+**Devices that appear:** switches, plugs, dimmers, and power, temperature and humidity
+readings.
+
+```toml
+[sonoff]
+enabled = true
+
+[[sonoff.devices]]
+name = "basement-switch"
+owned_prefix = "/sonoff/basement-switch"
+host = "192.168.1.101"
+device_id = "1000abcdef"
+allowed_cidrs = ["192.168.1.101/32"]
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `host` | none | The device's address. |
+| `device_id` | none | The device's eWeLink ID. |
+| `sealed` | `false` | `true` when the device encrypts its messages. Needs `secret_handle`. |
+| `dimmer` | `false` | `true` for a dimmer. |
+| `secret_handle` | none | The device key from the vault. |
+
+### Meross
+
+`[meross]`. Connects to Meross plugs, power strips, bulbs and garage door openers on your home
+network. One entry per device.
+
+**You need:** each device's address and its device key, saved in the vault.
+
+**Devices that appear:** switches and outlets, bulbs with brightness and color, power
+readings, and garage doors (which ask you to confirm before they move).
+
+```toml
+[meross]
+enabled = true
+
+[[meross.devices]]
+name = "garage"
+owned_prefix = "/meross/garage"
+host = "192.168.1.102"
+family = "garage"
+secret_handle = "secret://meross_garage_key"
+allowed_cidrs = ["192.168.1.102/32"]
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `host` | none | The device's address. |
+| `family` | detected | Force `"plug"`, `"outlet"`, `"bulb"` or `"garage"`. |
+| `garage_channels` | `1` | How many garage doors the opener controls. |
+| `secret_handle` | none | The device key from the vault. Required. |
+
+### Tuya
+
+`[tuya]`. Connects to Tuya-based Wi-Fi plugs, bulbs, fans and blinds on your home network, without
+the Tuya cloud. One entry per device.
+
+**You need:** each device's address, device ID and local key (saved in the vault), and which of
+the device's numbered data points does what. The local key and data points come from the Tuya
+developer site for your account.
+
+**Devices that appear:** what you map: switches, outlets, brightness, color, color
+temperature, blinds, fans and power.
+
+```toml
+[tuya]
+enabled = true
+
+[[tuya.devices]]
+name = "fan"
+owned_prefix = "/tuya/fan"
+host = "192.168.1.95"
+version = "3.3"
+device_id = "bf0123456789abcdef"
+secret_handle = "secret://tuya_fan_key"
+dp_map = '{"bindings": [{"dp": 1, "surface": "switch", "channel": 0}]}'
+allowed_cidrs = ["192.168.1.95/32"]
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `host` | none | The device's address. |
+| `version` | `"3.3"` | The device's protocol version: `"3.3"`, `"3.4"` or `"3.5"`. |
+| `device_id` | none | The device ID. |
+| `secret_handle` | none | The local key from the vault. Required. |
+| `dp_map` | none | Which data point does what, as shown above. `surface` is `switch`, `brightness`, `color`, `color_temp`, `blind`, `fan` or `power`. |
+
+### Adaptive lighting
+
+`[adaptive_lighting]`. Changes the brightness and warmth of your lights through the day, bright
+and cool at midday, dim and warm in the evening. Needs [Sunrise and sunset](#sunrise-and-sunset)
+turned on.
+
+**You need:** lights that support brightness or color temperature, grouped into zones.
+
+**Devices that appear:** one switch per zone, so you can turn the adjustment on and off.
+Changing a light by hand pauses the adjustment for that light.
+
+```toml
+[sun]
+enabled = true
+latitude = 52.37
+longitude = 4.90
+
+[adaptive_lighting]
+enabled = true
+
+[[adaptive_lighting.zones]]
+name = "living-room"
+
+[[adaptive_lighting.zones.lights]]
+path = "/hue/rooms/living-room/floor-lamp"
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `zones` | none | Groups of lights, each with a `name` and its `lights`. |
+| `zones.lights.path` | none | A light's full name in the hub, as listed by the API (`GET /v1/devices`, field `path`). |
+
+## Hubs and bridges
+
+### Home Assistant
+
+`[ha_bridge]`. Connects to a Home Assistant server on your home network and brings its devices
+into Totem. Run against real equipment.
+
+**You need:** the server's address and a long-lived access token, created in Home Assistant
+under your profile, Security, Long-lived access tokens.
+
+**Devices that appear:** Home Assistant's lights, switches, covers, climate devices, sensors and
+more, in the rooms you set up there. By default Totem only reads: it never sends a command to
+Home Assistant.
+
+```toml
+[ha_bridge]
+enabled = true
+ws_url = "ws://192.168.1.10:8123/api/websocket"
+token = "${TOTEM_HOME_ASSISTANT_TOKEN}"
+allowed_cidrs = ["192.168.1.10/32"]
+read_only = true
+```
+
+Set `TOTEM_HOME_ASSISTANT_TOKEN` where the hub runs, or save the token in the vault with
+`--adapter /adapters/ha-bridge` and write `token = "secret://<name>"`.
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `ws_url` | none | The server's address, ending in `/api/websocket`. |
+| `token` | none | The access token: `"${VARIABLE}"` or `"secret://<name>"`. |
+| `read_only` | `true` | `false` lets Totem control Home Assistant's devices too. |
+
+### MQTT
+
+`[mqtt]`. Connects to an MQTT server on your home network and brings in the devices that announce
+themselves there, from tools such as Tasmota or ESPHome set up for MQTT.
+
+**You need:** the MQTT server's address, and a user name and password if it requires them.
+
+**Devices that appear:** devices that publish discovery messages under the `discovery_prefix`
+topic.
+
+```toml
+[mqtt]
+enabled = true
+host = "192.168.1.20"
+username = "totem"
+password = "${TOTEM_MQTT_PASSWORD}"
+allowed_cidrs = ["192.168.1.20/32"]
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `host` | none | The MQTT server's address. |
+| `port` | `1883` | The MQTT server's port. |
+| `username` | none | User name, if needed. |
+| `password` | none | Password: `"${VARIABLE}"` or `"secret://<name>"` saved for `/adapters/mqtt`. |
+| `discovery_prefix` | `"totem"` | The topic devices announce themselves under. |
+| `client_id` | `"totem-daemon"` | The name the hub uses on the MQTT server. |
+
+If the MQTT server is down, Settings shows MQTT as working while it keeps reconnecting, and the
+log says `MQTT transport disconnected` once a minute.
+
+### Zigbee
+
+`[zigbee]`. Connects to Zigbee devices through a Zigbee2MQTT bridge and its MQTT server.
+
+**You need:** Zigbee2MQTT running with your Zigbee stick, and its MQTT server's address, user
+name and password.
+
+**Devices that appear:** what Zigbee2MQTT reports: lights, plugs, locks, blinds, thermostats,
+and contact, motion, temperature, humidity, light, leak, smoke and battery readings, and
+buttons.
+
+```toml
+[zigbee]
+enabled = true
+host = "192.168.1.20"
+allowed_cidrs = ["192.168.1.20/32"]
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `host` | none | The MQTT server's address. |
+| `port` | `1883` | The MQTT server's port. |
+| `username`, `password` | none | MQTT sign-in. The password is `"${VARIABLE}"` or `"secret://<name>"`. |
+| `topic_prefix` | `"zigbee2mqtt"` | Zigbee2MQTT's base topic. |
+| `declared_devices` | none | Locks, blinds and covers to show from the start: `{ friendly_name = "Front door", capabilities = ["lock"] }`. |
+
+### Z-Wave
+
+`[zwave]`. Connects to Z-Wave devices through a Z-Wave JS server, which runs with your Z-Wave
+stick.
+
+**You need:** Z-Wave JS server (or Z-Wave JS UI with its server turned on) and its address.
+
+**Devices that appear:** switches, dimmers, locks, thermostats, covers and sensors on your
+Z-Wave network.
+
+```toml
+[zwave]
+enabled = true
+server_url = "ws://127.0.0.1:3000"
+allowed_cidrs = ["127.0.0.1/32"]
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `server_url` | `"ws://127.0.0.1:3000"` | The Z-Wave JS server's address. |
+
+### Matter
+
+`[matter]`. Connects to Matter devices through a Matter server (python-matter-server or
+matterjs-server) running next to the hub.
+
+**You need:** the Matter server running, with your devices already commissioned to it.
+
+**Devices that appear:** lights with on and off, brightness and color temperature, locks,
+and more as the Matter server reports them.
+
+```toml
+[matter]
+enabled = true
+ws_url = "ws://127.0.0.1:5580/ws"
+allowed_cidrs = ["127.0.0.1/32"]
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `ws_url` | `"ws://127.0.0.1:5580/ws"` | The Matter server's address. |
+
+### ESPHome
+
+`[esphome]`. Connects to one ESPHome device directly over its native connection.
+
+**You need:** the device's address, and its encryption key if the device uses one (it is in the
+device's ESPHome configuration under `api: encryption: key`).
+
+**Devices that appear:** everything the device exposes: lights, switches, sensors, binary
+sensors, climate, covers and buttons.
+
+```toml
+[esphome]
+enabled = true
+host = "192.168.1.41"
+encryption_key = "${TOTEM_ESPHOME_KEY}"
+allowed_cidrs = ["192.168.1.41/32"]
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `host` | none | The device's address. |
+| `port` | `6053` | The device's port. |
+| `encryption_key` | none | `"${VARIABLE}"` or `"secret://<name>"`. Leave it out for a device without encryption. |
+| `expected_node_name` | none | Refuse a device that reports a different name. |
+
+### HomeKit accessories
+
+`[homekit_controller]`. Pairs the hub with a HomeKit accessory on your network, so you control
+it from Totem. The accessory must not be paired with the Home app at the same time.
+
+**You need:** the accessory's address and port, and the 8-digit setup code on its label.
+
+**Devices that appear:** the accessory's lights, switches, sensors and other services.
+
+```toml
+[homekit_controller]
+enabled = true
+target = "192.168.1.31:51827"
+setup_code = "${TOTEM_ACCESSORY_CODE}"
+```
+
+Set `TOTEM_ACCESSORY_CODE` to the code, like `482-19-637`. It is used for the first pairing
+only. To add more accessories, use `[[homekit_controllers]]` entries with the same settings.
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `target` | none | The accessory's address and port. |
+| `setup_code` | none | The setup code: `"${VARIABLE}"` or `"secret://<name>"`. |
+| `pairing_store_path` | `totem-data/homekit-controller-pairings.json` | Where the pairing is kept. Back it up. |
+
+### Apple Home
+
+`[homekit]`. The reverse of HomeKit accessories: makes your Totem devices appear in Apple's Home
+app. See [Apple Home](apple-home.md) for the whole setup.
+
+**You need:** an iPhone, iPad or Mac on the same network.
+
+**Devices that appear:** in Apple Home, the Totem devices you choose with `scope`.
+
+```toml
+[homekit]
+enabled = true
+bind_addr = "0.0.0.0:51826"
+bridge_name = "Totem"
+```
+
+### Genie Aladdin Connect
+
+`[aladdin]`. Connects to Genie garage door openers through the Aladdin Connect cloud service.
+It has not been run against a live account.
+
+**You need:** an Aladdin Connect account and its sign-in saved in the vault.
+
+**Devices that appear:** each garage door, with open and close. The hub waits until the door
+reports it has finished moving before it says it is done, and asks you to confirm first.
+
+```toml
+[aladdin]
+enabled = true
+api_mode = "genie_mobile"
+api_base_url = "https://api.example.com"
+secret_handle = "secret://aladdin_token"
+allowed_hosts = ["api.example.com"]
+initial_doors = ["main"]
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `api_mode` | `"legacy_rest"` | `"genie_mobile"` or `"genie_oauth2"` for current Genie accounts. |
+| `api_base_url` | none | The service address for your account type. |
+| `secret_handle` | none | The account sign-in from the vault. |
+| `api_key_secret_handle` | none | The service key from the vault, for `"genie_oauth2"`. |
+| `initial_doors` | none | Door IDs to show from the start: letters, digits, `-` and `_` only, like `"main"`. |
+| `confirm_timeout_secs` | `45` | How long to wait for a door to finish moving before reporting a problem. |
+
+### Google Nest
+
+`[nest]`. Connects to Nest thermostats, cameras and doorbells through Google's Smart Device
+Management service. This is a cloud integration.
+
+**You need:** a Google Device Access project, its project ID,
+and a Google sign-in for it saved in the vault with `totemd vault seal-oauth`.
+
+**Devices that appear:** thermostats with temperature and humidity, and motion, person and
+doorbell alerts from cameras and doorbells.
+
+```toml
+[nest]
+enabled = true
+project_id = "example-project-id"
+secret_handle = "secret://nest-oauth"
+```
+
+```sh
+totemd vault seal-oauth --help
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `project_id` | none | Your Device Access project ID. |
+| `secret_handle` | `"secret://nest-oauth"` | The Google sign-in from the vault. |
+| `pubsub_subscription` | none | Your Pub/Sub subscription, for alerts as they happen. |
+| `poll_interval_secs` | built in | How often to read the devices. |
+
+## Climate and energy
+
+### Heating and cooling
+
+`[hvac]`. Connects to Midea-family air conditioners (also sold as MrCool and Carrier) and Venstar
+ColorTouch thermostats on your home network. One entry per unit.
+
+**You need:** each unit's address. Older Midea units (protocol 2) also need their token and key,
+saved in the vault.
+
+**Devices that appear:** a thermostat with mode, target and current temperature and humidity,
+plus a comfort reading.
+
+```toml
+[hvac]
+enabled = true
+
+[[hvac.controllers]]
+name = "hallway-thermostat"
+owned_prefix = "/hvac/hallway"
+kind = "venstar"
+host = "192.168.1.104"
+allowed_cidrs = ["192.168.1.104/32"]
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `kind` | `"midea"` | `"midea"` or `"venstar"`. |
+| `host` | none | The unit's address. |
+| `midea_version` | `"3"` | `"2"` or `"3"`. |
+| `venstar_unit` | `"fahrenheit"` | `"fahrenheit"` or `"celsius"`. |
+| `secret_handle` | none | Token and key for Midea protocol 2. |
+
+### Solar and smart meters
+
+`[solar]`. Reads solar inverters and meters on your home network: Enphase Envoy and IQ Gateway,
+inverters and meters that speak SunSpec over Modbus, and smart meters with a P1 port. One entry
+per device. It only reads.
+
+**You need:** each device's address. An Enphase gateway also needs its access token, saved in
+the vault.
+
+**Devices that appear:** power and energy readings for production, consumption and the grid,
+and battery level where there is one.
+
+```toml
+[solar]
+enabled = true
+
+[[solar.devices]]
+name = "roof"
+owned_prefix = "/solar/roof"
+dialect = "envoy"
+host = "192.168.1.97"
+secret_handle = "secret://envoy_token"
+allowed_cidrs = ["192.168.1.97/32"]
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `dialect` | `"envoy"` | `"envoy"`, `"sunspec"` or `"dsmr"`. |
+| `host` | none | The device's address. |
+| `meter_role` | `"grid"` | For a SunSpec meter: what it measures. |
+| `secret_handle` | none | The Envoy access token from the vault. |
+| `poll_interval_secs` | built in | How often to read the device. |
+
+### EV chargers
+
+`[ev]`. Controls electric car chargers on your home network: OpenEVSE chargers, and chargers that
+speak OCPP 1.6, which connect to the hub. One entry per charger.
+
+**You need:** an OpenEVSE charger's address, or for OCPP, to point the charger at the hub's
+address and port.
+
+**Devices that appear:** the charger, with charging on and off, current limit, power and
+energy.
+
+```toml
+[ev]
+enabled = true
+
+[[ev.chargers]]
+name = "driveway"
+owned_prefix = "/ev/driveway"
+transport = "openevse"
+host = "192.168.1.98"
+max_amps = 32
+allowed_cidrs = ["192.168.1.98/32"]
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `transport` | `"openevse"` | `"openevse"` or `"ocpp"`. |
+| `host` | none | The OpenEVSE charger's address. |
+| `bind`, `port` | `"127.0.0.1"`, built in | Where the hub listens for an OCPP charger. |
+| `min_amps`, `max_amps` | built in | The range of current the hub may set. |
+| `secret_handle` | none | The OpenEVSE password, if set. |
+
+### Energy
+
+`[energy]`. Adds up power and energy readings from your meters and works out cost with your
+prices. It reads what other integrations report and talks to no device.
+
+**You need:** at least one integration that reports power or energy, and your electricity
+prices.
+
+**Devices that appear:** daily totals of energy bought, sold, produced and used, with cost.
+
+```toml
+[energy]
+enabled = true
+currency = "EUR"
+utc_offset_minutes = 60
+default_import_rate = 0.30
+default_export_rate = 0.08
+
+[[energy.bindings]]
+glob = "/solar/roof/**"
+role = "solar"
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `currency` | `"USD"` | Your currency code. |
+| `utc_offset_minutes` | `0` | Your time zone's offset from UTC in minutes, for daily totals. |
+| `default_import_rate`, `default_export_rate` | `0.15`, `0.05` | Price per kWh bought and sold. |
+| `bindings` | none | Which readings are what: `role` is `grid_import`, `grid_export`, `grid_net`, `solar`, `battery_charge`, `battery_discharge`, `battery_net` or `ev_charger`. |
+
+### Power estimates
+
+`[powercalc]`. Estimates the power use of devices that cannot measure it, like a lamp without a
+smart plug, from whether they are on and how bright.
+
+**You need:** the device to estimate and its wattage.
+
+**Devices that appear:** an estimated power and energy reading per device.
+
+```toml
+[powercalc]
+enabled = true
+
+[[powercalc.devices]]
+key = "hallway-lamp"
+name = "Hallway lamp"
+source_path = "/hue/rooms/hallway/lamp"
+model = { kind = "fixed", on_watts = 9.0, standby_watts = 0.4 }
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `devices.key` | none | A short name for the estimate. |
+| `devices.source_path` | none | The device's full name in the hub. |
+| `devices.model` | none | `kind = "fixed"` with `on_watts` and `standby_watts`, or `kind = "linear"` for dimmers. |
+
+### Battery backup (UPS)
+
+`[ups]`. Reads uninterruptible power supplies through a Network UPS Tools server. It only reads.
+
+**You need:** Network UPS Tools running with your UPS, and its address.
+
+**Devices that appear:** each UPS with its status (on mains or on battery), battery level and
+power.
+
+```toml
+[ups]
+enabled = true
+targets = ["192.168.1.50:3493"]
+allowed_cidrs = ["192.168.1.50/32"]
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `targets` | none | Network UPS Tools servers, as `"address:port"`. |
+| `poll_interval_secs` | built in | How often to read. |
+
+## Security and cameras
+
+### Alarm panel
+
+`[alarm]`. A security alarm run by the hub: it watches your door, window and motion sensors and
+sounds sirens when it is armed and something opens.
+
+**You need:** sensors from another integration, and a PIN for each person, saved in the vault.
+
+**Devices that appear:** an alarm panel with Away, Home, Night and Disarmed, exit and entry
+delays, and a keypad in the app. Arming, disarming and panic need a PIN, and wrong PINs lock the
+keypad for a while.
+
+```toml
+[alarm]
+enabled = true
+
+[[alarm.sensors]]
+path = "/zigbee/front-door-sensor/contact"
+name = "Front door"
+kind = "contact"
+zone = "perimeter"
+
+[[alarm.users]]
+slot_id = "1"
+name = "Sam"
+pin_secret_handle = "secret://alarm-pin-sam"
+
+[alarm.delays]
+exit_secs = 60
+entry_secs = 30
+```
+
+```sh
+totemd vault seal-secret --adapter /adapters/alarm --name alarm-pin-sam --kind password --allowed-host 127.0.0.1
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `sensors` | none | Each sensor's full name in the hub, its `kind` (`contact`, `motion`, `occupancy`, `smoke`, `leak` or `co`) and `zone` (`perimeter`, `interior` or `twenty_four_hour_safety`). |
+| `users` | none | Code slots `"1"` to `"32"`, each with a PIN from the vault and what it may do. |
+| `delays` | built in | `exit_secs` and `entry_secs`. |
+| `siren_targets` | none | Switches turned on when the alarm goes off. |
+| `notify_targets` | none | Notification channels told when the alarm goes off. |
+
+### Cameras
+
+`[camera]`. Connects to one ONVIF camera on your home network
+for live view, motion and person alerts and pan and tilt.
+
+**You need:** the camera's ONVIF address, and the media proxy (`totem-media-proxy`, built from
+this repository) running on the same machine as the hub to carry the video.
+
+**Devices that appear:** the camera with its picture, motion and detections, and pan and tilt
+if it has them.
+
+```toml
+[camera]
+enabled = true
+
+[[camera.cameras]]
+path = "/cameras/porch"
+source_id = "porch"
+proxy_base = "http://127.0.0.1:8081"
+device_service_url = "http://192.168.1.80/onvif/device_service"
+allowed_cidrs = ["127.0.0.1/32", "192.168.1.80/32"]
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `device_service_url` | none | The camera's ONVIF address. Use `https://` when it has a password. |
+| `username`, `password` | none | Camera sign-in. The password is `"${VARIABLE}"`, and `secret_handle` must be set with it. |
+| `proxy_base` | none | The media proxy's address on this machine. |
+
+Only one camera can be set up this way. For more cameras, use [Frigate cameras](#frigate-cameras)
+or [UniFi](#unifi).
+
+### Frigate cameras
+
+`[frigate]`. Reads motion, people, cars and doorbell presses from a Frigate video recorder or from
+Reolink cameras on your home network. One entry per recorder or camera. It only reads.
+
+**You need:** the Frigate server's or camera's address. Reolink needs a password, saved in the
+vault.
+
+**Devices that appear:** each camera with motion, what it detected, doorbell presses and
+whether it is online.
+
+```toml
+[frigate]
+enabled = true
+
+[[frigate.sources]]
+name = "nvr"
+owned_prefix = "/frigate/nvr"
+backend = "frigate"
+host = "192.168.1.96"
+allowed_cidrs = ["192.168.1.96/32"]
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `backend` | `"frigate"` | `"frigate"` or `"reolink"`. |
+| `host` | none | The server's or camera's address. |
+| `camera_allowlist` | all | Only these cameras. |
+| `secret_handle` | none | The sign-in from the vault. |
+
+### UniFi
+
+`[unifi]`. Reads a UniFi console on your home network: who is home from the Wi-Fi client list, and
+motion, people and doorbell presses from UniFi Protect cameras. It only reads.
+
+**You need:** the console's address and an API key created on the console, saved in the vault.
+
+**Devices that appear:** a presence reading per person you track, and each Protect camera and
+doorbell.
+
+```toml
+[unifi]
+enabled = true
+console_host = "192.168.1.1"
+secret_handle = "secret://unifi_key"
+allowed_cidrs = ["192.168.1.1/32"]
+
+[[unifi.tracked_clients]]
+mac = "AA:BB:CC:DD:EE:02"
+person = "sam"
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `console_host` | none | The console's address. |
+| `secret_handle` | none | The API key from the vault. Required. |
+| `tracked_clients` | none | Phones to track, by hardware address, and whose they are. |
+| `network`, `protect` | `true`, `true` | Turn either part off. |
+
+## Media
+
+### Sonos
+
+`[sonos]`. Controls Sonos speakers on your home network.
+
+**You need:** each speaker's address and its ID, which starts with `RINCON_` and is shown in the
+Sonos app under the speaker's details.
+
+**Devices that appear:** each speaker as a media player: play, pause, volume, what is playing,
+and announcements.
+
+```toml
+[sonos]
+enabled = true
+allowed_cidrs = ["192.168.1.0/24"]
+
+[[sonos.speakers]]
+id = "RINCON_000E58000001"
+host = "192.168.1.90"
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `speakers` | none | Each speaker's `id` and `host`. |
+| `subscribe_events` | `false` | Get changes as they happen instead of every `poll_interval_secs`. |
+| `poll_interval_secs` | `30` | How often to read the speakers. |
+
+### Apple TV
+
+`[appletv]`. Controls Apple TVs and AirPlay 2 devices on your home network.
+
+**You need:** each device's address.
+
+**Devices that appear:** each Apple TV as a media player with play, pause and what is playing,
+and a remote.
+
+```toml
+[appletv]
+enabled = true
+allowed_cidrs = ["192.168.1.92/32"]
+
+[[appletv.devices]]
+id = "living-room-tv"
+host = "192.168.1.92"
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `devices` | none | Each device's `id` (a short name) and `host`. |
+| `devices.secret_handle` | none | The pairing from the vault, for controls that need it. |
+
+### Google Cast
+
+`[cast]`. Controls Chromecasts and Google Nest speakers and displays on your home network.
+
+**You need:** each device's address.
+
+**Devices that appear:** each device as a media player with play, pause, volume and
+announcements.
+
+```toml
+[cast]
+enabled = true
+allowed_cidrs = ["192.168.1.93/32"]
+
+[[cast.receivers]]
+id = "kitchen-speaker"
+host = "192.168.1.93"
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `receivers` | none | Each device's `id` (a short name) and `host`. |
+
+### Smart TVs
+
+`[tv]`. Controls LG webOS, Samsung Tizen, Sony Bravia and Roku televisions on your home network,
+and turns them on with Wake-on-LAN.
+
+**You need:** each TV's address and brand. LG and Samsung TVs ask you to accept the hub on the TV
+screen the first time; Sony needs a pre-shared key.
+
+**Devices that appear:** each TV as a media player with power, volume, input and playback.
+
+```toml
+[tv]
+enabled = true
+allowed_cidrs = ["192.168.1.94/32"]
+
+[[tv.televisions]]
+id = "living-room"
+dialect = "roku"
+host = "192.168.1.94"
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `dialect` | none | `"webos"`, `"tizen"`, `"bravia"` or `"roku"`. |
+| `host` | none | The TV's address. |
+| `mac` | none | The TV's hardware address, to turn it on. |
+| `secret_handle` | none | The TV's pairing key from the vault. |
+
+### Media players
+
+`[media]`. Controls a media server or player that offers a simple web control interface.
+
+**You need:** the server's address, and its password if it has one.
+
+**Devices that appear:** each player you list, with play, pause, volume and what is playing.
+
+```toml
+[media]
+enabled = true
+base_url = "http://192.168.1.70:8080"
+allowed_cidrs = ["192.168.1.70/32"]
+initial_players = ["living-room"]
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `base_url` | none | The server's address. |
+| `initial_players` | none | The players to show. |
+| `secret_handle` | none | The password from the vault. |
+
+## People and presence
+
+### Presence
+
+`[presence]`. Works out who is home from phone locations and other presence readings.
+
+**You need:** the people to track and your home's location. Phones can report their location
+to the hub through a signed web address (`webhook_bind` and one secret per person).
+
+**Devices that appear:** home or away for each person, and whether anyone is home.
+
+```toml
+[presence]
+enabled = true
+people = ["sam"]
+
+[[presence.zones]]
+name = "home"
+lat = 52.37
+lon = 4.90
+radius_m = 150.0
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `people` | none | Short names for the people to track. |
+| `zones` | none | Places with a `name`, `lat`, `lon` and `radius_m`. |
+| `webhook_bind` | none | Where the hub listens for phone reports, like `"0.0.0.0:8799"`. |
+| `webhook_secrets` | none | One `"${VARIABLE}"` secret per person, like `sam = "${TOTEM_SAM_SECRET}"`. Needed with `webhook_bind`. |
+
+### Room presence
+
+`[room_presence]`. Works out which room a phone or tag is in from Bluetooth signal strength
+measured by scanners in each room.
+
+**You need:** a Bluetooth scanner in each room that reports to the hub (see
+[Bluetooth sensors](#bluetooth-sensors)) and the Bluetooth address of each device to track.
+
+**Devices that appear:** the current room for each tracked device, and occupancy per room.
+
+```toml
+[room_presence]
+enabled = true
+
+[[room_presence.scanners]]
+id = "kitchen-scanner"
+room = "kitchen"
+
+[[room_presence.devices]]
+id = "sams-phone"
+address = "AA:BB:CC:DD:EE:01"
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `scanners` | none | Each scanner's `id` and the `room` it covers. |
+| `devices` | none | Each device's `id` and Bluetooth `address`. |
+| `dwell_secs` | built in | How long a device must stay closer to a new room before it moves. |
+
+### Bluetooth sensors
+
+`[ble]`. Reads Bluetooth thermometers and sensors that broadcast their readings: BTHome,
+RuuviTag, SwitchBot and Xiaomi. It never connects to them.
+
+**You need:** a source of Bluetooth readings. The hub reads them from other integrations, such as
+an ESPHome Bluetooth proxy.
+
+**Devices that appear:** temperature, humidity, pressure, light, contact, motion, CO2, battery
+and button readings.
+
+```toml
+[ble]
+enabled = true
+```
+
+## Outdoors and appliances
+
+### Irrigation
+
+`[irrigation]`. Controls OpenSprinkler irrigation controllers on your home network. One entry per
+controller.
+
+**You need:** the controller's address and its password, saved in the vault.
+
+**Devices that appear:** a valve per zone, with run and stop, and the controller's rain delay.
+Every run has a maximum time.
+
+```toml
+[irrigation]
+enabled = true
+
+[[irrigation.controllers]]
+name = "garden"
+owned_prefix = "/irrigation/garden"
+host = "192.168.1.99"
+secret_handle = "secret://opensprinkler_password"
+allowed_cidrs = ["192.168.1.99/32"]
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `host` | none | The controller's address. |
+| `secret_handle` | none | The controller's password from the vault. |
+| `max_run_secs` | built in | The longest a zone may run. |
+| `default_run_secs` | built in | How long a zone runs when no time is given. |
+
+### Robot vacuums
+
+`[vacuum]`. Controls robot vacuums running Valetudo on your home network. One entry per robot.
+
+**You need:** the robot's address.
+
+**Devices that appear:** the vacuum with start, pause, return to dock, and battery.
+
+```toml
+[vacuum]
+enabled = true
+
+[[vacuum.robots]]
+name = "downstairs"
+owned_prefix = "/vacuum/downstairs"
+device_base_url = "http://192.168.1.100"
+allowed_cidrs = ["192.168.1.100/32"]
+```
+
+### Bambu Lab printers
+
+`[bambu]`. Reads and controls Bambu Lab 3D printers in LAN mode. One entry per printer.
+
+**You need:** the printer's address, serial number and LAN access code (on the printer's screen
+under network settings), saved in the vault.
+
+**Devices that appear:** the printer with job progress, temperatures, the chamber light and
+pause, resume and stop.
+
+```toml
+[bambu]
+enabled = true
+
+[[bambu.printers]]
+name = "workshop-printer"
+owned_prefix = "/bambu/workshop"
+host = "192.168.1.103"
+serial = "01S00A000000000"
+access_code_handle = "secret://bambu_access_code"
+tls_insecure = true
+allowed_cidrs = ["192.168.1.103/32"]
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `serial` | none | The printer's serial number. |
+| `access_code_handle` | none | The LAN access code from the vault. Required. |
+| `pinned_ca_pem_path` | none | The printer's certificate file. Without it, set `tls_insecure = true`. |
+
+### Weather
+
+`[weather]`. Fetches the forecast for your location from Met.no, or from the US National Weather
+Service. Needs internet access.
+
+**You need:** your latitude and longitude.
+
+**Devices that appear:** one weather device with the current conditions and forecast.
+
+```toml
+[weather]
+enabled = true
+latitude = 52.37
+longitude = 4.90
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `provider` | `"metno"` | `"metno"` or `"nws"`. |
+| `latitude`, `longitude` | none | Your location. |
+| `forecast_path` | none | For `"nws"`: your forecast address from weather.gov. |
+| `poll_interval_secs` | `600` | How often to fetch, at least 60. |
+
+### Sunrise and sunset
+
+`[sun]`. Works out sunrise, sunset and the sun's position for your location. Needs no internet.
+
+**You need:** your latitude and longitude.
+
+**Devices that appear:** one sun device that says whether the sun is up and when it next rises
+and sets. Routines can start at sunrise or sunset.
+
+```toml
+[sun]
+enabled = true
+latitude = 52.37
+longitude = 4.90
+```
+
+## Helpers and automation
+
+### Helpers
+
+`[helpers]`. Makes devices that exist only in the hub: on and off switches, numbers, choice
+lists, counters and timers, groups of lights or switches that act as one, and meters that add up
+or average other readings.
+
+**You need:** nothing.
+
+**Devices that appear:** each helper you define.
+
+```toml
+[helpers]
+enabled = true
+
+[[helpers.input_booleans]]
+path = "/helpers/guest-mode"
+name = "Guest mode"
+initial = false
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `input_booleans`, `input_numbers`, `input_selects` | none | Switches, numbers with `min`, `max` and `step`, and choice lists with `options`. |
+| `counters`, `timers` | none | Counters with `step`, and timers with `duration_secs`. |
+| `groups` | none | A `kind` (`light`, `switch` or `binary_sensor`) and its `members`. |
+| `utility_meters`, `aggregates` | none | Daily, weekly or monthly totals, and sums or averages of other readings. |
+
+Each helper's `path` must start with `/helpers/`.
+
+### Schedules
+
+`[scheduler]`. Runs actions on a weekly timetable, and tracks waste collection days.
+
+**You need:** your time zone offset and the devices to act on.
+
+**Devices that appear:** each schedule, with the current time block and the next change.
+
+```toml
+[scheduler]
+enabled = true
+
+[[scheduler.schedules]]
+path = "/automation/porch-lights"
+name = "Porch lights"
+utc_offset = "+01:00"
+
+[[scheduler.schedules.slots]]
+id = "evening"
+days = "mon-sun"
+start = "18:00"
+end = "23:00"
+
+[[scheduler.schedules.slots.actions]]
+target_path = "/hue/rooms/porch/lantern"
+schema = "switch@1"
+payload = { on = true }
+
+[[scheduler.schedules.slots.end_actions]]
+target_path = "/hue/rooms/porch/lantern"
+schema = "switch@1"
+payload = { on = false }
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `schedules.path` | none | Must start with `/automation/`. |
+| `schedules.utc_offset` | none | Your offset from UTC, like `"+01:00"` or `"-05:00"`. |
+| `schedules.slots` | none | Time blocks with `days` (like `"mon-fri"`), `start`, `end` and the `actions` to run. |
+| `waste_schedules` | none | Collection days and reminders. |
+
+### Calendar
+
+`[calendar]`. Reads a calendar feed (an `.ics` address or CalDAV), so routines can follow your
+calendar. It only reads.
+
+**You need:** the calendar's address, and its password if it has one, saved in the vault.
+
+**Devices that appear:** one calendar with its upcoming events.
+
+```toml
+[calendar]
+enabled = true
+api_base_url = "https://calendar.example.com"
+feed_path = "/family.ics"
+allowed_hosts = ["calendar.example.com"]
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `api_base_url` | none | The calendar server's address. `http://` only for a server on your home network. |
+| `feed_path` | `"/calendar.ics"` | The rest of the calendar's address. |
+| `allowed_hosts` | none | The server's host name. For a server at home, use `allowed_cidrs` instead. |
+| `secret_handle` | none | The calendar password from the vault. |
+
+### Home health
+
+`[health]`. Keeps track of what needs attention: batteries running low, devices that have gone
+quiet, and devices not in any room.
+
+**You need:** nothing. Listing your batteries adds them to a shopping list.
+
+**Devices that appear:** a battery summary and alerts, and a report of quiet devices.
+
+```toml
+[health]
+enabled = true
+low_battery_percent = 20.0
+
+[[health.batteries]]
+path = "/zigbee/front-door-sensor"
+name = "Front door sensor"
+battery_type = "CR2032"
+quantity = 1
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `low_battery_percent` | built in | When a battery counts as low. |
+| `stale_after_secs` | built in | How long a device may stay quiet. |
+| `batteries` | none | Devices with their `battery_type` and `quantity`. |
+
+### Voice control
+
+`[voice]`. A voice pipeline that runs in your home: speech to text and text to speech through
+servers on this machine, and a matcher that turns phrases into actions. This version includes no
+microphone input, so nothing wakes it. The example shows the settings, turned off.
+
+```toml
+[voice]
+enabled = false
+
+[[voice.satellites]]
+path = "/voice/satellites/kitchen"
+room = "kitchen"
+wake_word = "totem"
+
+[voice.stt]
+endpoint = "http://127.0.0.1:9000/v1/transcribe"
+allowed_cidrs = ["127.0.0.1/32"]
+
+[voice.intent]
+critical_policy = "refuse"
+
+[[voice.intent.targets]]
+path = "/hue/rooms/kitchen/pendants"
+kind = "switch"
+aliases = ["kitchen lights"]
+request_schema = "switch@1"
+safety = "standard"
+
+[voice.tts]
+endpoint = "http://127.0.0.1:9001/v1/synthesize"
+allowed_cidrs = ["127.0.0.1/32"]
+```
+
+## Notifications and web
+
+### Notifications
+
+`[notify]`. Sends notifications to your phone through ntfy, Pushover or a signed web request.
+
+**You need:** an ntfy server and topic (your own, or a public one), or a Pushover account.
+
+**Devices that appear:** a notification target per channel, for routines and the alarm.
+
+```toml
+[notify]
+enabled = true
+default_channel = "phones"
+allowed_cidrs = ["192.168.1.25/32"]
+
+[[notify.channels]]
+name = "phones"
+kind = "ntfy"
+url = "http://192.168.1.25"
+topic = "home-alerts"
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `channels` | none | Each channel's `name`, `kind` (`ntfy`, `pushover` or `webhook`), `url` and `topic`. |
+| `channels.secret_handle` | none | The channel's password or token from the vault. |
+| `default_channel` | `"default"` | Used when a message names no channel. |
+| `allowed_cidrs`, `allowed_hosts` | none | Where messages may go. Set one of the two. |
+
+Pushover is on the internet and needs its keys from the vault. With the current security rules
+the hub refuses to start a channel that combines internet hosts with a saved key, so use a
+local ntfy server instead.
+
+### Webhooks and web polling
+
+`[http]`. Brings readings in from anything that speaks plain web requests: it can fetch a JSON
+address on a timer, and receive signed messages from other systems.
+
+**You need:** the address to read, and which fields of its answer you want.
+
+**Devices that appear:** one device per address or webhook, with the fields you map.
+
+```toml
+[http]
+enabled = true
+allowed_cidrs = ["192.168.1.0/24"]
+
+[[http.poll_targets]]
+name = "rain-gauge"
+url = "http://192.168.1.60/status.json"
+thing_path = "/garden/rain-gauge"
+every_n_ticks = 5
+
+[http.poll_targets.mapping]
+schema = "rain@1"
+fields = { millimetres = "/rain/today" }
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `poll_targets` | none | Addresses to read: `url`, where the reading appears, and how often in minutes (`every_n_ticks`). |
+| `webhooks` | none | Messages to receive at `POST /webhooks/<route_id>`, each with a `"${VARIABLE}"` `secret`. |
+| `bind_addr` | none | Where the hub listens for webhooks. |
+| `mapping.fields` | none | Which fields to keep: output name and where it is in the answer. |
+
+Readings from outside systems are marked as untrusted, so they can never unlock a door or open
+the garage by themselves.
