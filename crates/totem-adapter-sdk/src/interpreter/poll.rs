@@ -211,7 +211,8 @@ impl<A: PollAdapter> PollInterpreter<A> {
 
         let mut state = A::State::default();
         // The task keeps running while the device does not answer, so the connection's
-        // health is reported separately: once per change, never once per poll.
+        // health is reported separately: once per change, never once per poll. The hub
+        // tells people in plain words; each failed poll is only a debug line here.
         let mut health = HealthTracker::new(&self.bindings.name);
 
         if self.bindings.poll_on_start {
@@ -219,7 +220,7 @@ impl<A: PollAdapter> PollInterpreter<A> {
                 .poll_once(&ctx, &mut state, &mut diff, &mut shutdown, None)
                 .await;
             if let Err(err) = &polled {
-                tracing::warn!(
+                tracing::debug!(
                     adapter = %self.bindings.name,
                     error = %err,
                     "initial poll failed"
@@ -275,7 +276,7 @@ impl<A: PollAdapter> PollInterpreter<A> {
                         .poll_once(&ctx, &mut state, &mut diff, &mut shutdown, Some(&delivery.event))
                         .await;
                     if let Err(err) = &polled {
-                        tracing::warn!(
+                        tracing::debug!(
                             adapter = %self.bindings.name,
                             error = %err,
                             "clock-driven poll failed"
@@ -291,7 +292,7 @@ impl<A: PollAdapter> PollInterpreter<A> {
                         .poll_once(&ctx, &mut state, &mut diff, &mut shutdown, None)
                         .await;
                     if let Err(err) = &polled {
-                        tracing::warn!(
+                        tracing::debug!(
                             adapter = %self.bindings.name,
                             error = %err,
                             "interval poll failed"

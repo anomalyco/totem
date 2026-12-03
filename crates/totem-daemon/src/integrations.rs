@@ -391,6 +391,7 @@ pub fn plain_failure(raw: &str) -> String {
     let known = [
         ("connection refused", "Could not connect: nothing is answering at that address"),
         ("timed out", "Could not connect: the device did not answer in time"),
+        ("timeout", "Could not connect: the device did not answer in time"),
         ("did not become ready", "Could not connect: the device did not answer in time"),
         ("no route to host", "Could not connect: that address cannot be reached from this network"),
         ("network is unreachable", "Could not connect: that address cannot be reached from this network"),
@@ -656,6 +657,7 @@ mod tests {
             plain_failure("adapter error: operation timed out: http request failed"),
             "Could not connect: the device did not answer in time"
         );
+        assert_eq!(plain_failure("Network timeout"), "Could not connect: the device did not answer in time");
         assert!(!reads_internal("Nothing is answering, something is off"));
         assert!(reads_internal("bad Thing at path /x"));
     }
