@@ -39,9 +39,9 @@ wasm_type=$(curl -fsS -o /dev/null -w '%{content_type}' "$base/app_bg.wasm")
 echo "GET /app_bg.wasm: $wasm_type"
 
 out=$(docker exec "$name" totemd token)
-sed 's/[A-Za-z0-9_-]\{24,\}/<token>/g' <<<"$out"
 token=$(awk '/^Access token/ { print $3 }' <<<"$out")
-[[ -n $token ]] || { echo "::error::totemd token printed no token"; exit 1; }
+[[ -n $token ]] || { echo "::error::totemd token printed no token: $out"; exit 1; }
+echo "${out//"$token"/<token>}"
 grep -qF "#token=$token" <<<"$out" || { echo "::error::no sign-in link with the token"; exit 1; }
 
 code=$(curl -sS -o /dev/null -w '%{http_code}' "$base/v1/integrations")
