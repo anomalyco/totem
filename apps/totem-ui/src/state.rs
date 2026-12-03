@@ -43,7 +43,7 @@ pub const MAX_EVENTS: usize = 500;
 /// Maximum number of emit actions described in a routine's plain-English action summary.
 const MAX_DESCRIBED_ACTIONS: usize = 3;
 /// Status shown when a routine could only be kept on this computer.
-const LOCAL_ONLY_STATUS: &str = "Saved on this computer only — no matching live thing yet";
+const LOCAL_ONLY_STATUS: &str = "Saved on this computer only. None of its devices are on the hub yet.";
 /// Thermostat setpoint bounds and step increment in degrees Celsius.
 pub const THERMOSTAT_MIN_C: f64 = 10.0;
 pub const THERMOSTAT_MAX_C: f64 = 30.0;
@@ -124,16 +124,23 @@ impl Section {
 pub enum SystemTab {
     #[default]
     Integrations,
+    General,
     About,
     Developer,
 }
 
 impl SystemTab {
-    pub const ALL: [SystemTab; 3] = [SystemTab::Integrations, SystemTab::About, SystemTab::Developer];
+    pub const ALL: [SystemTab; 4] = [
+        SystemTab::Integrations,
+        SystemTab::General,
+        SystemTab::About,
+        SystemTab::Developer,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Integrations => "Integrations",
+            Self::General => "General",
             Self::About => "About",
             Self::Developer => "Developer",
         }
@@ -664,7 +671,7 @@ impl RoutineSpec {
             (TriggerKind::VacantFor, ActionKind::Light) if !self.turn_on => {
                 format!("{} off after {} min vacant", self.target, self.vacant_minutes)
             }
-            _ => format!("{} · {}", self.target, self.trigger_kind.label()),
+            _ => format!("{}: {}", self.target, self.trigger_kind.label()),
         }
     }
 }
@@ -1155,6 +1162,8 @@ pub enum Effect {
     SaveConnection(SavedConnection),
     /// Removes the saved connection (sign out).
     ForgetConnection,
+    /// Keeps the display preferences (temperature unit) for the next launch.
+    SavePreferences(crate::connection::Preferences),
 }
 
 /// Messages driving every state transition in `totem-ui`.
@@ -1327,6 +1336,10 @@ pub enum Msg {
     HubInfoLoaded(HubInfo),
     /// `GET /v1/integrations` answered with `integration.status@1` payloads.
     IntegrationsLoaded(Vec<Value>),
+    /// `GET /v1/approvals` answered: the hub's own list of what is waiting.
+    ApprovalsLoaded(Vec<crate::integrations::HubApproval>),
+    /// Opens or closes the room list of a narrow window.
+    ToggleRoomPicker,
     // Multi-home switcher
     OpenHomeSwitcher,
     CloseHomeSwitcher,
@@ -1350,6 +1363,8 @@ pub enum Msg {
     },
     /// A device control on Home (see [`crate::devices::ui::DeviceMsg`]).
     Device(crate::devices::ui::DeviceMsg),
+    /// Settings > General: the unit every temperature is shown in. Saved for the next launch.
+    SetTempUnit(crate::devices::format::TempUnit),
 }
 
 /// Complete UI application state.
@@ -1431,6 +1446,8 @@ pub struct State {
     pub homes: Vec<HomeProfile>,
     pub active_home_id: String,
     pub home_switcher_open: bool,
+    /// The room list sheet of a narrow window.
+    pub room_picker_open: bool,
     pub add_home_open: bool,
     pub add_home_name: TextEdit,
     pub add_home_url: TextEdit,
@@ -1559,6 +1576,7 @@ impl State {
             homes: vec![default_home],
             active_home_id: "home-primary".to_owned(),
             home_switcher_open: false,
+            room_picker_open: false,
             add_home_open: false,
             add_home_name: TextEdit::new(""),
             add_home_url: TextEdit::new(""),
@@ -1573,6 +1591,24 @@ impl State {
             hub_info: None,
             persist_connection: true,
             devices: crate::devices::ui::DeviceUi::default(),
+        }
+    }
+
+    /// The display choices to save for the next launch.
+    pub fn preferences(&self) -> crate::connection::Preferences {
+        crate::connection::Preferences {
+            temperature_unit: Some(self.devices.unit.key().to_owned()),
+        }
+    }
+
+    /// Applies saved display choices (launch).
+    pub fn apply_preferences(&mut self, prefs: &crate::connection::Preferences) {
+        if let Some(unit) = prefs
+            .temperature_unit
+            .as_deref()
+            .and_then(crate::devices::format::TempUnit::from_key)
+        {
+            self.devices.unit = unit;
         }
     }
 
@@ -1605,7 +1641,7 @@ impl State {
     pub fn rooms(&self) -> Vec<RoomNode> {
         let mut by_label: BTreeMap<String, (Vec<String>, usize)> = BTreeMap::new();
         for thing in &self.things {
-            if !is_home_thing(thing) {
+            if !self.is_home_row(thing) {
                 continue;
             }
             let prefix = parent_prefix(&thing.primary_path);
@@ -1637,9 +1673,15 @@ impl State {
         human_room_name(&parent_prefix(path)).eq_ignore_ascii_case(label)
     }
 
-    /// Count of consumer household Things displayed in Home.
+    /// Count of rows Home shows across every room.
     pub fn home_things_count(&self) -> usize {
-        self.things.iter().filter(|t| is_home_thing(t)).count()
+        self.things.iter().filter(|t| self.is_home_row(t)).count()
+    }
+
+    /// `true` when Home gives this Thing its own row. A printer's temperature probes or a
+    /// sensor's battery show on their device's row instead, so they are not counted either.
+    pub fn is_home_row(&self, thing: &ThingRecord) -> bool {
+        is_home_thing(thing) && !crate::devices::is_folded_into_sibling(self, thing)
     }
 
     /// Returns Things filtered by active room and search query, grouped by room prefix.
@@ -1647,7 +1689,7 @@ impl State {
         let query = self.thing_search.text.trim().to_ascii_lowercase();
         let mut groups: BTreeMap<String, Vec<&ThingRecord>> = BTreeMap::new();
         for thing in &self.things {
-            if !is_home_thing(thing) {
+            if !self.is_home_row(thing) {
                 continue;
             }
             if let Some(room) = &self.selected_room
@@ -2069,7 +2111,12 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             }
             Vec::new()
         }
+        Msg::ToggleRoomPicker => {
+            state.room_picker_open = !state.room_picker_open;
+            Vec::new()
+        }
         Msg::SelectRoom(room) => {
+            state.room_picker_open = false;
             // Accept either a path prefix or an already-resolved room label, so callers can pass
             // whichever they hold and a merged room is always selected as one.
             state.selected_room =
@@ -2096,6 +2143,10 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 ColorScheme::Light | ColorScheme::System => ColorScheme::Dark,
             };
             Vec::new()
+        }
+        Msg::SetTempUnit(unit) => {
+            state.devices.unit = unit;
+            vec![Effect::SavePreferences(state.preferences())]
         }
         Msg::SetEventFilter(filter) => {
             state.event_filter = filter;
@@ -2156,7 +2207,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
         }
         Msg::ToggleSwitch { path, on } => {
             if !state.preview_mode && !state.connection.is_connected() {
-                state.last_error = Some("Offline — unable to update device".to_owned());
+                row_offline(state, &path);
                 return Vec::new();
             }
             let target_schema = state
@@ -2217,7 +2268,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
         } => {
             if !state.preview_mode && !state.connection.is_connected() {
                 if commit {
-                    state.last_error = Some("Offline — unable to update light".to_owned());
+                    row_offline(state, &path);
                 }
                 return Vec::new();
             }
@@ -2351,7 +2402,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
         }
         Msg::StepThermostat { path, delta_c } => {
             if !state.preview_mode && !state.connection.is_connected() {
-                state.last_error = Some("Offline — unable to update thermostat".to_owned());
+                row_offline(state, &path);
                 return Vec::new();
             }
             let key = (path.clone(), "thermostat@1".to_owned());
@@ -2401,7 +2452,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
         Msg::RequestLock { path, locked } => send_lock_request(state, path, locked),
         Msg::ArmLockConfirm { path, locked } => {
             if !state.preview_mode && !state.connection.is_connected() {
-                state.last_error = Some("Offline — unable to update lock".to_owned());
+                row_offline(state, &path);
                 return Vec::new();
             }
             let observed_locked = state
@@ -2409,9 +2460,11 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 .and_then(|v| v.get("locked"))
                 .and_then(Value::as_bool);
             if observed_locked.is_none() {
-                state.last_error = Some(
-                    "This lock's state is unknown — nothing was sent".to_owned(),
+                let sentence = format!(
+                    "{} hasn't said whether it's locked, so nothing was sent.",
+                    human_thing_name(&path)
                 );
+                row_failure(state, &path, sentence);
                 return Vec::new();
             }
             state.lock_confirm = Some(LockConfirm {
@@ -2433,11 +2486,11 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             // The confirm names its own path and target, so a strip left on screen can never
             // actuate a different lock or the opposite direction.
             if confirm.path != path || confirm.target_locked != locked {
-                state.last_error = Some("That confirmation no longer matches — nothing was sent".to_owned());
+                row_failure(state, &path, "That confirmation no longer matches. Nothing was sent.");
                 return Vec::new();
             }
             if confirm.ticks_left == 0 {
-                state.last_error = Some("That confirmation expired — nothing was sent".to_owned());
+                row_failure(state, &path, "That confirmation expired. Nothing was sent.");
                 return Vec::new();
             }
             // Fire-time precondition re-check: the lock must still be where it was when armed.
@@ -2447,15 +2500,18 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 .and_then(|v| v.get("locked"))
                 .and_then(Value::as_bool);
             if current.is_none() || current != confirm.observed_locked {
-                state.last_error =
-                    Some("The lock changed since you asked — nothing was sent".to_owned());
+                let sentence = format!(
+                    "{} changed since you asked. Nothing was sent.",
+                    human_thing_name(&path)
+                );
+                row_failure(state, &path, sentence);
                 return Vec::new();
             }
             send_lock_request(state, confirm.path, confirm.target_locked)
         }
         Msg::ArmCoverConfirm { path, position } => {
             if !state.preview_mode && !state.connection.is_connected() {
-                state.last_error = Some("Offline — unable to move door".to_owned());
+                row_offline(state, &path);
                 return Vec::new();
             }
             let observed_position = state
@@ -2493,8 +2549,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             if confirm.path != path
                 || (confirm.target_position - position.clamp(0.0, 1.0)).abs() > CAS_TOLERANCE
             {
-                state.last_error =
-                    Some("That confirmation no longer matches — nothing was sent".to_owned());
+                row_failure(state, &path, "That confirmation no longer matches. Nothing was sent.");
                 return Vec::new();
             }
             let current = state
@@ -2508,8 +2563,11 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 })
                 .map(|raw| raw.clamp(0.0, 1.0) as f32);
             if confirm.observed_position.is_some() && current != confirm.observed_position {
-                state.last_error =
-                    Some("The door moved since you asked — nothing was sent".to_owned());
+                let sentence = format!(
+                    "{} moved since you asked. Nothing was sent.",
+                    human_thing_name(&path)
+                );
+                row_failure(state, &path, sentence);
                 return Vec::new();
             }
             state.cover_drag.remove(&confirm.path);
@@ -2536,7 +2594,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
         } => {
             if !state.preview_mode && !state.connection.is_connected() {
                 if commit {
-                    state.last_error = Some("Offline — unable to move door".to_owned());
+                    row_offline(state, &path);
                 }
                 return Vec::new();
             }
@@ -2551,9 +2609,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             // only sender is `Msg::ConfirmCover`, behind the inline confirm strip.
             if commit && state.is_critical_schema(target_schema) {
                 state.cover_confirm = None;
-                state.last_error = Some(
-                    "Confirm the move first — nothing was sent".to_owned(),
-                );
+                row_failure(state, &path, "Confirm the move first. Nothing was sent.");
                 return Vec::new();
             }
             let label = if clamped <= 0.01 { "closed" } else { "open" };
@@ -2607,7 +2663,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             };
             if approved && state.approvals[pos].payload.is_none() {
                 state.last_error = Some(
-                    "Cannot allow without the originating request payload (blind approval blocked)"
+                    "This app didn't receive the exact change, so it can't be allowed from here. Deny it, or ask for it again."
                         .to_owned(),
                 );
                 return Vec::new();
@@ -2623,15 +2679,15 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                         expires_at: ask.expires_at.clone(),
                         approved,
                         reason: Some(if approved {
-                            "Allowed via Totem".to_owned()
+                            "Allowed in the Totem app".to_owned()
                         } else {
-                            "Dismissed via Totem".to_owned()
+                            "Denied in the Totem app".to_owned()
                         }),
                     },
                 }];
             }
             if !state.preview_mode {
-                state.last_error = Some("Offline — unable to send decision".to_owned());
+                state.last_error = Some("The hub is offline, so your answer wasn't sent. Reconnect, then try again.".to_owned());
                 return Vec::new();
             }
             let item = state.approvals.remove(pos);
@@ -2732,7 +2788,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             if !armed && scene_touches_critical(state, &scene_id) {
                 state.scene_activate_armed = Some(scene_id);
                 state.routines_status = Some(
-                    "This scene changes a lock or door — confirm to activate it".to_owned(),
+                    "This scene changes a lock or door. Press it again to confirm.".to_owned(),
                 );
                 return Vec::new();
             }
@@ -2785,7 +2841,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             // The two-step is enforced here, not only by which control the view offers.
             if !state.scene_inspector.delete_armed || state.scene_inspector.id != id {
                 state.routines_status =
-                    Some("Confirm the delete first — nothing was removed".to_owned());
+                    Some("Confirm the delete first. Nothing was removed.".to_owned());
                 return Vec::new();
             }
             let removed = state
@@ -3148,7 +3204,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 // A stale proposal fails closed: it may be discarded, never applied.
                 state.routine_proposal = Some(proposal);
                 state.routines_status = Some(
-                    "That proposal is out of date — describe the routine again".to_owned(),
+                    "That suggestion is out of date. Describe the routine again.".to_owned(),
                 );
                 return Vec::new();
             }
@@ -3326,6 +3382,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             demo.color_scheme = state.color_scheme;
             demo.reconnect.generation = state.reconnect.generation + 1;
             demo.persist_connection = state.persist_connection;
+            demo.devices.unit = state.devices.unit;
             demo.connect.address = std::mem::replace(&mut state.connect.address, TextEdit::new(""));
             *state = demo;
             Vec::new()
@@ -3375,6 +3432,10 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.reconnect.scheduled_ms = None;
             state.connection = ConnectionStatus::Connecting;
             vec![Effect::Bootstrap]
+        }
+        Msg::ApprovalsLoaded(list) => {
+            apply_hub_approvals(state, list);
+            Vec::new()
         }
         Msg::HubInfoLoaded(info) => {
             state.hub_info = Some(info);
@@ -3576,7 +3637,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 }
                 StreamControl::Lagged { dropped } => {
                     // Surface lag quietly in Timeline rather than showing an alarming error banner.
-                    state.timeline_lag_note = Some(format!("{dropped} earlier events omitted"));
+                    state.timeline_lag_note = Some(format!("{dropped} earlier items not shown"));
                 }
                 StreamControl::Heartbeat { .. } => {}
             }
@@ -3850,6 +3911,61 @@ fn apply_incoming_event(state: &mut State, event: Event) -> Vec<Effect> {
     effects
 }
 
+/// Replaces the pending approvals with the hub's list, which survives reconnects.
+///
+/// An approval this app already saw live keeps what it learned then (the exact change, so it
+/// can be allowed); one only known from the list can still be denied.
+fn apply_hub_approvals(state: &mut State, list: Vec<crate::integrations::HubApproval>) {
+    let mut next = Vec::with_capacity(list.len());
+    for item in list {
+        if let Some(known) = state.approvals.iter().find(|a| a.ask.approval_id == item.id) {
+            next.push(known.clone());
+            continue;
+        }
+        let thing_id = state
+            .things
+            .iter()
+            .find(|t| t.primary_path == item.device_path)
+            .map(|t| t.thing_id.clone())
+            .unwrap_or(ThingId {
+                id: String::new(),
+                generation: 0,
+            });
+        let name = if item.device_name.trim().is_empty() {
+            human_thing_name(&item.device_path)
+        } else {
+            item.device_name.clone()
+        };
+        let actor = if item.requested_by.trim().is_empty() {
+            human_actor_name(&item.principal)
+        } else {
+            item.requested_by.clone()
+        };
+        let headline = describe_approval_headline(&item.principal, &item.device_path, &item.schema, None)
+            .replacen(&human_actor_name(&item.principal), &actor, 1)
+            .replace(&human_thing_name(&item.device_path), &name);
+        next.push(PendingApproval {
+            ask: GrantAskPayload {
+                approval_id: item.id,
+                correlation_id: item.correlation_id,
+                payload_hash: item.payload_hash,
+                expires_at: item.expires_at,
+                principal: item.principal,
+                thing_id,
+                path: item.device_path,
+                schema: item.schema,
+                request_event_id: String::new(),
+                reason: item.reason,
+            },
+            provenance: Provenance::default(),
+            payload: None,
+            headline,
+            submitting: false,
+        });
+    }
+    state.approvals = next;
+}
+
 /// Starts a fresh connection attempt to `state.config`: leaves the demo, cancels any scheduled
 /// reconnect and forgets the previous hub's identity and problem.
 fn begin_connecting(state: &mut State) {
@@ -4082,13 +4198,46 @@ fn pending_numeric_value(schema: &str, payload: &Value) -> Option<f32> {
 }
 
 /// Sends one `lock@1` request, or applies it locally in preview mode.
+/// Puts a failure sentence on the device's own row (the same place the device controls use).
+fn row_failure(state: &mut State, path: &str, sentence: impl Into<String>) {
+    state.devices.failures.insert(path.to_owned(), sentence.into());
+}
+
+/// The row sentence for a control pressed while the hub is unreachable.
+fn row_offline(state: &mut State, path: &str) {
+    let sentence = crate::devices::command::failure_sentence(
+        "hub_offline",
+        "",
+        &crate::devices::command::DeviceAction::TurnOn,
+    );
+    row_failure(state, path, sentence);
+}
+
+/// A rollback that only names the device, so a transport failure lands on its row without
+/// overwriting anything the hub reported.
+fn row_rollback(state: &State, path: &str, schema: &str) -> OptimisticRollback {
+    OptimisticRollback {
+        path: path.to_owned(),
+        schema: schema.to_owned(),
+        previous: state.latest_value(path, schema).cloned(),
+        optimistic: None,
+    }
+}
+
 fn send_lock_request(state: &mut State, path: String, locked: bool) -> Vec<Effect> {
     if !state.preview_mode && !state.connection.is_connected() {
-        state.last_error = Some("Offline — unable to update lock".to_owned());
+        row_offline(state, &path);
         return Vec::new();
     }
     let payload = json!({ "locked": locked });
     if state.connection.is_connected() {
+        let rollback = row_rollback(state, &path, "lock@1");
+        let action = if locked {
+            crate::devices::command::DeviceAction::Lock
+        } else {
+            crate::devices::command::DeviceAction::Unlock
+        };
+        state.devices.mark_pending(&path, action);
         vec![Effect::SendRequest {
             body: SubmitRequestBody {
                 path,
@@ -4097,7 +4246,7 @@ fn send_lock_request(state: &mut State, path: String, locked: bool) -> Vec<Effec
                 deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
                 caused_by: None,
             },
-            rollback: None,
+            rollback: Some(rollback),
         }]
     } else {
         state
@@ -4987,7 +5136,7 @@ fn describe_emit_action(action: &Value) -> String {
     let schema = str_field(action, "schema").unwrap_or_default();
     let payload = action.get("payload_override");
     let name = if target.trim().is_empty() {
-        "a thing".to_owned()
+        "a device".to_owned()
     } else {
         human_thing_name(target)
     };
@@ -5196,19 +5345,19 @@ fn outcome_flag(value: Option<&Value>) -> bool {
 /// Human summary of a provenance field, accepting either an object or a plain label.
 fn provenance_summary(value: Option<&Value>) -> String {
     let Some(value) = value else {
-        return "adapter".to_owned();
+        return "Integration".to_owned();
     };
     if let Some(text) = value.as_str() {
         let trimmed = text.trim();
         return if trimmed.is_empty() {
-            "adapter".to_owned()
+            "Integration".to_owned()
         } else {
             trimmed.to_owned()
         };
     }
     serde_json::from_value::<Provenance>(value.clone())
         .map(|provenance| provenance.summary().to_owned())
-        .unwrap_or_else(|_| "adapter".to_owned())
+        .unwrap_or_else(|_| "Integration".to_owned())
 }
 
 /// Lowercase, dash-separated slug bounded in length (`"Movie Night"` -> `"movie-night"`).
@@ -5691,7 +5840,7 @@ fn cover_request_payload(state: &State, path: &str, clamped: f64) -> (&'static s
 /// Sends one cover or blind position request.
 fn send_cover_request(state: &mut State, path: String, position: f32) -> Vec<Effect> {
     if !state.preview_mode && !state.connection.is_connected() {
-        state.last_error = Some("Offline — unable to move door".to_owned());
+        row_offline(state, &path);
         return Vec::new();
     }
     let clamped = (f64::from(position.clamp(0.0, 1.0)) * 100.0).round() / 100.0;
@@ -5716,6 +5865,11 @@ fn send_cover_request(state: &mut State, path: String, position: f32) -> Vec<Eff
             optimistic: None,
         },
     );
+    let rollback = row_rollback(state, &path, target_schema);
+    let pct = (clamped * 100.0).round() as u32;
+    state
+        .devices
+        .mark_pending(&path, crate::devices::command::DeviceAction::MoveCover(pct));
     vec![Effect::SendRequest {
         body: SubmitRequestBody {
             path,
@@ -5724,7 +5878,7 @@ fn send_cover_request(state: &mut State, path: String, position: f32) -> Vec<Eff
             deadline_ms: COVER_REQUEST_DEADLINE_MS,
             caused_by: None,
         },
-        rollback: None,
+        rollback: Some(rollback),
     }]
 }
 
@@ -5830,7 +5984,7 @@ fn derive_adapters_from_snapshot(things: &[ThingRecord], grants: &[Grant]) -> Ve
             AdapterSummary {
                 name,
                 mounted_paths: owners.get(&principal).copied().unwrap_or(0),
-                sandbox: "—".to_owned(),
+                sandbox: "Not reported".to_owned(),
                 grants: grant_counts.get(&principal).copied().unwrap_or(0),
                 principal,
                 health: AdapterHealthKind::Running,
@@ -5882,7 +6036,7 @@ pub fn human_event_headline(ev: &Event) -> String {
     match ev.schema.as_str() {
         "grant.ask@1" => "Paused for your approval".to_owned(),
         "grant.approved@1" => "Allowed by you".to_owned(),
-        "grant.denied@1" => "Dismissed by you".to_owned(),
+        "grant.denied@1" => "Denied by you".to_owned(),
         "webhook.inbound@1" => {
             if let Some(note) = ev.payload.get("note").and_then(Value::as_str) {
                 format!("Delivery notice: \"{note}\"")
@@ -5994,7 +6148,7 @@ pub fn human_event_headline(ev: &Event) -> String {
                 Some("unlocked") => "Unlocked".to_owned(),
                 _ => {
                     let fallback = crate::protocol::human_fallback_value(&ev.payload);
-                    if fallback == "—" {
+                    if fallback == crate::protocol::NO_DATA {
                         "Updated".to_owned()
                     } else {
                         fallback
@@ -6008,7 +6162,7 @@ pub fn human_event_headline(ev: &Event) -> String {
                 .get("target_celsius")
                 .and_then(Value::as_f64)
                 .map(|t| format!("{t:.1}°"))
-                .unwrap_or_else(|| "—".to_owned());
+                .unwrap_or_else(|| "an unknown temperature".to_owned());
             let verb = match ev.payload.get("mode").and_then(Value::as_str) {
                 Some("cool") => "Cooling to",
                 Some("heat") => "Heating to",
@@ -6022,7 +6176,7 @@ pub fn human_event_headline(ev: &Event) -> String {
                 .get("celsius")
                 .and_then(Value::as_f64)
                 .map(|t| format!("{t:.1}°"))
-                .unwrap_or_else(|| "—".to_owned());
+                .unwrap_or_else(|| "with no reading".to_owned());
             format!("Temperature {c}")
         }
         "motion@1" => {
@@ -6044,7 +6198,7 @@ pub fn human_event_headline(ev: &Event) -> String {
                 return "Confirmed".to_owned();
             }
             let summary = crate::protocol::summarize_payload(&ev.schema, &ev.payload);
-            if summary == "—" || summary.starts_with('{') || summary.starts_with('[') {
+            if summary == crate::protocol::NO_DATA || summary.starts_with('{') || summary.starts_with('[') {
                 match ev.kind {
                     EventKind::Request { .. } => format!("{actor} requested update"),
                     EventKind::Response { .. } => "Confirmed".to_owned(),
@@ -6061,12 +6215,12 @@ pub fn human_event_headline(ev: &Event) -> String {
 pub fn human_event_context(ev: &Event) -> String {
     let room = human_room_name(&parent_prefix(&ev.path));
     if ev.provenance.is_tainted_llm() {
-        format!("{room} · Triggered by an external message")
+        format!("In {room}, started by an outside message")
     } else if ev.provenance.tainted_by_external {
-        "External webhook · Untrusted source".to_owned()
+        "From an outside message the hub doesn't trust".to_owned()
     } else {
         let actor = human_actor_name(&ev.emitter);
-        format!("{room} · {actor}")
+        format!("In {room}, by {actor}")
     }
 }
 
@@ -6785,14 +6939,14 @@ mod tests {
             ))),
         );
 
+        let row = s.devices.failures.get(path).map(String::as_str);
         assert!(
-            s.last_error
-                .as_deref()
-                .is_some_and(|message| message.contains("didn't confirm")
-                    && !message.contains("confirmation_timeout")),
-            "an unconfirmed move must be reported in words, got {:?}",
-            s.last_error
+            row.is_some_and(|message| message.contains("didn't confirm")
+                && !message.contains("confirmation_timeout")),
+            "an unconfirmed move must be reported in words on the door's row, got {row:?}"
         );
+        assert_eq!(s.last_error, None, "the row says it; the banner stays quiet");
+        assert!(s.devices.pending.is_empty(), "the door is no longer shown as moving");
         assert!(
             !s.pending_sets
                 .keys()
@@ -7135,7 +7289,7 @@ mod tests {
             report.actions[0].at_timestamp.as_deref(),
             Some("2026-12-01T19:00:00Z")
         );
-        assert_eq!(report.actions[0].provenance, "adapter");
+        assert_eq!(report.actions[0].provenance, "Integration");
         assert!(!report.actions[0].unresolved);
         assert_eq!(report.traces.len(), 1);
         assert_eq!(report.traces[0].stage, "predicate");
@@ -7698,7 +7852,13 @@ mod tests {
             effects.is_empty(),
             "a changed precondition must cancel the request"
         );
-        assert!(s.last_error.is_some());
+        assert!(
+            s.devices
+                .failures
+                .get("/home/entry/front-lock")
+                .is_some_and(|m| m.contains("changed since you asked")),
+            "the refusal is said on the lock's own row"
+        );
 
         // An unanswered strip disarms itself.
         let _ = update(

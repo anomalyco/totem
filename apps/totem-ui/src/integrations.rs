@@ -140,6 +140,52 @@ pub struct HubInfo {
     pub hub_id: Option<String>,
 }
 
+/// One entry of `GET /v1/approvals`: a change waiting for the person's yes or no.
+///
+/// The hub keeps this list, so approvals survive the app reconnecting or restarting.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct HubApproval {
+    pub id: String,
+    pub device_path: String,
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub requested_by: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub created_ms: Option<i64>,
+    #[serde(default)]
+    pub expires_ms: Option<i64>,
+    /// Technical details, needed to answer the approval.
+    #[serde(default)]
+    pub schema: String,
+    #[serde(default)]
+    pub principal: String,
+    #[serde(default)]
+    pub correlation_id: String,
+    #[serde(default)]
+    pub payload_hash: String,
+    #[serde(default)]
+    pub expires_at: String,
+}
+
+/// Pulls the approvals out of `GET /v1/approvals`; entries the app could not answer are dropped.
+pub fn approvals_from(value: &Value) -> Vec<HubApproval> {
+    value
+        .get("approvals")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|item| serde_json::from_value::<HubApproval>(item.clone()).ok())
+                .filter(|a| !a.id.is_empty() && !a.correlation_id.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,5 +275,29 @@ mod tests {
         assert_eq!(info.version.as_deref(), Some("0.1.0"));
         let bare: HubInfo = serde_json::from_value(json!({})).unwrap();
         assert_eq!(bare.version, None);
+    }
+
+    #[test]
+    fn approvals_are_read_from_the_hub_list() {
+        let body = json!({ "approvals": [{
+            "id": "0196a1c2-0000-7000-8000-0000000000a1",
+            "device_path": "/home/entry/front-lock",
+            "device_name": "Front Lock",
+            "action": "Change lock",
+            "requested_by": "Assistant",
+            "reason": "Your access rules ask for approval before this change.",
+            "created_ms": 1796300000000_i64,
+            "expires_ms": 1796300300000_i64,
+            "schema": "lock@1",
+            "principal": "/principals/home-agent",
+            "correlation_id": "0196a1c2-0000-7000-8000-0000000000c1",
+            "payload_hash": "abc123",
+            "expires_at": "2026-12-03T10:05:00Z"
+        }, { "id": "broken" }] });
+        let list = approvals_from(&body);
+        assert_eq!(list.len(), 1, "an entry without what it takes to answer is dropped");
+        assert_eq!(list[0].device_name, "Front Lock");
+        assert_eq!(list[0].correlation_id, "0196a1c2-0000-7000-8000-0000000000c1");
+        assert!(approvals_from(&json!({})).is_empty());
     }
 }

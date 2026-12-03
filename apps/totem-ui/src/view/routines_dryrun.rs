@@ -104,7 +104,7 @@ fn intro(k: &Kit) -> El {
         )
         .child(
             text(
-                "Replay a routine against your recent events to see exactly what it would have done — nothing is actually sent.",
+                "Replay a routine against recent activity to see what it would have done. Nothing is sent to your devices.",
             )
             .key("dryrun-explainer")
             .font(k.ty.text_xsmall)

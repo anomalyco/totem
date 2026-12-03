@@ -529,11 +529,11 @@ pub fn device_view(f: &DeviceFacts<'_>, name: &str) -> DeviceView {
         && b.low
     {
         let line = match b.level {
-            Some(level) => format!("Battery low · {}", format::percent(level)),
+            Some(level) => format!("Battery low at {}", format::percent(level)),
             None => "Battery low".to_owned(),
         };
         subtitle = Some(match subtitle {
-            Some(s) => format!("{s} · {line}"),
+            Some(s) => join_words(&[s, line]),
             None => line,
         });
         if alert.is_none() {
@@ -547,7 +547,7 @@ pub fn device_view(f: &DeviceFacts<'_>, name: &str) -> DeviceView {
     match &presence {
         Presence::Unavailable { last_seen } => {
             subtitle = Some(match last_seen {
-                Some(at) => format!("Unavailable · last seen {at}"),
+                Some(at) => format!("Unavailable, last seen at {at}"),
                 None => "Unavailable".to_owned(),
             });
         }
@@ -909,7 +909,37 @@ fn camera_view(f: &DeviceFacts<'_>) -> CameraView {
 }
 
 fn join(parts: &[String]) -> Option<String> {
-    (!parts.is_empty()).then(|| parts.join(" · "))
+    (!parts.is_empty()).then(|| join_words(parts))
+}
+
+/// Joins readings into one line with commas: `On, 60%, 2700 K`, `No smoke, no CO`.
+///
+/// Every part after the first loses its capital when it is an ordinary word, so the line reads
+/// as one phrase; acronyms and units (`CO`, `HDMI 2`) keep theirs.
+pub fn join_words<S: AsRef<str>>(parts: &[S]) -> String {
+    let mut out = String::new();
+    for (i, part) in parts.iter().enumerate() {
+        let part = part.as_ref();
+        if i == 0 {
+            out.push_str(part);
+            continue;
+        }
+        out.push_str(", ");
+        let mut chars = part.chars();
+        match (chars.next(), chars.clone().next()) {
+            (Some(first), Some(second)) if first.is_uppercase() && second.is_lowercase() => {
+                out.extend(first.to_lowercase());
+                out.push_str(chars.as_str());
+            }
+            _ => out.push_str(part),
+        }
+    }
+    out
+}
+
+/// `Intrusion` -> `intrusion`, for a cause that follows a colon. Acronyms keep their capitals.
+fn lower_first(word: &str) -> String {
+    join_words(&["", word]).trim_start_matches(", ").to_owned()
 }
 
 /// The subtitle, read-only readout and alert for one device.
@@ -930,7 +960,7 @@ fn describe(
                     parts.push("Off".to_owned())
                 }
                 (_, Some(level)) if l.dimmable => {
-                    parts.push(format!("On · {}", format::percent(level * 100.0)))
+                    parts.push(format!("On, {}", format::percent(level * 100.0)))
                 }
                 (Some(true), _) => parts.push("On".to_owned()),
                 (None, _) => {}
@@ -961,7 +991,7 @@ fn describe(
         Detail::Fan(fan) => {
             let line = match (fan.on, fan.speed) {
                 (Some(false), _) => Some("Off".to_owned()),
-                (_, Some(s)) if s > 0.0 => Some(format!("On · speed {}", format::percent(s))),
+                (_, Some(s)) if s > 0.0 => Some(format!("On, {} speed", format::percent(s))),
                 (Some(true), _) => Some("On".to_owned()),
                 _ => None,
             };
@@ -981,7 +1011,7 @@ fn describe(
             let line = match lock.locked {
                 Some(true) => Some("Locked".to_owned()),
                 Some(false) => Some("Unlocked".to_owned()),
-                None if f.get("lock@1").is_some() => Some("Unknown".to_owned()),
+                None if f.get("lock@1").is_some() => Some("No data".to_owned()),
                 None => None,
             };
             (line, None, hazard)
@@ -1005,16 +1035,16 @@ fn describe(
         }
         Detail::Media(m) => {
             let now = match (&m.title, &m.artist) {
-                (Some(t), Some(a)) => Some(format!("{t} — {a}")),
+                (Some(t), Some(a)) => Some(format!("{t} by {a}")),
                 (Some(t), None) => Some(t.clone()),
                 _ => m.app.clone().or_else(|| m.source.clone()),
             };
             let line = match (m.state, now) {
-                (Some(MediaState::Playing), Some(n)) => Some(format!("Playing · {n}")),
-                (Some(MediaState::Paused), Some(n)) => Some(format!("Paused · {n}")),
+                (Some(MediaState::Playing), Some(n)) => Some(format!("Playing {n}")),
+                (Some(MediaState::Paused), Some(n)) => Some(format!("Paused on {n}")),
                 (Some(MediaState::Playing), None) => Some("Playing".to_owned()),
                 (Some(MediaState::Paused), None) => Some("Paused".to_owned()),
-                (Some(MediaState::Idle), Some(n)) => Some(format!("On · {n}")),
+                (Some(MediaState::Idle), Some(n)) => Some(format!("On, {n}")),
                 (Some(MediaState::Idle), None) => Some("On".to_owned()),
                 (Some(MediaState::Off), _) => Some("Off".to_owned()),
                 (None, n) => n,
@@ -1048,7 +1078,7 @@ fn describe(
         Detail::Valve(v) => {
             let line = match (v.open, v.remaining_secs) {
                 (Some(true), Some(r)) if r > 0 => {
-                    Some(format!("Watering · {} left", format::duration_secs(r)))
+                    Some(format!("Watering, {} left", format::duration_secs(r)))
                 }
                 (Some(true), _) => Some("Watering".to_owned()),
                 (Some(false), _) => Some("Off".to_owned()),
@@ -1078,17 +1108,17 @@ fn describe(
         Detail::Alarm(a) => {
             let line = match a.state {
                 Some(AlarmState::Arming) => Some(match a.arming_to {
-                    Some(to) => format!("Arming · {}", to.word().trim_start_matches("Armed ")),
+                    Some(to) => format!("Arming {}", to.word().trim_start_matches("Armed ")),
                     None => "Arming".to_owned(),
                 }),
-                Some(AlarmState::Pending) => Some("Pending · disarm to stop the alarm".to_owned()),
+                Some(AlarmState::Pending) => Some("About to sound: disarm to stop it".to_owned()),
                 Some(AlarmState::Triggered) => Some(match &a.cause {
-                    Some(c) => format!("Triggered · {c}"),
+                    Some(c) => format!("Triggered: {}", lower_first(c)),
                     None => "Triggered".to_owned(),
                 }),
                 Some(s) => Some(if a.open_sensors > 0 && s == AlarmState::Disarmed {
                     format!(
-                        "Disarmed · {} open",
+                        "Disarmed, {} open",
                         if a.open_sensors == 1 {
                             "1 sensor".to_owned()
                         } else {
@@ -1104,7 +1134,7 @@ fn describe(
                 Some(AlarmState::Triggered) => Some(Alert {
                     tone: Tone::Danger,
                     text: match &a.cause {
-                        Some(c) => format!("Alarm triggered · {c}"),
+                        Some(c) => format!("Alarm triggered: {}", lower_first(c)),
                         None => "Alarm triggered".to_owned(),
                     },
                 }),
@@ -1237,7 +1267,7 @@ fn sensor_readings(f: &DeviceFacts<'_>) -> (Vec<String>, Option<Alert>) {
         let level = f64_at(co, "level").map(format::ppm);
         if d {
             parts.push(match &level {
-                Some(l) => format!("CO detected · {l}"),
+                Some(l) => format!("CO detected, {l}"),
                 None => "CO detected".to_owned(),
             });
             raise(Tone::Danger, "Carbon monoxide detected", &mut alert);
@@ -1374,7 +1404,7 @@ mod tests {
             .with("co@1", json!({ "detected": false, "level": 3.0 }))
             .view("Smoke Alarm");
         assert_eq!(smoke.kind, DeviceKind::Sensor);
-        assert_eq!(smoke.readout.as_deref(), Some("Smoke detected · No CO"));
+        assert_eq!(smoke.readout.as_deref(), Some("Smoke detected, no CO"));
         assert_eq!(smoke.alert.as_ref().map(|a| a.tone), Some(Tone::Danger));
 
         let leak = Fixture::new(&["leak@1"], &[])
@@ -1386,7 +1416,7 @@ mod tests {
         let co = Fixture::new(&["co@1"], &[])
             .with("co@1", json!({ "detected": true, "level": 45.0, "peak_level": 60.0 }))
             .view("Hall");
-        assert_eq!(co.readout.as_deref(), Some("CO detected · 45 ppm"));
+        assert_eq!(co.readout.as_deref(), Some("CO detected, 45 ppm"));
         assert_eq!(co.alert.unwrap().text, "Carbon monoxide detected");
     }
 
@@ -1415,7 +1445,7 @@ mod tests {
         .view("Porch");
         assert_eq!(
             room.readout.as_deref(),
-            Some("Motion · Vacant · 21.4°C · 46% · 320 lx")
+            Some("Motion, vacant, 21.4°C, 46%, 320 lx")
         );
     }
 
@@ -1425,7 +1455,7 @@ mod tests {
             .with("air_quality@1", json!({ "quality": "poor", "level": 5 }))
             .with("co2@1", json!({ "detected": false, "level": 815.0 }))
             .view("Office Air");
-        assert_eq!(v.readout.as_deref(), Some("CO₂ 815 ppm · Air poor"));
+        assert_eq!(v.readout.as_deref(), Some("CO₂ 815 ppm, air poor"));
         assert_eq!(v.alert.unwrap().tone, Tone::Warning);
     }
 
@@ -1436,7 +1466,7 @@ mod tests {
             .with("leak@1", json!({ "detected": false }))
             .sibling("battery", "battery@1", json!({ "level": 12.0, "low": true }))
             .view("Washer Leak");
-        assert_eq!(v.subtitle.as_deref(), Some("Battery low · 12%"));
+        assert_eq!(v.subtitle.as_deref(), Some("Battery low at 12%"));
         assert_eq!(v.alert.unwrap().tone, Tone::Warning);
 
         let healthy = Fixture::new(&["contact@1", "battery@1"], &[])
@@ -1455,7 +1485,7 @@ mod tests {
             .with("energy@1", json!({ "kwh": 3.44 }))
             .view("Washer");
         assert_eq!(v.kind, DeviceKind::Outlet);
-        assert_eq!(v.subtitle.as_deref(), Some("On · 118 W · 3.4 kWh"));
+        assert_eq!(v.subtitle.as_deref(), Some("On, 118 W, 3.4 kWh"));
     }
 
     #[test]
@@ -1479,7 +1509,7 @@ mod tests {
         let unknown = Fixture::new(&["lock@1"], &["lock@1"])
             .with("lock@1", json!({ "locked": true, "state": 3 }))
             .view("Front Lock");
-        assert_eq!(unknown.subtitle.as_deref(), Some("Unknown"));
+        assert_eq!(unknown.subtitle.as_deref(), Some("No data"));
         let jammed = Fixture::new(&["lock@1"], &["lock@1"])
             .with("lock@1", json!({ "locked": false, "state": "jammed" }))
             .view("Back Lock");
@@ -1499,7 +1529,7 @@ mod tests {
                 last_seen: Some("6:12 PM".to_owned())
             }
         );
-        assert_eq!(v.subtitle.as_deref(), Some("Unavailable · last seen 6:12 PM"));
+        assert_eq!(v.subtitle.as_deref(), Some("Unavailable, last seen at 6:12 PM"));
         assert!(!v.operable());
 
         let cam = Fixture::new(&["camera.status@1"], &[])
@@ -1523,7 +1553,7 @@ mod tests {
                 }),
             )
             .view("Hallway");
-        assert_eq!(v.subtitle.as_deref(), Some("Now 20.8°C · Heating"));
+        assert_eq!(v.subtitle.as_deref(), Some("Now 20.8°C, heating"));
         let Detail::Thermostat(t) = v.detail else {
             panic!("thermostat detail")
         };
@@ -1544,7 +1574,7 @@ mod tests {
                 }),
             )
             .view("Upstairs");
-        assert_eq!(nest.subtitle.as_deref(), Some("Now 22.0°C · 41% · Idle"));
+        assert_eq!(nest.subtitle.as_deref(), Some("Now 22.0°C, 41%, idle"));
         let Detail::Thermostat(t) = nest.detail else {
             panic!()
         };
@@ -1562,7 +1592,7 @@ mod tests {
         );
         hk.unit = TempUnit::Fahrenheit;
         let hk = hk.view("Den");
-        assert_eq!(hk.subtitle.as_deref(), Some("Now 70°F · 38% · Auto"));
+        assert_eq!(hk.subtitle.as_deref(), Some("Now 70°F, 38%, auto"));
         let Detail::Thermostat(t) = hk.detail else {
             panic!()
         };
@@ -1579,7 +1609,7 @@ mod tests {
         .with("brightness@1", json!({ "level": 0.6 }))
         .with("color_temp@1", json!({ "kelvin": 2700, "mireds": 370 }))
         .view("Floor Lamp");
-        assert_eq!(ct.subtitle.as_deref(), Some("On · 60% · 2700 K"));
+        assert_eq!(ct.subtitle.as_deref(), Some("On, 60%, 2700 K"));
 
         // Tuya / Zigbee send saturation 0..=100; LIFX / Govee 0..=1.
         for sat in [json!(80.0), json!(0.8)] {
@@ -1589,7 +1619,7 @@ mod tests {
                 .view("Strip");
             let Detail::Light(l) = &v.detail else { panic!() };
             assert_eq!(l.color, Some((230.0, 0.8)));
-            assert_eq!(v.subtitle.as_deref(), Some("On · 100% · Blue"));
+            assert_eq!(v.subtitle.as_deref(), Some("On, 100%, blue"));
         }
     }
 
@@ -1599,7 +1629,7 @@ mod tests {
             .with("fan@1", json!({ "on": true, "speed": 66.0 }))
             .view("Ceiling Fan");
         assert_eq!(v.kind, DeviceKind::Fan);
-        assert_eq!(v.subtitle.as_deref(), Some("On · speed 66%"));
+        assert_eq!(v.subtitle.as_deref(), Some("On, 66% speed"));
     }
 
     #[test]
@@ -1624,7 +1654,7 @@ mod tests {
                         "exit_deadline_secs": 1796300060, "sequence": 3 }),
             )
             .view("Alarm");
-        assert_eq!(arming.subtitle.as_deref(), Some("Arming · away"));
+        assert_eq!(arming.subtitle.as_deref(), Some("Arming away"));
 
         let pending = Fixture::new(&["security_system@1"], &accepted)
             .with(
@@ -1632,7 +1662,7 @@ mod tests {
                 json!({ "state": "armed_away", "target_state": "armed_away", "mode": "pending", "sequence": 5 }),
             )
             .view("Alarm");
-        assert_eq!(pending.subtitle.as_deref(), Some("Pending · disarm to stop the alarm"));
+        assert_eq!(pending.subtitle.as_deref(), Some("About to sound: disarm to stop it"));
 
         let triggered = Fixture::new(&["security_system@1"], &accepted)
             .with(
@@ -1641,7 +1671,7 @@ mod tests {
                         "alarm_type": "intrusion", "sequence": 6 }),
             )
             .view("Alarm");
-        assert_eq!(triggered.subtitle.as_deref(), Some("Triggered · Intrusion"));
+        assert_eq!(triggered.subtitle.as_deref(), Some("Triggered: intrusion"));
         assert_eq!(triggered.alert.unwrap().tone, Tone::Danger);
 
         // HomeKit accessory words.
@@ -1665,7 +1695,7 @@ mod tests {
                         "title": "Blue in Green", "artist": "Miles Davis", "app": "Music" }),
             )
             .view("Kitchen Speaker");
-        assert_eq!(v.subtitle.as_deref(), Some("Playing · Blue in Green — Miles Davis"));
+        assert_eq!(v.subtitle.as_deref(), Some("Playing Blue in Green by Miles Davis"));
         let Detail::Media(m) = &v.detail else { panic!() };
         assert_eq!(m.volume, Some(0.35));
         assert!(m.transport);
@@ -1684,7 +1714,7 @@ mod tests {
                 }),
             )
             .view("Living TV");
-        assert_eq!(tv.subtitle.as_deref(), Some("On · HDMI 2"));
+        assert_eq!(tv.subtitle.as_deref(), Some("On, HDMI 2"));
         let Detail::Media(m) = &tv.detail else { panic!() };
         assert_eq!(m.sources.len(), 2);
         assert!(m.sources[1].active);
@@ -1701,7 +1731,7 @@ mod tests {
             .with("battery@1", json!({ "level": 64.0, "low": false, "charging": false }))
             .view("Robot Vacuum");
         assert_eq!(vac.kind, DeviceKind::Vacuum);
-        assert_eq!(vac.subtitle.as_deref(), Some("Cleaning · Battery 64%"));
+        assert_eq!(vac.subtitle.as_deref(), Some("Cleaning, battery 64%"));
 
         // The irrigation integration's own running-zone assertion.
         let zone = Fixture::new(&["valve@1"], &["valve@1", "valve.request@1"])
@@ -1716,7 +1746,7 @@ mod tests {
             )
             .view("Front Lawn");
         assert_eq!(zone.kind, DeviceKind::Valve);
-        assert_eq!(zone.subtitle.as_deref(), Some("Watering · 2 min left"));
+        assert_eq!(zone.subtitle.as_deref(), Some("Watering, 2 min left"));
         let idle = Fixture::new(&["valve@1"], &["valve@1"])
             .with(
                 "valve@1",
@@ -1731,7 +1761,7 @@ mod tests {
                 json!({ "zones_running": 1, "zones_queued": 0, "enabled": true, "rain_delay": true }),
             )
             .view("Sprinklers");
-        assert_eq!(controller.subtitle.as_deref(), Some("1 zone running · Rain delay"));
+        assert_eq!(controller.subtitle.as_deref(), Some("1 zone running, rain delay"));
     }
 
     #[test]
@@ -1748,7 +1778,7 @@ mod tests {
             .sibling("bed-temperature", "temperature@1", json!({ "celsius": 60.0, "unit": "C" }))
             .view("Printer");
         assert_eq!(v.kind, DeviceKind::Printer);
-        assert_eq!(v.subtitle.as_deref(), Some("Printing · 42% · 23 min left"));
+        assert_eq!(v.subtitle.as_deref(), Some("Printing, 42%, 23 min left"));
         let Detail::Printer(p) = &v.detail else { panic!() };
         assert_eq!(p.nozzle_c, Some(210.5));
         assert_eq!(p.bed_target_c, Some(60.0));
@@ -1767,7 +1797,7 @@ mod tests {
             )
             .view("Doorbell");
         assert_eq!(door.kind, DeviceKind::Camera);
-        assert_eq!(door.subtitle.as_deref(), Some("Motion 6:02 PM · Rang 5:40 PM"));
+        assert_eq!(door.subtitle.as_deref(), Some("Motion 6:02 PM, rang 5:40 PM"));
         assert_eq!(door.readout.as_deref(), Some("Watching"));
 
         let cam = Fixture::new(&["camera.snapshot@1"], &[])
@@ -1778,7 +1808,7 @@ mod tests {
                         "observed_at": "2026-12-01T18:10:00Z" }),
             )
             .view("Driveway");
-        assert_eq!(cam.subtitle.as_deref(), Some("Motion now · Snapshot 6:10 PM"));
+        assert_eq!(cam.subtitle.as_deref(), Some("Motion now, snapshot 6:10 PM"));
     }
 
     #[test]

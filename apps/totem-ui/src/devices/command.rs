@@ -92,6 +92,11 @@ pub enum DeviceAction {
     PrinterPause,
     PrinterResume,
     PrinterCancel,
+    /// A lock change, sent by the lock's own confirm strip (`state.rs`), tracked here.
+    Lock,
+    Unlock,
+    /// A door or shade move to this percentage, sent by the cover confirm strip (`state.rs`).
+    MoveCover(u32),
 }
 
 impl DeviceAction {
@@ -132,6 +137,11 @@ impl DeviceAction {
             Self::PrinterPause => "Pausing print…".to_owned(),
             Self::PrinterResume => "Resuming print…".to_owned(),
             Self::PrinterCancel => "Cancelling print…".to_owned(),
+            Self::Lock => "Locking…".to_owned(),
+            Self::Unlock => "Unlocking…".to_owned(),
+            Self::MoveCover(0) => "Closing…".to_owned(),
+            Self::MoveCover(p) if *p >= 100 => "Opening…".to_owned(),
+            Self::MoveCover(p) => format!("Moving to {p}%…"),
         }
     }
 
@@ -362,6 +372,8 @@ pub fn build_request(t: &Target<'_>, action: &DeviceAction, pin: Option<&str>) -
             };
             req(t.pick("printer3d")?, json!({ "action": word }))
         }
+        // Locks and doors keep their own compare-and-set senders behind the confirm strip.
+        DeviceAction::Lock | DeviceAction::Unlock | DeviceAction::MoveCover(_) => None,
     }
 }
 
@@ -583,6 +595,7 @@ pub fn expected_facts(t: &Target<'_>, action: &DeviceAction) -> Vec<(String, Val
             }
             out.push(("printer3d@1".to_owned(), value));
         }
+        DeviceAction::Lock | DeviceAction::Unlock | DeviceAction::MoveCover(_) => {}
     }
     out
 }
@@ -620,7 +633,14 @@ pub fn failure_sentence(code: &str, name: &str, action: &DeviceAction) -> String
         "forbidden" | "grant_denied" | "denied" | "unauthorized" => {
             format!("You don't have permission to control {name}.")
         }
-        "timeout" | "deadline_exceeded" | "closed_timeout" | "open_timeout" => {
+        "closed_timeout" => format!("{name} didn't finish closing. Check the door."),
+        "open_timeout" => format!("{name} didn't finish opening. Check the door."),
+        "confirmation_timeout" => {
+            format!("{name} didn't confirm that it finished. Check it before trying again.")
+        }
+        "obstructed" | "obstruction" => format!("{name} stopped: something is in the way."),
+        "jammed" => format!("{name} is jammed. Check it by hand."),
+        "timeout" | "deadline_exceeded" => {
             format!("{name} didn't answer in time. Check that it's on and connected.")
         }
         "offline" | "unreachable" | "unavailable" => format!("{name} isn't reachable right now."),
@@ -881,8 +901,8 @@ mod tests {
             "Enter your code to disarm."
         );
         assert_eq!(
-            failure_sentence("closed_timeout", "Main Door", &DeviceAction::VacuumStart),
-            "Main Door didn't answer in time. Check that it's on and connected."
+            failure_sentence("closed_timeout", "Main Door", &DeviceAction::MoveCover(0)),
+            "Main Door didn't finish closing. Check the door."
         );
         assert_eq!(rejection_code(&json!({ "code": "grant_denied" })), "denied");
         assert_eq!(rejection_code(&json!("deadline exceeded")), "timeout");

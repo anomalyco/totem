@@ -72,7 +72,7 @@ pub enum Setpoint {
 /// Device control state that lives beside the rest of [`State`].
 #[derive(Debug, Clone, Default)]
 pub struct DeviceUi {
-    /// Display unit for every temperature on Home.
+    /// Display unit for every temperature on Home (Settings > General, saved between launches).
     pub unit: TempUnit,
     /// Rows showing their extra controls.
     pub expanded: BTreeSet<String>,
@@ -136,7 +136,6 @@ pub enum DeviceMsg {
     KeypadSubmit,
     StepValveMinutes { path: String, delta: i32 },
     StepThermostat { path: String, which: Setpoint, steps: i32 },
-    SetTempUnit(TempUnit),
     DismissFailure(String),
 }
 
@@ -241,10 +240,6 @@ pub fn update(state: &mut State, msg: DeviceMsg) -> Vec<Effect> {
                 return Vec::new();
             };
             update(state, DeviceMsg::Run { path, action })
-        }
-        DeviceMsg::SetTempUnit(unit) => {
-            state.devices.unit = unit;
-            Vec::new()
         }
         DeviceMsg::DismissFailure(path) => {
             state.devices.failures.remove(&path);

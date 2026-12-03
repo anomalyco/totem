@@ -87,7 +87,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
 
     let page_title = active_room
         .as_deref()
-        .map(|r| format!("{r} · Approvals"))
+        .map(|r| format!("Approvals in {r}"))
         .unwrap_or_else(|| "Approvals".to_owned());
 
     col()
@@ -109,7 +109,7 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
     let trace_open = s.expanded_request_traces.contains(&id);
 
     let room = human_room_name(&parent_prefix(&item.ask.path));
-    let expires = format!("Expires at {}", human_time_12h(&item.ask.expires_at));
+    let expires = format!("expires at {}", human_time_12h(&item.ask.expires_at));
     let is_tainted = item.provenance.is_tainted_llm();
     let missing_payload = item.payload.is_none();
 
@@ -150,7 +150,7 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
                         ),
                 )
                 .child(
-                    text(format!("{room} · {expires}"))
+                    text(format!("{room}, {expires}"))
                         .font(k.ty.text_xsmall)
                         .color(k.c.text_muted),
                 ),
@@ -168,10 +168,12 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
                 .wrap(),
         )
         .children(missing_payload.then(|| {
-            text("The details of this request didn't arrive, so it can't be allowed from here.")
+            text("This app didn't receive the exact change, so it can't be allowed from here. Deny it, or ask for it again.")
                 .pl(15.0)
                 .font(k.ty.text_xsmall)
-                .color(signal_danger(k))
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap()
         }));
 
     let disclosure_body = trace_open.then(|| {
@@ -228,7 +230,7 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
                             ),
                     ),
             )
-            .child(
+            .children((!ev_jump.is_empty()).then(|| {
                 row()
                     .w_full()
                     .pt(4.0)
@@ -241,8 +243,8 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
                             })
                             .build(k)
                             .key(format!("req-open-tl-{id}")),
-                    ),
-            )
+                    )
+            }))
     });
 
     let actions = row()
@@ -410,7 +412,7 @@ fn resolved_section(k: &Kit, resolved: &[ResolvedApproval]) -> El {
                         .shrink(),
                 )
                 .child(
-                    text(format!("{} · {}", item.room, item.decided_at))
+                    text(format!("{} at {}", item.room, item.decided_at))
                         .font(ty_mono_sm())
                         .color(k.c.text_muted),
                 ),

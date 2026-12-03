@@ -5,6 +5,7 @@ use rune::{Align, Color, El, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use rune_theme_opencode::icons;
 
+use crate::devices::format::TempUnit;
 use crate::integrations::{IntegrationState, IntegrationStatus};
 use crate::state::{AdapterSummary, ConnectionStatus, DevPanel, Msg, State, SystemTab, dispatch};
 use crate::view::{
@@ -62,6 +63,7 @@ pub(super) fn system_view(s: &State, k: &Kit, _dark: bool, _overlays: &mut Vec<E
 
     let content = match s.system_tab {
         SystemTab::Integrations => integrations_section(s, k),
+        SystemTab::General => general_section(s, k),
         SystemTab::About => about_section(s, k),
         SystemTab::Developer => developer_section(s, k),
     };
@@ -108,7 +110,7 @@ fn integrations_section(s: &State, k: &Kit) -> El {
     let summary = match (list.len(), problems) {
         (0, _) => String::new(),
         (n, 0) => format!("{n} {}", if n == 1 { "integration" } else { "integrations" }),
-        (n, p) => format!("{n} {} · {p} not working", if n == 1 { "integration" } else { "integrations" }),
+        (n, p) => format!("{n} {}, {p} not working", if n == 1 { "integration" } else { "integrations" }),
     };
 
     let header = row()
@@ -224,6 +226,84 @@ fn integration_row(k: &Kit, status: &IntegrationStatus, now_ms: u64) -> El {
                 .key(format!("integration-state-{}", status.id))
                 .font(k.ty.text_xsmall_medium)
                 .color(state_color),
+        )
+}
+
+/// Choices about how this app shows things. Saved on this device, not on the hub.
+fn general_section(s: &State, k: &Kit) -> El {
+    let current = s.devices.unit;
+    let picker = TempUnit::ALL.into_iter().fold(
+        row()
+            .key("temp-unit")
+            .role("radiogroup")
+            .label("Temperature unit")
+            .center_y()
+            .gap(2.0)
+            .padding(2.0)
+            .radius(14.0)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.border_muted),
+        |r, unit| {
+            let active = unit == current;
+            r.child(
+                el().key(format!("temp-unit-{}", unit.key()))
+                    .role("radio")
+                    .label(unit.label())
+                    .checked(active)
+                    .focusable(true)
+                    .h(24.0)
+                    .px(10.0)
+                    .center()
+                    .radius(12.0)
+                    .fill(if active { k.c.layer_03 } else { Color::TRANSPARENT })
+                    .hover(if active { Color::TRANSPARENT } else { k.c.hover })
+                    .on_press_tx(move |s: &mut State, tx| dispatch(s, Msg::SetTempUnit(unit), tx))
+                    .child(
+                        text(format!("{} {}", unit.label(), unit.suffix()))
+                            .font(k.ty.text_xsmall.features("'tnum' 1"))
+                            .color(if active { k.c.text_base } else { k.c.text_muted })
+                            .nowrap()
+                            .a11y_hidden(),
+                    ),
+            )
+        },
+    );
+    let units = card(k, "general-card").child(
+        row()
+            .key("general-temperature")
+            .w_full()
+            .min_h(52.0)
+            .px(18.0)
+            .py(10.0)
+            .center_y()
+            .justify_between()
+            .gap(16.0)
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(text("Temperature").font(k.ty.ui_medium).color(k.c.text_base))
+                    .child(
+                        text("Thermostats and sensors on Home use this unit.")
+                            .font(k.ty.text_xsmall)
+                            .color(k.c.text_muted)
+                            .w_full()
+                            .wrap(),
+                    ),
+            )
+            .child(picker),
+    );
+    col()
+        .key("general-section")
+        .w_full()
+        .gap(12.0)
+        .child(section_heading(k, "General"))
+        .child(units)
+        .child(
+            text("Saved on this device.")
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted),
         )
 }
 
@@ -671,7 +751,7 @@ fn paths_table(s: &State, k: &Kit) -> El {
                         .shrink(),
                 )
                 .child(
-                    text(thing.owner.as_deref().unwrap_or("—"))
+                    text(thing.owner.as_deref().unwrap_or("Not reported"))
                         .font(ty_mono())
                         .color(k.c.text_muted)
                         .grow(0.9)

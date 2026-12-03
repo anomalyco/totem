@@ -106,6 +106,10 @@ pub fn run_effects(
                 let _ = crate::store::save(&saved);
             }
             Effect::ForgetConnection => crate::store::forget(),
+            Effect::SavePreferences(prefs) => {
+                // A failed save only means the next launch starts in the default unit.
+                let _ = crate::store::save_preferences(&prefs);
+            }
         }
     }
 }
@@ -154,14 +158,26 @@ fn integrations_from(value: Value) -> Vec<Value> {
     }
 }
 
-/// Sends the hub's identity and integration list after a successful snapshot. Both are
-/// optional: an older hub without these endpoints simply leaves them empty.
-fn deliver_extras(handle: &AppHandle<State>, hub: Option<HubInfo>, integrations: Option<Value>) {
+/// Sends the hub's identity, integration list and pending approvals after a successful
+/// snapshot. Each is optional: a hub without one of these routes simply leaves it empty.
+fn deliver_extras(
+    handle: &AppHandle<State>,
+    hub: Option<HubInfo>,
+    integrations: Option<Value>,
+    approvals: Option<Value>,
+) {
     if let Some(info) = hub {
         deliver_msg(handle, Msg::HubInfoLoaded(info), false);
     }
     if let Some(list) = integrations {
         deliver_msg(handle, Msg::IntegrationsLoaded(integrations_from(list)), false);
+    }
+    if let Some(body) = approvals {
+        deliver_msg(
+            handle,
+            Msg::ApprovalsLoaded(crate::integrations::approvals_from(&body)),
+            false,
+        );
     }
 }
 
@@ -267,7 +283,9 @@ mod native {
                     let hub = get_json::<HubInfo>(&http, &format!("{base}/v1/hub"), None).ok();
                     let integrations =
                         get_json::<Value>(&http, &format!("{base}/v1/integrations"), token).ok();
-                    deliver_extras(&handle, hub, integrations);
+                    let approvals =
+                        get_json::<Value>(&http, &format!("{base}/v1/approvals"), token).ok();
+                    deliver_extras(&handle, hub, integrations, approvals);
                 }
                 Err(err) => deliver_msg(&handle, Msg::TransportOffline(err), false),
             }
@@ -543,7 +561,11 @@ mod web {
                         fetch_json::<Value>("GET", &format!("{base}/v1/integrations"), tok, None)
                             .await
                             .ok();
-                    deliver_extras(&handle, hub, integrations);
+                    let approvals =
+                        fetch_json::<Value>("GET", &format!("{base}/v1/approvals"), tok, None)
+                            .await
+                            .ok();
+                    deliver_extras(&handle, hub, integrations, approvals);
                 }
                 Err(err) => deliver_msg(&handle, Msg::TransportOffline(err), false),
             }

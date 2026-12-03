@@ -9,7 +9,7 @@ use rune_kit::Kit;
 use rune_theme_opencode::icons;
 
 use crate::devices::command::{ArmMode, DeviceAction};
-use crate::devices::format::{self, TempUnit};
+use crate::devices::format;
 use crate::devices::model::{
     AlarmDialect, AlarmState, Detail, DeviceKind, DeviceView, MediaState, Presence, ThermoMode,
     Tone,
@@ -381,7 +381,7 @@ pub(super) fn slot_control(
             let value = t
                 .target_c
                 .map(|c| format::temp(c, unit))
-                .unwrap_or_else(|| "—".to_owned());
+                .unwrap_or_else(|| crate::protocol::NO_DATA.to_owned());
             Some(stepper(
                 k,
                 dark,
@@ -399,7 +399,7 @@ pub(super) fn slot_control(
                 let word = match m.state {
                     Some(MediaState::Off) => "Off",
                     Some(_) => "On",
-                    None => "—",
+                    None => crate::protocol::NO_DATA,
                 };
                 return Some(readout(k, dark, format!("media-readout-{path}"), word, Tone::Neutral));
             }
@@ -834,11 +834,6 @@ fn details(s: &State, k: &Kit, dark: bool, path: &str, name: &str, view: &Device
                     ));
                 }
             }
-            let units = [TempUnit::Celsius, TempUnit::Fahrenheit]
-                .into_iter()
-                .map(|u| Segment::new(u.suffix(), unit == u, device_msg(DeviceMsg::SetTempUnit(u))))
-                .collect();
-            body = body.child(labeled(k, "Units", segmented(k, format!("temp-unit-{path}"), "Temperature units", units)));
         }
         Detail::Media(m) => {
             if let Some(v) = m.volume {

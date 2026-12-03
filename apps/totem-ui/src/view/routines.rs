@@ -195,12 +195,6 @@ fn status_strip(s: &State, k: &Kit) -> El {
                 .gap(8.0)
                 .min_w(0.0)
                 .child(
-                    text("·")
-                        .key("routines-status-sep")
-                        .font(k.ty.text_xsmall)
-                        .color(k.c.text_muted),
-                )
-                .child(
                     text(status)
                         .key("routines-status-text")
                         .font(k.ty.text_xsmall)
@@ -507,7 +501,7 @@ fn prompt_bar(s: &State, k: &Kit, dark: bool) -> El {
                 )),
         )
         .child(
-            text("Parsed on this device — no assistant is used.")
+            text("Read on this device. No assistant is involved.")
                 .key("routine-prompt-note")
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_faint)
@@ -528,7 +522,7 @@ fn proposal_card(k: &Kit, dark: bool, proposal: &RoutineProposal) -> El {
         .fill(if dark { k.c.bg_base } else { k.c.bg_deep })
         .border(1.0, k.c.border_strong)
         .child(
-            text("Proposal · nothing has changed yet")
+            text("Suggested changes. Nothing has changed yet.")
                 .key("routine-proposal-title")
                 .font(ty_section_title())
                 .color(k.c.text_base)
@@ -610,7 +604,7 @@ fn proposal_card(k: &Kit, dark: bool, proposal: &RoutineProposal) -> El {
     // clauses onto whatever the draft already said, so it is never applicable as-is.
     let has_questions = !proposal.unresolved.is_empty();
     let blocked_reason = if proposal.stale {
-        Some("Out of date — you changed the routine after this was written. Describe it again.")
+        Some("Out of date: you changed the routine after this was suggested. Describe it again.")
     } else if has_questions {
         Some("Some of this sentence could not be resolved. Answer the questions above, or reword it.")
     } else {
@@ -669,7 +663,7 @@ fn proposal_item_row(k: &Kit, index: usize, item: &ProposalItem) -> El {
         ProposalChange::Remove => ("−", true),
         ProposalChange::Add => ("+", true),
         ProposalChange::Change => ("~", true),
-        ProposalChange::Unchanged => ("·", false),
+        ProposalChange::Unchanged => (" ", false),
     };
 
     let mut body = col()
@@ -819,7 +813,7 @@ fn only_if_card(s: &State, k: &Kit, spec: &RoutineSpec, dark: bool) -> El {
 
     if spec.conditions.is_empty() {
         card = card.child(
-            text("No conditions — this routine runs whenever the trigger fires.")
+            text("No conditions. This routine runs every time it's triggered.")
                 .key("routine-only-if-empty")
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_faint)
@@ -1265,7 +1259,7 @@ fn target_list(s: &State, k: &Kit, index: usize, action: &RoutineAction) -> El {
     let mut list = option_list(k, &key, "TARGET", rows, total);
     if !target_is_real(s, action) {
         list = list.child(
-            text("Pick one of these — the current target is not a discovered device.")
+            text("Pick one of these. The current choice isn't a device the hub knows.")
                 .key(format!("routine-action-{index}-target-note"))
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_muted)
@@ -1937,9 +1931,11 @@ fn critical_note(k: &Kit, index: usize, schema: &str) -> El {
     quiet_note(
         k,
         &format!("routine-critical-note-{index}"),
-        &format!(
-            "{schema} is a safety-critical schema — Totem being unavailable never stops you opening this by hand."
-        ),
+        if schema == "lock@1" {
+            "A lock keeps working by hand, even when Totem is unavailable."
+        } else {
+            "A door keeps working by hand, even when Totem is unavailable."
+        },
     )
 }
 

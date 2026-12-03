@@ -153,12 +153,12 @@ fn scene_row(k: &Kit, dark: bool, scene: &SceneSummary, open: bool) -> El {
     let inspect_id = scene.id.clone();
     let activate_id = scene.id.clone();
     let things = if scene.entries == 1 {
-        "1 thing".to_owned()
+        "1 device".to_owned()
     } else {
-        format!("{} things", scene.entries)
+        format!("{} devices", scene.entries)
     };
     let meta = match scene.captured_at.as_deref().map(human_time_12h) {
-        Some(captured) => format!("{things} · captured {captured}"),
+        Some(captured) => format!("{things}, saved at {captured}"),
         None => things,
     };
 

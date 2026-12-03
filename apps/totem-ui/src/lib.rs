@@ -265,7 +265,9 @@ pub fn all_scenes() -> &'static [SceneEntry] {
 /// Builds the configured Rune `App<State>` shared across native, web, and headless runners.
 pub fn build_app() -> App<State> {
     let mut spec = AppSpec::new("Totem", (1280.0, 800.0), State::default, view::view);
-    spec.min_size = Some((1080.0, 640.0));
+    // Narrow windows get the compact layout (bottom section bar, room sheet), so the window
+    // may shrink to phone width.
+    spec.min_size = Some((360.0, 560.0));
     spec.scenes = all_scenes();
     spec.fonts = rune_theme_opencode::FONTS;
     spec.families = rune_theme_opencode::FAMILIES;
@@ -279,6 +281,7 @@ pub fn build_app() -> App<State> {
         let startup = crate::store::startup();
         let mut s = State::new(startup.config, Some(init_handle.clone()));
         s.persist_connection = !startup.from_env;
+        s.apply_preferences(&crate::store::load_preferences());
         if s.connect.open {
             s.connect.address = rune::TextEdit::new(crate::store::suggested_address());
         }
@@ -789,7 +792,7 @@ mod tests {
             crate::protocol::human_fallback_value(&serde_json::json!({
                 "emitted_at": "2026-12-01T00:00:00Z"
             })),
-            "—"
+            "No data"
         );
     }
 
@@ -859,7 +862,7 @@ mod tests {
         assert!(s.last_error.is_none());
         assert_eq!(
             s.timeline_lag_note.as_deref(),
-            Some("77 earlier events omitted")
+            Some("77 earlier items not shown")
         );
     }
 
@@ -1384,7 +1387,7 @@ mod tests {
             },
         );
         assert!(effects.is_empty(), "a stray release must not actuate a cover");
-        assert!(s.last_error.is_some());
+        assert!(s.devices.failures.contains_key("/home/garage/main-door"));
 
         // Arming sends nothing; confirming sends exactly one request.
         assert!(

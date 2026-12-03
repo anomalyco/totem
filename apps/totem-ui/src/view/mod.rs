@@ -68,9 +68,21 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         return rune_kit::root(screen, Vec::new());
     }
 
+    let window_w = cx.window_size().0;
+    let narrow = window_w < home::NARROW_WIDTH;
+    CHROME.with(|c| {
+        c.set(Chrome {
+            narrow,
+            dark,
+            demo: s.preview_mode,
+            room_picker: room_filter_applies(s.section),
+            room_picker_open: s.room_picker_open,
+        });
+    });
+
     let mut overlays = Vec::new();
     let main_pane = match s.section {
-        Section::Home => home::view(s, k, dark, cx.window_size().0),
+        Section::Home => home::view(s, k, dark, window_w),
         Section::Requests => requests::view(s, k, dark),
         Section::Timeline => timeline::view(s, k, dark),
         Section::Routines => routines::view(s, k, dark),
@@ -79,6 +91,33 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     if s.home_switcher_open {
         build_home_switcher_dialog(s, k, dark, &mut overlays);
+    }
+
+    if narrow {
+        // A phone-width window: no rail. Sections move to a bar along the bottom, and the
+        // header's title opens the room list (see `workspace_header`).
+        if s.room_picker_open && room_filter_applies(s.section) {
+            build_room_picker_dialog(s, k, window_w, &mut overlays);
+        }
+        let shell = col()
+            .key("totem-shell")
+            .role("main")
+            .w_full()
+            .h_full()
+            .pt(safe_top)
+            .pr(safe_right)
+            .pl(safe_left)
+            .fill(k.c.bg_base)
+            .child(
+                row()
+                    .key("compact-pane")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .child(main_pane),
+            )
+            .child(bottom_nav(s, k, dark, safe_bottom));
+        return rune_kit::root(shell, overlays);
     }
 
     let shell = row()
@@ -91,11 +130,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .pb(safe_bottom)
         .pl(safe_left)
         .fill(k.c.bg_base)
-        // A phone-width window has no room for the rail beside Home.
-        .children((cx.window_size().0 >= home::NARROW_WIDTH).then(|| left_rail(s, k, dark)))
-        .children((cx.window_size().0 >= home::NARROW_WIDTH).then(|| {
-            el().key("rail-sep").w(1.0).h_full().fill(k.c.border_muted).a11y_hidden()
-        }))
+        .child(left_rail(s, k, dark))
+        .child(el().key("rail-sep").w(1.0).h_full().fill(k.c.border_muted).a11y_hidden())
         .child(main_pane);
 
     rune_kit::root(shell, overlays)
@@ -186,10 +222,7 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
             ),
     );
 
-    let room_filter_active = matches!(
-        s.section,
-        Section::Home | Section::Requests | Section::Timeline
-    );
+    let room_filter_active = room_filter_applies(s.section);
 
     rooms = rooms.child(room_row(
         k,
@@ -288,6 +321,149 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
         .child(rooms)
         .child(el().key("rail-ftr-sep").w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
         .child(footer)
+}
+
+/// Sections whose lists follow the selected room.
+fn room_filter_applies(section: Section) -> bool {
+    matches!(section, Section::Home | Section::Requests | Section::Timeline)
+}
+
+/// What the current frame's chrome looks like, set once at the top of [`view`] so the shared
+/// header can switch to its compact form without every view passing the window size along.
+#[derive(Debug, Clone, Copy, Default)]
+struct Chrome {
+    narrow: bool,
+    dark: bool,
+    demo: bool,
+    room_picker: bool,
+    room_picker_open: bool,
+}
+
+thread_local! {
+    static CHROME: std::cell::Cell<Chrome> = const {
+        std::cell::Cell::new(Chrome {
+            narrow: false,
+            dark: true,
+            demo: false,
+            room_picker: false,
+            room_picker_open: false,
+        })
+    };
+}
+
+/// The section bar along the bottom of a narrow window: the rail's four sections.
+fn bottom_nav(s: &State, k: &Kit, dark: bool, safe_bottom: f32) -> El {
+    let mut bar = row()
+        .key("bottom-nav")
+        .role("tablist")
+        .label("Sections")
+        .w_full()
+        .h(56.0 + safe_bottom)
+        .pb(safe_bottom)
+        .px(6.0)
+        .center_y()
+        .fill(k.c.bg_deep);
+    for section in Section::RAIL {
+        let selected = s.section == section
+            || (section == Section::Home && s.section == Section::Requests);
+        let glyph = match section {
+            Section::Home => &icons::CUBE,
+            Section::Timeline => &icons::WAVEFORM,
+            Section::Routines => &icons::BRANCH,
+            Section::System | Section::Requests => &icons::SETTINGS_GEAR,
+        };
+        let waiting = (section == Section::Home && !s.approvals.is_empty())
+            .then_some(s.approvals.len());
+        let tint = if selected { k.c.text_base } else { k.c.text_muted };
+        let label = match waiting {
+            Some(n) => format!("{}, {n} waiting for approval", section.title()),
+            None => section.title().to_owned(),
+        };
+        bar = bar.child(
+            col()
+                .key(format!("bottom-{}", section.key()))
+                .role("tab")
+                .label(label)
+                .checked(selected)
+                .focusable(true)
+                .grow(1.0)
+                .min_w(0.0)
+                .h(48.0)
+                .center()
+                .gap(3.0)
+                .radius(k.radius.lg)
+                .fill(if selected { k.c.layer_02 } else { Color::TRANSPARENT })
+                .hover(k.c.hover)
+                .press(k.c.pressed)
+                .on_press_tx(move |s: &mut State, tx| dispatch(s, Msg::SelectSection(section), tx))
+                .child(
+                    row()
+                        .center_y()
+                        .gap(4.0)
+                        .child(icon(glyph, 16.0).color(if selected { k.c.icon_base } else { k.c.icon_muted }).a11y_hidden())
+                        .children(waiting.map(|n| {
+                            text(n.to_string())
+                                .font(ty_mono_sm())
+                                .color(signal_warn(k, dark))
+                                .a11y_hidden()
+                        })),
+                )
+                .child(
+                    text(section.title())
+                        .font(k.ty.text_xsmall)
+                        .color(tint)
+                        .truncate()
+                        .shrink()
+                        .a11y_hidden(),
+                ),
+        );
+    }
+    col()
+        .key("bottom-nav-wrap")
+        .w_full()
+        .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
+        .child(bar)
+}
+
+/// The room list as a sheet, for windows too narrow for the rail.
+fn build_room_picker_dialog(s: &State, k: &Kit, window_w: f32, overlays: &mut Vec<El>) {
+    let mut list = col().key("room-picker-list").w_full().gap(2.0);
+    list = list.child(room_row(
+        k,
+        "picker-room-all",
+        "All rooms",
+        s.home_things_count(),
+        s.selected_room.is_none(),
+        None,
+    ));
+    for room in s.rooms() {
+        let selected = s.selected_room.as_deref() == Some(room.label.as_str());
+        list = list.child(room_row(
+            k,
+            &format!("picker-room-{}", room.label),
+            &room.label,
+            room.count,
+            selected,
+            Some(room.label.clone()),
+        ));
+    }
+    Dialog::new("room-picker", "Rooms")
+        .open(true)
+        .fit()
+        .width((window_w - 32.0).clamp(240.0, 360.0))
+        .on_close(|s: &mut State| {
+            let _ = crate::state::update(s, Msg::ToggleRoomPicker);
+        })
+        .child(
+            col()
+                .w_full()
+                .px(10.0)
+                .pb(14.0)
+                .max_h(480.0)
+                .scroll(ScrollSpec::default())
+                .child(list),
+        )
+        .build(k, overlays);
 }
 
 /// The persistent mark that every device and event on screen is sample data.
@@ -681,6 +857,10 @@ fn room_row(
 /// Shared top header bar, the same total height as the left rail header so both bottom rules
 /// meet on one continuous line.
 pub(super) fn workspace_header(k: &Kit, title: &str, trailing: El) -> El {
+    let chrome = CHROME.with(std::cell::Cell::get);
+    if chrome.narrow {
+        return compact_header(k, chrome, title, trailing);
+    }
     let left = row()
         .key("hdr-left")
         .center_y()
@@ -707,6 +887,102 @@ pub(super) fn workspace_header(k: &Kit, title: &str, trailing: El) -> El {
                 .gap(12.0)
                 .window_drag()
                 .child(left)
+                .child(trailing),
+        )
+        .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
+}
+
+/// The header of a narrow window: the app bar (brand, Demo tag, theme), then the page title,
+/// which opens the room list wherever lists follow the selected room.
+fn compact_header(k: &Kit, chrome: Chrome, title: &str, trailing: El) -> El {
+    let app_bar = row()
+        .key("compact-app-bar")
+        .w_full()
+        .h(44.0 + TITLEBAR_INSET)
+        .pt(TITLEBAR_INSET)
+        .px(14.0)
+        .center_y()
+        .justify_between()
+        .window_drag()
+        .child(
+            row()
+                .key("brand")
+                .center_y()
+                .gap(9.0)
+                .child(totem_mark(k, chrome.dark))
+                .child(
+                    text("Totem")
+                        .key("brand-name")
+                        .font(ty_page_title())
+                        .color(k.c.text_base),
+                )
+                .children(chrome.demo.then(|| demo_tag(k))),
+        )
+        .child(
+            IconButton::new(&icons::APPEARANCE)
+                .label(if chrome.dark {
+                    "Switch to light theme"
+                } else {
+                    "Switch to dark theme"
+                })
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::ToggleColorScheme, tx))
+                .build(k)
+                .key("theme-toggle"),
+        );
+
+    let title_el = if chrome.room_picker {
+        row()
+            .key("room-picker-btn")
+            .role("button")
+            .label(format!("{title}. Choose a room"))
+            .expanded(chrome.room_picker_open)
+            .focusable(true)
+            .h(30.0)
+            .px(8.0)
+            .ml(-8.0)
+            .min_w(0.0)
+            .shrink()
+            .center_y()
+            .gap(6.0)
+            .radius(k.radius.lg)
+            .hover(k.c.hover)
+            .press(k.c.pressed)
+            .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::ToggleRoomPicker, tx))
+            .child(
+                text(title)
+                    .key("hdr-title")
+                    .font(ty_page_title())
+                    .color(k.c.text_base)
+                    .truncate()
+                    .shrink()
+                    .a11y_hidden(),
+            )
+            .child(icon(&icons::CHEVRON_DOWN, 12.0).color(k.c.icon_muted).a11y_hidden())
+    } else {
+        text(title)
+            .key("hdr-title")
+            .font(ty_page_title())
+            .color(k.c.text_base)
+            .truncate()
+            .shrink()
+    };
+
+    col()
+        .key("workspace-header")
+        .w_full()
+        .child(app_bar)
+        .child(
+            row()
+                .key("compact-title-row")
+                .w_full()
+                .h(46.0)
+                .px(14.0)
+                .center_y()
+                .justify_between()
+                .gap(10.0)
+                .child(title_el)
                 .child(trailing),
         )
         .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())

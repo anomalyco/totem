@@ -9,7 +9,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Switch, TextInput};
 use rune_theme_opencode::icons;
 use serde_json::Value;
 
-use crate::protocol::{ThingRecord, summarize_payload, title_case_word};
+use crate::protocol::{NO_DATA, ThingRecord, summarize_payload, title_case_word};
 use crate::state::{
     HomeLayout, Msg, PendingApproval, Section, State, dispatch, human_thing_name,
 };
@@ -287,8 +287,8 @@ fn inline_request_banner(
                 .child(pill_action_button(
                     k,
                     dark,
-                    format!("home-req-dismiss-{id}"),
-                    "Dismiss",
+                    format!("home-req-deny-{id}"),
+                    "Deny",
                     None,
                     false,
                     item.submitting,
@@ -544,7 +544,7 @@ fn safety_banner(s: &State, k: &Kit, dark: bool) -> Option<El> {
                 &thing.primary_path,
             ));
             lines.push(format!(
-                "{} · {} in {room}",
+                "{}: {} in {room}",
                 alert.text,
                 human_thing_name(&thing.primary_path)
             ));
@@ -595,7 +595,7 @@ fn accepts_schema(thing: &ThingRecord, family: &str) -> bool {
         .any(|x| x == &direct || x == &req)
 }
 
-/// Calm, clean state subtitle under a device title (`"On · 72%"`, `"Off"`, `"Locked"`, `"21.2° · Heating"`).
+/// Calm, clean state subtitle under a device title (`"On, 72%"`, `"Off"`, `"Locked"`, `"Heating, now 21.2°"`).
 pub(super) fn human_state_subtitle(s: &State, thing: &ThingRecord) -> Option<String> {
     let path = &thing.primary_path;
 
@@ -617,7 +617,7 @@ pub(super) fn human_state_subtitle(s: &State, thing: &ThingRecord) -> Option<Str
                 Some("Off".to_owned())
             }
             (true, Some(l)) => Some(format!(
-                "On · {:.0}%",
+                "On, {:.0}%",
                 (crate::state::normalize_brightness_unit(l) * 100.0).round()
             )),
             (true, None) => Some("On".to_owned()),
@@ -662,10 +662,10 @@ pub(super) fn human_state_subtitle(s: &State, thing: &ThingRecord) -> Option<Str
             return CoverLive::read(s, path).subtitle(pos);
         }
         return match (state, pos) {
-            (_, Some(p)) if (p * 100.0).round() as u32 == 0 => Some("Closed · 0%".to_owned()),
-            (_, Some(p)) => Some(format!("Open · {:.0}%", (p.clamp(0.0, 1.0) * 100.0).round())),
+            (_, Some(p)) if (p * 100.0).round() as u32 == 0 => Some("Closed".to_owned()),
+            (_, Some(p)) => Some(format!("Open, {:.0}%", (p.clamp(0.0, 1.0) * 100.0).round())),
             (Some(st), None) => Some(title_case_word(st)),
-            (None, None) => Some("Unknown".to_owned()),
+            (None, None) => Some(NO_DATA.to_owned()),
         };
     }
     if accepts_schema(thing, "thermostat") {
@@ -695,7 +695,7 @@ pub(super) fn human_state_subtitle(s: &State, thing: &ThingRecord) -> Option<Str
                     })
             });
         return match (current, mode_label) {
-            (Some(c), Some(m)) => Some(format!("{c:.1}° · {m}")),
+            (Some(c), Some(m)) => Some(format!("{m}, now {c:.1}°")),
             (Some(c), None) => Some(format!("{c:.1}°")),
             (None, Some(m)) => Some(m.to_owned()),
             (None, None) => Some("Standby".to_owned()),
@@ -754,7 +754,7 @@ fn energy_weather_parts(s: &State, thing: &ThingRecord) -> Vec<String> {
 /// The energy and weather line for a Thing, or `None` when it emits neither.
 fn energy_weather_readout(s: &State, thing: &ThingRecord) -> Option<String> {
     let parts = energy_weather_parts(s, thing);
-    (!parts.is_empty()).then(|| parts.join(" · "))
+    (!parts.is_empty()).then(|| parts.join(", "))
 }
 
 /// `true` when this Thing's `weather@1` reading already carries `field`, so a separate
@@ -848,7 +848,7 @@ fn project_consumer_control(
             label,
             Some(&icons::LOCK),
             !locked,
-            false,
+            s.devices.pending.contains_key(path.as_str()),
             move |s, tx| {
                 dispatch(
                     s,
@@ -945,11 +945,11 @@ fn project_consumer_control(
             .schemas_emitted
             .first()
             .and_then(|sc| s.latest_value(path, sc).map(|v| summarize_payload(sc, v)))
-            .unwrap_or_else(|| "—".to_owned());
+            .unwrap_or_else(|| NO_DATA.to_owned());
         parts.push(fallback);
     }
 
-    text(parts.join(" · "))
+    text(parts.join(", "))
         .font(ty_mono_strong())
         .color(k.c.text_muted)
         .min_w(0.0)
@@ -995,7 +995,7 @@ fn cover_action_control(s: &State, k: &Kit, dark: bool, path: &str) -> El {
             label,
             None,
             true,
-            false,
+            s.devices.pending.contains_key(path),
             move |s: &mut State, tx| {
                 dispatch(
                     s,
@@ -1211,7 +1211,7 @@ impl CoverLive {
             _ => match position {
                 Some(p) if p <= 0.01 => ("Closed".to_owned(), CoverBadgeTone::Resting),
                 Some(_) => ("Open".to_owned(), CoverBadgeTone::Resting),
-                None => ("Unknown".to_owned(), CoverBadgeTone::Resting),
+                None => (NO_DATA.to_owned(), CoverBadgeTone::Resting),
             },
         }
     }
@@ -1225,23 +1225,23 @@ impl CoverLive {
             // The integration's fault token stays out of sight; the person gets what it means.
             return Some(
                 match fault {
-                    "closed_timeout" => "Fault · didn't finish closing",
-                    "open_timeout" => "Fault · didn't finish opening",
-                    _ => "Fault · check the door",
+                    "closed_timeout" => "Didn't finish closing",
+                    "open_timeout" => "Didn't finish opening",
+                    _ => "Fault: check the door",
                 }
                 .to_owned(),
             );
         }
         let pct = position.map(|p| (p.clamp(0.0, 1.0) * 100.0).round());
         match (self.state.as_deref(), pct) {
-            (Some("opening"), Some(p)) => Some(format!("Opening · {p:.0}%")),
+            (Some("opening"), Some(p)) => Some(format!("Opening, {p:.0}%")),
             (Some("opening"), None) => Some("Opening".to_owned()),
-            (Some("closing"), Some(p)) => Some(format!("Closing · {p:.0}%")),
+            (Some("closing"), Some(p)) => Some(format!("Closing, {p:.0}%")),
             (Some("closing"), None) => Some("Closing".to_owned()),
-            (_, Some(0.0)) => Some("Closed · 0%".to_owned()),
-            (_, Some(p)) => Some(format!("Open · {p:.0}%")),
+            (_, Some(0.0)) => Some("Closed".to_owned()),
+            (_, Some(p)) => Some(format!("Open, {p:.0}%")),
             (Some(st), None) => Some(title_case_word(st)),
-            (None, None) => Some("Unknown".to_owned()),
+            (None, None) => Some(NO_DATA.to_owned()),
         }
     }
 }
@@ -1335,7 +1335,7 @@ mod tests {
         );
         assert_eq!(
             live(None, false, None).status_badge(None),
-            ("Unknown".to_owned(), CoverBadgeTone::Resting)
+            (NO_DATA.to_owned(), CoverBadgeTone::Resting)
         );
     }
 
@@ -1344,11 +1344,11 @@ mod tests {
         // A door caught mid-travel reports the midpoint; the subtitle must say it is moving.
         assert_eq!(
             live(Some("closing"), false, None).subtitle(Some(0.5)),
-            Some("Closing · 50%".to_owned())
+            Some("Closing, 50%".to_owned())
         );
         assert_eq!(
             live(Some("opening"), false, None).subtitle(Some(0.5)),
-            Some("Opening · 50%".to_owned())
+            Some("Opening, 50%".to_owned())
         );
         assert_eq!(
             live(Some("closing"), false, None).subtitle(None),
@@ -1364,7 +1364,7 @@ mod tests {
         );
         assert_eq!(
             live(Some("closed"), false, Some("device reported fault code 2")).subtitle(Some(0.0)),
-            Some("Fault · check the door".to_owned())
+            Some("Fault: check the door".to_owned())
         );
     }
 
@@ -1372,16 +1372,16 @@ mod tests {
     fn a_resting_door_keeps_its_position_subtitle() {
         assert_eq!(
             live(Some("closed"), false, None).subtitle(Some(0.0)),
-            Some("Closed · 0%".to_owned())
+            Some("Closed".to_owned())
         );
         assert_eq!(
             live(Some("open"), false, None).subtitle(Some(1.0)),
-            Some("Open · 100%".to_owned())
+            Some("Open, 100%".to_owned())
         );
         assert_eq!(
             live(Some("unknown"), false, None).subtitle(None),
             Some("Unknown".to_owned())
         );
-        assert_eq!(live(None, false, None).subtitle(None), Some("Unknown".to_owned()));
+        assert_eq!(live(None, false, None).subtitle(None), Some(NO_DATA.to_owned()));
     }
 }

@@ -204,7 +204,7 @@ pub fn parse(sentence: &str, things: &[ThingRecord]) -> ParseOutcome {
             clauses: Vec::new(),
             unresolved: vec![clip(
                 &format!(
-                    "That sentence is {count} characters long — please keep it under {MAX_SENTENCE_CHARS} characters."
+                    "That sentence is {count} characters long. Keep it under {MAX_SENTENCE_CHARS} characters."
                 ),
                 MAX_PHRASE_CHARS,
             )],
@@ -772,20 +772,11 @@ fn verb_past(verb: ParsedVerb) -> &'static str {
 
 fn state_word(field: &str) -> &'static str {
     match field {
-        "on" => "on/off",
-        "locked" => "locked/unlocked",
-        "open" => "open/closed",
-        _ => "brightness",
+        "on" => "whether it's on or off",
+        "locked" => "whether it's locked",
+        "open" => "whether it's open",
+        _ => "its brightness",
     }
-}
-
-fn list_schemas(items: &[String]) -> String {
-    let shown: Vec<&str> = items.iter().take(4).map(String::as_str).collect();
-    let mut out = shown.join(", ");
-    if items.len() > 4 {
-        out.push_str(", \u{2026}");
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1066,16 +1057,6 @@ impl Indexed {
             }
         }
         None
-    }
-
-    fn schemas_summary(&self) -> String {
-        if !self.accepted.is_empty() {
-            list_schemas(&self.accepted)
-        } else if !self.emitted.is_empty() {
-            list_schemas(&self.emitted)
-        } else {
-            "nothing".to_owned()
-        }
     }
 }
 
@@ -1464,7 +1445,7 @@ impl Parser<'_> {
     fn record_trigger(&mut self, trigger: ParsedTrigger, detail: Option<String>, _source: &str) {
         if let Some(existing) = &self.trigger {
             let question = format!(
-                "A routine can only have one trigger — should I keep \"{}\" or use \"{}\"?",
+                "A routine can only have one trigger. Should I keep \"{}\" or use \"{}\"?",
                 describe_trigger(existing),
                 describe_trigger(&trigger)
             );
@@ -1478,7 +1459,7 @@ impl Parser<'_> {
     fn push_condition(&mut self, condition: ParsedCondition, detail: Option<String>, source: &str) {
         if self.conditions.len() >= MAX_PARSED_CONDITIONS {
             let question = format!(
-                "I can only combine {MAX_PARSED_CONDITIONS} conditions — what should I do with \"{}\"?",
+                "I can only combine {MAX_PARSED_CONDITIONS} conditions. What should I do with \"{}\"?",
                 clip(&display_phrase(source), 32)
             );
             self.ask(question);
@@ -1497,7 +1478,7 @@ impl Parser<'_> {
     ) {
         if self.actions.len() >= MAX_PARSED_ACTIONS {
             let question = format!(
-                "I can only keep {MAX_PARSED_ACTIONS} actions — what should I do with \"{}\"?",
+                "I can only keep {MAX_PARSED_ACTIONS} actions. What should I do with \"{}\"?",
                 clip(&display_phrase(source), 32)
             );
             self.ask(question);
@@ -1970,7 +1951,7 @@ impl Parser<'_> {
                     .map(|i| self.index.rooms[*i].clone())
                     .collect();
                 Err(format!(
-                    "\"{}\" matched {} rooms — which one? ({})",
+                    "\"{}\" matches {} rooms. Which one: {}?",
                     clip(&display_phrase(text), 24),
                     list.len(),
                     names.join(", ")
@@ -2267,7 +2248,7 @@ impl Parser<'_> {
                         }
                         None => {
                             start = j - 1;
-                            note = Some("no offset given — runs exactly at sunset");
+                            note = Some("No offset given, so it runs at sunset");
                         }
                     }
                 }
@@ -2289,7 +2270,7 @@ impl Parser<'_> {
 
         let Ok(offset_min) = i16::try_from(offset) else {
             self.ask(
-                "That sunset offset is too large — how many minutes from sunset should I use?"
+                "That sunset offset is too large. How many minutes from sunset should I use?"
                     .to_owned(),
             );
             return Some((start, end.max(j + 1)));
@@ -2565,7 +2546,7 @@ impl Parser<'_> {
                 return Some(DeviceTry {
                     end: s + 1,
                     outcome: Err(
-                        "I can't express \"not\" yet — what should the condition be?".to_owned(),
+                        "I can't use \"not\" in a condition yet. What should the condition be?".to_owned(),
                     ),
                 });
             }
@@ -2593,10 +2574,9 @@ impl Parser<'_> {
                         Some(format!("{schema} on {}", thing.path)),
                     )),
                     None => Err(format!(
-                        "{} has no {} state I can check — it accepts {}.",
+                        "{} doesn't report {}, so I can't check it.",
                         thing.label,
-                        state_word(field),
-                        thing.schemas_summary()
+                        state_word(field)
                     )),
                 }
             }
@@ -2738,7 +2718,7 @@ impl Parser<'_> {
             joined.push_str(", \u{2026}");
         }
         format!(
-            "\"{}\" matched {} things — which one? ({joined})",
+            "\"{}\" matches {} devices. Which one: {joined}?",
             clip(&display_phrase(phrase), 24),
             list.len()
         )
@@ -2746,22 +2726,21 @@ impl Parser<'_> {
 
     fn incompatible_question(&self, thing: &Indexed, verb: ParsedVerb) -> String {
         format!(
-            "{} cannot be {} — it accepts {}.",
+            "{} can't be {}.",
             thing.label,
-            verb_past(verb),
-            thing.schemas_summary()
+            verb_past(verb)
         )
     }
 
     fn action_detail(&self, verb: ParsedVerb, thing: &Indexed, schema: &str) -> Option<String> {
         match verb {
             ParsedVerb::SetLevel => Some(format!(
-                "matched 1 of {} dimmable things — {schema} on {}",
+                "Matched 1 of {} dimmable devices ({schema} on {})",
                 self.index.count_dimmable(),
                 thing.path
             )),
             ParsedVerb::TurnOn | ParsedVerb::TurnOff => Some(format!(
-                "matched 1 of {} switchable things",
+                "Matched 1 of {} switchable devices",
                 self.index.count_switchable()
             )),
             ParsedVerb::Lock | ParsedVerb::Unlock | ParsedVerb::Open | ParsedVerb::Close => {
@@ -2891,7 +2870,7 @@ impl Parser<'_> {
                     let tail = self.trim_chunk(&body[n + 1..]);
                     if !tail.is_empty() {
                         questions.push(format!(
-                            "I ignored \"{}\" after the notification text — should I do something with it?",
+                            "I ignored \"{}\" after the notification text. Should I do something with it?",
                             clip(&display_phrase(&self.lex.text(&tail)), 24)
                         ));
                     }
@@ -2899,7 +2878,7 @@ impl Parser<'_> {
                 }
                 None => {
                     questions.push(
-                        "The notification text is missing its closing quote — is that right?"
+                        "The notification text is missing its closing quote. Is that right?"
                             .to_owned(),
                     );
                     self.lex
@@ -2926,7 +2905,7 @@ impl Parser<'_> {
         if message.chars().count() > MAX_PHRASE_CHARS {
             message = clip(&message, MAX_PHRASE_CHARS);
             questions.push(format!(
-                "The notification text was longer than {MAX_PHRASE_CHARS} characters, so I shortened it — is that OK?"
+                "The notification text was longer than {MAX_PHRASE_CHARS} characters, so I shortened it. Is that OK?"
             ));
         }
 
@@ -3024,7 +3003,7 @@ impl Parser<'_> {
                 ) {
                     return ChunkOut {
                         questions: vec![format!(
-                            "I can't combine \"{}\" with a level — what should I do with \"{}\"?",
+                            "I can't combine \"{}\" with a level. What should I do with \"{}\"?",
                             verb_imperative(v),
                             clip(&display_phrase(&source), 32)
                         )],
@@ -3551,8 +3530,8 @@ mod tests {
         assert!(out.routine.actions.is_empty());
         assert_eq!(out.unresolved.len(), 1);
         let question = &out.unresolved[0];
-        assert!(question.contains("matched 3 things"));
-        assert!(question.contains("which one"));
+        assert!(question.contains("matches 3 devices"));
+        assert!(question.contains("Which one"));
         assert!(question.contains("Living Ceiling"));
         assert!(question.contains("Kitchen Pendants"));
         assert!(question.contains("Studio Desk Lamp"));
@@ -3595,12 +3574,12 @@ mod tests {
         let out = parse("At sunset, turn on Front Door", &things);
         assert!(out.routine.actions.is_empty());
         assert_eq!(out.unresolved.len(), 1);
-        assert!(out.unresolved[0].contains("cannot be turned on"));
-        assert!(out.unresolved[0].contains("contact@1"));
+        assert!(out.unresolved[0].contains("can't be turned on"));
+        assert!(!out.unresolved[0].contains('@'), "no message types in a question");
 
         let level = parse("At sunset, set Front Lock to 50%", &things);
         assert!(level.routine.actions.is_empty());
-        assert!(level.unresolved[0].contains("cannot be set to a level"));
+        assert!(level.unresolved[0].contains("can't be set to a level"));
     }
 
     #[test]

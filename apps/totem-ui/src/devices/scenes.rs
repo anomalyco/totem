@@ -20,6 +20,9 @@ fn dev(s: &mut State, msg: DeviceMsg) {
 }
 
 fn home(s: &mut State, dark: bool, layout: HomeLayout, room: Option<&str>) {
+    // Every scene starts from the demo home (what "Explore a demo home" opens), never from
+    // whatever the machine running the snap has saved.
+    *s = State::default();
     s.color_scheme = if dark { ColorScheme::Dark } else { ColorScheme::Light };
     s.section = Section::Home;
     s.home_layout = layout;
@@ -107,7 +110,7 @@ pub const SCENES: &[DeviceScene] = &[
     ("devices-bedroom-dark", true, (1280, 800), |s| bedroom(s, true)),
     ("devices-bedroom-fahrenheit-light", false, (1280, 800), |s| {
         bedroom(s, false);
-        dev(s, DeviceMsg::SetTempUnit(TempUnit::Fahrenheit));
+        let _ = update(s, Msg::SetTempUnit(TempUnit::Fahrenheit));
     }),
     ("devices-living-thermostat-dark", true, (1280, 800), |s| {
         home(s, true, HomeLayout::List, Some("Living"));

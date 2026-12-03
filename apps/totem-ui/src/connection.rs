@@ -132,6 +132,32 @@ impl SavedConnection {
 /// Name of the connection file inside the app's config directory.
 pub const CONNECTION_FILE: &str = "connection.json";
 
+/// Name of the preferences file, kept beside the connection file. It is separate so signing
+/// out (which removes the connection) keeps the household's display choices.
+pub const PREFERENCES_FILE: &str = "preferences.json";
+
+/// Display choices that belong to this app, not to any one hub.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Preferences {
+    /// `"celsius"` or `"fahrenheit"`; absent means Celsius.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_unit: Option<String>,
+}
+
+impl Preferences {
+    /// Serialises for the preferences file (or the web's local storage).
+    pub fn to_file_text(&self) -> String {
+        let mut text = serde_json::to_string_pretty(self).unwrap_or_default();
+        text.push('\n');
+        text
+    }
+
+    /// Parses the preferences file; a damaged file reads as the defaults.
+    pub fn from_file_text(text: &str) -> Self {
+        serde_json::from_str(text).unwrap_or_default()
+    }
+}
+
 /// The per-user directory the native app keeps its connection in.
 ///
 /// `$XDG_CONFIG_HOME/totem` when set; otherwise `~/Library/Application Support/Totem` on macOS,

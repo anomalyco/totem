@@ -12,6 +12,29 @@ pub enum TempUnit {
 }
 
 impl TempUnit {
+    pub const ALL: [TempUnit; 2] = [Self::Celsius, Self::Fahrenheit];
+
+    /// The word kept in the preferences file.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Celsius => "celsius",
+            Self::Fahrenheit => "fahrenheit",
+        }
+    }
+
+    /// Reads [`TempUnit::key`] back; anything else is `None`.
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|u| u.key() == key)
+    }
+
+    /// The name shown in Settings.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Celsius => "Celsius",
+            Self::Fahrenheit => "Fahrenheit",
+        }
+    }
+
     /// The unit suffix shown after a number (`°C`, `°F`).
     pub fn suffix(self) -> &'static str {
         match self {

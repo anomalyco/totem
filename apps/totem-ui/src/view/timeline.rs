@@ -35,7 +35,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         row()
             .key("timeline-filters")
             .role("radiogroup")
-            .label("Timeline filter")
+            .label("Activity filter")
             .center_y()
             .gap(2.0)
             .padding(2.0)
@@ -82,7 +82,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         .child(filter_pills)
         .child(
             TextInput::new(&s.event_search)
-                .label("Search timeline")
+                .label("Search activity")
                 .placeholder("Search activity…")
                 .width(Some(190.0))
                 .on_edit(|s: &mut State| &mut s.event_search)
@@ -140,9 +140,9 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
             )
             .children((pending_new > 0).then(|| {
                 let label = if pending_new == 1 {
-                    "+1 new · Show latest".to_owned()
+                    "1 new, show latest".to_owned()
                 } else {
-                    format!("+{pending_new} new · Show latest")
+                    format!("{pending_new} new, show latest")
                 };
                 Button::new(label)
                     .variant(ButtonVariant::GhostMuted)
@@ -169,8 +169,8 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
 
     let page_title = active_room
         .as_deref()
-        .map(|r| format!("{r} · Timeline"))
-        .unwrap_or_else(|| "Timeline".to_owned());
+        .map(|r| format!("Activity in {r}"))
+        .unwrap_or_else(|| "Activity".to_owned());
 
     let main_col = col()
         .key("timeline-main")
@@ -308,12 +308,6 @@ fn timeline_node_row(
                                 .color(k.c.text_base),
                         )
                         .child(
-                            text("·")
-                                .font(k.ty.ui)
-                                .color(k.c.text_faint)
-                                .a11y_hidden(),
-                        )
-                        .child(
                             text(action)
                                 .font(k.ty.ui)
                                 .color(k.c.text_muted)
@@ -418,7 +412,7 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
             .border(1.0, border)
             .child(
                 text(if ev.provenance.is_tainted_llm() {
-                    "Started from an external message, then requested by Assistant — held for your confirmation."
+                    "Started by an outside message, then asked for by Assistant. It's waiting for your approval."
                 } else {
                     "Originated from an external untrusted source."
                 })
@@ -484,7 +478,7 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
         let dot = node_color(k, dark, hop);
         let hop_title = human_event_headline(hop);
         let hop_sub = format!(
-            "{} · {}",
+            "{}, by {}",
             human_thing_name(&hop.path),
             human_actor_name(&hop.emitter)
         );
@@ -660,7 +654,7 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
         } else {
             format!("{} hops left", ev.causality.hop_count)
         };
-        let schema_value = format!("{} · {}", ev.schema, human_schema_label(&ev.schema));
+        let schema_value = format!("{} ({})", ev.schema, human_schema_label(&ev.schema));
 
         col()
             .key("why-tech-body")

@@ -297,7 +297,7 @@ pub fn build_preview_bundle() -> FixtureBundle {
         path: "/home/entry/front-lock".to_owned(),
         schema: "lock@1".to_owned(),
         request_event_id: ev_agent_lock_req.clone(),
-        reason: "Triggered by an external delivery message — review carefully before allowing"
+        reason: "Started by an outside delivery message. Check it before you allow it."
             .to_owned(),
     };
 
@@ -311,7 +311,7 @@ pub fn build_preview_bundle() -> FixtureBundle {
         path: "/home/garage/main-door".to_owned(),
         schema: "cover@1".to_owned(),
         request_event_id: ev_garage_req.clone(),
-        reason: "Main Door was recently added to Garage — confirm before opening".to_owned(),
+        reason: "Main Door was added to Garage recently, so opening it needs your approval.".to_owned(),
     };
 
     let events = vec![
@@ -810,7 +810,7 @@ pub fn build_preview_bundle() -> FixtureBundle {
             name: "recorder".to_owned(),
             principal: "/adapters/recorder".to_owned(),
             mounted_paths: 0,
-            sandbox: "Egress: none · Storage".to_owned(),
+            sandbox: "No network, storage only".to_owned(),
             grants: 1,
             health: AdapterHealthKind::Running,
         },

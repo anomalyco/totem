@@ -7,9 +7,9 @@
 //!   address bar so it is not bookmarked or shared.
 
 use crate::client::ConnectionConfig;
-use crate::connection::SavedConnection;
+use crate::connection::{Preferences, SavedConnection};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::connection::{CONNECTION_FILE, config_dir, normalize_address};
+use crate::connection::{CONNECTION_FILE, PREFERENCES_FILE, config_dir, normalize_address};
 
 /// What a launch starts with.
 pub struct Startup {
@@ -146,6 +146,41 @@ pub fn forget() {
     }
 }
 
+/// Reads the display preferences (defaults when none were saved).
+pub fn load_preferences() -> Preferences {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        native_dir()
+            .and_then(|dir| std::fs::read_to_string(dir.join(PREFERENCES_FILE)).ok())
+            .map(|text| Preferences::from_file_text(&text))
+            .unwrap_or_default()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        web::storage()
+            .and_then(|s| s.get_item(web::PREFERENCES_KEY).ok().flatten())
+            .map(|text| Preferences::from_file_text(&text))
+            .unwrap_or_default()
+    }
+}
+
+/// Saves the display preferences beside the connection (native) or in local storage (web).
+pub fn save_preferences(prefs: &Preferences) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let dir = native_dir().ok_or("no home directory")?;
+        native::write_private(&dir, PREFERENCES_FILE, prefs.to_file_text().as_bytes())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        web::storage()
+            .ok_or_else(|| "no storage".to_owned())?
+            .set_item(web::PREFERENCES_KEY, &prefs.to_file_text())
+            .map_err(|_| "storage refused".to_owned())
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn native_dir() -> Option<std::path::PathBuf> {
     config_dir(std::env::consts::OS, |key| std::env::var(key).ok())
@@ -210,6 +245,7 @@ mod web {
     use crate::connection::{fragment_without_token, token_from_fragment};
 
     pub const STORAGE_KEY: &str = "totem.connection";
+    pub const PREFERENCES_KEY: &str = "totem.preferences";
 
     pub fn origin() -> Option<String> {
         web_sys::window()?
