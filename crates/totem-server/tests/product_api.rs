@@ -334,6 +334,9 @@ async fn devices_and_rooms_show_known_state_and_unknown_as_no_data() {
 
     let reply = get(hub.addr, "/v1/devices", Some(&hub.token)).await;
     assert_eq!(reply.status, 200, "{}", reply.text());
+    let wire: Value = reply.json();
+    let kitchen_id = hub.bus.paths().resolve(&p("/home/kitchen/pendants")).unwrap();
+    assert_eq!(wire["devices"][2]["id"], json!(kitchen_id.id.to_string()));
     let devices: DevicesResponse = reply.json();
     let view: Vec<(&str, &str, DeviceKind, bool, &str)> = devices
         .devices

@@ -923,7 +923,7 @@ pub fn derive_device(record: &ThingRecord, retained: Option<&BTreeMap<String, Va
 
     let path = record.primary_path.as_str();
     Device {
-        id: record.thing_id,
+        id: record.thing_id.id,
         path: record.primary_path.clone(),
         name: display_name(record, &facts),
         room: room_name_for_path(path),

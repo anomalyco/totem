@@ -168,8 +168,8 @@ pub enum DeviceKind {
 /// One device, returned by `GET /v1/devices`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct Device {
-    /// Stable Thing id (survives renames and moves).
-    pub id: ThingId,
+    /// The Thing's UUID: stable across renames and moves; replacing the hardware mints a new one.
+    pub id: Uuid,
     /// Current primary path.
     pub path: Path,
     /// Human name.

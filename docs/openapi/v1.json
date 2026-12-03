@@ -364,8 +364,9 @@
             "type": "array"
           },
           "id": {
-            "$ref": "#/components/schemas/ThingId",
-            "description": "Stable Thing id (survives renames and moves)."
+            "description": "The Thing's UUID: stable across renames and moves; replacing the hardware mints a new one.",
+            "format": "uuid",
+            "type": "string"
           },
           "integration": {
             "description": "Integration that owns the device (empty when unknown).",

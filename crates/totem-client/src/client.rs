@@ -1422,7 +1422,7 @@ mod tests {
             )
             .route(
                 "/v1/devices",
-                route(json!({"devices": [{"id": ThingId::mint(), "path": "/home/kitchen/pendants",
+                route(json!({"devices": [{"id": Uuid::now_v7(), "path": "/home/kitchen/pendants",
                     "name": "Pendants", "room": "Kitchen", "integration": "hue", "kind": "light",
                     "available": true, "summary": "On · 55%",
                     "state": {"on": true, "brightness": 0.55},
