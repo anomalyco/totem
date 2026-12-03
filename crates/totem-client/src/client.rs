@@ -26,9 +26,11 @@ use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Response, StatusCode};
 use totem_protocol::{
-    ApiErrorResponse, ApprovalDecisionRequest, ApprovalDecisionResponse, EmitEventRequest,
-    EmitEventResponse, EventFrame, EventStreamQuery, GrantsResponse, HealthResponse, PathsResponse,
-    RequestResponse, SchemasResponse, StreamControl, SubmitRequestBody,
+    ApiErrorResponse, ApprovalDecisionRequest, ApprovalDecisionResponse, ApprovalsResponse,
+    DevicesResponse, EmitEventRequest, EmitEventResponse, EventFrame, EventStreamQuery,
+    GrantsResponse, HealthResponse, HubInfoResponse, IntegrationsResponse, PathsResponse,
+    PendingApproval, RequestResponse, RoomsResponse, SchemasResponse, StreamControl,
+    SubmitRequestBody,
 };
 use url::Url;
 use uuid::Uuid;
@@ -469,26 +471,53 @@ impl TotemClient {
         self.parse_json_response(resp).await
     }
 
-    /// Calls `GET /v1/health` (unauthenticated).
-    pub async fn health(&self) -> Result<HealthResponse, ClientError> {
+    async fn get_public_json<T: serde::de::DeserializeOwned>(
+        &self,
+        suffix: &str,
+    ) -> Result<T, ClientError> {
         let resp = self
             .http
-            .get(self.endpoint("/v1/health"))
+            .get(self.endpoint(suffix))
             .timeout(self.request_timeout)
             .send()
             .await?;
         self.parse_json_response(resp).await
     }
 
+    /// Calls `GET /v1/hub` (unauthenticated): confirms the address is a Totem hub.
+    pub async fn hub(&self) -> Result<HubInfoResponse, ClientError> {
+        self.get_public_json("/v1/hub").await
+    }
+
+    /// Calls `GET /v1/health` (unauthenticated).
+    pub async fn health(&self) -> Result<HealthResponse, ClientError> {
+        self.get_public_json("/v1/health").await
+    }
+
+    /// Calls `GET /v1/integrations`.
+    pub async fn list_integrations(&self) -> Result<IntegrationsResponse, ClientError> {
+        self.get_json("/v1/integrations").await
+    }
+
+    /// Calls `GET /v1/devices`.
+    pub async fn list_devices(&self) -> Result<DevicesResponse, ClientError> {
+        self.get_json("/v1/devices").await
+    }
+
+    /// Calls `GET /v1/rooms`.
+    pub async fn list_rooms(&self) -> Result<RoomsResponse, ClientError> {
+        self.get_json("/v1/rooms").await
+    }
+
+    /// Calls `GET /v1/approvals`: changes still waiting for approval that this token asked
+    /// for or may approve. Each entry carries what [`Self::approve`] needs.
+    pub async fn list_approvals(&self) -> Result<ApprovalsResponse, ClientError> {
+        self.get_json("/v1/approvals").await
+    }
+
     /// Calls `GET /v1/openapi.json` (unauthenticated).
     pub async fn openapi(&self) -> Result<serde_json::Value, ClientError> {
-        let resp = self
-            .http
-            .get(self.endpoint("/v1/openapi.json"))
-            .timeout(self.request_timeout)
-            .send()
-            .await?;
-        self.parse_json_response(resp).await
+        self.get_public_json("/v1/openapi.json").await
     }
 
     /// Calls `GET /v1/paths`.
@@ -543,6 +572,24 @@ impl TotemClient {
     ) -> Result<ApprovalDecisionResponse, ClientError> {
         self.post_json(&format!("/v1/approvals/{approval_id}"), req)
             .await
+    }
+
+    /// Answers one entry from [`Self::list_approvals`], binding the decision to exactly the
+    /// request that entry describes.
+    pub async fn answer_approval(
+        &self,
+        pending: &PendingApproval,
+        approved: bool,
+        reason: Option<String>,
+    ) -> Result<ApprovalDecisionResponse, ClientError> {
+        let req = ApprovalDecisionRequest {
+            correlation_id: pending.correlation_id,
+            payload_hash: pending.payload_hash.clone(),
+            expires_at: pending.expires_at,
+            approved,
+            reason,
+        };
+        self.approve(pending.id, &req).await
     }
 
     /// Opens an authenticated SSE stream against `GET /v1/events`.
@@ -1095,6 +1142,8 @@ mod tests {
 
         let health = HealthResponse {
             status: "ok".to_string(),
+            version: "0.1.0".to_string(),
+            integrations: totem_protocol::IntegrationCounts::default(),
             bus_id: BusId::new("bus-test"),
             adapters_running: 2,
         };
@@ -1316,6 +1365,128 @@ mod tests {
             .find(|b| b.get("deadline_ms").is_some())
             .expect("request body recorded");
         assert_eq!(sent_request["deadline_ms"], json!(MAX_DEADLINE_MS));
+    }
+
+    #[tokio::test]
+    async fn product_routes_round_trip_against_a_mock_server() {
+        let approval: PendingApproval = serde_json::from_value(json!({
+            "id": Uuid::now_v7(),
+            "device_path": "/home/hall/front-door",
+            "device_name": "Front Door",
+            "action": "Change lock",
+            "requested_by": "Kitchen Agent",
+            "reason": "Your access rules ask for approval before this change.",
+            "created_ms": 1_796_300_000_000_i64,
+            "expires_ms": 1_796_300_005_000_i64,
+            "schema": "lock.request@1",
+            "principal": "/principals/kitchen-agent",
+            "correlation_id": CorrelationId::mint(),
+            "payload_hash": "ab".repeat(32),
+            "expires_at": "2026-12-03T00:00:05Z",
+        }))
+        .unwrap();
+        let auths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let decisions = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+
+        fn authed(
+            auths: &Arc<Mutex<Vec<String>>>,
+            headers: &HeaderMap,
+            body: serde_json::Value,
+        ) -> Response {
+            let auth = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            auths.lock().unwrap().push(auth);
+            json_response(&body)
+        }
+
+        let route = |body: serde_json::Value| {
+            let auths = Arc::clone(&auths);
+            get(move |headers: HeaderMap| {
+                let auths = Arc::clone(&auths);
+                let body = body.clone();
+                async move { authed(&auths, &headers, body) }
+            })
+        };
+        let app = Router::new()
+            .route(
+                "/v1/hub",
+                route(json!({"name": "Totem", "version": "0.1.0", "hub_id": "home", "api": "v1"})),
+            )
+            .route(
+                "/v1/integrations",
+                route(json!({"integrations": [{"id": "hue", "name": "Philips Hue",
+                    "state": "running", "since_ms": 1}]})),
+            )
+            .route(
+                "/v1/devices",
+                route(json!({"devices": [{"id": ThingId::mint(), "path": "/home/kitchen/pendants",
+                    "name": "Pendants", "room": "Kitchen", "integration": "hue", "kind": "light",
+                    "available": true, "summary": "On · 55%",
+                    "state": {"on": true, "brightness": 0.55},
+                    "capabilities": ["brightness@1", "switch@1"]}]})),
+            )
+            .route(
+                "/v1/rooms",
+                route(json!({"rooms": [{"id": "kitchen", "name": "Kitchen", "device_count": 1}]})),
+            )
+            .route(
+                "/v1/approvals",
+                route(json!({"approvals": [serde_json::to_value(&approval).unwrap()]})),
+            )
+            .route(
+                "/v1/approvals/{id}",
+                axum::routing::post({
+                    let decisions = Arc::clone(&decisions);
+                    move |axum::extract::Path(id): axum::extract::Path<Uuid>,
+                          Json(body): Json<serde_json::Value>| {
+                        let decisions = Arc::clone(&decisions);
+                        async move {
+                            decisions.lock().unwrap().push(body);
+                            json_response(&ApprovalDecisionResponse {
+                                approval_id: id,
+                                event_id: EventId::mint(),
+                                approved: false,
+                            })
+                        }
+                    }
+                }),
+            );
+
+        let base = spawn(app).await;
+        let client = TotemClient::new(&base, Some(SECRET_TOKEN.to_string())).unwrap();
+        assert_eq!(client.hub().await.unwrap().hub_id, "home");
+        assert_eq!(
+            client.list_integrations().await.unwrap().integrations[0].name,
+            "Philips Hue"
+        );
+        let devices = client.list_devices().await.unwrap().devices;
+        assert_eq!(devices[0].summary, "On · 55%");
+        assert_eq!(
+            devices[0].kind,
+            totem_protocol::DeviceKind::Light
+        );
+        assert_eq!(client.list_rooms().await.unwrap().rooms[0].device_count, 1);
+        let listed = client.list_approvals().await.unwrap().approvals;
+        assert_eq!(listed, vec![approval.clone()]);
+
+        let answer = client
+            .answer_approval(&listed[0], false, Some("not now".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(answer.approval_id, approval.id);
+        let sent = decisions.lock().unwrap()[0].clone();
+        assert_eq!(sent["payload_hash"], json!(approval.payload_hash));
+        assert_eq!(sent["correlation_id"], json!(approval.correlation_id));
+        assert_eq!(sent["approved"], json!(false));
+
+        // `/v1/hub` needs no token; the listings all carried it.
+        let auths = auths.lock().unwrap().clone();
+        assert_eq!(auths.len(), 5, "{auths:?}");
+        assert!(auths[0].is_empty());
+        assert!(auths[1..].iter().all(|h| h == &format!("Bearer {SECRET_TOKEN}")));
     }
 
     #[tokio::test]

@@ -9,7 +9,7 @@
 //! use totem_client::TotemClient;
 //!
 //! # async fn example() -> Result<(), totem_client::ClientError> {
-//! let client = TotemClient::new("http://127.0.0.1:8080", Some("totem_cap_…".to_string()))?;
+//! let client = TotemClient::new("http://127.0.0.1:8787", Some("totem_cap_…".to_string()))?;
 //! let health = client.health().await?;
 //! println!("{}", health.status);
 //! # Ok(())
