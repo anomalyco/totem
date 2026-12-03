@@ -1,0 +1,1795 @@
+//! Pure mapping from a device's schemas and retained payloads to what Home shows.
+//!
+//! Every key read here comes from the integrations' own schema descriptors and codecs
+//! (`crates/totem-adapter-*/src/schemas.rs`, `codec.rs`, `projection.rs`); the tests feed the
+//! payloads those integrations' tests assert. Nothing here touches the UI toolkit or the hub.
+//!
+//! The one rule that runs through all of it: a value the device has not reported is shown as
+//! "No data", and a device the hub says is down is "Unavailable". Neither is ever drawn as
+//! Off, Locked or Closed.
+
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+
+use crate::devices::format::{self, TempUnit};
+use crate::protocol::{human_time_12h, title_case_word};
+
+/// Everything the mapping knows about one device: its schemas, its latest payloads, and the
+/// latest payloads of sibling Things that belong to the same physical device.
+#[derive(Debug, Clone, Default)]
+pub struct DeviceFacts<'a> {
+    pub emitted: &'a [String],
+    pub accepted: &'a [String],
+    /// Latest payload per schema on the device's own path.
+    pub own: BTreeMap<&'a str, &'a Value>,
+    /// Latest payloads of sibling Things (same parent path), keyed by leaf, then schema. Some
+    /// integrations publish one Thing per capability, so a device's battery or availability
+    /// lives next to it rather than on it.
+    pub siblings: BTreeMap<&'a str, BTreeMap<&'a str, &'a Value>>,
+    /// Timestamp of the newest fact the device reported.
+    pub last_seen: Option<&'a str>,
+    /// A brightness the person is dragging or the hub is still settling, in `[0, 1]`.
+    pub level_override: Option<f64>,
+    /// Display unit for every temperature.
+    pub unit: TempUnit,
+}
+
+impl<'a> DeviceFacts<'a> {
+    fn get(&self, schema: &str) -> Option<&'a Value> {
+        self.own.get(schema).copied()
+    }
+
+    fn sibling(&self, leaf: &str, schema: &str) -> Option<&'a Value> {
+        self.siblings.get(leaf).and_then(|m| m.get(schema)).copied()
+    }
+
+    fn emits(&self, schema: &str) -> bool {
+        self.emitted.iter().any(|s| s == schema)
+    }
+
+    /// `true` when the device takes `family@1` or `family.request@1`.
+    pub fn accepts(&self, family: &str) -> bool {
+        let direct = format!("{family}@1");
+        let request = format!("{family}.request@1");
+        self.accepted.iter().any(|s| *s == direct || *s == request)
+    }
+
+    fn has(&self, schema: &str) -> bool {
+        self.emits(schema) || self.get(schema).is_some()
+    }
+}
+
+fn f64_at(v: Option<&Value>, key: &str) -> Option<f64> {
+    v.and_then(|v| v.get(key)).and_then(Value::as_f64).filter(|n| n.is_finite())
+}
+
+fn bool_at(v: Option<&Value>, key: &str) -> Option<bool> {
+    v.and_then(|v| v.get(key)).and_then(Value::as_bool)
+}
+
+fn str_at<'v>(v: Option<&'v Value>, key: &str) -> Option<&'v str> {
+    v.and_then(|v| v.get(key))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Sentence-case a machine word (`"heat_cool"` -> `"Heat cool"`).
+pub fn humanize_word(raw: &str) -> String {
+    title_case_word(&raw.trim().replace(['_', '-'], " ").to_ascii_lowercase())
+}
+
+/// What kind of device a Thing is, from the schemas it speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceKind {
+    Alarm,
+    Printer,
+    Vacuum,
+    Valve,
+    Irrigation,
+    Media,
+    Camera,
+    Thermostat,
+    Lock,
+    GarageDoor,
+    Cover,
+    Blind,
+    Fan,
+    Light,
+    Outlet,
+    Switch,
+    Sensor,
+    Other,
+}
+
+/// Classifies a device. The most specific surface wins: a panel that also emits `switch@1` for
+/// its siren is still an alarm.
+pub fn classify(f: &DeviceFacts<'_>, name: &str) -> DeviceKind {
+    if f.has("security_system@1") || f.accepts("alarm.control") || f.accepts("security_system")
+    {
+        return DeviceKind::Alarm;
+    }
+    if f.has("printer3d@1") {
+        return DeviceKind::Printer;
+    }
+    if f.has("vacuum@1") {
+        return DeviceKind::Vacuum;
+    }
+    if f.has("valve@1") || f.accepts("valve") {
+        return DeviceKind::Valve;
+    }
+    if f.has("irrigation.status@1") {
+        return DeviceKind::Irrigation;
+    }
+    if f.has("media_player@1") || f.has("tv@1") {
+        return DeviceKind::Media;
+    }
+    if f.has("camera.status@1")
+        || f.has("camera.snapshot@1")
+        || f.has("camera.info@1")
+        || f.has("doorbell.ring@1")
+    {
+        return DeviceKind::Camera;
+    }
+    if f.has("thermostat@1") {
+        return DeviceKind::Thermostat;
+    }
+    if f.accepts("lock") || f.has("lock@1") {
+        return DeviceKind::Lock;
+    }
+    if f.accepts("blind") {
+        return DeviceKind::Blind;
+    }
+    if f.accepts("cover") || f.has("cover@1") {
+        // A barrier people walk or drive through stays a two-step Open / Close; a shade or an
+        // awning that reports a position gets the position control.
+        let lower = name.to_ascii_lowercase();
+        let is_door = ["garage", "gate", "door"].iter().any(|w| lower.contains(w));
+        let has_position = f64_at(f.get("cover@1"), "position").is_some();
+        return if !is_door && has_position {
+            DeviceKind::Cover
+        } else {
+            DeviceKind::GarageDoor
+        };
+    }
+    if f.accepts("fan") {
+        return DeviceKind::Fan;
+    }
+    if f.accepts("brightness") || f.accepts("color") || f.accepts("color_temp") {
+        return DeviceKind::Light;
+    }
+    if f.accepts("outlet") {
+        return DeviceKind::Outlet;
+    }
+    if f.accepts("switch") {
+        return if f.has("power@1") || f.has("energy@1") {
+            DeviceKind::Outlet
+        } else {
+            DeviceKind::Switch
+        };
+    }
+    const SENSORS: &[&str] = &[
+        "temperature@1",
+        "humidity@1",
+        "contact@1",
+        "motion@1",
+        "occupancy@1",
+        "smoke@1",
+        "leak@1",
+        "co@1",
+        "co2@1",
+        "illuminance@1",
+        "air_quality@1",
+        "battery@1",
+        "power@1",
+        "energy@1",
+        "weather@1",
+    ];
+    if SENSORS.iter().any(|s| f.has(s)) {
+        return DeviceKind::Sensor;
+    }
+    DeviceKind::Other
+}
+
+/// Whether the device is talking to the hub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Presence {
+    Live,
+    /// The device exists but has never reported its state.
+    NoData,
+    /// The integration says the device is down or stale.
+    Unavailable { last_seen: Option<String> },
+}
+
+/// How loud a fact is. Colour is spent only on `Danger` and `Warning`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Neutral,
+    Warning,
+    Danger,
+}
+
+/// A fact that needs attention: a leak, smoke, a triggered alarm, a low battery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alert {
+    pub tone: Tone,
+    pub text: String,
+}
+
+/// Battery facts, from the device or its battery sibling.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BatteryView {
+    pub level: Option<f64>,
+    pub low: bool,
+    pub charging: bool,
+}
+
+/// Level at or below which a battery counts as low when the device does not say.
+pub const LOW_BATTERY_PERCENT: f64 = 20.0;
+
+/// Thermostat operating mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThermoMode {
+    Off,
+    Heat,
+    Cool,
+    Auto,
+}
+
+impl ThermoMode {
+    pub const ALL: [ThermoMode; 4] = [Self::Off, Self::Heat, Self::Cool, Self::Auto];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Heat => "Heat",
+            Self::Cool => "Cool",
+            Self::Auto => "Auto",
+        }
+    }
+
+    /// The canonical `thermostat@1` word every climate integration accepts.
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Heat => "heat",
+            Self::Cool => "cool",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "heat" => Some(Self::Heat),
+            "cool" => Some(Self::Cool),
+            "auto" | "heat_cool" | "heatcool" | "heat-cool" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+}
+
+/// Which pair of keys carries a dual setpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RangeKeys {
+    /// `heat_celsius` / `cool_celsius` (cloud thermostats).
+    #[default]
+    HeatCool,
+    /// `heating_threshold_celsius` / `cooling_threshold_celsius` (HomeKit accessories).
+    Thresholds,
+}
+
+impl RangeKeys {
+    pub fn keys(self) -> (&'static str, &'static str) {
+        match self {
+            Self::HeatCool => ("heat_celsius", "cool_celsius"),
+            Self::Thresholds => ("heating_threshold_celsius", "cooling_threshold_celsius"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThermostatView {
+    pub mode: Option<ThermoMode>,
+    /// A mode outside Off / Heat / Cool / Auto (dry, fan), already humanised.
+    pub other_mode: Option<String>,
+    /// What the equipment is doing right now (`Heating`, `Idle`).
+    pub action: Option<String>,
+    pub current_c: Option<f64>,
+    pub humidity: Option<f64>,
+    pub target_c: Option<f64>,
+    /// `(heat to, cool to)` when the thermostat holds a range.
+    pub range: Option<(f64, f64)>,
+    pub range_keys: RangeKeys,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LightView {
+    pub on: Option<bool>,
+    /// Brightness in `[0, 1]`.
+    pub level: Option<f64>,
+    pub kelvin: Option<u32>,
+    /// `(hue degrees, saturation 0..=1)`.
+    pub color: Option<(f64, f64)>,
+    pub dimmable: bool,
+    pub supports_ct: bool,
+    pub supports_color: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FanView {
+    pub on: Option<bool>,
+    /// Speed in percent.
+    pub speed: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaState {
+    Playing,
+    Paused,
+    Idle,
+    Off,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaSource {
+    /// What is sent back to select it.
+    pub id: String,
+    pub label: String,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaView {
+    pub state: Option<MediaState>,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub app: Option<String>,
+    pub source: Option<String>,
+    /// Volume in `[0, 1]`.
+    pub volume: Option<f64>,
+    pub muted: Option<bool>,
+    pub sources: Vec<MediaSource>,
+    /// Takes `media_player@1` transport commands.
+    pub transport: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VacuumView {
+    /// `docked`, `cleaning`, `paused`, `returning`, `error`.
+    pub state: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValveView {
+    pub open: Option<bool>,
+    pub remaining_secs: Option<u64>,
+    pub set_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrrigationView {
+    pub zones_running: Option<u64>,
+    pub rain_delay: bool,
+    pub paused: bool,
+    pub enabled: Option<bool>,
+}
+
+/// Where a panel sits, in the words a homeowner uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlarmState {
+    Disarmed,
+    ArmedHome,
+    ArmedAway,
+    ArmedNight,
+    ArmedVacation,
+    Arming,
+    Pending,
+    Triggered,
+}
+
+impl AlarmState {
+    pub fn is_armed_or_active(self) -> bool {
+        !matches!(self, Self::Disarmed)
+    }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Disarmed => "Disarmed",
+            Self::ArmedHome => "Armed home",
+            Self::ArmedAway => "Armed away",
+            Self::ArmedNight => "Armed night",
+            Self::ArmedVacation => "Armed vacation",
+            Self::Arming => "Arming",
+            Self::Pending => "Pending",
+            Self::Triggered => "Triggered",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        Some(match raw.trim().to_ascii_lowercase().as_str() {
+            "disarmed" => Self::Disarmed,
+            "armed_home" | "stay_armed" => Self::ArmedHome,
+            "armed_away" | "away_armed" => Self::ArmedAway,
+            "armed_night" | "night_armed" => Self::ArmedNight,
+            "armed_vacation" => Self::ArmedVacation,
+            "arming" => Self::Arming,
+            "pending" => Self::Pending,
+            "triggered" | "panic" => Self::Triggered,
+            _ => return None,
+        })
+    }
+}
+
+/// How a panel takes commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlarmDialect {
+    /// `alarm.control@1` `{action, mode, pin}`.
+    Control,
+    /// `security_system.request@1` `{target_state: "armed_away", pin}`.
+    Request,
+    /// `security_system@1` `{target_state: "away_armed"}` (HomeKit accessory).
+    HomeKit,
+    /// Read-only.
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlarmView {
+    pub state: Option<AlarmState>,
+    /// The mode an arming panel is heading for.
+    pub arming_to: Option<AlarmState>,
+    pub cause: Option<String>,
+    pub open_sensors: usize,
+    pub dialect: AlarmDialect,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrinterView {
+    /// `idle`, `preparing`, `printing`, `paused`, `finished`, `failed`.
+    pub state: Option<String>,
+    pub progress: Option<f64>,
+    pub remaining_min: Option<u64>,
+    pub layer: Option<u64>,
+    pub total_layers: Option<u64>,
+    pub nozzle_c: Option<f64>,
+    pub nozzle_target_c: Option<f64>,
+    pub bed_c: Option<f64>,
+    pub bed_target_c: Option<f64>,
+    pub errors: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CameraView {
+    pub online: Option<bool>,
+    pub motion_now: Option<bool>,
+    pub last_motion: Option<String>,
+    pub last_ring: Option<String>,
+    pub last_snapshot: Option<String>,
+    pub doorbell: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LockView {
+    pub locked: Option<bool>,
+    pub jammed: bool,
+}
+
+/// Kind-specific state the controls need.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Detail {
+    None,
+    Light(LightView),
+    Fan(FanView),
+    Thermostat(ThermostatView),
+    Media(MediaView),
+    Vacuum(VacuumView),
+    Valve(ValveView),
+    Irrigation(IrrigationView),
+    Alarm(AlarmView),
+    Printer(PrinterView),
+    Camera(CameraView),
+    Lock(LockView),
+    Switch { on: Option<bool> },
+}
+
+/// Everything Home needs to draw one device row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeviceView {
+    pub kind: DeviceKind,
+    pub presence: Presence,
+    /// The live state line under the name.
+    pub subtitle: Option<String>,
+    /// A read-only reading for the control slot (sensors, cameras).
+    pub readout: Option<String>,
+    /// The loudest fact on the device, if any.
+    pub alert: Option<Alert>,
+    pub battery: Option<BatteryView>,
+    pub detail: Detail,
+}
+
+impl DeviceView {
+    /// `true` when controls may be offered.
+    pub fn operable(&self) -> bool {
+        !matches!(self.presence, Presence::Unavailable { .. })
+    }
+}
+
+/// Maps one device's facts to its view.
+pub fn device_view(f: &DeviceFacts<'_>, name: &str) -> DeviceView {
+    let kind = classify(f, name);
+    let battery = battery_view(f);
+    let detail = detail_for(kind, f);
+    let presence = presence(f, kind, &detail);
+    let (mut subtitle, readout, mut alert) = describe(kind, f, &detail);
+
+    if let Some(b) = battery
+        && b.low
+    {
+        let line = match b.level {
+            Some(level) => format!("Battery low · {}", format::percent(level)),
+            None => "Battery low".to_owned(),
+        };
+        subtitle = Some(match subtitle {
+            Some(s) => format!("{s} · {line}"),
+            None => line,
+        });
+        if alert.is_none() {
+            alert = Some(Alert {
+                tone: Tone::Warning,
+                text: "Battery low".to_owned(),
+            });
+        }
+    }
+
+    match &presence {
+        Presence::Unavailable { last_seen } => {
+            subtitle = Some(match last_seen {
+                Some(at) => format!("Unavailable · last seen {at}"),
+                None => "Unavailable".to_owned(),
+            });
+        }
+        Presence::NoData => {
+            subtitle = Some("No data".to_owned());
+        }
+        Presence::Live => {}
+    }
+
+    DeviceView {
+        kind,
+        presence,
+        subtitle,
+        readout,
+        alert,
+        battery,
+        detail,
+    }
+}
+
+fn battery_view(f: &DeviceFacts<'_>) -> Option<BatteryView> {
+    let v = f.get("battery@1").or_else(|| f.sibling("battery", "battery@1"))?;
+    let level = f64_at(Some(v), "level").map(|l| l.clamp(0.0, 100.0));
+    let low = bool_at(Some(v), "low")
+        .unwrap_or_else(|| level.is_some_and(|l| l <= LOW_BATTERY_PERCENT));
+    let charging = bool_at(Some(v), "charging").unwrap_or(false);
+    Some(BatteryView {
+        level,
+        low: low && !charging,
+        charging,
+    })
+}
+
+fn presence(f: &DeviceFacts<'_>, kind: DeviceKind, detail: &Detail) -> Presence {
+    let availability = f
+        .get("availability@1")
+        .or_else(|| f.sibling("availability", "availability@1"));
+    let down = str_at(availability, "status")
+        .or_else(|| str_at(availability, "state"))
+        .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "down" | "offline" | "stale"));
+    let offline_flag = [
+        "camera.status@1",
+        "thermostat@1",
+        "ups.status@1",
+    ]
+    .iter()
+    .any(|schema| bool_at(f.get(schema), "online") == Some(false));
+    let camera_offline = matches!(detail, Detail::Camera(c) if c.online == Some(false));
+    if down || offline_flag || camera_offline {
+        return Presence::Unavailable {
+            last_seen: f.last_seen.map(human_time_12h),
+        };
+    }
+    let reported = f.own.iter().any(|(schema, _)| {
+        !matches!(*schema, "availability@1" | "battery@1" | "adapter.error@1")
+    });
+    // A camera that only ever told us it exists has still reported; anything else needs state.
+    if !reported && kind != DeviceKind::Other {
+        return Presence::NoData;
+    }
+    Presence::Live
+}
+
+fn detail_for(kind: DeviceKind, f: &DeviceFacts<'_>) -> Detail {
+    match kind {
+        DeviceKind::Light => Detail::Light(light_view(f)),
+        DeviceKind::Fan => {
+            let v = f.get("fan@1");
+            Detail::Fan(FanView {
+                on: bool_at(v, "on").or_else(|| bool_at(f.get("switch@1"), "on")),
+                speed: f64_at(v, "speed").map(|s| s.clamp(0.0, 100.0)),
+            })
+        }
+        DeviceKind::Thermostat => Detail::Thermostat(thermostat_view(f)),
+        DeviceKind::Media => Detail::Media(media_view(f)),
+        DeviceKind::Vacuum => {
+            let v = f.get("vacuum@1");
+            Detail::Vacuum(VacuumView {
+                state: str_at(v, "state").map(str::to_ascii_lowercase),
+                error: str_at(v, "error_code")
+                    .filter(|c| !matches!(c.to_ascii_lowercase().as_str(), "none" | "ok" | "0"))
+                    .map(humanize_word),
+            })
+        }
+        DeviceKind::Valve => {
+            let v = f.get("valve@1");
+            Detail::Valve(ValveView {
+                open: bool_at(v, "in_use")
+                    .or_else(|| bool_at(v, "active"))
+                    .or_else(|| bool_at(v, "on")),
+                remaining_secs: v
+                    .and_then(|v| {
+                        v.get("remaining_duration_secs")
+                            .or_else(|| v.get("remaining_duration"))
+                    })
+                    .and_then(Value::as_u64),
+                set_secs: v
+                    .and_then(|v| v.get("set_duration_secs").or_else(|| v.get("set_duration")))
+                    .and_then(Value::as_u64),
+            })
+        }
+        DeviceKind::Irrigation => {
+            let v = f.get("irrigation.status@1");
+            Detail::Irrigation(IrrigationView {
+                zones_running: v.and_then(|v| v.get("zones_running")).and_then(Value::as_u64),
+                rain_delay: bool_at(v, "rain_delay").unwrap_or(false),
+                paused: bool_at(v, "paused").unwrap_or(false),
+                enabled: bool_at(v, "enabled"),
+            })
+        }
+        DeviceKind::Alarm => Detail::Alarm(alarm_view(f)),
+        DeviceKind::Printer => Detail::Printer(printer_view(f)),
+        DeviceKind::Camera => Detail::Camera(camera_view(f)),
+        DeviceKind::Lock => {
+            let v = f.get("lock@1");
+            let state_num = v.and_then(|v| v.get("state")).and_then(Value::as_u64);
+            let state_word = str_at(v, "state").map(str::to_ascii_lowercase);
+            // HomeKit: 0 unsecured, 1 secured, 2 jammed, 3 unknown. Z-Wave / Matter: words.
+            let jammed = state_num == Some(2) || state_word.as_deref() == Some("jammed");
+            let unknown = state_num == Some(3) || state_word.as_deref() == Some("unknown");
+            Detail::Lock(LockView {
+                locked: if jammed || unknown {
+                    None
+                } else {
+                    bool_at(v, "locked")
+                },
+                jammed,
+            })
+        }
+        DeviceKind::Switch | DeviceKind::Outlet => Detail::Switch {
+            on: bool_at(f.get("switch@1"), "on").or_else(|| bool_at(f.get("outlet@1"), "on")),
+        },
+        _ => Detail::None,
+    }
+}
+
+fn light_view(f: &DeviceFacts<'_>) -> LightView {
+    let level = f
+        .level_override
+        .or_else(|| f64_at(f.get("brightness@1"), "level").map(crate::state::normalize_brightness_unit));
+    let ct = f.get("color_temp@1");
+    let kelvin = f64_at(ct, "kelvin")
+        .or_else(|| f64_at(ct, "mireds").filter(|m| *m > 0.0).map(|m| 1_000_000.0 / m))
+        .map(|k| k.round() as u32);
+    let c = f.get("color@1");
+    let color = match (f64_at(c, "hue"), f64_at(c, "saturation")) {
+        (Some(h), Some(s)) => Some((h.clamp(0.0, 360.0), normalize_fraction(s))),
+        _ => match (f64_at(c, "h"), f64_at(c, "s")) {
+            (Some(h), Some(s)) => Some((h.clamp(0.0, 360.0), normalize_fraction(s))),
+            _ => None,
+        },
+    };
+    LightView {
+        on: bool_at(f.get("switch@1"), "on"),
+        level,
+        kelvin,
+        color,
+        dimmable: f.accepts("brightness"),
+        supports_ct: f.accepts("color_temp"),
+        supports_color: f.accepts("color"),
+    }
+}
+
+/// Reads `0..=1` and `0..=100` scales alike.
+pub fn normalize_fraction(raw: f64) -> f64 {
+    if raw > 1.0 {
+        (raw / 100.0).clamp(0.0, 1.0)
+    } else {
+        raw.clamp(0.0, 1.0)
+    }
+}
+
+fn thermostat_view(f: &DeviceFacts<'_>) -> ThermostatView {
+    let v = f.get("thermostat@1");
+    let raw_mode = str_at(v, "mode");
+    let mode = raw_mode.and_then(ThermoMode::parse);
+    let other_mode = match (raw_mode, mode) {
+        (Some(raw), None) => Some(humanize_word(raw)),
+        _ => None,
+    };
+    let action = str_at(v, "hvac_action").map(|a| match a.to_ascii_lowercase().as_str() {
+        "off" | "idle" => "Idle".to_owned(),
+        "fan" => "Fan only".to_owned(),
+        other => humanize_word(other),
+    });
+    let current_c = f64_at(v, "current_celsius")
+        .or_else(|| f64_at(v, "current_temp"))
+        .or_else(|| f64_at(f.get("temperature@1"), "celsius"));
+    let humidity = f64_at(v, "humidity")
+        .or_else(|| f64_at(v, "humidity_percent"))
+        .or_else(|| f64_at(f.get("humidity@1"), "percent"));
+    let (range, range_keys) = match (f64_at(v, "heat_celsius"), f64_at(v, "cool_celsius")) {
+        (Some(h), Some(c)) => (Some((h, c)), RangeKeys::HeatCool),
+        _ => match (
+            f64_at(v, "heating_threshold_celsius"),
+            f64_at(v, "cooling_threshold_celsius"),
+        ) {
+            (Some(h), Some(c)) => (Some((h, c)), RangeKeys::Thresholds),
+            _ => (None, RangeKeys::HeatCool),
+        },
+    };
+    // A heat-only or cool-only thermostat with a range still reports the active side as its
+    // target; when it does not, the side that matches the mode stands in.
+    let side = match (mode, range) {
+        (Some(ThermoMode::Heat), Some((h, _))) => Some(h),
+        (Some(ThermoMode::Cool), Some((_, c))) => Some(c),
+        _ => None,
+    };
+    let target_c = f64_at(v, "target_celsius")
+        .or_else(|| f64_at(v, "target_temp"))
+        .or(side);
+    ThermostatView {
+        mode,
+        other_mode,
+        action,
+        current_c,
+        humidity,
+        target_c,
+        range: if mode == Some(ThermoMode::Auto) { range } else { None },
+        range_keys,
+    }
+}
+
+fn media_view(f: &DeviceFacts<'_>) -> MediaView {
+    let m = f.get("media_player@1");
+    let tv = f.get("tv@1");
+    let state = str_at(m, "state")
+        .and_then(|s| match s.to_ascii_lowercase().as_str() {
+            "playing" => Some(MediaState::Playing),
+            "paused" => Some(MediaState::Paused),
+            "idle" | "stopped" | "standby" | "on" => Some(MediaState::Idle),
+            "off" => Some(MediaState::Off),
+            _ => None,
+        })
+        .or_else(|| match bool_at(tv, "on") {
+            Some(true) => Some(MediaState::Idle),
+            Some(false) => Some(MediaState::Off),
+            None => None,
+        });
+    let volume = f64_at(m, "volume")
+        .map(normalize_fraction)
+        .or_else(|| f64_at(tv, "level").map(normalize_fraction));
+    let active_id = tv.and_then(|v| v.get("active_identifier")).and_then(Value::as_u64);
+    let sources: Vec<MediaSource> = tv
+        .and_then(|v| v.get("inputs"))
+        .and_then(Value::as_array)
+        .map(|inputs| {
+            inputs
+                .iter()
+                .filter(|i| i.get("is_configured").and_then(Value::as_bool) != Some(false))
+                .filter_map(|i| {
+                    let label = str_at(Some(i), "input_name")?.to_owned();
+                    let id = str_at(Some(i), "input_id")
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| label.clone());
+                    let active = active_id.is_some()
+                        && i.get("identifier").and_then(Value::as_u64) == active_id;
+                    Some(MediaSource { id, label, active })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    MediaView {
+        state,
+        title: str_at(m, "title").map(str::to_owned),
+        artist: str_at(m, "artist").map(str::to_owned),
+        app: str_at(m, "app").map(str::to_owned),
+        source: str_at(m, "source")
+            .or_else(|| str_at(tv, "input_name"))
+            .map(str::to_owned),
+        volume,
+        muted: bool_at(m, "muted"),
+        sources,
+        transport: f.accepts("media_player"),
+    }
+}
+
+fn alarm_view(f: &DeviceFacts<'_>) -> AlarmView {
+    let v = f.get("security_system@1");
+    // `mode` carries the in-between states (arming, pending); `state` is the HomeKit-shaped
+    // summary every panel reports.
+    let state = str_at(v, "mode")
+        .and_then(AlarmState::parse)
+        .or_else(|| str_at(v, "state").and_then(AlarmState::parse));
+    let arming_to = match state {
+        Some(AlarmState::Arming) => str_at(v, "target_state").and_then(AlarmState::parse),
+        _ => None,
+    };
+    let cause = str_at(v, "alarm_type")
+        .filter(|t| !matches!(*t, "none" | "unknown"))
+        .map(|t| match t {
+            "intrusion" => "Intrusion".to_owned(),
+            "panic" => "Panic".to_owned(),
+            "smoke" => "Smoke".to_owned(),
+            "leak" => "Leak".to_owned(),
+            "co" => "Carbon monoxide".to_owned(),
+            "arming_failed" => "Arming failed".to_owned(),
+            other => humanize_word(other),
+        });
+    let open_sensors = v
+        .and_then(|v| v.get("open_sensors"))
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let dialect = if f.accepts("alarm.control") {
+        AlarmDialect::Control
+    } else if f.accepted.iter().any(|s| s == "security_system.request@1") {
+        AlarmDialect::Request
+    } else if f.accepted.iter().any(|s| s == "security_system@1") {
+        AlarmDialect::HomeKit
+    } else {
+        AlarmDialect::None
+    };
+    AlarmView {
+        state,
+        arming_to,
+        cause,
+        open_sensors,
+        dialect,
+    }
+}
+
+fn printer_view(f: &DeviceFacts<'_>) -> PrinterView {
+    let v = f.get("printer3d@1");
+    let sib_temp = |leaf: &str| f64_at(f.sibling(leaf, "temperature@1"), "celsius");
+    PrinterView {
+        state: str_at(v, "state").map(str::to_ascii_lowercase),
+        progress: f64_at(v, "progress_percent").map(|p| p.clamp(0.0, 100.0)),
+        remaining_min: v.and_then(|v| v.get("remaining_minutes")).and_then(Value::as_u64),
+        layer: v.and_then(|v| v.get("layer")).and_then(Value::as_u64),
+        total_layers: v.and_then(|v| v.get("total_layers")).and_then(Value::as_u64),
+        nozzle_c: sib_temp("nozzle-temperature"),
+        nozzle_target_c: f64_at(v, "nozzle_target_celsius"),
+        bed_c: sib_temp("bed-temperature"),
+        bed_target_c: f64_at(v, "bed_target_celsius"),
+        errors: v
+            .and_then(|v| v.get("hms_errors"))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len),
+    }
+}
+
+fn camera_view(f: &DeviceFacts<'_>) -> CameraView {
+    let status = f.get("camera.status@1");
+    let ring = f.get("doorbell.ring@1");
+    let snapshot = f.get("camera.snapshot@1");
+    let motion = bool_at(f.get("motion@1"), "detected")
+        .or_else(|| bool_at(status, "motion_detected"))
+        .or_else(|| bool_at(snapshot, "detecting"));
+    CameraView {
+        online: bool_at(status, "online"),
+        motion_now: motion,
+        last_motion: str_at(status, "last_motion_at").map(human_time_12h),
+        last_ring: str_at(status, "last_ring_at")
+            .or_else(|| str_at(ring, "pressed_at"))
+            .map(human_time_12h),
+        last_snapshot: str_at(snapshot, "observed_at").map(human_time_12h),
+        doorbell: f.has("doorbell.ring@1") || status.and_then(|s| s.get("last_ring_at")).is_some(),
+    }
+}
+
+fn join(parts: &[String]) -> Option<String> {
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// The subtitle, read-only readout and alert for one device.
+fn describe(
+    kind: DeviceKind,
+    f: &DeviceFacts<'_>,
+    detail: &Detail,
+) -> (Option<String>, Option<String>, Option<Alert>) {
+    let unit = f.unit;
+    let (readings, hazard) = sensor_readings(f);
+    let energy = energy_parts(f);
+    match detail {
+        Detail::Light(l) => {
+            let mut parts = Vec::new();
+            match (l.on, l.level) {
+                (Some(false), _) => parts.push("Off".to_owned()),
+                (_, Some(level)) if l.dimmable && (level * 100.0).round() == 0.0 => {
+                    parts.push("Off".to_owned())
+                }
+                (_, Some(level)) if l.dimmable => {
+                    parts.push(format!("On · {}", format::percent(level * 100.0)))
+                }
+                (Some(true), _) => parts.push("On".to_owned()),
+                (None, _) => {}
+            }
+            if l.on != Some(false) {
+                if let Some(k) = l.kelvin
+                    && l.color.is_none_or(|(_, s)| s < 0.05)
+                {
+                    parts.push(format::kelvin(k));
+                } else if let Some((h, s)) = l.color
+                    && s >= 0.05
+                {
+                    parts.push(color_name(h, s).to_owned());
+                }
+            }
+            (join(&parts), None, hazard)
+        }
+        Detail::Switch { on } => {
+            let mut parts = Vec::new();
+            match on {
+                Some(true) => parts.push("On".to_owned()),
+                Some(false) => parts.push("Off".to_owned()),
+                None => {}
+            }
+            parts.extend(energy);
+            (join(&parts), None, hazard)
+        }
+        Detail::Fan(fan) => {
+            let line = match (fan.on, fan.speed) {
+                (Some(false), _) => Some("Off".to_owned()),
+                (_, Some(s)) if s > 0.0 => Some(format!("On · speed {}", format::percent(s))),
+                (Some(true), _) => Some("On".to_owned()),
+                _ => None,
+            };
+            (line, None, hazard)
+        }
+        Detail::Lock(lock) => {
+            if lock.jammed {
+                return (
+                    Some("Jammed".to_owned()),
+                    None,
+                    Some(Alert {
+                        tone: Tone::Warning,
+                        text: "Jammed".to_owned(),
+                    }),
+                );
+            }
+            let line = match lock.locked {
+                Some(true) => Some("Locked".to_owned()),
+                Some(false) => Some("Unlocked".to_owned()),
+                None if f.get("lock@1").is_some() => Some("Unknown".to_owned()),
+                None => None,
+            };
+            (line, None, hazard)
+        }
+        Detail::Thermostat(t) => {
+            let mut parts = Vec::new();
+            if let Some(c) = t.current_c {
+                parts.push(format!("Now {}", format::temp(c, unit)));
+            }
+            if let Some(h) = t.humidity {
+                parts.push(format::percent(h));
+            }
+            match (t.mode, &t.other_mode, &t.action) {
+                (Some(ThermoMode::Off), _, _) => parts.push("Off".to_owned()),
+                (_, _, Some(action)) => parts.push(action.clone()),
+                (Some(m), _, None) => parts.push(m.label().to_owned()),
+                (None, Some(other), None) => parts.push(other.clone()),
+                (None, None, None) => {}
+            }
+            (join(&parts), None, hazard)
+        }
+        Detail::Media(m) => {
+            let now = match (&m.title, &m.artist) {
+                (Some(t), Some(a)) => Some(format!("{t} — {a}")),
+                (Some(t), None) => Some(t.clone()),
+                _ => m.app.clone().or_else(|| m.source.clone()),
+            };
+            let line = match (m.state, now) {
+                (Some(MediaState::Playing), Some(n)) => Some(format!("Playing · {n}")),
+                (Some(MediaState::Paused), Some(n)) => Some(format!("Paused · {n}")),
+                (Some(MediaState::Playing), None) => Some("Playing".to_owned()),
+                (Some(MediaState::Paused), None) => Some("Paused".to_owned()),
+                (Some(MediaState::Idle), Some(n)) => Some(format!("On · {n}")),
+                (Some(MediaState::Idle), None) => Some("On".to_owned()),
+                (Some(MediaState::Off), _) => Some("Off".to_owned()),
+                (None, n) => n,
+            };
+            (line, None, hazard)
+        }
+        Detail::Vacuum(v) => {
+            let word = v.state.as_deref().map(|s| match s {
+                "docked" => "Docked".to_owned(),
+                "cleaning" => "Cleaning".to_owned(),
+                "paused" => "Paused".to_owned(),
+                "returning" => "Returning to dock".to_owned(),
+                "error" => "Needs attention".to_owned(),
+                other => humanize_word(other),
+            });
+            let mut parts: Vec<String> = word.into_iter().collect();
+            if let Some(e) = &v.error {
+                parts.push(e.clone());
+            }
+            if let Some(b) = battery_view(f).and_then(|b| b.level)
+                && !battery_view(f).is_some_and(|b| b.low)
+            {
+                parts.push(format!("Battery {}", format::percent(b)));
+            }
+            let alert = (v.state.as_deref() == Some("error")).then(|| Alert {
+                tone: Tone::Warning,
+                text: "Needs attention".to_owned(),
+            });
+            (join(&parts), None, alert.or(hazard))
+        }
+        Detail::Valve(v) => {
+            let line = match (v.open, v.remaining_secs) {
+                (Some(true), Some(r)) if r > 0 => {
+                    Some(format!("Watering · {} left", format::duration_secs(r)))
+                }
+                (Some(true), _) => Some("Watering".to_owned()),
+                (Some(false), _) => Some("Off".to_owned()),
+                (None, _) => None,
+            };
+            (line, None, hazard)
+        }
+        Detail::Irrigation(i) => {
+            let mut parts = Vec::new();
+            match i.zones_running {
+                Some(0) => parts.push("Idle".to_owned()),
+                Some(1) => parts.push("1 zone running".to_owned()),
+                Some(n) => parts.push(format!("{n} zones running")),
+                None => {}
+            }
+            if i.rain_delay {
+                parts.push("Rain delay".to_owned());
+            }
+            if i.paused {
+                parts.push("Paused".to_owned());
+            }
+            if i.enabled == Some(false) {
+                parts.push("Turned off".to_owned());
+            }
+            (join(&parts), None, hazard)
+        }
+        Detail::Alarm(a) => {
+            let line = match a.state {
+                Some(AlarmState::Arming) => Some(match a.arming_to {
+                    Some(to) => format!("Arming · {}", to.word().trim_start_matches("Armed ")),
+                    None => "Arming".to_owned(),
+                }),
+                Some(AlarmState::Pending) => Some("Pending · disarm to stop the alarm".to_owned()),
+                Some(AlarmState::Triggered) => Some(match &a.cause {
+                    Some(c) => format!("Triggered · {c}"),
+                    None => "Triggered".to_owned(),
+                }),
+                Some(s) => Some(if a.open_sensors > 0 && s == AlarmState::Disarmed {
+                    format!(
+                        "Disarmed · {} open",
+                        if a.open_sensors == 1 {
+                            "1 sensor".to_owned()
+                        } else {
+                            format!("{} sensors", a.open_sensors)
+                        }
+                    )
+                } else {
+                    s.word().to_owned()
+                }),
+                None => None,
+            };
+            let alert = match a.state {
+                Some(AlarmState::Triggered) => Some(Alert {
+                    tone: Tone::Danger,
+                    text: match &a.cause {
+                        Some(c) => format!("Alarm triggered · {c}"),
+                        None => "Alarm triggered".to_owned(),
+                    },
+                }),
+                Some(AlarmState::Pending) => Some(Alert {
+                    tone: Tone::Warning,
+                    text: "Alarm pending".to_owned(),
+                }),
+                _ => None,
+            };
+            (line, None, alert)
+        }
+        Detail::Printer(p) => {
+            let word = p.state.as_deref().map(|s| match s {
+                "printing" => "Printing".to_owned(),
+                "preparing" => "Preparing".to_owned(),
+                "paused" => "Paused".to_owned(),
+                "finished" => "Finished".to_owned(),
+                "failed" => "Failed".to_owned(),
+                "idle" => "Idle".to_owned(),
+                other => humanize_word(other),
+            });
+            let mut parts: Vec<String> = word.into_iter().collect();
+            let active = matches!(p.state.as_deref(), Some("printing" | "paused" | "preparing"));
+            if active {
+                if let Some(pr) = p.progress {
+                    parts.push(format::percent(pr));
+                }
+                if let Some(m) = p.remaining_min.filter(|m| *m > 0) {
+                    parts.push(format!("{} left", format::duration_secs(m * 60)));
+                }
+            }
+            let alert = (p.state.as_deref() == Some("failed") || p.errors > 0).then(|| Alert {
+                tone: Tone::Warning,
+                text: if p.errors > 0 {
+                    "Printer reports a problem".to_owned()
+                } else {
+                    "Print failed".to_owned()
+                },
+            });
+            (join(&parts), None, alert)
+        }
+        Detail::Camera(c) => {
+            let mut parts = Vec::new();
+            if c.motion_now == Some(true) {
+                parts.push("Motion now".to_owned());
+            } else if let Some(at) = &c.last_motion {
+                parts.push(format!("Motion {at}"));
+            }
+            if let Some(at) = &c.last_ring {
+                parts.push(format!("Rang {at}"));
+            }
+            if let Some(at) = &c.last_snapshot {
+                parts.push(format!("Snapshot {at}"));
+            }
+            let readout = match c.online {
+                Some(true) => Some(if c.motion_now == Some(true) {
+                    "Motion".to_owned()
+                } else {
+                    "Watching".to_owned()
+                }),
+                _ => None,
+            };
+            (join(&parts), readout, hazard)
+        }
+        Detail::None => {
+            // Read-only sensors: the readings are the hero, in the control slot.
+            let mut parts = readings;
+            parts.extend(energy);
+            if parts.is_empty()
+                && let Some(b) = battery_view(f).and_then(|b| b.level)
+            {
+                parts.push(format!("Battery {}", format::percent(b)));
+            }
+            let subtitle = battery_view(f)
+                .filter(|b| !b.low)
+                .and_then(|b| b.level)
+                .filter(|_| kind == DeviceKind::Sensor)
+                .map(|l| format!("Battery {}", format::percent(l)));
+            (subtitle, join(&parts), hazard)
+        }
+    }
+}
+
+/// A plain colour word for a hue, so a coloured bulb's state line says what it looks like.
+pub fn color_name(hue: f64, saturation: f64) -> &'static str {
+    if saturation < 0.15 {
+        return "White";
+    }
+    match hue.rem_euclid(360.0) {
+        h if !(15.0..345.0).contains(&h) => "Red",
+        h if h < 45.0 => "Orange",
+        h if h < 70.0 => "Yellow",
+        h if h < 165.0 => "Green",
+        h if h < 200.0 => "Cyan",
+        h if h < 255.0 => "Blue",
+        h if h < 290.0 => "Purple",
+        _ => "Pink",
+    }
+}
+
+/// Read-only readings in priority order, and the loudest hazard among them.
+fn sensor_readings(f: &DeviceFacts<'_>) -> (Vec<String>, Option<Alert>) {
+    let mut parts = Vec::new();
+    let mut alert: Option<Alert> = None;
+    let raise = |tone: Tone, text: &str, alert: &mut Option<Alert>| {
+        let louder = match (alert.as_ref().map(|a| a.tone), tone) {
+            (None, _) => true,
+            (Some(Tone::Danger), _) => false,
+            (Some(_), Tone::Danger) => true,
+            _ => false,
+        };
+        if louder {
+            *alert = Some(Alert {
+                tone,
+                text: text.to_owned(),
+            });
+        }
+    };
+
+    if let Some(d) = bool_at(f.get("smoke@1"), "detected") {
+        if d {
+            parts.push("Smoke detected".to_owned());
+            raise(Tone::Danger, "Smoke detected", &mut alert);
+        } else {
+            parts.push("No smoke".to_owned());
+        }
+    }
+    let co = f.get("co@1");
+    if let Some(d) = bool_at(co, "detected") {
+        let level = f64_at(co, "level").map(format::ppm);
+        if d {
+            parts.push(match &level {
+                Some(l) => format!("CO detected · {l}"),
+                None => "CO detected".to_owned(),
+            });
+            raise(Tone::Danger, "Carbon monoxide detected", &mut alert);
+        } else {
+            parts.push("No CO".to_owned());
+        }
+    }
+    if let Some(d) = bool_at(f.get("leak@1"), "detected") {
+        if d {
+            parts.push("Leak detected".to_owned());
+            raise(Tone::Danger, "Leak detected", &mut alert);
+        } else {
+            parts.push("Dry".to_owned());
+        }
+    }
+    let contact = f.get("contact@1");
+    let open = bool_at(contact, "open").or_else(|| bool_at(contact, "contact").map(|c| !c));
+    if let Some(open) = open {
+        parts.push(if open { "Open" } else { "Closed" }.to_owned());
+    }
+    if let Some(d) = bool_at(f.get("motion@1"), "detected") {
+        parts.push(if d { "Motion" } else { "Clear" }.to_owned());
+    }
+    if let Some(o) = bool_at(f.get("occupancy@1"), "occupied") {
+        parts.push(if o { "Occupied" } else { "Vacant" }.to_owned());
+    }
+    let weather = f.get("weather@1");
+    if let Some(c) = f64_at(f.get("temperature@1"), "celsius").or_else(|| f64_at(weather, "temperature_c"))
+    {
+        parts.push(format::temp(c, f.unit));
+    }
+    if let Some(cond) = str_at(weather, "condition") {
+        parts.push(humanize_word(cond));
+    }
+    if let Some(h) = f64_at(f.get("humidity@1"), "percent").or_else(|| f64_at(weather, "humidity_pct"))
+    {
+        parts.push(format::percent(h));
+    }
+    if let Some(l) = f64_at(f.get("illuminance@1"), "lux") {
+        parts.push(format::lux(l));
+    }
+    let co2 = f.get("co2@1");
+    if let Some(level) = f64_at(co2, "level") {
+        parts.push(format!("CO₂ {}", format::ppm(level)));
+    }
+    if bool_at(co2, "detected") == Some(true) {
+        raise(Tone::Warning, "High CO₂", &mut alert);
+    }
+    let aq = f.get("air_quality@1");
+    if let Some(q) = str_at(aq, "quality").filter(|q| *q != "unknown") {
+        parts.push(format!("Air {}", humanize_word(q).to_ascii_lowercase()));
+        if aq.and_then(|v| v.get("level")).and_then(Value::as_u64).is_some_and(|l| l >= 4) {
+            raise(Tone::Warning, "Poor air quality", &mut alert);
+        }
+    }
+    (parts, alert)
+}
+
+fn energy_parts(f: &DeviceFacts<'_>) -> Vec<String> {
+    let mut parts = Vec::new();
+    if let Some(w) = f64_at(f.get("power@1"), "watts") {
+        parts.push(format::power(w));
+    }
+    if let Some(k) = f64_at(f.get("energy@1"), "kwh") {
+        parts.push(format::energy(k));
+    }
+    parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Builds facts for one device from `(schema, payload)` pairs.
+    struct Fixture {
+        emitted: Vec<String>,
+        accepted: Vec<String>,
+        values: Vec<(String, Value)>,
+        siblings: Vec<(String, String, Value)>,
+        last_seen: Option<String>,
+        unit: TempUnit,
+    }
+
+    impl Fixture {
+        fn new(emitted: &[&str], accepted: &[&str]) -> Self {
+            Self {
+                emitted: emitted.iter().map(|s| (*s).to_owned()).collect(),
+                accepted: accepted.iter().map(|s| (*s).to_owned()).collect(),
+                values: Vec::new(),
+                siblings: Vec::new(),
+                last_seen: None,
+                unit: TempUnit::Celsius,
+            }
+        }
+
+        fn with(mut self, schema: &str, payload: Value) -> Self {
+            self.values.push((schema.to_owned(), payload));
+            self
+        }
+
+        fn sibling(mut self, leaf: &str, schema: &str, payload: Value) -> Self {
+            self.siblings.push((leaf.to_owned(), schema.to_owned(), payload));
+            self
+        }
+
+        fn view(&self, name: &str) -> DeviceView {
+            let mut facts = DeviceFacts {
+                emitted: &self.emitted,
+                accepted: &self.accepted,
+                last_seen: self.last_seen.as_deref(),
+                unit: self.unit,
+                ..DeviceFacts::default()
+            };
+            for (schema, payload) in &self.values {
+                facts.own.insert(schema.as_str(), payload);
+            }
+            for (leaf, schema, payload) in &self.siblings {
+                facts
+                    .siblings
+                    .entry(leaf.as_str())
+                    .or_default()
+                    .insert(schema.as_str(), payload);
+            }
+            device_view(&facts, name)
+        }
+    }
+
+    #[test]
+    fn smoke_leak_and_co_detected_payloads_are_named_and_raise_a_danger_alert() {
+        // `{"detected": bool}` is the shape the alarm and Zigbee integrations register.
+        let smoke = Fixture::new(&["smoke@1", "co@1"], &[])
+            .with("smoke@1", json!({ "detected": true }))
+            .with("co@1", json!({ "detected": false, "level": 3.0 }))
+            .view("Smoke Alarm");
+        assert_eq!(smoke.kind, DeviceKind::Sensor);
+        assert_eq!(smoke.readout.as_deref(), Some("Smoke detected · No CO"));
+        assert_eq!(smoke.alert.as_ref().map(|a| a.tone), Some(Tone::Danger));
+
+        let leak = Fixture::new(&["leak@1"], &[])
+            .with("leak@1", json!({ "detected": false }))
+            .view("Sink");
+        assert_eq!(leak.readout.as_deref(), Some("Dry"));
+        assert_eq!(leak.alert, None);
+
+        let co = Fixture::new(&["co@1"], &[])
+            .with("co@1", json!({ "detected": true, "level": 45.0, "peak_level": 60.0 }))
+            .view("Hall");
+        assert_eq!(co.readout.as_deref(), Some("CO detected · 45 ppm"));
+        assert_eq!(co.alert.unwrap().text, "Carbon monoxide detected");
+    }
+
+    #[test]
+    fn contact_motion_occupancy_and_climate_readings() {
+        // The alarm integration's contact shape carries both `contact` (closed) and `open`.
+        let door = Fixture::new(&["contact@1"], &[])
+            .with("contact@1", json!({ "contact": false, "open": true }))
+            .view("Back Door");
+        assert_eq!(door.readout.as_deref(), Some("Open"));
+        // A contact-only payload (`contact: true` = closed) still reads.
+        let window = Fixture::new(&["contact@1"], &[])
+            .with("contact@1", json!({ "contact": true }))
+            .view("Window");
+        assert_eq!(window.readout.as_deref(), Some("Closed"));
+
+        let room = Fixture::new(
+            &["motion@1", "occupancy@1", "temperature@1", "humidity@1", "illuminance@1"],
+            &[],
+        )
+        .with("motion@1", json!({ "detected": true }))
+        .with("occupancy@1", json!({ "occupied": false }))
+        .with("temperature@1", json!({ "celsius": 21.4, "unit": "C" }))
+        .with("humidity@1", json!({ "percent": 46.0 }))
+        .with("illuminance@1", json!({ "lux": 320.0 }))
+        .view("Porch");
+        assert_eq!(
+            room.readout.as_deref(),
+            Some("Motion · Vacant · 21.4°C · 46% · 320 lx")
+        );
+    }
+
+    #[test]
+    fn air_quality_and_co2_read_as_words_and_parts_per_million() {
+        let v = Fixture::new(&["air_quality@1", "co2@1"], &[])
+            .with("air_quality@1", json!({ "quality": "poor", "level": 5 }))
+            .with("co2@1", json!({ "detected": false, "level": 815.0 }))
+            .view("Office Air");
+        assert_eq!(v.readout.as_deref(), Some("CO₂ 815 ppm · Air poor"));
+        assert_eq!(v.alert.unwrap().tone, Tone::Warning);
+    }
+
+    #[test]
+    fn a_low_sibling_battery_is_shown_on_the_device_it_powers() {
+        // Zigbee publishes battery as its own Thing beside the sensor.
+        let v = Fixture::new(&["leak@1"], &[])
+            .with("leak@1", json!({ "detected": false }))
+            .sibling("battery", "battery@1", json!({ "level": 12.0, "low": true }))
+            .view("Washer Leak");
+        assert_eq!(v.subtitle.as_deref(), Some("Battery low · 12%"));
+        assert_eq!(v.alert.unwrap().tone, Tone::Warning);
+
+        let healthy = Fixture::new(&["contact@1", "battery@1"], &[])
+            .with("contact@1", json!({ "contact": true, "open": false }))
+            .with("battery@1", json!({ "level": 82, "charging": false, "low": false }))
+            .view("Window");
+        assert_eq!(healthy.subtitle.as_deref(), Some("Battery 82%"));
+        assert_eq!(healthy.alert, None);
+    }
+
+    #[test]
+    fn power_and_energy_ride_along_on_an_outlet() {
+        let v = Fixture::new(&["switch@1", "power@1", "energy@1"], &["switch@1"])
+            .with("switch@1", json!({ "on": true }))
+            .with("power@1", json!({ "watts": 118.4, "volts": 230.1 }))
+            .with("energy@1", json!({ "kwh": 3.44 }))
+            .view("Washer");
+        assert_eq!(v.kind, DeviceKind::Outlet);
+        assert_eq!(v.subtitle.as_deref(), Some("On · 118 W · 3.4 kWh"));
+    }
+
+    #[test]
+    fn unknown_state_is_no_data_never_off_locked_or_closed() {
+        let switch = Fixture::new(&["switch@1"], &["switch@1"]).view("Lamp");
+        assert_eq!(switch.presence, Presence::NoData);
+        assert_eq!(switch.subtitle.as_deref(), Some("No data"));
+        assert_eq!(switch.detail, Detail::Switch { on: None });
+
+        let lock = Fixture::new(&["lock@1"], &["lock@1"]).view("Front Lock");
+        assert_eq!(lock.subtitle.as_deref(), Some("No data"));
+        assert_eq!(
+            lock.detail,
+            Detail::Lock(LockView {
+                locked: None,
+                jammed: false
+            })
+        );
+
+        // HomeKit lock state 3 is unknown: never read `locked` as truth beside it.
+        let unknown = Fixture::new(&["lock@1"], &["lock@1"])
+            .with("lock@1", json!({ "locked": true, "state": 3 }))
+            .view("Front Lock");
+        assert_eq!(unknown.subtitle.as_deref(), Some("Unknown"));
+        let jammed = Fixture::new(&["lock@1"], &["lock@1"])
+            .with("lock@1", json!({ "locked": false, "state": "jammed" }))
+            .view("Back Lock");
+        assert_eq!(jammed.subtitle.as_deref(), Some("Jammed"));
+    }
+
+    #[test]
+    fn a_device_the_integration_reports_down_is_unavailable_with_last_seen() {
+        let mut f = Fixture::new(&["switch@1"], &["switch@1"])
+            .with("switch@1", json!({ "on": true }))
+            .sibling("availability", "availability@1", json!({ "status": "down" }));
+        f.last_seen = Some("2026-12-01T18:12:00Z".to_owned());
+        let v = f.view("Patio Light");
+        assert_eq!(
+            v.presence,
+            Presence::Unavailable {
+                last_seen: Some("6:12 PM".to_owned())
+            }
+        );
+        assert_eq!(v.subtitle.as_deref(), Some("Unavailable · last seen 6:12 PM"));
+        assert!(!v.operable());
+
+        let cam = Fixture::new(&["camera.status@1"], &[])
+            .with(
+                "camera.status@1",
+                json!({ "online": false, "updated_at": "2026-12-01T18:00:00Z" }),
+            )
+            .view("Driveway");
+        assert!(matches!(cam.presence, Presence::Unavailable { .. }));
+    }
+
+    #[test]
+    fn thermostat_single_setpoint_reads_now_humidity_and_action() {
+        // The HVAC integration's payload shape.
+        let v = Fixture::new(&["thermostat@1"], &["thermostat@1"])
+            .with(
+                "thermostat@1",
+                json!({
+                    "mode": "heat", "target_celsius": 21.5, "current_celsius": 20.8,
+                    "hvac_action": "heating", "fan_mode": "auto", "eco": false
+                }),
+            )
+            .view("Hallway");
+        assert_eq!(v.subtitle.as_deref(), Some("Now 20.8°C · Heating"));
+        let Detail::Thermostat(t) = v.detail else {
+            panic!("thermostat detail")
+        };
+        assert_eq!(t.mode, Some(ThermoMode::Heat));
+        assert_eq!(t.target_c, Some(21.5));
+        assert_eq!(t.range, None);
+    }
+
+    #[test]
+    fn thermostat_range_uses_the_keys_the_device_reported() {
+        // Cloud thermostat in heat-cool, with its own humidity.
+        let nest = Fixture::new(&["thermostat@1"], &["thermostat@1"])
+            .with(
+                "thermostat@1",
+                json!({
+                    "mode": "heat_cool", "hvac_action": "off", "current_celsius": 22.0,
+                    "humidity": 41.0, "heat_celsius": 19.0, "cool_celsius": 24.0
+                }),
+            )
+            .view("Upstairs");
+        assert_eq!(nest.subtitle.as_deref(), Some("Now 22.0°C · 41% · Idle"));
+        let Detail::Thermostat(t) = nest.detail else {
+            panic!()
+        };
+        assert_eq!(t.mode, Some(ThermoMode::Auto));
+        assert_eq!(t.range, Some((19.0, 24.0)));
+        assert_eq!(t.range_keys, RangeKeys::HeatCool);
+
+        // HomeKit accessory thresholds, read in Fahrenheit.
+        let mut hk = Fixture::new(&["thermostat@1"], &["thermostat@1"]).with(
+            "thermostat@1",
+            json!({
+                "mode": "auto", "current_celsius": 21.0, "humidity_percent": 38.0,
+                "heating_threshold_celsius": 20.0, "cooling_threshold_celsius": 25.0
+            }),
+        );
+        hk.unit = TempUnit::Fahrenheit;
+        let hk = hk.view("Den");
+        assert_eq!(hk.subtitle.as_deref(), Some("Now 70°F · 38% · Auto"));
+        let Detail::Thermostat(t) = hk.detail else {
+            panic!()
+        };
+        assert_eq!(t.range_keys, RangeKeys::Thresholds);
+    }
+
+    #[test]
+    fn colour_bulb_reports_white_temperature_or_colour_on_either_saturation_scale() {
+        let ct = Fixture::new(
+            &["switch@1", "brightness@1", "color_temp@1", "color@1"],
+            &["switch@1", "brightness@1", "color_temp@1", "color@1"],
+        )
+        .with("switch@1", json!({ "on": true }))
+        .with("brightness@1", json!({ "level": 0.6 }))
+        .with("color_temp@1", json!({ "kelvin": 2700, "mireds": 370 }))
+        .view("Floor Lamp");
+        assert_eq!(ct.subtitle.as_deref(), Some("On · 60% · 2700 K"));
+
+        // Tuya / Zigbee send saturation 0..=100; LIFX / Govee 0..=1.
+        for sat in [json!(80.0), json!(0.8)] {
+            let v = Fixture::new(&["brightness@1", "color@1"], &["brightness@1", "color@1"])
+                .with("brightness@1", json!({ "level": 1.0 }))
+                .with("color@1", json!({ "hue": 230.0, "saturation": sat }))
+                .view("Strip");
+            let Detail::Light(l) = &v.detail else { panic!() };
+            assert_eq!(l.color, Some((230.0, 0.8)));
+            assert_eq!(v.subtitle.as_deref(), Some("On · 100% · Blue"));
+        }
+    }
+
+    #[test]
+    fn fan_speed_is_read_as_a_percentage() {
+        let v = Fixture::new(&["fan@1"], &["fan@1"])
+            .with("fan@1", json!({ "on": true, "speed": 66.0 }))
+            .view("Ceiling Fan");
+        assert_eq!(v.kind, DeviceKind::Fan);
+        assert_eq!(v.subtitle.as_deref(), Some("On · speed 66%"));
+    }
+
+    #[test]
+    fn alarm_states_including_arming_pending_and_triggered() {
+        let accepted = ["security_system.request@1", "alarm.control@1"];
+        // Initial alarm integration payload.
+        let disarmed = Fixture::new(&["security_system@1", "alarm.event@1"], &accepted)
+            .with(
+                "security_system@1",
+                json!({ "state": "disarmed", "target_state": "disarmed", "mode": "disarmed", "sequence": 0 }),
+            )
+            .view("Alarm");
+        assert_eq!(disarmed.kind, DeviceKind::Alarm);
+        assert_eq!(disarmed.subtitle.as_deref(), Some("Disarmed"));
+        let Detail::Alarm(a) = &disarmed.detail else { panic!() };
+        assert_eq!(a.dialect, AlarmDialect::Control);
+
+        let arming = Fixture::new(&["security_system@1"], &accepted)
+            .with(
+                "security_system@1",
+                json!({ "state": "disarmed", "target_state": "armed_away", "mode": "arming",
+                        "exit_deadline_secs": 1796300060, "sequence": 3 }),
+            )
+            .view("Alarm");
+        assert_eq!(arming.subtitle.as_deref(), Some("Arming · away"));
+
+        let pending = Fixture::new(&["security_system@1"], &accepted)
+            .with(
+                "security_system@1",
+                json!({ "state": "armed_away", "target_state": "armed_away", "mode": "pending", "sequence": 5 }),
+            )
+            .view("Alarm");
+        assert_eq!(pending.subtitle.as_deref(), Some("Pending · disarm to stop the alarm"));
+
+        let triggered = Fixture::new(&["security_system@1"], &accepted)
+            .with(
+                "security_system@1",
+                json!({ "state": "triggered", "target_state": "armed_away", "mode": "triggered",
+                        "alarm_type": "intrusion", "sequence": 6 }),
+            )
+            .view("Alarm");
+        assert_eq!(triggered.subtitle.as_deref(), Some("Triggered · Intrusion"));
+        assert_eq!(triggered.alert.unwrap().tone, Tone::Danger);
+
+        // HomeKit accessory words.
+        let hk = Fixture::new(&["security_system@1"], &["security_system@1"])
+            .with(
+                "security_system@1",
+                json!({ "state": "night_armed", "target_state": "night_armed", "alarm_type": "none" }),
+            )
+            .view("Panel");
+        assert_eq!(hk.subtitle.as_deref(), Some("Armed night"));
+        let Detail::Alarm(a) = &hk.detail else { panic!() };
+        assert_eq!(a.dialect, AlarmDialect::HomeKit);
+    }
+
+    #[test]
+    fn media_player_now_playing_volume_and_tv_inputs() {
+        let v = Fixture::new(&["media_player@1"], &["media_player@1"])
+            .with(
+                "media_player@1",
+                json!({ "state": "playing", "volume": 0.35, "muted": false,
+                        "title": "Blue in Green", "artist": "Miles Davis", "app": "Music" }),
+            )
+            .view("Kitchen Speaker");
+        assert_eq!(v.subtitle.as_deref(), Some("Playing · Blue in Green — Miles Davis"));
+        let Detail::Media(m) = &v.detail else { panic!() };
+        assert_eq!(m.volume, Some(0.35));
+        assert!(m.transport);
+
+        let tv = Fixture::new(&["media_player@1", "tv@1"], &["media_player@1", "tv.request@1"])
+            .with("media_player@1", json!({ "state": "idle", "muted": false, "volume": 0.2 }))
+            .with(
+                "tv@1",
+                json!({
+                    "on": true, "active_identifier": 2, "input_name": "HDMI 2",
+                    "inputs": [
+                        { "identifier": 1, "input_id": "hdmi1", "input_name": "HDMI 1", "is_configured": true },
+                        { "identifier": 2, "input_id": "hdmi2", "input_name": "HDMI 2", "is_configured": true },
+                        { "identifier": 3, "input_id": "av", "input_name": "AV", "is_configured": false }
+                    ]
+                }),
+            )
+            .view("Living TV");
+        assert_eq!(tv.subtitle.as_deref(), Some("On · HDMI 2"));
+        let Detail::Media(m) = &tv.detail else { panic!() };
+        assert_eq!(m.sources.len(), 2);
+        assert!(m.sources[1].active);
+        assert_eq!(m.sources[0].id, "hdmi1");
+    }
+
+    #[test]
+    fn vacuum_valve_and_irrigation_controller() {
+        let vac = Fixture::new(&["vacuum@1", "battery@1"], &["vacuum@1"])
+            .with(
+                "vacuum@1",
+                json!({ "state": "cleaning", "fan_speed": "max", "segments": ["1", "2"], "error_code": "none" }),
+            )
+            .with("battery@1", json!({ "level": 64.0, "low": false, "charging": false }))
+            .view("Robot Vacuum");
+        assert_eq!(vac.kind, DeviceKind::Vacuum);
+        assert_eq!(vac.subtitle.as_deref(), Some("Cleaning · Battery 64%"));
+
+        // The irrigation integration's own running-zone assertion.
+        let zone = Fixture::new(&["valve@1"], &["valve@1", "valve.request@1"])
+            .with(
+                "valve@1",
+                json!({
+                    "active": true, "in_use": true, "valve_type": "irrigation",
+                    "remaining_duration_secs": 120, "set_duration_secs": 180,
+                    "zone_name": "Front Lawn", "program_id": 99, "program_mode": "active",
+                    "on": true, "kind": "irrigation", "set_duration": 180, "remaining_duration": 120
+                }),
+            )
+            .view("Front Lawn");
+        assert_eq!(zone.kind, DeviceKind::Valve);
+        assert_eq!(zone.subtitle.as_deref(), Some("Watering · 2 min left"));
+        let idle = Fixture::new(&["valve@1"], &["valve@1"])
+            .with(
+                "valve@1",
+                json!({ "active": false, "in_use": false, "remaining_duration_secs": 0, "program_mode": "none" }),
+            )
+            .view("Back Beds");
+        assert_eq!(idle.subtitle.as_deref(), Some("Off"));
+
+        let controller = Fixture::new(&["irrigation.status@1"], &["irrigation.control@1"])
+            .with(
+                "irrigation.status@1",
+                json!({ "zones_running": 1, "zones_queued": 0, "enabled": true, "rain_delay": true }),
+            )
+            .view("Sprinklers");
+        assert_eq!(controller.subtitle.as_deref(), Some("1 zone running · Rain delay"));
+    }
+
+    #[test]
+    fn printer_progress_and_temperatures_from_its_sibling_sensors() {
+        // The 3D printer integration's end-to-end assertion, plus its temperature siblings.
+        let v = Fixture::new(&["printer3d@1"], &["printer3d@1"])
+            .with(
+                "printer3d@1",
+                json!({ "state": "printing", "progress_percent": 42, "remaining_minutes": 23,
+                        "layer": 12, "total_layers": 100, "nozzle_target_celsius": 215,
+                        "bed_target_celsius": 60, "speed": "standard" }),
+            )
+            .sibling("nozzle-temperature", "temperature@1", json!({ "celsius": 210.5, "unit": "C" }))
+            .sibling("bed-temperature", "temperature@1", json!({ "celsius": 60.0, "unit": "C" }))
+            .view("Printer");
+        assert_eq!(v.kind, DeviceKind::Printer);
+        assert_eq!(v.subtitle.as_deref(), Some("Printing · 42% · 23 min left"));
+        let Detail::Printer(p) = &v.detail else { panic!() };
+        assert_eq!(p.nozzle_c, Some(210.5));
+        assert_eq!(p.bed_target_c, Some(60.0));
+        assert_eq!(v.alert, None);
+    }
+
+    #[test]
+    fn camera_and_doorbell_report_last_motion_ring_and_snapshot() {
+        let door = Fixture::new(&["camera.status@1", "doorbell.ring@1", "motion@1"], &[])
+            .with(
+                "camera.status@1",
+                json!({ "online": true, "motion_detected": false, "smart_detected": null,
+                        "last_motion_at": "2026-12-01T18:02:00Z",
+                        "last_ring_at": "2026-12-01T17:40:00Z",
+                        "updated_at": "2026-12-01T18:05:00Z" }),
+            )
+            .view("Doorbell");
+        assert_eq!(door.kind, DeviceKind::Camera);
+        assert_eq!(door.subtitle.as_deref(), Some("Motion 6:02 PM · Rang 5:40 PM"));
+        assert_eq!(door.readout.as_deref(), Some("Watching"));
+
+        let cam = Fixture::new(&["camera.snapshot@1"], &[])
+            .with(
+                "camera.snapshot@1",
+                json!({ "camera": "driveway", "path": "/api/driveway/latest.jpg", "kind": "jpeg",
+                        "requires_auth": true, "detecting": true,
+                        "observed_at": "2026-12-01T18:10:00Z" }),
+            )
+            .view("Driveway");
+        assert_eq!(cam.subtitle.as_deref(), Some("Motion now · Snapshot 6:10 PM"));
+    }
+
+    #[test]
+    fn a_garage_door_stays_binary_and_a_shade_gets_its_position() {
+        let garage = Fixture::new(&["cover@1"], &["cover@1"])
+            .with("cover@1", json!({ "position": 0.0, "state": "closed" }))
+            .view("Main Door");
+        assert_eq!(garage.kind, DeviceKind::GarageDoor);
+        let shade = Fixture::new(&["cover@1"], &["cover@1"])
+            .with("cover@1", json!({ "position": 0.4, "state": "open" }))
+            .view("Patio Awning");
+        assert_eq!(shade.kind, DeviceKind::Cover);
+    }
+}

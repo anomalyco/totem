@@ -818,7 +818,7 @@ pub fn build_preview_bundle() -> FixtureBundle {
 
     values.extend(demo_integrations());
 
-    FixtureBundle {
+    let mut bundle = FixtureBundle {
         schemas,
         things,
         values,
@@ -827,7 +827,10 @@ pub fn build_preview_bundle() -> FixtureBundle {
         grants,
         flows,
         adapters,
-    }
+    };
+    // One of every other device kind, so each Home control can be reviewed in the demo.
+    crate::devices::demo::extend(&mut bundle);
+    bundle
 }
 
 /// Integration status facts for the demo home, shaped exactly like the hub's retained

@@ -6,6 +6,7 @@
 
 pub mod client;
 pub mod connection;
+pub mod devices;
 pub mod fixtures;
 pub mod hub_error;
 pub mod integrations;
@@ -245,11 +246,27 @@ pub const SCENES: &[SceneEntry] = &[
     }),
 ];
 
+/// [`SCENES`] plus one scene per device control (`devices::scenes::SCENES`).
+pub fn all_scenes() -> &'static [SceneEntry] {
+    static ALL: std::sync::OnceLock<Vec<SceneEntry>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        SCENES
+            .iter()
+            .copied()
+            .chain(
+                devices::scenes::SCENES
+                    .iter()
+                    .map(|(name, _, _, setup)| (*name, *setup)),
+            )
+            .collect()
+    })
+}
+
 /// Builds the configured Rune `App<State>` shared across native, web, and headless runners.
 pub fn build_app() -> App<State> {
     let mut spec = AppSpec::new("Totem", (1280.0, 800.0), State::default, view::view);
     spec.min_size = Some((1080.0, 640.0));
-    spec.scenes = SCENES;
+    spec.scenes = all_scenes();
     spec.fonts = rune_theme_opencode::FONTS;
     spec.families = rune_theme_opencode::FAMILIES;
 
@@ -337,6 +354,10 @@ mod tests {
     #[test]
     fn clicking_non_dimmable_switch_toggles_state() {
         let mut rt = make_runtime(true);
+        // The demo home is taller than the window; show the one room under test.
+        rt.state.selected_room = Some("Kitchen".to_owned());
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
         assert_eq!(
             rt.state.latest_value("/home/kitchen/counter", "switch@1"),
             Some(&serde_json::json!({ "on": false }))
@@ -901,6 +922,7 @@ mod tests {
     #[test]
     fn lock_control_opens_a_confirm_strip_instead_of_unlocking_on_one_click() {
         let mut rt = make_runtime(true);
+        rt.state.selected_room = Some("Entry".to_owned());
         // A bare click must not send anything; it only opens the inline strip.
         click(&mut rt, "lock-btn-/home/entry/front-lock");
         assert!(rt.state.lock_confirm.is_some(), "the strip must arm");
@@ -960,6 +982,9 @@ mod tests {
     #[test]
     fn garage_door_control_is_one_status_badge_and_two_step_open_button() {
         let mut rt = make_runtime(true);
+        rt.state.selected_room = Some("Garage".to_owned());
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
         // A binary garage door is not a position slider: one badge plus one action button.
         assert!(
             rt.find("cover-slider-/home/garage/main-door").is_none(),

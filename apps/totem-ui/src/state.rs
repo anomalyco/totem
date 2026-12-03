@@ -1348,6 +1348,8 @@ pub enum Msg {
         rollback: Option<OptimisticRollback>,
         approval_id: Option<String>,
     },
+    /// A device control on Home (see [`crate::devices::ui::DeviceMsg`]).
+    Device(crate::devices::ui::DeviceMsg),
 }
 
 /// Complete UI application state.
@@ -1448,6 +1450,8 @@ pub struct State {
     /// `false` when the connection came from `TOTEM_URL` / `TOTEM_TOKEN`, which must not be
     /// written to the saved connection.
     pub persist_connection: bool,
+    /// Device control state: in-flight commands, failures, confirms, keypad, display unit.
+    pub devices: crate::devices::ui::DeviceUi,
 }
 
 impl Default for State {
@@ -1568,6 +1572,7 @@ impl State {
             reconnect: Reconnect::default(),
             hub_info: None,
             persist_connection: true,
+            devices: crate::devices::ui::DeviceUi::default(),
         }
     }
 
@@ -2054,7 +2059,9 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
     tick_pending(state);
     tick_lock_confirm(state);
     tick_cover_confirm(state);
+    crate::devices::ui::tick(state);
     match msg {
+        Msg::Device(msg) => crate::devices::ui::update(state, msg),
         Msg::SelectSection(sec) => {
             state.section = sec;
             if sec != Section::Timeline {
@@ -3647,7 +3654,9 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             rollback,
             approval_id,
         } => {
-            state.last_error = Some(message);
+            if !crate::devices::ui::observe_request_failed(state, rollback.as_ref()) {
+                state.last_error = Some(message);
+            }
             if let Some(rb) = rollback {
                 let is_dimmer = rb.schema == "brightness@1";
                 let rb_path = rb.path.clone();
@@ -3759,6 +3768,10 @@ fn apply_incoming_event(state: &mut State, event: Event) -> Vec<Effect> {
                 // A stale intermediate while a compare-and-set is in flight: recorded in the
                 // Timeline, but never allowed to bounce the control the person is holding.
             }
+        }
+        // A device command's answer is shown on its own row, not in the global banner.
+        if crate::devices::ui::observe_event(state, &event) {
+            state.last_error = None;
         }
 
         if event.schema == "grant.ask@1"
@@ -3884,6 +3897,7 @@ fn clear_hub_derived_state(state: &mut State) {
     state.cover_confirm = None;
     state.drag_origin.clear();
     state.cover_drag.clear();
+    state.devices.clear_hub_state();
     state.expanded_adapters.clear();
     state.scene_activate_armed = None;
     state.expanded_request_traces.clear();
@@ -5744,7 +5758,7 @@ fn thing_label(thing: &ThingRecord) -> String {
     )
 }
 
-fn push_local_preview_event(state: &mut State, path: &str, schema: &str, payload: Value) {
+pub(crate) fn push_local_preview_event(state: &mut State, path: &str, schema: &str, payload: Value) {
     if !state.preview_mode {
         return;
     }
@@ -6061,7 +6075,26 @@ pub fn is_controllable_thing(thing: &ThingRecord) -> bool {
     thing.schemas_accepted.iter().any(|sc| {
         matches!(
             sc.as_str(),
-            "switch@1" | "brightness@1" | "thermostat@1" | "lock@1" | "cover@1"
+            "switch@1"
+                | "brightness@1"
+                | "thermostat@1"
+                | "lock@1"
+                | "cover@1"
+                | "blind@1"
+                | "outlet@1"
+                | "fan@1"
+                | "color@1"
+                | "color_temp@1"
+                | "media_player@1"
+                | "tv.request@1"
+                | "vacuum@1"
+                | "valve@1"
+                | "valve.request@1"
+                | "irrigation.control@1"
+                | "security_system@1"
+                | "security_system.request@1"
+                | "alarm.control@1"
+                | "printer3d@1"
         )
     })
 }

@@ -6,6 +6,7 @@
 
 mod connect;
 mod controls;
+mod controls_devices;
 mod empty;
 mod home;
 mod requests;
@@ -69,7 +70,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     let mut overlays = Vec::new();
     let main_pane = match s.section {
-        Section::Home => home::view(s, k, dark),
+        Section::Home => home::view(s, k, dark, cx.window_size().0),
         Section::Requests => requests::view(s, k, dark),
         Section::Timeline => timeline::view(s, k, dark),
         Section::Routines => routines::view(s, k, dark),
@@ -90,8 +91,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .pb(safe_bottom)
         .pl(safe_left)
         .fill(k.c.bg_base)
-        .child(left_rail(s, k, dark))
-        .child(el().key("rail-sep").w(1.0).h_full().fill(k.c.border_muted).a11y_hidden())
+        // A phone-width window has no room for the rail beside Home.
+        .children((cx.window_size().0 >= home::NARROW_WIDTH).then(|| left_rail(s, k, dark)))
+        .children((cx.window_size().0 >= home::NARROW_WIDTH).then(|| {
+            el().key("rail-sep").w(1.0).h_full().fill(k.c.border_muted).a11y_hidden()
+        }))
         .child(main_pane);
 
     rune_kit::root(shell, overlays)
