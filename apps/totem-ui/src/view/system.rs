@@ -1,41 +1,25 @@
-//! Clean System view: discovered local bridges, running adapters, raw Paths & Schemas, and Grants.
-//!
-//! Discovery and guided setup are plain language: a calm 2×2 card grid for bridges found on the
-//! local network, and one dialog per bridge kind that asks only for what it needs.
+//! Settings: integrations and their health, the hub's identity, and a Developer area that
+//! holds the raw paths, message types and permissions behind closed disclosures.
 
-use rune::{Align, Color, El, Icon, ScrollSpec, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, Switch, TextInput};
+use rune::{Align, Color, El, ScrollSpec, col, el, icon, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use rune_theme_opencode::icons;
 
-use crate::state::{
-    AdapterHealthKind, AdapterSummary, DiscoveredBridge, DiscoveryKind, Msg, State, SystemTab,
-    dispatch,
-};
-use crate::view::controls::{pill_action_button, pill_action_button_compact};
+use crate::integrations::{IntegrationState, IntegrationStatus};
+use crate::state::{AdapterSummary, ConnectionStatus, DevPanel, Msg, State, SystemTab, dispatch};
 use crate::view::{
-    GUTTER, error_banner, signal_danger, signal_ok, signal_warn, ty_device_title, ty_mono,
-    ty_mono_sm, ty_mono_strong, ty_overline, ty_section_title, workspace_header,
+    GUTTER, error_banner, signal_danger, ty_mono, ty_mono_sm, ty_mono_strong, ty_overline,
+    ty_section_title, workspace_header,
 };
 
-/// A bulb: used for a bridge that owns lights (Philips Hue).
-static BULB_ICON: Icon = Icon {
-    name: "totem-bulb",
-    view: 16.0,
-    body: r#"<path d="M8 1.75a3.6 3.6 0 0 0-2.02 6.58c.33.23.53.6.57 1l.04.42h2.82l.04-.42c.04-.4.24-.77.57-1A3.6 3.6 0 0 0 8 1.75Z" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/><path d="M6.6 12.6h2.8" stroke-linecap="round" stroke="currentColor"/>"#,
-};
+/// How to add an integration until the hub can do it from the app.
+const ADD_INTEGRATION_HOWTO: &str =
+    "To add an integration, turn it on in the hub's totem.toml file, then restart the hub.";
 
-/// A house outline: used for a bridge that pairs accessories directly (HomeKit).
-static HOUSE_ICON: Icon = Icon {
-    name: "totem-house",
-    view: 16.0,
-    body: r#"<path d="M2.4 7.15L8 2.4l5.6 4.75v5.95a.7.7 0 0 1-.7.7H3.1a.7.7 0 0 1-.7-.7Z" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/><path d="M6.3 13.8v-3.2h3.4v3.2" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>"#,
-};
-
-/// Technical System view housing Adapters, raw Paths & Schemas, and Grants.
-pub(super) fn system_view(s: &State, k: &Kit, dark: bool, overlays: &mut Vec<El>) -> El {
+pub(super) fn system_view(s: &State, k: &Kit, _dark: bool, _overlays: &mut Vec<El>) -> El {
     let tabs = SystemTab::ALL.into_iter().fold(
         row()
-            .key("system-tabs")
+            .key("settings-tabs")
             .role("tablist")
             .center_y()
             .gap(2.0)
@@ -46,7 +30,7 @@ pub(super) fn system_view(s: &State, k: &Kit, dark: bool, overlays: &mut Vec<El>
         |r, tab| {
             let active = s.system_tab == tab;
             r.child(
-                el().key(format!("sys-tab-{}", tab.label()))
+                el().key(format!("settings-tab-{}", tab.label()))
                     .role("tab")
                     .label(tab.label())
                     .checked(active)
@@ -77,19 +61,17 @@ pub(super) fn system_view(s: &State, k: &Kit, dark: bool, overlays: &mut Vec<El>
     );
 
     let content = match s.system_tab {
-        SystemTab::Adapters => adapters_sections(s, k, dark),
-        SystemTab::Paths => paths_table(s, k),
-        SystemTab::Grants => grants_table(s, k),
+        SystemTab::Integrations => integrations_section(s, k),
+        SystemTab::About => about_section(s, k),
+        SystemTab::Developer => developer_section(s, k),
     };
 
-    setup_dialog(s, k, dark, overlays);
-
     col()
-        .key("system-pane")
+        .key("settings-pane")
         .grow(1.0)
         .min_w(0.0)
         .h_full()
-        .child(workspace_header(k, "System", tabs))
+        .child(workspace_header(k, "Settings", tabs))
         .children(error_banner(s, k))
         .child(
             col()
@@ -103,425 +85,321 @@ pub(super) fn system_view(s: &State, k: &Kit, dark: bool, overlays: &mut Vec<El>
         )
 }
 
-/// Adapters tab: what is waiting to be set up, above what is already running.
-fn adapters_sections(s: &State, k: &Kit, dark: bool) -> El {
-    let mut sections = col().key("adapters-sections").w_full().gap(24.0);
-
-    if !s.discovered.is_empty() {
-        sections = sections.child(discovered_section(s, k, dark));
-    }
-
-    sections.child(
-        col()
-            .key("running-adapters")
-            .w_full()
-            .gap(12.0)
-            .child(section_heading(k, "Running adapters"))
-            .child(adapters_table(s, k, dark)),
-    )
-}
-
-/// Local bridges found on the network, as a calm 2×2 grid of quiet cards.
-fn discovered_section(s: &State, k: &Kit, dark: bool) -> El {
-    let unconfigured = s.discovered.iter().filter(|b| !b.configured).count();
-    let summary = if unconfigured > 0 {
-        format!("{unconfigured} ready")
-    } else {
-        format!("{} found", s.discovered.len())
-    };
-
-    let header = row()
-        .key("discovered-header")
-        .w_full()
-        .center_y()
-        .justify_between()
-        .gap(12.0)
-        .child(section_heading(k, "Discovered on your network"))
-        .child(text(summary).font(k.ty.text_xsmall).color(k.c.text_muted));
-
-    let mut grid = col().key("discovered-grid").w_full().gap(12.0);
-    for pair in s.discovered.chunks(2) {
-        let mut grid_row = row().w_full().gap(12.0);
-        for bridge in pair {
-            grid_row = grid_row.child(discovered_card(bridge, k, dark));
-        }
-        if pair.len() == 1 {
-            // Keep the card width of the row above when the last row holds a single bridge.
-            grid_row = grid_row.child(el().grow(1.0).min_w(0.0).a11y_hidden());
-        }
-        grid = grid.child(grid_row);
-    }
-
-    col()
-        .key("discovered-section")
-        .w_full()
-        .gap(12.0)
-        .child(header)
-        .child(grid)
-}
-
-fn discovered_card(bridge: &DiscoveredBridge, k: &Kit, dark: bool) -> El {
-    let glyph = discovery_icon(bridge.kind);
-
-    let tile = el()
-        .key(format!("discovered-glyph-{}", bridge.id))
-        .size(34.0, 34.0)
-        .center()
-        .radius(9.0)
-        .fill(k.c.layer_02)
-        .border(1.0, k.c.border_muted)
-        .child(icon(glyph, 16.0).color(k.c.icon_base).a11y_hidden())
-        .a11y_hidden();
-
-    let identity = row()
-        .grow(1.0)
-        .min_w(0.0)
-        .center_y()
-        .gap(11.0)
-        .child(tile)
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(1.0)
-                .child(
-                    text(&bridge.name)
-                        .font(ty_device_title())
-                        .color(k.c.text_base)
-                        .truncate()
-                        .shrink(),
-                )
-                .child(
-                    text(&bridge.protocol)
-                        .font(k.ty.text_xsmall)
-                        .color(k.c.text_muted)
-                        .truncate()
-                        .shrink(),
-                ),
-        );
-
-    let trailing = if bridge.configured {
-        let mirroring = bridge.kind == DiscoveryKind::HomeAssistant && bridge.read_only_mirror;
-        let bridge_id = bridge.id.clone();
-        row()
-            .center_y()
-            .gap(10.0)
-            .shrink()
-            .child(
-                text(if mirroring { "Mirroring" } else { "Connected" })
-                    .font(k.ty.text_xsmall_medium)
-                    .color(k.c.text_muted),
-            )
-            .child(
-                Button::new("Edit")
-                    .variant(ButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut State, tx| {
-                        dispatch(s, Msg::OpenDeviceSetup(bridge_id.clone()), tx);
-                    })
-                    .build(k)
-                    .key(format!("edit-btn-{}", bridge.id)),
-            )
-    } else {
-        let bridge_id = bridge.id.clone();
-        pill_action_button_compact(
-            k,
-            dark,
-            format!("setup-btn-{}", bridge.id),
-            "Set up",
-            None,
-            false,
-            false,
-            move |s: &mut State, tx| {
-                dispatch(s, Msg::OpenDeviceSetup(bridge_id.clone()), tx);
-            },
-        )
-    };
-
-    row()
-        .key(format!("discovered-card-{}", bridge.id))
-        .w_full()
-        .grow(1.0)
-        .min_w(0.0)
-        .center_y()
-        .justify_between()
-        .gap(12.0)
-        .px(16.0)
-        .py(14.0)
-        .radius(14.0)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
-        .child(identity)
-        .child(trailing)
-}
-
-fn discovery_icon(kind: DiscoveryKind) -> &'static Icon {
-    match kind {
-        DiscoveryKind::PhilipsHue => &BULB_ICON,
-        DiscoveryKind::LutronCaseta => &icons::SLIDERS,
-        DiscoveryKind::HomeKit => &HOUSE_ICON,
-        DiscoveryKind::HomeAssistant => &icons::BRANCH,
-    }
-}
-
 fn section_heading(k: &Kit, title: &str) -> El {
     text(title).font(ty_section_title()).color(k.c.text_base)
 }
 
-/// Guided setup sheet, opened from a discovered card and drawn into `overlays`.
-fn setup_dialog(s: &State, k: &Kit, dark: bool, overlays: &mut Vec<El>) {
-    let Some(bridge_id) = s.setup_modal.bridge_id.as_deref() else {
-        return;
-    };
-    let Some(bridge) = s.discovered.iter().find(|b| b.id == bridge_id) else {
-        return;
-    };
-
-    let fields = match bridge.kind {
-        DiscoveryKind::HomeAssistant => home_assistant_fields(s, k),
-        DiscoveryKind::PhilipsHue => pairing_card(
-            k,
-            "setup-hue-steps",
-            [
-                (
-                    "Press the link button",
-                    "The round link button on top of the Hue Bridge.",
-                ),
-                (
-                    "Totem pairs locally",
-                    "Lights and dimmers are found on your own network — no Hue account, no cloud.",
-                ),
-            ],
-        ),
-        DiscoveryKind::LutronCaseta => pairing_card(
-            k,
-            "setup-lutron-steps",
-            [
-                (
-                    "Press and hold the bridge button",
-                    "Hold it until the bridge's status light blinks.",
-                ),
-                (
-                    "Totem pairs over LEAP",
-                    "Local TLS only — your Lutron account is never needed.",
-                ),
-            ],
-        ),
-        DiscoveryKind::HomeKit => homekit_fields(s, k),
-    };
-
-    let body = col()
-        .key("device-setup-body")
-        .w_full()
-        .px(16.0)
-        .pb(18.0)
-        .gap(14.0)
-        .child(fields)
-        .child(setup_footer(s, k, dark, bridge));
-
-    Dialog::new("device-setup", format!("Set up {}", bridge.name))
-        .open(true)
-        .fit()
-        .width(468.0)
-        .description(bridge.detail.as_str())
-        .on_close(|s: &mut State| {
-            let _ = crate::state::update(s, Msg::CloseDeviceSetup);
-        })
-        .child(body)
-        .build(k, overlays);
-}
-
-fn home_assistant_fields(s: &State, k: &Kit) -> El {
-    let readonly_card = row()
-        .key("setup-ha-readonly-card")
-        .w_full()
-        .center_y()
-        .justify_between()
-        .gap(14.0)
-        .px(14.0)
-        .py(12.0)
-        .radius(12.0)
-        .border(1.0, k.c.border_base)
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(3.0)
-                .child(
-                    text("Read-only mirror")
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base),
-                )
-                .child(
-                    text(
-                        "Mirrors devices and states into Totem without sending commands back. \
-                         Existing Home Assistant automations stay untouched.",
-                    )
-                    .font(k.ty.text_xsmall)
-                    .color(k.c.text_muted)
-                    .wrap(),
-                ),
-        )
-        .child(
-            Switch::new(s.setup_modal.read_only_mirror)
-                .label("Read-only mirror")
-                .hide_label()
-                .on_toggle_tx(|s: &mut State, tx| {
-                    dispatch(s, Msg::ToggleSetupReadOnlyMirror, tx);
-                })
-                .build(k)
-                .key("setup-ha-readonly-switch"),
-        );
-
-    col()
-        .key("setup-ha-fields")
-        .w_full()
-        .gap(14.0)
-        .child(
-            col()
-                .w_full()
-                .gap(6.0)
-                .child(field_eyebrow(k, "Local address"))
-                .child(
-                    TextInput::new(&s.setup_modal.host_input)
-                        .label("Home Assistant address")
-                        .placeholder("http://homeassistant.local:8123")
-                        .width(None)
-                        .on_edit(|s: &mut State| &mut s.setup_modal.host_input)
-                        .build(k),
-                ),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(6.0)
-                .child(field_eyebrow(k, "Long-lived access token"))
-                .child(
-                    TextInput::new(&s.setup_modal.token_input)
-                        .label("Home Assistant long-lived access token")
-                        .placeholder("Paste Home Assistant long-lived token…")
-                        .secure()
-                        .width(None)
-                        .on_edit(|s: &mut State| &mut s.setup_modal.token_input)
-                        .build(k),
-                ),
-        )
-        .child(readonly_card)
-}
-
-fn homekit_fields(s: &State, k: &Kit) -> El {
-    col().key("setup-homekit-fields").w_full().gap(8.0).child(
-        col()
-            .w_full()
-            .gap(6.0)
-            .child(field_eyebrow(k, "Setup code"))
-            .child(
-                TextInput::new(&s.setup_modal.pairing_code)
-                    .label("HomeKit setup code")
-                    .placeholder("XXX-XX-XXX")
-                    .width(None)
-                    .on_edit(|s: &mut State| &mut s.setup_modal.pairing_code)
-                    .build(k),
-            )
-            .child(
-                text("Eight digits, printed on the accessory or its packaging.")
-                    .font(k.ty.text_xsmall)
-                    .color(k.c.text_muted)
-                    .wrap(),
-            ),
-    )
-}
-
-/// Quiet eyebrow above a field, so a filled input keeps its label.
-fn field_eyebrow(k: &Kit, label: &str) -> El {
-    text(label).font(k.ty.text_xsmall).color(k.c.text_muted)
-}
-
-/// Two numbered steps of local pairing, without a wall of text.
-fn pairing_card(k: &Kit, key: &str, steps: [(&str, &str); 2]) -> El {
+fn card(k: &Kit, key: &str) -> El {
     col()
         .key(key)
         .w_full()
-        .gap(12.0)
-        .px(14.0)
-        .py(12.0)
-        .radius(12.0)
+        .fill(k.c.layer_01)
+        .radius(14.0)
         .border(1.0, k.c.border_muted)
-        .child(pairing_step(k, "1", steps[0].0, steps[0].1))
-        .child(pairing_step(k, "2", steps[1].0, steps[1].1))
+        .clip_rounded(14.0)
 }
 
-fn pairing_step(k: &Kit, index: &str, title: &str, detail: &str) -> El {
-    row()
+/// Integrations as the hub reports them: problems first, each with its reason in words.
+fn integrations_section(s: &State, k: &Kit) -> El {
+    let list = crate::integrations::collect(&s.values);
+    let problems = list.iter().filter(|i| i.state.is_problem()).count();
+    let now = crate::store::now_ms();
+
+    let summary = match (list.len(), problems) {
+        (0, _) => String::new(),
+        (n, 0) => format!("{n} {}", if n == 1 { "integration" } else { "integrations" }),
+        (n, p) => format!("{n} {} · {p} not working", if n == 1 { "integration" } else { "integrations" }),
+    };
+
+    let header = row()
         .w_full()
-        .items_start()
-        .gap(10.0)
+        .center_y()
+        .justify_between()
+        .gap(12.0)
+        .child(section_heading(k, "Integrations"))
         .child(
-            el().size(18.0, 18.0)
-                .mt(1.0)
+            text(summary)
+                .key("integrations-summary")
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted),
+        );
+
+    let mut body = card(k, "integrations-card");
+    if list.is_empty() {
+        let (title, detail) = match &s.connection {
+            ConnectionStatus::Connected { .. } => (
+                "No integrations yet",
+                "The hub hasn't reported any integrations. Add one to bring in your devices.",
+            ),
+            ConnectionStatus::Offline { preview: false, .. } => (
+                "Can't load integrations",
+                "They show here once the hub is reachable again.",
+            ),
+            _ => ("Loading integrations", "Waiting for the hub to answer."),
+        };
+        body = body.child(
+            col()
+                .key("integrations-empty")
+                .w_full()
+                .py(40.0)
                 .center()
-                .radius(9.0)
-                .fill(k.c.layer_02)
-                .border(1.0, k.c.border_muted)
-                .child(
-                    text(index)
-                        .font(ty_mono_sm())
-                        .color(k.c.text_muted)
-                        .a11y_hidden(),
-                )
-                .a11y_hidden(),
-        )
+                .gap(4.0)
+                .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
+                .child(text(detail).font(k.ty.text_xsmall).color(k.c.text_muted)),
+        );
+    } else {
+        for (idx, status) in list.iter().enumerate() {
+            if idx > 0 {
+                body = body.child(hairline(k, &format!("integration-sep-{}", status.id)));
+            }
+            body = body.child(integration_row(k, status, now));
+        }
+    }
+
+    let howto = col()
+        .key("integrations-add")
+        .w_full()
+        .gap(4.0)
+        .child(text("Add an integration").font(k.ty.ui_medium).color(k.c.text_base))
+        .child(
+            text(ADD_INTEGRATION_HOWTO)
+                .key("integrations-add-howto")
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap(),
+        );
+
+    col()
+        .key("integrations-section")
+        .w_full()
+        .gap(12.0)
+        .child(header)
+        .child(body)
+        .child(col().w_full().pt(12.0).child(howto))
+}
+
+fn integration_row(k: &Kit, status: &IntegrationStatus, now_ms: u64) -> El {
+    let state_color = match status.state {
+        IntegrationState::Failed | IntegrationState::Retrying => signal_danger(k),
+        IntegrationState::Running => k.c.text_base,
+        IntegrationState::Starting | IntegrationState::Stopped | IntegrationState::Unknown => {
+            k.c.text_muted
+        }
+    };
+    let detail = status.detail(now_ms);
+
+    row()
+        .key(format!("integration-{}", status.id))
+        .w_full()
+        .min_h(52.0)
+        .px(18.0)
+        .py(10.0)
+        .center_y()
+        .justify_between()
+        .gap(16.0)
         .child(
             col()
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(text(title).font(k.ty.ui_medium).color(k.c.text_base).wrap())
                 .child(
-                    text(detail)
+                    text(&status.name)
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink(),
+                )
+                .children(detail.map(|d| {
+                    text(d)
+                        .key(format!("integration-detail-{}", status.id))
                         .font(k.ty.text_xsmall)
                         .color(k.c.text_muted)
-                        .wrap(),
-                ),
+                        .w_full()
+                        .wrap()
+                })),
+        )
+        .child(
+            text(status.state.label())
+                .key(format!("integration-state-{}", status.id))
+                .font(k.ty.text_xsmall_medium)
+                .color(state_color),
         )
 }
 
-fn setup_footer(s: &State, k: &Kit, dark: bool, bridge: &DiscoveredBridge) -> El {
-    let confirm_label = match bridge.kind {
-        DiscoveryKind::HomeAssistant if s.setup_modal.read_only_mirror => "Start mirroring",
-        DiscoveryKind::HomeAssistant => "Connect bridge",
-        DiscoveryKind::HomeKit => "Pair bridge",
-        DiscoveryKind::PhilipsHue | DiscoveryKind::LutronCaseta => "Connect bridge",
+/// The hub's identity and the way out (sign out, or leave the demo).
+fn about_section(s: &State, k: &Kit) -> El {
+    let info = s.hub_info.as_ref();
+    let version = info
+        .and_then(|i| i.version.clone())
+        .unwrap_or_else(|| "Not reported".to_owned());
+    let name = info
+        .and_then(|i| i.name.clone())
+        .unwrap_or_else(|| "Totem".to_owned());
+    let address = if s.preview_mode {
+        "None (demo home)".to_owned()
+    } else {
+        crate::connection::display_host(&s.config.base_url).to_owned()
+    };
+    let status = match &s.connection {
+        ConnectionStatus::Offline { preview: false, .. } => "Offline",
+        other => other.label(),
     };
 
-    row()
-        .key("setup-footer")
+    let rows: [(&str, String, bool); 5] = [
+        ("Hub", name, false),
+        ("Hub version", if s.preview_mode { "Demo".to_owned() } else { version }, true),
+        ("Address", address, true),
+        ("Connection", status.to_owned(), false),
+        ("App version", env!("CARGO_PKG_VERSION").to_owned(), true),
+    ];
+    let mut facts = card(k, "about-card");
+    for (idx, (label, value, mono)) in rows.into_iter().enumerate() {
+        if idx > 0 {
+            facts = facts.child(hairline(k, &format!("about-sep-{idx}")));
+        }
+        facts = facts.child(
+            row()
+                .key(format!("about-{}", label.to_lowercase().replace(' ', "-")))
+                .w_full()
+                .h(44.0)
+                .px(18.0)
+                .center_y()
+                .justify_between()
+                .gap(16.0)
+                .child(text(label).font(k.ty.ui).color(k.c.text_muted))
+                .child(
+                    text(value)
+                        .font(if mono { ty_mono_strong() } else { k.ty.ui_medium })
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink(),
+                ),
+        );
+    }
+
+    let (action_label, action_note, msg) = if s.preview_mode {
+        (
+            "Connect to your hub",
+            "Leaves the demo home and its sample devices.",
+            Msg::OpenConnect,
+        )
+    } else {
+        (
+            "Sign out",
+            "Removes the access token from this computer. You'll need it to connect again.",
+            Msg::SignOut,
+        )
+    };
+    let action = row()
+        .key("about-account")
         .w_full()
         .center_y()
-        .justify_end()
-        .gap(8.0)
-        .pt(4.0)
+        .justify_between()
+        .gap(16.0)
+        .pt(8.0)
         .child(
-            Button::new("Cancel")
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Regular)
-                .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::CloseDeviceSetup, tx))
-                .build(k)
-                .key("setup-cancel"),
+            text(action_note)
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
         )
-        .child(pill_action_button(
-            k,
-            dark,
-            "setup-confirm".to_owned(),
-            confirm_label,
-            None,
-            true,
-            !s.setup_modal.can_submit(bridge),
-            |s: &mut State, tx| dispatch(s, Msg::CompleteDeviceSetup, tx),
-        ))
+        .child(
+            Button::new(action_label)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .on_press_tx(move |s: &mut State, tx| dispatch(s, msg.clone(), tx))
+                .build(k)
+                .key(if s.preview_mode { "about-connect" } else { "about-sign-out" }),
+        );
+
+    col()
+        .key("about-section")
+        .w_full()
+        .gap(12.0)
+        .child(section_heading(k, "About"))
+        .child(facts)
+        .child(action)
 }
 
-fn adapters_table(s: &State, k: &Kit, dark: bool) -> El {
+/// Raw tables for troubleshooting, each closed until opened.
+fn developer_section(s: &State, k: &Kit) -> El {
+    let panels = [
+        (DevPanel::Parts, "Running parts", s.adapters.len()),
+        (DevPanel::Paths, "Paths and message types", s.things.len()),
+        (DevPanel::Grants, "Permissions", s.grants.len()),
+    ];
+    let mut section = col()
+        .key("developer-section")
+        .w_full()
+        .gap(12.0)
+        .child(section_heading(k, "Developer"))
+        .child(
+            text("Raw identifiers from the hub, for troubleshooting and building integrations.")
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted),
+        );
+    for (panel, title, count) in panels {
+        let open = s.dev_panels.contains(&panel);
+        let mut block = card(k, &format!("dev-panel-{panel:?}")).child(dev_toggle(k, panel, title, count, open));
+        if open {
+            let table = match panel {
+                DevPanel::Parts => adapters_table(s, k),
+                DevPanel::Paths => paths_table(s, k),
+                DevPanel::Grants => grants_table(s, k),
+            };
+            block = block.child(hairline(k, &format!("dev-panel-sep-{panel:?}"))).child(table);
+        }
+        section = section.child(block);
+    }
+    section
+}
+
+fn dev_toggle(k: &Kit, panel: DevPanel, title: &str, count: usize, open: bool) -> El {
+    row()
+        .key(format!("dev-toggle-{panel:?}"))
+        .role("button")
+        .label(title)
+        .expanded(open)
+        .focusable(true)
+        .w_full()
+        .h(44.0)
+        .px(18.0)
+        .center_y()
+        .gap(10.0)
+        .hover(k.c.hover)
+        .press(k.c.pressed)
+        .on_press_tx(move |s: &mut State, tx| dispatch(s, Msg::ToggleDevPanel(panel), tx))
+        .child(
+            icon(
+                if open {
+                    &icons::CHEVRON_DOWN
+                } else {
+                    &icons::CHEVRON_RIGHT
+                },
+                12.0,
+            )
+            .color(k.c.icon_muted)
+            .a11y_hidden(),
+        )
+        .child(
+            text(title)
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .grow(1.0)
+                .a11y_hidden(),
+        )
+        .child(
+            text(count.to_string())
+                .font(ty_mono_sm())
+                .color(k.c.text_muted)
+                .a11y_hidden(),
+        )
+}
+
+fn adapters_table(s: &State, k: &Kit) -> El {
     let header = row()
         .w_full()
         .h(34.0)
@@ -545,20 +423,17 @@ fn adapters_table(s: &State, k: &Kit, dark: bool) -> El {
                 .color(k.c.text_muted)
                 .align(Align::End),
         )
-        .child(hdr_cell(k, "STATUS", 88.0));
+        .child(el().w(13.0).a11y_hidden());
 
     let mut table = col()
         .key("adapters-table")
         .w_full()
-        .fill(k.c.layer_01)
-        .radius(14.0)
-        .border(1.0, k.c.border_muted)
         .child(header)
         .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden());
 
     for (idx, ad) in s.adapters.iter().enumerate() {
         let expanded = s.expanded_adapters.contains(&ad.principal);
-        table = table.child(adapter_row(k, dark, ad, expanded));
+        table = table.child(adapter_row(k, ad, expanded));
         if expanded {
             table = table.child(hairline(k, &format!("adapter-sep-{}", ad.principal)));
             table = table.child(adapter_paths_panel(s, k, &ad.principal));
@@ -576,12 +451,7 @@ fn adapters_table(s: &State, k: &Kit, dark: bool) -> El {
 }
 
 /// One adapter row: a real button that opens the mounted-paths inspector beneath it.
-fn adapter_row(k: &Kit, dark: bool, ad: &AdapterSummary, expanded: bool) -> El {
-    let dot = match ad.health {
-        AdapterHealthKind::Running => signal_ok(k),
-        AdapterHealthKind::Degraded => signal_warn(k, dark),
-        AdapterHealthKind::Stopped => signal_danger(k),
-    };
+fn adapter_row(k: &Kit, ad: &AdapterSummary, expanded: bool) -> El {
     let principal = ad.principal.clone();
 
     row()
@@ -645,40 +515,20 @@ fn adapter_row(k: &Kit, dark: bool, ad: &AdapterSummary, expanded: bool) -> El {
                 .align(Align::End),
         )
         .child(
-            row()
-                .w(88.0)
-                .center_y()
-                .justify_between()
-                .gap(6.0)
-                .child(
-                    text(ad.health.label())
-                        .font(k.ty.text_xsmall_medium)
-                        .color(if ad.health == AdapterHealthKind::Running {
-                            k.c.text_base
-                        } else {
-                            dot
-                        })
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate()
-                        .shrink(),
-                )
-                .child(
-                    icon(
-                        if expanded {
-                            &icons::CHEVRON_DOWN
-                        } else {
-                            &icons::CHEVRON_RIGHT
-                        },
-                        13.0,
-                    )
-                    .color(if expanded {
-                        k.c.icon_base
-                    } else {
-                        k.c.icon_faint
-                    })
-                    .a11y_hidden(),
-                ),
+            icon(
+                if expanded {
+                    &icons::CHEVRON_DOWN
+                } else {
+                    &icons::CHEVRON_RIGHT
+                },
+                13.0,
+            )
+            .color(if expanded {
+                k.c.icon_base
+            } else {
+                k.c.icon_faint
+            })
+            .a11y_hidden(),
         )
 }
 
@@ -726,7 +576,7 @@ fn adapter_paths_panel(s: &State, k: &Kit, principal: &str) -> El {
     }
 
     let body = if rows.is_empty() {
-        text("This adapter mounts no paths of its own.")
+        text("No paths of its own.")
             .font(k.ty.text_xsmall)
             .color(k.c.text_muted)
             .w_full()
@@ -756,18 +606,6 @@ fn adapter_paths_panel(s: &State, k: &Kit, principal: &str) -> El {
                 .child(text(count_label).font(ty_mono_sm()).color(k.c.text_muted)),
         )
         .child(body)
-        .child(
-            row().w_full().center_y().justify_end().child(
-                Button::new("View paths & schemas")
-                    .variant(ButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(|s: &mut State, tx| {
-                        dispatch(s, Msg::SelectSystemTab(SystemTab::Paths), tx);
-                    })
-                    .build(k)
-                    .key(format!("adapter-paths-link-{principal}")),
-            ),
-        )
 }
 
 fn hairline(k: &Kit, key: &str) -> El {
@@ -792,9 +630,6 @@ fn paths_table(s: &State, k: &Kit) -> El {
     let mut table = col()
         .key("paths-table")
         .w_full()
-        .fill(k.c.layer_01)
-        .radius(14.0)
-        .border(1.0, k.c.border_muted)
         .child(header)
         .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden());
 
@@ -874,9 +709,6 @@ fn grants_table(s: &State, k: &Kit) -> El {
     let mut table = col()
         .key("grants-table")
         .w_full()
-        .fill(k.c.layer_01)
-        .radius(14.0)
-        .border(1.0, k.c.border_muted)
         .child(header)
         .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden());
 

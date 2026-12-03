@@ -1,9 +1,8 @@
-//! Consumer-first Pending Requests view.
+//! Approvals: what is waiting for the person's yes or no.
 //!
-//! Written in plain English ("Assistant wants to unlock Front Lock") with crisp
-//! Dismiss + Allow pill buttons, ZERO `[Critical]` badges, and technical details
-//! (SHA-256 hash, path, schema, causal trace) tucked neatly inside an expandable
-//! "Inspect trace" disclosure.
+//! Each card says who wants to do what to which device, in plain words, with Deny and Allow.
+//! Raw identifiers (path, schema, payload fingerprint) stay inside a closed "Technical details"
+//! disclosure.
 
 use rune::{El, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
@@ -30,9 +29,9 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         .gap(10.0)
         .child(
             text(match pending.len() {
-                0 => "All caught up".to_owned(),
-                1 => "1 waiting for you".to_owned(),
-                n => format!("{n} waiting for you"),
+                0 => "Nothing waiting".to_owned(),
+                1 => "1 needs your approval".to_owned(),
+                n => format!("{n} need your approval"),
             })
             .font(k.ty.text_xsmall_medium)
             .color(k.c.text_muted),
@@ -66,12 +65,12 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                 .center()
                 .gap(4.0)
                 .child(
-                    text("No pending requests")
+                    text("No approvals waiting")
                         .font(k.ty.ui_medium)
                         .color(k.c.text_muted),
                 )
                 .child(
-                    text("When an assistant or routine needs your confirmation, it appears here.")
+                    text("When a person, app or routine needs your approval to control a device, it shows up here.")
                         .font(k.ty.text_xsmall)
                         .color(k.c.text_muted),
                 ),
@@ -88,8 +87,8 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
 
     let page_title = active_room
         .as_deref()
-        .map(|r| format!("{r} · Requests"))
-        .unwrap_or_else(|| "Requests".to_owned());
+        .map(|r| format!("{r} · Approvals"))
+        .unwrap_or_else(|| "Approvals".to_owned());
 
     col()
         .key("requests-pane")
@@ -169,7 +168,7 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
                 .wrap(),
         )
         .children(missing_payload.then(|| {
-            text("Request details were not received — allowing is disabled.")
+            text("The details of this request didn't arrive, so it can't be allowed from here.")
                 .pl(15.0)
                 .font(k.ty.text_xsmall)
                 .color(signal_danger(k))
@@ -180,7 +179,7 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
             .payload
             .as_ref()
             .and_then(|v| serde_json::to_string(v).ok())
-            .unwrap_or_else(|| "Unavailable".to_owned());
+            .unwrap_or_else(|| "Not received".to_owned());
         let full_hash = item.ask.payload_hash.clone();
         let ev_jump = req_event_id.clone();
 
@@ -191,17 +190,17 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
             .py(14.0)
             .gap(8.0)
             .fill(k.c.bg_deep)
-            .child(tech_line(k, "Principal", &item.ask.principal))
-            .child(tech_line(k, "Path", &item.ask.path))
-            .child(tech_line(k, "Schema", &item.ask.schema))
-            .child(tech_line(k, "Payload", &payload_str))
+            .child(tech_line(k, "Asked by", &item.ask.principal))
+            .child(tech_line(k, "Device path", &item.ask.path))
+            .child(tech_line(k, "Message type", &item.ask.schema))
+            .child(tech_line(k, "Contents", &payload_str))
             .child(
                 row()
                     .w_full()
                     .center_y()
                     .gap(12.0)
                     .child(
-                        text("Payload SHA-256")
+                        text("Fingerprint")
                             .w(112.0)
                             .font(k.ty.text_xsmall)
                             .color(k.c.text_muted),
@@ -218,7 +217,7 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
                             )
                             .child(
                                 IconButton::new(&icons::COPY)
-                                    .label("Copy SHA-256 digest")
+                                    .label("Copy fingerprint")
                                     .variant(IconButtonVariant::Ghost)
                                     .control_size(ControlSize::Small)
                                     .on_press_tx(move |_: &mut State, tx| {
@@ -234,7 +233,7 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
                     .w_full()
                     .pt(4.0)
                     .child(
-                        Button::new("Open in Timeline")
+                        Button::new("Open in Activity")
                             .variant(ButtonVariant::GhostMuted)
                             .control_size(ControlSize::Small)
                             .on_press_tx(move |s: &mut State, tx| {
@@ -258,7 +257,7 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
             row()
                 .key(format!("req-inspect-toggle-{id}"))
                 .role("button")
-                .label("Inspect trace")
+                .label("Technical details")
                 .expanded(trace_open)
                 .focusable(true)
                 .h(28.0)
@@ -283,7 +282,7 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
                     .a11y_hidden(),
                 )
                 .child(
-                    text("Inspect trace")
+                    text("Technical details")
                         .font(k.ty.text_xsmall_medium)
                         .color(k.c.text_muted)
                         .a11y_hidden(),
@@ -297,7 +296,7 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
                     k,
                     dark,
                     format!("approval-deny-{id}"),
-                    "Dismiss",
+                    "Deny",
                     None,
                     false,
                     item.submitting,
@@ -396,7 +395,7 @@ fn resolved_section(k: &Kit, resolved: &[ResolvedApproval]) -> El {
                 .center_y()
                 .gap(10.0)
                 .child(
-                    text(if item.approved { "Allowed" } else { "Dismissed" })
+                    text(if item.approved { "Allowed" } else { "Denied" })
                         .w(72.0)
                         .font(k.ty.text_xsmall_medium)
                         .color(dot),

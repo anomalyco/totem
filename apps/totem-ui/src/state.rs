@@ -9,7 +9,12 @@ use rune::{AppHandle, ColorScheme, TextEdit, Tx};
 use serde_json::{Value, json};
 
 use crate::client::{ConnectionConfig, ServerSnapshot, run_effects};
+use crate::connection::{
+    DEFAULT_HUB_URL, SavedConnection, display_host, normalize_address, reconnect_delay_ms,
+};
 use crate::fixtures::build_preview_bundle;
+use crate::hub_error::{HubError, Plain, describe};
+use crate::integrations::{HubInfo, INTEGRATION_PATH_PREFIX, INTEGRATION_STATUS_SCHEMA};
 use crate::protocol::{
     ApprovalDecisionRequest, Causality, Event, EventKind, FLOW_LIST_REQUEST_SCHEMA,
     FLOW_LIST_RESPONSE_SCHEMA, FLOW_MANAGEMENT_PATH, FLOW_REMOVE_REQUEST_SCHEMA,
@@ -96,10 +101,10 @@ impl Section {
     pub fn title(self) -> &'static str {
         match self {
             Self::Home => "Home",
-            Self::Requests => "Requests",
-            Self::Timeline => "Timeline",
+            Self::Requests => "Approvals",
+            Self::Timeline => "Activity",
             Self::Routines => "Routines",
-            Self::System => "System",
+            Self::System => "Settings",
         }
     }
 
@@ -109,41 +114,53 @@ impl Section {
             Self::Requests => "nav-requests",
             Self::Timeline => "nav-timeline",
             Self::Routines => "nav-routines",
-            Self::System => "nav-system",
+            Self::System => "nav-settings",
         }
     }
 }
 
-/// Sub-tabs inside the System view (where technical Paths, Schemas, Adapters, and Grants live).
+/// Sub-tabs inside Settings. Raw paths, schemas and grants live under Developer only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SystemTab {
     #[default]
-    Adapters,
-    Paths,
-    Grants,
+    Integrations,
+    About,
+    Developer,
 }
 
 impl SystemTab {
-    pub const ALL: [SystemTab; 3] = [SystemTab::Adapters, SystemTab::Paths, SystemTab::Grants];
+    pub const ALL: [SystemTab; 3] = [SystemTab::Integrations, SystemTab::About, SystemTab::Developer];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Adapters => "Adapters",
-            Self::Paths => "Paths & Schemas",
-            Self::Grants => "Grants",
+            Self::Integrations => "Integrations",
+            Self::About => "About",
+            Self::Developer => "Developer",
         }
     }
+}
+
+/// Collapsible tables under Settings › Developer, all closed by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DevPanel {
+    Parts,
+    Paths,
+    Grants,
 }
 
 /// Live connection state against `/v1/*`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionStatus {
+    /// No hub chosen yet, or signed out: the Connect screen is the whole window.
+    SignedOut,
     Connecting,
     Connected {
         bus_id: String,
         principal: String,
         grant_epoch: u64,
     },
+    /// `preview: true` is the demo home, chosen explicitly on the Connect screen; `reason` is
+    /// a plain sentence when the hub dropped.
     Offline {
         preview: bool,
         reason: Option<String>,
@@ -157,9 +174,10 @@ impl ConnectionStatus {
 
     pub fn label(&self) -> &'static str {
         match self {
+            Self::SignedOut => "Not connected",
             Self::Connecting => "Connecting",
             Self::Connected { .. } => "Connected",
-            Self::Offline { preview: true, .. } => "Preview mode",
+            Self::Offline { preview: true, .. } => "Demo home",
             Self::Offline { preview: false, .. } => "Offline",
         }
     }
@@ -1006,60 +1024,46 @@ pub struct DryRunState {
     pub error: Option<String>,
 }
 
-/// Discovered local network bridge kind for guided onboarding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DiscoveryKind {
-    PhilipsHue,
-    LutronCaseta,
-    HomeKit,
-    HomeAssistant,
+/// The Connect screen: where a person enters the hub's address and access token.
+pub struct ConnectForm {
+    /// `true` while the Connect screen covers the window.
+    pub open: bool,
+    pub address: TextEdit,
+    pub token: TextEdit,
+    /// Why the last attempt failed, in plain words.
+    pub notice: Option<String>,
+    /// `true` between pressing Connect and the hub's answer.
+    pub submitting: bool,
 }
 
-/// Local bridge discovered on the user's network in System -> Adapters.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiscoveredBridge {
-    pub id: String,
-    pub kind: DiscoveryKind,
-    pub name: String,
-    pub protocol: String,
-    pub detail: String,
-    pub adapter_name: String,
-    pub configured: bool,
-    pub read_only_mirror: bool,
-}
-
-/// Modal setup state for guided local bridge onboarding.
-pub struct SetupModalState {
-    pub bridge_id: Option<String>,
-    pub host_input: TextEdit,
-    pub token_input: TextEdit,
-    pub pairing_code: TextEdit,
-    pub read_only_mirror: bool,
-}
-
-impl Default for SetupModalState {
-    fn default() -> Self {
+impl ConnectForm {
+    fn new(address: &str) -> Self {
         Self {
-            bridge_id: None,
-            host_input: TextEdit::new("http://homeassistant.local:8123"),
-            token_input: TextEdit::new(""),
-            pairing_code: TextEdit::new(""),
-            read_only_mirror: true,
+            open: false,
+            address: TextEdit::new(address),
+            token: TextEdit::new(""),
+            notice: None,
+            submitting: false,
         }
+    }
+
+    /// Both fields are filled and nothing is in flight.
+    pub fn can_submit(&self) -> bool {
+        !self.submitting
+            && !self.address.text.trim().is_empty()
+            && !self.token.text.trim().is_empty()
     }
 }
 
-impl SetupModalState {
-    /// Returns whether the required fields for `bridge` are present to proceed with setup.
-    pub fn can_submit(&self, bridge: &DiscoveredBridge) -> bool {
-        match bridge.kind {
-            DiscoveryKind::HomeAssistant => {
-                !self.host_input.text.trim().is_empty() && !self.token_input.text.trim().is_empty()
-            }
-            DiscoveryKind::HomeKit => !self.pairing_code.text.trim().is_empty(),
-            DiscoveryKind::PhilipsHue | DiscoveryKind::LutronCaseta => true,
-        }
-    }
+/// Automatic reconnect bookkeeping after the hub drops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Reconnect {
+    /// Attempts since the last success; picks the next delay.
+    pub attempt: u32,
+    /// Bumped by every manual retry or success, so a stale timer cannot fire a second loop.
+    pub generation: u64,
+    /// Delay of the attempt currently scheduled, if any.
+    pub scheduled_ms: Option<u64>,
 }
 
 /// Adapter health state.
@@ -1142,6 +1146,15 @@ pub enum Effect {
         approval_id: String,
         body: ApprovalDecisionRequest,
     },
+    /// Delivers [`Msg::ReconnectDue`] with `generation` after `delay_ms`.
+    ScheduleReconnect {
+        delay_ms: u64,
+        generation: u64,
+    },
+    /// Keeps the working connection for the next launch.
+    SaveConnection(SavedConnection),
+    /// Removes the saved connection (sign out).
+    ForgetConnection,
 }
 
 /// Messages driving every state transition in `totem-ui`.
@@ -1248,8 +1261,10 @@ pub enum Msg {
     DeleteScene(String),
     /// Re-captures the inspected scene under its edited name and kept devices.
     SaveSceneEdits,
-    /// Expands or collapses one adapter row in System -> Adapters.
+    /// Expands or collapses one row in Settings › Developer › Running parts.
     ToggleAdapterExpanded(String),
+    /// Opens or closes one table under Settings › Developer.
+    ToggleDevPanel(DevPanel),
     SelectDryRunFlow(String),
     RunDryRun,
     ClearDryRun,
@@ -1297,11 +1312,21 @@ pub enum Msg {
     DiscardRoutineProposal,
     SaveRoutine,
     DeleteRoutine(String),
-    // Guided device discovery & setup sheet
-    OpenDeviceSetup(String),
-    CloseDeviceSetup,
-    ToggleSetupReadOnlyMirror,
-    CompleteDeviceSetup,
+    // Connect screen and connection lifecycle
+    /// Connects with the address and token typed on the Connect screen.
+    SubmitConnect,
+    /// Loads the demo home instead of connecting to a hub.
+    ExploreDemo,
+    /// Shows the Connect screen (from the demo home or the home switcher).
+    OpenConnect,
+    /// Forgets the saved connection and returns to the Connect screen.
+    SignOut,
+    /// A scheduled reconnect attempt is due.
+    ReconnectDue(u64),
+    /// `GET /v1/hub` answered.
+    HubInfoLoaded(HubInfo),
+    /// `GET /v1/integrations` answered with `integration.status@1` payloads.
+    IntegrationsLoaded(Vec<Value>),
     // Multi-home switcher
     OpenHomeSwitcher,
     CloseHomeSwitcher,
@@ -1317,7 +1342,7 @@ pub enum Msg {
         approval_id: String,
         approved: bool,
     },
-    TransportOffline(String),
+    TransportOffline(HubError),
     RequestFailed {
         message: String,
         rollback: Option<OptimisticRollback>,
@@ -1369,8 +1394,6 @@ pub struct State {
     pub grants: Vec<Grant>,
     pub flows: Vec<FlowSummary>,
     pub adapters: Vec<AdapterSummary>,
-    pub discovered: Vec<DiscoveredBridge>,
-    pub setup_modal: SetupModalState,
     pub routine_builder: RoutineBuilderState,
     /// The natural-language proposal awaiting review, if any.
     pub routine_proposal: Option<RoutineProposal>,
@@ -1385,8 +1408,10 @@ pub struct State {
     pub scene_name: TextEdit,
     /// Scenes removed optimistically, restored in place if the hub rejects the removal.
     pub scene_removed: BTreeMap<String, RemovedScene>,
-    /// Principals whose adapter row is expanded in System -> Adapters.
+    /// Principals whose row is expanded in Settings › Developer › Running parts.
     pub expanded_adapters: BTreeSet<String>,
+    /// Open tables under Settings › Developer.
+    pub dev_panels: BTreeSet<DevPanel>,
     /// Scene id awaiting a second tap because activating it touches a `SafetyClass::Critical`
     /// schema.
     pub scene_activate_armed: Option<String>,
@@ -1411,26 +1436,65 @@ pub struct State {
     pub next_home_seq: u64,
     pub timeline_lag_note: Option<String>,
     pub last_error: Option<String>,
+    /// `true` for the demo home: every device and event is sample data and nothing reaches a hub.
     pub preview_mode: bool,
+    /// The Connect screen.
+    pub connect: ConnectForm,
+    /// Why the hub is unreachable right now, for the offline banner.
+    pub connection_problem: Option<Plain>,
+    pub reconnect: Reconnect,
+    /// `GET /v1/hub`, once it answers.
+    pub hub_info: Option<HubInfo>,
+    /// `false` when the connection came from `TOTEM_URL` / `TOTEM_TOKEN`, which must not be
+    /// written to the saved connection.
+    pub persist_connection: bool,
 }
 
 impl Default for State {
+    /// The demo home. Tests and headless scenes start here; a real launch goes through
+    /// [`State::new`], which never shows sample data unless the person asks for it.
     fn default() -> Self {
         Self::new_preview(ConnectionConfig::default())
     }
 }
 
 impl State {
-    /// Creates a live-ready state preloaded with deterministic offline preview until `/v1/*` answers.
-    pub fn new(config: ConnectionConfig, app_handle: Option<AppHandle<State>>) -> Self {
-        let mut s = Self::new_preview(config);
+    /// The state a real launch starts in: connecting to `config` when there is one, otherwise
+    /// the Connect screen with the default address. Never sample data.
+    pub fn new(config: Option<ConnectionConfig>, app_handle: Option<AppHandle<State>>) -> Self {
+        let suggested = config
+            .as_ref()
+            .map_or_else(|| DEFAULT_HUB_URL.to_owned(), |c| c.base_url.clone());
+        let mut s = Self::new_preview(config.clone().unwrap_or_else(|| ConnectionConfig {
+            base_url: suggested.clone(),
+            token: None,
+        }));
         s.app_handle = app_handle;
+        clear_hub_derived_state(&mut s);
+        s.preview_mode = false;
+        s.connect = ConnectForm::new(&suggested);
+        if config.is_some() {
+            s.connection = ConnectionStatus::Connecting;
+        } else {
+            s.connection = ConnectionStatus::SignedOut;
+            s.connect.open = true;
+        }
         s
     }
 
-    /// Creates deterministic offline preview state used for headless snaps and offline startup.
+    /// Effects to run once the window is up: connect when a connection is known.
+    pub fn startup_effects(&self) -> Vec<Effect> {
+        if self.connection == ConnectionStatus::Connecting {
+            vec![Effect::Bootstrap]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The demo home: deterministic sample data, labelled Demo everywhere it shows.
     pub fn new_preview(config: ConnectionConfig) -> Self {
         let bundle = build_preview_bundle();
+        let connect = ConnectForm::new(&config.base_url);
         let default_home = HomeProfile {
             id: "home-primary".to_owned(),
             name: "Home".to_owned(),
@@ -1443,7 +1507,7 @@ impl State {
             color_scheme: ColorScheme::Dark,
             section: Section::Home,
             home_layout: HomeLayout::Grid,
-            system_tab: SystemTab::Adapters,
+            system_tab: SystemTab::Integrations,
             selected_room: None,
             connection: ConnectionStatus::Offline {
                 preview: true,
@@ -1471,8 +1535,6 @@ impl State {
             grants: bundle.grants,
             flows: bundle.flows,
             adapters: bundle.adapters,
-            discovered: bundle.discovered,
-            setup_modal: SetupModalState::default(),
             routine_builder: RoutineBuilderState::default(),
             routine_proposal: None,
             next_flow_seq: 1,
@@ -1482,6 +1544,7 @@ impl State {
             scene_name: TextEdit::new(""),
             scene_removed: BTreeMap::new(),
             expanded_adapters: BTreeSet::new(),
+            dev_panels: BTreeSet::new(),
             scene_activate_armed: None,
             dry_run: DryRunState::default(),
             routines_status: None,
@@ -1500,6 +1563,11 @@ impl State {
             timeline_lag_note: None,
             last_error: None,
             preview_mode: true,
+            connect,
+            connection_problem: None,
+            reconnect: Reconnect::default(),
+            hub_info: None,
+            persist_connection: true,
         }
     }
 
@@ -2069,7 +2137,13 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::RetryConnect => {
+            if state.preview_mode {
+                return Vec::new();
+            }
             state.last_error = None;
+            state.reconnect.generation += 1;
+            state.reconnect.attempt = 0;
+            state.reconnect.scheduled_ms = None;
             state.connection = ConnectionStatus::Connecting;
             vec![Effect::Bootstrap]
         }
@@ -2764,6 +2838,12 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             }
             Vec::new()
         }
+        Msg::ToggleDevPanel(panel) => {
+            if !state.dev_panels.remove(&panel) {
+                state.dev_panels.insert(panel);
+            }
+            Vec::new()
+        }
         Msg::SelectDryRunFlow(flow_id) => {
             state.dry_run.selected_flow_id = Some(flow_id);
             Vec::new()
@@ -3206,80 +3286,107 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             }
             Vec::new()
         }
-        Msg::OpenDeviceSetup(bridge_id) => {
-            if let Some(bridge) = state.discovered.iter().find(|d| d.id == bridge_id) {
-                state.setup_modal.bridge_id = Some(bridge_id);
-                state.setup_modal.read_only_mirror =
-                    bridge.kind == DiscoveryKind::HomeAssistant && bridge.read_only_mirror;
-                state.setup_modal.pairing_code.clear();
-                state.setup_modal.token_input.clear();
-            }
-            Vec::new()
-        }
-        Msg::CloseDeviceSetup => {
-            state.setup_modal.bridge_id = None;
-            state.setup_modal.token_input.clear();
-            state.setup_modal.pairing_code.clear();
-            Vec::new()
-        }
-        Msg::ToggleSetupReadOnlyMirror => {
-            state.setup_modal.read_only_mirror = !state.setup_modal.read_only_mirror;
-            Vec::new()
-        }
-        Msg::CompleteDeviceSetup => {
-            let Some(bridge_id) = state.setup_modal.bridge_id.clone() else {
+        Msg::SubmitConnect => {
+            if !state.connect.can_submit() {
                 return Vec::new();
+            }
+            let base_url = match normalize_address(&state.connect.address.text) {
+                Ok(url) => url,
+                Err(err) => {
+                    state.connect.notice = Some(describe(&err, "").sentence());
+                    return Vec::new();
+                }
             };
-            let Some(pos) = state.discovered.iter().position(|d| d.id == bridge_id) else {
-                state.setup_modal.bridge_id = None;
-                return Vec::new();
+            state.connect.address = TextEdit::new(&base_url);
+            state.connect.notice = None;
+            state.connect.submitting = true;
+            state.config = ConnectionConfig {
+                base_url,
+                token: Some(state.connect.token.text.trim().to_owned()),
             };
-            if !state.setup_modal.can_submit(&state.discovered[pos]) {
-                state.last_error = Some("Enter the required local pairing credentials first.".to_owned());
+            if let Some(home) = state.homes.iter_mut().find(|h| h.id == state.active_home_id) {
+                home.url = state.config.base_url.clone();
+                home.token = state.config.token.clone();
+            }
+            clear_hub_derived_state(state);
+            state.last_error = None;
+            begin_connecting(state);
+            vec![Effect::Bootstrap]
+        }
+        Msg::ExploreDemo => {
+            let mut demo = State::new_preview(state.config.clone());
+            demo.app_handle = state.app_handle.take();
+            demo.color_scheme = state.color_scheme;
+            demo.reconnect.generation = state.reconnect.generation + 1;
+            demo.persist_connection = state.persist_connection;
+            demo.connect.address = std::mem::replace(&mut state.connect.address, TextEdit::new(""));
+            *state = demo;
+            Vec::new()
+        }
+        Msg::OpenConnect => {
+            state.home_switcher_open = false;
+            state.add_home_open = false;
+            state.connect.open = true;
+            state.connect.submitting = false;
+            state.connect.notice = None;
+            if state.preview_mode {
+                // Leaving the demo: none of its sample data may follow the person to a real hub.
+                clear_hub_derived_state(state);
+                state.preview_mode = false;
+                state.connection = ConnectionStatus::SignedOut;
+            }
+            Vec::new()
+        }
+        Msg::SignOut => {
+            clear_hub_derived_state(state);
+            state.preview_mode = false;
+            state.hub_info = None;
+            state.connection_problem = None;
+            state.last_error = None;
+            state.reconnect = Reconnect {
+                generation: state.reconnect.generation + 1,
+                ..Reconnect::default()
+            };
+            state.config.token = None;
+            for home in &mut state.homes {
+                home.token = None;
+            }
+            state.section = Section::Home;
+            state.connect.open = true;
+            state.connect.submitting = false;
+            state.connect.notice = None;
+            state.connect.token.clear();
+            state.connect.address = TextEdit::new(&state.config.base_url);
+            state.connection = ConnectionStatus::SignedOut;
+            vec![Effect::ForgetConnection]
+        }
+        Msg::ReconnectDue(generation) => {
+            let offline = matches!(state.connection, ConnectionStatus::Offline { preview: false, .. });
+            if generation != state.reconnect.generation || !offline || state.preview_mode {
                 return Vec::new();
             }
-            if !state.preview_mode {
-                state.setup_modal.bridge_id = None;
-                state.setup_modal.token_input.clear();
-                state.setup_modal.pairing_code.clear();
-                state.last_error = Some(
-                    "Live adapter pairing is not yet exposed by this hub endpoint.".to_owned(),
-                );
-                return Vec::new();
-            }
-            state.setup_modal.bridge_id = None;
-            state.setup_modal.token_input.clear();
-            state.setup_modal.pairing_code.clear();
-            let bridge = &mut state.discovered[pos];
-            bridge.configured = true;
-            bridge.read_only_mirror =
-                bridge.kind == DiscoveryKind::HomeAssistant && state.setup_modal.read_only_mirror;
-            let principal = format!("/adapters/{}", bridge.adapter_name);
-            let sandbox =
-                if bridge.kind == DiscoveryKind::HomeAssistant && bridge.read_only_mirror {
-                    "Local network · Read-only mirror".to_owned()
-                } else {
-                    "Local network only".to_owned()
+            state.reconnect.scheduled_ms = None;
+            state.connection = ConnectionStatus::Connecting;
+            vec![Effect::Bootstrap]
+        }
+        Msg::HubInfoLoaded(info) => {
+            state.hub_info = Some(info);
+            Vec::new()
+        }
+        Msg::IntegrationsLoaded(list) => {
+            for payload in list {
+                let Some(id) = payload.get("id").and_then(Value::as_str) else {
+                    continue;
                 };
-            let grants = if bridge.kind == DiscoveryKind::HomeAssistant && bridge.read_only_mirror {
-                2
-            } else {
-                3
-            };
-            let adapter_name = bridge.adapter_name.clone();
-            if let Some(existing) = state.adapters.iter_mut().find(|a| a.principal == principal) {
-                existing.sandbox = sandbox;
-                existing.grants = grants;
-                existing.health = AdapterHealthKind::Running;
-            } else {
-                state.adapters.push(AdapterSummary {
-                    name: adapter_name,
-                    principal,
-                    mounted_paths: 4,
-                    sandbox,
-                    grants,
-                    health: AdapterHealthKind::Running,
-                });
+                if id.is_empty() || id.contains('/') {
+                    continue;
+                }
+                let key = (
+                    format!("{INTEGRATION_PATH_PREFIX}{id}"),
+                    INTEGRATION_STATUS_SCHEMA.to_owned(),
+                );
+                // A retained fact that already arrived over the stream is at least as new.
+                state.values.entry(key).or_insert(payload);
             }
             Vec::new()
         }
@@ -3315,24 +3422,21 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 state.add_home_open = false;
                 state.add_home_token.clear();
                 state.last_error = None;
-                if switching_hub {
+                if switching_hub || state.preview_mode {
                     clear_hub_derived_state(state);
                 }
-                state.connection = ConnectionStatus::Connecting;
+                begin_connecting(state);
                 return vec![Effect::Bootstrap];
             }
             Vec::new()
         }
         Msg::SubmitAddHome => {
             let name = state.add_home_name.text.trim().to_owned();
-            let raw_url = state.add_home_url.text.trim().trim_end_matches('/').to_owned();
-            if name.is_empty() || raw_url.is_empty() {
+            if name.is_empty() {
                 return Vec::new();
             }
-            let url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
-                raw_url
-            } else {
-                format!("http://{raw_url}")
+            let Ok(url) = normalize_address(&state.add_home_url.text) else {
+                return Vec::new();
             };
             let token = {
                 let t = state.add_home_token.text.trim();
@@ -3363,13 +3467,26 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.add_home_token.clear();
             state.last_error = None;
             clear_hub_derived_state(state);
-            state.connection = ConnectionStatus::Connecting;
+            begin_connecting(state);
             vec![Effect::Bootstrap]
         }
         Msg::SnapshotLoaded(snap) => {
+            if state.connect.open && !state.connect.submitting {
+                // A late answer for a connection the person already walked away from.
+                return Vec::new();
+            }
             state.preview_mode = false;
             state.last_error = None;
             state.timeline_lag_note = None;
+            state.connect.open = false;
+            state.connect.submitting = false;
+            state.connect.notice = None;
+            state.connect.token.clear();
+            state.connection_problem = None;
+            state.reconnect = Reconnect {
+                generation: state.reconnect.generation + 1,
+                ..Reconnect::default()
+            };
             state.connection = ConnectionStatus::Connected {
                 bus_id: snap.health.bus_id.clone(),
                 principal: snap.grants.principal.clone(),
@@ -3415,10 +3532,6 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.routines_live = false;
             state.flow_rollback.clear();
             state.flow_removed.clear();
-            state.discovered.clear();
-            state.setup_modal.bridge_id = None;
-            state.setup_modal.token_input.clear();
-            state.setup_modal.pairing_code.clear();
             state.selected_event_id = None;
             if let Some(selected) = state.selected_room.as_deref()
                 && !state.rooms().iter().any(|r| r.label == selected)
@@ -3428,6 +3541,12 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.adapters = derive_adapters_from_snapshot(&state.things, &state.grants);
             let mut effects = vec![Effect::StartSse];
             effects.extend(routines_list_effects());
+            if state.persist_connection {
+                effects.push(Effect::SaveConnection(SavedConnection {
+                    url: state.config.base_url.clone(),
+                    token: state.config.token.clone(),
+                }));
+            }
             effects
         }
         Msg::SseControl(ctrl) => {
@@ -3444,12 +3563,9 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                         };
                     }
                 }
-                StreamControl::Revoked { reason } => {
-                    state.connection = ConnectionStatus::Offline {
-                        preview: state.preview_mode,
-                        reason: Some(reason.clone()),
-                    };
-                    state.last_error = Some(format!("Session revoked: {reason}"));
+                StreamControl::Revoked { .. } => {
+                    // The hub's own reason names internals; the person only needs to sign in again.
+                    return update(state, Msg::TransportOffline(HubError::SessionEnded));
                 }
                 StreamControl::Lagged { dropped } => {
                     // Surface lag quietly in Timeline rather than showing an alarming error banner.
@@ -3483,12 +3599,43 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             }
             Vec::new()
         }
-        Msg::TransportOffline(reason) => {
+        Msg::TransportOffline(err) => {
+            if state.preview_mode || (state.connect.open && !state.connect.submitting) {
+                // Nothing is connected: a late failure from an abandoned attempt.
+                return Vec::new();
+            }
+            let plain = describe(&err, display_host(&state.config.base_url));
+            if state.connect.open || err.needs_new_token() {
+                // A failed first connection, or a token the hub no longer accepts: back to the
+                // Connect screen, with the reason beside the field to fix.
+                state.connect.open = true;
+                state.connect.submitting = false;
+                state.connect.notice = Some(plain.sentence());
+                state.connect.address = TextEdit::new(&state.config.base_url);
+                if err.needs_new_token() {
+                    state.connect.token.clear();
+                }
+                state.connection = ConnectionStatus::SignedOut;
+                state.connection_problem = None;
+                return Vec::new();
+            }
             state.connection = ConnectionStatus::Offline {
-                preview: state.preview_mode,
-                reason: Some(reason),
+                preview: false,
+                reason: Some(plain.sentence()),
             };
-            Vec::new()
+            state.connection_problem = Some(plain);
+            if !err.is_transient() {
+                // Waiting will not fix a wrong address or an old hub; Retry stays available.
+                state.reconnect.scheduled_ms = None;
+                return Vec::new();
+            }
+            let delay_ms = reconnect_delay_ms(state.reconnect.attempt);
+            state.reconnect.attempt = state.reconnect.attempt.saturating_add(1);
+            state.reconnect.scheduled_ms = Some(delay_ms);
+            vec![Effect::ScheduleReconnect {
+                delay_ms,
+                generation: state.reconnect.generation,
+            }]
         }
         Msg::RequestFailed {
             message,
@@ -3561,9 +3708,9 @@ fn apply_incoming_event(state: &mut State, event: Event) -> Vec<Effect> {
         effects = apply_management_response(state, &event);
     } else {
         if let EventKind::Rejection { ref reason, .. } = event.kind {
-            state.last_error = Some(format!(
-                "{} could not be updated: {reason}",
-                human_thing_name(&event.path)
+            state.last_error = Some(crate::hub_error::rejection_sentence(
+                &human_thing_name(&event.path),
+                reason,
             ));
             // A rejection ends any compare-and-set hold on this Thing so the real state wins.
             clear_pending_for_path(state, &event.path);
@@ -3585,9 +3732,10 @@ fn apply_incoming_event(state: &mut State, event: Event) -> Vec<Effect> {
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("the adapter could not carry out that request");
-            state.last_error = Some(format!(
-                "{} could not be updated: {message} ({code})",
-                human_thing_name(&event.path)
+            state.last_error = Some(crate::hub_error::device_failure_sentence(
+                &human_thing_name(&event.path),
+                code,
+                message,
             ));
             clear_pending_for_path(state, &event.path);
             rollback_inflight(state, &event.path);
@@ -3682,6 +3830,20 @@ fn apply_incoming_event(state: &mut State, event: Event) -> Vec<Effect> {
         }
     }
     effects
+}
+
+/// Starts a fresh connection attempt to `state.config`: leaves the demo, cancels any scheduled
+/// reconnect and forgets the previous hub's identity and problem.
+fn begin_connecting(state: &mut State) {
+    state.preview_mode = false;
+    state.persist_connection = true;
+    state.hub_info = None;
+    state.connection_problem = None;
+    state.reconnect = Reconnect {
+        generation: state.reconnect.generation + 1,
+        ..Reconnect::default()
+    };
+    state.connection = ConnectionStatus::Connecting;
 }
 
 /// Drops everything derived from the hub the client was previously connected to.
@@ -6588,8 +6750,9 @@ mod tests {
         assert!(
             s.last_error
                 .as_deref()
-                .is_some_and(|message| message.contains("confirmation_timeout")),
-            "an unconfirmed move must be reported, got {:?}",
+                .is_some_and(|message| message.contains("didn't confirm")
+                    && !message.contains("confirmation_timeout")),
+            "an unconfirmed move must be reported in words, got {:?}",
             s.last_error
         );
         assert!(
@@ -6659,9 +6822,13 @@ mod tests {
         assert!(s.flows.is_empty());
         assert!(s.scenes.is_empty());
         assert!(!s.routines_live);
-        assert_eq!(effects.len(), 3);
+        assert_eq!(effects.len(), 4);
         assert_eq!(effects[0], Effect::StartSse);
-        for effect in &effects[1..] {
+        assert!(
+            matches!(&effects[3], Effect::SaveConnection(saved) if saved.url == s.config.base_url),
+            "a working connection is saved for the next launch"
+        );
+        for effect in &effects[1..3] {
             match effect {
                 Effect::SendManagementRequest { body } => {
                     assert_eq!(body.path, FLOW_MANAGEMENT_PATH);
