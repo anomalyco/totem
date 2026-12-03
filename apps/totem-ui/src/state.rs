@@ -25,6 +25,14 @@ use crate::protocol::{
 
 /// Default request deadline for `POST /v1/requests`.
 pub const DEFAULT_REQUEST_DEADLINE_MS: u64 = 5_000;
+
+/// Deadline for a cover move.
+///
+/// A safety-critical cover adapter confirms the door's end state before it answers, so the bus
+/// deadline has to outlast that confirmation rather than just the HTTP round trip. With the
+/// ordinary five second deadline every real door move would be cut short and answered with a
+/// `confirmation_timeout`, so covers get a deadline long enough for a door to finish moving.
+pub const COVER_REQUEST_DEADLINE_MS: u64 = 60_000;
 /// Maximum retained events kept in the in-memory live stream ring buffer.
 pub const MAX_EVENTS: usize = 500;
 /// Maximum number of emit actions described in a routine's plain-English action summary.
@@ -3561,25 +3569,28 @@ fn apply_incoming_event(state: &mut State, event: Event) -> Vec<Effect> {
             clear_pending_for_path(state, &event.path);
             // The bus answers a denied request with a synthetic rejection rather than an HTTP
             // error, so this is the only place the optimistic value can be rolled back.
-            if let Some(rollbacks) = state.inflight_rollbacks.remove(&event.path) {
-                for rb in rollbacks {
-                    let key = (rb.path.clone(), rb.schema.clone());
-                    let superseded = state
-                        .values
-                        .get(&key)
-                        .is_some_and(|current| Some(current) != rb.optimistic.as_ref());
-                    if !superseded {
-                        match rb.previous {
-                            Some(prev) => {
-                                state.values.insert(key, prev);
-                            }
-                            None => {
-                                state.values.remove(&key);
-                            }
-                        }
-                    }
-                }
-            }
+            rollback_inflight(state, &event.path);
+        } else if is_adapter_error_response(&event) {
+            // A safety-critical adapter answers a command it could not carry through with a
+            // correlated `adapter.error@1` response — a door that never reported its end state,
+            // or reported an obstruction. That must never look like a successful move, so the
+            // optimistic value is rolled back and the reason is shown.
+            let code = event
+                .payload
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("error");
+            let message = event
+                .payload
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("the adapter could not carry out that request");
+            state.last_error = Some(format!(
+                "{} could not be updated: {message} ({code})",
+                human_thing_name(&event.path)
+            ));
+            clear_pending_for_path(state, &event.path);
+            rollback_inflight(state, &event.path);
         } else if matches!(event.kind, EventKind::Fact)
             && !event.schema.starts_with("grant.")
             && event.schema != "request.rejected@1"
@@ -3799,6 +3810,38 @@ fn tick_lock_confirm(state: &mut State) {
 /// Drops every compare-and-set hold on `path`, whatever schema it was for.
 fn clear_pending_for_path(state: &mut State, path: &str) {
     state.pending_sets.retain(|(pending_path, _), _| pending_path != path);
+}
+
+/// Restores the values an in-flight optimistic write put on `path`, unless the server has
+/// already spoken with something newer.
+fn rollback_inflight(state: &mut State, path: &str) {
+    let Some(rollbacks) = state.inflight_rollbacks.remove(path) else {
+        return;
+    };
+    for rb in rollbacks {
+        let key = (rb.path.clone(), rb.schema.clone());
+        let superseded = state
+            .values
+            .get(&key)
+            .is_some_and(|current| Some(current) != rb.optimistic.as_ref());
+        if !superseded {
+            match rb.previous {
+                Some(prev) => {
+                    state.values.insert(key, prev);
+                }
+                None => {
+                    state.values.remove(&key);
+                }
+            }
+        }
+    }
+}
+
+/// True for a correlated adapter error response (`adapter.error@1` with `ok: false`).
+fn is_adapter_error_response(event: &Event) -> bool {
+    event.schema == "adapter.error@1"
+        && matches!(event.kind, EventKind::Response { .. })
+        && event.payload.get("ok").and_then(Value::as_bool) != Some(true)
 }
 
 /// Decides whether an incoming `Fact` may overwrite the value a control is showing.
@@ -5493,7 +5536,7 @@ fn send_cover_request(state: &mut State, path: String, position: f32) -> Vec<Eff
             path,
             schema: target_schema.to_owned(),
             payload: req_payload,
-            deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
+            deadline_ms: COVER_REQUEST_DEADLINE_MS,
             caused_by: None,
         },
         rollback: None,
@@ -6404,6 +6447,157 @@ mod tests {
         assert_eq!(
             s.latest_value("/home/kitchen/counter", "switch@1"),
             Some(&json!({ "on": false }))
+        );
+    }
+
+    fn cover_thing(path: &str) -> ThingRecord {
+        ThingRecord {
+            thing_id: ThingId {
+                id: "0196a100-0000-7000-8000-0000000000c1".to_owned(),
+                generation: 1,
+            },
+            primary_path: path.to_owned(),
+            aliases: Vec::new(),
+            schemas_emitted: vec!["cover@1".to_owned()],
+            schemas_accepted: vec!["cover@1".to_owned()],
+            owner: Some("/adapters/aladdin".to_owned()),
+            created_at: String::new(),
+            mount_timestamps: BTreeMap::new(),
+        }
+    }
+
+    fn connected_with_cover(path: &str) -> State {
+        let mut s = State {
+            connection: ConnectionStatus::Connected {
+                bus_id: "bus-1".to_owned(),
+                principal: "/principals/root".to_owned(),
+                grant_epoch: 1,
+            },
+            preview_mode: false,
+            ..State::default()
+        };
+        s.things.push(cover_thing(path));
+        s
+    }
+
+    fn adapter_error_event(id: &str, path: &str, code: &str, message: &str) -> Event {
+        Event {
+            id: id.to_owned(),
+            thing_id: ThingId {
+                id: "0196a100-0000-7000-8000-0000000000c1".to_owned(),
+                generation: 1,
+            },
+            path: path.to_owned(),
+            schema: "adapter.error@1".to_owned(),
+            timestamp: "2026-12-01T19:00:00Z".to_owned(),
+            payload: json!({ "ok": false, "code": code, "message": message }),
+            kind: EventKind::Response {
+                correlation_id: "0196a1ee-0000-7000-8000-0000000000c2".to_owned(),
+            },
+            causality: Causality {
+                trace_id: "0196a1dd-0000-7000-8000-0000000000c2".to_owned(),
+                caused_by: None,
+                hop_count: 16,
+                visited_buses: vec!["totem-local".to_owned()],
+            },
+            provenance: Provenance {
+                origin: Origin::Adapter,
+                tainted_by_external: true,
+                llm_derived: false,
+            },
+            emitter: "/adapters/aladdin".to_owned(),
+            idempotency_key: None,
+        }
+    }
+
+    #[test]
+    fn a_cover_move_gets_a_deadline_long_enough_for_the_adapter_to_confirm_it() {
+        let path = "/home/garage/main-door";
+        let mut s = connected_with_cover(path);
+        s.values.insert(
+            (path.to_owned(), "cover@1".to_owned()),
+            json!({ "position": 1.0, "state": "open" }),
+        );
+        // A cover move is always two steps: arm the confirmation, then send it.
+        let _ = update(
+            &mut s,
+            Msg::ArmCoverConfirm {
+                path: path.to_owned(),
+                position: 0.0,
+            },
+        );
+        assert!(s.cover_confirm.is_some(), "the second step must be armed");
+        let effects = update(
+            &mut s,
+            Msg::ConfirmCover {
+                path: path.to_owned(),
+                position: 0.0,
+            },
+        );
+        let body = match effects.iter().find(|effect| {
+            matches!(effect, Effect::SendRequest { body, .. } if body.path == path)
+        }) {
+            Some(Effect::SendRequest { body, .. }) => body,
+            other => panic!("expected a cover SendRequest, got {other:?}"),
+        };
+        assert_eq!(body.schema, "cover@1");
+        assert_eq!(
+            body.deadline_ms, COVER_REQUEST_DEADLINE_MS,
+            "a cover move must outlast the adapter's end-state confirmation"
+        );
+        assert!(body.deadline_ms > DEFAULT_REQUEST_DEADLINE_MS);
+    }
+
+    #[test]
+    fn an_adapter_error_response_never_leaves_a_door_looking_moved() {
+        let path = "/home/garage/main-door";
+        let mut s = connected_with_cover(path);
+        s.values.insert(
+            (path.to_owned(), "cover@1".to_owned()),
+            json!({ "position": 1.0, "state": "open" }),
+        );
+
+        let _ = update(
+            &mut s,
+            Msg::ArmCoverConfirm {
+                path: path.to_owned(),
+                position: 0.0,
+            },
+        );
+        let _ = update(
+            &mut s,
+            Msg::ConfirmCover {
+                path: path.to_owned(),
+                position: 0.0,
+            },
+        );
+        let _ = update(
+            &mut s,
+            Msg::EventReceived(Box::new(adapter_error_event(
+                "ev-confirm-timeout",
+                path,
+                "confirmation_timeout",
+                "command was accepted but the requested end state was never observed",
+            ))),
+        );
+
+        assert!(
+            s.last_error
+                .as_deref()
+                .is_some_and(|message| message.contains("confirmation_timeout")),
+            "an unconfirmed move must be reported, got {:?}",
+            s.last_error
+        );
+        assert!(
+            !s.pending_sets
+                .keys()
+                .any(|(pending_path, _)| pending_path == path),
+            "the compare-and-set hold must end so the real state wins"
+        );
+        assert_eq!(
+            s.latest_value(path, "cover@1"),
+            Some(&json!({ "position": 1.0, "state": "open" })),
+            "an unconfirmed close must never leave the door shown as closed"
         );
     }
 

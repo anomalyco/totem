@@ -69,5 +69,7 @@ pub mod types;
 // a small slice of `std`/`core` through, and a bare sibling name would fail that check.
 pub use self::error::AlgebraError;
 pub use self::http::{HttpMethod, HttpSpec};
-pub use self::traits::{PollAdapter, PureReducer, StreamAdapter};
+// Kept on one physical line: `tests/pure_boundary_rules.rs` reads imports line by line and
+// rejects a multi-line `use`, so the list is spelled out rather than wrapped.
+pub use self::traits::{CommandVerification, PollAdapter, PureReducer, StreamAdapter, VerificationAttempt, VerificationStep};
 pub use self::types::{SchemaTag, ThingDelta, ThingKey};

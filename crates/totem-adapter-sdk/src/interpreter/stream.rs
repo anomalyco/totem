@@ -144,6 +144,7 @@ where
             schemas: &bindings.schemas,
             command_schema: bindings.command_schema.as_ref(),
             auth: None,
+            additional_auth: &[],
             clock_glob: None,
             input_route: None,
             egress: EgressRule::None,

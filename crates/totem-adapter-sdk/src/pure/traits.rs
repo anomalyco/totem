@@ -22,6 +22,77 @@ use super::error::AlgebraError;
 use super::http::HttpSpec;
 use super::types::{ThingDelta, ThingKey};
 
+/// A pure description of how a host confirms that a command reached its end state.
+///
+/// Accepting a command is not the same as performing it: an HTTP 2xx from a remote service
+/// usually means "the request was understood", not "the physical state changed". An adapter
+/// whose commands move something physical therefore describes a follow-up observation as a
+/// value, and the host performs it with its own egress, credentials and clock — the adapter
+/// still never opens a connection or reads a clock itself.
+///
+/// Everything here is data: one request to repeat, how long to wait between attempts and how
+/// long to keep trying, all in milliseconds so the value stays a plain integer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandVerification {
+    /// The request the host repeats until the verification decides otherwise.
+    pub spec: HttpSpec,
+    /// Milliseconds the host waits before each attempt.
+    pub interval_ms: u64,
+    /// Milliseconds after which the host stops and reports that the end state was never seen.
+    pub timeout_ms: u64,
+    /// Adapter-defined opaque text the host hands back to
+    /// [`decode_verification`](PollAdapter::decode_verification).
+    ///
+    /// It is never sent anywhere: it exists so a pure adapter can remember what it asked the
+    /// host to confirm (the requested end state, for example) without keeping any state of its
+    /// own and without the host having to understand it.
+    pub context: String,
+}
+
+/// What one verification attempt decided.
+///
+/// The three outcomes are deliberately exhaustive and mutually exclusive, because a host must
+/// be able to answer a command honestly: either the requested end state was observed, or the
+/// attempt is still in flight, or something must stop the operation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VerificationStep {
+    /// The end state has not been observed yet, so the host keeps trying. The deltas are
+    /// applied as progress facts.
+    Pending {
+        /// Progress facts to apply before the next attempt.
+        deltas: Vec<ThingDelta>,
+    },
+    /// The requested end state was observed.
+    Confirmed {
+        /// Facts describing the observed end state.
+        deltas: Vec<ThingDelta>,
+        /// Payload answering the original command, if the adapter has one.
+        payload: Option<serde_json::Value>,
+    },
+    /// A condition that must stop the operation was observed.
+    Failed {
+        /// Facts describing the condition that stopped the operation.
+        deltas: Vec<ThingDelta>,
+        /// Short, stable, machine-readable reason code.
+        code: String,
+        /// Human-readable explanation; never carries credential material.
+        message: String,
+    },
+}
+
+/// Host-measured facts about one verification attempt.
+///
+/// The host owns the clock, so it hands the adapter the two numbers a pure function needs to
+/// decide whether an observation is still plausible or has become a fault: how many attempts
+/// have been made and how long the wait has been.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VerificationAttempt {
+    /// Zero-based index of this attempt.
+    pub index: u32,
+    /// Milliseconds elapsed since the command was accepted.
+    pub elapsed_ms: u64,
+}
+
 /// An adapter the host pulls on a schedule.
 ///
 /// The host performs [`poll_spec`](PollAdapter::poll_spec) with its own egress rules, hands the
@@ -102,6 +173,49 @@ pub trait PollAdapter: Send + Sync + 'static {
         };
 
         Ok((state.clone(), Vec::new(), Some(value)))
+    }
+
+    /// Describes how the host confirms that `cmd` reached its end state.
+    ///
+    /// Returning `None` (the default) keeps the historical behaviour: whatever
+    /// [`decode_command_response`](PollAdapter::decode_command_response) reports is the answer
+    /// to the command. Returning a [`CommandVerification`] asks the host to observe the remote
+    /// state after the command was accepted and to keep observing it until
+    /// [`decode_verification`](PollAdapter::decode_verification) says the end state was
+    /// reached, or a condition must stop the operation, or the timeout expires. A host that
+    /// cannot confirm must report failure rather than success.
+    fn command_verification(
+        &self,
+        _state: &Self::State,
+        _key: &ThingKey,
+        _cmd: &Self::Command,
+    ) -> Option<CommandVerification> {
+        None
+    }
+
+    /// Folds one verification response into the decision the host acts on.
+    ///
+    /// The host calls this once per attempt, with the plan it is performing, the attempt's
+    /// position in the wait and the response to [`CommandVerification::spec`]. The adapter
+    /// decides — as a pure function of those values — whether to keep waiting, to confirm, or
+    /// to stop.
+    ///
+    /// # Errors
+    ///
+    /// [`AlgebraError`] when the response cannot be interpreted; the host reports that as a
+    /// failed verification rather than as a success.
+    fn decode_verification(
+        &self,
+        _state: &Self::State,
+        _key: &ThingKey,
+        _plan: &CommandVerification,
+        _attempt: VerificationAttempt,
+        _status: u16,
+        _body: &[u8],
+    ) -> Result<VerificationStep, AlgebraError> {
+        Err(AlgebraError::UnsupportedCommand {
+            message: "adapter declares no command verification".to_string(),
+        })
     }
 }
 

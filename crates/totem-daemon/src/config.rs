@@ -832,6 +832,33 @@ max_discovered_candidates = 128
             if aladdin.enabled {
                 require_non_empty(&aladdin.api_base_url, "aladdin.api_base_url")?;
                 require_non_empty(&aladdin.clock_glob, "aladdin.clock_glob")?;
+                require_path_prefix(&aladdin.owned_prefix, "aladdin.owned_prefix")?;
+                require_owned_prefix_outside_reserved(
+                    &aladdin.owned_prefix,
+                    "aladdin.owned_prefix",
+                )?;
+                if aladdin.confirm_timeout_secs == 0 {
+                    return Err(ConfigError::Validation(
+                        "aladdin.confirm_timeout_secs must be greater than zero".to_string(),
+                    ));
+                }
+                if aladdin.confirm_poll_interval_ms == 0 {
+                    return Err(ConfigError::Validation(
+                        "aladdin.confirm_poll_interval_ms must be greater than zero".to_string(),
+                    ));
+                }
+                if aladdin.confirm_poll_interval_ms
+                    > aladdin.confirm_timeout_secs.saturating_mul(1_000)
+                {
+                    return Err(ConfigError::Validation(
+                        "aladdin.confirm_poll_interval_ms must not exceed aladdin.confirm_timeout_secs"
+                            .to_string(),
+                    ));
+                }
+                for (door_id, path) in &aladdin.friendly_paths {
+                    require_non_empty(door_id, "aladdin.friendly_paths door id")?;
+                    require_non_empty(path, "aladdin.friendly_paths path")?;
+                }
             }
             if (aladdin.enabled || !aladdin.secret_handle.trim().is_empty())
                 && !aladdin.secret_handle.starts_with(SECRET_REFERENCE_PREFIX)
@@ -839,6 +866,14 @@ max_discovered_candidates = 128
                 return Err(ConfigError::Validation(
                     "aladdin.secret_handle must be a secret:// Vault reference".to_string(),
                 ));
+            }
+            if let Some(handle) = aladdin.api_key_secret_handle.as_ref() {
+                if !handle.trim().is_empty() && !handle.starts_with(SECRET_REFERENCE_PREFIX) {
+                    return Err(ConfigError::Validation(
+                        "aladdin.api_key_secret_handle must be a secret:// Vault reference"
+                            .to_string(),
+                    ));
+                }
             }
         }
 
@@ -3517,18 +3552,40 @@ impl Default for WeatherSection {
 pub struct AladdinSection {
     /// Whether the Adapter is started.
     pub enabled: bool,
-    /// API dialect: `"legacy_rest"` (default) or `"genie_oauth2"`.
+    /// API dialect: `"legacy_rest"` (default), `"genie_oauth2"` or `"genie_mobile"`.
+    ///
+    /// The two Genie dialects confirm a command's end state before answering it; the placeholder
+    /// `legacy_rest` surface answers from the command reply.
     pub api_mode: String,
     /// API base URL of the bridge or Genie cloud endpoint.
     pub api_base_url: String,
     /// Vault reference holding the account secret handle.
     pub secret_handle: String,
+    /// Optional vault reference holding the vendor API key, injected as `x-api-key`.
+    ///
+    /// Both Genie surfaces authenticate a request twice: a static partner key plus a bearer
+    /// token. The key is a separate sealed secret, so it is named separately here.
+    pub api_key_secret_handle: Option<String>,
     /// Hosts the bridge may resolve to.
     pub allowed_hosts: Vec<String>,
     /// Clock Event glob that refreshes door state.
     pub clock_glob: String,
     /// Door identifiers opened at startup.
     pub initial_doors: Vec<String>,
+    /// Prefix this Adapter owns on the Totem tree.
+    pub owned_prefix: String,
+    /// How long an open or close may wait for the device to report the requested end state.
+    ///
+    /// A wait that expires is answered with an explicit `confirmation_timeout` error; it is never
+    /// reported as a success.
+    pub confirm_timeout_secs: u64,
+    /// How long the host waits between two status reads while confirming a command.
+    pub confirm_poll_interval_ms: u64,
+    /// Door id to bus path, for deployments that want human-readable paths.
+    ///
+    /// A path may be written absolute (it must sit under `owned_prefix`) or relative to it. Every
+    /// door that is not listed keeps the default `<owned_prefix>/doors/<door id>` path.
+    pub friendly_paths: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for AladdinSection {
@@ -3538,9 +3595,14 @@ impl Default for AladdinSection {
             api_mode: "legacy_rest".to_string(),
             api_base_url: String::new(),
             secret_handle: "secret://vault/aladdin".to_string(),
+            api_key_secret_handle: None,
             allowed_hosts: Vec::new(),
             clock_glob: "/adapters/clock/**".to_string(),
             initial_doors: Vec::new(),
+            owned_prefix: "/aladdin".to_string(),
+            confirm_timeout_secs: 45,
+            confirm_poll_interval_ms: 2_000,
+            friendly_paths: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -5541,6 +5603,72 @@ schema = "notification@1"
             .expect_err("aladdin secret handle must be a reference");
         assert!(
             matches!(err, ConfigError::Validation(message) if message.contains("secret_handle"))
+        );
+    }
+
+    #[test]
+    fn rejects_aladdin_api_key_handle_without_vault_reference() {
+        let raw = minimal_toml(
+            "[aladdin]\nenabled = true\napi_base_url = \"https://127.0.0.1:8443\"\napi_key_secret_handle = \"raw-partner-key\"\n",
+        );
+        let err = DaemonConfig::from_toml_str_with_env(&raw, |_| None)
+            .expect_err("aladdin API-key handle must be a reference");
+        assert!(
+            matches!(err, ConfigError::Validation(message) if message.contains("api_key_secret_handle"))
+        );
+    }
+
+    #[test]
+    fn rejects_aladdin_confirmation_timing_that_can_never_confirm() {
+        for body in [
+            "confirm_timeout_secs = 0\n",
+            "confirm_poll_interval_ms = 0\n",
+            "confirm_timeout_secs = 2\nconfirm_poll_interval_ms = 5000\n",
+        ] {
+            let raw = minimal_toml(&format!(
+                "[aladdin]\nenabled = true\napi_base_url = \"https://127.0.0.1:8443\"\n{body}"
+            ));
+            let err = DaemonConfig::from_toml_str_with_env(&raw, |_| None)
+                .expect_err("an unusable confirmation timing must be refused");
+            assert!(
+                matches!(&err, ConfigError::Validation(message) if message.contains("confirm_")),
+                "unexpected error for {body:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_aladdin_genie_mobile_with_both_handles_and_friendly_paths() {
+        let raw = minimal_toml(
+            "[aladdin]\nenabled = true\napi_mode = \"genie_mobile\"\napi_base_url = \"https://127.0.0.1:8443\"\nsecret_handle = \"secret://adapters/aladdin/token\"\napi_key_secret_handle = \"secret://adapters/aladdin/api-key\"\nowned_prefix = \"/home/aladdin/garage\"\ninitial_doors = [\"dev-1-1\"]\nconfirm_timeout_secs = 30\nconfirm_poll_interval_ms = 1000\n\n[aladdin.friendly_paths]\n\"dev-1-1\" = \"/home/aladdin/garage/garage_door\"\n",
+        );
+        let config = DaemonConfig::from_toml_str_with_env(&raw, |_| None)
+            .expect("a complete Genie mobile section is valid");
+        let aladdin = config.aladdin.expect("aladdin section is present");
+        assert_eq!(aladdin.api_mode, "genie_mobile");
+        assert_eq!(
+            aladdin.api_key_secret_handle.as_deref(),
+            Some("secret://adapters/aladdin/api-key")
+        );
+        assert_eq!(aladdin.owned_prefix, "/home/aladdin/garage");
+        assert_eq!(aladdin.confirm_timeout_secs, 30);
+        assert_eq!(aladdin.confirm_poll_interval_ms, 1_000);
+        assert_eq!(
+            aladdin.friendly_paths.get("dev-1-1").map(String::as_str),
+            Some("/home/aladdin/garage/garage_door")
+        );
+    }
+
+    #[test]
+    fn rejects_aladdin_owned_prefix_inside_a_reserved_tree() {
+        let raw = minimal_toml(
+            "[aladdin]\nenabled = true\napi_base_url = \"https://127.0.0.1:8443\"\nowned_prefix = \"/adapters/aladdin\"\n",
+        );
+        let err = DaemonConfig::from_toml_str_with_env(&raw, |_| None)
+            .expect_err("a reserved owned prefix must be refused");
+        assert!(
+            matches!(&err, ConfigError::Validation(message) if message.contains("owned_prefix")),
+            "unexpected error: {err:?}"
         );
     }
 

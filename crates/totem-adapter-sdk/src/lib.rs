@@ -65,8 +65,8 @@ pub use interpreter::{
     RuntimeError, StreamBindings, StreamInterpreter, ADAPTER_ACK_SCHEMA, ADAPTER_ERROR_SCHEMA,
 };
 pub use pure::{
-    AlgebraError, HttpMethod, HttpSpec, PollAdapter, PureReducer, SchemaTag, StreamAdapter,
-    ThingDelta, ThingKey,
+    AlgebraError, CommandVerification, HttpMethod, HttpSpec, PollAdapter, PureReducer, SchemaTag,
+    StreamAdapter, ThingDelta, ThingKey, VerificationAttempt, VerificationStep,
 };
 pub use schemas::{
     AdapterErrorPayload, BrightnessState, ClockTick, ColorTempState, CoverState, HumidityReading,

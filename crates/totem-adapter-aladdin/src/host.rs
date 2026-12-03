@@ -53,7 +53,10 @@ use totem_adapter_sdk::{
 };
 use totem_adapter_vault::{is_valid_secret_name, EgressBroker, VaultStore};
 
-use crate::codec::{validate_door_id, AladdinApiMode, AladdinCodec, COVER_SCHEMA_TAG};
+use crate::codec::{
+    validate_door_id, AladdinApiMode, AladdinCodec, COVER_SCHEMA_TAG,
+    DEFAULT_CONFIRM_POLL_INTERVAL_MS, DEFAULT_CONFIRM_TIMEOUT_MS,
+};
 
 /// Default cloud API host pattern, used by host configuration for an allowlist entry.
 ///
@@ -103,17 +106,20 @@ pub fn build_aladdin_interpreter(
 /// The `cover@1` (`SafetyClass::Critical`) schema is always advertised and `cover@1` is always
 /// the accepted command shape. Pre-supplied bindings that downgrade `cover@1` below
 /// `SafetyClass::Critical` or override `command_schema` to a non-cover schema are rejected.
-/// `mode` selects which of this crate's two placeholder surfaces the codec speaks; nothing else
-/// about the mount changes. Because [`HostBindings`] cannot carry the mode, this is the mount a
-/// caller must use when the bindings came from [`AladdinConfig::into_host_bindings`] or
-/// [`AladdinConfig::into_parts`].
+/// `mode` selects which cloud surface the codec speaks; nothing else about the mount changes.
+/// Because [`HostBindings`] cannot carry the mode, this is the mount a caller must use when the
+/// bindings came from [`AladdinConfig::into_host_bindings`] or [`AladdinConfig::into_parts`].
 ///
-/// In [`AladdinApiMode::GenieOAuth2`] the credential named by the bindings' auth injection is an
-/// OAuth2 credential brokered by `totem-adapter-vault`: the host refreshes its access token and
-/// injects `Authorization: Bearer <token>` itself, so no token is ever handed to the adapter. The
-/// outbound request still has to pass the manifest's egress rule, and the broker still refuses a
-/// host the credential is not bound to. The wire shape of this mode is still to be confirmed
-/// against the vendor documentation; see the crate README's "Sources" and "Inferred" sections.
+/// The codec is mounted with the default confirmation timing; a caller that configured
+/// [`AladdinConfig::with_confirm_timeout`] or [`AladdinConfig::with_friendly_paths`] must use
+/// [`build_aladdin_interpreter_with_codec`] (or [`build_aladdin_adapter_with_broker`], which
+/// reads everything from the configuration).
+///
+/// In [`AladdinApiMode::GenieOAuth2`] and [`AladdinApiMode::GenieMobile`] the credential named by
+/// the bindings' auth injection is brokered by `totem-adapter-vault`: the host refreshes an
+/// OAuth2 access token and injects it, so no token is ever handed to the adapter. The outbound
+/// request still has to pass the manifest's egress rule, and the broker still refuses a host the
+/// credential is not bound to.
 ///
 /// # Errors
 ///
@@ -121,6 +127,24 @@ pub fn build_aladdin_interpreter(
 /// command schema, or fail manifest validation.
 pub fn build_aladdin_interpreter_with_mode(
     mode: AladdinApiMode,
+    bindings: HostBindings,
+    broker: Arc<EgressBroker>,
+) -> Result<PollInterpreter<AladdinCodec>, RuntimeError> {
+    build_aladdin_interpreter_with_codec(AladdinCodec::with_mode(mode), bindings, broker)
+}
+
+/// Runs a fully configured codec with host-owned bindings and egress.
+///
+/// This is the mount that carries everything a configuration can express: the API mode, the
+/// confirmation timing and any friendly path mapping. The bindings are completed exactly as in
+/// [`build_aladdin_interpreter_with_mode`].
+///
+/// # Errors
+///
+/// [`RuntimeError`] when the bindings downgrade `cover@1` safety, declare an incompatible
+/// command schema, or fail manifest validation.
+pub fn build_aladdin_interpreter_with_codec(
+    codec: AladdinCodec,
     mut bindings: HostBindings,
     broker: Arc<EgressBroker>,
 ) -> Result<PollInterpreter<AladdinCodec>, RuntimeError> {
@@ -151,7 +175,7 @@ pub fn build_aladdin_interpreter_with_mode(
         }
     }
 
-    PollInterpreter::new(AladdinCodec::with_mode(mode), bindings, broker)
+    PollInterpreter::new(codec, bindings, broker)
 }
 
 /// The usual Aladdin deployment, expressed as host bindings.
@@ -173,6 +197,12 @@ pub struct AladdinConfig {
     /// `totem-adapter-vault` rather than a static token: the host refreshes the access token and
     /// injects it, and the adapter only ever names the handle.
     pub secret_handle: String,
+    /// Optional second opaque vault handle the host expands into the vendor's API-key header.
+    ///
+    /// Both Genie surfaces authenticate a request twice: a static partner key in `x-api-key` and
+    /// a bearer token in `Authorization`. The key is a separate sealed secret, so it is a separate
+    /// handle here; when it is absent only the bearer credential is injected.
+    pub api_key_secret_handle: Option<String>,
     /// Network egress the adapter is allowed to use.
     pub egress_rule: EgressRule,
     /// Glob the host's clock publishes ticks on.
@@ -181,9 +211,18 @@ pub struct AladdinConfig {
     pub initial_doors: Vec<String>,
     /// Per-request timeout handed to the egress broker.
     pub request_timeout: Duration,
-    /// Which of this crate's two placeholder cloud surfaces the codec speaks. Defaults to
-    /// [`AladdinApiMode::LegacyRest`].
+    /// Which cloud surface the codec speaks. Defaults to [`AladdinApiMode::LegacyRest`].
     pub api_mode: AladdinApiMode,
+    /// How long a command may wait for its end state to be observed.
+    ///
+    /// Only the Genie modes confirm commands; see [`AladdinApiMode::verifies_commands`]. When the
+    /// wait expires the command is answered with an explicit `confirmation_timeout` error and
+    /// never with a success.
+    pub confirm_timeout: Duration,
+    /// How long the host waits between two status reads while confirming a command.
+    pub confirm_poll_interval: Duration,
+    /// Door id to relative thing key, for deployments that want human-readable paths.
+    pub friendly_paths: Vec<(String, String)>,
 }
 
 impl AladdinConfig {
@@ -234,11 +273,15 @@ impl AladdinConfig {
             owned_prefix: DEFAULT_OWNED_PREFIX.to_string(),
             api_base_url,
             secret_handle,
+            api_key_secret_handle: None,
             egress_rule,
             clock_glob: DEFAULT_CLOCK_GLOB.to_string(),
             initial_doors: Vec::new(),
             request_timeout: Duration::from_secs(10),
             api_mode: AladdinApiMode::LegacyRest,
+            confirm_timeout: Duration::from_millis(DEFAULT_CONFIRM_TIMEOUT_MS),
+            confirm_poll_interval: Duration::from_millis(DEFAULT_CONFIRM_POLL_INTERVAL_MS),
+            friendly_paths: Vec::new(),
         })
     }
 
@@ -286,16 +329,115 @@ impl AladdinConfig {
         self
     }
 
-    /// Selects which of this crate's two placeholder cloud surfaces the codec speaks.
+    /// Selects which cloud surface the codec speaks.
     ///
-    /// [`AladdinApiMode::LegacyRest`] is the default. [`AladdinApiMode::GenieOAuth2`] switches
-    /// the codec to this crate's placeholder OAuth2-bearer-token surface (`/v2/doors`, not a
-    /// verified vendor path) and expects [`secret_handle`](Self::secret_handle) to name an OAuth2
-    /// credential brokered by `totem-adapter-vault`.
+    /// [`AladdinApiMode::LegacyRest`] is the default and keeps this crate's placeholder `/v1`
+    /// surface with no command confirmation. [`AladdinApiMode::GenieOAuth2`] speaks the Genie
+    /// Partner API and [`AladdinApiMode::GenieMobile`] the Aladdin Connect mobile API Gateway;
+    /// both confirm a command's end state before answering it and expect
+    /// [`secret_handle`](Self::secret_handle) to name a credential brokered by
+    /// `totem-adapter-vault`.
     #[must_use]
     pub fn with_api_mode(mut self, mode: AladdinApiMode) -> Self {
         self.api_mode = mode;
         self
+    }
+
+    /// Names the vault handle the host expands into the vendor's API-key header.
+    ///
+    /// # Errors
+    ///
+    /// [`RuntimeError::InvalidBinding`] when the handle is not a well-formed opaque vault
+    /// reference. Raw credentials are rejected here, before anything is mounted.
+    pub fn with_api_key_secret_handle(
+        mut self,
+        handle: impl Into<String>,
+    ) -> Result<Self, RuntimeError> {
+        let handle = handle.into();
+        validate_secret_handle(&handle)?;
+        self.api_key_secret_handle = Some(handle);
+        Ok(self)
+    }
+
+    /// Sets how long a command may wait for its end state to be observed.
+    ///
+    /// A wait that expires is answered with an explicit `confirmation_timeout` error; it is never
+    /// reported as a success.
+    #[must_use]
+    pub fn with_confirm_timeout(mut self, timeout: Duration) -> Self {
+        self.confirm_timeout = timeout;
+        self
+    }
+
+    /// Sets how long the host waits between two status reads while confirming a command.
+    ///
+    /// The startup grace period a door gets to begin moving is three of these intervals.
+    #[must_use]
+    pub fn with_confirm_poll_interval(mut self, interval: Duration) -> Self {
+        self.confirm_poll_interval = interval;
+        self
+    }
+
+    /// Mounts doors under human-readable relative keys instead of `doors/<door id>`.
+    ///
+    /// Each pair is `(door id, relative thing key)`; a key may also be written as an absolute
+    /// path under this adapter's owned prefix, which is stripped. Every door that is not listed
+    /// keeps the default key.
+    ///
+    /// # Errors
+    ///
+    /// [`RuntimeError::Algebra`] wrapping [`AlgebraError::InvalidKey`] for a door id that is not
+    /// one safe path segment or a key that is not a valid thing key, and
+    /// [`RuntimeError::InvalidBinding`] when a key falls outside the owned prefix or is claimed
+    /// twice.
+    pub fn with_friendly_paths<I, S, T>(mut self, paths: I) -> Result<Self, RuntimeError>
+    where
+        I: IntoIterator<Item = (S, T)>,
+        S: Into<String>,
+        T: Into<String>,
+    {
+        let prefix = self.owned_prefix.trim_end_matches('/').to_string();
+        let mut validated: Vec<(String, String)> = Vec::new();
+        for (door_id, raw_key) in paths {
+            let door_id = door_id.into();
+            let raw_key = raw_key.into();
+            validate_door_id(&door_id).map_err(RuntimeError::Algebra)?;
+
+            let relative = raw_key
+                .strip_prefix(&prefix)
+                .map(|rest| rest.trim_start_matches('/').to_string());
+            let key = match relative {
+                Some(rest) if !rest.is_empty() => rest,
+                Some(_) => {
+                    return Err(RuntimeError::InvalidBinding {
+                        message: format!(
+                            "friendly path '{raw_key}' names the owned prefix itself, not a thing below it"
+                        ),
+                    })
+                }
+                None if raw_key.starts_with('/') => {
+                    return Err(RuntimeError::InvalidBinding {
+                        message: format!(
+                            "friendly path '{raw_key}' is outside the owned prefix '{prefix}'"
+                        ),
+                    })
+                }
+                None => raw_key,
+            };
+
+            let validated_key = ThingKey::new(key.as_str()).map_err(RuntimeError::Algebra)?;
+            if validated
+                .iter()
+                .any(|(seen_door, seen_key)| seen_key == &key || seen_door == &door_id)
+            {
+                return Err(RuntimeError::InvalidBinding {
+                    message: format!("friendly path '{key}' or door '{door_id}' is claimed twice"),
+                });
+            }
+            validated.push((door_id, validated_key.as_str().to_string()));
+        }
+        self.friendly_paths = validated;
+        Ok(self)
     }
 
     /// Turns the configuration into validated host bindings.
@@ -304,21 +446,21 @@ impl AladdinConfig {
     /// every declared door, authenticates through the named vault handle, and polls on clock
     /// ticks.
     ///
-    /// **The returned bindings do NOT carry the API mode.** [`HostBindings`] has nowhere to keep
-    /// it, so the mode selected with [`with_api_mode`](Self::with_api_mode) is dropped here. A
-    /// caller using this method must pass the mode explicitly to
+    /// **The returned bindings do NOT carry the API mode, the confirmation timing or the
+    /// friendly path mapping.** [`HostBindings`] has nowhere to keep them, so they are dropped
+    /// here. A caller using this method must pass the mode explicitly to
     /// [`build_aladdin_interpreter_with_mode`]; [`build_aladdin_interpreter`] would otherwise mount
     /// [`AladdinApiMode::LegacyRest`] and silently run the `/v1` placeholder surface with an
-    /// OAuth2 credential. Use [`into_parts`](Self::into_parts) for the mode-aware split, or
-    /// [`build_aladdin_adapter_with_broker`] / [`build_aladdin_adapter`], which read the mode from
-    /// the configuration.
+    /// OAuth2 credential. Use [`into_codec_parts`](Self::into_codec_parts) for the lossless
+    /// split, or [`build_aladdin_adapter_with_broker`] / [`build_aladdin_adapter`], which read
+    /// everything from the configuration.
     ///
     /// # Errors
     ///
     /// [`RuntimeError`] when the name, the owned prefix or the base URL is rejected by the
     /// host, or when a door key cannot be built.
     pub fn into_host_bindings(self) -> Result<HostBindings, RuntimeError> {
-        let (bindings, _api_mode) = self.into_parts()?;
+        let (bindings, _codec) = self.into_codec_parts()?;
         Ok(bindings)
     }
 
@@ -327,13 +469,38 @@ impl AladdinConfig {
     /// This is the mode-aware way to split a configuration: unlike
     /// [`into_host_bindings`](Self::into_host_bindings), which drops the mode, it returns both
     /// halves so the caller can pass the mode straight to
-    /// [`build_aladdin_interpreter_with_mode`].
+    /// [`build_aladdin_interpreter_with_mode`]. The confirmation timing and the friendly path
+    /// mapping are still dropped, because a bare mode cannot carry them; use
+    /// [`into_codec_parts`](Self::into_codec_parts) to keep them.
     ///
     /// # Errors
     ///
     /// [`RuntimeError`] when the name, the owned prefix or the base URL is rejected by the
     /// host, or when a door key cannot be built.
     pub fn into_parts(self) -> Result<(HostBindings, AladdinApiMode), RuntimeError> {
+        let mode = self.api_mode;
+        let (bindings, _codec) = self.into_codec_parts()?;
+        Ok((bindings, mode))
+    }
+
+    /// Builds the bindings and the fully configured codec.
+    ///
+    /// This is the lossless split: the returned codec carries the API mode, the confirmation
+    /// timing and the friendly path mapping, and the returned bindings mount every declared door
+    /// at the key that codec will emit. Pass both to
+    /// [`build_aladdin_interpreter_with_codec`].
+    ///
+    /// # Errors
+    ///
+    /// [`RuntimeError`] when the name, the owned prefix or the base URL is rejected by the
+    /// host, when a credential handle is malformed, or when a door key cannot be built.
+    pub fn into_codec_parts(self) -> Result<(HostBindings, AladdinCodec), RuntimeError> {
+        let codec = AladdinCodec::with_mode(self.api_mode)
+            .with_confirm_timeout_ms(duration_to_ms(self.confirm_timeout))
+            .with_confirm_poll_interval_ms(duration_to_ms(self.confirm_poll_interval))
+            .with_friendly_paths(self.friendly_paths.iter().cloned())
+            .map_err(RuntimeError::Algebra)?;
+
         let mut bindings = HostBindings::new(
             self.name,
             self.owned_prefix,
@@ -351,21 +518,37 @@ impl AladdinConfig {
         .with_schema(schemas::cover_schema())
         .with_command_schema(schemas::cover());
 
+        if let Some(api_key_handle) = self.api_key_secret_handle {
+            bindings = bindings.with_additional_auth(AuthInjection::HeaderSecret {
+                header_name: API_KEY_HEADER.to_string(),
+                secret_handle: api_key_handle,
+                prefix: None,
+            });
+        }
+
         for door_id in &self.initial_doors {
             bindings = bindings.with_initial_thing(
-                ThingKey::new(format!("doors/{door_id}")).map_err(RuntimeError::Algebra)?,
+                codec.thing_key_for_door(door_id).map_err(RuntimeError::Algebra)?,
                 vec![SchemaTag::new(COVER_SCHEMA_TAG)?],
             );
         }
 
-        Ok((bindings, self.api_mode))
+        Ok((bindings, codec))
     }
+}
+
+/// The vendor header the host writes the API-key credential into.
+pub const API_KEY_HEADER: &str = "x-api-key";
+
+/// Milliseconds for a duration, saturating rather than overflowing.
+fn duration_to_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Mounts the codec against a broker the caller owns, in the configuration's API mode.
 ///
-/// The mode is read from the configuration through [`AladdinConfig::into_parts`], so the mount
-/// always speaks the surface [`AladdinConfig::with_api_mode`] selected.
+/// Everything the configuration expresses is honoured: the mode, the confirmation timing, the
+/// friendly path mapping and both credential handles.
 ///
 /// # Errors
 ///
@@ -374,8 +557,8 @@ pub fn build_aladdin_adapter_with_broker(
     config: AladdinConfig,
     broker: Arc<EgressBroker>,
 ) -> Result<PollInterpreter<AladdinCodec>, RuntimeError> {
-    let (bindings, mode) = config.into_parts()?;
-    build_aladdin_interpreter_with_mode(mode, bindings, broker)
+    let (bindings, codec) = config.into_codec_parts()?;
+    build_aladdin_interpreter_with_codec(codec, bindings, broker)
 }
 
 /// Mounts the codec against an empty, fail-closed in-memory vault.

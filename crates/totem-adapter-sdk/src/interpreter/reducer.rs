@@ -63,6 +63,7 @@ where
             schemas: &bindings.schemas,
             command_schema: None,
             auth: None,
+            additional_auth: &[],
             clock_glob: None,
             input_route: Some((&bindings.input_target, &bindings.input_schema)),
             egress: EgressRule::None,

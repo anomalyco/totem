@@ -10,13 +10,15 @@
 //! chooses *which* input to process next; each input is folded to completion before the next.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::json;
 use tokio::sync::watch;
 
-use crate::pure::{AlgebraError, HttpSpec, PollAdapter};
+use crate::pure::{
+    AlgebraError, CommandVerification, HttpSpec, PollAdapter, VerificationAttempt, VerificationStep,
+};
 use totem_adapter_vault::{EgressBroker, EgressRequest, EgressResponse, VaultError};
 use totem_core::{
     monotonic_utc_now, Adapter, AdapterContext, AdapterManifest, CoreError, Event, EventKind,
@@ -36,6 +38,18 @@ const COMMAND_QUEUE: usize = 64;
 const CLOCK_QUEUE: usize = 16;
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ERROR_MESSAGE_CHARS: usize = 512;
+
+/// How a host-side verification of a command's end state ended.
+enum Confirmation {
+    /// The adapter observed the requested end state.
+    Confirmed(Option<serde_json::Value>),
+    /// The adapter observed a condition that must stop the operation.
+    Failed { code: String, message: String },
+    /// The end state was never observed within the declared timeout.
+    TimedOut,
+    /// The adapter is shutting down, so no answer can be given.
+    Aborted,
+}
 
 /// Runs a [`PollAdapter`] as a standard [`totem_core::Adapter`].
 pub struct PollInterpreter<A: PollAdapter> {
@@ -59,7 +73,7 @@ impl<A: PollAdapter> PollInterpreter<A> {
         egress: Arc<EgressBroker>,
     ) -> Result<Self, RuntimeError> {
         let base = BaseUrl::parse(&bindings.base_url)?;
-        super::egress::validate_auth_injection(&bindings.auth)?;
+        super::egress::validate_bindings_auth(&bindings)?;
 
         let clock_glob = match &bindings.schedule {
             PollSchedule::ClockBus { clock_glob } => Some(clock_glob.as_str()),
@@ -72,6 +86,7 @@ impl<A: PollAdapter> PollInterpreter<A> {
             schemas: &bindings.schemas,
             command_schema: bindings.command_schema.as_ref(),
             auth: Some(&bindings.auth),
+            additional_auth: &bindings.additional_auth,
             clock_glob,
             input_route: None,
             egress: bindings.egress_rule.clone(),
@@ -419,6 +434,11 @@ impl<A: PollAdapter> PollInterpreter<A> {
             }
         };
 
+        // The verification plan is a pure function of the command, so it is computed before the
+        // command is consumed by `encode_command`. A plan is only performed once the command
+        // itself was accepted and answered.
+        let verification = self.adapter.command_verification(state, &key, &command);
+
         let spec = match self.adapter.encode_command(state, &key, command) {
             Ok(spec) => spec,
             Err(err) => {
@@ -505,6 +525,36 @@ impl<A: PollAdapter> PollInterpreter<A> {
         // H4: Echo `request.schema` when returning a typed payload, or use the non-retained
         // `adapter.ack@1` when no payload was supplied so retained state is never poisoned.
         // C1: Always stamp `self.bindings.origin` so external taint is never laundered.
+        //
+        // A command that declares a verification plan is answered only by the verification:
+        // an accepted command is not a performed one, so the reply to the request is whatever
+        // the observed end state says — or an explicit failure when it was never observed.
+        let payload = match verification {
+            None => payload,
+            Some(plan) => {
+                match self
+                    .confirm_end_state(ctx, state, &key, &plan, request, diff, shutdown, remaining)
+                    .await
+                {
+                    Confirmation::Confirmed(payload) => payload,
+                    Confirmation::Failed { code, message } => {
+                        self.respond_error(ctx, request, &code, &message);
+                        return;
+                    }
+                    Confirmation::TimedOut => {
+                        self.respond_error(
+                            ctx,
+                            request,
+                            "confirmation_timeout",
+                            "command was accepted but the requested end state was never observed",
+                        );
+                        return;
+                    }
+                    Confirmation::Aborted => return,
+                }
+            }
+        };
+
         let (schema, payload) = match payload {
             Some(val) => (request.schema.clone(), val),
             None => (adapter_ack_name(), json!({ "ok": true })),
@@ -522,6 +572,141 @@ impl<A: PollAdapter> PollInterpreter<A> {
                 error = %err,
                 "failed emitting command response; continuing"
             );
+        }
+    }
+
+    /// Observes the remote state after a command until the adapter confirms the end state,
+    /// reports a condition that must stop the operation, or the wait expires.
+    ///
+    /// The host owns everything the adapter cannot: the delay between attempts, the overall
+    /// deadline, the egress rules and the credential. The adapter owns the decision, which is
+    /// why a timeout is reported as a failure and never as a success.
+    #[allow(clippy::too_many_arguments)]
+    async fn confirm_end_state(
+        &self,
+        ctx: &AdapterContext,
+        state: &A::State,
+        key: &crate::pure::ThingKey,
+        plan: &CommandVerification,
+        request: &Event,
+        diff: &mut DiffEngine,
+        shutdown: &mut watch::Receiver<bool>,
+        budget: Duration,
+    ) -> Confirmation {
+        let interval = Duration::from_millis(plan.interval_ms.max(1));
+        let timeout = Duration::from_millis(plan.timeout_ms).min(budget);
+        let started = Instant::now();
+        let mut index: u32 = 0;
+
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(interval) => {}
+                _ = shutdown.changed() => return Confirmation::Aborted,
+            }
+
+            let elapsed = started.elapsed();
+            if elapsed >= timeout {
+                return Confirmation::TimedOut;
+            }
+
+            let mut attempt_egress = match self.build_egress_request(&plan.spec) {
+                Ok(req) => req,
+                Err(err) => {
+                    tracing::warn!(
+                        adapter = %self.bindings.name,
+                        error = %err,
+                        "verification HttpSpec rejected by host"
+                    );
+                    return Confirmation::Failed {
+                        code: "http_spec_violation".to_string(),
+                        message: "verification request rejected by host policy".to_string(),
+                    };
+                }
+            };
+            let remaining_ms = u64::try_from(timeout.saturating_sub(elapsed).as_millis())
+                .unwrap_or(u64::MAX)
+                .max(1);
+            attempt_egress.timeout_ms = Some(
+                attempt_egress
+                    .timeout_ms
+                    .map(|ms| ms.min(remaining_ms))
+                    .unwrap_or(remaining_ms)
+                    .max(1),
+            );
+
+            let response = tokio::select! {
+                res = self.egress.execute(&self.manifest, attempt_egress) => match res {
+                    Ok(response) => response,
+                    Err(err) => {
+                        let (code, message) = public_vault_error(&err);
+                        return Confirmation::Failed {
+                            code: code.to_string(),
+                            message: message.to_string(),
+                        };
+                    }
+                },
+                _ = shutdown.changed() => return Confirmation::Aborted,
+            };
+
+            let attempt = VerificationAttempt {
+                index,
+                elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            };
+            let step = match self.adapter.decode_verification(
+                state,
+                key,
+                plan,
+                attempt,
+                response.status,
+                &response.body,
+            ) {
+                Ok(step) => step,
+                Err(err) => {
+                    return Confirmation::Failed {
+                        code: algebra_code(&err).to_string(),
+                        message: err.to_string(),
+                    };
+                }
+            };
+
+            let (deltas, outcome) = match step {
+                VerificationStep::Pending { deltas } => (deltas, None),
+                VerificationStep::Confirmed { deltas, payload } => {
+                    (deltas, Some(Confirmation::Confirmed(payload)))
+                }
+                VerificationStep::Failed {
+                    deltas,
+                    code,
+                    message,
+                } => (
+                    deltas,
+                    Some(Confirmation::Failed {
+                        code: safe_message(&code),
+                        message: safe_message(&message),
+                    }),
+                ),
+            };
+
+            let report = diff.apply(
+                ctx,
+                &deltas,
+                &self.principal,
+                self.bindings.origin,
+                Some(request),
+                None,
+            );
+            for err in &report.errors {
+                tracing::warn!(
+                    adapter = %self.bindings.name,
+                    error = %err,
+                    "verification delta apply failed; continuing"
+                );
+            }
+
+            if let Some(outcome) = outcome {
+                return outcome;
+            }
+            index = index.saturating_add(1);
         }
     }
 
@@ -947,6 +1132,351 @@ mod tests {
                 message: "no".to_string()
             }),
             "unsupported_command"
+        );
+    }
+}
+
+#[cfg(test)]
+mod verification_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use axum::extract::State;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use serde::Deserialize;
+    use serde_json::{json, Value};
+    use tokio::net::TcpListener;
+    use totem_adapter_vault::{EgressBroker, VaultStore};
+    use totem_core::{EgressRule, EventKind, Schema, SchemaName};
+
+    use crate::interpreter::{AuthInjection, HostBindings, PollInterpreter, PollSchedule};
+    use crate::pure::{
+        AlgebraError, CommandVerification, HttpSpec, PollAdapter, SchemaTag, ThingDelta, ThingKey,
+        VerificationAttempt, VerificationStep,
+    };
+    use crate::testing::TestHarness;
+
+    /// A command payload for the toy barrier.
+    #[derive(Debug, Deserialize)]
+    struct Command {
+        action: String,
+    }
+
+    /// A barrier whose command is only ever answered by the observation the host brings back.
+    struct VerifyingPoller;
+
+    impl PollAdapter for VerifyingPoller {
+        type State = ();
+        type Command = Command;
+
+        fn poll_spec(&self) -> HttpSpec {
+            HttpSpec::get("/doors")
+        }
+
+        fn decode_poll(
+            &self,
+            _state: &Self::State,
+            _status: u16,
+            _body: &[u8],
+        ) -> Result<(Self::State, Vec<ThingDelta>), AlgebraError> {
+            Ok(((), Vec::new()))
+        }
+
+        fn encode_command(
+            &self,
+            _state: &Self::State,
+            key: &ThingKey,
+            cmd: Self::Command,
+        ) -> Result<HttpSpec, AlgebraError> {
+            let id = key
+                .as_str()
+                .strip_prefix("doors/")
+                .ok_or_else(|| AlgebraError::UnknownThing { key: key.clone() })?;
+            HttpSpec::post_json(format!("/doors/{id}/command"), &json!({ "action": cmd.action }))
+        }
+
+        fn command_verification(
+            &self,
+            _state: &Self::State,
+            _key: &ThingKey,
+            cmd: &Self::Command,
+        ) -> Option<CommandVerification> {
+            Some(CommandVerification {
+                spec: HttpSpec::get("/doors"),
+                interval_ms: 20,
+                timeout_ms: 2_000,
+                context: cmd.action.clone(),
+            })
+        }
+
+        fn decode_verification(
+            &self,
+            _state: &Self::State,
+            key: &ThingKey,
+            plan: &CommandVerification,
+            _attempt: VerificationAttempt,
+            _status: u16,
+            body: &[u8],
+        ) -> Result<VerificationStep, AlgebraError> {
+            let value: Value = serde_json::from_slice(body).map_err(|err| AlgebraError::Decode {
+                message: err.to_string(),
+            })?;
+            let door = value["doors"]
+                .as_array()
+                .and_then(|doors| doors.first())
+                .cloned()
+                .ok_or_else(|| AlgebraError::Decode {
+                    message: "no door in response".to_string(),
+                })?;
+            let state = door["state"].as_str().unwrap_or_default().to_string();
+            let delta = ThingDelta::Upsert {
+                key: key.clone(),
+                schemas: vec![SchemaTag::new("door.state@1").expect("tag")],
+                state: json!({ "state": state }),
+            };
+
+            if door["fault"].as_bool() == Some(true) {
+                return Ok(VerificationStep::Failed {
+                    deltas: vec![delta],
+                    code: "obstruction".to_string(),
+                    message: "the toy barrier reported a fault".to_string(),
+                });
+            }
+            if state == plan.context {
+                return Ok(VerificationStep::Confirmed {
+                    deltas: vec![delta],
+                    payload: Some(json!({ "state": state, "confirmed": true })),
+                });
+            }
+            Ok(VerificationStep::Pending { deltas: vec![delta] })
+        }
+    }
+
+    #[derive(Default)]
+    struct ServerState {
+        commands: AtomicUsize,
+        reads: AtomicUsize,
+        /// Observations the status endpoint returns, in order; the last one repeats.
+        script: std::sync::Mutex<Vec<Value>>,
+    }
+
+    async fn start_server(script: Vec<Value>) -> (String, Arc<ServerState>) {
+        let state = Arc::new(ServerState {
+            script: std::sync::Mutex::new(script),
+            ..ServerState::default()
+        });
+        let app = Router::new()
+            .route(
+                "/doors",
+                get(|State(state): State<Arc<ServerState>>| async move {
+                    let index = state.reads.fetch_add(1, Ordering::SeqCst);
+                    let script = state
+                        .script
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let door = script
+                        .get(index.min(script.len().saturating_sub(1)))
+                        .cloned()
+                        .unwrap_or_else(|| json!({ "id": "bay-1", "state": "open" }));
+                    Json(json!({ "doors": [door] }))
+                }),
+            )
+            .route(
+                "/doors/{id}/command",
+                post(|State(state): State<Arc<ServerState>>| async move {
+                    state.commands.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({ "accepted": true }))
+                }),
+            )
+            .with_state(Arc::clone(&state));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (base, state)
+    }
+
+    fn bindings(base: String) -> HostBindings {
+        HostBindings::new(
+            "verify-test",
+            "/test",
+            base,
+            EgressRule::LocalOnly {
+                cidrs: vec!["127.0.0.0/8".to_string()],
+            },
+        )
+        .expect("bindings")
+        .with_schema(Schema::new(
+            SchemaName::parse("door.state@1").expect("schema"),
+            json!({ "type": "object" }),
+        ))
+        .with_schema(Schema::new(
+            SchemaName::parse("door.command@1").expect("schema"),
+            json!({ "type": "object" }),
+        ))
+        .with_command_schema(SchemaName::parse("door.command@1").expect("schema"))
+        .with_initial_thing(
+            ThingKey::new("doors/bay-1").expect("key"),
+            vec![SchemaTag::new("door.state@1").expect("tag")],
+        )
+        .with_schedule(PollSchedule::ManualOnly)
+        .with_poll_on_start(false)
+    }
+
+    async fn mount(base: String) -> (TestHarness, Arc<PollInterpreter<VerifyingPoller>>) {
+        let harness = TestHarness::new();
+        let broker = Arc::new(EgressBroker::new(Arc::new(VaultStore::in_memory())));
+        let interpreter = Arc::new(
+            PollInterpreter::new(VerifyingPoller, bindings(base), broker).expect("interpreter"),
+        );
+        harness
+            .mount_adapter(Arc::clone(&interpreter) as Arc<dyn totem_core::Adapter>)
+            .await
+            .expect("mount");
+        interpreter.wait_ready().await.expect("ready");
+        (harness, interpreter)
+    }
+
+    #[tokio::test]
+    async fn a_command_is_answered_only_by_the_observed_end_state() {
+        let (base, server) = start_server(vec![
+            json!({ "id": "bay-1", "state": "closing" }),
+            json!({ "id": "bay-1", "state": "closing" }),
+            json!({ "id": "bay-1", "state": "closed" }),
+        ])
+        .await;
+        let (harness, _interpreter) = mount(base).await;
+
+        let response = harness
+            .request_as(
+                &totem_core::PrincipalId::root(),
+                "/test/doors/bay-1",
+                SchemaName::parse("door.command@1").expect("schema"),
+                json!({ "action": "closed" }),
+                10_000,
+            )
+            .await
+            .expect("response");
+
+        assert!(matches!(response.kind, EventKind::Response { .. }));
+        assert_eq!(response.payload["state"], "closed");
+        assert_eq!(response.payload["confirmed"], true);
+        assert_eq!(server.commands.load(Ordering::SeqCst), 1);
+        assert!(
+            server.reads.load(Ordering::SeqCst) >= 3,
+            "every observation must have been read"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fault_stops_the_verification_and_answers_with_an_error() {
+        let (base, server) = start_server(vec![
+            json!({ "id": "bay-1", "state": "closing" }),
+            json!({ "id": "bay-1", "state": "closing", "fault": true }),
+        ])
+        .await;
+        let (harness, _interpreter) = mount(base).await;
+
+        let response = harness
+            .request_as(
+                &totem_core::PrincipalId::root(),
+                "/test/doors/bay-1",
+                SchemaName::parse("door.command@1").expect("schema"),
+                json!({ "action": "closed" }),
+                10_000,
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(response.schema, crate::interpreter::adapter_error_name());
+        assert_eq!(response.payload["ok"], false);
+        assert_eq!(response.payload["code"], "obstruction");
+        assert_eq!(server.commands.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_end_state_that_is_never_observed_times_out_instead_of_succeeding() {
+        let (base, server) = start_server(vec![json!({ "id": "bay-1", "state": "closing" })]).await;
+        let (harness, _interpreter) = mount(base).await;
+
+        let response = harness
+            .request_as(
+                &totem_core::PrincipalId::root(),
+                "/test/doors/bay-1",
+                SchemaName::parse("door.command@1").expect("schema"),
+                json!({ "action": "closed" }),
+                10_000,
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(response.schema, crate::interpreter::adapter_error_name());
+        assert_eq!(response.payload["code"], "confirmation_timeout");
+        assert!(
+            !response.payload.to_string().contains("\"confirmed\":true"),
+            "a timeout must never claim a confirmation: {}",
+            response.payload
+        );
+        assert!(server.reads.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn a_bus_deadline_shorter_than_the_plan_also_fails_closed() {
+        let (base, _server) = start_server(vec![json!({ "id": "bay-1", "state": "closing" })]).await;
+        let (harness, _interpreter) = mount(base).await;
+
+        // The plan allows two seconds; a 100 ms bus deadline leaves no room to observe anything,
+        // so the command must fail rather than be reported as performed.
+        let started = std::time::Instant::now();
+        let response = harness
+            .request_as(
+                &totem_core::PrincipalId::root(),
+                "/test/doors/bay-1",
+                SchemaName::parse("door.command@1").expect("schema"),
+                json!({ "action": "closed" }),
+                100,
+            )
+            .await
+            .expect("response");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the wait must be bounded by the request budget"
+        );
+        assert!(
+            response.schema == crate::interpreter::adapter_error_name()
+                || response.schema.as_str() == "request.rejected@1",
+            "a command whose budget cannot cover the confirmation must fail, got {}",
+            response.schema
+        );
+        assert!(
+            !response.payload.to_string().contains("\"confirmed\":true"),
+            "a truncated wait must never claim a confirmation: {}",
+            response.payload
+        );
+    }
+
+    #[test]
+    fn two_credentials_cannot_write_the_same_header() {
+        let base = "http://127.0.0.1:1".to_string();
+        let duplicate = bindings(base.clone()).with_auth(AuthInjection::HeaderSecret {
+            header_name: "x-api-key".to_string(),
+            secret_handle: "secret://one".to_string(),
+            prefix: None,
+        });
+        let mut duplicate = duplicate;
+        duplicate = duplicate.with_additional_auth(AuthInjection::HeaderSecret {
+            header_name: "X-Api-Key".to_string(),
+            secret_handle: "secret://two".to_string(),
+            prefix: None,
+        });
+        let broker = Arc::new(EgressBroker::new(Arc::new(VaultStore::in_memory())));
+        assert!(
+            PollInterpreter::new(VerifyingPoller, duplicate, broker).is_err(),
+            "a second credential must never silently replace the first"
         );
     }
 }

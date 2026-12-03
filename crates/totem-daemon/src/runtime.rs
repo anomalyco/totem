@@ -21,7 +21,9 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use totem_adapter_aladdin::{build_aladdin_adapter, AladdinApiMode, AladdinConfig};
+use totem_adapter_aladdin::{
+    build_aladdin_adapter_with_broker, AladdinApiMode, AladdinConfig,
+};
 use totem_adapter_backup::{
     build_backup_app, BackupConfig, BackupError as AdapterBackupError,
     BackupResult as AdapterBackupResult, PassphraseSource,
@@ -599,7 +601,12 @@ impl DaemonRuntime {
         }
 
         if let Some(aladdin) = config.aladdin.as_ref().filter(|section| section.enabled) {
-            start_aladdin_adapter(&supervisor, grants.as_ref(), aladdin)?;
+            start_aladdin_adapter(
+                &supervisor,
+                grants.as_ref(),
+                aladdin,
+                vault_store.as_ref(),
+            )?;
             enabled_adapters.push("aladdin");
         }
 
@@ -1596,10 +1603,17 @@ fn start_mqtt_adapter(
     Ok(())
 }
 
+/// Starts the Aladdin garage-door Adapter against the daemon's real egress broker.
+///
+/// The broker is the one every network Adapter dials through: with `[vault]` enabled it resolves
+/// the opaque `secret://` handles this section names out of the encrypted store, and without it
+/// it falls back to an empty in-memory store so a request fails closed with `auth_unavailable`
+/// instead of dialling unauthenticated.
 fn start_aladdin_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     aladdin: &crate::config::AladdinSection,
+    vault_store: Option<&Arc<VaultStore>>,
 ) -> Result<(), DaemonError> {
     let egress = if aladdin.allowed_hosts.is_empty() {
         EgressRule::LocalOnly {
@@ -1613,27 +1627,55 @@ fn start_aladdin_adapter(
     let mode = match aladdin.api_mode.trim().to_ascii_lowercase().as_str() {
         "" | "legacy_rest" => AladdinApiMode::LegacyRest,
         "genie_oauth2" => AladdinApiMode::GenieOAuth2,
+        "genie_mobile" => AladdinApiMode::GenieMobile,
         other => {
             return Err(adapter_failed(
                 "aladdin",
                 format!(
-                    "unsupported aladdin.api_mode '{other}' (expected legacy_rest or genie_oauth2)"
+                    "unsupported aladdin.api_mode '{other}' (expected legacy_rest, genie_oauth2 or genie_mobile)"
                 ),
             ));
         }
     };
-    let config = AladdinConfig::new(
+
+    let mut config = AladdinConfig::new(
         aladdin.api_base_url.clone(),
         aladdin.secret_handle.clone(),
         egress,
     )
     .map_err(|err| adapter_failed("aladdin", err))?
     .with_api_mode(mode)
-    .with_clock_glob(aladdin.clock_glob.clone());
+    .with_clock_glob(aladdin.clock_glob.clone())
+    .with_owned_prefix(aladdin.owned_prefix.clone())
+    .with_confirm_timeout(Duration::from_secs(aladdin.confirm_timeout_secs.max(1)))
+    .with_confirm_poll_interval(Duration::from_millis(
+        aladdin.confirm_poll_interval_ms.max(1),
+    ));
+
+    if let Some(handle) = aladdin.api_key_secret_handle.as_ref() {
+        config = config
+            .with_api_key_secret_handle(handle.clone())
+            .map_err(|err| adapter_failed("aladdin", err))?;
+    }
+
+    if !aladdin.friendly_paths.is_empty() {
+        config = config
+            .with_friendly_paths(
+                aladdin
+                    .friendly_paths
+                    .iter()
+                    .map(|(door_id, path)| (door_id.clone(), path.clone())),
+            )
+            .map_err(|err| adapter_failed("aladdin", err))?;
+    }
+
     let config = config
         .with_initial_doors(aladdin.initial_doors.clone())
         .map_err(|err| adapter_failed("aladdin", err))?;
-    let app = build_aladdin_adapter(config).map_err(|err| adapter_failed("aladdin", err))?;
+
+    let broker = egress_broker(vault_store);
+    let app = build_aladdin_adapter_with_broker(config, broker)
+        .map_err(|err| adapter_failed("aladdin", err))?;
     start_guarded_root_adapter(supervisor, grants, Arc::new(app) as Arc<dyn Adapter>)?;
     Ok(())
 }

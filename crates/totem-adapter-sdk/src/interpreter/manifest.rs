@@ -88,6 +88,8 @@ pub(crate) struct ManifestSpec<'a> {
     pub(crate) schemas: &'a [Schema],
     pub(crate) command_schema: Option<&'a SchemaName>,
     pub(crate) auth: Option<&'a AuthInjection>,
+    /// Extra credential injections whose handles the manifest must also declare.
+    pub(crate) additional_auth: &'a [AuthInjection],
     pub(crate) clock_glob: Option<&'a str>,
     /// Extra route a reducer observes (target plus schema pattern).
     pub(crate) input_route: Option<(&'a GrantTarget, &'a SchemaPattern)>,
@@ -201,12 +203,16 @@ pub(crate) fn build_manifest(spec: ManifestSpec<'_>) -> Result<AdapterManifest, 
     }
 
     let mut sandbox = vec![SandboxCapability::Egress(spec.egress)];
-    if let Some(auth) = spec.auth {
+    let mut declared_handles: Vec<String> = Vec::new();
+    for auth in spec.auth.into_iter().chain(spec.additional_auth.iter()) {
         if let Some(handle) = auth_handle(auth) {
             validate_secret_handle(handle)?;
-            sandbox.push(SandboxCapability::Secret(SecretMode::OpaqueHandle {
-                handle: handle.to_string(),
-            }));
+            if !declared_handles.iter().any(|seen| seen == handle) {
+                declared_handles.push(handle.to_string());
+                sandbox.push(SandboxCapability::Secret(SecretMode::OpaqueHandle {
+                    handle: handle.to_string(),
+                }));
+            }
         }
     }
 
@@ -297,6 +303,7 @@ mod tests {
             schemas,
             command_schema: command,
             auth: None,
+            additional_auth: &[],
             clock_glob: Some("/adapters/clock/**"),
             input_route: None,
             egress: EgressRule::None,

@@ -90,6 +90,13 @@ pub struct HostBindings {
     pub egress_rule: EgressRule,
     /// Credential the host injects on the adapter's behalf.
     pub auth: AuthInjection,
+    /// Extra host-owned credential headers, attached after [`Self::auth`].
+    ///
+    /// Some APIs authenticate a request with two independent credentials — a static partner key
+    /// in one header and a short-lived bearer token in another. Each entry here is injected the
+    /// same way [`Self::auth`] is: the adapter names nothing, the host expands the opaque handle
+    /// out of band, and two entries may never write the same header.
+    pub additional_auth: Vec<AuthInjection>,
     /// When to poll.
     pub schedule: PollSchedule,
     /// Schemas the adapter emits.
@@ -133,6 +140,7 @@ impl HostBindings {
             base_url,
             egress_rule,
             auth: AuthInjection::None,
+            additional_auth: Vec::new(),
             schedule: PollSchedule::default(),
             schemas: Vec::new(),
             command_schema: None,
@@ -153,6 +161,16 @@ impl HostBindings {
     /// Sets the host-owned auth injection.
     pub fn with_auth(mut self, auth: AuthInjection) -> Self {
         self.auth = auth;
+        self
+    }
+
+    /// Adds one more host-owned credential header, injected after [`Self::auth`].
+    ///
+    /// An API that needs two independent credentials (for example a static partner key plus a
+    /// short-lived bearer token) declares both here. The adapter never sees either value: each
+    /// entry names an opaque handle the egress broker expands.
+    pub fn with_additional_auth(mut self, auth: AuthInjection) -> Self {
+        self.additional_auth.push(auth);
         self
     }
 

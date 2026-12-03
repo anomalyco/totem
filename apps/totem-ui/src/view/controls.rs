@@ -175,6 +175,57 @@ pub fn dimmer_pill(k: &Kit, dark: bool, path: &str, name: &str, level: f32, widt
     )
 }
 
+/// Tone of a live `cover@1` status badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverBadgeTone {
+    /// The door is moving right now.
+    Motion,
+    /// The device reported a fault.
+    Warning,
+    /// The device reported something in the door's path.
+    Critical,
+}
+
+/// Small live status badge for a `cover@1` Thing (`Opening`, `Closing`, `Obstructed`, `Fault`).
+///
+/// A position alone cannot say whether a door is moving, stuck or blocked, so the state the
+/// adapter observed is surfaced next to the control instead of being inferred from the slider.
+pub fn cover_status_badge(
+    k: &Kit,
+    dark: bool,
+    path: &str,
+    label: &str,
+    tone: CoverBadgeTone,
+) -> El {
+    let (bg, border, fg) = match tone {
+        CoverBadgeTone::Motion => (k.c.layer_02, k.c.border_base, k.c.text_muted),
+        CoverBadgeTone::Warning => (k.c.layer_02, k.c.warning.border, k.c.text_base),
+        CoverBadgeTone::Critical => (k.c.danger.bg.alpha(0.14), k.c.danger.border, k.c.text_base),
+    };
+    let _ = dark;
+
+    el()
+        .key(format!("cover-badge-{path}"))
+        .role("status")
+        .label(label.to_owned())
+        .h(20.0)
+        .px(8.0)
+        .radius(10.0)
+        .fill(bg)
+        .border(1.0, border)
+        .child(
+            row()
+                .w_full()
+                .h_full()
+                .center_y()
+                .child(
+                    text(label)
+                        .font(TextStyle::new(11.0, 600.0).lh(14.0))
+                        .color(fg),
+                ),
+        )
+}
+
 /// Clean full-pill position fill-bar slider for garage doors and covers (`0%–100%`).
 ///
 /// Shares the exact geometry and visual rhythm of [`dimmer_pill`].

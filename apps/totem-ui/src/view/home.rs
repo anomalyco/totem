@@ -14,8 +14,8 @@ use crate::state::{
     HomeLayout, Msg, PendingApproval, Section, State, dispatch, human_thing_name,
 };
 use crate::view::controls::{
-    cover_position_pill, dimmer_pill, pill_action_button, pill_action_button_compact,
-    thermostat_pill,
+    CoverBadgeTone, cover_position_pill, cover_status_badge, dimmer_pill, pill_action_button,
+    pill_action_button_compact, thermostat_pill,
 };
 use crate::view::{
     GUTTER, error_banner, signal_danger, signal_warn, ty_device_title, ty_mono_strong,
@@ -368,6 +368,14 @@ fn device_row(
         (None, None) => None,
     };
     let control = project_consumer_control(s, k, dark, thing, &name, control_slot_w);
+    // A live cover status the subtitle cannot express on its own — the door is moving, blocked
+    // or faulted — is surfaced as a badge beside the title, so it is never hidden behind a
+    // position percentage.
+    let cover_badge = if accepts_schema(thing, "cover") {
+        CoverLive::read(s, path).badge()
+    } else {
+        None
+    };
     // An armed lock change renders as a full-width strip beneath the row rather than inside the
     // fixed control slot: the slot is narrower than the two actions, and clipping a safety
     // confirmation is never acceptable.
@@ -404,11 +412,19 @@ fn device_row(
                         .min_w(0.0)
                         .gap(2.0)
                         .child(
-                            text(&name)
-                                .font(ty_device_title())
-                                .color(k.c.text_base)
-                                .truncate()
-                                .shrink(),
+                            row()
+                                .center_y()
+                                .gap(8.0)
+                                .child(
+                                    text(&name)
+                                        .font(ty_device_title())
+                                        .color(k.c.text_base)
+                                        .truncate()
+                                        .shrink(),
+                                )
+                                .children(cover_badge.map(|(label, tone)| {
+                                    cover_status_badge(k, dark, path, &label, tone)
+                                })),
                         )
                         .children(subtitle.map(|sub| {
                             text(sub)
@@ -505,6 +521,11 @@ pub(super) fn human_state_subtitle(s: &State, thing: &ThingRecord) -> Option<Str
             .map(f64::from)
             .or_else(|| s.cover_drag.get(path).map(|p| f64::from(*p)))
             .or(base_pos);
+        if accepts_schema(thing, "cover") {
+            // The adapter's own state words win over the position: a door that is closing is not
+            // "Open · 50%", and an obstruction or a fault is never a position at all.
+            return CoverLive::read(s, path).subtitle(pos);
+        }
         return match (state, pos) {
             (_, Some(p)) if (p * 100.0).round() as u32 == 0 => Some("Closed · 0%".to_owned()),
             (_, Some(p)) => Some(format!("Open · {:.0}%", (p.clamp(0.0, 1.0) * 100.0).round())),
@@ -946,6 +967,73 @@ fn cover_confirm_strip(k: &Kit, dark: bool, path: &str, name: &str, position: f3
         )
 }
 
+/// What a `cover@1` Thing is doing right now, as the adapter observed it.
+///
+/// A position alone cannot distinguish "half open and resting" from "half open because
+/// something is in the way", so the safety fields the adapter reports are read here rather
+/// than inferred from the slider.
+struct CoverLive {
+    state: Option<String>,
+    obstruction: bool,
+    fault: Option<String>,
+}
+
+impl CoverLive {
+    fn read(s: &State, path: &str) -> Self {
+        let val = s.latest_value(path, "cover@1");
+        Self {
+            state: val
+                .and_then(|v| v.get("state"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            obstruction: val
+                .and_then(|v| v.get("obstruction"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            fault: val
+                .and_then(|v| v.get("fault"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        }
+    }
+
+    /// The badge this door should show, if any: obstruction and fault win over motion.
+    fn badge(&self) -> Option<(String, CoverBadgeTone)> {
+        if self.obstruction {
+            return Some(("Obstructed".to_owned(), CoverBadgeTone::Critical));
+        }
+        if let Some(fault) = self.fault.as_deref() {
+            return Some((format!("Fault · {fault}"), CoverBadgeTone::Warning));
+        }
+        match self.state.as_deref() {
+            Some("opening") => Some(("Opening".to_owned(), CoverBadgeTone::Motion)),
+            Some("closing") => Some(("Closing".to_owned(), CoverBadgeTone::Motion)),
+            _ => None,
+        }
+    }
+
+    /// The calm subtitle line: what the door is doing, then where it is.
+    fn subtitle(&self, position: Option<f64>) -> Option<String> {
+        if self.obstruction {
+            return Some("Obstructed".to_owned());
+        }
+        if let Some(fault) = self.fault.as_deref() {
+            return Some(format!("Fault · {fault}"));
+        }
+        let pct = position.map(|p| (p.clamp(0.0, 1.0) * 100.0).round());
+        match (self.state.as_deref(), pct) {
+            (Some("opening"), Some(p)) => Some(format!("Opening · {p:.0}%")),
+            (Some("opening"), None) => Some("Opening".to_owned()),
+            (Some("closing"), Some(p)) => Some(format!("Closing · {p:.0}%")),
+            (Some("closing"), None) => Some("Closing".to_owned()),
+            (_, Some(0.0)) => Some("Closed · 0%".to_owned()),
+            (_, Some(p)) => Some(format!("Open · {p:.0}%")),
+            (Some(st), None) => Some(title_case_word(st)),
+            (None, None) => Some("Unknown".to_owned()),
+        }
+    }
+}
+
 /// Resolves `(state, position)` for a `cover@1` Thing, falling back gracefully to `state@1`
 /// if `cover@1` has not yet been emitted (e.g. before Critical Thing onboarding).
 fn cover_state_and_position<'a>(s: &'a State, path: &str) -> (Option<&'a str>, Option<f64>) {
@@ -977,4 +1065,89 @@ fn cover_state_and_position<'a>(s: &'a State, path: &str) -> (Option<&'a str>, O
         return (state, pos);
     }
     (None, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn live(state: Option<&str>, obstruction: bool, fault: Option<&str>) -> CoverLive {
+        CoverLive {
+            state: state.map(str::to_owned),
+            obstruction,
+            fault: fault.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn obstruction_and_fault_win_over_motion_in_the_badge() {
+        // An obstruction is the most important thing a door can report: it outranks both a
+        // fault string and a moving state.
+        assert_eq!(
+            live(Some("closing"), true, Some("device reported fault code 3")).badge(),
+            Some(("Obstructed".to_owned(), CoverBadgeTone::Critical))
+        );
+        assert_eq!(
+            live(Some("closing"), false, Some("closed_timeout")).badge(),
+            Some(("Fault · closed_timeout".to_owned(), CoverBadgeTone::Warning))
+        );
+        assert_eq!(
+            live(Some("opening"), false, None).badge(),
+            Some(("Opening".to_owned(), CoverBadgeTone::Motion))
+        );
+        assert_eq!(
+            live(Some("closing"), false, None).badge(),
+            Some(("Closing".to_owned(), CoverBadgeTone::Motion))
+        );
+        // A resting door needs no badge: the subtitle already says where it is.
+        assert_eq!(live(Some("open"), false, None).badge(), None);
+        assert_eq!(live(Some("closed"), false, None).badge(), None);
+        assert_eq!(live(None, false, None).badge(), None);
+    }
+
+    #[test]
+    fn a_moving_door_never_reads_as_a_resting_percentage() {
+        // A door caught mid-travel reports the midpoint; the subtitle must say it is moving.
+        assert_eq!(
+            live(Some("closing"), false, None).subtitle(Some(0.5)),
+            Some("Closing · 50%".to_owned())
+        );
+        assert_eq!(
+            live(Some("opening"), false, None).subtitle(Some(0.5)),
+            Some("Opening · 50%".to_owned())
+        );
+        assert_eq!(
+            live(Some("closing"), false, None).subtitle(None),
+            Some("Closing".to_owned())
+        );
+    }
+
+    #[test]
+    fn obstruction_and_fault_replace_the_position_entirely() {
+        assert_eq!(
+            live(Some("closing"), true, None).subtitle(Some(0.5)),
+            Some("Obstructed".to_owned())
+        );
+        assert_eq!(
+            live(Some("closed"), false, Some("device reported fault code 2")).subtitle(Some(0.0)),
+            Some("Fault · device reported fault code 2".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_resting_door_keeps_its_position_subtitle() {
+        assert_eq!(
+            live(Some("closed"), false, None).subtitle(Some(0.0)),
+            Some("Closed · 0%".to_owned())
+        );
+        assert_eq!(
+            live(Some("open"), false, None).subtitle(Some(1.0)),
+            Some("Open · 100%".to_owned())
+        );
+        assert_eq!(
+            live(Some("unknown"), false, None).subtitle(None),
+            Some("Unknown".to_owned())
+        );
+        assert_eq!(live(None, false, None).subtitle(None), Some("Unknown".to_owned()));
+    }
 }

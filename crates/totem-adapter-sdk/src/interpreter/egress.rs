@@ -168,9 +168,9 @@ pub(crate) fn build_egress_request(
     // 2. Origin-locked URL.
     let url = base.build_url(spec)?;
 
-    // 3. Adapter headers first, then the host-owned auth header.
+    // 3. Adapter headers first, then the host-owned auth headers.
     let mut headers = spec.headers.clone();
-    if let Some((name, value)) = auth_header(&bindings.auth, &headers)? {
+    for (name, value) in auth_headers(&bindings.auth, &bindings.additional_auth, &headers)? {
         headers.push((name, value));
     }
 
@@ -208,6 +208,31 @@ pub(crate) fn validate_auth_injection(auth: &AuthInjection) -> Result<(), Runtim
             Ok(())
         }
     }
+}
+
+/// Validates every credential injection a set of bindings declares, and refuses two injections
+/// that would write the same header.
+pub(crate) fn validate_bindings_auth(bindings: &HostBindings) -> Result<(), RuntimeError> {
+    validate_auth_injection(&bindings.auth)?;
+    for extra in &bindings.additional_auth {
+        validate_auth_injection(extra)?;
+    }
+    // Reject a duplicate header name before any request exists, reusing the same rule the
+    // request builder applies.
+    let mut seen: Vec<String> = Vec::new();
+    for injection in std::iter::once(&bindings.auth).chain(bindings.additional_auth.iter()) {
+        let Some((name, _)) = auth_header(injection, &[])? else {
+            continue;
+        };
+        let folded = name.to_ascii_lowercase().replace('_', "-");
+        if seen.contains(&folded) {
+            return Err(RuntimeError::invalid_binding(format!(
+                "two host-owned auth injections both write header '{name}'"
+            )));
+        }
+        seen.push(folded);
+    }
+    Ok(())
 }
 
 /// The single header the host attaches on the adapter's behalf.
@@ -251,6 +276,34 @@ fn auth_header(
             )))
         }
     }
+}
+
+/// Every header the host attaches on the adapter's behalf, in declaration order.
+///
+/// Two injections may never write the same header name: a second credential that silently
+/// replaced the first would make the request's authority depend on declaration order.
+fn auth_headers(
+    primary: &AuthInjection,
+    additional: &[AuthInjection],
+    adapter_headers: &[(String, String)],
+) -> Result<Vec<(String, String)>, RuntimeError> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for injection in std::iter::once(primary).chain(additional.iter()) {
+        let Some((name, value)) = auth_header(injection, adapter_headers)? else {
+            continue;
+        };
+        let folded = name.to_ascii_lowercase().replace('_', "-");
+        if out
+            .iter()
+            .any(|(existing, _)| existing.to_ascii_lowercase().replace('_', "-") == folded)
+        {
+            return Err(RuntimeError::invalid_binding(format!(
+                "two host-owned auth injections both write header '{name}'"
+            )));
+        }
+        out.push((name, value));
+    }
+    Ok(out)
 }
 
 /// Headers that describe the transport itself and therefore belong strictly to the host.

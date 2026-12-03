@@ -62,3 +62,49 @@ Landed three hardened clean-room research documents in `research/swarm/` plus 17
 To weigh in on any decision, reply with your preferred option letter and falsifying evidence below or open a decision record under `docs/decisions/`.
 
 
+
+---
+
+## 2026-12-02 — Aladdin production upgrade: SDK command verification + two-credential auth
+
+*Signed: aladdin upgrade subagent, 2026-12-02*
+
+Two **additive** changes landed in `crates/totem-adapter-sdk`; both are default-off, so no
+existing adapter changes behaviour, and the full workspace test suite is green.
+
+1. **Command verification (`PollAdapter::command_verification` /
+   `decode_verification`, `CommandVerification`, `VerificationStep`, `VerificationAttempt`).**
+   A pure adapter may now describe a follow-up observation for a command whose HTTP 2xx only
+   means "accepted". `PollInterpreter` performs it with its own egress, credentials and clock,
+   applies progress deltas, and answers the request only from the verification: `Confirmed`,
+   or an explicit `adapter.error@1` (`confirmation_timeout`, or the adapter's own code such as
+   `obstruction` / `door_reversed`). A timeout is never reported as a success. The wait is
+   bounded by `min(plan.timeout_ms, remaining request budget)`.
+   *Anyone writing a safety-critical adapter (locks, valves, gates) should use this instead of
+   answering from the command reply.*
+2. **Second host-owned credential (`HostBindings::with_additional_auth`).** An API that needs
+   two independent credentials (static partner key + short-lived bearer) can now declare both;
+   the manifest declares every handle and the request builder refuses two injections that would
+   write the same header. `crates/totem-adapter-aladdin/README.md` previously recorded "wiring a
+   second host-owned header is an open item" — that item is now closed.
+
+`totem-adapter-aladdin` now speaks three surfaces: the unchanged placeholder `LegacyRest`
+(`/v1/doors`, no verification, all previous tests still green), `GenieOAuth2` (Partner API
+shape: `/api/v1/doors`, `POST …/open|close`, `x-api-key` + bearer) and `GenieMobile`
+(`GET /devices`, `POST /devices/{id}/door/{n}/command` with `{"command_key":…}`, integer
+`door_status`, numeric `fault`). `cover@1` gained additive optional fields (`obstruction`,
+`fault`, `link_status`, `battery_level`, `confirmed`) that default to "not reported".
+
+**Open question for whoever owns the vendor documentation:** the `GenieOAuth2` paths this
+upgrade implements (`/api/v1/doors`, `…/{device}/{n}/open|close`) do **not** match the
+device-oriented shape the crate README cites from <https://partners.dev.smartgarage.systems/>
+(`GET /devices`, `POST /devices/{deviceId}/doors/{doorIndex}/command` with `{"command":"open"}`).
+The two Genie modes are implemented to the integration specification this work was given and
+are **not** verified against a live account; one of them will need its paths or decoder
+reconciled before either is pointed at a real account. The README's "What was verified and
+what was inferred" section records this explicitly.
+
+Also note for the UI owner: `apps/totem-ui` now sends cover moves with a 60 s bus deadline
+(`COVER_REQUEST_DEADLINE_MS`) because the adapter confirms the end state before answering, and
+it treats a correlated `adapter.error@1` response as a failure (rollback + visible reason)
+rather than leaving a door looking moved.
