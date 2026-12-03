@@ -1,41 +1,64 @@
 //! `totem-server`: HTTP + SSE API surface implemented strictly as a Totem `Adapter`
 //! compiling against the public `AdapterContext` API only (zero private core hooks).
 
+pub mod approvals;
+pub mod devices;
+pub mod integrations;
+pub mod ui;
+
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
 use axum::body::{Body, Bytes};
-use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Request, State};
+use axum::http::request::Parts;
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use chrono::Utc;
 use futures_util::Stream;
+use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 use totem_core::{
-    Adapter, AdapterContext, AdapterManifest, Causality, CoreError, DeliveryClass, EgressRule,
-    Event, EventKind, GrantApprovalPayload, GrantTarget, Origin, Path, PathGlob, PrincipalId,
-    PrincipalKind, PrincipalSession, RouteFilter, SandboxCapability, SchemaName, SchemaPattern,
-    StreamCapabilityToken, SubscriberClass,
+    Adapter, AdapterContext, AdapterManifest, BusAction, Causality, CoreError, DeliveryClass,
+    EgressRule, Event, EventKind, Grant, GrantApprovalPayload, GrantAskPayload, GrantEffect,
+    GrantTarget, Origin, Path, PathGlob, PrincipalId, PrincipalKind, PrincipalSession,
+    RouteFilter, SandboxCapability, SchemaName, SchemaPattern, StreamCapabilityToken,
+    SubscriberClass, Subscription,
 };
 use totem_protocol::{
     openapi_spec, ApiErrorResponse, ApprovalDecisionRequest, ApprovalDecisionResponse,
-    EmitEventRequest, EmitEventResponse, EventFrame, EventStreamQuery, GrantsResponse,
-    HealthResponse, PathsResponse, RequestResponse, SchemasResponse, StreamControl,
-    SubmitRequestBody,
+    ApprovalsResponse, DevicesResponse, EmitEventRequest, EmitEventResponse, EventFrame,
+    EventStreamQuery, GrantsResponse, HealthResponse, HubInfoResponse, IntegrationsResponse,
+    PathsResponse, RequestResponse, RoomsResponse, SchemasResponse, StreamControl,
+    SubmitRequestBody, API_VERSION, HUB_PRODUCT_NAME,
 };
 use uuid::Uuid;
+
+use crate::approvals::ApprovalIndex;
+pub use crate::ui::UiAssets;
+
+/// Largest request body accepted (JSON commands and events are small).
+pub const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+
+/// Capacity of the one-shot subscriptions used to read retained state. Retained replay is
+/// queued synchronously at subscribe time, so this only needs to exceed the number of
+/// retained `(thing, schema)` entries the caller can see.
+const RETAINED_SNAPSHOT_CAPACITY: usize = 262_144;
 
 /// Minimum length enforced for operator-supplied `TOTEM_ROOT_TOKEN` secrets (M8).
 pub const MIN_ROOT_TOKEN_LEN: usize = 32;
@@ -200,19 +223,117 @@ impl RootBearerAuth {
 struct AppState {
     ctx: Arc<AdapterContext>,
     root_auth: Option<Arc<RootBearerAuth>>,
+    ui: Arc<UiAssets>,
+    approvals: Arc<ApprovalTracker>,
 }
 
-/// Builds the Axum HTTP + SSE router strictly over a public `AdapterContext`.
+/// Remembers announced `grant.ask@1` facts so `GET /v1/approvals` can list them later.
+///
+/// The router opens one observer subscription for the announcements when it is built. Its
+/// queue is the buffer: every listing first drains it into the index under the index lock,
+/// so an ask announced before a request is always seen by that request. Up to
+/// [`APPROVAL_WATCH_CAPACITY`] announcements may wait between two listings.
+struct ApprovalTracker {
+    watch: Subscription,
+    index: Mutex<ApprovalIndex>,
+}
+
+/// Announcements buffered between two `GET /v1/approvals` calls.
+const APPROVAL_WATCH_CAPACITY: usize = approvals::MAX_TRACKED_APPROVALS;
+
+impl ApprovalTracker {
+    fn start(ctx: &AdapterContext) -> Self {
+        let watch = ctx.subscribe_observer(
+            RouteFilter::new(
+                GrantTarget::PathGlob(PathGlob::new("/system/bus").expect("static glob valid")),
+                SchemaPattern::Exact(SchemaName::grant_ask()),
+            )
+            .with_retained(false),
+            DeliveryClass::Latest {
+                capacity: APPROVAL_WATCH_CAPACITY,
+            },
+        );
+        Self {
+            watch,
+            index: Mutex::new(ApprovalIndex::new()),
+        }
+    }
+
+    /// Locks the index after moving every queued announcement into it.
+    fn index(&self) -> std::sync::MutexGuard<'_, ApprovalIndex> {
+        // A poisoned lock only means a panic mid-update of a plain index; keep serving.
+        let mut index = self
+            .index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while let Some(delivery) = self.watch.try_recv() {
+            match serde_json::from_value::<GrantAskPayload>(delivery.event.payload) {
+                Ok(ask) => index.record(ask, delivery.event.timestamp),
+                Err(err) => {
+                    tracing::debug!(error = %err, "ignoring unreadable approval announcement");
+                }
+            }
+        }
+        index
+    }
+}
+
+/// Bus grants the HTTP adapter needs for its hub-wide views: reading integration status
+/// (for the unauthenticated `GET /v1/health`) and seeing approval announcements (for
+/// `GET /v1/approvals`). A host that runs the router under its own adapter manifest should
+/// add these to that manifest's `bus_grants`; without them health reports no integrations
+/// and approvals stay empty.
+pub fn hub_view_grants() -> Vec<Grant> {
+    let me = PrincipalId::new("/adapters/http-server").expect("static principal valid");
+    vec![
+        Grant::new(
+            me.clone(),
+            BusAction::Receive,
+            GrantTarget::PathGlob(
+                PathGlob::new(integrations::INTEGRATIONS_GLOB).expect("static glob valid"),
+            ),
+            SchemaPattern::Exact(
+                SchemaName::parse(integrations::INTEGRATION_STATUS_SCHEMA)
+                    .expect("static schema valid"),
+            ),
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ),
+        Grant::new(
+            me.clone(),
+            BusAction::Receive,
+            GrantTarget::PathGlob(PathGlob::new("/system/bus").expect("static glob valid")),
+            SchemaPattern::Exact(SchemaName::grant_ask()),
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ),
+    ]
+}
+
+/// Builds the Axum HTTP + SSE router strictly over a public `AdapterContext`, with no web app.
 pub fn build_router(ctx: AdapterContext) -> Router {
-    build_router_inner(ctx, None)
+    build_router_inner(ctx, None, UiAssets::None)
 }
 
-fn build_router_inner(ctx: AdapterContext, root_auth: Option<RootBearerAuth>) -> Router {
+/// Builds the router and serves the web app from `ui` on every non-`/v1` GET.
+pub fn build_router_with_ui(ctx: AdapterContext, ui: UiAssets) -> Router {
+    build_router_inner(ctx, None, ui)
+}
+
+fn build_router_inner(
+    ctx: AdapterContext,
+    root_auth: Option<RootBearerAuth>,
+    ui: UiAssets,
+) -> Router {
+    let approvals = Arc::new(ApprovalTracker::start(&ctx));
     let state = AppState {
         ctx: Arc::new(ctx),
         root_auth: root_auth.map(Arc::new),
+        ui: Arc::new(ui),
+        approvals,
     };
     Router::new()
+        .route("/v1/hub", get(handle_hub))
         .route("/v1/health", get(handle_health))
         .route("/v1/openapi.json", get(handle_openapi))
         .route("/v1/events", get(handle_stream_events).post(handle_emit_event))
@@ -220,7 +341,14 @@ fn build_router_inner(ctx: AdapterContext, root_auth: Option<RootBearerAuth>) ->
         .route("/v1/paths", get(handle_list_paths))
         .route("/v1/schemas", get(handle_list_schemas))
         .route("/v1/grants", get(handle_list_grants))
+        .route("/v1/integrations", get(handle_list_integrations))
+        .route("/v1/devices", get(handle_list_devices))
+        .route("/v1/rooms", get(handle_list_rooms))
+        .route("/v1/approvals", get(handle_list_approvals))
         .route("/v1/approvals/{id}", post(handle_submit_approval))
+        .fallback(handle_fallback)
+        .method_not_allowed_fallback(handle_method_not_allowed)
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state)
 }
 
@@ -232,6 +360,7 @@ pub struct ServerAdapter {
     bound_addr_tx: watch::Sender<Option<SocketAddr>>,
     bound_addr_rx: watch::Receiver<Option<SocketAddr>>,
     root_auth: Option<RootBearerAuth>,
+    ui: UiAssets,
 }
 
 impl ServerAdapter {
@@ -245,6 +374,7 @@ impl ServerAdapter {
             bound_addr_tx,
             bound_addr_rx,
             root_auth: None,
+            ui: UiAssets::None,
         }
     }
 
@@ -259,6 +389,7 @@ impl ServerAdapter {
             bound_addr_tx,
             bound_addr_rx,
             root_auth: None,
+            ui: UiAssets::None,
         })
     }
 
@@ -266,6 +397,13 @@ impl ServerAdapter {
     /// that opens a normal capability-checked `PrincipalSession` backed by `cap_token` (M8).
     pub fn with_root_bearer(mut self, bearer: &str, cap_token: StreamCapabilityToken) -> Self {
         self.root_auth = Some(RootBearerAuth::new(bearer, cap_token));
+        self
+    }
+
+    /// Serves the web app from `ui` on `/` and every other non-`/v1` GET. Static files need
+    /// no access token; `/v1` stays authenticated.
+    pub fn with_ui(mut self, ui: UiAssets) -> Self {
+        self.ui = ui;
         self
     }
 
@@ -282,7 +420,7 @@ impl ServerAdapter {
             is_policy_adapter: false,
             schemas_emitted: vec![SchemaName::adapter_health()],
             schemas_accepted: Vec::new(),
-            bus_grants: Vec::new(),
+            bus_grants: hub_view_grants(),
             sandbox: vec![SandboxCapability::Egress(EgressRule::LocalOnly {
                 cidrs: vec!["127.0.0.1/32".to_string()],
             })],
@@ -316,7 +454,7 @@ impl Adapter for ServerAdapter {
             let _ = self.bound_addr_tx.send(Some(addr));
         }
 
-        let app = build_router_inner(ctx, self.root_auth.clone());
+        let app = build_router_inner(ctx, self.root_auth.clone(), self.ui.clone());
         axum::serve(listener, app)
             .with_graceful_shutdown(async move {
                 loop {
@@ -337,6 +475,7 @@ struct ApiError {
     status: StatusCode,
     code: &'static str,
     message: String,
+    retry_after_secs: Option<u64>,
 }
 
 impl ApiError {
@@ -345,57 +484,299 @@ impl ApiError {
             status,
             code,
             message: message.into(),
+            retry_after_secs: None,
         }
     }
 
+    /// A hub-side failure: the detail goes to the log, the caller gets a plain 500.
+    fn internal(detail: impl std::fmt::Display) -> Self {
+        tracing::error!(error = %detail, "request failed inside the hub");
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "The hub could not complete that request. Try again; if it keeps happening, check the hub's log.",
+        )
+    }
+
+    fn unknown_device() -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "unknown_path",
+            "That device is not known to the hub. It may have been removed or renamed.",
+        )
+    }
+
+    /// Maps a core error to a status, a stable code and a plain sentence. The core's own
+    /// wording (grant ids, epochs, token internals) is logged, never sent.
     fn from_core(err: CoreError) -> Self {
+        tracing::debug!(error = %err, "request refused");
         match err {
-            CoreError::InvalidToken(msg) => Self::new(StatusCode::UNAUTHORIZED, "unauthorized", msg),
-            CoreError::Denied(msg) | CoreError::PolicySelfElevation(msg) => {
-                Self::new(StatusCode::FORBIDDEN, "forbidden", msg)
+            CoreError::InvalidToken(detail) => {
+                let lower = detail.to_ascii_lowercase();
+                if lower.contains("expired") {
+                    Self::new(
+                        StatusCode::UNAUTHORIZED,
+                        "token_expired",
+                        "Your access token has expired. Sign in again.",
+                    )
+                } else if lower.contains("epoch") {
+                    Self::new(
+                        StatusCode::UNAUTHORIZED,
+                        "token_revoked",
+                        "Your access changed after this token was issued. Sign in again.",
+                    )
+                } else {
+                    Self::new(
+                        StatusCode::UNAUTHORIZED,
+                        "invalid_token",
+                        "That access token is not valid. Check it, or sign in again.",
+                    )
+                }
             }
-            CoreError::RateLimited { retry_after_ms } => Self::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "rate_limited",
-                format!("rate limited; retry after {retry_after_ms}ms"),
+            CoreError::Denied(_) | CoreError::PolicySelfElevation(_) => Self::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Your access token does not allow that. Ask the hub owner for access.",
             ),
-            CoreError::ResourceExhausted(msg) => {
-                Self::new(StatusCode::TOO_MANY_REQUESTS, "resource_exhausted", msg)
+            CoreError::RateLimited { retry_after_ms } => {
+                let secs = retry_after_ms.div_ceil(1000).max(1);
+                let mut error = Self::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limited",
+                    format!(
+                        "Too many requests. Try again in {secs} second{}.",
+                        if secs == 1 { "" } else { "s" }
+                    ),
+                );
+                error.retry_after_secs = Some(secs);
+                error
             }
-            CoreError::QueueFull(msg) => {
-                Self::new(StatusCode::SERVICE_UNAVAILABLE, "queue_full", msg)
-            }
-            CoreError::SchemaNotFound(msg) => {
-                Self::new(StatusCode::BAD_REQUEST, "schema_not_found", msg)
-            }
-            CoreError::PathNotFound(msg) => Self::new(StatusCode::BAD_REQUEST, "unknown_path", msg),
-            CoreError::ApprovalNotFound(id) => Self::new(
+            CoreError::ResourceExhausted(_) => Self::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "resource_exhausted",
+                "Too many requests are already waiting. Try again when they have finished.",
+            ),
+            CoreError::QueueFull(_) => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "queue_full",
+                "The hub is busy right now. Try again in a moment.",
+            ),
+            CoreError::SchemaNotFound(_) => Self::new(
+                StatusCode::BAD_REQUEST,
+                "schema_not_found",
+                "The hub does not know that kind of message. Check the schema name.",
+            ),
+            CoreError::PathNotFound(_) => Self::unknown_device(),
+            CoreError::ThingNotFound(_) => Self::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "That device is not known to the hub. It may have been removed.",
+            ),
+            CoreError::InvalidPath { .. } | CoreError::InvalidPathGlob { .. } => Self::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_path",
+                "That device path is not valid. Paths look like /home/kitchen/lamp.",
+            ),
+            CoreError::InvalidSchemaName { .. } => Self::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_schema",
+                "That schema name is not valid. Schema names look like switch@1.",
+            ),
+            CoreError::ApprovalNotFound(_) => Self::new(
                 StatusCode::NOT_FOUND,
                 "approval_not_found",
-                format!("pending approval '{id}' not found"),
+                "That approval is no longer waiting. It may have expired or already been answered.",
             ),
-            CoreError::InvalidApproval { reason, .. } => {
-                Self::new(StatusCode::BAD_REQUEST, "invalid_approval", reason)
-            }
-            CoreError::LoopDetected(msg) => {
-                Self::new(StatusCode::BAD_REQUEST, "loop_detected", msg)
-            }
-            other => Self::new(StatusCode::BAD_REQUEST, "bad_request", other.to_string()),
+            CoreError::InvalidApproval { .. } => Self::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_approval",
+                "That answer does not match the waiting request. Reload approvals and try again.",
+            ),
+            CoreError::LoopDetected(_) => Self::new(
+                StatusCode::BAD_REQUEST,
+                "loop_detected",
+                "That would set off a loop of changes, so the hub stopped it.",
+            ),
+            CoreError::NotARequest => Self::new(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "That message is not a request. Send commands to /v1/requests.",
+            ),
+            other @ (CoreError::PathAlreadyMounted(_)
+            | CoreError::SchemaConflict(_)
+            | CoreError::Manifest(_)
+            | CoreError::Adapter(_)) => Self::internal(other),
         }
+    }
+
+    fn missing_token() -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "missing_token",
+            "Sign in first: this request needs an access token.",
+        )
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (
+        let mut response = (
             self.status,
             Json(ApiErrorResponse {
                 code: self.code.to_string(),
                 message: self.message,
             }),
         )
-            .into_response()
+            .into_response();
+        let headers = response.headers_mut();
+        if self.status == StatusCode::UNAUTHORIZED {
+            headers.insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+        if let Some(secs) = self.retry_after_secs {
+            if let Ok(value) = HeaderValue::from_str(&secs.to_string()) {
+                headers.insert(header::RETRY_AFTER, value);
+            }
+        }
+        response
     }
+}
+
+impl From<JsonRejection> for ApiError {
+    fn from(rejection: JsonRejection) -> Self {
+        tracing::debug!(error = %rejection.body_text(), "request body refused");
+        match rejection.status() {
+            StatusCode::PAYLOAD_TOO_LARGE => Self::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                format!(
+                    "The request body is too large. The limit is {} KiB.",
+                    MAX_REQUEST_BODY_BYTES / 1024
+                ),
+            ),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE => Self::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported_media_type",
+                "Send the request body as JSON with the header Content-Type: application/json.",
+            ),
+            StatusCode::UNPROCESSABLE_ENTITY => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_body",
+                "The request body is missing a field or has a value of the wrong type.",
+            ),
+            status if status.is_server_error() => Self::internal(rejection.body_text()),
+            _ => Self::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+                "The request body is not valid JSON.",
+            ),
+        }
+    }
+}
+
+impl From<QueryRejection> for ApiError {
+    fn from(rejection: QueryRejection) -> Self {
+        tracing::debug!(error = %rejection.body_text(), "query string refused");
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_query",
+            "A query parameter has a value of the wrong type.",
+        )
+    }
+}
+
+impl From<PathRejection> for ApiError {
+    fn from(rejection: PathRejection) -> Self {
+        tracing::debug!(error = %rejection.body_text(), "path parameter refused");
+        if rejection.status().is_server_error() {
+            return Self::internal(rejection.body_text());
+        }
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_id",
+            "That id is not valid. Ids look like 0190a5c4-7d1e-7b3a-9f00-2c5e8d1a4b6f.",
+        )
+    }
+}
+
+/// `axum::Json` whose rejections answer with the API error envelope.
+struct ApiJson<T>(T);
+
+impl<S, T> FromRequest<S> for ApiJson<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let Json(value) = Json::<T>::from_request(req, state).await?;
+        Ok(Self(value))
+    }
+}
+
+/// `axum::extract::Query` whose rejections answer with the API error envelope.
+struct ApiQuery<T>(T);
+
+impl<S, T> FromRequestParts<S> for ApiQuery<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let axum::extract::Query(value) =
+            axum::extract::Query::<T>::from_request_parts(parts, state).await?;
+        Ok(Self(value))
+    }
+}
+
+/// `axum::extract::Path` whose rejections answer with the API error envelope.
+struct ApiPath<T>(T);
+
+impl<S, T> FromRequestParts<S> for ApiPath<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned + Send,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let axum::extract::Path(value) =
+            axum::extract::Path::<T>::from_request_parts(parts, state).await?;
+        Ok(Self(value))
+    }
+}
+
+/// Whether a request path belongs to the API rather than the web app.
+fn is_api_path(path: &str) -> bool {
+    path == "/v1" || path.starts_with("/v1/")
+}
+
+/// Unknown routes: the envelope under `/v1`, the web app everywhere else.
+async fn handle_fallback(State(state): State<AppState>, method: Method, uri: Uri) -> Response {
+    let path = uri.path();
+    if is_api_path(path) {
+        return ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "There is no such API route. The routes are listed at /v1/openapi.json.",
+        )
+        .into_response();
+    }
+    if method != Method::GET && method != Method::HEAD {
+        return handle_method_not_allowed().await;
+    }
+    ui::serve(&state.ui, &method, path).await
+}
+
+async fn handle_method_not_allowed() -> Response {
+    ApiError::new(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+        "That route does not accept this method. The routes are listed at /v1/openapi.json.",
+    )
+    .into_response()
 }
 
 /// Header naming the transport a request arrived over. Stamped by the hub tunnel.
@@ -492,13 +873,7 @@ fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<PrincipalSessio
     let raw_header = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "missing_authorization",
-                "Authorization: Bearer <token> header is required",
-            )
-        })?;
+        .ok_or_else(ApiError::missing_token)?;
     let bearer = raw_header
         .strip_prefix("Bearer ")
         .or_else(|| raw_header.strip_prefix("bearer "))
@@ -506,7 +881,7 @@ fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<PrincipalSessio
             ApiError::new(
                 StatusCode::UNAUTHORIZED,
                 "invalid_authorization",
-                "expected Bearer token",
+                "Send the access token in the Authorization header as: Bearer <token>.",
             )
         })?
         .trim();
@@ -525,7 +900,7 @@ fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<PrincipalSessio
                 return Err(ApiError::new(
                     StatusCode::FORBIDDEN,
                     "root_token_over_relay",
-                    "the root bearer token may not be used over the remote relay",
+                    "The hub's own access token only works on the local network. Sign in with your member token instead.",
                 ));
             }
             return state
@@ -539,12 +914,160 @@ fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<PrincipalSessio
     state.ctx.open_session(&token).map_err(ApiError::from_core)
 }
 
+async fn handle_hub(State(state): State<AppState>) -> Json<HubInfoResponse> {
+    Json(HubInfoResponse {
+        name: HUB_PRODUCT_NAME.to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        hub_id: state.ctx.bus_id().0.clone(),
+        api: API_VERSION.to_string(),
+    })
+}
+
+/// Drains the retained replay a fresh subscription was primed with.
+///
+/// `subscribe` queues every retained event the subscriber may see before it returns, so
+/// draining without waiting yields exactly that snapshot (plus, harmlessly, any live event
+/// that landed in between). The subscription is dropped afterwards.
+fn drain_retained(sub: Subscription) -> Vec<Event> {
+    let mut events = Vec::new();
+    while let Some(delivery) = sub.try_recv() {
+        events.push(delivery.event);
+    }
+    if sub.dropped_count() > 0 {
+        tracing::warn!(
+            dropped = sub.dropped_count(),
+            "retained state snapshot overflowed; some devices may show no data"
+        );
+    }
+    events
+}
+
+fn retained_filter(glob: &str, schema: SchemaPattern) -> RouteFilter {
+    RouteFilter::new(
+        GrantTarget::PathGlob(PathGlob::new(glob).expect("static glob valid")),
+        schema,
+    )
+    .with_retained(true)
+}
+
+fn snapshot_delivery() -> DeliveryClass {
+    DeliveryClass::Latest {
+        capacity: RETAINED_SNAPSHOT_CAPACITY,
+    }
+}
+
+fn integration_status_pattern() -> SchemaPattern {
+    SchemaPattern::Exact(
+        SchemaName::parse(integrations::INTEGRATION_STATUS_SCHEMA).expect("static schema valid"),
+    )
+}
+
+fn integrations_from_events(events: &[Event]) -> Vec<totem_protocol::IntegrationStatus> {
+    integrations::integrations_from_facts(
+        events
+            .iter()
+            .map(|event| (event.path.as_str(), &event.payload)),
+    )
+}
+
 async fn handle_health(State(state): State<AppState>) -> Json<HealthResponse> {
+    // Unauthenticated, so it reads as the HTTP adapter itself (see `hub_view_grants`).
+    let sub = state.ctx.subscribe_observer(
+        retained_filter(integrations::INTEGRATIONS_GLOB, integration_status_pattern()),
+        snapshot_delivery(),
+    );
+    let list = integrations_from_events(&drain_retained(sub));
+    let counts = integrations::integration_counts(&list);
     Json(HealthResponse {
-        status: "ok".to_string(),
+        status: integrations::health_status(counts).to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        integrations: counts,
         bus_id: state.ctx.bus_id().clone(),
         adapters_running: state.ctx.running_adapter_count(),
     })
+}
+
+async fn handle_list_integrations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<IntegrationsResponse>, ApiError> {
+    let session = authenticate(&state, &headers)?;
+    let sub = session
+        .subscribe(
+            retained_filter(integrations::INTEGRATIONS_GLOB, integration_status_pattern()),
+            snapshot_delivery(),
+        )
+        .map_err(ApiError::from_core)?;
+    Ok(Json(IntegrationsResponse {
+        integrations: integrations_from_events(&drain_retained(sub)),
+    }))
+}
+
+/// Devices visible to `session`, derived from its visible Things and retained state.
+fn session_devices(session: &PrincipalSession) -> Result<Vec<totem_protocol::Device>, ApiError> {
+    let records = session.list_paths().map_err(ApiError::from_core)?;
+    let sub = session
+        .subscribe(retained_filter("/**", SchemaPattern::Any), snapshot_delivery())
+        .map_err(ApiError::from_core)?;
+    let mut retained: devices::RetainedState = BTreeMap::new();
+    for event in drain_retained(sub) {
+        retained.entry(event.thing_id).or_default().insert(
+            devices::schema_family(event.schema.as_str()).to_owned(),
+            event.payload,
+        );
+    }
+    Ok(devices::derive_devices(&records, &retained))
+}
+
+async fn handle_list_devices(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<DevicesResponse>, ApiError> {
+    let session = authenticate(&state, &headers)?;
+    Ok(Json(DevicesResponse {
+        devices: session_devices(&session)?,
+    }))
+}
+
+async fn handle_list_rooms(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<RoomsResponse>, ApiError> {
+    let session = authenticate(&state, &headers)?;
+    Ok(Json(RoomsResponse {
+        rooms: devices::derive_rooms(&session_devices(&session)?),
+    }))
+}
+
+async fn handle_list_approvals(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<ApprovalsResponse>, ApiError> {
+    let session = authenticate(&state, &headers)?;
+    let now = Utc::now();
+    let grants = session.list_grants().map_err(ApiError::from_core)?;
+    let tracked = {
+        let mut index = state.approvals.index();
+        index.prune_expired(now);
+        index.tracked()
+    };
+    let mut approvals = Vec::new();
+    for mut entry in tracked {
+        // The bus's pending table is the truth; the index only names candidates.
+        match session
+            .pending_ask(entry.ask.approval_id)
+            .map_err(ApiError::from_core)?
+        {
+            Some(live) => {
+                if approvals::visible_to(&live, session.principal(), &grants, now) {
+                    entry.ask = live;
+                    approvals.push(approvals::to_pending_approval(&entry));
+                }
+            }
+            None => state.approvals.index().forget(entry.ask.approval_id),
+        }
+    }
+    Ok(Json(ApprovalsResponse { approvals }))
 }
 
 /// Serialized OpenAPI 3.1 document, built once on first use.
@@ -577,7 +1100,7 @@ async fn handle_openapi() -> Response {
 async fn handle_stream_events(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(query): Query<EventStreamQuery>,
+    ApiQuery(query): ApiQuery<EventStreamQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
     let session = authenticate(&state, &headers)?;
 
@@ -606,10 +1129,11 @@ async fn handle_stream_events(
         "latest" => DeliveryClass::Latest { capacity },
         "reliable" => DeliveryClass::Reliable { capacity },
         other => {
+            tracing::debug!(delivery = other, "unsupported delivery class");
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
                 "invalid_delivery",
-                format!("unsupported delivery class '{other}'; expected 'latest' or 'reliable'"),
+                "The delivery parameter must be latest or reliable.",
             ));
         }
     };
@@ -744,17 +1268,13 @@ async fn handle_stream_events(
 async fn handle_emit_event(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<EmitEventRequest>,
+    ApiJson(body): ApiJson<EmitEventRequest>,
 ) -> Result<(StatusCode, Json<EmitEventResponse>), ApiError> {
     let session = authenticate(&state, &headers)?;
     // C1: Resolve thing_id authoritatively from PathTree (never caller-supplied).
-    let thing_id = session.resolve_path(&body.path).ok_or_else(|| {
-        ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "unknown_path",
-            format!("path '{}' is not registered", body.path),
-        )
-    })?;
+    let thing_id = session
+        .resolve_path(&body.path)
+        .ok_or_else(ApiError::unknown_device)?;
 
     // C4: Origin is stamped authoritatively inside EventBus from PrincipalKind.
     let mut event = Event::fact(
@@ -782,17 +1302,13 @@ async fn handle_emit_event(
 async fn handle_submit_request(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<SubmitRequestBody>,
+    ApiJson(body): ApiJson<SubmitRequestBody>,
 ) -> Result<Json<RequestResponse>, ApiError> {
     let session = authenticate(&state, &headers)?;
     // C1: Resolve thing_id authoritatively from PathTree (never caller-supplied).
-    let thing_id = session.resolve_path(&body.path).ok_or_else(|| {
-        ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "unknown_path",
-            format!("path '{}' is not registered", body.path),
-        )
-    })?;
+    let thing_id = session
+        .resolve_path(&body.path)
+        .ok_or_else(ApiError::unknown_device)?;
 
     // C4: Origin is stamped authoritatively inside EventBus from PrincipalKind.
     let mut event = Event::request(
@@ -857,8 +1373,8 @@ async fn handle_list_grants(
 async fn handle_submit_approval(
     State(state): State<AppState>,
     headers: HeaderMap,
-    AxumPath(approval_id): AxumPath<Uuid>,
-    Json(body): Json<ApprovalDecisionRequest>,
+    ApiPath(approval_id): ApiPath<Uuid>,
+    ApiJson(body): ApiJson<ApprovalDecisionRequest>,
 ) -> Result<Json<ApprovalDecisionResponse>, ApiError> {
     let session = authenticate(&state, &headers)?;
     let payload = GrantApprovalPayload {

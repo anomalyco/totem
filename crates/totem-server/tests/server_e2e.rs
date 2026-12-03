@@ -14,7 +14,7 @@ use totem_core::{
     SchemaName, SchemaPattern, SubscriberClass, Supervisor,
 };
 use totem_protocol::{
-    openapi_spec, ApprovalDecisionRequest, EmitEventRequest, EventFrame, GrantsResponse,
+    openapi_spec, ApprovalDecisionRequest, ApprovalsResponse, EmitEventRequest, EventFrame, GrantsResponse,
     HealthResponse, PathsResponse, RequestResponse, SchemasResponse, StreamControl,
     SubmitRequestBody,
 };
@@ -114,8 +114,10 @@ async fn start_test_server(bus: &Arc<EventBus>) -> (Arc<Supervisor>, SocketAddr)
     let server = Arc::new(ServerAdapter::with_listener(listener).unwrap());
     let supervisor = Supervisor::new(Arc::clone(bus));
     supervisor.start_root_adapter(server).unwrap();
-    // Yield so the spawned axum::serve task begins polling the already-bound listener.
-    tokio::task::yield_now().await;
+    // One round trip proves the router is built, so the server's own standing routes (the
+    // approval watch) already count in `bus.route_count()` before a test takes its baseline.
+    let hub = http_request(addr, "GET", "/v1/hub", None, None).await;
+    assert_eq!(hub.status, 200, "server did not come up: {}", hub.body);
     (supervisor, addr)
 }
 
@@ -382,6 +384,7 @@ async fn sse_streams_events_and_terminates_immediately_on_grant_revocation() {
         .unwrap();
 
     // Open a real TCP SSE connection to GET /v1/events.
+    let routes_before_sse = bus.route_count();
     let mut stream = TcpStream::connect(addr).await.unwrap();
     let req = format!(
         "GET /v1/events?path_glob=/live/**&schema=metric@1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {bearer}\r\nAccept: text/event-stream\r\n\r\n"
@@ -394,7 +397,7 @@ async fn sse_streams_events_and_terminates_immediately_on_grant_revocation() {
     let emitter_bg = emitter.clone();
     let metric_bg = metric.clone();
     tokio::spawn(async move {
-        while bus_bg.route_count() == 0 {
+        while bus_bg.route_count() <= routes_before_sse {
             tokio::task::yield_now().await;
         }
         bus_bg
@@ -573,6 +576,24 @@ async fn http_approvals_endpoint_enforces_payload_hash_and_resumes_suspended_req
         .unwrap()
         .encode_bearer()
         .unwrap();
+    let agent_list_tok = agent_tok.clone();
+    let bystander = principal("/users/bystander");
+    bus.grants()
+        .add_grant(Grant::new(
+            bystander.clone(),
+            BusAction::Receive,
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Any,
+            GrantEffect::Allow,
+            root.clone(),
+        ))
+        .unwrap();
+    let bystander_tok = bus
+        .grants()
+        .mint_stream_token(&bystander, GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, 300)
+        .unwrap()
+        .encode_bearer()
+        .unwrap();
 
     // Submit HTTP POST /v1/requests in background (it suspends on Ask).
     let req_task = tokio::spawn(async move {
@@ -601,6 +622,31 @@ async fn http_approvals_endpoint_enforces_payload_hash_and_resumes_suspended_req
         .expect("grant.ask@1 expected")
         .unwrap();
     let ask: GrantAskPayload = serde_json::from_value(ask_ev.event.payload).unwrap();
+
+    // 0. A client that missed the live announcement still finds the approval, with exactly
+    //    what it needs to answer it; a principal that may neither approve nor asked sees nothing.
+    let listed = http_request(addr, "GET", "/v1/approvals", Some(&root_tok), None).await;
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    let listed: ApprovalsResponse = serde_json::from_str(&listed.body).unwrap();
+    assert_eq!(listed.approvals.len(), 1, "{listed:?}");
+    let pending = &listed.approvals[0];
+    assert_eq!(pending.id, ask.approval_id);
+    assert_eq!(pending.device_path, p("/zone/op-1"));
+    assert_eq!(pending.device_name, "Op 1");
+    assert_eq!(pending.action, "Change critical op");
+    assert_eq!(pending.requested_by, "Caller");
+    assert_eq!(pending.payload_hash, ask.payload_hash);
+    assert_eq!(pending.correlation_id, ask.correlation_id);
+    assert_eq!(pending.expires_ms, ask.expires_at.timestamp_millis());
+
+    let agent_view = http_request(addr, "GET", "/v1/approvals", Some(&agent_list_tok), None).await;
+    let agent_view: ApprovalsResponse = serde_json::from_str(&agent_view.body).unwrap();
+    assert_eq!(agent_view.approvals.len(), 1, "the requester sees its own pending change");
+
+    let bystander_view =
+        http_request(addr, "GET", "/v1/approvals", Some(&bystander_tok), None).await;
+    let bystander_view: ApprovalsResponse = serde_json::from_str(&bystander_view.body).unwrap();
+    assert!(bystander_view.approvals.is_empty(), "{bystander_view:?}");
 
     // 1. Tampered payload_hash via HTTP POST /v1/approvals/{id} -> 400 Bad Request!
     let bad = http_request(
@@ -648,6 +694,11 @@ async fn http_approvals_endpoint_enforces_payload_hash_and_resumes_suspended_req
     let rr: RequestResponse = serde_json::from_str(&req_reply.body).unwrap();
     assert!(matches!(rr.outcome.kind, EventKind::Response { .. }));
     assert_eq!(rr.outcome.payload["done"], true);
+
+    // An answered approval is no longer listed.
+    let after = http_request(addr, "GET", "/v1/approvals", Some(&root_tok), None).await;
+    let after: ApprovalsResponse = serde_json::from_str(&after.body).unwrap();
+    assert!(after.approvals.is_empty(), "{after:?}");
 
     supervisor.shutdown_all();
 }
@@ -1144,13 +1195,14 @@ async fn root_bearer_auth_and_slow_reliable_sse_never_breaks_http_emits_or_reque
         .unwrap()
         .encode_bearer()
         .unwrap();
+    let routes_before_sse = bus.route_count();
     let mut slow_stream = TcpStream::connect(addr).await.unwrap();
     let sse_req = format!(
         "GET /v1/events?path_glob=/zone/**&delivery=reliable&capacity=1&include_retained=false HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {slow_tok}\r\nAccept: text/event-stream\r\n\r\n"
     );
     slow_stream.write_all(sse_req.as_bytes()).await.unwrap();
     slow_stream.flush().await.unwrap();
-    while bus.route_count() == 0 {
+    while bus.route_count() <= routes_before_sse {
         tokio::task::yield_now().await;
     }
 
@@ -1441,6 +1493,7 @@ async fn sse_stream_survives_unrelated_grant_changes_and_own_token_ttl() {
         .encode_bearer()
         .unwrap();
 
+    let routes_before_sse = bus.route_count();
     let mut stream = TcpStream::connect(addr).await.unwrap();
     let req = format!(
         "GET /v1/events?path_glob=/live/**&schema=metric@1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {bearer}\r\nAccept: text/event-stream\r\n\r\n"
@@ -1449,7 +1502,7 @@ async fn sse_stream_survives_unrelated_grant_changes_and_own_token_ttl() {
     stream.flush().await.unwrap();
 
     // Wait until the SSE route attaches.
-    while bus.route_count() == 0 {
+    while bus.route_count() <= routes_before_sse {
         tokio::task::yield_now().await;
     }
 

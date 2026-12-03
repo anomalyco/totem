@@ -20,12 +20,196 @@ pub use totem_core::{
     StreamCapabilityToken, SubscriberClass, ThingId, ThingRecord,
 };
 
-/// Response returned by `GET /v1/health`.
+/// API generation served under `/v1`.
+pub const API_VERSION: &str = "v1";
+
+/// Product name reported by `GET /v1/hub`.
+pub const HUB_PRODUCT_NAME: &str = "Totem";
+
+/// Response returned by `GET /v1/hub` (no authentication).
+///
+/// Lets a client confirm it is talking to a Totem hub, and which one, before it has a token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct HubInfoResponse {
+    /// Always `Totem`.
+    pub name: String,
+    /// Hub software version.
+    pub version: String,
+    /// The hub's configured identifier (for example `home`).
+    pub hub_id: String,
+    /// API generation (`v1`).
+    pub api: String,
+}
+
+/// Integration counts reported by `GET /v1/health`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct IntegrationCounts {
+    pub running: usize,
+    /// Integrations that failed or are waiting to retry.
+    pub failed: usize,
+}
+
+/// Response returned by `GET /v1/health` (no authentication).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct HealthResponse {
+    /// `ok`, or `degraded` when at least one integration has failed or is retrying.
     pub status: String,
+    /// Hub software version.
+    #[serde(default)]
+    pub version: String,
+    /// Integration counts, from the hub's integration status facts.
+    #[serde(default)]
+    pub integrations: IntegrationCounts,
+    /// The hub's identifier. Same value as `hub_id` in `GET /v1/hub`.
     pub bus_id: BusId,
+    /// Number of internal hub parts running under supervision (kept for older clients).
     pub adapters_running: usize,
+}
+
+/// Lifecycle state of one integration, as published in `integration.status@1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum IntegrationState {
+    Starting,
+    Running,
+    Failed,
+    Retrying,
+    Stopped,
+    /// A state word this API version does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One integration's status: the `integration.status@1` payload retained under
+/// `/system/integrations/<id>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct IntegrationStatus {
+    /// Stable identifier, for example `hue`.
+    pub id: String,
+    /// Display name shown to people, for example `Philips Hue`.
+    pub name: String,
+    pub state: IntegrationState,
+    /// Plain-sentence explanation, present when something needs attention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// When the integration entered `state`, in Unix milliseconds.
+    pub since_ms: i64,
+    /// When the hub will try again, in Unix milliseconds (only while retrying or failed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at_ms: Option<i64>,
+}
+
+/// Response returned by `GET /v1/integrations`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct IntegrationsResponse {
+    pub integrations: Vec<IntegrationStatus>,
+}
+
+/// One change waiting for a person's approval, returned by `GET /v1/approvals`.
+///
+/// `correlation_id`, `payload_hash` and `expires_at` are exactly what
+/// `POST /v1/approvals/{id}` needs, so a client can answer without having seen the live
+/// `grant.ask@1` event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PendingApproval {
+    /// Approval id; the `{id}` of `POST /v1/approvals/{id}`.
+    pub id: Uuid,
+    /// The device the change targets.
+    pub device_path: Path,
+    /// Human name of that device.
+    pub device_name: String,
+    /// What the change does, in words (for example `Change lock`).
+    pub action: String,
+    /// Who asked for the change, in words.
+    pub requested_by: String,
+    /// Why approval is needed, as a plain sentence.
+    pub reason: String,
+    /// When the change was requested, in Unix milliseconds.
+    pub created_ms: i64,
+    /// When the request stops waiting, in Unix milliseconds.
+    pub expires_ms: i64,
+    /// Technical details: the request schema.
+    pub schema: SchemaName,
+    /// Technical details: the requesting principal.
+    pub principal: PrincipalId,
+    pub correlation_id: CorrelationId,
+    pub payload_hash: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Response returned by `GET /v1/approvals`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ApprovalsResponse {
+    pub approvals: Vec<PendingApproval>,
+}
+
+/// What kind of device a Thing is, derived from the schemas it emits and accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKind {
+    Light,
+    Switch,
+    Outlet,
+    Lock,
+    Cover,
+    GarageDoor,
+    Thermostat,
+    Fan,
+    Sensor,
+    MediaPlayer,
+    Camera,
+    Vacuum,
+    Valve,
+    Alarm,
+    Printer,
+    Other,
+}
+
+/// One device, returned by `GET /v1/devices`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct Device {
+    /// Stable Thing id (survives renames and moves).
+    pub id: ThingId,
+    /// Current primary path.
+    pub path: Path,
+    /// Human name.
+    pub name: String,
+    /// Human room name.
+    pub room: String,
+    /// Integration that owns the device (empty when unknown).
+    pub integration: String,
+    pub kind: DeviceKind,
+    /// `false` when the hub holds no state for the device, or the device reports itself offline.
+    pub available: bool,
+    /// One-line state in words, for example `On · 55%`, or `No data`.
+    pub summary: String,
+    /// Normalised state values (keys depend on `kind`). Empty when nothing is known.
+    #[schema(value_type = Object)]
+    pub state: serde_json::Map<String, serde_json::Value>,
+    /// Schemas the device emits or accepts, sorted.
+    pub capabilities: Vec<SchemaName>,
+}
+
+/// Response returned by `GET /v1/devices`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct DevicesResponse {
+    pub devices: Vec<Device>,
+}
+
+/// One room, returned by `GET /v1/rooms`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Room {
+    /// Stable slug of the room name, for example `living-room`.
+    pub id: String,
+    /// Human room name, for example `Living Room`.
+    pub name: String,
+    pub device_count: usize,
+}
+
+/// Response returned by `GET /v1/rooms`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RoomsResponse {
+    pub rooms: Vec<Room>,
 }
 
 /// SSE data frame emitted under `event: totem` for each delivered Event.
@@ -59,6 +243,7 @@ pub enum StreamControl {
 /// Note: `SubscriberClass` is fixed per principal at registration and cannot be
 /// overridden via query parameters (C5).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, IntoParams, ToSchema)]
+#[into_params(parameter_in = Query)]
 pub struct EventStreamQuery {
     /// Path glob filter (defaults to `/**`).
     pub path_glob: Option<String>,
@@ -66,7 +251,8 @@ pub struct EventStreamQuery {
     pub schema: Option<String>,
     /// Delivery class: `latest` (default) or `reliable`.
     pub delivery: Option<String>,
-    /// Bounded queue capacity (defaults to 64).
+    /// Bounded queue capacity, clamped to `1..=4096`. Defaults to 64 for a live-only stream;
+    /// a stream that replays retained state always gets at least 4096.
     pub capacity: Option<usize>,
     /// Whether to replay matching in-memory retained events on connect (defaults to `true`).
     pub include_retained: Option<bool>,
@@ -162,11 +348,65 @@ pub struct ApprovalDecisionResponse {
     pub approved: bool,
 }
 
-/// Uniform error envelope returned by HTTP endpoints.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+/// Uniform error returned by every HTTP endpoint, including framework rejections
+/// (malformed JSON, unknown route, wrong method, oversized body, wrong content type).
+///
+/// On the wire this is the envelope `{"error": {"code": "...", "message": "..."}}`
+/// ([`ApiErrorEnvelope`]); the flat fields here are only the Rust-side shape. `code` is a
+/// stable `snake_case` identifier for programs; `message` is a plain sentence for people.
+/// Deserializing also accepts the older flat `{"code", "message"}` form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "ApiErrorEnvelope", from = "ApiErrorWire")]
 pub struct ApiErrorResponse {
     pub code: String,
     pub message: String,
+}
+
+/// The `error` member of [`ApiErrorEnvelope`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ApiErrorDetail {
+    /// Stable `snake_case` identifier, for example `invalid_token`.
+    pub code: String,
+    /// Plain sentence saying what happened and what to do next.
+    pub message: String,
+}
+
+/// Wire form of every HTTP error: `{"error": {"code", "message"}}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ApiErrorEnvelope {
+    pub error: ApiErrorDetail,
+}
+
+impl From<ApiErrorResponse> for ApiErrorEnvelope {
+    fn from(value: ApiErrorResponse) -> Self {
+        Self {
+            error: ApiErrorDetail {
+                code: value.code,
+                message: value.message,
+            },
+        }
+    }
+}
+
+/// Accepts both the envelope and the older flat form when reading an error body.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ApiErrorWire {
+    Envelope(ApiErrorEnvelope),
+    Flat(ApiErrorDetail),
+}
+
+impl From<ApiErrorWire> for ApiErrorResponse {
+    fn from(value: ApiErrorWire) -> Self {
+        let detail = match value {
+            ApiErrorWire::Envelope(envelope) => envelope.error,
+            ApiErrorWire::Flat(detail) => detail,
+        };
+        Self {
+            code: detail.code,
+            message: detail.message,
+        }
+    }
 }
 
 // OpenAPI path specifications (single source of truth for all HTTP endpoints).
@@ -176,13 +416,71 @@ mod openapi_paths {
 
     #[utoipa::path(
         get,
+        path = "/v1/hub",
+        tag = "system",
+        responses(
+            (status = 200, description = "Identifies the hub. Needs no access token.", body = HubInfoResponse)
+        )
+    )]
+    pub fn get_hub() {}
+
+    #[utoipa::path(
+        get,
         path = "/v1/health",
         tag = "system",
         responses(
-            (status = 200, description = "Bus and server adapter health", body = HealthResponse)
+            (status = 200, description = "Hub health: `degraded` when an integration has failed or is retrying. Needs no access token.", body = HealthResponse)
         )
     )]
     pub fn get_health() {}
+
+    #[utoipa::path(
+        get,
+        path = "/v1/integrations",
+        tag = "home",
+        security(("bearer_capability" = [])),
+        responses(
+            (status = 200, description = "Status of every configured integration (empty when none have reported)", body = IntegrationsResponse),
+            (status = 401, description = "Missing, expired or revoked access token", body = ApiErrorEnvelope)
+        )
+    )]
+    pub fn list_integrations() {}
+
+    #[utoipa::path(
+        get,
+        path = "/v1/devices",
+        tag = "home",
+        security(("bearer_capability" = [])),
+        responses(
+            (status = 200, description = "Devices visible to the caller, with their current state in words and values", body = DevicesResponse),
+            (status = 401, description = "Missing, expired or revoked access token", body = ApiErrorEnvelope)
+        )
+    )]
+    pub fn list_devices() {}
+
+    #[utoipa::path(
+        get,
+        path = "/v1/rooms",
+        tag = "home",
+        security(("bearer_capability" = [])),
+        responses(
+            (status = 200, description = "Rooms holding at least one visible device", body = RoomsResponse),
+            (status = 401, description = "Missing, expired or revoked access token", body = ApiErrorEnvelope)
+        )
+    )]
+    pub fn list_rooms() {}
+
+    #[utoipa::path(
+        get,
+        path = "/v1/approvals",
+        tag = "grants",
+        security(("bearer_capability" = [])),
+        responses(
+            (status = 200, description = "Changes still waiting for approval that the caller asked for or may approve", body = ApprovalsResponse),
+            (status = 401, description = "Missing, expired or revoked access token", body = ApiErrorEnvelope)
+        )
+    )]
+    pub fn list_approvals() {}
 
     #[utoipa::path(
         get,
@@ -202,9 +500,9 @@ mod openapi_paths {
         security(("bearer_capability" = [])),
         responses(
             (status = 200, description = "Server-Sent Events stream of EventFrame and StreamControl", content_type = "text/event-stream", body = EventFrame),
-            (status = 400, description = "Invalid path_glob, schema, or delivery query parameter", body = ApiErrorResponse),
-            (status = 401, description = "Missing, expired, or revoked capability token", body = ApiErrorResponse),
-            (status = 403, description = "Requested filter exceeds capability token scope", body = ApiErrorResponse)
+            (status = 400, description = "Invalid path_glob, schema, or delivery query parameter", body = ApiErrorEnvelope),
+            (status = 401, description = "Missing, expired, or revoked capability token", body = ApiErrorEnvelope),
+            (status = 403, description = "Requested filter exceeds capability token scope", body = ApiErrorEnvelope)
         )
     )]
     pub fn stream_events() {}
@@ -217,11 +515,11 @@ mod openapi_paths {
         security(("bearer_capability" = [])),
         responses(
             (status = 202, description = "Event accepted and routed by EventBus", body = EmitEventResponse),
-            (status = 400, description = "Invalid path, unregistered schema, or causality loop", body = ApiErrorResponse),
-            (status = 401, description = "Unauthorized or revoked token", body = ApiErrorResponse),
-            (status = 403, description = "Denied by GrantTable or capability token scope", body = ApiErrorResponse),
-            (status = 429, description = "Grant rate limit exceeded", body = ApiErrorResponse),
-            (status = 503, description = "Reliable subscriber queue is full (backpressure)", body = ApiErrorResponse)
+            (status = 400, description = "Invalid path, unregistered schema, or causality loop", body = ApiErrorEnvelope),
+            (status = 401, description = "Unauthorized or revoked token", body = ApiErrorEnvelope),
+            (status = 403, description = "Denied by GrantTable or capability token scope", body = ApiErrorEnvelope),
+            (status = 429, description = "Grant rate limit exceeded", body = ApiErrorEnvelope),
+            (status = 503, description = "Reliable subscriber queue is full (backpressure)", body = ApiErrorEnvelope)
         )
     )]
     pub fn emit_event() {}
@@ -234,10 +532,10 @@ mod openapi_paths {
         security(("bearer_capability" = [])),
         responses(
             (status = 200, description = "Correlated Response or synthetic Rejection event", body = RequestResponse),
-            (status = 400, description = "Invalid request body, unknown path, or unregistered schema", body = ApiErrorResponse),
-            (status = 401, description = "Unauthorized or revoked token", body = ApiErrorResponse),
-            (status = 403, description = "Capability token scope exceeded or reserved schema", body = ApiErrorResponse),
-            (status = 429, description = "Pending request or ask limit exceeded", body = ApiErrorResponse)
+            (status = 400, description = "Invalid request body, unknown path, or unregistered schema", body = ApiErrorEnvelope),
+            (status = 401, description = "Unauthorized or revoked token", body = ApiErrorEnvelope),
+            (status = 403, description = "Capability token scope exceeded or reserved schema", body = ApiErrorEnvelope),
+            (status = 429, description = "Pending request or ask limit exceeded", body = ApiErrorEnvelope)
         )
     )]
     pub fn submit_request() {}
@@ -249,7 +547,7 @@ mod openapi_paths {
         security(("bearer_capability" = [])),
         responses(
             (status = 200, description = "Thing paths visible to the authenticated principal", body = PathsResponse),
-            (status = 401, description = "Unauthorized or revoked token", body = ApiErrorResponse)
+            (status = 401, description = "Unauthorized or revoked token", body = ApiErrorEnvelope)
         )
     )]
     pub fn list_paths() {}
@@ -261,7 +559,7 @@ mod openapi_paths {
         security(("bearer_capability" = [])),
         responses(
             (status = 200, description = "Schemas visible to the authenticated principal", body = SchemasResponse),
-            (status = 401, description = "Unauthorized or revoked token", body = ApiErrorResponse)
+            (status = 401, description = "Unauthorized or revoked token", body = ApiErrorEnvelope)
         )
     )]
     pub fn list_schemas() {}
@@ -273,7 +571,7 @@ mod openapi_paths {
         security(("bearer_capability" = [])),
         responses(
             (status = 200, description = "Authenticated principal's active grants and epoch", body = GrantsResponse),
-            (status = 401, description = "Unauthorized or revoked token", body = ApiErrorResponse)
+            (status = 401, description = "Unauthorized or revoked token", body = ApiErrorEnvelope)
         )
     )]
     pub fn list_grants() {}
@@ -289,10 +587,10 @@ mod openapi_paths {
         security(("bearer_capability" = [])),
         responses(
             (status = 200, description = "Approval decision recorded and applied", body = ApprovalDecisionResponse),
-            (status = 400, description = "Mismatched correlation_id, payload_hash, or expired approval", body = ApiErrorResponse),
-            (status = 401, description = "Unauthorized or revoked token", body = ApiErrorResponse),
-            (status = 403, description = "Principal not permitted to approve Ask requests", body = ApiErrorResponse),
-            (status = 404, description = "Pending approval_id not found", body = ApiErrorResponse)
+            (status = 400, description = "Mismatched correlation_id, payload_hash, or expired approval", body = ApiErrorEnvelope),
+            (status = 401, description = "Unauthorized or revoked token", body = ApiErrorEnvelope),
+            (status = 403, description = "Principal not permitted to approve Ask requests", body = ApiErrorEnvelope),
+            (status = 404, description = "Pending approval_id not found", body = ApiErrorEnvelope)
         )
     )]
     pub fn submit_approval() {}
@@ -308,9 +606,9 @@ impl Modify for BearerSecurityAddon {
                 SecurityScheme::Http(
                     HttpBuilder::new()
                         .scheme(HttpAuthScheme::Bearer)
-                        .bearer_format("totem_cap_<base64url>")
                         .description(Some(
-                            "Short-lived capability token bound to (principal, grant_epoch, expires_at).",
+                            "Access token: the hub's own token (see `totemd token`), a member token \
+                             (`totem_p_...`), or a short-lived capability token (`totem_cap_...`).",
                         ))
                         .build(),
                 ),
@@ -324,12 +622,16 @@ impl Modify for BearerSecurityAddon {
 #[openapi(
     info(
         title = "Totem API",
-        version = "1.0.0",
         description = "Schema-first public client-server HTTP + SSE API for Totem. Generated directly from totem-core primitives."
     ),
     modifiers(&BearerSecurityAddon),
     paths(
+        openapi_paths::get_hub,
         openapi_paths::get_health,
+        openapi_paths::list_integrations,
+        openapi_paths::list_devices,
+        openapi_paths::list_rooms,
+        openapi_paths::list_approvals,
         openapi_paths::get_openapi,
         openapi_paths::stream_events,
         openapi_paths::emit_event,
@@ -341,7 +643,19 @@ impl Modify for BearerSecurityAddon {
     ),
     components(schemas(
         // Protocol envelopes
+        HubInfoResponse,
         HealthResponse,
+        IntegrationCounts,
+        IntegrationState,
+        IntegrationStatus,
+        IntegrationsResponse,
+        PendingApproval,
+        ApprovalsResponse,
+        DeviceKind,
+        Device,
+        DevicesResponse,
+        Room,
+        RoomsResponse,
         EventFrame,
         StreamControl,
         EventStreamQuery,
@@ -354,7 +668,8 @@ impl Modify for BearerSecurityAddon {
         GrantsResponse,
         ApprovalDecisionRequest,
         ApprovalDecisionResponse,
-        ApiErrorResponse,
+        ApiErrorEnvelope,
+        ApiErrorDetail,
         // Core primitives (derived directly from totem-core, zero duplication)
         ThingId,
         totem_core::Path,
