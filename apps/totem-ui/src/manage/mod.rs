@@ -1070,7 +1070,10 @@ fn pairing_update(state: &mut State, pairing: wire::Pairing) -> Vec<Effect> {
         .map(|e| e.message.clone())
         .filter(|m| !m.is_empty());
     let same = matches!(&adding.stage, AddStage::Pairing(v) if v.pairing_id == pairing.pairing_id);
-    let step_changed = !matches!(&adding.stage, AddStage::Pairing(v) if v.step.as_ref().map(|s| &s.id) == pairing.step.as_ref().map(|s| &s.id));
+    // An answer without a step (`"status":"pairing"`) keeps the step on screen.
+    let step_changed = pairing.step.as_ref().is_some_and(|step| {
+        !matches!(&adding.stage, AddStage::Pairing(v) if v.step.as_ref().map(|s| &s.id) == Some(&step.id))
+    });
     if !same || step_changed {
         let fields = pairing.step.as_ref().map(|s| s.fields.clone()).unwrap_or_default();
         adding.stage = AddStage::Pairing(PairingView {
@@ -1279,6 +1282,12 @@ mod tests {
         assert!(m(&mut s, ManageMsg::ContinuePairing).is_empty(), "no double Continue");
         let fx = hub(&mut s, AdminOp::ContinuePairing("p_7Hc2".to_owned()), json!({ "pairing_id": "p_7Hc2", "status": "pairing" }));
         assert_eq!(calls(&fx), vec![(AdminOp::PollPairing("p_7Hc2".to_owned()), "GET", "/v1/integrations/pairing/p_7Hc2".to_owned(), None, POLL_MS)]);
+        let AddStage::Pairing(view) = &s.manage.adding.as_ref().unwrap().stage else { panic!() };
+        assert_eq!(
+            view.step.as_ref().map(|st| st.id.as_str()),
+            Some("press_link_button"),
+            "an answer without a step keeps the step on screen"
+        );
 
         // The bridge saw no press: back to the step, with the hub's sentence.
         let fx = hub(&mut s, AdminOp::PollPairing("p_7Hc2".to_owned()), json!({
