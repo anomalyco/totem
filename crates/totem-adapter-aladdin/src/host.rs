@@ -57,7 +57,7 @@ use totem_adapter_vault::{is_valid_secret_name, EgressBroker, VaultStore};
 
 use crate::codec::{
     validate_door_id, AladdinApiMode, AladdinCodec, COVER_SCHEMA_TAG,
-    DEFAULT_CONFIRM_POLL_INTERVAL_MS, DEFAULT_CONFIRM_TIMEOUT_MS,
+    DEFAULT_CONFIRM_POLL_INTERVAL_MS, DEFAULT_CONFIRM_TIMEOUT_MS, DEFAULT_STARTUP_GRACE_MS,
 };
 
 /// Default cloud API host pattern, used by host configuration for an allowlist entry.
@@ -223,6 +223,13 @@ pub struct AladdinConfig {
     pub confirm_timeout: Duration,
     /// How long the host waits between two status reads while confirming a command.
     pub confirm_poll_interval: Duration,
+    /// How long a door may keep reporting its starting position before the command is treated
+    /// as reversed.
+    ///
+    /// Real Genie openers sound a UL-325 five second warning beep before moving and the cloud
+    /// reports a new state only after its next poll, so the historical three poll intervals are
+    /// too short. Defaults to 25 seconds.
+    pub startup_grace: Duration,
     /// Door id to relative thing key, for deployments that want human-readable paths.
     pub friendly_paths: Vec<(String, String)>,
 }
@@ -283,6 +290,7 @@ impl AladdinConfig {
             api_mode: AladdinApiMode::LegacyRest,
             confirm_timeout: Duration::from_millis(DEFAULT_CONFIRM_TIMEOUT_MS),
             confirm_poll_interval: Duration::from_millis(DEFAULT_CONFIRM_POLL_INTERVAL_MS),
+            startup_grace: Duration::from_millis(DEFAULT_STARTUP_GRACE_MS),
             friendly_paths: Vec::new(),
         })
     }
@@ -373,10 +381,22 @@ impl AladdinConfig {
 
     /// Sets how long the host waits between two status reads while confirming a command.
     ///
-    /// The startup grace period a door gets to begin moving is three of these intervals.
+    /// The startup grace period a door gets to begin moving is independent of this; set it with
+    /// [`with_startup_grace`](Self::with_startup_grace), which defaults to 25 seconds.
     #[must_use]
     pub fn with_confirm_poll_interval(mut self, interval: Duration) -> Self {
         self.confirm_poll_interval = interval;
+        self
+    }
+
+    /// Sets how long a door may keep reporting its starting position after a command.
+    ///
+    /// Real Genie openers sound a UL-325 warning beep before they move and the cloud reports a
+    /// new state only after its next poll, so a grace shorter than that falsely reports
+    /// `door_reversed`. Defaults to 25 seconds.
+    #[must_use]
+    pub fn with_startup_grace(mut self, grace: Duration) -> Self {
+        self.startup_grace = grace;
         self
     }
 
@@ -500,6 +520,7 @@ impl AladdinConfig {
         let codec = AladdinCodec::with_mode(self.api_mode)
             .with_confirm_timeout_ms(duration_to_ms(self.confirm_timeout))
             .with_confirm_poll_interval_ms(duration_to_ms(self.confirm_poll_interval))
+            .with_startup_grace_ms(duration_to_ms(self.startup_grace))
             .with_friendly_paths(self.friendly_paths.iter().cloned())
             .map_err(RuntimeError::Algebra)?;
 

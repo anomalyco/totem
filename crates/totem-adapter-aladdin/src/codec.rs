@@ -121,6 +121,15 @@ pub const DEFAULT_CONFIRM_POLL_INTERVAL_MS: u64 = 2_000;
 /// concludes the command did not take effect.
 pub const STARTUP_GRACE_INTERVALS: u64 = 3;
 
+/// Default startup grace period, in milliseconds.
+///
+/// Real Genie openers sound a UL-325 five second warning beep before they move, and the cloud
+/// takes a further moment to report the new state. Three two-second poll intervals (six
+/// seconds) are shorter than that, so a door that is opening or closing cleanly would otherwise
+/// be reported as `door_reversed`. Twenty-five seconds covers the warning beep and the cloud's
+/// polling lag.
+pub const DEFAULT_STARTUP_GRACE_MS: u64 = 25_000;
+
 /// Longest door number a key segment may encode. Real devices expose a handful of doors; the cap
 /// exists so a hostile number can never make a key segment absurdly long.
 pub const MAX_DOOR_NUMBER: u32 = 99;
@@ -708,6 +717,8 @@ pub struct AladdinCodec {
     confirm_timeout_ms: u64,
     /// How long the host waits between two status reads, in milliseconds.
     confirm_poll_interval_ms: u64,
+    /// Explicit startup grace period, in milliseconds. `None` means three poll intervals.
+    startup_grace_ms: Option<u64>,
     /// Door id (a key segment) to the relative thing key it is mounted as, in declaration
     /// order. Empty means every door is mounted as `doors/<door id>`.
     friendly_paths: Vec<(String, String)>,
@@ -738,6 +749,7 @@ impl AladdinCodec {
             mode,
             confirm_timeout_ms: DEFAULT_CONFIRM_TIMEOUT_MS,
             confirm_poll_interval_ms: DEFAULT_CONFIRM_POLL_INTERVAL_MS,
+            startup_grace_ms: None,
             friendly_paths: Vec::new(),
         }
     }
@@ -773,6 +785,21 @@ impl AladdinCodec {
     #[must_use]
     pub fn with_confirm_poll_interval_ms(mut self, interval_ms: u64) -> Self {
         self.confirm_poll_interval_ms = interval_ms;
+        self
+    }
+
+    /// Sets how long a door may keep reporting its starting position after a command was
+    /// accepted, in milliseconds.
+    ///
+    /// Real Genie openers sound a UL-325 five second warning beep and the cloud reports a new
+    /// state only after its next poll, so the historical three-poll-interval grace
+    /// ([`STARTUP_GRACE_INTERVALS`]) is too short: a door that is opening or closing cleanly can
+    /// still report its starting position and be mistaken for a reversal. The default is
+    /// [`DEFAULT_STARTUP_GRACE_MS`] (25 seconds) at the host level; a codec that never calls this
+    /// keeps three poll intervals.
+    #[must_use]
+    pub fn with_startup_grace_ms(mut self, grace_ms: u64) -> Self {
+        self.startup_grace_ms = Some(grace_ms);
         self
     }
 
@@ -980,8 +1007,10 @@ impl AladdinCodec {
 
     /// How long a door may keep reporting its starting position after a command was accepted.
     fn startup_grace_ms(&self) -> u64 {
-        self.confirm_poll_interval_ms
-            .saturating_mul(STARTUP_GRACE_INTERVALS)
+        self.startup_grace_ms.unwrap_or_else(|| {
+            self.confirm_poll_interval_ms
+                .saturating_mul(STARTUP_GRACE_INTERVALS)
+        })
     }
 
     /// Decodes one status response into the observed cover for `key`.
@@ -2810,6 +2839,43 @@ mod tests {
         assert_eq!(
             cover_verification_verdict("close", &open, attempt(0, 0), grace),
             CoverVerdict::Pending
+        );
+    }
+
+    #[test]
+    fn startup_grace_defaults_to_three_intervals_and_can_be_overridden() {
+        // The codec keeps its historical three-poll-interval grace unless a host configures one,
+        // so every existing codec unit test is unchanged.
+        let codec = AladdinCodec::genie_oauth2();
+        assert_eq!(
+            codec.startup_grace_ms(),
+            DEFAULT_CONFIRM_POLL_INTERVAL_MS * STARTUP_GRACE_INTERVALS
+        );
+
+        // Three intervals follow a tuned poll interval, and an explicit grace wins outright.
+        let tuned = AladdinCodec::genie_oauth2().with_confirm_poll_interval_ms(1_000);
+        assert_eq!(tuned.startup_grace_ms(), 3_000);
+        let explicit = tuned.with_startup_grace_ms(DEFAULT_STARTUP_GRACE_MS);
+        assert_eq!(explicit.startup_grace_ms(), DEFAULT_STARTUP_GRACE_MS);
+        assert_eq!(DEFAULT_STARTUP_GRACE_MS, 25_000);
+
+        // The default grace is not a delay in the end-state check: it changes how long the
+        // starting position stays plausible. A real opener still reports `closed` while its
+        // UL-325 warning beep sounds, which is exactly the false reversal this fixes.
+        let closed = CoverPayload {
+            state: Some("closed".to_string()),
+            position: Some(0.0),
+            ..CoverPayload::default()
+        };
+        assert_eq!(
+            cover_verification_verdict("open", &closed, attempt(3, 7_000), 6_000),
+            CoverVerdict::Reversed,
+            "the historical six-second grace calls a cleanly opening door reversed"
+        );
+        assert_eq!(
+            cover_verification_verdict("open", &closed, attempt(3, 7_000), 25_000),
+            CoverVerdict::Pending,
+            "twenty-five seconds keeps waiting through the beep and the cloud poll"
         );
     }
 

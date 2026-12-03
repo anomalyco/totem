@@ -1873,7 +1873,8 @@ async fn start_aladdin_adapter(
     .with_confirm_timeout(Duration::from_secs(aladdin.confirm_timeout_secs.max(1)))
     .with_confirm_poll_interval(Duration::from_millis(
         aladdin.confirm_poll_interval_ms.max(1),
-    ));
+    ))
+    .with_startup_grace(Duration::from_secs(aladdin.startup_grace_secs));
 
     if let Some(handle) = aladdin.api_key_secret_handle.as_ref() {
         config = config

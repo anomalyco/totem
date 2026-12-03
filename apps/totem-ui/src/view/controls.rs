@@ -178,6 +178,8 @@ pub fn dimmer_pill(k: &Kit, dark: bool, path: &str, name: &str, level: f32, widt
 /// Tone of a live `cover@1` status badge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoverBadgeTone {
+    /// The door is at rest (`Open` or `Closed`).
+    Resting,
     /// The door is moving right now.
     Motion,
     /// The device reported a fault.
@@ -186,18 +188,23 @@ pub enum CoverBadgeTone {
     Critical,
 }
 
-/// Small live status badge for a `cover@1` Thing (`Opening`, `Closing`, `Obstructed`, `Fault`).
+/// Small live status badge for a `cover@1` Thing (`Open`, `Closed`, `Opening`, `Closing`,
+/// `Obstructed`, `Fault`).
 ///
 /// A position alone cannot say whether a door is moving, stuck or blocked, so the state the
 /// adapter observed is surfaced next to the control instead of being inferred from the slider.
-pub fn cover_status_badge(
+///
+/// The caller supplies the element key: a row may show the live status next to the title and
+/// inside the control, and two elements may not share a key.
+pub fn cover_status_badge_keyed(
     k: &Kit,
     dark: bool,
-    path: &str,
+    key: String,
     label: &str,
     tone: CoverBadgeTone,
 ) -> El {
     let (bg, border, fg) = match tone {
+        CoverBadgeTone::Resting => (k.c.layer_02, k.c.border_muted, k.c.text_muted),
         CoverBadgeTone::Motion => (k.c.layer_02, k.c.border_base, k.c.text_muted),
         CoverBadgeTone::Warning => (k.c.layer_02, k.c.warning.border, k.c.text_base),
         CoverBadgeTone::Critical => (k.c.danger.bg.alpha(0.14), k.c.danger.border, k.c.text_base),
@@ -205,7 +212,7 @@ pub fn cover_status_badge(
     let _ = dark;
 
     el()
-        .key(format!("cover-badge-{path}"))
+        .key(key)
         .role("status")
         .label(label.to_owned())
         .h(20.0)
@@ -221,7 +228,8 @@ pub fn cover_status_badge(
                 .child(
                     text(label)
                         .font(TextStyle::new(11.0, 600.0).lh(14.0))
-                        .color(fg),
+                        .color(fg)
+                        .nowrap(),
                 ),
         )
 }

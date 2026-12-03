@@ -632,6 +632,101 @@ mod tests {
     }
 
     #[test]
+    fn a_long_error_never_clips_the_dismiss_action() {
+        let mut rt = make_runtime(true);
+        rt.state.last_error = Some(
+            "The bus refused the request because the adapter reported a confirmation timeout \
+             after the door never reached its requested end state; retry once the door is \
+             reachable and no obstruction is reported"
+                .to_owned(),
+        );
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+
+        let banner = rt
+            .presented("error-banner")
+            .expect("the error banner renders")
+            .0;
+        let dismiss = rt
+            .presented("error-dismiss")
+            .expect("the Dismiss action renders")
+            .0;
+        assert!(
+            dismiss[2] >= 79.0,
+            "Dismiss must keep its full width beside a long message: {dismiss:?}"
+        );
+        assert!(
+            dismiss[0] + dismiss[2] <= banner[0] + banner[2] + 0.5,
+            "Dismiss must stay inside the banner instead of being clipped: {dismiss:?} in {banner:?}"
+        );
+    }
+
+    #[test]
+    fn garage_door_control_is_one_status_badge_and_two_step_open_button() {
+        let mut rt = make_runtime(true);
+        // A binary garage door is not a position slider: one badge plus one action button.
+        assert!(
+            rt.find("cover-slider-/home/garage/main-door").is_none(),
+            "a binary cover must not render a percentage slider"
+        );
+        assert!(
+            rt.find("cover-control-badge-/home/garage/main-door")
+                .is_some(),
+            "the live status badge must render in the control slot"
+        );
+
+        // The longest status ("Obstructed") and the button must still fit the 184 pt control
+        // slot: clipping either one would hide a safety fact or the action.
+        rt.state.values.insert(
+            (
+                "/home/garage/main-door".to_owned(),
+                "cover@1".to_owned(),
+            ),
+            serde_json::json!({
+                "position": 0.0,
+                "state": "closed",
+                "obstruction": true
+            }),
+        );
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        let badge = rt
+            .presented("cover-control-badge-/home/garage/main-door")
+            .expect("status badge rect")
+            .0;
+        let button = rt
+            .presented("cover-btn-/home/garage/main-door")
+            .expect("cover action rect")
+            .0;
+        assert!(
+            button[0] + button[2] - badge[0] <= 184.5,
+            "the badge and action must fit the control slot: {badge:?} {button:?}"
+        );
+        assert!(button[2] >= 60.0, "the action must not be clipped: {button:?}");
+
+        // A bare click must not move the door; it only arms the inline strip.
+        click(&mut rt, "cover-btn-/home/garage/main-door");
+        assert!(
+            rt.state.cover_confirm.is_some(),
+            "the confirm strip must arm"
+        );
+        assert!(
+            rt.find("cover-confirm-/home/garage/main-door").is_some(),
+            "the confirm strip must render beneath the row"
+        );
+
+        // Cancelling closes the strip and sends nothing.
+        click(&mut rt, "cover-confirm-cancel-/home/garage/main-door");
+        assert!(rt.state.cover_confirm.is_none());
+        assert!(rt.find("cover-confirm-/home/garage/main-door").is_none());
+
+        // Re-arming and confirming actually requests the change.
+        click(&mut rt, "cover-btn-/home/garage/main-door");
+        click(&mut rt, "cover-confirm-yes-/home/garage/main-door");
+        assert!(rt.state.cover_confirm.is_none());
+    }
+
+    #[test]
     fn routine_prompt_bar_produces_a_reviewable_proposal_and_applies_it() {
         let mut rt = make_runtime(true);
         let (nx, ny) = rt.find("nav-routines").expect("routines nav");

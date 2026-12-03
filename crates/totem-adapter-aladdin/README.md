@@ -95,9 +95,11 @@ obstruction, a fault, a door that went back to `open`) is emitted on the bus fir
 
 Defaults: a 45 s timeout and a 2 s poll interval (`AladdinConfig::with_confirm_timeout`,
 `with_confirm_poll_interval`; the daemon exposes `confirm_timeout_secs` and
-`confirm_poll_interval_ms`). The startup grace period is three poll intervals, because a
-device legitimately still reports its starting position for a moment after a command is
-accepted.
+`confirm_poll_interval_ms`). The startup grace period defaults to **25 seconds**
+(`AladdinConfig::with_startup_grace`; the daemon exposes `startup_grace_secs`). Genie openers
+sound a UL-325 five second warning beep before moving and the cloud reports a new state only
+after its next poll, so the historical three poll intervals (six seconds) falsely reported a
+cleanly opening or closing door as `door_reversed`.
 
 `LegacyRest` deliberately keeps the historical single-request behaviour and declares no
 verification: its placeholder surface has no status read this crate can describe, and changing

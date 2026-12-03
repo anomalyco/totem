@@ -97,6 +97,12 @@ const PARTNER_CLOSE_PATH: &str = "/devices/dev-1/doors/1/command";
 const CONFIRM_INTERVAL: Duration = Duration::from_millis(200);
 /// How long a command may wait for its end state in these tests.
 const CONFIRM_TIMEOUT: Duration = Duration::from_millis(2_000);
+/// How long a door may keep reporting its starting position in these tests.
+///
+/// Three of the 200 ms poll intervals, as the codec's historical default, so a scripted
+/// reversal past this grace is still observed inside the two second timeout. The production
+/// host default is 25 seconds; these compressed timings keep the suite fast.
+const STARTUP_GRACE: Duration = Duration::from_millis(600);
 /// Bus deadline the confirmation tests submit their requests with.
 const REQUEST_DEADLINE_MS: u64 = 20_000;
 
@@ -583,7 +589,8 @@ async fn boot(initial_state: &str, register_credential: bool) -> Fixture {
     .expect("a safe door id is accepted")
     .with_api_mode(AladdinApiMode::GenieOAuth2)
     .with_confirm_poll_interval(CONFIRM_INTERVAL)
-    .with_confirm_timeout(CONFIRM_TIMEOUT);
+    .with_confirm_timeout(CONFIRM_TIMEOUT)
+    .with_startup_grace(STARTUP_GRACE);
 
     let interpreter = Arc::new(
         build_aladdin_adapter_with_broker(config, Arc::clone(&broker))

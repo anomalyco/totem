@@ -14,8 +14,8 @@ use crate::state::{
     HomeLayout, Msg, PendingApproval, Section, State, dispatch, human_thing_name,
 };
 use crate::view::controls::{
-    CoverBadgeTone, cover_position_pill, cover_status_badge, dimmer_pill, pill_action_button,
-    pill_action_button_compact, thermostat_pill,
+    CoverBadgeTone, cover_position_pill, cover_status_badge_keyed, dimmer_pill,
+    pill_action_button, pill_action_button_compact, thermostat_pill,
 };
 use crate::view::{
     GUTTER, error_banner, signal_danger, signal_warn, ty_device_title, ty_mono_strong,
@@ -368,14 +368,6 @@ fn device_row(
         (None, None) => None,
     };
     let control = project_consumer_control(s, k, dark, thing, &name, control_slot_w);
-    // A live cover status the subtitle cannot express on its own — the door is moving, blocked
-    // or faulted — is surfaced as a badge beside the title, so it is never hidden behind a
-    // position percentage.
-    let cover_badge = if accepts_schema(thing, "cover") {
-        CoverLive::read(s, path).badge()
-    } else {
-        None
-    };
     // An armed lock change renders as a full-width strip beneath the row rather than inside the
     // fixed control slot: the slot is narrower than the two actions, and clipping a safety
     // confirmation is never acceptable.
@@ -421,10 +413,7 @@ fn device_row(
                                         .color(k.c.text_base)
                                         .truncate()
                                         .shrink(),
-                                )
-                                .children(cover_badge.map(|(label, tone)| {
-                                    cover_status_badge(k, dark, path, &label, tone)
-                                })),
+                                ),
                         )
                         .children(subtitle.map(|sub| {
                             text(sub)
@@ -727,8 +716,10 @@ fn project_consumer_control(
         );
     }
 
-    // 4. Garage / Cover / Blinds: clean full-pill position fill-bar slider (matching dimmer geometry).
-    if accepts_schema(thing, "cover") || accepts_schema(thing, "blind") {
+    // 4. Blinds keep the full-pill position fill-bar slider: they are position-aware, not a
+    //    binary garage door, and a blind@1 Thing keeps this control even if it also accepts a
+    //    cover schema.
+    if accepts_schema(thing, "blind") {
         let (state, raw_pos) = cover_state_and_position(s, path);
         let base_pos = raw_pos.map(|p| p as f32).unwrap_or_else(|| match state {
             Some("open" | "opening") => 1.0,
@@ -742,7 +733,14 @@ fn project_consumer_control(
         return cover_position_pill(k, dark, path, name, pos, slot_w);
     }
 
-    // 5. Thermostat: sleek unified pill stepper.
+    // 5. Garage door (`cover@1`): one live status badge and ONE clean action button. Pressing it
+    //    only arms the inline two-step confirmation beneath the row; nothing is sent, and no
+    //    slider thumb moves to a position the door has not reached.
+    if accepts_schema(thing, "cover") {
+        return cover_action_control(s, k, dark, path);
+    }
+
+    // 6. Thermostat: sleek unified pill stepper.
     if accepts_schema(thing, "thermostat") {
         let target = s
             .latest_value(path, "thermostat@1")
@@ -751,7 +749,7 @@ fn project_consumer_control(
         return thermostat_pill(k, dark, path, name, target);
     }
 
-    // 6. Read-only sensors: crisp tabular readout.
+    // 7. Read-only sensors: crisp tabular readout.
     let mut parts: Vec<String> = energy_weather_parts(s, thing);
     if !weather_supplies(s, thing, "temperature_c")
         && emits("temperature@1")
@@ -811,6 +809,58 @@ fn project_consumer_control(
         .min_w(0.0)
         .shrink()
         .truncate()
+}
+
+/// Binary garage-door control: a live status badge and one crisp `Open` / `Close` button.
+///
+/// `cover@1` is `SafetyClass::Critical`, so the button never actuates anything itself. It arms
+/// the inline confirm strip beneath the row, exactly like the lock control, and the door only
+/// moves after the second, explicit confirmation.
+fn cover_action_control(s: &State, k: &Kit, dark: bool, path: &str) -> El {
+    let live = CoverLive::read(s, path);
+    let (_, position) = cover_state_and_position(s, path);
+    let (status, tone) = live.status_badge(position);
+    let should_close = matches!(live.state.as_deref(), Some("open" | "opening"))
+        || (live.state.is_none() && position.is_some_and(|p| p >= 0.5));
+    let (label, target) = if should_close {
+        ("Close", 0.0_f32)
+    } else {
+        ("Open", 1.0_f32)
+    };
+    let path_arm = path.to_owned();
+
+    row()
+        .key(format!("cover-action-{path}"))
+        .min_w(0.0)
+        .center_y()
+        .justify_end()
+        .gap(8.0)
+        .child(cover_status_badge_keyed(
+            k,
+            dark,
+            format!("cover-control-badge-{path}"),
+            &status,
+            tone,
+        ))
+        .child(pill_action_button(
+            k,
+            dark,
+            format!("cover-btn-{path}"),
+            label,
+            None,
+            true,
+            false,
+            move |s: &mut State, tx| {
+                dispatch(
+                    s,
+                    Msg::ArmCoverConfirm {
+                        path: path_arm.clone(),
+                        position: target,
+                    },
+                    tx,
+                );
+            },
+        ))
 }
 
 /// HomeKit-style second step for a lock change: says what will happen, then asks for one
@@ -997,18 +1047,26 @@ impl CoverLive {
         }
     }
 
-    /// The badge this door should show, if any: obstruction and fault win over motion.
-    fn badge(&self) -> Option<(String, CoverBadgeTone)> {
+    /// The badge this door should show. Obstruction and fault win over motion, motion wins over
+    /// a resting position, and a door that has not reported a state yet falls back to where its
+    /// position says it is.
+    fn status_badge(&self, position: Option<f64>) -> (String, CoverBadgeTone) {
         if self.obstruction {
-            return Some(("Obstructed".to_owned(), CoverBadgeTone::Critical));
+            return ("Obstructed".to_owned(), CoverBadgeTone::Critical);
         }
-        if let Some(fault) = self.fault.as_deref() {
-            return Some((format!("Fault · {fault}"), CoverBadgeTone::Warning));
+        if self.fault.is_some() {
+            return ("Fault".to_owned(), CoverBadgeTone::Warning);
         }
         match self.state.as_deref() {
-            Some("opening") => Some(("Opening".to_owned(), CoverBadgeTone::Motion)),
-            Some("closing") => Some(("Closing".to_owned(), CoverBadgeTone::Motion)),
-            _ => None,
+            Some("opening") => ("Opening".to_owned(), CoverBadgeTone::Motion),
+            Some("closing") => ("Closing".to_owned(), CoverBadgeTone::Motion),
+            Some("open") => ("Open".to_owned(), CoverBadgeTone::Resting),
+            Some("closed") => ("Closed".to_owned(), CoverBadgeTone::Resting),
+            _ => match position {
+                Some(p) if p <= 0.01 => ("Closed".to_owned(), CoverBadgeTone::Resting),
+                Some(_) => ("Open".to_owned(), CoverBadgeTone::Resting),
+                None => ("Unknown".to_owned(), CoverBadgeTone::Resting),
+            },
         }
     }
 
@@ -1080,29 +1138,51 @@ mod tests {
     }
 
     #[test]
-    fn obstruction_and_fault_win_over_motion_in_the_badge() {
+    fn obstruction_and_fault_win_over_motion_in_the_status_badge() {
         // An obstruction is the most important thing a door can report: it outranks both a
         // fault string and a moving state.
         assert_eq!(
-            live(Some("closing"), true, Some("device reported fault code 3")).badge(),
-            Some(("Obstructed".to_owned(), CoverBadgeTone::Critical))
+            live(Some("closing"), true, Some("device reported fault code 3"))
+                .status_badge(Some(0.5)),
+            ("Obstructed".to_owned(), CoverBadgeTone::Critical)
         );
         assert_eq!(
-            live(Some("closing"), false, Some("closed_timeout")).badge(),
-            Some(("Fault · closed_timeout".to_owned(), CoverBadgeTone::Warning))
+            live(Some("closing"), false, Some("closed_timeout")).status_badge(Some(0.5)),
+            ("Fault".to_owned(), CoverBadgeTone::Warning)
         );
         assert_eq!(
-            live(Some("opening"), false, None).badge(),
-            Some(("Opening".to_owned(), CoverBadgeTone::Motion))
+            live(Some("opening"), false, None).status_badge(Some(0.5)),
+            ("Opening".to_owned(), CoverBadgeTone::Motion)
         );
         assert_eq!(
-            live(Some("closing"), false, None).badge(),
-            Some(("Closing".to_owned(), CoverBadgeTone::Motion))
+            live(Some("closing"), false, None).status_badge(Some(0.5)),
+            ("Closing".to_owned(), CoverBadgeTone::Motion)
         );
-        // A resting door needs no badge: the subtitle already says where it is.
-        assert_eq!(live(Some("open"), false, None).badge(), None);
-        assert_eq!(live(Some("closed"), false, None).badge(), None);
-        assert_eq!(live(None, false, None).badge(), None);
+    }
+
+    #[test]
+    fn a_resting_door_names_its_end_state_in_the_badge() {
+        assert_eq!(
+            live(Some("open"), false, None).status_badge(Some(1.0)),
+            ("Open".to_owned(), CoverBadgeTone::Resting)
+        );
+        assert_eq!(
+            live(Some("closed"), false, None).status_badge(Some(0.0)),
+            ("Closed".to_owned(), CoverBadgeTone::Resting)
+        );
+        // Before the adapter has reported a state, the position still names the end state.
+        assert_eq!(
+            live(None, false, None).status_badge(Some(0.0)),
+            ("Closed".to_owned(), CoverBadgeTone::Resting)
+        );
+        assert_eq!(
+            live(None, false, None).status_badge(Some(1.0)),
+            ("Open".to_owned(), CoverBadgeTone::Resting)
+        );
+        assert_eq!(
+            live(None, false, None).status_badge(None),
+            ("Unknown".to_owned(), CoverBadgeTone::Resting)
+        );
     }
 
     #[test]

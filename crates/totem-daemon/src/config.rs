@@ -4318,6 +4318,13 @@ pub struct AladdinSection {
     pub confirm_timeout_secs: u64,
     /// How long the host waits between two status reads while confirming a command.
     pub confirm_poll_interval_ms: u64,
+    /// How long a door may keep reporting its starting position before the command is treated
+    /// as reversed.
+    ///
+    /// Real Genie openers sound a UL-325 five second warning beep before moving and the cloud
+    /// reports a new state only after its next poll, so three two-second poll intervals are too
+    /// short and falsely report `door_reversed`. Defaults to 25 seconds.
+    pub startup_grace_secs: u64,
     /// Door id to bus path, for deployments that want human-readable paths.
     ///
     /// A path may be written absolute (it must sit under `owned_prefix`) or relative to it. Every
@@ -4339,6 +4346,7 @@ impl Default for AladdinSection {
             owned_prefix: "/aladdin".to_string(),
             confirm_timeout_secs: 45,
             confirm_poll_interval_ms: 2_000,
+            startup_grace_secs: 25,
             friendly_paths: std::collections::BTreeMap::new(),
         }
     }
@@ -8213,9 +8221,33 @@ schema = "notification@1"
     }
 
     #[test]
+    fn aladdin_startup_grace_parses_and_overrides_the_25_second_default() {
+        let defaults = minimal_toml(
+            "[aladdin]\nenabled = true\napi_base_url = \"https://127.0.0.1:8443\"\n",
+        );
+        let config = DaemonConfig::from_toml_str_with_env(&defaults, |_| None)
+            .expect("the default aladdin section is valid");
+        assert_eq!(
+            config.aladdin.expect("aladdin section").startup_grace_secs,
+            25,
+            "a real Genie door needs the UL-325 warning beep plus cloud polling lag"
+        );
+
+        let overridden = minimal_toml(
+            "[aladdin]\nenabled = true\napi_mode = \"genie_mobile\"\napi_base_url = \"https://127.0.0.1:8443\"\nstartup_grace_secs = 40\n",
+        );
+        let config = DaemonConfig::from_toml_str_with_env(&overridden, |_| None)
+            .expect("an explicit startup grace is valid");
+        assert_eq!(
+            config.aladdin.expect("aladdin section").startup_grace_secs,
+            40
+        );
+    }
+
+    #[test]
     fn accepts_aladdin_genie_mobile_with_both_handles_and_friendly_paths() {
         let raw = minimal_toml(
-            "[aladdin]\nenabled = true\napi_mode = \"genie_mobile\"\napi_base_url = \"https://127.0.0.1:8443\"\nsecret_handle = \"secret://adapters/aladdin/token\"\napi_key_secret_handle = \"secret://adapters/aladdin/api-key\"\nowned_prefix = \"/home/aladdin/garage\"\ninitial_doors = [\"dev-1-1\"]\nconfirm_timeout_secs = 30\nconfirm_poll_interval_ms = 1000\n\n[aladdin.friendly_paths]\n\"dev-1-1\" = \"/home/aladdin/garage/garage_door\"\n",
+            "[aladdin]\nenabled = true\napi_mode = \"genie_mobile\"\napi_base_url = \"https://127.0.0.1:8443\"\nsecret_handle = \"secret://adapters/aladdin/token\"\napi_key_secret_handle = \"secret://adapters/aladdin/api-key\"\nowned_prefix = \"/home/aladdin/garage\"\ninitial_doors = [\"dev-1-1\"]\nconfirm_timeout_secs = 30\nconfirm_poll_interval_ms = 1000\nstartup_grace_secs = 20\n\n[aladdin.friendly_paths]\n\"dev-1-1\" = \"/home/aladdin/garage/garage_door\"\n",
         );
         let config = DaemonConfig::from_toml_str_with_env(&raw, |_| None)
             .expect("a complete Genie mobile section is valid");
@@ -8228,6 +8260,7 @@ schema = "notification@1"
         assert_eq!(aladdin.owned_prefix, "/home/aladdin/garage");
         assert_eq!(aladdin.confirm_timeout_secs, 30);
         assert_eq!(aladdin.confirm_poll_interval_ms, 1_000);
+        assert_eq!(aladdin.startup_grace_secs, 20);
         assert_eq!(
             aladdin.friendly_paths.get("dev-1-1").map(String::as_str),
             Some("/home/aladdin/garage/garage_door")

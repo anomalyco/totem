@@ -697,7 +697,10 @@ pub(super) fn error_banner(s: &State, k: &Kit) -> Option<El> {
                             .control_size(ControlSize::Small)
                             .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::DismissError, tx))
                             .build(k)
-                            .key("error-dismiss"),
+                            .key("error-dismiss")
+                            // A long error truncates; the action never does. Without an explicit
+                            // minimum the label was squeezed to "Dismi" beside a long message.
+                            .min_w(80.0),
                     ),
             )
             .child(el().w_full().h(1.0).fill(k.c.danger.border).a11y_hidden()),
