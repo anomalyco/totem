@@ -325,8 +325,10 @@ pub fn hub_part_problem(id: &str, raw: &str) -> String {
 /// Error chains from the integration crates nest wrappers such as
 /// `adapter 'hue' failed: adapter error: failed to bind ...`. Those wrappers are
 /// developer vocabulary, so they are stripped; a known cause (connection refused,
-/// timeout, DNS, permissions, missing file) is rephrased, and anything else keeps the
-/// innermost message with a capital first letter.
+/// timeout, DNS, permissions, missing file, an address outside the home network) is
+/// rephrased. Anything else keeps the innermost message with a capital first letter,
+/// unless it still reads like the hub's internals ([`reads_internal`]): then it becomes
+/// [`UNREADABLE_FAILURE`] and the detail stays in the debug log.
 pub fn plain_failure(raw: &str) -> String {
     let inner = strip_wrappers(raw);
     // Messages the hub wrote itself already name the setting; keep them whole.
@@ -341,15 +343,22 @@ pub fn plain_failure(raw: &str) -> String {
         ("did not become ready", "Could not connect: the device did not answer in time"),
         ("no route to host", "Could not connect: that address cannot be reached from this network"),
         ("network is unreachable", "Could not connect: that address cannot be reached from this network"),
+        ("host is down", "Could not connect: that address cannot be reached from this network"),
         ("failed to lookup address", "Could not connect: the device name could not be found on the network"),
         ("name or service not known", "Could not connect: the device name could not be found on the network"),
         ("nodename nor servname", "Could not connect: the device name could not be found on the network"),
-        ("permission denied", "Permission denied while opening a file or device"),
+        ("connection reset", "The device closed the connection. Check that it is on and working"),
+        ("broken pipe", "The device closed the connection. Check that it is on and working"),
+        // A saved key may only go to devices on the home network; an address outside it
+        // (including the documentation ranges) is refused before anything is sent.
+        ("exfiltration triangle", ADDRESS_NOT_LOCAL_FAILURE),
+        ("os error 13", "Permission denied while opening a file or device"),
         ("no such file or directory", "A file or device it needs does not exist"),
         ("not found in vault", "A saved sign-in it needs is missing from the vault"),
         ("certificate", "The device's security certificate was not accepted"),
         ("address already in use", "Its network port is already in use by another program"),
         ("unauthorized", "The device refused the saved sign-in"),
+        ("403 forbidden", "The device refused the saved sign-in"),
     ];
     for (needle, sentence) in known {
         if lower.contains(needle) {
@@ -359,7 +368,41 @@ pub fn plain_failure(raw: &str) -> String {
     if inner.is_empty() {
         return "Stopped working for an unknown reason".to_string();
     }
+    if reads_internal(inner) {
+        return UNREADABLE_FAILURE.to_string();
+    }
     capitalise(inner)
+}
+
+/// Shown for a key-carrying integration pointed at an address outside the home network.
+pub const ADDRESS_NOT_LOCAL_FAILURE: &str =
+    "Its address is not on your home network, so the hub will not send its saved key there. Use the device's address on your home network, like 192.168.1.20";
+
+/// Shown when a failure only has internal wording to offer.
+pub const UNREADABLE_FAILURE: &str =
+    "Could not start with these settings. Check them, then try again; the hub's debug log has the details";
+
+/// Words that belong to the hub's internals, never to a message for people.
+const INTERNAL_WORDS: &[&str] = &[
+    "adapter", "adapters", "manifest", "exfiltration", "egress", "principal", "principals",
+    "grant", "grants", "schema", "schemas", "kernel", "supervisor", "eventbus", "bus",
+    "owned_prefix", "sandbox", "capability", "capabilities", "thing", "things", "path",
+    "paths", "glob", "invariant", "flow", "flows", "daemon", "serde", "localonly", "unwrap",
+    "panicked",
+];
+
+/// Shapes of Debug formatting and internal references.
+const INTERNAL_SHAPES: &[&str] = &[
+    "secret://", "secret handle", "vault handle", "some(", "{", "}", "::", "deserializ",
+];
+
+/// `true` when `message` still uses the hub's internal vocabulary or Debug formatting.
+pub fn reads_internal(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    INTERNAL_SHAPES.iter().any(|shape| lower.contains(shape))
+        || lower
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|word| INTERNAL_WORDS.contains(&word))
 }
 
 fn strip_wrappers(raw: &str) -> &str {
@@ -372,9 +415,13 @@ fn strip_wrappers(raw: &str) -> &str {
             "core error: ",
             "adapter error: ",
             "i/o error: ",
+            "i/o: ",
+            "io error: ",
+            "transport error: ",
+            "runtime error: ",
         ] {
-            if let Some(stripped) = rest.strip_prefix(prefix) {
-                rest = stripped;
+            if rest.len() >= prefix.len() && rest[..prefix.len()].eq_ignore_ascii_case(prefix) {
+                rest = &rest[prefix.len()..];
             }
         }
         if let Some(after) = rest.strip_prefix("adapter '") {
@@ -541,6 +588,105 @@ mod tests {
             plain_failure("startup failed: cannot read /x/ca.pem (set in [lutron] ca_cert_path): it does not exist"),
             "Cannot read /x/ca.pem (set in [lutron] ca_cert_path): it does not exist"
         );
+    }
+
+    #[test]
+    fn internal_wording_never_reaches_people() {
+        // A Hue bridge at an address outside the home network.
+        assert_eq!(
+            plain_failure("adapter 'hue' failed: Manifest error: exfiltration triangle violation: direct secret 'hue_application_key' cannot be combined with internet egress 'LocalOnly { cidrs: [\"192.0.2.11/32\"] }'"),
+            ADDRESS_NOT_LOCAL_FAILURE
+        );
+        assert_eq!(
+            plain_failure("core error: permission denied: path '/x' is outside adapter owned_prefix '/y'"),
+            UNREADABLE_FAILURE
+        );
+        assert_eq!(
+            plain_failure("adapter error: operation timed out: http request failed"),
+            "Could not connect: the device did not answer in time"
+        );
+        assert!(!reads_internal("Nothing is answering, something is off"));
+        assert!(reads_internal("bad Thing at path /x"));
+    }
+
+    /// Every error message the integration crates, the core and the hub can produce, run
+    /// through [`plain_failure`] the way the hub does, must read as a plain sentence.
+    #[test]
+    fn every_error_message_in_the_workspace_becomes_plain_words() {
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut sources = Vec::new();
+        for entry in std::fs::read_dir(&crates).expect("crates folder") {
+            let dir = entry.expect("entry").path();
+            let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+            if name.starts_with("totem-adapter") || name == "totem-core" || name == "totem-daemon" {
+                collect_rs(&dir.join("src"), &mut sources);
+            }
+        }
+        let mut messages = Vec::new();
+        for file in &sources {
+            let text = std::fs::read_to_string(file).unwrap_or_default();
+            let mut rest = text.as_str();
+            while let Some(at) = rest.find("#[error(") {
+                rest = &rest[at + 8..];
+                let Some(open) = rest.find('"') else { break };
+                let body = &rest[open + 1..];
+                let mut end = 0;
+                let bytes = body.as_bytes();
+                while end < bytes.len() && !(bytes[end] == b'"' && (end == 0 || bytes[end - 1] != b'\\')) {
+                    end += 1;
+                }
+                messages.push(body[..end].to_string());
+            }
+        }
+        assert!(messages.len() > 300, "found only {} error messages", messages.len());
+        let banned = [
+            "adapter", "manifest", "exfiltration", "egress", "principal", "kernel", "supervisor",
+            "schema", "invariant", "secret://", "daemon",
+        ];
+        for template in messages {
+            let filled = fill_placeholders(&template);
+            for raw in [filled.clone(), format!("adapter 'x' failed: adapter error: {filled}")] {
+                let plain = plain_failure(&raw);
+                let lower = plain.to_ascii_lowercase();
+                for word in banned {
+                    assert!(!lower.contains(word), "{template:?} reads as {plain:?}");
+                }
+                assert!(!plain.contains('\u{2014}') && !plain.contains('\u{00B7}'), "{plain:?}");
+                assert!(!plain.contains('{') && !plain.contains("::"), "{plain:?}");
+            }
+        }
+    }
+
+    fn collect_rs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_rs(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// `{0}`, `{name}` and `{name:?}` become a neutral word, like a real value would.
+    fn fill_placeholders(template: &str) -> String {
+        let mut out = String::new();
+        let mut depth = 0;
+        for c in template.chars() {
+            match c {
+                '{' => {
+                    depth += 1;
+                    if depth == 1 {
+                        out.push_str("value");
+                    }
+                }
+                '}' if depth > 0 => depth -= 1,
+                _ if depth == 0 => out.push(c),
+                _ => {}
+            }
+        }
+        out
     }
 
     #[test]
