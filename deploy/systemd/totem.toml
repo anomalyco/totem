@@ -1,0 +1,39 @@
+# Totem hub configuration installed by deploy/install.sh as /etc/totem/totem.toml.
+#
+# It needs no environment variables. On first start the hub creates its access token
+# (/var/lib/totem/access-token) and vault key (/var/lib/totem/vault.key). Run
+# `sudo -u totem totemd token --config /etc/totem/totem.toml` for a sign-in link.
+#
+# After editing, run `sudo -u totem totemd check --config /etc/totem/totem.toml`, then
+# `sudo systemctl restart totem`. Every setting is described in docs/configuration.md.
+
+[daemon]
+bus_id = "home"
+# This computer only. To use the app from a phone or another computer on your network,
+# change this to "0.0.0.0:8787" and restart.
+bind_addr = "127.0.0.1:8787"
+data_dir = "/var/lib/totem"
+state_db = "/var/lib/totem/state.db"
+log_level = "info"
+
+[vault]
+enabled = true
+path = "/var/lib/totem/vault.bin"
+
+[recorder]
+enabled = true
+
+[clock]
+enabled = true
+
+[[clock.schedules]]
+name = "minute"
+interval_ms = 60000
+
+[flows]
+enabled = true
+
+[discovery]
+enabled = true
+mdns = true
+ssdp = false
