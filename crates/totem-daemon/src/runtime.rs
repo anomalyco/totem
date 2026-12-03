@@ -667,6 +667,8 @@ impl IntegrationRuntime {
 pub struct DaemonOptions {
     /// Replaces the Philips Hue link-button pairing (tests use a simulated bridge).
     pub hue_pairer: Option<Arc<dyn totem_adapter_setup::HuePairer>>,
+    /// Replaces the Lutron Caseta pairing (tests use a simulated Smart Bridge).
+    pub lutron_pairer: Option<Arc<dyn totem_adapter_setup::LutronPairer>>,
 }
 
 /// Builds a hub-part failure that names the part, the config key and the fix.
@@ -909,7 +911,7 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
             )?;
             start_hue_adapter(supervisor, grants, &hue).await
         }
-        "lutron" => start_lutron_adapter(supervisor, grants, section!(lutron)).await,
+        "lutron" => start_lutron_adapter(supervisor, grants, section!(lutron), vault).await,
         "insteon" => start_insteon_adapter(supervisor, grants, section!(insteon)).await,
         "homekit" => {
             let mut homekit = section!(homekit).clone();
@@ -994,7 +996,7 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
         "shelly" => start_shelly_adapters(supervisor, grants, section!(shelly), vault).await,
         "media" => start_media_adapter(supervisor, grants, section!(media), vault).await,
         "calendar" => start_calendar_adapter(supervisor, grants, section!(calendar), vault).await,
-        "camera" => start_camera_adapters(supervisor, grants, section!(camera)),
+        "camera" => start_camera_adapters(supervisor, grants, section!(camera), vault),
         "voice" => start_voice_adapters(supervisor, grants, section!(voice)).await,
         "zigbee" => {
             let mut zigbee = section!(zigbee).clone();
@@ -1415,6 +1417,7 @@ impl DaemonRuntime {
             base_config.clone(),
             merge.managed.clone(),
             options.hue_pairer.clone(),
+            options.lutron_pairer.clone(),
         );
         let found_watcher = Arc::new(crate::admin::FoundWatcher::new(admin.found_sink())?);
         start_guarded_root_adapter(
@@ -1921,10 +1924,35 @@ async fn start_lutron_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     lutron: &crate::config::LutronSection,
+    vault: Option<&Arc<VaultStore>>,
 ) -> Result<(), DaemonError> {
-    let ca = read_configured_file("lutron.ca_cert_path", &lutron.ca_cert_path).await?;
-    let cert = read_configured_file("lutron.client_cert_path", &lutron.client_cert_path).await?;
-    let key = read_configured_file("lutron.client_key_path", &lutron.client_key_path).await?;
+    // Paired from the app, the certificates live in the vault; set by hand, in files.
+    let pem = |field: &'static str, handle: &Option<String>, path_field: &'static str, path: &FsPath| {
+        let handle = handle.clone();
+        let path = path.to_path_buf();
+        async move {
+            match handle.as_deref() {
+                Some(handle) => resolve_config_secret(vault, field, "/adapters/lutron", handle)
+                    .map(String::into_bytes),
+                None => read_configured_file(path_field, &path).await,
+            }
+        }
+    };
+    let ca = pem("lutron.ca_cert_secret", &lutron.ca_cert_secret, "lutron.ca_cert_path", &lutron.ca_cert_path).await?;
+    let cert = pem(
+        "lutron.client_cert_secret",
+        &lutron.client_cert_secret,
+        "lutron.client_cert_path",
+        &lutron.client_cert_path,
+    )
+    .await?;
+    let key = pem(
+        "lutron.client_key_secret",
+        &lutron.client_key_secret,
+        "lutron.client_key_path",
+        &lutron.client_key_path,
+    )
+    .await?;
     let tls = leap_tls_config(
         lutron.host.as_str(),
         lutron.server_name.clone(),
@@ -3993,6 +4021,7 @@ fn start_camera_adapters(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     section: &crate::config::CameraSection,
+    vault: Option<&Arc<VaultStore>>,
 ) -> Result<(), DaemonError> {
     for camera in &section.cameras {
         let proxy_base = parse_url(&camera.proxy_base, "camera", "camera.proxy_base")?;
@@ -4037,8 +4066,15 @@ fn start_camera_adapters(
                 .as_deref()
                 .filter(|value| !value.trim().is_empty()),
         ) {
+            // Added from the app, the password is a vault handle; set by hand, `${VAR}`.
+            let password = resolve_config_secret(
+                vault,
+                "camera.password",
+                "/adapters/totem-adapter-camera",
+                password,
+            )?;
             onvif = onvif
-                .with_credentials(username, password)
+                .with_credentials(username, &password)
                 .map_err(|err| adapter_failed("camera", err))?;
         }
         if let Some(token) = camera.profile_token.as_deref() {

@@ -57,6 +57,13 @@ pub enum FieldKind {
     Toggle,
     /// One of `options`.
     Select,
+    /// A list of items that each take the sub-form in `fields`, such as one entry per device
+    /// ("Add another device"). The value is an array of objects keyed by the sub-fields' keys.
+    /// Items with a `name` sub-field are told apart by it: the hub turns it into a lowercase
+    /// word (`Porch light` becomes `porch-light`), names must differ, and a change that keeps
+    /// a name keeps that item's saved secrets. An error inside an item names the field as
+    /// `<group key>.<item index>.<field key>`.
+    Group,
 }
 
 /// One choice of a `select` field.
@@ -81,6 +88,17 @@ pub struct FormField {
     /// Present only for `select` fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<SelectOption>>,
+    /// Present only for `group` fields: the sub-form every item takes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(no_recursion)]
+    pub fields: Option<Vec<FormField>>,
+    /// Present only for `group` fields: the most items it takes. A required group needs at
+    /// least one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_items: Option<u32>,
+    /// Present only for `group` fields: the label of the button that adds an item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add_label: Option<String>,
 }
 
 /// One step a person takes while pairing.
@@ -196,7 +214,8 @@ pub struct IntegrationSettings {
     /// Current values of every non-secret field.
     #[schema(value_type = Object)]
     pub values: FieldValues,
-    /// One entry per secret field.
+    /// One entry per secret field. A secret of a group item is keyed
+    /// `<group key>.<item name>.<field key>`, for example `devices.kitchen.password`.
     pub secrets: std::collections::BTreeMap<String, SecretState>,
 }
 

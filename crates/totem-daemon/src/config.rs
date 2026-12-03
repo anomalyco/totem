@@ -463,7 +463,8 @@ fn reject_plaintext_camera_passwords(root: &toml::Value) -> Result<(), ConfigErr
         if trimmed.is_empty() {
             continue;
         }
-        if !is_strict_env_placeholder(trimmed) {
+        // A vault handle is resolved by the hub when it starts the camera.
+        if !is_strict_env_placeholder(trimmed) && !is_vault_handle(trimmed) {
             return Err(ConfigError::PlaintextSecretInConfig { field });
         }
     }
@@ -1053,6 +1054,19 @@ max_active_candidates = 32
                         return Err(ConfigError::Validation(format!(
                             "{field} must not be empty"
                         )));
+                    }
+                }
+                for (field, handle) in [
+                    ("lutron.ca_cert_secret", &lutron.ca_cert_secret),
+                    ("lutron.client_cert_secret", &lutron.client_cert_secret),
+                    ("lutron.client_key_secret", &lutron.client_key_secret),
+                ] {
+                    if let Some(handle) = handle.as_deref() {
+                        if !is_vault_handle(handle) {
+                            return Err(ConfigError::Validation(format!(
+                                "{field} must be a secret:// vault handle"
+                            )));
+                        }
                     }
                 }
             }
@@ -4374,6 +4388,13 @@ pub struct LutronSection {
     pub client_cert_path: PathBuf,
     /// Client private key presented to the processor.
     pub client_key_path: PathBuf,
+    /// The bridge's CA certificate as a `secret://` vault handle, used instead of
+    /// `ca_cert_path`. Pairing from the app seals the certificates there.
+    pub ca_cert_secret: Option<String>,
+    /// The client certificate as a `secret://` vault handle, instead of `client_cert_path`.
+    pub client_cert_secret: Option<String>,
+    /// The client private key as a `secret://` vault handle, instead of `client_key_path`.
+    pub client_key_secret: Option<String>,
     /// CIDR ranges the processor may resolve to.
     pub allowed_cidrs: Vec<String>,
     /// When `true`, mounts zones and occupancy sensors under `<owned_prefix>/<area>/<name>`.
@@ -4390,6 +4411,9 @@ impl Default for LutronSection {
             ca_cert_path: PathBuf::from("certs/lutron-ca.pem"),
             client_cert_path: PathBuf::from("certs/lutron-client.pem"),
             client_key_path: PathBuf::from("certs/lutron-client-key.pem"),
+            ca_cert_secret: None,
+            client_cert_secret: None,
+            client_key_secret: None,
             allowed_cidrs: Vec::new(),
             friendly_paths: false,
         }

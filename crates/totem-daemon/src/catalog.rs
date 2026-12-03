@@ -1,16 +1,23 @@
 //! What the app may add, and the forms it takes: the pure half of app-managed integrations.
 //!
-//! `config.rs` derives no schema, so every addable integration has a hand-written entry
-//! here. An entry names its app-facing fields, the steps a person takes, and how its
-//! values become the exact TOML section a person would write in totem.toml. Keeping the
-//! forms hand-written also keeps internal settings (owned prefixes, CIDR lists, client
-//! ids) out of the app: they are fixed here or derived from the address.
+//! `config.rs` derives no schema, so every integration has a hand-written entry here. An
+//! entry names its app-facing fields, the steps a person takes, and how its values become
+//! the exact TOML section a person would write in totem.toml. Keeping the forms
+//! hand-written also keeps internal settings (owned prefixes, CIDR lists, client ids,
+//! adapter names) out of the app: they are fixed here or derived from the address and the
+//! name a person gives each device.
+//!
+//! Every integration the hub can start is accounted for ([`spec`] and [`hub_part_reason`]):
+//! it is added with a form or a pairing, or it carries a worded reason why it is set up
+//! in totem.toml instead.
 //!
 //! Nothing here touches the disk, the vault or the network, so every rule is unit tested:
 //!
 //! - [`spec`] / [`catalog_ids`]: the catalog itself.
-//! - [`validate_values`]: field checks, including the home-network rule for addresses.
+//! - [`validate_values`]: field checks, including the home-network rule for addresses and
+//!   the "add another device" groups.
 //! - [`build_section`]: values and saved-secret handles to a TOML section.
+//! - [`secret_target`] / [`secret_value`]: where and how a typed secret is sealed.
 //! - [`values_from_config`]: the reverse, for the settings screen (never a secret).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,7 +44,10 @@ pub const WATCH_ONLY_MESSAGE: &str =
 /// Shown for Google Nest, which needs a sign-in the app cannot do.
 pub const NEEDS_CLOUD_SIGN_IN_MESSAGE: &str = "Google Nest needs a sign-in with your Google account, which the app can't do. You can set it up in the hub's totem.toml file; the Google Nest guide shows how.";
 
-/// Shown for every other integration that is set up only in totem.toml.
+/// Shown for Genie Aladdin Connect, which needs a sign-in the app cannot do.
+pub const ALADDIN_SIGN_IN_MESSAGE: &str = "Genie Aladdin Connect needs a sign-in with your Genie account, which the app can't do. You can set it up in the hub's totem.toml file; the Genie Aladdin Connect guide shows how.";
+
+/// Shown for an integration that is set up only in totem.toml and has no reason of its own.
 pub const CONFIG_FILE_MESSAGE: &str =
     "This integration is set up in the hub's totem.toml file. Its guide shows how.";
 
@@ -48,6 +58,9 @@ pub const MANAGED_BY_CONFIG_FILE_MESSAGE: &str =
 /// Default Apple Home bridge address when it is added from the app.
 pub const APPLE_HOME_BIND_ADDR: &str = "0.0.0.0:51826";
 
+/// Message when two devices in one form share a name.
+pub const DUPLICATE_NAME_MESSAGE: &str = "Give each device its own name.";
+
 /// How an addable integration gets its settings and secrets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Engine {
@@ -57,10 +70,24 @@ pub enum Engine {
     Flow(SetupFlowKind),
     /// Philips Hue: an address, then the bridge's link button.
     HueLink,
+    /// Lutron Caseta: an address, then the bridge's pairing button. The hub runs the
+    /// certificate exchange and keeps the certificates in its vault.
+    LutronLink,
     /// The Apple Home bridge: no form; the code is shown after it is turned on.
     AppleHome,
     /// Only through totem.toml.
     ConfigFile,
+}
+
+/// How a typed secret becomes the value sealed in the vault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seal {
+    /// As typed.
+    Plain,
+    /// `{"username": <the text field named here>, "password": <the secret>}`.
+    WithUser(&'static str),
+    /// The lowercase MD5 hex digest the device firmware expects instead of the password.
+    Md5Hex,
 }
 
 /// One app-facing field.
@@ -81,6 +108,17 @@ pub struct FieldSpec {
     pub ip_only: bool,
     /// `(value, label)` pairs for a select.
     pub options: &'static [(&'static str, &'static str)],
+    /// A select whose options are the serial ports the hub can see.
+    pub serial_ports: bool,
+    /// The sub-form of every item of a group.
+    pub items: &'static [FieldSpec],
+    /// The most items a group takes.
+    pub max_items: u32,
+    /// How a secret is sealed.
+    pub seal: Seal,
+    /// A text field that only feeds a secret ([`Seal::WithUser`]): never saved in the
+    /// section, so it is never read back.
+    pub feeds_secret: bool,
 }
 
 impl FieldSpec {
@@ -96,6 +134,11 @@ impl FieldSpec {
             range: None,
             ip_only: false,
             options: &[],
+            serial_ports: false,
+            items: &[],
+            max_items: 0,
+            seal: Seal::Plain,
+            feeds_secret: false,
         }
     }
 
@@ -110,22 +153,38 @@ impl FieldSpec {
         self
     }
 
-    /// The wire form shown in the catalog.
+    const fn ip_only(mut self) -> Self {
+        self.ip_only = true;
+        self
+    }
+
+    const fn sealed(mut self, seal: Seal) -> Self {
+        self.seal = seal;
+        self
+    }
+
+    const fn feeds_secret(mut self) -> Self {
+        self.feeds_secret = true;
+        self
+    }
+
+    /// The wire form shown in the catalog, with no serial ports to offer.
     pub fn form_field(&self) -> FormField {
-        let default = match self.kind {
-            FieldKind::Number => self.default_number.map(number_value),
-            FieldKind::Toggle => self.default_toggle.map(Value::Bool),
-            FieldKind::Select => self.options.first().map(|(value, _)| Value::from(*value)),
-            _ => None,
-        };
-        FormField {
-            key: self.key.to_string(),
-            label: self.label.to_string(),
-            kind: self.kind,
-            required: self.required,
-            help: self.help.to_string(),
-            default,
-            options: (self.kind == FieldKind::Select).then(|| {
+        self.form_field_with(&[])
+    }
+
+    /// The wire form shown in the catalog; a serial-port select offers `serial_ports`.
+    pub fn form_field_with(&self, serial_ports: &[String]) -> FormField {
+        let options: Option<Vec<SelectOption>> = (self.kind == FieldKind::Select).then(|| {
+            if self.serial_ports {
+                serial_ports
+                    .iter()
+                    .map(|port| SelectOption {
+                        value: port.clone(),
+                        label: port.clone(),
+                    })
+                    .collect()
+            } else {
                 self.options
                     .iter()
                     .map(|(value, label)| SelectOption {
@@ -133,10 +192,35 @@ impl FieldSpec {
                         label: (*label).to_string(),
                     })
                     .collect()
-            }),
+            }
+        });
+        let default = match self.kind {
+            FieldKind::Number => self.default_number.map(number_value),
+            FieldKind::Toggle => self.default_toggle.map(Value::Bool),
+            FieldKind::Select => options
+                .as_ref()
+                .and_then(|options| options.first())
+                .map(|option| Value::from(option.value.clone())),
+            _ => None,
+        };
+        let group = self.kind == FieldKind::Group;
+        FormField {
+            key: self.key.to_string(),
+            label: self.label.to_string(),
+            kind: self.kind,
+            required: self.required,
+            help: self.help.to_string(),
+            default,
+            options,
+            fields: group.then(|| self.items.iter().map(|item| item.form_field_with(serial_ports)).collect()),
+            max_items: group.then_some(self.max_items),
+            add_label: group.then(|| ADD_ANOTHER_LABEL.to_string()),
         }
     }
 }
+
+/// Label of the button that adds one more item to a group.
+pub const ADD_ANOTHER_LABEL: &str = "Add another device";
 
 fn number_value(number: f64) -> Value {
     if number.fract() == 0.0 && number.abs() < 1e15 {
@@ -179,6 +263,8 @@ pub struct Spec {
     pub steps: &'static [StepSpec],
     /// `true` when it can change something in the house (refused in watch-only mode).
     pub controls_devices: bool,
+    /// Why it is set up in totem.toml, for [`Engine::ConfigFile`].
+    pub reason: &'static str,
 }
 
 impl Spec {
@@ -186,7 +272,7 @@ impl Spec {
     pub fn add_method(&self) -> AddMethod {
         match self.engine {
             Engine::Generic | Engine::Flow(_) | Engine::AppleHome => AddMethod::Form,
-            Engine::HueLink => AddMethod::Pairing,
+            Engine::HueLink | Engine::LutronLink => AddMethod::Pairing,
             Engine::ConfigFile => AddMethod::ConfigFile,
         }
     }
@@ -196,18 +282,42 @@ impl Spec {
         self.engine != Engine::ConfigFile
     }
 
-    /// The field with `key`.
+    /// Whether it is added by a pairing with a button on the device.
+    pub fn paired(&self) -> bool {
+        matches!(self.engine, Engine::HueLink | Engine::LutronLink)
+    }
+
+    /// The top-level field with `key`.
     pub fn field(&self, key: &str) -> Option<&'static FieldSpec> {
         self.fields.iter().find(|field| field.key == key)
     }
 
+    /// The field a value key names: `password`, or `devices.<name>.password` inside a group.
+    pub fn field_at(&self, key: &str) -> Option<&'static FieldSpec> {
+        let mut parts = key.splitn(3, '.');
+        let first = parts.next()?;
+        match (parts.next(), parts.next()) {
+            (None, None) => self.field(first),
+            (Some(_), Some(item_key)) => self
+                .field(first)
+                .filter(|group| group.kind == FieldKind::Group)
+                .and_then(|group| group.items.iter().find(|item| item.key == item_key)),
+            _ => None,
+        }
+    }
+
     /// Why the app cannot add it, when it cannot.
     pub fn config_file_reason(&self) -> &'static str {
-        if self.connection == IntegrationConnection::Cloud && self.id == "nest" {
-            NEEDS_CLOUD_SIGN_IN_MESSAGE
-        } else {
+        if self.reason.is_empty() {
             CONFIG_FILE_MESSAGE
+        } else {
+            self.reason
         }
+    }
+
+    /// Whether the app cannot add it because it needs an online sign-in.
+    pub fn needs_cloud_sign_in(&self) -> bool {
+        self.engine == Engine::ConfigFile && self.connection == IntegrationConnection::Cloud
     }
 }
 
@@ -219,6 +329,24 @@ const fn secret(key: &'static str, label: &'static str, help: &'static str) -> F
     FieldSpec::base(key, label, FieldKind::Secret, help)
 }
 
+const fn toggle(key: &'static str, label: &'static str, help: &'static str, default: bool) -> FieldSpec {
+    let mut field = FieldSpec::base(key, label, FieldKind::Toggle, help);
+    field.default_toggle = Some(default);
+    field
+}
+
+const fn select(
+    key: &'static str,
+    label: &'static str,
+    help: &'static str,
+    options: &'static [(&'static str, &'static str)],
+) -> FieldSpec {
+    let mut field = FieldSpec::base(key, label, FieldKind::Select, help);
+    field.options = options;
+    field.required = true;
+    field
+}
+
 const fn host(label: &'static str, help: &'static str) -> FieldSpec {
     FieldSpec::base("host", label, FieldKind::Host, help).required()
 }
@@ -226,6 +354,30 @@ const fn host(label: &'static str, help: &'static str) -> FieldSpec {
 const fn port(default: f64, help: &'static str) -> FieldSpec {
     FieldSpec::base("port", "Port", FieldKind::Number, help).number(Some(default), 1.0, 65535.0)
 }
+
+const fn group(
+    key: &'static str,
+    label: &'static str,
+    help: &'static str,
+    items: &'static [FieldSpec],
+    max_items: u32,
+) -> FieldSpec {
+    let mut field = FieldSpec::base(key, label, FieldKind::Group, help).required();
+    field.items = items;
+    field.max_items = max_items;
+    field
+}
+
+/// The name every device in a group is given; it also names it in the hub.
+const DEVICE_NAME: FieldSpec = text(
+    "name",
+    "Name",
+    "A short name, like Kitchen. Each device needs its own.",
+)
+.required();
+
+/// Most devices one form takes.
+const MAX_DEVICES: u32 = 32;
 
 const LATITUDE: FieldSpec = FieldSpec::base(
     "latitude",
@@ -281,15 +433,12 @@ const HA_FIELDS: &[FieldSpec] = &[
         "Create a long-lived access token on your Home Assistant profile page, then paste it here.",
     )
     .required(),
-    FieldSpec {
-        default_toggle: Some(true),
-        ..FieldSpec::base(
-            "watch_only",
-            "Watch only",
-            FieldKind::Toggle,
-            "Show its devices here without controlling them.",
-        )
-    },
+    toggle(
+        "watch_only",
+        "Watch only",
+        "Show its devices here without controlling them.",
+        true,
+    ),
 ];
 
 const ESPHOME_FIELDS: &[FieldSpec] = &[
@@ -323,11 +472,13 @@ const HUE_FIELDS: &[FieldSpec] = &[host(
     "Shown in the Hue app under Settings, Bridges.",
 )];
 
+const LUTRON_FIELDS: &[FieldSpec] = &[host(
+    "Smart Bridge address",
+    "Shown in the Lutron app under Settings, Advanced, Integration, Network Settings.",
+)];
+
 const HOMEKIT_CONTROLLER_FIELDS: &[FieldSpec] = &[
-    FieldSpec {
-        ip_only: true,
-        ..host("Accessory address", "The accessory's address, for example 192.168.1.60.")
-    },
+    host("Accessory address", "The accessory's address, for example 192.168.1.60.").ip_only(),
     FieldSpec::base(
         "port",
         "Port",
@@ -344,10 +495,372 @@ const HOMEKIT_CONTROLLER_FIELDS: &[FieldSpec] = &[
     .required(),
 ];
 
+const INSTEON_FIELDS: &[FieldSpec] = &[{
+    let mut field = select(
+        "serial_port",
+        "Modem",
+        "The serial port the Insteon modem is plugged into. Plug it in first, then reopen this form if it is not listed.",
+        &[],
+    );
+    field.serial_ports = true;
+    field
+}];
+
+const SHELLY_ITEMS: &[FieldSpec] = &[
+    DEVICE_NAME,
+    host("Address", "The device's address, for example 192.168.1.21."),
+    select(
+        "family",
+        "Type",
+        "What the device switches.",
+        &[("switch", "Switch or plug"), ("light", "Dimmer"), ("cover", "Shutter or blind")],
+    ),
+    secret(
+        "password",
+        "Password",
+        "Only if you set a password on the device. Saved in the hub's vault.",
+    ),
+];
+
+const TPLINK_ITEMS: &[FieldSpec] = &[
+    DEVICE_NAME,
+    host("Address", "The device's address, for example 192.168.1.22."),
+    select(
+        "transport",
+        "Model",
+        "Older Kasa devices, or Tapo and newer Kasa devices.",
+        &[("kasa", "Older Kasa"), ("klap", "Tapo or newer Kasa")],
+    ),
+    text(
+        "email",
+        "TP-Link account email",
+        "For Tapo and newer Kasa devices. Kept in the hub's vault with the password.",
+    )
+    .feeds_secret(),
+    secret(
+        "password",
+        "TP-Link account password",
+        "For Tapo and newer Kasa devices. Saved in the hub's vault.",
+    )
+    .sealed(Seal::WithUser("email")),
+];
+
+const WLED_ITEMS: &[FieldSpec] = &[
+    DEVICE_NAME,
+    host("Address", "The controller's address, for example 192.168.1.91."),
+];
+
+const SONOS_ITEMS: &[FieldSpec] = &[
+    host("Address", "The speaker's address, for example 192.168.1.90."),
+    text(
+        "speaker_id",
+        "Speaker ID",
+        "Starts with RINCON_. The Sonos app shows it under the speaker's details.",
+    )
+    .required(),
+];
+
+const MEROSS_ITEMS: &[FieldSpec] = &[
+    DEVICE_NAME,
+    host("Address", "The device's address, for example 192.168.1.102."),
+    select(
+        "family",
+        "Type",
+        "What the device is.",
+        &[
+            ("plug", "Plug"),
+            ("outlet", "Power strip"),
+            ("bulb", "Bulb"),
+            ("garage", "Garage door opener"),
+        ],
+    ),
+    secret("key", "Device key", "The device's key. Saved in the hub's vault.").required(),
+];
+
+const SONOFF_ITEMS: &[FieldSpec] = &[
+    DEVICE_NAME,
+    host("Address", "The device's address, for example 192.168.1.101."),
+    text("device_id", "Device ID", "The device's eWeLink ID.").required(),
+    toggle("dimmer", "Dimmer", "Turn on for a dimmer.", false),
+    secret(
+        "key",
+        "Device key",
+        "Only for a device that encrypts its messages. Saved in the hub's vault.",
+    ),
+];
+
+const GOVEE_ITEMS: &[FieldSpec] = &[host(
+    "Address",
+    "A light's address, for example 192.168.1.97. Only needed when a light is not found on its own.",
+)
+.ip_only()];
+
+const LIFX_ITEMS: &[FieldSpec] = &[host(
+    "Address",
+    "A bulb's address, for example 192.168.1.40. Only needed when a bulb is not found on its own.",
+)
+.ip_only()];
+
+const TUYA_ITEMS: &[FieldSpec] = &[
+    DEVICE_NAME,
+    host("Address", "The device's address, for example 192.168.1.95."),
+    text("device_id", "Device ID", "From the Tuya developer site for your account.").required(),
+    secret(
+        "local_key",
+        "Local key",
+        "From the Tuya developer site for your account. Saved in the hub's vault.",
+    )
+    .required(),
+    select(
+        "version",
+        "Protocol version",
+        "Shown on the Tuya developer site. It is usually 3.3.",
+        &[("3.3", "3.3"), ("3.4", "3.4"), ("3.5", "3.5")],
+    ),
+];
+
+const BAMBU_ITEMS: &[FieldSpec] = &[
+    DEVICE_NAME,
+    host("Address", "The printer's address, shown on its screen under Network."),
+    text("serial", "Serial number", "Shown on the printer's screen under Device.").required(),
+    secret(
+        "access_code",
+        "Access code",
+        "Shown on the printer's screen under Network. Saved in the hub's vault.",
+    )
+    .required(),
+];
+
+const CAMERA_ITEMS: &[FieldSpec] = &[
+    DEVICE_NAME,
+    host("Address", "The camera's address, for example 192.168.1.80."),
+    text("username", "User name", "The camera's sign-in. Leave empty if it has none."),
+    secret(
+        "password",
+        "Password",
+        "The camera's sign-in, saved in the hub's vault. With a password the hub uses a secure connection.",
+    ),
+];
+
+const UPS_ITEMS: &[FieldSpec] = &[
+    host(
+        "Address",
+        "The computer running Network UPS Tools, as an IP address like 192.168.1.5.",
+    )
+    .ip_only(),
+    port(3493.0, "It is usually 3493."),
+];
+
+const APPLETV_ITEMS: &[FieldSpec] = &[
+    DEVICE_NAME,
+    host("Address", "The Apple TV's address, for example 192.168.1.92."),
+];
+
+const CAST_ITEMS: &[FieldSpec] = &[
+    DEVICE_NAME,
+    host("Address", "The device's address, for example 192.168.1.93."),
+];
+
+const TV_ITEMS: &[FieldSpec] = &[
+    DEVICE_NAME,
+    host("Address", "The TV's address, for example 192.168.1.94."),
+    select(
+        "brand",
+        "Brand",
+        "LG and Samsung TVs ask you to accept the hub on the TV screen the first time.",
+        &[("webos", "LG"), ("tizen", "Samsung"), ("bravia", "Sony"), ("roku", "Roku")],
+    ),
+    secret(
+        "key",
+        "Pre-shared key",
+        "Only for Sony TVs: the key set on the TV under Network, IP control. Saved in the hub's vault.",
+    ),
+];
+
+const FRIGATE_ITEMS: &[FieldSpec] = &[
+    DEVICE_NAME,
+    host("Address", "The Frigate server's or camera's address."),
+    select(
+        "backend",
+        "Type",
+        "A Frigate video recorder, or a Reolink camera.",
+        &[("frigate", "Frigate"), ("reolink", "Reolink camera")],
+    ),
+    text("username", "User name", "Only for Reolink cameras.").feeds_secret(),
+    secret(
+        "password",
+        "Password",
+        "Only for Reolink cameras. Saved in the hub's vault.",
+    )
+    .sealed(Seal::WithUser("username")),
+];
+
+const SOLAR_ITEMS: &[FieldSpec] = &[
+    DEVICE_NAME,
+    host("Address", "The device's address, for example 192.168.1.70."),
+    select(
+        "dialect",
+        "Type",
+        "What the device is.",
+        &[
+            ("envoy", "Enphase Envoy"),
+            ("sunspec", "SunSpec inverter"),
+            ("dsmr", "Smart meter reader"),
+        ],
+    ),
+    secret(
+        "token",
+        "Access token",
+        "Only for an Enphase Envoy that asks for one. Saved in the hub's vault.",
+    ),
+];
+
+const EV_ITEMS: &[FieldSpec] = &[
+    DEVICE_NAME,
+    host("Address", "The charger's address, for example 192.168.1.75."),
+    secret(
+        "password",
+        "Password",
+        "Only if the charger's web page has a password. Saved in the hub's vault.",
+    ),
+];
+
+const IRRIGATION_ITEMS: &[FieldSpec] = &[
+    DEVICE_NAME,
+    host("Address", "The controller's address, for example 192.168.1.76."),
+    secret(
+        "password",
+        "Password",
+        "The controller's password. It is opendoor unless you changed it. Saved in the hub's vault.",
+    )
+    .required()
+    .sealed(Seal::Md5Hex),
+];
+
+const VACUUM_ITEMS: &[FieldSpec] = &[
+    DEVICE_NAME,
+    host("Address", "The robot's address, for example 192.168.1.77."),
+];
+
+const HVAC_ITEMS: &[FieldSpec] = &[
+    DEVICE_NAME,
+    host("Address", "The unit's address, for example 192.168.1.78."),
+    select(
+        "kind",
+        "Type",
+        "Venstar thermostats, or Midea, MrCool and Carrier air conditioners with newer firmware.",
+        &[("venstar", "Venstar thermostat"), ("midea", "Midea air conditioner")],
+    ),
+];
+
+macro_rules! device_group {
+    ($items:expr, $help:expr) => {
+        &[group("devices", "Devices", $help, $items, MAX_DEVICES)]
+    };
+}
+
+const SHELLY_FIELDS: &[FieldSpec] = device_group!(SHELLY_ITEMS, "One entry per Shelly device.");
+const TPLINK_FIELDS: &[FieldSpec] = device_group!(TPLINK_ITEMS, "One entry per plug, switch or bulb.");
+const WLED_FIELDS: &[FieldSpec] = device_group!(WLED_ITEMS, "One entry per WLED controller.");
+const SONOS_FIELDS: &[FieldSpec] = device_group!(SONOS_ITEMS, "One entry per speaker.");
+const MEROSS_FIELDS: &[FieldSpec] = device_group!(MEROSS_ITEMS, "One entry per Meross device.");
+const SONOFF_FIELDS: &[FieldSpec] = device_group!(SONOFF_ITEMS, "One entry per Sonoff device in DIY mode.");
+const TUYA_FIELDS: &[FieldSpec] = device_group!(TUYA_ITEMS, "One entry per plug or switch.");
+const BAMBU_FIELDS: &[FieldSpec] = device_group!(BAMBU_ITEMS, "One entry per printer, with LAN mode turned on.");
+const APPLETV_FIELDS: &[FieldSpec] = device_group!(APPLETV_ITEMS, "One entry per Apple TV.");
+const CAST_FIELDS: &[FieldSpec] = device_group!(CAST_ITEMS, "One entry per speaker or screen.");
+const TV_FIELDS: &[FieldSpec] = device_group!(TV_ITEMS, "One entry per TV.");
+const FRIGATE_FIELDS: &[FieldSpec] = device_group!(FRIGATE_ITEMS, "One entry per recorder or camera.");
+const SOLAR_FIELDS: &[FieldSpec] = device_group!(SOLAR_ITEMS, "One entry per inverter or meter.");
+const EV_FIELDS: &[FieldSpec] = device_group!(EV_ITEMS, "One entry per OpenEVSE charger.");
+const IRRIGATION_FIELDS: &[FieldSpec] = device_group!(IRRIGATION_ITEMS, "One entry per OpenSprinkler controller.");
+const VACUUM_FIELDS: &[FieldSpec] = device_group!(VACUUM_ITEMS, "One entry per robot running Valetudo.");
+const HVAC_FIELDS: &[FieldSpec] = device_group!(HVAC_ITEMS, "One entry per thermostat or air conditioner.");
+const CAMERA_FIELDS: &[FieldSpec] = &[group(
+    "devices",
+    "Camera",
+    "One ONVIF camera. The media proxy must run on the hub's computer to carry the video. For more cameras, use Frigate or UniFi.",
+    CAMERA_ITEMS,
+    1,
+)];
+const UPS_FIELDS: &[FieldSpec] = &[group(
+    "servers",
+    "UPS servers",
+    "One entry per computer running Network UPS Tools.",
+    UPS_ITEMS,
+    MAX_DEVICES,
+)];
+const GOVEE_FIELDS: &[FieldSpec] = &[{
+    let mut field = group(
+        "lights",
+        "Lights to ask directly",
+        "Lights with LAN Control turned on are found on their own. Add one here only if it is not.",
+        GOVEE_ITEMS,
+        MAX_DEVICES,
+    );
+    field.required = false;
+    field
+}];
+const LIFX_FIELDS: &[FieldSpec] = &[{
+    let mut field = group(
+        "lights",
+        "Bulbs to ask directly",
+        "Bulbs are found on their own. Add one here only if it is not.",
+        LIFX_ITEMS,
+        MAX_DEVICES,
+    );
+    field.required = false;
+    field
+}];
+
+const UNIFI_FIELDS: &[FieldSpec] = &[
+    host("Console address", "The UniFi console's address, for example 192.168.1.1."),
+    port(443.0, "It is usually 443."),
+    secret(
+        "api_key",
+        "API key",
+        "Create one on the console under Settings, Control Plane, Integrations. Saved in the hub's vault.",
+    )
+    .required(),
+];
+
+const MEDIA_FIELDS: &[FieldSpec] = &[
+    host("Server address", "The media server's address, for example 192.168.1.79."),
+    port(80.0, "The port of its web control page."),
+    secret(
+        "token",
+        "Access token",
+        "Only if the server asks for one. With a token the hub uses a secure connection. Saved in the hub's vault.",
+    ),
+];
+
+const CALENDAR_FIELDS: &[FieldSpec] = &[
+    host("Server address", "The computer that serves the calendar, for example 192.168.1.81."),
+    port(443.0, "It is usually 443."),
+    text(
+        "feed_path",
+        "Calendar address on the server",
+        "The part after the server, starting with /, like /calendars/home.ics.",
+    )
+    .required(),
+    secret(
+        "token",
+        "Access token",
+        "Only if the server asks for one. Saved in the hub's vault.",
+    ),
+];
+
 const HUE_STEPS: &[StepSpec] = &[StepSpec {
     id: "press_link_button",
     title: "Press the link button",
     message: "Press the round button on top of the bridge, then select Continue.",
+    physical: true,
+}];
+
+const LUTRON_STEPS: &[StepSpec] = &[StepSpec {
+    id: "press_pairing_button",
+    title: "Press the pairing button",
+    message: "Press and release the small button on the back of the Smart Bridge, then select Continue within a minute.",
     physical: true,
 }];
 
@@ -360,8 +873,8 @@ const APPLE_HOME_STEPS: &[StepSpec] = &[StepSpec {
 
 /// Every integration id the catalog lists, in display order.
 ///
-/// The hub's own parts (`discovery`, `setup`, `config`, `backup`, `diagnostics`,
-/// `helpers`, `health`) are not integrations a person adds, so they are not listed.
+/// The hub's own parts ([`hub_part_reason`]) are not integrations a person adds, so they are
+/// not listed.
 pub fn catalog_ids() -> impl Iterator<Item = &'static str> {
     crate::integrations::INTEGRATION_IDS
         .iter()
@@ -372,6 +885,20 @@ pub fn catalog_ids() -> impl Iterator<Item = &'static str> {
 /// Ids the app can add, change and remove.
 pub fn addable_ids() -> impl Iterator<Item = &'static str> {
     catalog_ids().filter(|id| spec(id).is_some_and(|spec| spec.addable()))
+}
+
+/// Why a hub part the hub starts like an integration is not in the catalog.
+pub fn hub_part_reason(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "discovery" => "Device discovery is part of the hub: it finds devices for the other integrations.",
+        "setup" => "Guided setup is part of the hub: the app's own add screens do the same job.",
+        "config" => "The home layout is part of the hub, changed from the app's rooms.",
+        "backup" => "Backups are part of the hub, made with totemd backup.",
+        "diagnostics" => "Diagnostics are part of the hub and always watch the other integrations.",
+        "helpers" => "Helpers are values you define for routines, set up in the hub's totem.toml file.",
+        "health" => "Home health is part of the hub and checks batteries and devices that went quiet.",
+        _ => return None,
+    })
 }
 
 /// The catalog entry for `id`, or `None` for hub parts and unknown ids.
@@ -407,12 +934,38 @@ pub fn spec(id: &str) -> Option<Spec> {
                 | "room_presence"
                 | "ha_bridge"
         ),
+        reason: config_file_reason(id),
     };
     let (engine, fields, steps): (Engine, &'static [FieldSpec], &'static [StepSpec]) = match id {
         "weather" | "sun" => (Engine::Generic, LOCATION_FIELDS, &[]),
         "zwave" => (Engine::Generic, ZWAVE_FIELDS, &[]),
         "zigbee" => (Engine::Generic, ZIGBEE_FIELDS, &[]),
-        "lifx" => (Engine::Generic, &[], &[]),
+        "lifx" => (Engine::Generic, LIFX_FIELDS, &[]),
+        "govee" => (Engine::Generic, GOVEE_FIELDS, &[]),
+        "ble" => (Engine::Generic, &[], &[]),
+        "insteon" => (Engine::Generic, INSTEON_FIELDS, &[]),
+        "shelly" => (Engine::Generic, SHELLY_FIELDS, &[]),
+        "tplink" => (Engine::Generic, TPLINK_FIELDS, &[]),
+        "wled" => (Engine::Generic, WLED_FIELDS, &[]),
+        "sonos" => (Engine::Generic, SONOS_FIELDS, &[]),
+        "meross" => (Engine::Generic, MEROSS_FIELDS, &[]),
+        "sonoff" => (Engine::Generic, SONOFF_FIELDS, &[]),
+        "tuya" => (Engine::Generic, TUYA_FIELDS, &[]),
+        "bambu" => (Engine::Generic, BAMBU_FIELDS, &[]),
+        "camera" => (Engine::Generic, CAMERA_FIELDS, &[]),
+        "ups" => (Engine::Generic, UPS_FIELDS, &[]),
+        "appletv" => (Engine::Generic, APPLETV_FIELDS, &[]),
+        "cast" => (Engine::Generic, CAST_FIELDS, &[]),
+        "tv" => (Engine::Generic, TV_FIELDS, &[]),
+        "frigate" => (Engine::Generic, FRIGATE_FIELDS, &[]),
+        "solar" => (Engine::Generic, SOLAR_FIELDS, &[]),
+        "ev" => (Engine::Generic, EV_FIELDS, &[]),
+        "irrigation" => (Engine::Generic, IRRIGATION_FIELDS, &[]),
+        "vacuum" => (Engine::Generic, VACUUM_FIELDS, &[]),
+        "hvac" => (Engine::Generic, HVAC_FIELDS, &[]),
+        "unifi" => (Engine::Generic, UNIFI_FIELDS, &[]),
+        "media" => (Engine::Generic, MEDIA_FIELDS, &[]),
+        "calendar" => (Engine::Generic, CALENDAR_FIELDS, &[]),
         "ha_bridge" => (Engine::Flow(SetupFlowKind::HomeAssistantMirror), HA_FIELDS, &[]),
         "esphome" => (Engine::Flow(SetupFlowKind::EsphomeNode), ESPHOME_FIELDS, &[]),
         "mqtt" => (Engine::Flow(SetupFlowKind::MqttBroker), MQTT_FIELDS, &[]),
@@ -423,6 +976,7 @@ pub fn spec(id: &str) -> Option<Spec> {
             &[],
         ),
         "hue" => (Engine::HueLink, HUE_FIELDS, HUE_STEPS),
+        "lutron" => (Engine::LutronLink, LUTRON_FIELDS, LUTRON_STEPS),
         "homekit" => (Engine::AppleHome, &[], APPLE_HOME_STEPS),
         _ => (Engine::ConfigFile, &[], &[]),
     };
@@ -430,6 +984,26 @@ pub fn spec(id: &str) -> Option<Spec> {
     spec.fields = fields;
     spec.steps = steps;
     Some(spec)
+}
+
+/// Why an integration is set up in totem.toml; empty for the ones the app adds.
+fn config_file_reason(id: &str) -> &'static str {
+    match id {
+        "nest" => NEEDS_CLOUD_SIGN_IN_MESSAGE,
+        "aladdin" => ALADDIN_SIGN_IN_MESSAGE,
+        "http" => "Webhooks and web polling are built from your own rules for each address, so they are set up in the hub's totem.toml file. Its guide shows how.",
+        "notify" => "Notifications need a service and its sign-in chosen for each channel, so they are set up in the hub's totem.toml file. Its guide shows how.",
+        "presence" => "Presence needs the people in your home and the places to watch, so it is set up in the hub's totem.toml file. Its guide shows how.",
+        "energy" => "Energy needs to know which devices measure what, so it is set up in the hub's totem.toml file. Its guide shows how.",
+        "voice" => "Voice control needs speech services and a list of what it may control, so it is set up in the hub's totem.toml file. Its guide shows how.",
+        "alarm" => "An alarm needs its sensors, codes and sirens chosen one by one, so it is set up in the hub's totem.toml file. Its guide shows how.",
+        "adaptive_lighting" => "Adaptive lighting needs the lights and the daily curve for each group, so it is set up in the hub's totem.toml file. Its guide shows how.",
+        "powercalc" => "Power estimates need a model for each device, so they are set up in the hub's totem.toml file. Its guide shows how.",
+        "scheduler" => "Schedules are made of your own times and days, so they are set up in the hub's totem.toml file. Its guide shows how.",
+        "room_presence" => "Room presence needs each Bluetooth scanner placed and measured in its room, so it is set up in the hub's totem.toml file. Its guide shows how.",
+        "federation" => "Linking hubs needs an access token from the other hub, so it is set up in the hub's totem.toml file. Its guide shows how.",
+        _ => "",
+    }
 }
 
 /// `(static id, category, summary)` for every listed id.
@@ -454,8 +1028,8 @@ fn describe(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "energy" => ("energy", "energy", "Energy use and prices."),
         "shelly" => ("shelly", "lights", "Shelly switches, plugs and meters."),
         "media" => ("media", "media", "Media players with a web control page."),
-        "calendar" => ("calendar", "other", "Events from a calendar feed."),
-        "camera" => ("camera", "security", "Cameras that support ONVIF."),
+        "calendar" => ("calendar", "other", "Events from a calendar feed on your network."),
+        "camera" => ("camera", "security", "A camera that supports ONVIF."),
         "voice" => ("voice", "other", "Talk to the hub through a voice satellite."),
         "zigbee" => ("zigbee", "hubs", "Zigbee devices through Zigbee2MQTT."),
         "sonos" => ("sonos", "media", "Sonos speakers."),
@@ -465,7 +1039,7 @@ fn describe(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "appletv" => ("appletv", "media", "Apple TV."),
         "cast" => ("cast", "media", "Google Cast speakers and screens."),
         "unifi" => ("unifi", "security", "UniFi network and camera status."),
-        "ble" => ("ble", "sensors", "Bluetooth temperature and humidity sensors."),
+        "ble" => ("ble", "sensors", "Bluetooth temperature and humidity sensors, heard through ESPHome Bluetooth proxies."),
         "tv" => ("tv", "media", "Smart TVs from LG, Samsung, Sony and Roku."),
         "tuya" => ("tuya", "lights", "Tuya plugs, switches and lights on your network."),
         "frigate" => ("frigate", "security", "Motion and person alerts from Frigate."),
@@ -482,7 +1056,7 @@ fn describe(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "nest" => ("nest", "climate", "Google Nest thermostats and cameras."),
         "sonoff" => ("sonoff", "lights", "Sonoff switches and plugs on your network."),
         "meross" => ("meross", "lights", "Meross plugs and switches on your network."),
-        "govee" => ("govee", "lights", "Govee lights on your network."),
+        "govee" => ("govee", "lights", "Govee lights on your network. They are found on their own."),
         "bambu" => ("bambu", "other", "Bambu Lab 3D printers."),
         "hvac" => ("hvac", "climate", "Thermostats, heat pumps and air conditioners."),
         "federation" => ("federation", "hubs", "Other Totem hubs linked to this one."),
@@ -496,7 +1070,7 @@ fn describe(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
 pub struct FieldError {
     /// `invalid_field` or `host_not_local`.
     pub code: &'static str,
-    /// The app-facing field key.
+    /// The app-facing field key; `devices.1.host` for a field of the second device.
     pub field: String,
     /// One plain sentence.
     pub message: String,
@@ -510,15 +1084,26 @@ impl FieldError {
             message: message.into(),
         }
     }
+
+    fn at(mut self, group: &str, index: usize) -> Self {
+        self.field = format!("{group}.{index}.{}", self.field);
+        self
+    }
 }
 
 /// Checked values: non-secret values and secrets kept apart.
+///
+/// A group's items are an array under the group's key, each item an object of its
+/// non-secret values with its `name` already turned into a [`slug`]. A secret inside an
+/// item is keyed `<group>.<item name>.<field>`.
 #[derive(Default, Clone)]
 pub struct Validated {
     /// Non-secret values, keyed by field key.
     pub values: BTreeMap<String, Value>,
     /// Secrets that were sent, keyed by field key.
     pub secrets: BTreeMap<String, Zeroizing<String>>,
+    /// Text that only feeds a secret ([`FieldSpec::feeds_secret`]), keyed like a secret.
+    pub secret_inputs: BTreeMap<String, Zeroizing<String>>,
 }
 
 impl std::fmt::Debug for Validated {
@@ -526,6 +1111,7 @@ impl std::fmt::Debug for Validated {
         f.debug_struct("Validated")
             .field("values", &self.values)
             .field("secrets", &self.secrets.keys().collect::<Vec<_>>())
+            .field("secret_inputs", &self.secret_inputs.keys().collect::<Vec<_>>())
             .finish()
     }
 }
@@ -550,6 +1136,24 @@ impl Validated {
     pub fn toggle(&self, key: &str) -> Option<bool> {
         self.values.get(key).and_then(Value::as_bool)
     }
+
+    /// The items of a group.
+    pub fn items(&self, key: &str) -> Vec<&serde_json::Map<String, Value>> {
+        self.values
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_object).collect())
+            .unwrap_or_default()
+    }
+}
+
+/// What checking a form needs besides the values.
+#[derive(Debug, Clone, Copy)]
+pub struct FormContext<'a> {
+    /// Home-network ranges addresses must be in.
+    pub local_cidrs: &'a [String],
+    /// Serial ports the hub can see.
+    pub serial_ports: &'a [String],
 }
 
 /// Longest accepted text value.
@@ -558,11 +1162,29 @@ const MAX_TEXT_CHARS: usize = 256;
 const MAX_SECRET_BYTES: usize = 4096;
 /// Longest accepted address.
 const MAX_HOST_CHARS: usize = 253;
+/// Longest device name, after it became a slug.
+const MAX_SLUG_CHARS: usize = 40;
+
+/// Turns a device name into the lowercase word the hub names it by: `Kitchen relay` becomes
+/// `kitchen-relay`. `None` when nothing usable is left.
+pub fn slug(name: &str) -> Option<String> {
+    let mut out = String::new();
+    for c in name.trim().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    let out: String = out.trim_end_matches('-').chars().take(MAX_SLUG_CHARS).collect();
+    let out = out.trim_end_matches('-').to_string();
+    (!out.is_empty()).then_some(out)
+}
 
 /// Checks `submitted` against `spec`.
 ///
 /// `current` holds the saved non-secret values (on a change, unsent fields keep them) and
-/// `saved_secrets` the secret fields that already have a saved value, which a change may
+/// `saved_secrets` the secret keys that already have a saved value, which a change may
 /// leave out. Unknown keys are refused, so a request can never set a setting the form does
 /// not show. One error is returned at a time, in field order.
 pub fn validate_values(
@@ -570,7 +1192,7 @@ pub fn validate_values(
     submitted: &FieldValues,
     current: &BTreeMap<String, Value>,
     saved_secrets: &BTreeSet<String>,
-    local_cidrs: &[String],
+    ctx: &FormContext<'_>,
 ) -> Result<Validated, FieldError> {
     if let Some(unknown) = submitted.keys().find(|key| spec.field(key).is_none()) {
         return Err(FieldError::invalid(
@@ -581,31 +1203,191 @@ pub fn validate_values(
     let mut out = Validated::default();
     for field in spec.fields {
         let sent = submitted.get(field.key).filter(|value| !is_blank(value));
-        let value = match (sent, field.kind) {
-            (Some(value), FieldKind::Secret) => {
-                out.secrets
-                    .insert(field.key.to_string(), check_secret(field, value)?);
-                continue;
-            }
-            (None, FieldKind::Secret) => {
-                if field.required && !saved_secrets.contains(field.key) {
-                    return Err(missing(field));
-                }
-                continue;
-            }
-            (Some(value), _) => check_value(field, value, local_cidrs)?,
-            (None, _) => match current.get(field.key) {
-                Some(saved) => saved.clone(),
-                None if field.required => return Err(missing(field)),
-                None => match field.form_field().default {
-                    Some(default) => default,
-                    None => continue,
-                },
-            },
-        };
-        out.values.insert(field.key.to_string(), value);
+        if field.kind == FieldKind::Group {
+            let items = match sent {
+                Some(value) => value.clone(),
+                None => current.get(field.key).cloned().unwrap_or(Value::Array(Vec::new())),
+            };
+            check_group(field, &items, saved_secrets, ctx, &mut out)?;
+            continue;
+        }
+        check_field(field, sent, current.get(field.key), saved_secrets, ctx, field.key, &mut out)?;
     }
     Ok(out)
+}
+
+/// Checks one top-level or item field and stores it in `out` under `key`.
+fn check_field(
+    field: &FieldSpec,
+    sent: Option<&Value>,
+    saved: Option<&Value>,
+    saved_secrets: &BTreeSet<String>,
+    ctx: &FormContext<'_>,
+    key: &str,
+    out: &mut Validated,
+) -> Result<(), FieldError> {
+    match (sent, field.kind) {
+        (Some(value), FieldKind::Secret) => {
+            out.secrets.insert(key.to_string(), check_secret(field, value)?);
+            Ok(())
+        }
+        (None, FieldKind::Secret) => {
+            if field.required && !saved_secrets.contains(key) {
+                return Err(missing(field));
+            }
+            Ok(())
+        }
+        (Some(value), FieldKind::Text) if field.feeds_secret => {
+            let text = check_value(field, value, ctx)?;
+            if let Some(text) = text.as_str().filter(|text| !text.is_empty()) {
+                out.secret_inputs.insert(key.to_string(), Zeroizing::new(text.to_string()));
+            }
+            Ok(())
+        }
+        (None, FieldKind::Text) if field.feeds_secret => Ok(()),
+        (Some(value), _) => {
+            let checked = check_value(field, value, ctx)?;
+            out.values.insert(key.to_string(), checked);
+            Ok(())
+        }
+        (None, _) => {
+            let value = match saved {
+                Some(saved) => saved.clone(),
+                None if field.required => return Err(missing(field)),
+                None => match field.form_field_with(ctx.serial_ports).default {
+                    Some(default) => default,
+                    None => return Ok(()),
+                },
+            };
+            out.values.insert(key.to_string(), value);
+            Ok(())
+        }
+    }
+}
+
+/// Checks a group's items: each item against the group's sub-form, names unique.
+fn check_group(
+    group: &FieldSpec,
+    items: &Value,
+    saved_secrets: &BTreeSet<String>,
+    ctx: &FormContext<'_>,
+    out: &mut Validated,
+) -> Result<(), FieldError> {
+    let Some(items) = items.as_array() else {
+        return Err(FieldError::invalid(group.key, "Add the devices as a list."));
+    };
+    if items.is_empty() && group.required {
+        return Err(FieldError::invalid(group.key, "Add at least one device."));
+    }
+    if items.len() > group.max_items as usize {
+        return Err(FieldError::invalid(
+            group.key,
+            format!("This form takes at most {} devices.", group.max_items),
+        ));
+    }
+    let named = group.items.iter().any(|item| item.key == "name");
+    let mut names = BTreeSet::new();
+    let mut checked_items = Vec::with_capacity(items.len());
+    for (index, raw) in items.iter().enumerate() {
+        let Some(item) = raw.as_object() else {
+            return Err(FieldError::invalid(group.key, "Fill in each device's details."));
+        };
+        if let Some(unknown) = item.keys().find(|key| !group.items.iter().any(|f| f.key == key.as_str())) {
+            return Err(FieldError::invalid(
+                unknown,
+                "That setting is not part of this form. Update the app and try again.",
+            )
+            .at(group.key, index));
+        }
+        let name = if named {
+            let raw_name = item.get("name").and_then(Value::as_str).unwrap_or_default();
+            let Some(name) = slug(raw_name) else {
+                return Err(FieldError::invalid("name", "Enter a name, like Kitchen.").at(group.key, index));
+            };
+            if !names.insert(name.clone()) {
+                return Err(FieldError::invalid("name", DUPLICATE_NAME_MESSAGE).at(group.key, index));
+            }
+            Some(name)
+        } else {
+            None
+        };
+        let mut checked = Validated::default();
+        for field in group.items {
+            if field.key == "name" {
+                continue;
+            }
+            let item_key = match &name {
+                Some(name) => format!("{}.{name}.{}", group.key, field.key),
+                None => format!("{}.{index}.{}", group.key, field.key),
+            };
+            let sent = item.get(field.key).filter(|value| !is_blank(value));
+            check_field(field, sent, None, saved_secrets, ctx, &item_key, &mut checked)
+                .map_err(|err| FieldError { field: field.key.to_string(), ..err }.at(group.key, index))?;
+        }
+        check_secret_users(group, &name, index, &checked)?;
+        let mut object = serde_json::Map::new();
+        if let Some(name) = &name {
+            object.insert("name".into(), Value::from(name.clone()));
+        }
+        let prefix = match &name {
+            Some(name) => format!("{}.{name}.", group.key),
+            None => format!("{}.{index}.", group.key),
+        };
+        for (key, value) in checked.values {
+            if let Some(field) = key.strip_prefix(&prefix) {
+                object.insert(field.to_string(), value);
+            }
+        }
+        out.secrets.extend(checked.secrets);
+        out.secret_inputs.extend(checked.secret_inputs);
+        checked_items.push(Value::Object(object));
+    }
+    out.values.insert(group.key.to_string(), Value::Array(checked_items));
+    Ok(())
+}
+
+/// A secret sealed with its user name needs both, sent together.
+fn check_secret_users(
+    group: &FieldSpec,
+    name: &Option<String>,
+    index: usize,
+    checked: &Validated,
+) -> Result<(), FieldError> {
+    let key_of = |field: &str| match name {
+        Some(name) => format!("{}.{name}.{field}", group.key),
+        None => format!("{}.{index}.{field}", group.key),
+    };
+    for field in group.items {
+        let Seal::WithUser(user) = field.seal else {
+            continue;
+        };
+        let has_secret = checked.secrets.contains_key(&key_of(field.key));
+        let has_user = checked.secret_inputs.contains_key(&key_of(user));
+        let user_label = group
+            .items
+            .iter()
+            .find(|item| item.key == user)
+            .map_or("user name", |item| item.label);
+        // The pair is sealed as one value, so a change of either needs both.
+        match (has_user, has_secret) {
+            (true, false) => {
+                return Err(FieldError::invalid(
+                    field.key,
+                    format!("Enter the {} too.", field.label.to_lowercase()),
+                )
+                .at(group.key, index));
+            }
+            (false, true) => {
+                return Err(FieldError::invalid(
+                    user,
+                    format!("Enter the {} too.", user_label.to_lowercase()),
+                )
+                .at(group.key, index));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn is_blank(value: &Value) -> bool {
@@ -619,12 +1401,15 @@ fn is_blank(value: &Value) -> bool {
 fn missing(field: &FieldSpec) -> FieldError {
     let message = match field.kind {
         FieldKind::Host => HOST_NOT_LOCAL_MESSAGE.to_string(),
+        FieldKind::Select if field.serial_ports => {
+            "Choose the serial port the device is plugged into.".to_string()
+        }
         _ => format!("Enter the {}.", field.label.to_lowercase()),
     };
     FieldError::invalid(field.key, message)
 }
 
-fn check_value(field: &FieldSpec, value: &Value, local_cidrs: &[String]) -> Result<Value, FieldError> {
+fn check_value(field: &FieldSpec, value: &Value, ctx: &FormContext<'_>) -> Result<Value, FieldError> {
     match field.kind {
         FieldKind::Text => {
             let text = value
@@ -643,7 +1428,7 @@ fn check_value(field: &FieldSpec, value: &Value, local_cidrs: &[String]) -> Resu
             let raw = value
                 .as_str()
                 .ok_or_else(|| FieldError::invalid(field.key, HOST_NOT_LOCAL_MESSAGE))?;
-            check_host(field, raw, local_cidrs).map(Value::from)
+            check_host(field, raw, ctx.local_cidrs).map(Value::from)
         }
         FieldKind::Number => {
             let number = match value {
@@ -677,8 +1462,18 @@ fn check_value(field: &FieldSpec, value: &Value, local_cidrs: &[String]) -> Resu
         },
         FieldKind::Select => {
             let chosen = value.as_str().unwrap_or_default();
-            if field.options.iter().any(|(option, _)| *option == chosen) {
+            let allowed = if field.serial_ports {
+                ctx.serial_ports.iter().any(|port| port == chosen)
+            } else {
+                field.options.iter().any(|(option, _)| *option == chosen)
+            };
+            if allowed {
                 Ok(Value::from(chosen))
+            } else if field.serial_ports {
+                Err(FieldError::invalid(
+                    field.key,
+                    "The hub can't see that serial port. Check the device is plugged in, then choose it again.",
+                ))
             } else {
                 Err(FieldError::invalid(
                     field.key,
@@ -687,6 +1482,7 @@ fn check_value(field: &FieldSpec, value: &Value, local_cidrs: &[String]) -> Resu
             }
         }
         FieldKind::Secret => Err(FieldError::invalid(field.key, "This field takes a secret.")),
+        FieldKind::Group => Err(FieldError::invalid(field.key, "Add the devices as a list.")),
     }
 }
 
@@ -744,7 +1540,7 @@ pub fn check_host(field: &FieldSpec, raw: &str, local_cidrs: &[String]) -> Resul
     if field.ip_only && ip.is_none() {
         return Err(FieldError::invalid(
             field.key,
-            "Enter the accessory's IP address, like 192.168.1.60.",
+            "Enter the IP address, like 192.168.1.60.",
         ));
     }
     let not_local = || FieldError {
@@ -794,6 +1590,19 @@ pub fn pinned_cidrs(host: &str, local_cidrs: &[String]) -> Vec<String> {
     }
 }
 
+/// [`pinned_cidrs`] for several hosts, without repeats.
+fn pinned_all<'a>(hosts: impl IntoIterator<Item = &'a str>, local_cidrs: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for host in hosts {
+        for cidr in pinned_cidrs(host, local_cidrs) {
+            if !out.contains(&cidr) {
+                out.push(cidr);
+            }
+        }
+    }
+    out
+}
+
 /// Host part for a URL: IPv6 literals get brackets.
 fn url_host(host: &str) -> String {
     match host.parse::<IpAddr>() {
@@ -818,8 +1627,139 @@ pub fn section_key(id: &str) -> &str {
     }
 }
 
+/// Name of the adapter a device of a per-device integration runs as (`shelly-kitchen`).
+pub fn device_adapter_name(id: &str, slug: &str) -> String {
+    format!("{}-{slug}", id.replace('_', "-"))
+}
+
+/// Section-level adapter name of an integration whose devices share one adapter.
+fn shared_adapter_name(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "sonos" => "sonos",
+        "appletv" => "appletv",
+        "cast" => "cast",
+        "tv" => "tv",
+        "unifi" => "unifi",
+        "media" => "media",
+        "calendar" => "calendar",
+        "ups" => "ups",
+        "lifx" => "lifx",
+        "govee" => "govee",
+        "ble" => "ble",
+        _ => return None,
+    })
+}
+
+/// Integrations with one adapter per device.
+fn per_device(id: &str) -> bool {
+    matches!(
+        id,
+        "shelly" | "tplink" | "wled" | "meross" | "sonoff" | "tuya" | "bambu" | "frigate" | "solar"
+            | "ev" | "irrigation" | "vacuum" | "hvac"
+    )
+}
+
+/// Secret fields the hub resolves itself (`secret://adapters/<scope>/<name>` handles):
+/// everything else is a flat handle the adapter's egress broker resolves.
+fn hub_resolved_secret(id: &str, field: &str) -> bool {
+    matches!((id, field), ("zigbee", "password") | ("camera", "password"))
+}
+
+/// Where a typed secret is sealed: the vault owner, the secret's name and the handle the
+/// section refers to it by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretTarget {
+    /// Principal the secret is sealed under.
+    pub owner: String,
+    /// Secret name.
+    pub name: String,
+    /// `secret://...` handle written in the section.
+    pub handle: String,
+}
+
+/// Where the secret at value key `key` (`password`, or `devices.kitchen.password`) of `id`
+/// is sealed. A flat handle is sealed under the principal of the adapter that uses it,
+/// because that is where its egress broker looks it up.
+pub fn secret_target(id: &str, key: &str) -> Option<SecretTarget> {
+    let mut parts = key.splitn(3, '.');
+    let first = parts.next()?;
+    let item = parts.next();
+    let field = parts.next().unwrap_or(first);
+    if hub_resolved_secret(id, field) {
+        let scope = match id {
+            "camera" => "totem-adapter-camera".to_string(),
+            other => other.replace('_', "-"),
+        };
+        let name = format!("{id}.app.{field}");
+        return Some(SecretTarget {
+            owner: format!("/adapters/{scope}"),
+            handle: format!("secret://adapters/{scope}/{name}"),
+            name,
+        });
+    }
+    // Names are unique across the hub, so a removed device's secret is never shared with
+    // one that stays.
+    let (adapter, name) = match item {
+        Some(item) if per_device(id) => (device_adapter_name(id, item), format!("{id}-{item}-{field}")),
+        Some(item) => (shared_adapter_name(id)?.to_string(), format!("{id}-{item}-{field}")),
+        None => (shared_adapter_name(id)?.to_string(), format!("{id}-{field}")),
+    };
+    totem_adapter_vault::is_valid_secret_name(&name).then(|| SecretTarget {
+        owner: format!("/adapters/{adapter}"),
+        handle: format!("secret://{name}"),
+        name,
+    })
+}
+
+/// The value sealed for the secret at `key`: as typed, joined with its user name, or
+/// digested, as the integration expects it.
+pub fn secret_value(spec: &Spec, key: &str, values: &Validated) -> Option<Zeroizing<String>> {
+    let typed = values.secrets.get(key)?;
+    let field = spec.field_at(key)?;
+    Some(match field.seal {
+        Seal::Plain => typed.clone(),
+        Seal::Md5Hex => Zeroizing::new(totem_adapter_irrigation::md5::md5_hex(typed.as_bytes())),
+        Seal::WithUser(user) => {
+            let user_key = match key.rsplit_once('.') {
+                Some((stem, _)) => format!("{stem}.{user}"),
+                None => user.to_string(),
+            };
+            let user = values.secret_inputs.get(&user_key)?;
+            Zeroizing::new(
+                serde_json::json!({"username": user.as_str(), "password": typed.as_str()}).to_string(),
+            )
+        }
+    })
+}
+
+/// Whether the secret at value key `key` still belongs to an item of `values` (a device
+/// removed from a group takes its secrets with it).
+pub fn secret_in_use(key: &str, values: &Validated) -> bool {
+    let mut parts = key.splitn(3, '.');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(group), Some(item), Some(_)) => values.items(group).iter().any(|entry| {
+            entry.get("name").and_then(Value::as_str) == Some(item)
+        }),
+        _ => true,
+    }
+}
+
+/// The address a secret is for: its device's, or the integration's.
+pub fn secret_host(key: &str, values: &Validated) -> Option<String> {
+    let mut parts = key.splitn(3, '.');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(group), Some(item), Some(_)) => values
+            .items(group)
+            .iter()
+            .find(|entry| entry.get("name").and_then(Value::as_str) == Some(item))
+            .and_then(|entry| entry.get("host").and_then(Value::as_str))
+            .map(str::to_string),
+        _ => values.str("host").map(str::to_string),
+    }
+}
+
 /// Builds the exact section a person would write, from checked values and saved-secret
-/// handles (`field key -> secret://...`). The hub then writes it as the managed file.
+/// handles (value key -> `secret://...`). The hub then writes it as the managed file.
 pub fn build_section(
     id: &str,
     values: &Validated,
@@ -832,15 +1772,7 @@ pub fn build_section(
     let host = values.str("host").unwrap_or_default().to_string();
     let port = values.port();
     let pin = |table: &mut toml::Table| {
-        table.insert(
-            "allowed_cidrs".into(),
-            toml::Value::Array(
-                pinned_cidrs(&host, ctx.local_cidrs)
-                    .into_iter()
-                    .map(toml::Value::String)
-                    .collect(),
-            ),
-        );
+        table.insert("allowed_cidrs".into(), strings(pinned_cidrs(&host, ctx.local_cidrs)));
     };
     let put_str = |table: &mut toml::Table, key: &str, value: String| {
         table.insert(key.into(), toml::Value::String(value));
@@ -854,7 +1786,22 @@ pub fn build_section(
             table.insert("latitude".into(), toml::Value::Float(values.f64("latitude")?));
             table.insert("longitude".into(), toml::Value::Float(values.f64("longitude")?));
         }
-        "lifx" => {}
+        "lifx" | "govee" => {
+            let lights = values.items("lights");
+            let port = if id == "lifx" { 56700 } else { 4003 };
+            if !lights.is_empty() {
+                let targets: Vec<String> = lights
+                    .iter()
+                    .filter_map(|light| light.get("host").and_then(Value::as_str))
+                    .map(|host| format!("{}:{port}", url_host(host)))
+                    .collect();
+                table.insert("static_targets".into(), strings(targets));
+            }
+        }
+        "ble" => {}
+        "insteon" => {
+            put_str(&mut table, "serial_port", values.str("serial_port")?.to_string());
+        }
         "zwave" => {
             put_str(&mut table, "server_url", format!("ws://{}:{}", url_host(&host), port?));
             pin(&mut table);
@@ -898,6 +1845,14 @@ pub fn build_section(
             put_str(&mut table, "application_key", handle("application_key")?);
             pin(&mut table);
         }
+        "lutron" => {
+            put_str(&mut table, "host", host.clone());
+            put_str(&mut table, "ca_cert_secret", handle("ca_cert")?);
+            put_str(&mut table, "client_cert_secret", handle("client_cert")?);
+            put_str(&mut table, "client_key_secret", handle("client_key")?);
+            table.insert("friendly_paths".into(), toml::Value::Boolean(true));
+            pin(&mut table);
+        }
         "homekit_controller" => {
             put_str(&mut table, "target", format!("{}:{}", url_host(&host), port?));
             put_str(&mut table, "setup_code", handle("setup_code")?);
@@ -913,10 +1868,269 @@ pub fn build_section(
         "homekit" => {
             put_str(&mut table, "bind_addr", APPLE_HOME_BIND_ADDR.into());
         }
+        "unifi" => {
+            put_str(&mut table, "name", "unifi".into());
+            put_str(&mut table, "console_host", host.clone());
+            table.insert("console_port".into(), toml::Value::Integer(i64::from(port?)));
+            put_str(&mut table, "auth_kind", "api_key".into());
+            put_str(&mut table, "secret_handle", handle("api_key")?);
+            pin(&mut table);
+        }
+        "media" | "calendar" => {
+            let token = handle("token");
+            let scheme = if token.is_some() { "https" } else { "http" };
+            put_str(&mut table, "name", id.to_string());
+            let origin = format!("{scheme}://{}:{}", url_host(&host), port?);
+            if id == "media" {
+                put_str(&mut table, "base_url", origin);
+            } else {
+                put_str(&mut table, "api_base_url", origin);
+                put_str(&mut table, "feed_path", values.str("feed_path")?.to_string());
+            }
+            if let Some(token) = token {
+                put_str(&mut table, "secret_handle", token);
+            }
+            pin(&mut table);
+        }
+        "ups" => {
+            let servers = values.items("servers");
+            let targets: Vec<String> = servers
+                .iter()
+                .filter_map(|server| {
+                    let host = server.get("host")?.as_str()?;
+                    let port = server.get("port").and_then(Value::as_u64).unwrap_or(3493);
+                    Some(format!("{}:{port}", url_host(host)))
+                })
+                .collect();
+            if targets.is_empty() {
+                return None;
+            }
+            put_str(&mut table, "name", "ups".into());
+            table.insert("targets".into(), strings(targets));
+            table.insert(
+                "allowed_cidrs".into(),
+                strings(pinned_all(item_hosts(&servers), ctx.local_cidrs)),
+            );
+        }
+        "sonos" | "appletv" | "cast" | "tv" => {
+            let devices = values.items("devices");
+            if devices.is_empty() {
+                return None;
+            }
+            put_str(&mut table, "name", id.to_string());
+            let mut entries = Vec::new();
+            for device in &devices {
+                let device_host = device.get("host")?.as_str()?.to_string();
+                let mut entry = toml::Table::new();
+                // Sonos speakers carry their own ID; the others are named by the person.
+                let (id_value, name) = match id {
+                    "sonos" => (device.get("speaker_id")?.as_str()?.to_string(), ""),
+                    _ => {
+                        let name = device.get("name")?.as_str()?;
+                        (name.to_string(), name)
+                    }
+                };
+                entry.insert("id".into(), toml::Value::String(id_value));
+                entry.insert("host".into(), toml::Value::String(device_host));
+                if id == "tv" {
+                    entry.insert(
+                        "dialect".into(),
+                        toml::Value::String(device.get("brand")?.as_str()?.to_string()),
+                    );
+                    entry.insert("friendly_name".into(), toml::Value::String(name.to_string()));
+                    if let Some(key) = handle(&format!("devices.{name}.key")) {
+                        entry.insert("secret_handle".into(), toml::Value::String(key));
+                    }
+                }
+                entries.push(toml::Value::Table(entry));
+            }
+            let list_key = match id {
+                "sonos" => "speakers",
+                "cast" => "receivers",
+                "tv" => "televisions",
+                _ => "devices",
+            };
+            table.insert(list_key.into(), toml::Value::Array(entries));
+            table.insert(
+                "allowed_cidrs".into(),
+                strings(pinned_all(item_hosts(&devices), ctx.local_cidrs)),
+            );
+        }
+        "camera" => {
+            let devices = values.items("devices");
+            let camera = devices.first()?;
+            let name = camera.get("name")?.as_str()?;
+            let camera_host = camera.get("host")?.as_str()?;
+            let mut entry = toml::Table::new();
+            entry.insert("path".into(), toml::Value::String(format!("/cameras/{name}")));
+            entry.insert("source_id".into(), toml::Value::String(name.to_string()));
+            entry.insert("proxy_base".into(), toml::Value::String("http://127.0.0.1:8081".into()));
+            let password = handle(&format!("devices.{name}.password"));
+            let scheme = if password.is_some() { "https" } else { "http" };
+            entry.insert(
+                "device_service_url".into(),
+                toml::Value::String(format!("{scheme}://{}/onvif/device_service", url_host(camera_host))),
+            );
+            if let (Some(user), Some(password)) = (
+                camera.get("username").and_then(Value::as_str).filter(|u| !u.is_empty()),
+                password,
+            ) {
+                entry.insert("username".into(), toml::Value::String(user.to_string()));
+                entry.insert("password".into(), toml::Value::String(password));
+                entry.insert(
+                    "secret_handle".into(),
+                    toml::Value::String("secret://camera-credential".into()),
+                );
+            }
+            let mut cidrs = vec!["127.0.0.1/32".to_string()];
+            cidrs.extend(pinned_cidrs(camera_host, ctx.local_cidrs));
+            entry.insert("allowed_cidrs".into(), strings(cidrs));
+            table.insert("cameras".into(), toml::Value::Array(vec![toml::Value::Table(entry)]));
+        }
+        id if per_device(id) => {
+            let devices = values.items("devices");
+            if devices.is_empty() {
+                return None;
+            }
+            let mut entries = Vec::new();
+            for device in &devices {
+                entries.push(toml::Value::Table(device_entry(id, device, handles, ctx)?));
+            }
+            let list_key = match id {
+                "bambu" => "printers",
+                "frigate" => "sources",
+                "ev" => "chargers",
+                "irrigation" | "hvac" => "controllers",
+                "vacuum" => "robots",
+                _ => "devices",
+            };
+            table.insert(list_key.into(), toml::Value::Array(entries));
+        }
         _ => return None,
     }
     Some(table)
 }
+
+fn strings(values: Vec<String>) -> toml::Value {
+    toml::Value::Array(values.into_iter().map(toml::Value::String).collect())
+}
+
+fn item_hosts<'a>(items: &'a [&'a serde_json::Map<String, Value>]) -> impl Iterator<Item = &'a str> {
+    items.iter().filter_map(|item| item.get("host").and_then(Value::as_str))
+}
+
+/// One device's entry of a per-device integration.
+fn device_entry(
+    id: &str,
+    device: &serde_json::Map<String, Value>,
+    handles: &BTreeMap<String, String>,
+    ctx: &SectionContext<'_>,
+) -> Option<toml::Table> {
+    let name = device.get("name")?.as_str()?;
+    let host = device.get("host")?.as_str()?;
+    let get = |key: &str| device.get(key).and_then(Value::as_str).map(str::to_string);
+    let secret = |field: &str| handles.get(&format!("devices.{name}.{field}")).cloned();
+    let mut entry = toml::Table::new();
+    let mut put = |key: &str, value: toml::Value| {
+        entry.insert(key.into(), value);
+    };
+    let text = |value: String| toml::Value::String(value);
+    put("name", text(device_adapter_name(id, name)));
+    put("owned_prefix", text(format!("/{id}/{name}")));
+    put("allowed_cidrs", strings(pinned_cidrs(host, ctx.local_cidrs)));
+    let base = |scheme: &str| format!("{scheme}://{}", url_host(host));
+    match id {
+        "shelly" => {
+            put("family", text(get("family")?));
+            let password = secret("password");
+            put(
+                "device_base_url",
+                text(base(if password.is_some() { "https" } else { "http" })),
+            );
+            put("initial_channels", toml::Value::Array(vec![toml::Value::Integer(0)]));
+            if let Some(password) = password {
+                put("secret_handle", text(password));
+            }
+        }
+        "tplink" => {
+            put("host", text(host.to_string()));
+            put("transport", text(get("transport")?));
+            if let Some(password) = secret("password") {
+                put("secret_handle", text(password));
+            }
+        }
+        "wled" => put("device_base_url", text(base("http"))),
+        "vacuum" => put("device_base_url", text(base("http"))),
+        "meross" => {
+            put("host", text(host.to_string()));
+            put("family", text(get("family")?));
+            put("secret_handle", text(secret("key")?));
+        }
+        "sonoff" => {
+            put("host", text(host.to_string()));
+            put("device_id", text(get("device_id")?));
+            put(
+                "dimmer",
+                toml::Value::Boolean(device.get("dimmer").and_then(Value::as_bool).unwrap_or(false)),
+            );
+            if let Some(key) = secret("key") {
+                put("sealed", toml::Value::Boolean(true));
+                put("secret_handle", text(key));
+            }
+        }
+        "tuya" => {
+            put("host", text(host.to_string()));
+            put("device_id", text(get("device_id")?));
+            put("version", text(get("version")?));
+            put("secret_handle", text(secret("local_key")?));
+            put("dp_map", text(TUYA_SWITCH_DP_MAP.to_string()));
+        }
+        "bambu" => {
+            put("host", text(host.to_string()));
+            put("serial", text(get("serial")?));
+            put("access_code_handle", text(secret("access_code")?));
+            // Bambu printers present a certificate from the maker's own authority, which the
+            // hub has no copy of; the connection stays encrypted and limited to this address.
+            put("tls_insecure", toml::Value::Boolean(true));
+        }
+        "frigate" => {
+            put("host", text(host.to_string()));
+            put("backend", text(get("backend")?));
+            if let Some(password) = secret("password") {
+                put("secret_handle", text(password));
+            }
+        }
+        "solar" => {
+            put("host", text(host.to_string()));
+            let dialect = get("dialect")?;
+            put("scheme", text(if dialect == "envoy" { "https" } else { "http" }.to_string()));
+            put("dialect", text(dialect));
+            if let Some(token) = secret("token") {
+                put("secret_handle", text(token));
+            }
+        }
+        "ev" => {
+            put("host", text(host.to_string()));
+            put("transport", text("openevse".to_string()));
+            if let Some(password) = secret("password") {
+                put("secret_handle", text(password));
+            }
+        }
+        "irrigation" => {
+            put("host", text(host.to_string()));
+            put("secret_handle", text(secret("password")?));
+        }
+        "hvac" => {
+            put("host", text(host.to_string()));
+            put("kind", text(get("kind")?));
+        }
+        _ => return None,
+    }
+    Some(entry)
+}
+
+/// The data-point map the app gives a Tuya device: data point 1 switches it on and off.
+pub const TUYA_SWITCH_DP_MAP: &str = r#"{"bindings": [{"dp": 1, "surface": "switch", "channel": 0}]}"#;
 
 /// Renders a section as the managed file's contents.
 pub fn render_managed_file(id: &str, section: toml::Table) -> String {
@@ -938,12 +2152,25 @@ pub fn render_managed_file(id: &str, section: toml::Table) -> String {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SavedValues {
     pub enabled: bool,
-    /// Non-secret values by field key.
+    /// Non-secret values by field key; a group is an array of item objects.
     pub values: BTreeMap<String, Value>,
-    /// Secret field key to whether a value is saved.
+    /// Secret value key to whether a value is saved.
     pub secrets: BTreeMap<String, bool>,
-    /// `secret://` handles the section refers to, by secret field key.
+    /// `secret://` handles the section refers to, by secret value key.
     pub handles: BTreeMap<String, String>,
+}
+
+/// The device name a per-device adapter name was made from (`shelly-kitchen` -> `kitchen`).
+fn device_slug<'a>(id: &str, adapter_name: &'a str) -> &'a str {
+    let prefix = format!("{}-", id.replace('_', "-"));
+    adapter_name.strip_prefix(prefix.as_str()).unwrap_or(adapter_name)
+}
+
+/// Host of a URL.
+fn url_host_of(url: &str) -> Option<String> {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(|host| host.trim_matches(['[', ']']).to_string()))
 }
 
 /// Reads the saved settings of `id` back out of `config`. Secrets are reported only as
@@ -964,7 +2191,17 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
             }
         }
     }
-    let mut secrets: Vec<(&str, Option<String>)> = Vec::new();
+    fn split_target(target: &str) -> (String, Option<u16>) {
+        match target.trim().rsplit_once(':') {
+            Some((host, port)) => (
+                host.trim_matches(['[', ']']).to_string(),
+                port.parse().ok(),
+            ),
+            None => (target.trim().to_string(), None),
+        }
+    }
+    let mut secrets: Vec<(String, Option<String>)> = Vec::new();
+    let mut items: Vec<Value> = Vec::new();
     let enabled = match id {
         "weather" => {
             let section = config.weather.as_ref()?;
@@ -978,7 +2215,28 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
             put(values, "longitude", number_value(section.longitude));
             section.enabled
         }
-        "lifx" => config.lifx.as_ref()?.enabled,
+        "lifx" => {
+            let section = config.lifx.as_ref()?;
+            for target in &section.static_targets {
+                items.push(serde_json::json!({"host": split_target(target).0}));
+            }
+            put(values, "lights", Value::Array(std::mem::take(&mut items)));
+            section.enabled
+        }
+        "govee" => {
+            let section = config.govee.as_ref()?;
+            for target in &section.static_targets {
+                items.push(serde_json::json!({"host": split_target(target).0}));
+            }
+            put(values, "lights", Value::Array(std::mem::take(&mut items)));
+            section.enabled
+        }
+        "ble" => config.ble.as_ref()?.enabled,
+        "insteon" => {
+            let section = config.insteon.as_ref()?;
+            put(values, "serial_port", Value::from(section.serial_port.clone()));
+            section.enabled
+        }
         "zwave" => {
             let section = config.zwave.as_ref()?;
             host_port(values, &section.server_url, true);
@@ -993,16 +2251,24 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
             let section = config.ha_bridge.as_ref()?;
             host_port(values, &section.ws_url, true);
             put(values, "watch_only", Value::Bool(section.read_only));
-            secrets.push(("token", Some(section.token.clone()).filter(|t| !t.is_empty())));
+            secrets.push(("token".into(), Some(section.token.clone()).filter(|t| !t.is_empty())));
             section.enabled
         }
         "hue" => {
             let section = config.hue.as_ref()?;
             host_port(values, &section.base_url, false);
             secrets.push((
-                "application_key",
+                "application_key".into(),
                 Some(section.application_key.clone()).filter(|t| !t.is_empty()),
             ));
+            section.enabled
+        }
+        "lutron" => {
+            let section = config.lutron.as_ref()?;
+            put(values, "host", Value::from(section.host.clone()));
+            secrets.push(("ca_cert".into(), section.ca_cert_secret.clone()));
+            secrets.push(("client_cert".into(), section.client_cert_secret.clone()));
+            secrets.push(("client_key".into(), section.client_key_secret.clone()));
             section.enabled
         }
         "mqtt" => {
@@ -1012,7 +2278,7 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
             if let Some(username) = &section.username {
                 put(values, "username", Value::from(username.clone()));
             }
-            secrets.push(("password", section.password.clone()));
+            secrets.push(("password".into(), section.password.clone()));
             section.enabled
         }
         "zigbee" => {
@@ -1022,14 +2288,14 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
             if let Some(username) = &section.username {
                 put(values, "username", Value::from(username.clone()));
             }
-            secrets.push(("password", section.password.clone()));
+            secrets.push(("password".into(), section.password.clone()));
             section.enabled
         }
         "esphome" => {
             let section = config.esphome.as_ref()?;
             put(values, "host", Value::from(section.host.clone()));
             put(values, "port", Value::from(section.port));
-            secrets.push(("encryption_key", section.encryption_key.clone()));
+            secrets.push(("encryption_key".into(), section.encryption_key.clone()));
             section.enabled
         }
         "homekit_controller" => {
@@ -1039,20 +2305,246 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
                 put(values, "host", Value::from(target.ip().to_string()));
                 put(values, "port", Value::from(target.port()));
             }
-            secrets.push(("setup_code", section.setup_code.clone()));
+            secrets.push(("setup_code".into(), section.setup_code.clone()));
             all.iter().any(|section| section.enabled)
         }
         "homekit" => config.homekit.as_ref()?.enabled,
+        "unifi" => {
+            let section = config.unifi.as_ref()?;
+            put(values, "host", Value::from(section.console_host.clone()));
+            put(values, "port", Value::from(section.console_port));
+            secrets.push(("api_key".into(), section.secret_handle.clone()));
+            section.enabled
+        }
+        "media" => {
+            let section = config.media.as_ref()?;
+            host_port(values, &section.base_url, true);
+            secrets.push(("token".into(), section.secret_handle.clone()));
+            section.enabled
+        }
+        "calendar" => {
+            let section = config.calendar.as_ref()?;
+            host_port(values, &section.api_base_url, true);
+            put(values, "feed_path", Value::from(section.feed_path.clone()));
+            secrets.push(("token".into(), section.secret_handle.clone()));
+            section.enabled
+        }
+        "ups" => {
+            let section = config.ups.as_ref()?;
+            for target in &section.targets {
+                let (host, port) = split_target(target);
+                items.push(serde_json::json!({"host": host, "port": port.unwrap_or(3493)}));
+            }
+            put(values, "servers", Value::Array(std::mem::take(&mut items)));
+            section.enabled
+        }
+        "sonos" => {
+            let section = config.sonos.as_ref()?;
+            for speaker in &section.speakers {
+                items.push(serde_json::json!({"host": speaker.host, "speaker_id": speaker.id}));
+            }
+            put(values, "devices", Value::Array(std::mem::take(&mut items)));
+            section.enabled
+        }
+        "appletv" => {
+            let section = config.appletv.as_ref()?;
+            for device in &section.devices {
+                items.push(serde_json::json!({"name": device.id, "host": device.host}));
+            }
+            put(values, "devices", Value::Array(std::mem::take(&mut items)));
+            section.enabled
+        }
+        "cast" => {
+            let section = config.cast.as_ref()?;
+            for receiver in &section.receivers {
+                items.push(serde_json::json!({"name": receiver.id, "host": receiver.host}));
+            }
+            put(values, "devices", Value::Array(std::mem::take(&mut items)));
+            section.enabled
+        }
+        "tv" => {
+            let section = config.tv.as_ref()?;
+            for television in &section.televisions {
+                items.push(serde_json::json!({
+                    "name": television.id, "host": television.host, "brand": television.dialect,
+                }));
+                secrets.push((format!("devices.{}.key", television.id), television.secret_handle.clone()));
+            }
+            put(values, "devices", Value::Array(std::mem::take(&mut items)));
+            section.enabled
+        }
+        "camera" => {
+            let section = config.camera.as_ref()?;
+            for camera in &section.cameras {
+                let name = camera.source_id.clone();
+                let mut item = serde_json::json!({"name": name});
+                if let Some(host) = url_host_of(&camera.device_service_url) {
+                    item["host"] = Value::from(host);
+                }
+                if let Some(user) = &camera.username {
+                    item["username"] = Value::from(user.clone());
+                }
+                items.push(item);
+                secrets.push((format!("devices.{name}.password"), camera.password.clone()));
+            }
+            put(values, "devices", Value::Array(std::mem::take(&mut items)));
+            section.enabled
+        }
+        "shelly" => {
+            let section = config.shelly.as_ref()?;
+            for device in &section.devices {
+                let name = device_slug(id, &device.name).to_string();
+                let mut item = serde_json::json!({"name": name, "family": device.family});
+                if let Some(host) = url_host_of(&device.device_base_url) {
+                    item["host"] = Value::from(host);
+                }
+                items.push(item);
+                secrets.push((format!("devices.{name}.password"), device.secret_handle.clone()));
+            }
+            put(values, "devices", Value::Array(std::mem::take(&mut items)));
+            section.enabled
+        }
+        "tplink" => {
+            let section = config.tplink.as_ref()?;
+            for device in &section.devices {
+                let name = device_slug(id, &device.name).to_string();
+                items.push(serde_json::json!({"name": name, "host": device.host, "transport": device.transport}));
+                secrets.push((format!("devices.{name}.password"), device.secret_handle.clone()));
+            }
+            put(values, "devices", Value::Array(std::mem::take(&mut items)));
+            section.enabled
+        }
+        "wled" => {
+            let section = config.wled.as_ref()?;
+            for device in &section.devices {
+                let name = device_slug(id, &device.name).to_string();
+                let mut item = serde_json::json!({"name": name});
+                if let Some(host) = url_host_of(&device.device_base_url) {
+                    item["host"] = Value::from(host);
+                }
+                items.push(item);
+            }
+            put(values, "devices", Value::Array(std::mem::take(&mut items)));
+            section.enabled
+        }
+        "vacuum" => {
+            let section = config.vacuum.as_ref()?;
+            for robot in &section.robots {
+                let name = device_slug(id, &robot.name).to_string();
+                let mut item = serde_json::json!({"name": name});
+                if let Some(host) = url_host_of(&robot.device_base_url) {
+                    item["host"] = Value::from(host);
+                }
+                items.push(item);
+            }
+            put(values, "devices", Value::Array(std::mem::take(&mut items)));
+            section.enabled
+        }
+        "meross" => {
+            let section = config.meross.as_ref()?;
+            for device in &section.devices {
+                let name = device_slug(id, &device.name).to_string();
+                items.push(serde_json::json!({"name": name, "host": device.host, "family": device.family}));
+                secrets.push((format!("devices.{name}.key"), device.secret_handle.clone()));
+            }
+            put(values, "devices", Value::Array(std::mem::take(&mut items)));
+            section.enabled
+        }
+        "sonoff" => {
+            let section = config.sonoff.as_ref()?;
+            for device in &section.devices {
+                let name = device_slug(id, &device.name).to_string();
+                items.push(serde_json::json!({
+                    "name": name, "host": device.host, "device_id": device.device_id, "dimmer": device.dimmer,
+                }));
+                secrets.push((format!("devices.{name}.key"), device.secret_handle.clone()));
+            }
+            put(values, "devices", Value::Array(std::mem::take(&mut items)));
+            section.enabled
+        }
+        "tuya" => {
+            let section = config.tuya.as_ref()?;
+            for device in &section.devices {
+                let name = device_slug(id, &device.name).to_string();
+                items.push(serde_json::json!({
+                    "name": name, "host": device.host,
+                    "device_id": device.device_id.clone().unwrap_or_default(),
+                    "version": device.version,
+                }));
+                secrets.push((format!("devices.{name}.local_key"), device.secret_handle.clone()));
+            }
+            put(values, "devices", Value::Array(std::mem::take(&mut items)));
+            section.enabled
+        }
+        "bambu" => {
+            let section = config.bambu.as_ref()?;
+            for printer in &section.printers {
+                let name = device_slug(id, &printer.name).to_string();
+                items.push(serde_json::json!({"name": name, "host": printer.host, "serial": printer.serial}));
+                secrets.push((format!("devices.{name}.access_code"), printer.access_code_handle.clone()));
+            }
+            put(values, "devices", Value::Array(std::mem::take(&mut items)));
+            section.enabled
+        }
+        "frigate" => {
+            let section = config.frigate.as_ref()?;
+            for source in &section.sources {
+                let name = device_slug(id, &source.name).to_string();
+                items.push(serde_json::json!({"name": name, "host": source.host, "backend": source.backend}));
+                secrets.push((format!("devices.{name}.password"), source.secret_handle.clone()));
+            }
+            put(values, "devices", Value::Array(std::mem::take(&mut items)));
+            section.enabled
+        }
+        "solar" => {
+            let section = config.solar.as_ref()?;
+            for device in &section.devices {
+                let name = device_slug(id, &device.name).to_string();
+                items.push(serde_json::json!({"name": name, "host": device.host, "dialect": device.dialect}));
+                secrets.push((format!("devices.{name}.token"), device.secret_handle.clone()));
+            }
+            put(values, "devices", Value::Array(std::mem::take(&mut items)));
+            section.enabled
+        }
+        "ev" => {
+            let section = config.ev.as_ref()?;
+            for charger in &section.chargers {
+                let name = device_slug(id, &charger.name).to_string();
+                items.push(serde_json::json!({"name": name, "host": charger.host}));
+                secrets.push((format!("devices.{name}.password"), charger.secret_handle.clone()));
+            }
+            put(values, "devices", Value::Array(std::mem::take(&mut items)));
+            section.enabled
+        }
+        "irrigation" => {
+            let section = config.irrigation.as_ref()?;
+            for controller in &section.controllers {
+                let name = device_slug(id, &controller.name).to_string();
+                items.push(serde_json::json!({"name": name, "host": controller.host}));
+                secrets.push((format!("devices.{name}.password"), controller.secret_handle.clone()));
+            }
+            put(values, "devices", Value::Array(std::mem::take(&mut items)));
+            section.enabled
+        }
+        "hvac" => {
+            let section = config.hvac.as_ref()?;
+            for controller in &section.controllers {
+                let name = device_slug(id, &controller.name).to_string();
+                items.push(serde_json::json!({"name": name, "host": controller.host, "kind": controller.kind}));
+            }
+            put(values, "devices", Value::Array(std::mem::take(&mut items)));
+            section.enabled
+        }
         _ => return None,
     };
     saved.enabled = enabled;
     for (key, value) in secrets {
         let value = value.filter(|value| !value.trim().is_empty());
-        if key != "application_key" {
-            saved.secrets.insert(key.to_string(), value.is_some());
+        if !matches!(key.as_str(), "application_key" | "ca_cert" | "client_cert" | "client_key") {
+            saved.secrets.insert(key.clone(), value.is_some());
         }
         if let Some(handle) = value.filter(|value| crate::config::is_vault_handle(value)) {
-            saved.handles.insert(key.to_string(), handle);
+            saved.handles.insert(key, handle);
         }
     }
     Some(saved)
@@ -1067,51 +2559,293 @@ mod tests {
         totem_adapter_setup::default_local_cidrs()
     }
 
+    const PORTS: &[&str] = &["/dev/ttyUSB0"];
+
+    fn ports() -> Vec<String> {
+        PORTS.iter().map(|port| (*port).to_string()).collect()
+    }
+
     fn values(raw: Value) -> FieldValues {
         raw.as_object().cloned().unwrap_or_default()
     }
 
-    fn check(id: &str, raw: Value) -> Result<Validated, FieldError> {
+    fn check_with(id: &str, raw: Value, current: &BTreeMap<String, Value>, saved: &BTreeSet<String>) -> Result<Validated, FieldError> {
+        let cidrs = local();
+        let ports = ports();
         validate_values(
             &spec(id).expect("listed"),
             &values(raw),
-            &BTreeMap::new(),
-            &BTreeSet::new(),
-            &local(),
+            current,
+            saved,
+            &FormContext { local_cidrs: &cidrs, serial_ports: &ports },
         )
     }
 
-    #[test]
-    fn hub_parts_are_not_listed_and_every_listed_id_is_known() {
-        for hidden in ["discovery", "setup", "backup", "config", "diagnostics", "helpers", "health"] {
-            assert!(spec(hidden).is_none(), "{hidden} must not be in the catalog");
+    fn check(id: &str, raw: Value) -> Result<Validated, FieldError> {
+        check_with(id, raw, &BTreeMap::new(), &BTreeSet::new())
+    }
+
+    /// A filled-in form for every integration the app adds.
+    fn sample(id: &str) -> Value {
+        match id {
+            "weather" | "sun" => json!({"latitude": 52.37, "longitude": 4.9}),
+            "zwave" => json!({"host": "192.168.1.30"}),
+            "zigbee" => json!({"host": "192.168.1.31", "username": "totem", "password": "pw"}),
+            "lifx" => json!({"lights": [{"host": "192.168.1.40"}]}),
+            "govee" => json!({}),
+            "ble" => json!({}),
+            "insteon" => json!({"serial_port": "/dev/ttyUSB0"}),
+            "ha_bridge" => json!({"host": "192.168.1.40", "token": "t"}),
+            "esphome" => json!({"host": "192.168.1.50"}),
+            "mqtt" => json!({"host": "192.168.1.20"}),
+            "matter" => json!({"host": "192.168.1.32"}),
+            "hue" | "lutron" => json!({"host": "192.168.1.10"}),
+            "homekit_controller" => json!({"host": "192.168.1.60", "port": 5001, "setup_code": "482-91-375"}),
+            "homekit" => json!({}),
+            "shelly" => json!({"devices": [
+                {"name": "Kitchen relay", "host": "192.168.1.21", "family": "switch"},
+                {"name": "Porch", "host": "192.168.1.22", "family": "cover", "password": "pw"}]}),
+            "tplink" => json!({"devices": [
+                {"name": "Desk", "host": "192.168.1.23", "transport": "kasa"},
+                {"name": "Lamp", "host": "192.168.1.24", "transport": "klap", "email": "a@example.com", "password": "pw"}]}),
+            "wled" => json!({"devices": [{"name": "Shelf", "host": "192.168.1.91"}, {"name": "Desk", "host": "192.168.1.92"}]}),
+            "sonos" => json!({"devices": [{"host": "192.168.1.90", "speaker_id": "RINCON_000E58000001"}]}),
+            "meross" => json!({"devices": [{"name": "Garage", "host": "192.168.1.102", "family": "garage", "key": "k"}]}),
+            "sonoff" => json!({"devices": [{"name": "Basement", "host": "192.168.1.101", "device_id": "1000abcdef", "key": "k"}]}),
+            "tuya" => json!({"devices": [{"name": "Fan", "host": "192.168.1.95", "device_id": "bf0123456789abcdef", "local_key": "k", "version": "3.3"}]}),
+            "bambu" => json!({"devices": [{"name": "X1", "host": "192.168.1.96", "serial": "01S00A000000001", "access_code": "12345678"}]}),
+            "camera" => json!({"devices": [{"name": "Porch", "host": "192.168.1.80", "username": "viewer", "password": "pw"}]}),
+            "ups" => json!({"servers": [{"host": "192.168.1.5"}]}),
+            "appletv" => json!({"devices": [{"name": "Living room", "host": "192.168.1.92"}]}),
+            "cast" => json!({"devices": [{"name": "Kitchen speaker", "host": "192.168.1.93"}]}),
+            "tv" => json!({"devices": [{"name": "Living room", "host": "192.168.1.94", "brand": "bravia", "key": "0000"}]}),
+            "frigate" => json!({"devices": [
+                {"name": "NVR", "host": "192.168.1.97", "backend": "frigate"},
+                {"name": "Door", "host": "192.168.1.98", "backend": "reolink", "username": "admin", "password": "pw"}]}),
+            "solar" => json!({"devices": [{"name": "Roof", "host": "192.168.1.70", "dialect": "envoy", "token": "t"}]}),
+            "ev" => json!({"devices": [{"name": "Driveway", "host": "192.168.1.75"}]}),
+            "irrigation" => json!({"devices": [{"name": "Garden", "host": "192.168.1.76", "password": "opendoor"}]}),
+            "vacuum" => json!({"devices": [{"name": "Robot", "host": "192.168.1.77"}]}),
+            "hvac" => json!({"devices": [{"name": "Hall", "host": "192.168.1.78", "kind": "venstar"}]}),
+            "unifi" => json!({"host": "192.168.1.1", "api_key": "k"}),
+            "media" => json!({"host": "192.168.1.79", "token": "t"}),
+            "calendar" => json!({"host": "192.168.1.81", "feed_path": "/calendars/home.ics"}),
+            other => panic!("no sample for {other}"),
         }
-        let listed: Vec<&str> = catalog_ids().collect();
-        assert!(listed.len() > 40);
-        for id in &listed {
-            assert!(crate::integrations::INTEGRATION_IDS.contains(id));
-            let spec = spec(id).expect("spec");
-            assert!(spec.summary.ends_with('.'), "{id} summary is a sentence");
+    }
+
+    /// The handles a form's secrets get: where the hub seals them, or (paired and guided
+    /// integrations) what their setup seals.
+    fn handles_for(id: &str, checked: &Validated) -> BTreeMap<String, String> {
+        let mut handles: BTreeMap<String, String> = match id {
+            "ha_bridge" => [("token", "secret://adapters/ha-bridge/ha.x.access_token")].into(),
+            "hue" => [("application_key", "secret://adapters/hue/hue.x.application_key")].into(),
+            "lutron" => [
+                ("ca_cert", "secret://adapters/lutron/lutron.lutron.leap_ca_pem"),
+                ("client_cert", "secret://adapters/lutron/lutron.lutron.leap_client_cert_pem"),
+                ("client_key", "secret://adapters/lutron/lutron.lutron.leap_client_key_pem"),
+            ]
+            .into(),
+            "homekit_controller" => [("setup_code", "secret://adapters/homekit-controller/homekit.x.setup_code")].into(),
+            "mqtt" | "esphome" => BTreeMap::new(),
+            _ => BTreeMap::new(),
         }
-        let addable: BTreeSet<&str> = addable_ids().collect();
-        let expected: BTreeSet<&str> = [
-            "weather", "sun", "zwave", "zigbee", "lifx", "ha_bridge", "esphome", "mqtt",
-            "matter", "hue", "homekit_controller", "homekit",
-        ]
         .into_iter()
+        .map(|(k, v): (&str, &str)| (k.to_string(), v.to_string()))
         .collect();
-        assert_eq!(addable, expected);
-        assert_eq!(spec("insteon").unwrap().add_method(), AddMethod::ConfigFile);
+        if matches!(spec(id).unwrap().engine, Engine::Generic) {
+            for key in checked.secrets.keys() {
+                handles.insert(key.clone(), secret_target(id, key).expect("a vault place").handle);
+            }
+        }
+        handles
+    }
+
+    fn base(dir: &str, watch_only: bool) -> String {
+        let profile = if watch_only { "safety_profile = \"side_by_side_readonly\"\n[flows]\nenabled = false\n" } else { "" };
+        format!("[daemon]\ndata_dir = \"{dir}\"\nstate_db = \"{dir}/state.db\"\n{profile}[vault]\nenabled = true\npath = \"{dir}/vault.bin\"\n")
+    }
+
+    fn ctx(watch_only: bool) -> SectionContext<'static> {
+        SectionContext {
+            data_dir: std::path::Path::new("/var/lib/totem"),
+            local_cidrs: Box::leak(local().into_boxed_slice()),
+            watch_only,
+        }
+    }
+
+    #[test]
+    fn every_integration_the_hub_can_start_has_an_add_path_or_a_worded_reason() {
+        let mut forms = 0;
+        for id in crate::integrations::INTEGRATION_IDS {
+            match (spec(id), hub_part_reason(id)) {
+                (Some(spec), None) => match spec.add_method() {
+                    AddMethod::Form | AddMethod::Pairing => {
+                        forms += 1;
+                        assert!(spec.reason.is_empty(), "{id} is added from the app");
+                    }
+                    AddMethod::ConfigFile => {
+                        let reason = spec.config_file_reason();
+                        assert_ne!(reason, CONFIG_FILE_MESSAGE, "{id} needs a reason of its own");
+                        assert!(reason.ends_with('.') && reason.contains(crate::integrations::display_name(id).split(' ').next().unwrap_or_default()) || reason.contains("integration") || reason.len() > 40, "{id}: {reason}");
+                    }
+                },
+                (None, Some(reason)) => assert!(reason.ends_with('.'), "{id}: {reason}"),
+                (Some(_), Some(_)) => panic!("{id} is both a hub part and in the catalog"),
+                (None, None) => panic!("{id} has neither an add path nor a reason"),
+            }
+        }
+        assert!(forms >= 38, "only {forms} integrations can be added from the app");
+        // Cloud sign-ins stay in totem.toml, with the wording the app shows.
+        assert_eq!(spec("nest").unwrap().config_file_reason(), NEEDS_CLOUD_SIGN_IN_MESSAGE);
+        assert!(spec("nest").unwrap().needs_cloud_sign_in());
+        assert!(spec("aladdin").unwrap().needs_cloud_sign_in());
+        assert!(!spec("alarm").unwrap().needs_cloud_sign_in());
+        assert_eq!(spec("lutron").unwrap().add_method(), AddMethod::Pairing);
         assert_eq!(spec("hue").unwrap().add_method(), AddMethod::Pairing);
     }
 
     #[test]
-    fn nest_is_cloud_and_says_it_needs_a_sign_in() {
-        let nest = spec("nest").unwrap();
-        assert_eq!(nest.connection, IntegrationConnection::Cloud);
-        assert_eq!(nest.add_method(), AddMethod::ConfigFile);
-        assert_eq!(nest.config_file_reason(), NEEDS_CLOUD_SIGN_IN_MESSAGE);
-        assert_eq!(spec("sonos").unwrap().config_file_reason(), CONFIG_FILE_MESSAGE);
+    fn every_form_builds_a_section_the_hub_accepts_and_reads_back() {
+        let dir = "/tmp/catalog-test";
+        for id in addable_ids() {
+            let checked = check(id, sample(id)).unwrap_or_else(|err| panic!("{id}: {err:?}"));
+            let handles = handles_for(id, &checked);
+            let section = build_section(id, &checked, &handles, true, &ctx(false))
+                .unwrap_or_else(|| panic!("{id}: no section"));
+            let file = render_managed_file(id, section);
+            assert!(!file.contains("pw\"") && !file.contains("\"k\"") && !file.contains("opendoor"), "{id} holds a secret: {file}");
+            let config = crate::config::DaemonConfig::from_toml_str(&format!("{}{file}", base(dir, false)))
+                .unwrap_or_else(|err| panic!("{id}: {err}\n{file}"));
+            let saved = values_from_config(id, &config).unwrap_or_else(|| panic!("{id}: no read-back"));
+            assert!(saved.enabled, "{id}");
+            // The settings screen's values pass the form again, keeping saved secrets.
+            let saved_secrets: BTreeSet<String> =
+                saved.secrets.iter().filter(|(_, present)| **present).map(|(key, _)| key.clone()).collect();
+            let again = check_with(id, json!({}), &saved.values, &saved_secrets)
+                .unwrap_or_else(|err| panic!("{id} read back: {err:?} from {:?}", saved.values));
+            assert_eq!(again.values, checked.values, "{id}");
+            for key in checked.secrets.keys() {
+                assert!(saved.secrets.get(key).copied().unwrap_or(false), "{id}: {key} is not reported saved");
+                assert_eq!(saved.handles.get(key), handles.get(key), "{id}: {key}");
+            }
+        }
+    }
+
+    #[test]
+    fn device_control_flags_match_the_watch_only_rule() {
+        let dir = "/tmp/catalog-test";
+        for id in addable_ids() {
+            let spec = spec(id).unwrap();
+            let checked = check(id, sample(id)).unwrap();
+            let section = build_section(id, &checked, &handles_for(id, &checked), true, &ctx(true)).unwrap();
+            let file = render_managed_file(id, section);
+            let result = crate::config::DaemonConfig::from_toml_str(&format!("{}{file}", base(dir, true)));
+            assert_eq!(result.is_err(), spec.controls_devices, "{id}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn devices_are_named_by_the_person_and_kept_apart() {
+        let checked = check("shelly", sample("shelly")).unwrap();
+        let section = build_section("shelly", &checked, &handles_for("shelly", &checked), true, &ctx(false)).unwrap();
+        let devices = section["devices"].as_array().unwrap();
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0]["name"].as_str(), Some("shelly-kitchen-relay"));
+        assert_eq!(devices[0]["owned_prefix"].as_str(), Some("/shelly/kitchen-relay"));
+        assert_eq!(devices[0]["device_base_url"].as_str(), Some("http://192.168.1.21"));
+        assert_eq!(devices[0]["allowed_cidrs"].as_array().map(Vec::len), Some(1));
+        // A password moves the device to a secure connection, as the integration requires.
+        assert_eq!(devices[1]["device_base_url"].as_str(), Some("https://192.168.1.22"));
+        assert_eq!(devices[1]["secret_handle"].as_str(), Some("secret://shelly-porch-password"));
+
+        let dup = check("wled", json!({"devices": [{"name": "Desk", "host": "192.168.1.91"}, {"name": "desk!", "host": "192.168.1.92"}]}));
+        let err = dup.unwrap_err();
+        assert_eq!((err.field.as_str(), err.message.as_str()), ("devices.1.name", DUPLICATE_NAME_MESSAGE));
+        let outside = check("wled", json!({"devices": [{"name": "Desk", "host": "8.8.8.8"}]})).unwrap_err();
+        assert_eq!((outside.code, outside.field.as_str()), ("host_not_local", "devices.0.host"));
+        let unknown = check("wled", json!({"devices": [{"name": "Desk", "host": "192.168.1.91", "owned_prefix": "/x"}]})).unwrap_err();
+        assert_eq!(unknown.field, "devices.0.owned_prefix");
+        assert_eq!(check("wled", json!({"devices": []})).unwrap_err().field, "devices");
+        let many: Vec<Value> = (0..33).map(|n| json!({"name": format!("d{n}"), "host": "192.168.1.91"})).collect();
+        assert_eq!(check("wled", json!({"devices": many})).unwrap_err().field, "devices");
+        assert_eq!(check("camera", json!({"devices": [
+            {"name": "a", "host": "192.168.1.80"}, {"name": "b", "host": "192.168.1.81"}]})).unwrap_err().field, "devices");
+        let missing_key = check("meross", json!({"devices": [{"name": "Garage", "host": "192.168.1.102", "family": "garage"}]})).unwrap_err();
+        assert_eq!(missing_key.field, "devices.0.key");
+        assert_eq!(slug("  Kitchen  relay #2 "), Some("kitchen-relay-2".to_string()));
+        assert_eq!(slug("!!!"), None);
+    }
+
+    #[test]
+    fn a_change_keeps_the_saved_secrets_of_devices_that_stay() {
+        let saved_secrets: BTreeSet<String> = ["devices.garage.key".to_string()].into();
+        let current: BTreeMap<String, Value> =
+            [("devices".to_string(), json!([{"name": "garage", "host": "192.168.1.102", "family": "garage"}]))].into();
+        let renamed = check_with(
+            "meross",
+            json!({"devices": [{"name": "Garage", "host": "192.168.1.103", "family": "garage"}]}),
+            &current,
+            &saved_secrets,
+        )
+        .unwrap();
+        assert!(renamed.secrets.is_empty());
+        assert!(secret_in_use("devices.garage.key", &renamed));
+        let other = check_with(
+            "meross",
+            json!({"devices": [{"name": "Shed", "host": "192.168.1.104", "family": "plug"}]}),
+            &current,
+            &saved_secrets,
+        );
+        assert_eq!(other.unwrap_err().field, "devices.0.key", "a new device needs its own key");
+    }
+
+    #[test]
+    fn secrets_are_sealed_where_their_adapter_looks_and_in_the_shape_it_reads() {
+        let shelly = secret_target("shelly", "devices.porch.password").unwrap();
+        assert_eq!(shelly.owner, "/adapters/shelly-porch");
+        assert_eq!(shelly.handle, "secret://shelly-porch-password");
+        let tv = secret_target("tv", "devices.living-room.key").unwrap();
+        assert_eq!((tv.owner.as_str(), tv.handle.as_str()), ("/adapters/tv", "secret://tv-living-room-key"));
+        let unifi = secret_target("unifi", "api_key").unwrap();
+        assert_eq!((unifi.owner.as_str(), unifi.handle.as_str()), ("/adapters/unifi", "secret://unifi-api_key"));
+        let zigbee = secret_target("zigbee", "password").unwrap();
+        assert_eq!(zigbee.handle, "secret://adapters/zigbee/zigbee.app.password");
+        let camera = secret_target("camera", "devices.porch.password").unwrap();
+        assert_eq!(camera.owner, "/adapters/totem-adapter-camera");
+
+        let tplink = check("tplink", sample("tplink")).unwrap();
+        let joined = secret_value(&spec("tplink").unwrap(), "devices.lamp.password", &tplink).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&joined).unwrap(), json!({"username": "a@example.com", "password": "pw"}));
+        let irrigation = check("irrigation", sample("irrigation")).unwrap();
+        let digest = secret_value(&spec("irrigation").unwrap(), "devices.garden.password", &irrigation).unwrap();
+        assert_eq!(digest.len(), 32);
+        assert!(!format!("{tplink:?}").contains("a@example.com"));
+
+        // A user name and its password go together.
+        let half = check("tplink", json!({"devices": [{"name": "Lamp", "host": "192.168.1.24", "transport": "klap", "email": "a@example.com"}]}));
+        assert_eq!(half.unwrap_err().field, "devices.0.password");
+        let other_half = check("frigate", json!({"devices": [{"name": "Door", "host": "192.168.1.98", "backend": "reolink", "password": "pw"}]}));
+        assert_eq!(other_half.unwrap_err().field, "devices.0.username");
+    }
+
+    #[test]
+    fn serial_ports_are_offered_and_only_those_are_accepted() {
+        let insteon = spec("insteon").unwrap();
+        let field = insteon.fields[0].form_field_with(&ports());
+        assert_eq!(field.kind, FieldKind::Select);
+        assert_eq!(field.options.as_ref().map(Vec::len), Some(1));
+        assert_eq!(field.default, Some(json!("/dev/ttyUSB0")));
+        let err = check("insteon", json!({"serial_port": "/etc/passwd"})).unwrap_err();
+        assert_eq!(err.field, "serial_port");
+        let none = validate_values(
+            &insteon,
+            &values(json!({})),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &FormContext { local_cidrs: &local(), serial_ports: &[] },
+        );
+        assert_eq!(none.unwrap_err().message, "Choose the serial port the device is plugged into.");
     }
 
     #[test]
@@ -1129,6 +2863,11 @@ mod tests {
             json!({"id":"press_link_button","title":"Press the link button",
                    "message":"Press the round button on top of the bridge, then select Continue.","physical":true})
         );
+        let group = serde_json::to_value(spec("wled").unwrap().fields[0].form_field()).unwrap();
+        assert_eq!(group["kind"], "group");
+        assert_eq!(group["max_items"], 32);
+        assert_eq!(group["add_label"], ADD_ANOTHER_LABEL);
+        assert_eq!(group["fields"][0]["key"], "name");
     }
 
     #[test]
@@ -1174,16 +2913,15 @@ mod tests {
 
     #[test]
     fn secrets_are_kept_apart_and_a_change_may_leave_a_saved_one_out() {
-        let spec = spec("ha_bridge").unwrap();
-        let missing = validate_values(&spec, &values(json!({"host":"192.168.1.40"})), &BTreeMap::new(), &BTreeSet::new(), &local());
+        let missing = check("ha_bridge", json!({"host":"192.168.1.40"}));
         assert_eq!(missing.unwrap_err().field, "token");
         let saved: BTreeSet<String> = ["token".to_string()].into_iter().collect();
         let current: BTreeMap<String, Value> = [("host".to_string(), json!("192.168.1.40"))].into_iter().collect();
-        let ok = validate_values(&spec, &values(json!({"port": 8124})), &current, &saved, &local()).unwrap();
+        let ok = check_with("ha_bridge", json!({"port": 8124}), &current, &saved).unwrap();
         assert!(ok.secrets.is_empty());
         assert_eq!(ok.str("host"), Some("192.168.1.40"));
         assert_eq!(ok.toggle("watch_only"), Some(true));
-        let with_secret = validate_values(&spec, &values(json!({"host":"192.168.1.40","token":"abc"})), &BTreeMap::new(), &BTreeSet::new(), &local()).unwrap();
+        let with_secret = check("ha_bridge", json!({"host":"192.168.1.40","token":"abc"})).unwrap();
         assert!(!with_secret.values.contains_key("token"));
         assert!(!format!("{with_secret:?}").contains("abc"));
         let code = check("homekit_controller", json!({"host":"192.168.1.60","port":5001,"setup_code":"1234"}));
@@ -1192,95 +2930,52 @@ mod tests {
 
     #[test]
     fn sections_pin_the_address_and_never_hold_a_secret() {
-        let ctx = SectionContext {
-            data_dir: std::path::Path::new("/var/lib/totem"),
-            local_cidrs: &local(),
-            watch_only: false,
-        };
         let mqtt = check("mqtt", json!({"host":"192.168.1.20","username":"totem","password":"hunter2"})).unwrap();
         let handles: BTreeMap<String, String> = [("password".to_string(), "secret://adapters/mqtt/mqtt.x.password".to_string())].into_iter().collect();
-        let section = build_section("mqtt", &mqtt, &handles, true, &ctx).unwrap();
+        let section = build_section("mqtt", &mqtt, &handles, true, &ctx(false)).unwrap();
         let file = render_managed_file("mqtt", section);
         assert!(file.contains("[mqtt]"));
         assert!(file.contains("allowed_cidrs = [\"192.168.1.20/32\"]"));
         assert!(file.contains("password = \"secret://adapters/mqtt/mqtt.x.password\""));
         assert!(!file.contains("hunter2"));
-        let parsed = crate::config::DaemonConfig::from_toml_str(&format!(
-            "[daemon]\ndata_dir = \"/tmp/x\"\nstate_db = \"/tmp/x/state.db\"\n{file}"
-        ))
-        .expect("the managed file is a valid section");
-        assert_eq!(parsed.mqtt.unwrap().port, 1883);
 
         let named = check("zwave", json!({"host":"zwave.local","port":3000})).unwrap();
-        let zwave = build_section("zwave", &named, &BTreeMap::new(), true, &ctx).unwrap();
+        let zwave = build_section("zwave", &named, &BTreeMap::new(), true, &ctx(false)).unwrap();
         assert_eq!(zwave["server_url"].as_str(), Some("ws://zwave.local:3000"));
         assert_eq!(zwave["allowed_cidrs"].as_array().map(Vec::len), Some(local().len()));
 
         let ha = check("ha_bridge", json!({"host":"192.168.1.40","token":"t","watch_only":false})).unwrap();
-        let handles: BTreeMap<String, String> = [("token".to_string(), "secret://adapters/ha-bridge/ha.x.access_token".to_string())].into_iter().collect();
-        let watch_ctx = SectionContext { watch_only: true, ..ctx };
-        let forced = build_section("ha_bridge", &ha, &handles, true, &watch_ctx).unwrap();
+        let forced = build_section("ha_bridge", &ha, &handles_for("ha_bridge", &ha), true, &ctx(true)).unwrap();
         assert_eq!(forced["read_only"].as_bool(), Some(true));
     }
 
     #[test]
-    fn settings_read_back_without_secret_values() {
-        let config = crate::config::DaemonConfig::from_toml_str(
-            "[daemon]\ndata_dir = \"/tmp/x\"\nstate_db = \"/tmp/x/state.db\"\n\
-             [mqtt]\nenabled = true\nhost = \"192.168.1.20\"\nport = 1883\nusername = \"totem\"\n\
-             password = \"secret://adapters/mqtt/mqtt.x.password\"\n",
-        )
-        .unwrap();
-        let saved = values_from_config("mqtt", &config).unwrap();
-        assert!(saved.enabled);
-        assert_eq!(saved.values["host"], json!("192.168.1.20"));
-        assert_eq!(saved.values["username"], json!("totem"));
-        assert!(!saved.values.contains_key("password"));
-        assert!(saved.secrets["password"]);
-        assert_eq!(saved.handles["password"], "secret://adapters/mqtt/mqtt.x.password");
-    }
-
-    #[test]
-    fn device_control_flags_match_the_watch_only_rule() {
-        // Every addable integration's flag agrees with what validate() refuses in watch-only mode.
-        let dir = "/tmp/x";
-        let base = format!(
-            "[daemon]\ndata_dir = \"{dir}\"\nstate_db = \"{dir}/state.db\"\nsafety_profile = \"side_by_side_readonly\"\n[flows]\nenabled = false\n"
-        );
-        let ctx = SectionContext {
-            data_dir: std::path::Path::new(dir),
-            local_cidrs: &local(),
-            watch_only: true,
-        };
-        let samples = [
-            ("weather", json!({"latitude": 1, "longitude": 2})),
-            ("sun", json!({"latitude": 1, "longitude": 2})),
-            ("zwave", json!({"host": "192.168.1.30"})),
-            ("zigbee", json!({"host": "192.168.1.31"})),
-            ("lifx", json!({})),
-            ("ha_bridge", json!({"host": "192.168.1.40", "token": "t"})),
-            ("esphome", json!({"host": "192.168.1.50"})),
-            ("mqtt", json!({"host": "192.168.1.20"})),
-            ("matter", json!({"host": "192.168.1.32"})),
-            ("hue", json!({"host": "192.168.1.10"})),
-            ("homekit_controller", json!({"host": "192.168.1.60", "port": 5001, "setup_code": "482-91-375"})),
-            ("homekit", json!({})),
-        ];
-        let handles: BTreeMap<String, String> = [
-            ("token", "secret://adapters/ha-bridge/ha.x.access_token"),
-            ("application_key", "secret://adapters/hue/hue.x.application_key"),
-            ("setup_code", "secret://adapters/homekit-controller/homekit.x.setup_code"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-        for (id, raw) in samples {
+    fn catalog_words_follow_the_copy_rules() {
+        let mut texts: Vec<String> = Vec::new();
+        for id in catalog_ids() {
             let spec = spec(id).unwrap();
-            let checked = check(id, raw).unwrap();
-            let section = build_section(id, &checked, &handles, true, &ctx).unwrap();
-            let file = render_managed_file(id, section);
-            let result = crate::config::DaemonConfig::from_toml_str(&format!("{base}{file}"));
-            assert_eq!(result.is_err(), spec.controls_devices, "{id}: {result:?}");
+            texts.push(spec.summary.to_string());
+            texts.push(spec.config_file_reason().to_string());
+            for field in spec.fields.iter().chain(spec.fields.iter().flat_map(|field| field.items.iter())) {
+                texts.push(field.label.to_string());
+                texts.push(field.help.to_string());
+                texts.extend(field.options.iter().map(|(_, label)| (*label).to_string()));
+            }
+            for step in spec.steps {
+                texts.push(step.title.to_string());
+                texts.push(step.message.to_string());
+            }
+        }
+        for id in crate::integrations::INTEGRATION_IDS {
+            texts.extend(hub_part_reason(id).map(str::to_string));
+        }
+        for text in texts {
+            assert!(!text.contains('\u{2014}') && !text.contains('\u{00B7}') && !text.contains('!'), "{text}");
+            assert!(!crate::integrations::reads_internal(&text) || text.contains("totem.toml"), "{text}");
+            let lower = text.to_ascii_lowercase();
+            for banned in ["adapter", "daemon", "principal", " flow", "thing"] {
+                assert!(!lower.contains(banned), "{text}");
+            }
         }
     }
 }

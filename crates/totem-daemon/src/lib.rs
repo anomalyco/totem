@@ -27,6 +27,7 @@ pub mod locate;
 pub mod logging;
 pub mod managed;
 pub mod runtime;
+pub mod serial_ports;
 pub mod supervise;
 pub mod vault_cli;
 pub mod web_app;

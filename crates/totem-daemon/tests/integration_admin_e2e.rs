@@ -117,6 +117,7 @@ async fn start(dir: &FsPath, bridge: &Arc<SimulatedBridge>) -> RunningDaemon {
         load(dir),
         DaemonOptions {
             hue_pairer: Some(Arc::clone(bridge) as Arc<dyn HuePairer>),
+            ..DaemonOptions::default()
         },
     )
     .await
@@ -250,8 +251,9 @@ async fn add_pair_restart_change_and_remove_integrations_through_the_api() {
     assert_eq!((status, body["error"]["field"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("server_url")));
     let (status, body) = api.post("/v1/integrations/nest", json!({"values":{}})).await;
     assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("needs_cloud_sign_in")));
-    let (status, body) = api.post("/v1/integrations/insteon", json!({"values":{}})).await;
+    let (status, body) = api.post("/v1/integrations/alarm", json!({"values":{}})).await;
     assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("managed_by_config_file")));
+    assert!(body["error"]["message"].as_str().unwrap().starts_with("An alarm needs its sensors"));
     let (status, body) = api.post("/v1/integrations/toaster", json!({"values":{}})).await;
     assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::NOT_FOUND, Some("unknown_integration")));
     assert!(!dir.0.join("integrations/mqtt.toml").exists());
@@ -487,5 +489,156 @@ async fn a_hub_set_in_totem_toml_keeps_control_of_its_sections() {
     let (status, _) = api.call(reqwest::Method::DELETE, "/v1/integrations/weather", None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(api.status_of("weather").await.is_none());
+    daemon.shutdown().await.expect("clean shutdown");
+}
+
+/// A simulated Lutron Smart Bridge: the first press is missed, the second one pairs.
+/// It checks the hub did not need a certificate from the person.
+struct SimulatedSmartBridge {
+    calls: AtomicUsize,
+}
+
+const LUTRON_CA: &str = "-----BEGIN CERTIFICATE-----\nZTJlLWx1dHJvbi1jYQ==\n-----END CERTIFICATE-----\n";
+const LUTRON_KEY: &str = "e2e-lutron-client-key-material";
+
+#[async_trait]
+impl totem_adapter_setup::LutronPairer for SimulatedSmartBridge {
+    async fn pair(
+        &self,
+        host: String,
+        _server_name: String,
+        lap_ca_pem: Vec<u8>,
+        _allowed_cidrs: Vec<String>,
+        _config: totem_adapter_lutron::LapPairingConfig,
+        _shutdown: watch::Receiver<bool>,
+    ) -> Result<totem_adapter_lutron::LutronPairingBundle, String> {
+        assert_eq!(host, "127.0.0.1");
+        assert!(lap_ca_pem.is_empty(), "the person never hands the hub a certificate");
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err("operation timed out: waiting for the PhysicalAccess grant".into());
+        }
+        Ok(totem_adapter_lutron::LutronPairingBundle {
+            bridge_ca_pem: LUTRON_CA.as_bytes().to_vec(),
+            client_cert_pem: LUTRON_CA.as_bytes().to_vec(),
+            client_key_pem: LUTRON_KEY.as_bytes().to_vec(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_lutron_bridge_pairs_from_the_app_and_its_certificates_stay_in_the_vault() {
+    let dir = TempDir::new();
+    let bridge = Arc::new(SimulatedSmartBridge { calls: AtomicUsize::new(0) });
+    let daemon = DaemonRuntime::start_with_options(
+        load(&dir.0),
+        DaemonOptions {
+            lutron_pairer: Some(Arc::clone(&bridge) as Arc<dyn totem_adapter_setup::LutronPairer>),
+            ..DaemonOptions::default()
+        },
+    )
+    .await
+    .expect("hub starts");
+    let api = Api::new(&daemon, ROOT_TOKEN);
+
+    let (_, catalog) = api.get("/v1/integrations/catalog").await;
+    let lutron = catalog_entry(&catalog, "lutron");
+    assert_eq!((lutron["add"].as_str(), lutron["allowed"].as_bool()), (Some("pairing"), Some(true)));
+    assert_eq!(lutron["steps"][0]["id"], "press_pairing_button");
+    assert_eq!(lutron["fields"].as_array().map(Vec::len), Some(1), "only the address is asked for");
+
+    let (status, started) = api.post("/v1/integrations/lutron/pairing", json!({"values":{"host":"127.0.0.1"}})).await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    assert_eq!(started["status"], "waiting");
+    let pairing_id = started["pairing_id"].as_str().unwrap().to_string();
+
+    // Missed press: the pairing waits for another one, with a plain explanation.
+    let (status, _) = api.post(&format!("/v1/integrations/pairing/{pairing_id}"), json!({"values":{}})).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let missed = api.settle(&pairing_id).await;
+    assert_eq!(missed["status"], "waiting", "{missed}");
+    assert_eq!(missed["error"]["code"], "button_not_pressed");
+    assert!(missed["error"]["message"].as_str().unwrap().starts_with("The Smart Bridge did not see the button press."));
+
+    let (status, _) = api.post(&format!("/v1/integrations/pairing/{pairing_id}"), json!({"values":{}})).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let done = api.settle(&pairing_id).await;
+    assert_eq!(done["status"], "done", "{done}");
+    assert_eq!(done["integration"]["id"], "lutron");
+
+    let saved = std::fs::read_to_string(dir.0.join("integrations/lutron.toml")).expect("saved file");
+    for key in ["ca_cert_secret = \"secret://", "client_cert_secret = \"secret://", "client_key_secret = \"secret://"] {
+        assert!(saved.contains(key), "{saved}");
+    }
+    assert!(!saved.contains("BEGIN CERTIFICATE") && !saved.contains(LUTRON_KEY));
+    let (_, settings) = api.get("/v1/integrations/lutron/settings").await;
+    assert_eq!(settings["values"], json!({"host":"127.0.0.1"}));
+    assert_eq!(settings["secrets"], json!({}));
+    let vault = daemon.vault_store().expect("vault");
+    let sealed = vault.list_metadata(Some(&PrincipalId::new("/adapters/lutron").unwrap())).expect("list");
+    assert_eq!(sealed.len(), 3);
+
+    // Removing it deletes the certificates from the vault too.
+    let (status, _) = api.call(reqwest::Method::DELETE, "/v1/integrations/lutron", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let left = vault.list_metadata(Some(&PrincipalId::new("/adapters/lutron").unwrap())).expect("list");
+    assert!(left.is_empty());
+    daemon.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn devices_added_together_that_do_not_answer_read_as_not_working_and_leave_with_it() {
+    let dir = TempDir::new();
+    let bridge = Arc::new(SimulatedBridge { calls: AtomicUsize::new(0) });
+    let daemon = start(&dir.0, &bridge).await;
+    let api = Api::new(&daemon, ROOT_TOKEN);
+
+    let (_, catalog) = api.get("/v1/integrations/catalog").await;
+    let shelly = catalog_entry(&catalog, "shelly");
+    assert_eq!((shelly["add"].as_str(), shelly["fields"][0]["kind"].as_str()), (Some("form"), Some("group")));
+    assert_eq!(shelly["fields"][0]["add_label"], "Add another device");
+
+    // Two devices on loopback addresses where nothing answers.
+    let (status, added) = api
+        .post(
+            "/v1/integrations/shelly",
+            json!({"values":{"devices":[
+                {"name":"Kitchen","host":"127.0.0.1","family":"switch"},
+                {"name":"Porch light","host":"127.0.0.2","family":"light","password":"e2e-shelly-secret"}]}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{added}");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let fact = loop {
+        let fact = api.status_of("shelly").await.expect("status fact");
+        if fact["state"] == "retrying" {
+            break fact;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "never read as not working: {fact}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(fact["message"], "Could not connect: nothing is answering at that address");
+
+    let (_, settings) = api.get("/v1/integrations/shelly/settings").await;
+    assert_eq!(settings["values"]["devices"][1]["name"], "porch-light");
+    assert_eq!(settings["secrets"], json!({"devices.kitchen.password":{"saved":false},"devices.porch-light.password":{"saved":true}}));
+    let saved = std::fs::read_to_string(dir.0.join("integrations/shelly.toml")).expect("saved file");
+    assert!(!saved.contains("e2e-shelly-secret"));
+    let vault = daemon.vault_store().expect("vault");
+    let porch = PrincipalId::new("/adapters/shelly-porch-light").unwrap();
+    assert_eq!(vault.list_metadata(Some(&porch)).expect("list").len(), 1);
+
+    let (status, removed) = api.call(reqwest::Method::DELETE, "/v1/integrations/shelly", None).await;
+    assert_eq!(status, StatusCode::OK, "{removed}");
+    assert!(api.status_of("shelly").await.is_none());
+    let left: Vec<Value> = api
+        .devices()
+        .await
+        .into_iter()
+        .filter(|device| device["integration"].as_str().is_some_and(|i| i.starts_with("shelly")))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert!(daemon.bus().paths().match_glob(&totem_core::PathGlob::new("/shelly/**").unwrap()).is_empty());
+    assert!(vault.list_metadata(Some(&porch)).expect("list").is_empty());
     daemon.shutdown().await.expect("clean shutdown");
 }

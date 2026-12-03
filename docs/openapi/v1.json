@@ -940,15 +940,33 @@
           "host",
           "number",
           "toggle",
-          "select"
+          "select",
+          "group"
         ],
         "type": "string"
       },
       "FormField": {
         "description": "One form field.",
         "properties": {
+          "add_label": {
+            "description": "Present only for `group` fields: the label of the button that adds an item.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "default": {
             "description": "Prefilled value (a number, a toggle or a select value), or `null`."
+          },
+          "fields": {
+            "description": "Present only for `group` fields: the sub-form every item takes.",
+            "items": {
+              "$ref": "#/components/schemas/FormField"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "help": {
             "description": "One plain sentence shown under the field.",
@@ -963,6 +981,15 @@
           },
           "label": {
             "type": "string"
+          },
+          "max_items": {
+            "description": "Present only for `group` fields: the most items it takes. A required group needs at\nleast one.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "options": {
             "description": "Present only for `select` fields.",
@@ -1467,7 +1494,7 @@
             "additionalProperties": {
               "$ref": "#/components/schemas/SecretState"
             },
-            "description": "One entry per secret field.",
+            "description": "One entry per secret field. A secret of a group item is keyed\n`<group key>.<item name>.<field key>`, for example `devices.kitchen.password`.",
             "propertyNames": {
               "type": "string"
             },
