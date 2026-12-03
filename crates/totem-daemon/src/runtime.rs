@@ -23,7 +23,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use totem_adapter_adaptive_lighting::build_adapter as build_adaptive_lighting_adapter;
 use totem_adapter_aladdin::{build_aladdin_adapter_with_broker, AladdinApiMode, AladdinConfig};
-use totem_adapter_alarm::build_alarm_adapter;
+use totem_adapter_alarm::{build_alarm_adapter, AlarmUserConfig, PinHash, PinInput};
 use totem_adapter_appletv::{build_appletv_adapter, AppleTvConfig, AppleTvEndpoint, PairingHandle};
 use totem_adapter_backup::{
     build_backup_app, BackupConfig, BackupError as AdapterBackupError,
@@ -108,6 +108,7 @@ use totem_adapter_recorder::{
 };
 use totem_adapter_room_presence::RoomPresenceAdapter;
 use totem_adapter_scheduler::build_scheduler_adapter;
+use totem_adapter_sdk::tls_pin::PinnedBridgeCertVerifier;
 use totem_adapter_sdk::{EgressPolicy, HttpClient, HttpClientConfig};
 use totem_adapter_setup::{SetupAdapter, SetupAdapterConfig};
 use totem_adapter_shelly::{build_shelly_adapter_with_broker, ShellyConfig, ShellyFamily};
@@ -130,6 +131,7 @@ use totem_adapter_unifi::{
 };
 use totem_adapter_ups::{build_ups_adapter, UpsAdapterConfig};
 use totem_adapter_vacuum::{build_vacuum_adapter, VacuumConfig};
+use totem_adapter_vault::network::ip_in_cidrs;
 use totem_adapter_vault::{EgressBroker, VaultAdapter, VaultStore};
 use totem_adapter_voice::{
     CriticalVoicePolicy, IntentAdapter, IntentConfig, IntentTarget, PiperHttpBackend,
@@ -849,7 +851,8 @@ impl DaemonRuntime {
         }
 
         if let Some(section) = config.alarm.as_ref().filter(|section| section.enabled) {
-            start_alarm_adapter(&supervisor, grants.as_ref(), section).await?;
+            start_alarm_adapter(&supervisor, grants.as_ref(), section, vault_store.as_ref())
+                .await?;
             enabled_adapters.push("alarm");
         }
 
@@ -4540,12 +4543,22 @@ async fn start_ups_adapter(
 }
 
 /// Starts the security and alarm panel Adapter.
+///
+/// User slots with a `secret://` PIN handle are resolved through the Vault and hashed here, so
+/// the plaintext PIN never reaches configuration, logs or the Adapter's own state.
 async fn start_alarm_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     section: &crate::config::AlarmSection,
+    vault_store: Option<&Arc<VaultStore>>,
 ) -> Result<(), DaemonError> {
-    let config = section.to_adapter_config();
+    let mut config = section
+        .to_adapter_config()
+        .map_err(|err| adapter_failed("alarm", err))?;
+    config
+        .users
+        .extend(resolve_alarm_user_slots(section, vault_store)?);
+    config.users.sort_by_key(|user| user.slot);
     let app = build_alarm_adapter(config).map_err(|err| adapter_failed("alarm", err))?;
     let principal =
         start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
@@ -4557,6 +4570,70 @@ async fn start_alarm_adapter(
     )
     .await?;
     Ok(())
+}
+
+/// Resolves every `secret://` alarm user PIN from the Vault and derives its verifier.
+fn resolve_alarm_user_slots(
+    section: &crate::config::AlarmSection,
+    vault_store: Option<&Arc<VaultStore>>,
+) -> Result<Vec<AlarmUserConfig>, DaemonError> {
+    let mut users = Vec::new();
+    for user_section in &section.users {
+        let Some(handle) = user_section
+            .pin_secret_handle
+            .as_deref()
+            .map(str::trim)
+            .filter(|handle| !handle.is_empty())
+        else {
+            continue;
+        };
+        let vault = vault_store.ok_or_else(|| {
+            adapter_failed(
+                "alarm",
+                "an alarm user pin_secret_handle requires [vault] enabled = true",
+            )
+        })?;
+        let name = handle
+            .strip_prefix("secret://")
+            .filter(|name| totem_adapter_vault::is_valid_secret_name(name))
+            .ok_or_else(|| {
+                adapter_failed(
+                    "alarm",
+                    "an alarm user pin_secret_handle must be a flat secret:// Vault reference",
+                )
+            })?;
+        let principal = PrincipalId::new(format!("/adapters/{}", section.name.trim()))
+            .map_err(|err| adapter_failed("alarm", err.to_string()))?;
+        let entry = vault
+            .get(&principal, name)
+            .map_err(|err| adapter_failed("alarm", err.to_string()))?
+            .ok_or_else(|| {
+                adapter_failed(
+                    "alarm",
+                    "the declared alarm user pin_secret_handle holds no sealed PIN",
+                )
+            })?;
+        let raw = entry
+            .value
+            .as_str()
+            .map_err(|err| adapter_failed("alarm", err.to_string()))?;
+        let slot = user_section
+            .slot_number()
+            .map_err(|err| adapter_failed("alarm", err))?;
+        let pin = PinInput::new(raw.to_owned()).map_err(|err| adapter_failed("alarm", err))?;
+        let mut salt = [0u8; 16];
+        getrandom::fill(&mut salt)
+            .map_err(|err| adapter_failed("alarm", format!("OS CSPRNG failure: {err}")))?;
+        let hash = PinHash::derive(&pin, slot, salt).map_err(|err| adapter_failed("alarm", err))?;
+        users.push(
+            AlarmUserConfig::new(slot, user_section.display_name(slot), hash).with_permissions(
+                user_section.can_arm,
+                user_section.can_disarm,
+                user_section.can_panic,
+            ),
+        );
+    }
+    Ok(users)
 }
 
 /// Starts the Circadian Adaptive Lighting Adapter.
@@ -4932,14 +5009,27 @@ async fn start_bambu_adapters(
                 )
             })?;
         let access_code = resolve_bambu_access_code(&vault, printer.name.trim(), handle)?;
-        let transport: Arc<dyn BambuTransport> =
-            Arc::new(BambuMqttTransport::connect(BambuMqttOptions {
+        let transport: Arc<dyn BambuTransport> = Arc::new(
+            BambuMqttTransport::connect(BambuMqttOptions {
                 host: printer.host.trim().to_string(),
                 port: printer.port,
                 serial: printer.serial.trim().to_string(),
                 access_code,
                 tls_insecure: printer.tls_insecure,
-            })?);
+                pinned_ca_pem_path: printer
+                    .pinned_ca_pem_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+                    .map(std::path::PathBuf::from),
+                allowed_cidrs: printer
+                    .allowed_cidrs
+                    .iter()
+                    .map(|cidr| cidr.trim().to_string())
+                    .collect(),
+            })
+            .await?,
+        );
 
         let config = BambuConfig::new(printer.serial.trim())
             .map_err(|err| adapter_failed("bambu", err))?
@@ -5167,6 +5257,8 @@ struct BambuMqttOptions {
     serial: String,
     access_code: String,
     tls_insecure: bool,
+    pinned_ca_pem_path: Option<std::path::PathBuf>,
+    allowed_cidrs: Vec<String>,
 }
 
 /// A [`BambuTransport`] over a real MQTT-over-TLS connection to the printer.
@@ -5179,12 +5271,18 @@ struct BambuMqttTransport {
 
 impl BambuMqttTransport {
     /// Dials the printer's broker and starts its network event loop.
-    fn connect(options: BambuMqttOptions) -> Result<Self, DaemonError> {
-        let tls = bambu_tls_config(options.tls_insecure)
+    ///
+    /// The printer's host is resolved and every answer is checked against the configured local
+    /// CIDRs before the socket is opened. The verified IP is dialled directly, so a DNS rebind
+    /// cannot move the connection to a non-LAN address between resolution and connect.
+    async fn connect(options: BambuMqttOptions) -> Result<Self, DaemonError> {
+        let address =
+            resolve_bambu_addr(&options.host, options.port, &options.allowed_cidrs).await?;
+        let tls = bambu_tls_config(options.tls_insecure, options.pinned_ca_pem_path.as_deref())
             .map_err(|err| adapter_failed("bambu", format!("TLS setup failed: {err}")))?;
         let mut mqtt = rumqttc::MqttOptions::new(
             format!("totem-{}", options.serial),
-            options.host,
+            address.ip().to_string(),
             options.port,
         );
         mqtt.set_keep_alive(Duration::from_secs(30));
@@ -5264,25 +5362,88 @@ impl BambuTransport for BambuMqttTransport {
     }
 }
 
-/// Builds the rustls client configuration for a Bambu printer.
+/// Resolves the printer host and requires every answer to fall inside the local CIDRs.
 ///
-/// Bambu firmware presents a self-signed certificate that names the printer serial rather than
-/// the address the client dials, so the default (`tls_insecure = true`) accepts the printer's
-/// certificate; the LAN access code remains the authentication. Setting `tls_insecure = false`
-/// verifies against the public WebPKI roots instead.
-fn bambu_tls_config(insecure: bool) -> Result<Arc<rustls::ClientConfig>, rustls::Error> {
+/// Failing closed on *any* out-of-policy answer is what stops a DNS rebind: the broker is dialled
+/// by the verified IP, never by the name.
+async fn resolve_bambu_addr(
+    host: &str,
+    port: u16,
+    cidrs: &[String],
+) -> Result<SocketAddr, DaemonError> {
+    let addresses: Vec<SocketAddr> = match host.parse() {
+        Ok(ip) => vec![SocketAddr::new(ip, port)],
+        Err(_) => tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|err| adapter_failed("bambu", format!("name resolution failed: {err}")))?
+            .collect(),
+    };
+    let Some(first) = addresses.first().copied() else {
+        return Err(adapter_failed(
+            "bambu",
+            "name resolution returned no addresses",
+        ));
+    };
+    for address in &addresses {
+        if !ip_in_cidrs(address.ip(), cidrs) {
+            return Err(adapter_failed(
+                "bambu",
+                format!(
+                    "resolved address {} is outside the declared local CIDRs",
+                    address.ip()
+                ),
+            ));
+        }
+    }
+    Ok(first)
+}
+
+/// Builds the broker TLS configuration from a pinned CA PEM or the explicit insecure opt-out.
+///
+/// A pinned certificate uses [`PinnedBridgeCertVerifier`], which runs standard WebPKI against
+/// the pinned root and falls back only to an exact DER match for the printer's self-signed
+/// certificate. Accepting any certificate is reachable only through `tls_insecure = true`.
+fn bambu_tls_config(
+    insecure: bool,
+    pinned_ca_pem_path: Option<&FsPath>,
+) -> Result<Arc<rustls::ClientConfig>, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()?;
-    let config = if insecure {
+        .with_safe_default_protocol_versions()
+        .map_err(|err| err.to_string())?;
+    let config = if let Some(path) = pinned_ca_pem_path {
+        let pem = std::fs::read(path)
+            .map_err(|err| format!("could not read pinned CA PEM '{}': {err}", path.display()))?;
+        let mut cursor = std::io::Cursor::new(pem.as_slice());
+        let pinned_ders: Vec<rustls::pki_types::CertificateDer<'static>> =
+            rustls_pemfile::certs(&mut cursor)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| format!("could not parse pinned CA PEM: {err}"))?;
+        if pinned_ders.is_empty() {
+            return Err("pinned CA PEM contained zero certificates".to_string());
+        }
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in &pinned_ders {
+            roots
+                .add(cert.clone())
+                .map_err(|err| format!("could not add pinned CA certificate: {err}"))?;
+        }
+        let verifier = PinnedBridgeCertVerifier::new(roots, pinned_ders, provider)
+            .map_err(|err| err.to_string())?;
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth()
+    } else if insecure {
         builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCertificate { provider }))
             .with_no_client_auth()
     } else {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        builder.with_root_certificates(roots).with_no_client_auth()
+        return Err(
+            "TLS requires pinned_ca_pem_path or the explicit opt-out tls_insecure = true"
+                .to_string(),
+        );
     };
     Ok(Arc::new(config))
 }
@@ -5479,6 +5640,68 @@ mod tests {
         assert_eq!(setup_step_denies(bus.grants().as_ref(), &principal), 1);
 
         supervisor.shutdown_all();
+    }
+
+    /// An alarm section with a Vault-backed PIN slot and a PIN required to disarm must resolve
+    /// the slot and start cleanly, rather than booting a panel no one can disarm.
+    #[tokio::test]
+    async fn alarm_adapter_starts_with_a_vault_backed_pin_slot() {
+        use totem_adapter_alarm::{
+            alarm_control, alarm_event, security_system, security_system_request,
+        };
+        use totem_adapter_sdk::TestHarness;
+        use totem_adapter_vault::{SecretEntry, SecretKind, SecretValue};
+
+        let section = crate::config::AlarmSection {
+            enabled: true,
+            name: "unit-alarm".to_string(),
+            owned_prefix: "/security".to_string(),
+            require_pin_to_disarm: true,
+            users: vec![crate::config::AlarmUserSection {
+                slot_id: "1".to_string(),
+                name: Some("Resident".to_string()),
+                pin_secret_handle: Some("secret://alarm-user-1".to_string()),
+                ..crate::config::AlarmUserSection::default()
+            }],
+            ..crate::config::AlarmSection::default()
+        };
+
+        let vault = Arc::new(VaultStore::in_memory());
+        vault
+            .put(SecretEntry::new(
+                PrincipalId::new("/adapters/unit-alarm").expect("valid principal"),
+                "alarm-user-1",
+                Vec::new(),
+                SecretKind::StaticToken,
+                SecretValue::from_utf8("1234"),
+                None,
+            ))
+            .expect("seal the test PIN");
+
+        let harness = TestHarness::new();
+        let principal = PrincipalId::new("/adapters/unit-alarm").expect("valid principal");
+        harness
+            .mount_critical_thing(
+                "/security/panel",
+                vec![security_system(), alarm_event()],
+                vec![security_system_request(), alarm_control()],
+            )
+            .expect("pre-mount the critical alarm panel");
+        for schema in [security_system(), alarm_event()] {
+            harness
+                .pin_adapter_critical_thing(&principal, "/security/panel", schema)
+                .expect("pin the alarm panel before start");
+        }
+
+        start_alarm_adapter(
+            harness.supervisor(),
+            harness.bus().grants().as_ref(),
+            &section,
+            Some(&vault),
+        )
+        .await
+        .expect("the alarm adapter starts with a resolved PIN slot");
+        harness.supervisor().shutdown_all();
     }
 
     /// An unparsable schema name or path in the `[http]` section fails the build

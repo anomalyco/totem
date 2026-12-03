@@ -2801,6 +2801,7 @@ owned_prefix = "/bambu/e2e"
 host = "192.168.0.97"
 serial = "01S00C123456789"
 access_code_handle = "secret://e2e-bambu"
+tls_insecure = true
 allowed_cidrs = ["192.168.0.0/16"]
 "#,
     ),

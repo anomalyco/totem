@@ -27,14 +27,20 @@ use crate::error::{SdkError, SdkResult};
 /// back strictly to exact DER pinning against `pinned_ders` for self-signed LAN
 /// bridge certificates that fail WebPKI's CA-as-end-entity or IP-SAN rules.
 #[derive(Debug)]
-pub(crate) struct PinnedBridgeCertVerifier {
+pub struct PinnedBridgeCertVerifier {
     inner: Arc<WebPkiServerVerifier>,
     pinned_ders: Vec<CertificateDer<'static>>,
     provider: Arc<CryptoProvider>,
 }
 
 impl PinnedBridgeCertVerifier {
-    pub(crate) fn new(
+    /// Builds a verifier over `roots` that additionally accepts an exact DER match for one of
+    /// `pinned_ders`, for a local bridge whose self-signed certificate fails WebPKI.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdkError::Tls`] if the WebPKI verifier cannot be constructed.
+    pub fn new(
         roots: RootCertStore,
         pinned_ders: Vec<CertificateDer<'static>>,
         provider: Arc<CryptoProvider>,

@@ -775,6 +775,22 @@ pub enum MerossError {
         /// The namespace the reply carried, sanitized.
         actual: String,
     },
+    /// A reply carried a different message id than the request it answers.
+    MessageIdMismatch {
+        /// The message id sent with the request.
+        expected: String,
+        /// The message id the reply carried.
+        actual: String,
+    },
+    /// A reply echoed a timestamp other than the one its request sent.
+    TimestampMismatch {
+        /// The timestamp sent with the request.
+        expected: i64,
+        /// The timestamp the reply carried.
+        actual: i64,
+    },
+    /// The reply signature did not match the device key and message id.
+    WrongSignature,
     /// A device key was empty, too long or not graphic ASCII.
     InvalidDeviceKey,
     /// The JSON document could not be serialized.
@@ -799,6 +815,13 @@ impl fmt::Display for MerossError {
             Self::WrongNamespace { expected, actual } => {
                 write!(f, "reply namespace is {actual}, expected {expected}")
             }
+            Self::MessageIdMismatch { expected, actual } => {
+                write!(f, "reply messageId is {actual}, expected {expected}")
+            }
+            Self::TimestampMismatch { expected, actual } => {
+                write!(f, "reply timestamp is {actual}, expected {expected}")
+            }
+            Self::WrongSignature => f.write_str("reply signature does not match the device key"),
             Self::InvalidDeviceKey => {
                 write!(
                     f,
@@ -821,6 +844,10 @@ pub struct MerossReply {
     pub method: String,
     /// The message id the device echoed, when present.
     pub message_id: Option<String>,
+    /// The Unix timestamp the device echoed, when present.
+    pub timestamp: Option<i64>,
+    /// The signature the device echoed, when present.
+    pub sign: Option<String>,
     /// The payload.
     pub payload: Value,
 }
@@ -880,6 +907,11 @@ pub fn parse_reply(body: &[u8]) -> Result<MerossReply, MerossError> {
         .get("messageId")
         .and_then(Value::as_str)
         .map(sanitize_text);
+    let timestamp = header.get("timestamp").and_then(Value::as_i64);
+    let sign = header
+        .get("sign")
+        .and_then(Value::as_str)
+        .map(sanitize_text);
     let payload = document
         .get("payload")
         .cloned()
@@ -888,8 +920,62 @@ pub fn parse_reply(body: &[u8]) -> Result<MerossReply, MerossError> {
         namespace: sanitize_text(namespace),
         method: sanitize_text(method),
         message_id,
+        timestamp,
+        sign,
         payload,
     })
+}
+
+/// Authenticates a reply before any payload is trusted.
+///
+/// The reply must carry the `messageId` of the request it answers. When a device key is
+/// configured, it must also echo that request's `timestamp` and carry
+/// `sign = md5(messageId + deviceKey + timestamp)`. A spoofed, replayed or mismatched reply is
+/// refused instead of being folded into state.
+///
+/// # Errors
+///
+/// [`MerossError::MissingField`] when the header lacks a required field,
+/// [`MerossError::MessageIdMismatch`] / [`MerossError::TimestampMismatch`] when it answers a
+/// different request, [`MerossError::WrongSignature`] when the signature does not verify, and
+/// [`MerossError::Malformed`] when the body is not JSON.
+pub fn verify_reply(
+    body: &[u8],
+    request: &MerossRequest,
+    device_key: Option<&str>,
+) -> Result<MerossReply, MerossError> {
+    let reply = parse_reply(body)?;
+    let message_id = reply
+        .message_id
+        .as_deref()
+        .ok_or(MerossError::MissingField {
+            field: "header.messageId",
+        })?;
+    if message_id != request.message_id {
+        return Err(MerossError::MessageIdMismatch {
+            expected: request.message_id.clone(),
+            actual: sanitize_text(message_id),
+        });
+    }
+    if let Some(device_key) = device_key {
+        let timestamp = reply.timestamp.ok_or(MerossError::MissingField {
+            field: "header.timestamp",
+        })?;
+        if timestamp != request.timestamp {
+            return Err(MerossError::TimestampMismatch {
+                expected: request.timestamp,
+                actual: timestamp,
+            });
+        }
+        let sign = reply.sign.as_deref().ok_or(MerossError::MissingField {
+            field: "header.sign",
+        })?;
+        let expected = md5::meross_sign(message_id, device_key, timestamp);
+        if sign != expected {
+            return Err(MerossError::WrongSignature);
+        }
+    }
+    Ok(reply)
 }
 
 fn validate_device_key(device_key: &str) -> Result<(), MerossError> {
@@ -3110,6 +3196,74 @@ mod tests {
             effect,
             MerossEffect::Rejected { code, .. } if *code == "correlation_mismatch"
         )));
+    }
+
+    #[test]
+    fn a_reply_must_echo_the_request_message_id_and_signature() {
+        let request = MerossRequest {
+            namespace: NS_SYSTEM_ALL,
+            method: MerossMethod::Get,
+            message_id: "a".repeat(32),
+            timestamp: 1_700_000_000,
+            payload: json!({}),
+        };
+        let device_key = "0123456789abcdef";
+        let sign = request.sign(device_key).unwrap();
+        let signed = |message_id: &str, timestamp: i64, sign: &str| {
+            format!(
+                r#"{{"header":{{"messageId":"{message_id}","namespace":"Appliance.System.All","method":"GETACK","timestamp":{timestamp},"sign":"{sign}"}},"payload":{{}}}}"#
+            )
+            .into_bytes()
+        };
+
+        assert!(verify_reply(
+            &signed(&request.message_id, request.timestamp, &sign),
+            &request,
+            Some(device_key)
+        )
+        .is_ok());
+
+        let missing_id =
+            br#"{"header":{"namespace":"Appliance.System.All","method":"GETACK"},"payload":{}}"#;
+        assert!(matches!(
+            verify_reply(missing_id, &request, Some(device_key)),
+            Err(MerossError::MissingField {
+                field: "header.messageId"
+            })
+        ));
+
+        let wrong_id = "b".repeat(32);
+        assert!(matches!(
+            verify_reply(
+                &signed(&wrong_id, request.timestamp, &sign),
+                &request,
+                Some(device_key)
+            ),
+            Err(MerossError::MessageIdMismatch { .. })
+        ));
+
+        assert!(matches!(
+            verify_reply(
+                &signed(&request.message_id, request.timestamp + 1, &sign),
+                &request,
+                Some(device_key)
+            ),
+            Err(MerossError::TimestampMismatch { .. })
+        ));
+
+        let spoofed_sign = "0".repeat(32);
+        assert!(matches!(
+            verify_reply(
+                &signed(&request.message_id, request.timestamp, &spoofed_sign),
+                &request,
+                Some(device_key)
+            ),
+            Err(MerossError::WrongSignature)
+        ));
+
+        // With no configured key the message id is still required, but the signature is not.
+        let unsigned = br#"{"header":{"messageId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","namespace":"Appliance.System.All","method":"GETACK"},"payload":{}}"#;
+        assert!(verify_reply(unsigned, &request, None).is_ok());
     }
 
     #[test]

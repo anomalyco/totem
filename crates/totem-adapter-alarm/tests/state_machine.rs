@@ -241,6 +241,127 @@ fn a_hazard_sensor_alarms_even_while_disarmed_and_can_be_disarmed() {
 }
 
 #[test]
+fn arm_is_refused_during_the_entry_delay_and_the_delay_still_triggers() {
+    let config = base_config();
+    let reducer = reducer(&config);
+
+    let arming = apply(
+        &reducer,
+        &AlarmState::default(),
+        arm("1234", ArmMode::ArmedAway, 100),
+    );
+    let armed = apply(&reducer, &arming.state, AlarmInput::Tick { now_secs: 130 });
+    assert_eq!(armed.state.mode, AlarmMode::ArmedAway);
+
+    let pending = apply(
+        &reducer,
+        &armed.state,
+        AlarmInput::Sensor {
+            path: "/sensors/front_door".to_owned(),
+            open: true,
+            now_secs: 200,
+        },
+    );
+    assert_eq!(pending.state.mode, AlarmMode::Pending);
+    assert_eq!(pending.state.entry_deadline_secs, Some(220));
+
+    // An arm command must never cancel an active entry delay, even with a valid code.
+    let refused = apply(
+        &reducer,
+        &pending.state,
+        arm("1234", ArmMode::ArmedHome, 210),
+    );
+    assert!(matches!(
+        refused.rejection,
+        Some(totem_adapter_alarm::AlarmError::InvalidTransition { .. })
+    ));
+    assert_eq!(refused.state.mode, AlarmMode::Pending);
+    assert_eq!(refused.state.entry_deadline_secs, Some(220));
+
+    let triggered = apply(&reducer, &refused.state, AlarmInput::Tick { now_secs: 220 });
+    assert_eq!(triggered.state.mode, AlarmMode::Triggered);
+    assert!(triggered
+        .effects
+        .iter()
+        .any(|effect| matches!(effect, AlarmEffect::Siren { on: true, .. })));
+}
+
+#[test]
+fn an_arm_only_code_cannot_downgrade_the_armed_mode() {
+    let config = base_config().with_user(
+        AlarmUserConfig::new(2, "Guest arm-only", hash("5678", 2))
+            .with_permissions(true, false, false),
+    );
+    let reducer = reducer(&config);
+
+    let arming = apply(
+        &reducer,
+        &AlarmState::default(),
+        arm("1234", ArmMode::ArmedAway, 100),
+    );
+    let armed = apply(&reducer, &arming.state, AlarmInput::Tick { now_secs: 130 });
+    assert_eq!(armed.state.mode, AlarmMode::ArmedAway);
+
+    // Slot 2 may arm but not disarm, so a mode change is a protection downgrade it must not make.
+    let downgrade = apply(
+        &reducer,
+        &armed.state,
+        AlarmInput::Command {
+            command: AlarmCommand::Arm {
+                mode: ArmMode::ArmedHome,
+                pin: Some(code("5678")),
+                user_slot: Some(2),
+                force_arm: false,
+                bypass_open_sensors: false,
+            },
+            now_secs: 160,
+        },
+    );
+    assert!(matches!(
+        downgrade.rejection,
+        Some(totem_adapter_alarm::AlarmError::Forbidden)
+    ));
+    assert_eq!(downgrade.state.mode, AlarmMode::ArmedAway);
+
+    // The same code with a slot it does not belong to is rejected too.
+    let wrong_slot = apply(
+        &reducer,
+        &armed.state,
+        AlarmInput::Command {
+            command: AlarmCommand::Arm {
+                mode: ArmMode::ArmedHome,
+                pin: Some(code("5678")),
+                user_slot: Some(1),
+                force_arm: false,
+                bypass_open_sensors: false,
+            },
+            now_secs: 170,
+        },
+    );
+    assert!(wrong_slot.rejection.is_some());
+    assert_eq!(wrong_slot.state.mode, AlarmMode::ArmedAway);
+
+    // A disarm-capable slot may perform the same transition.
+    let allowed = apply(
+        &reducer,
+        &armed.state,
+        AlarmInput::Command {
+            command: AlarmCommand::Arm {
+                mode: ArmMode::ArmedHome,
+                pin: Some(code("1234")),
+                user_slot: Some(1),
+                force_arm: false,
+                bypass_open_sensors: false,
+            },
+            now_secs: 180,
+        },
+    );
+    assert!(allowed.rejection.is_none());
+    assert_eq!(allowed.state.mode, AlarmMode::Arming);
+    assert_eq!(allowed.state.target, Some(ArmMode::ArmedHome));
+}
+
+#[test]
 fn a_replayed_tick_never_rewinds_a_deadline() {
     let config = base_config();
     let reducer = reducer(&config);

@@ -152,7 +152,13 @@ async fn write_response(stream: &mut TcpStream, document: &Value) {
     let _ = stream.shutdown().await;
 }
 
-fn envelope(namespace: &str, method: &str, message_id: &str, payload: Value) -> Value {
+fn envelope(
+    namespace: &str,
+    method: &str,
+    message_id: &str,
+    timestamp: i64,
+    payload: Value,
+) -> Value {
     json!({
         "header": {
             "messageId": message_id,
@@ -160,19 +166,22 @@ fn envelope(namespace: &str, method: &str, message_id: &str, payload: Value) -> 
             "method": method,
             "payloadVersion": 1,
             "from": "/appliance/device/publish",
-            "timestamp": 1_700_000_000i64
+            "timestamp": timestamp,
+            "sign": md5::meross_sign(message_id, DEVICE_KEY, timestamp)
         },
         "payload": payload
     })
 }
 
-fn error_envelope(namespace: &str, message_id: &str, detail: &str) -> Value {
+fn error_envelope(namespace: &str, message_id: &str, timestamp: i64, detail: &str) -> Value {
     json!({
         "header": {
             "messageId": message_id,
             "namespace": namespace,
             "method": "ERROR",
-            "payloadVersion": 1
+            "payloadVersion": 1,
+            "timestamp": timestamp,
+            "sign": md5::meross_sign(message_id, DEVICE_KEY, timestamp)
         },
         "payload": { "error": { "code": -1, "detail": detail } }
     })
@@ -189,7 +198,7 @@ fn handle_request(state: &Arc<std::sync::Mutex<FakeState>>, body: &[u8]) -> Valu
     let expected = md5::meross_sign(&message_id, DEVICE_KEY, timestamp);
 
     if sign != expected {
-        return error_envelope(&namespace, &message_id, "invalid sign");
+        return error_envelope(&namespace, &message_id, timestamp, "invalid sign");
     }
 
     let mut guard = state.lock().expect("state lock");
@@ -201,6 +210,7 @@ fn handle_request(state: &Arc<std::sync::Mutex<FakeState>>, body: &[u8]) -> Valu
                 &namespace,
                 "GETACK",
                 &message_id,
+                timestamp,
                 json!({
                     "all": {
                         "system": {
@@ -241,6 +251,7 @@ fn handle_request(state: &Arc<std::sync::Mutex<FakeState>>, body: &[u8]) -> Valu
                     &namespace,
                     "GETACK",
                     &message_id,
+                    timestamp,
                     json!({
                         "all": {
                             "system": {
@@ -261,6 +272,7 @@ fn handle_request(state: &Arc<std::sync::Mutex<FakeState>>, body: &[u8]) -> Valu
             &namespace,
             "GETACK",
             &message_id,
+            timestamp,
             json!({
                 "togglex": [{ "channel": 0, "onoff": i64::from(guard.on), "lmTime": 0 }]
             }),
@@ -270,12 +282,13 @@ fn handle_request(state: &Arc<std::sync::Mutex<FakeState>>, body: &[u8]) -> Valu
                 .as_i64()
                 .unwrap_or_default()
                 != 0;
-            envelope(&namespace, "SETACK", &message_id, json!({}))
+            envelope(&namespace, "SETACK", &message_id, timestamp, json!({}))
         }
         ("Appliance.Control.Electricity", "GET") => envelope(
             &namespace,
             "GETACK",
             &message_id,
+            timestamp,
             json!({
                 "electricity": {
                     "channel": 0,
@@ -295,7 +308,7 @@ fn handle_request(state: &Arc<std::sync::Mutex<FakeState>>, body: &[u8]) -> Valu
                 }
             }
             let state_value = garage_state_payload(&guard);
-            envelope(&namespace, "GETACK", &message_id, state_value)
+            envelope(&namespace, "GETACK", &message_id, timestamp, state_value)
         }
         ("Appliance.GarageDoor.State", "SET") => {
             let payload = &document["payload"]["state"];
@@ -305,16 +318,21 @@ fn handle_request(state: &Arc<std::sync::Mutex<FakeState>>, body: &[u8]) -> Valu
             let uuid_ok = payload["uuid"].as_str() == Some(DEVICE_UUID);
             let execute_ok = payload["execute"].as_i64() == Some(1);
             if !uuid_ok || !execute_ok || channel >= guard.garage_open.len() {
-                return error_envelope(&namespace, &message_id, "malformed garage command");
+                return error_envelope(
+                    &namespace,
+                    &message_id,
+                    timestamp,
+                    "malformed garage command",
+                );
             }
             let mut target = guard.garage_open.clone();
             target[channel] = open;
             guard.garage_target = Some(target);
             guard.garage_moves_left = 2;
             let state_value = garage_state_payload(&guard);
-            envelope(&namespace, "SETACK", &message_id, state_value)
+            envelope(&namespace, "SETACK", &message_id, timestamp, state_value)
         }
-        _ => error_envelope(&namespace, &message_id, "unsupported namespace"),
+        _ => error_envelope(&namespace, &message_id, timestamp, "unsupported namespace"),
     }
 }
 

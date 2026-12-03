@@ -20,6 +20,12 @@
 //!   disarmed.
 //! - A perimeter sensor that opens while armed starts the entry delay; an interior sensor in an
 //!   away/vacation mode triggers immediately.
+//! - `arm()` is refused while the panel is `triggered`, in `panic` or in `pending`: an active
+//!   entry delay can only be cancelled by a disarm, which requires `Permission::Disarm` and
+//!   honours `require_pin_to_disarm`.
+//! - Switching between armed modes (including changing the target during the exit delay) is a
+//!   protection change, so it requires the same disarm-grade credential; an arm-only code can
+//!   never downgrade `armed_away` to `armed_home`.
 //!
 //! # Credentials
 //!
@@ -537,30 +543,70 @@ impl AlarmReducer {
         bypass_open_sensors: bool,
         now_secs: i64,
     ) {
-        if matches!(reduction.next.mode, AlarmMode::Triggered | AlarmMode::Panic) {
+        if matches!(
+            reduction.next.mode,
+            AlarmMode::Triggered | AlarmMode::Panic | AlarmMode::Pending
+        ) {
+            // An active alarm or entry delay may only be cleared by a disarm, which requires
+            // `Permission::Disarm` and honours `require_pin_to_disarm`. Arming must never be
+            // usable to cancel an entry delay or silence a trigger.
             reduction.reject(AlarmError::InvalidTransition {
                 mode: reduction.next.mode.wire_name(),
-                reason: "disarm the active alarm before arming",
+                reason: "disarm the active alarm or entry delay before arming",
             });
             return;
         }
 
-        let authenticated = match self.authenticate(
-            reduction,
-            pin,
-            user_slot,
-            now_secs,
-            self.require_pin_to_arm,
-            Permission::Arm,
-        ) {
-            Ok(slot) => slot,
-            Err(err) => {
-                reduction.rejection = Some(err);
-                return;
+        let active_mode = mode.mode();
+        // Switching between armed modes (including changing the target during the exit delay) is
+        // a protection downgrade: `armed_away -> armed_home` would otherwise be reachable with an
+        // arm-only code. Treat every such transition as a disarm-grade operation.
+        let armed_now = matches!(
+            reduction.next.mode,
+            AlarmMode::ArmedHome
+                | AlarmMode::ArmedAway
+                | AlarmMode::ArmedNight
+                | AlarmMode::ArmedVacation
+                | AlarmMode::Arming
+        );
+        let effective_current = if reduction.next.mode == AlarmMode::Arming {
+            reduction.next.target.map(ArmMode::mode)
+        } else {
+            Some(reduction.next.mode)
+        };
+        let switching_armed_mode = armed_now && effective_current != Some(active_mode);
+
+        let authenticated = if switching_armed_mode {
+            match self.authenticate(
+                reduction,
+                pin,
+                user_slot,
+                now_secs,
+                self.require_pin_to_disarm || self.require_pin_to_arm,
+                Permission::Disarm,
+            ) {
+                Ok(slot) => slot,
+                Err(err) => {
+                    reduction.rejection = Some(err);
+                    return;
+                }
+            }
+        } else {
+            match self.authenticate(
+                reduction,
+                pin,
+                user_slot,
+                now_secs,
+                self.require_pin_to_arm,
+                Permission::Arm,
+            ) {
+                Ok(slot) => slot,
+                Err(err) => {
+                    reduction.rejection = Some(err);
+                    return;
+                }
             }
         };
-
-        let active_mode = mode.mode();
         if reduction.next.mode == active_mode && reduction.next.alarm_type.is_none() {
             return;
         }

@@ -506,6 +506,10 @@ impl Link {
                 detail: "Meross /config rejected the request".to_string(),
             });
         }
+        // The reply must answer *this* request and carry the signature the device key
+        // produces; a spoofed or replayed body is never folded into adapter state.
+        crate::codec::verify_reply(&response.body, request, Some(device_key))
+            .map_err(|err| SdkError::Protocol(format!("unauthenticated Meross reply: {err}")))?;
         Ok(response.body)
     }
 }

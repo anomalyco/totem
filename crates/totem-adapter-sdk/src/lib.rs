@@ -47,7 +47,7 @@ pub mod serial;
 pub mod tcp_json;
 pub mod testing;
 pub mod thing;
-pub(crate) mod tls_pin;
+pub mod tls_pin;
 
 pub use app::{
     AdapterApp, AdapterAppBuilder, AdapterRuntime, HandlerResponse, ReadyState, RequestContext,

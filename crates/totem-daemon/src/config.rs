@@ -24,6 +24,7 @@
 //!   `ev.chargers[].secret_handle`,
 //!   `irrigation.controllers[].secret_handle`, `nest.secret_handle`,
 //!   `sonoff.devices[].secret_handle`, `meross.devices[].secret_handle`,
+//!   `alarm.users[].pin_secret_handle`,
 //!   `bambu.printers[].access_code_handle` and
 //!   `hvac.controllers[].secret_handle`
 //!   must instead be opaque `secret://`
@@ -1640,6 +1641,15 @@ fn require_vault_for_secret_handles(config: &DaemonConfig) -> Result<(), ConfigE
             .any(|device| secret_handle_of(device.secret_handle.as_deref()).is_some())
         {
             declared.push("meross.devices[].secret_handle");
+        }
+    }
+    if let Some(section) = config.alarm.as_ref().filter(|section| section.enabled) {
+        if section
+            .users
+            .iter()
+            .any(|user| secret_handle_of(user.pin_secret_handle.as_deref()).is_some())
+        {
+            declared.push("alarm.users[].pin_secret_handle");
         }
     }
     if let Some(section) = config.bambu.as_ref().filter(|section| section.enabled) {
@@ -7329,9 +7339,10 @@ impl Default for UpsSection {
 /// Security and alarm panel Adapter settings.
 ///
 /// The Adapter can arm, disarm, trigger panic, switch siren targets and send notifications, so
-/// this section is refused under [`SafetyProfile::SideBySideReadonly`]. PIN code slots are not
-/// configured here: the daemon section carries no credential, and a deployment that needs PINs
-/// builds its [`totem_adapter_alarm::AlarmConfig`] with pre-derived verifiers.
+/// this section is refused under [`SafetyProfile::SideBySideReadonly`]. A user slot carries
+/// either a pre-derived [`totem_adapter_alarm::PinHash`] as JSON or a flat `secret://` handle
+/// whose sealed value is the plaintext PIN, resolved and hashed by the daemon at startup. The
+/// configuration file itself never carries a plaintext PIN.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct AlarmSection {
@@ -7345,6 +7356,8 @@ pub struct AlarmSection {
     pub panel_path: Option<String>,
     /// Watched contact, motion, occupancy and hazard sensors.
     pub sensors: Vec<AlarmSensorSection>,
+    /// User code slots and their arm/disarm/panic permissions.
+    pub users: Vec<AlarmUserSection>,
     /// Exit and entry delays in whole seconds.
     pub delays: AlarmDelaySection,
     /// Failed-PIN throttle shared by every code slot.
@@ -7376,6 +7389,7 @@ impl Default for AlarmSection {
             owned_prefix: base.owned_prefix,
             panel_path: None,
             sensors: Vec::new(),
+            users: Vec::new(),
             delays: AlarmDelaySection::default(),
             lockout: AlarmLockoutSection::default(),
             siren_targets: Vec::new(),
@@ -7391,8 +7405,10 @@ impl Default for AlarmSection {
 }
 
 impl AlarmSection {
-    /// Builds the adapter configuration this section describes.
-    pub(crate) fn to_adapter_config(&self) -> totem_adapter_alarm::AlarmConfig {
+    /// Builds the adapter configuration this section describes without its user slots.
+    ///
+    /// The runtime adds users after resolving any `secret://` PIN handles through the Vault.
+    pub(crate) fn base_adapter_config(&self) -> totem_adapter_alarm::AlarmConfig {
         let mut config = totem_adapter_alarm::AlarmConfig::new(self.owned_prefix.trim());
         config.adapter_name = self.name.trim().to_owned();
         if let Some(path) = self.panel_path.as_deref() {
@@ -7438,6 +7454,132 @@ impl AlarmSection {
         config.require_pin_to_panic = self.require_pin_to_panic;
         config.max_clock_skew_secs = self.max_clock_skew_secs;
         config
+    }
+
+    /// Builds the adapter configuration, parsing every inline PIN verifier.
+    ///
+    /// Users that carry `pin_secret_handle` are resolved later by the runtime, because the
+    /// plaintext PIN lives in the Vault and never in this section.
+    pub(crate) fn to_adapter_config(
+        &self,
+    ) -> Result<totem_adapter_alarm::AlarmConfig, ConfigError> {
+        let mut config = self.base_adapter_config();
+        config.users = self
+            .users
+            .iter()
+            .filter_map(|user| match user.pin_hash_verifier() {
+                Ok(Some(user)) => Some(Ok(user)),
+                Ok(None) => None,
+                Err(err) => Some(Err(err)),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(config)
+    }
+}
+
+/// One alarm user code slot.
+///
+/// Either `pin_hash` (a serialized [`totem_adapter_alarm::PinHash`]) or a flat
+/// `pin_secret_handle` (`secret://` name sealed in the Vault) must be set, never both and
+/// never a raw PIN. `slot_id` is a string so a numeric TOML key and a quoted one both work.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct AlarmUserSection {
+    /// Slot number `1..=32` as a decimal string.
+    pub slot_id: String,
+    /// Human-readable display name.
+    pub name: Option<String>,
+    /// Serialized [`totem_adapter_alarm::PinHash`] JSON. Never a plaintext PIN.
+    pub pin_hash: Option<String>,
+    /// Flat `secret://` Vault handle holding the plaintext PIN.
+    pub pin_secret_handle: Option<String>,
+    /// Whether this user may arm the panel.
+    pub can_arm: bool,
+    /// Whether this user may disarm, bypass or silence the panel.
+    pub can_disarm: bool,
+    /// Whether this user may trigger panic.
+    pub can_panic: bool,
+}
+
+impl Default for AlarmUserSection {
+    fn default() -> Self {
+        Self {
+            slot_id: "1".to_string(),
+            name: None,
+            pin_hash: None,
+            pin_secret_handle: None,
+            can_arm: true,
+            can_disarm: true,
+            can_panic: true,
+        }
+    }
+}
+
+impl fmt::Debug for AlarmUserSection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlarmUserSection")
+            .field("slot_id", &self.slot_id)
+            .field("name", &self.name)
+            .field("pin_hash", &self.pin_hash.as_ref().map(|_| REDACTED))
+            .field(
+                "pin_secret_handle",
+                &self.pin_secret_handle.as_ref().map(|_| REDACTED),
+            )
+            .field("can_arm", &self.can_arm)
+            .field("can_disarm", &self.can_disarm)
+            .field("can_panic", &self.can_panic)
+            .finish()
+    }
+}
+
+impl AlarmUserSection {
+    /// Parses the slot id into a `1..=32` slot number.
+    pub(crate) fn slot_number(&self) -> Result<u8, ConfigError> {
+        let raw = self.slot_id.trim();
+        let slot = raw.parse::<u8>().map_err(|_| {
+            ConfigError::Validation(format!(
+                "alarm.users[].slot_id '{raw}' is not a decimal user slot"
+            ))
+        })?;
+        if slot == 0 || usize::from(slot) > totem_adapter_alarm::config::MAX_USERS {
+            return Err(ConfigError::Validation(format!(
+                "alarm.users[].slot_id {slot} must be between 1 and {}",
+                totem_adapter_alarm::config::MAX_USERS
+            )));
+        }
+        Ok(slot)
+    }
+
+    /// The name installed in the adapter configuration, defaulted from the slot.
+    pub(crate) fn display_name(&self, slot: u8) -> String {
+        self.name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map_or_else(|| format!("slot {slot}"), str::to_owned)
+    }
+
+    /// Parses this slot's inline verifier, or `None` when it uses a Vault handle.
+    pub(crate) fn pin_hash_verifier(
+        &self,
+    ) -> Result<Option<totem_adapter_alarm::AlarmUserConfig>, ConfigError> {
+        let Some(raw) = secret_handle_of(self.pin_hash.as_deref()) else {
+            return Ok(None);
+        };
+        let slot = self.slot_number()?;
+        let pin: totem_adapter_alarm::PinHash = serde_json::from_str(raw).map_err(|_| {
+            ConfigError::Validation(format!(
+                "alarm.users[].pin_hash for slot {slot} must be a serialized PinHash, never a plaintext PIN"
+            ))
+        })?;
+        pin.validate().map_err(|err| {
+            ConfigError::Validation(format!(
+                "alarm.users[].pin_hash for slot {slot} is not a usable verifier: {err}"
+            ))
+        })?;
+        let user = totem_adapter_alarm::AlarmUserConfig::new(slot, self.display_name(slot), pin)
+            .with_permissions(self.can_arm, self.can_disarm, self.can_panic);
+        Ok(Some(user))
     }
 }
 
@@ -8103,8 +8245,56 @@ fn validate_alarm_section(
     require_adapter_name(&section.name, "alarm.name", adapter_names)?;
     require_totem_path(&section.owned_prefix, "alarm.owned_prefix")?;
     require_owned_prefix_outside_reserved(&section.owned_prefix, "alarm.owned_prefix")?;
-    section
-        .to_adapter_config()
+    if section.users.len() > totem_adapter_alarm::config::MAX_USERS {
+        return Err(ConfigError::Validation(format!(
+            "alarm.users must declare at most {} slots",
+            totem_adapter_alarm::config::MAX_USERS
+        )));
+    }
+
+    let mut slots = HashSet::new();
+    for (index, user) in section.users.iter().enumerate() {
+        let field = format!("alarm.users[{index}]");
+        let slot = user.slot_number()?;
+        if !slots.insert(slot) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.slot_id duplicates user slot {slot}"
+            )));
+        }
+        let has_hash = secret_handle_of(user.pin_hash.as_deref()).is_some();
+        let has_handle = secret_handle_of(user.pin_secret_handle.as_deref()).is_some();
+        if has_hash == has_handle {
+            return Err(ConfigError::Validation(format!(
+                "{field} must set exactly one of pin_hash or pin_secret_handle"
+            )));
+        }
+        require_flat_secret_handle(
+            user.pin_secret_handle.as_deref(),
+            &format!("{field}.pin_secret_handle"),
+        )?;
+        totem_adapter_alarm::config::validate_name(&user.display_name(slot))
+            .map_err(|err| ConfigError::Validation(format!("{field}.name is not usable: {err}")))?;
+        // Parses a JSON verifier or rejects a plaintext PIN.
+        let _ = user.pin_hash_verifier()?;
+    }
+
+    let requires_pin =
+        section.require_pin_to_arm || section.require_pin_to_disarm || section.require_pin_to_panic;
+    if requires_pin && section.users.is_empty() {
+        return Err(ConfigError::Validation(
+            "[alarm] a PIN requirement needs at least one configured user slot".to_string(),
+        ));
+    }
+
+    let mut config = section.to_adapter_config()?;
+    if !section.users.is_empty() {
+        // Inline verifiers are validated above; the owner requirement is checked directly so a
+        // section whose users all resolve through the Vault still validates before start-up.
+        config.require_pin_to_arm = false;
+        config.require_pin_to_disarm = false;
+        config.require_pin_to_panic = false;
+    }
+    config
         .validate()
         .map_err(|err| ConfigError::Validation(format!("[alarm] {err}")))
 }
@@ -8519,7 +8709,15 @@ pub struct BambuPrinter {
     pub serial: String,
     /// Opaque `secret://` handle holding the LAN access code. Required when enabled.
     pub access_code_handle: Option<String>,
-    /// Whether to accept the printer's self-signed TLS certificate.
+    /// Absolute path to the printer's CA certificate in PEM format.
+    ///
+    /// When set, the broker certificate is pinned to this CA. Exactly one of this and
+    /// `tls_insecure = true` is required for an enabled printer.
+    pub pinned_ca_pem_path: Option<String>,
+    /// Whether to accept any TLS certificate the printer presents.
+    ///
+    /// This is an explicit, fail-closed opt-out: the daemon refuses an enabled printer that
+    /// sets neither this nor `pinned_ca_pem_path`.
     pub tls_insecure: bool,
     /// Per-publish timeout in seconds.
     pub publish_timeout_secs: u64,
@@ -8536,7 +8734,8 @@ impl Default for BambuPrinter {
             port: totem_adapter_bambu::DEFAULT_MQTT_TLS_PORT,
             serial: String::new(),
             access_code_handle: None,
-            tls_insecure: true,
+            pinned_ca_pem_path: None,
+            tls_insecure: false,
             publish_timeout_secs: totem_adapter_bambu::DEFAULT_PUBLISH_TIMEOUT.as_secs(),
             allowed_cidrs: totem_adapter_bambu::DEFAULT_LOCAL_CIDRS
                 .iter()
@@ -8558,6 +8757,7 @@ impl fmt::Debug for BambuPrinter {
                 "access_code_handle",
                 &self.access_code_handle.as_ref().map(|_| REDACTED),
             )
+            .field("pinned_ca_pem_path", &self.pinned_ca_pem_path)
             .field("tls_insecure", &self.tls_insecure)
             .field("publish_timeout_secs", &self.publish_timeout_secs)
             .field("allowed_cidrs", &self.allowed_cidrs)
@@ -8916,6 +9116,14 @@ fn validate_bambu_section(
             printer.access_code_handle.as_deref(),
             &format!("{field}.access_code_handle"),
         )?;
+        let pinned_ca = printer
+            .pinned_ca_pem_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty());
+        if let Some(path) = pinned_ca {
+            require_absolute_host_path(Path::new(path), &format!("{field}.pinned_ca_pem_path"))?;
+        }
         if !section.enabled {
             continue;
         }
@@ -8950,6 +9158,19 @@ fn validate_bambu_section(
             return Err(ConfigError::Validation(format!(
                 "{field}.access_code_handle must be set when the Bambu Adapter is enabled"
             )));
+        }
+        match (pinned_ca, printer.tls_insecure) {
+            (Some(_), false) | (None, true) => {}
+            (Some(_), true) => {
+                return Err(ConfigError::Validation(format!(
+                    "{field} sets both pinned_ca_pem_path and tls_insecure = true; choose certificate pinning or the explicit insecure opt-out"
+                )));
+            }
+            (None, false) => {
+                return Err(ConfigError::Validation(format!(
+                    "{field} must set pinned_ca_pem_path or explicitly opt out with tls_insecure = true"
+                )));
+            }
         }
         if printer.publish_timeout_secs == 0 {
             return Err(ConfigError::Validation(format!(
@@ -12159,7 +12380,7 @@ owned_prefix = "/homekit/three"
         ),
         (
             "bambu",
-            "[bambu]\nenabled = true\n\n[[bambu.printers]]\nname = \"unit-bambu\"\nowned_prefix = \"/bambu/unit\"\nhost = \"192.168.0.97\"\nserial = \"01S00C123456789\"\naccess_code_handle = \"secret://bambu-unit\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+            "[bambu]\nenabled = true\n\n[[bambu.printers]]\nname = \"unit-bambu\"\nowned_prefix = \"/bambu/unit\"\nhost = \"192.168.0.97\"\nserial = \"01S00C123456789\"\naccess_code_handle = \"secret://bambu-unit\"\ntls_insecure = true\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
         ),
         (
             "hvac",
@@ -12291,5 +12512,103 @@ owned_prefix = "/homekit/three"
                 "[{section}] error must name the host field: {err}"
             );
         }
+    }
+
+    fn wave_five_bambu(printer_extra: &str) -> String {
+        format!(
+            "{WAVE_FIVE_BASE}\n[bambu]\nenabled = true\n\n[[bambu.printers]]\nname = \"unit-bambu\"\nowned_prefix = \"/bambu/unit\"\nhost = \"192.168.0.97\"\nserial = \"01S00C123456789\"\naccess_code_handle = \"secret://bambu-unit\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n{printer_extra}"
+        )
+    }
+
+    #[test]
+    fn bambu_tls_defaults_secure_and_requires_pinning_or_an_explicit_opt_out() {
+        assert!(!BambuPrinter::default().tls_insecure);
+
+        let unpinned =
+            DaemonConfig::from_toml_str_with_env(&wave_five_bambu(""), secret_env_lookup)
+                .expect_err(
+                    "an enabled printer with neither pinning nor tls_insecure must be refused",
+                );
+        assert!(
+            unpinned.to_string().contains("pinned_ca_pem_path"),
+            "the refusal must name the pinning field: {unpinned}"
+        );
+
+        let pinned = DaemonConfig::from_toml_str_with_env(
+            &wave_five_bambu("pinned_ca_pem_path = \"/etc/totem/bambu-ca.pem\"\n"),
+            secret_env_lookup,
+        )
+        .expect("a pinned CA path must validate cleanly");
+        assert_eq!(
+            pinned.bambu.expect("bambu section").printers[0]
+                .pinned_ca_pem_path
+                .as_deref(),
+            Some("/etc/totem/bambu-ca.pem")
+        );
+
+        let insecure = DaemonConfig::from_toml_str_with_env(
+            &wave_five_bambu("tls_insecure = true\n"),
+            secret_env_lookup,
+        )
+        .expect("an explicit insecure opt-out must validate");
+        assert!(insecure.bambu.expect("bambu section").printers[0].tls_insecure);
+
+        let conflicting = DaemonConfig::from_toml_str_with_env(
+            &wave_five_bambu(
+                "pinned_ca_pem_path = \"/etc/totem/bambu-ca.pem\"\ntls_insecure = true\n",
+            ),
+            secret_env_lookup,
+        )
+        .expect_err("pinning and the insecure opt-out must not both be set");
+        assert!(conflicting.to_string().contains("both"));
+    }
+
+    fn wave_two_alarm(users: &str) -> String {
+        format!(
+            "{WAVE_TWO_BASE}\n[alarm]\nenabled = true\nname = \"unit-alarm\"\nowned_prefix = \"/security\"\nrequire_pin_to_disarm = true\n{users}"
+        )
+    }
+
+    #[test]
+    fn alarm_section_wires_user_slots_without_plaintext_pins() {
+        let raw = wave_two_alarm(
+            "\n[[alarm.users]]\nslot_id = \"1\"\nname = \"Resident\"\npin_secret_handle = \"secret://alarm-user-1\"\n",
+        );
+        let config = DaemonConfig::from_toml_str_with_env(&raw, secret_env_lookup)
+            .expect("a Vault-backed PIN slot must validate");
+        let alarm = config.alarm.expect("alarm section");
+        assert_eq!(alarm.users.len(), 1);
+        assert_eq!(alarm.users[0].slot_id, "1");
+        assert!(alarm.require_pin_to_disarm);
+        assert!(!format!("{alarm:?}").contains("secret://alarm-user-1"));
+
+        let plaintext_handle = DaemonConfig::from_toml_str_with_env(
+            &wave_two_alarm("\n[[alarm.users]]\nslot_id = \"1\"\npin_secret_handle = \"1234\"\n"),
+            secret_env_lookup,
+        )
+        .expect_err("a raw PIN in pin_secret_handle must be refused");
+        assert!(plaintext_handle.to_string().contains("secret://"));
+
+        let plaintext_hash = DaemonConfig::from_toml_str_with_env(
+            &wave_two_alarm("\n[[alarm.users]]\nslot_id = \"1\"\npin_hash = \"1234\"\n"),
+            secret_env_lookup,
+        )
+        .expect_err("a raw PIN in pin_hash must be refused");
+        assert!(plaintext_hash.to_string().contains("PinHash"));
+
+        let salt = vec!["1"; 16].join(",");
+        let digest = vec!["2"; 32].join(",");
+        let hash_json =
+            format!("{{\"version\":1,\"rounds\":4096,\"salt\":[{salt}],\"digest\":[{digest}]}}");
+        let inline = DaemonConfig::from_toml_str_with_env(
+            &wave_two_alarm(&format!(
+                "\n[[alarm.users]]\nslot_id = \"2\"\npin_hash = {hash_json:?}\n"
+            )),
+            secret_env_lookup,
+        )
+        .expect("a serialized PinHash must validate");
+        let alarm = inline.alarm.expect("alarm section");
+        assert_eq!(alarm.users.len(), 1);
+        assert_eq!(alarm.users[0].slot_id, "2");
     }
 }
