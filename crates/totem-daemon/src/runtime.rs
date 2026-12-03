@@ -3325,6 +3325,11 @@ async fn start_voice_adapters(
     .map_err(|err| adapter_failed("voice", err))?
     .with_clip_limits(satellite.max_clips, satellite.max_clip_bytes)
     .map_err(|err| adapter_failed("voice", err))?
+    // Invariant 1 (the owner-fact rule): the text-to-speech stage emits `voice.reply@1` on a Thing
+    // it owns, never on the satellite's, so the satellite observes replies on that adapter's owned
+    // prefix and only speaks the ones addressed to itself.
+    .with_reply_glob(tts_section.owned_prefix.trim())
+    .map_err(|err| adapter_failed("voice", err))?
     .with_min_wake_interval(Duration::from_millis(satellite.min_wake_interval_ms))
     .map_err(|err| adapter_failed("voice", err))?;
     let satellite_adapter = VoiceSatellite::new(satellite_config, source)

@@ -37,8 +37,11 @@
 //! `{prefix}/**` matches the prefix itself, so a satellite at `/home/voice_satellite` owns
 //! exactly that path and any descendant of it: it may emit on its own path and descendants and
 //! nowhere else, and it may not call `replace_hardware` on a neighbouring thing. Its
-//! `voice.reply@1` `Receive` grant is scoped to that same exact path, and `voice.reply@1` is
-//! **not** in the manifest's emitted schemas nor in the Thing's advertised emitted list, because
+//! `voice.reply@1` `Receive` grant is scoped to [`VoiceSatelliteConfig::reply_glob`], because
+//! Invariant 1 (the owner-fact rule) makes [`crate::tts`] emit its reply on a Thing of its own
+//! rather than on this satellite's; a reply is only recorded when its
+//! [`VoiceReply::satellite_path`] names this satellite. `voice.reply@1` is **not** in the
+//! manifest's emitted schemas nor in the Thing's advertised emitted list, because
 //! this adapter never emits one. The satellite also does not register `voice.reply@1`: an
 //! `ExternalUntrusted` adapter needs no `RegisterSchema` grant for a schema it only parses, and
 //! [`crate::tts`] — the only stage that emits one — registers it.
@@ -614,6 +617,14 @@ pub struct VoiceSatelliteConfig {
     pub room: String,
     /// Wake word this satellite listens for, for example `hey totem`.
     pub wake_word: String,
+    /// Path glob where `voice.reply@1` is observed.
+    ///
+    /// The text-to-speech stage emits its reply on a Thing **it owns** (Invariant 1, the
+    /// owner-fact rule), so a reply never lands on this satellite's own path. This glob names
+    /// where replies are observed — typically the text-to-speech adapter's owned prefix — and
+    /// only a reply whose [`VoiceReply::satellite_path`] names this satellite is recorded.
+    /// Defaults to this satellite's own path.
+    pub reply_glob: String,
     /// Time-to-live of every clip this satellite stores.
     pub clip_ttl: Duration,
     /// Maximum number of clips this satellite keeps in memory.
@@ -638,8 +649,10 @@ impl VoiceSatelliteConfig {
         room: impl Into<String>,
         wake_word: impl Into<String>,
     ) -> VoiceResult<Self> {
+        let path = path.into();
         let config = Self {
-            path: path.into(),
+            reply_glob: path.clone(),
+            path,
             room: room.into(),
             wake_word: wake_word.into(),
             clip_ttl: DEFAULT_CLIP_TTL,
@@ -649,6 +662,17 @@ impl VoiceSatelliteConfig {
         };
         config.validate()?;
         Ok(config)
+    }
+
+    /// Sets the path glob where `voice.reply@1` is observed and re-validates the configuration.
+    ///
+    /// The text-to-speech stage emits replies on its own Thing, so this is normally that
+    /// adapter's owned prefix. A reply is still only recorded when its
+    /// [`VoiceReply::satellite_path`] names this satellite.
+    pub fn with_reply_glob(mut self, glob: impl Into<String>) -> VoiceResult<Self> {
+        self.reply_glob = glob.into();
+        self.validate()?;
+        Ok(self)
     }
 
     /// Sets the clip time-to-live and re-validates the configuration.
@@ -686,6 +710,7 @@ impl VoiceSatelliteConfig {
     /// wake interval.
     pub fn validate(&self) -> VoiceResult<()> {
         Path::new(self.path.as_str()).map_err(VoiceError::Core)?;
+        PathGlob::new(self.reply_glob.as_str()).map_err(VoiceError::Core)?;
         if !is_valid_room(&self.room) {
             return Err(VoiceError::InvalidConfig(
                 "room must be a valid room label".to_string(),
@@ -803,15 +828,16 @@ impl VoiceSatellite {
     ///
     /// The manifest declares [`PrincipalKind::ExternalUntrusted`] (Invariant 9), no network
     /// egress and no secret, registers only the one schema this adapter emits (`voice.wake@1`),
-    /// emits `voice.wake@1` on its own path, and receives `voice.reply@1` on that exact path
-    /// only. It never declares an `Emit` grant for `voice.reply@1` and never registers it: an
-    /// `ExternalUntrusted` adapter needs no `RegisterSchema` grant for a schema it only parses,
-    /// and [`crate::tts`] — the only stage that emits a reply — registers it. The `voice.wake@1`
-    /// `Emit` grant carries a `max_rate` cooldown derived from
-    /// [`VoiceSatelliteConfig::min_wake_interval`]. Both loops race every await against
-    /// shutdown, so stopping the adapter is never delayed.
+    /// emits `voice.wake@1` on its own path, and receives `voice.reply@1` on
+    /// [`VoiceSatelliteConfig::reply_glob`] only. It never declares an `Emit` grant for
+    /// `voice.reply@1` and never registers it: an `ExternalUntrusted` adapter needs no
+    /// `RegisterSchema` grant for a schema it only parses, and [`crate::tts`] — the only stage
+    /// that emits a reply — registers it. The `voice.wake@1` `Emit` grant carries a `max_rate`
+    /// cooldown derived from [`VoiceSatelliteConfig::min_wake_interval`]. Both loops race every
+    /// await against shutdown, so stopping the adapter is never delayed.
     pub fn build(self) -> VoiceResult<AdapterApp<VoiceSatelliteState>> {
         let owned_prefix = self.config.owned_prefix()?;
+        let reply_glob = self.config.reply_glob.clone();
         let state = VoiceSatelliteState {
             clips: Arc::clone(&self.clips),
             source: Arc::clone(&self.source),
@@ -829,10 +855,7 @@ impl VoiceSatellite {
             .egress_none()
             .register_schema(voice_wake_schema())
             .emit_schema(voice_wake())
-            .allow_receive(
-                owned_prefix.as_str(),
-                SchemaPattern::Exact(voice_reply()),
-            )
+            .allow_receive(reply_glob.as_str(), SchemaPattern::Exact(voice_reply()))
             .map_err(VoiceError::Sdk)?
             .mount_thing(self.config.path.as_str(), vec![voice_wake()], Vec::new())
             .map_err(VoiceError::Sdk)?
@@ -862,10 +885,9 @@ impl VoiceSatellite {
             );
         }
 
-        let reply_path = owned_prefix.clone();
         let builder = builder.on_run(move |rt| {
-            let path = reply_path.clone();
-            async move { run_reply_loop(rt, path).await }
+            let glob = reply_glob.clone();
+            async move { run_reply_loop(rt, glob).await }
         });
         let builder = builder.on_run(|rt| async move { run_wake_loop(rt).await });
 
@@ -1043,11 +1065,11 @@ async fn run_wake_loop(rt: AdapterRuntime<VoiceSatelliteState>) -> SdkResult<()>
 /// in the bounded spoken-reply log.
 async fn run_reply_loop(
     rt: AdapterRuntime<VoiceSatelliteState>,
-    reply_path: String,
+    reply_glob: String,
 ) -> SdkResult<()> {
     let state = rt.state_arc();
     let subscription = rt.subscribe_observer(
-        reply_path.as_str(),
+        reply_glob.as_str(),
         SchemaPattern::Exact(voice_reply()),
         DeliveryClass::Latest {
             capacity: MAX_SPOKEN_REPLIES,
@@ -1082,9 +1104,12 @@ async fn run_reply_loop(
 /// Parses and validates one delivered `voice.reply@1` payload, recording it when it is sound.
 ///
 /// A malformed or invalid payload is warned about and skipped; it never stops the loop and
-/// never enters the spoken-reply log. When the reply carries an audio handle, the clip is
-/// redeemed with [`AudioClipStore::take`] as the reply is recorded, so synthesised speech is
-/// not left sitting in the shared store forever.
+/// never enters the spoken-reply log. A reply addressed to a **different** satellite is skipped
+/// too: replies are emitted on the text-to-speech adapter's own Thing (Invariant 1, the
+/// owner-fact rule), so this satellite may observe replies meant for another room and must only
+/// speak its own. When the reply carries an audio handle, the clip is redeemed with
+/// [`AudioClipStore::take`] as the reply is recorded, so synthesised speech is not left sitting
+/// in the shared store forever.
 fn handle_reply_event(state: &VoiceSatelliteState, event: &Event) {
     // The deserialiser error is deliberately not logged: for a `from_value` failure it can quote a
     // fragment of the untrusted payload, which is the very reply text that must never be logged.
@@ -1103,6 +1128,13 @@ fn handle_reply_event(state: &VoiceSatelliteState, event: &Event) {
             path = %event.path,
             error = ?err,
             "discarding an invalid voice.reply@1 payload"
+        );
+        return;
+    }
+    if reply.satellite_path != state.config.path {
+        tracing::debug!(
+            path = %event.path,
+            "ignoring a voice.reply@1 addressed to another satellite"
         );
         return;
     }

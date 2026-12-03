@@ -263,6 +263,12 @@ async fn real_home_flows_e2e_all_five_patterns() {
     );
     harness.mount_app(occupancy_app).await.unwrap();
 
+    // Invariant 1 (owner-fact rule): the occupancy Thing is owned by its adapter, so only that
+    // adapter may emit facts on it. The simulated sensor therefore speaks as its own principal
+    // rather than as root.
+    let occupancy_principal =
+        PrincipalId::new("/adapters/garage-occupancy").expect("the occupancy principal is valid");
+
     // ------------------------------------------------------------------------
     // 4. Mount Aladdin Cloud Garage Door Adapter (SafetyClass::Critical cover@1)
     // ------------------------------------------------------------------------
@@ -566,7 +572,8 @@ async fn real_home_flows_e2e_all_five_patterns() {
     // PATTERN 3: Garage overheads ON immediately on occupancy@1 occupied:true
     // ========================================================================
     harness
-        .emit(
+        .emit_as(
+            &occupancy_principal,
             "/areas/garage/occupancy",
             schemas::occupancy(),
             serde_json::to_value(OccupancyState { occupied: true }).unwrap(),
@@ -604,7 +611,8 @@ async fn real_home_flows_e2e_all_five_patterns() {
     // Garage becomes vacant -> starts 5-minute hold timer.
     let before_vacant = flow_engine.stats().events_received;
     harness
-        .emit(
+        .emit_as(
+            &occupancy_principal,
             "/areas/garage/occupancy",
             schemas::occupancy(),
             serde_json::to_value(OccupancyState { occupied: false }).unwrap(),
@@ -624,7 +632,8 @@ async fn real_home_flows_e2e_all_five_patterns() {
     // Motion returns at 3 minutes (`occupied: true`) -> CANCELS the 5-minute off timer!
     let before_return = flow_engine.stats().events_received;
     harness
-        .emit(
+        .emit_as(
+            &occupancy_principal,
             "/areas/garage/occupancy",
             schemas::occupancy(),
             serde_json::to_value(OccupancyState { occupied: true }).unwrap(),
@@ -651,7 +660,8 @@ async fn real_home_flows_e2e_all_five_patterns() {
     // Garage becomes vacant again -> fresh 5-minute hold timer starts!
     let before_vacant_2 = flow_engine.stats().events_received;
     harness
-        .emit(
+        .emit_as(
+            &occupancy_principal,
             "/areas/garage/occupancy",
             schemas::occupancy(),
             serde_json::to_value(OccupancyState { occupied: false }).unwrap(),

@@ -1,0 +1,40 @@
+[package]
+name = "totem-relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Household multi-user access plus an end-to-end encrypted remote relay for Totem (metadata remains visible to the relay)."
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+totem-core = { path = "../totem-core" }
+tracing.workspace = true
+uuid.workspace = true
+ed25519-dalek = "2"
+hkdf = "0.12"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+zeroize = { version = "1", features = ["derive"] }
+# Noise XK (`Noise_XK_25519_ChaChaPoly_SHA256`) replaces the hand-rolled handshake. The
+# default features supply exactly the primitives that pattern names: curve25519, ChaChaPoly,
+# SHA-256 and an OS CSPRNG.
+snow = "0.10"
+# TLS for the relay rendezvous: `wss://` is mandatory off loopback.
+rustls.workspace = true
+tokio-rustls.workspace = true
+
+[dev-dependencies]
+totem-protocol = { path = "../totem-protocol" }
+totem-server = { path = "../totem-server" }
+# Self-signed certificates for the TLS primitives' tests.
+rcgen = "0.13"

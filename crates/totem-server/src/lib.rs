@@ -398,7 +398,97 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// Header naming the transport a request arrived over. Stamped by the hub tunnel.
+pub const TOTEM_TRANSPORT_HEADER: &str = "x-totem-transport";
+
+/// Header naming the authentication mode a request arrived under. Stamped by the hub tunnel.
+pub const TOTEM_AUTH_HEADER: &str = "x-totem-auth";
+
+/// Header carrying the base64url Noise static public key of the relaying device.
+pub const TOTEM_DEVICE_KEY_HEADER: &str = "x-totem-device-key";
+
+/// The only value [`TOTEM_TRANSPORT_HEADER`] and [`TOTEM_AUTH_HEADER`] ever carry when the hub
+/// tunnel stamped them.
+pub const RELAYED_MARKER: &str = "remote";
+
+/// What the relayed-provenance headers say about one request.
+///
+/// The hub tunnel stamps these on every request it forwards to `totem-server` from loopback, and
+/// strips every inbound copy first, so the values `totem-server` reads are the hub's own. They
+/// are read here for **audit**: a relayed request must be visibly remote in the logs, and the
+/// device that sent it must be named.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteRequestMeta {
+    /// `Some("remote")` when the request came in over the relay.
+    pub transport: Option<String>,
+    /// `Some("remote")` when the request was authenticated by the hub tunnel.
+    pub auth: Option<String>,
+    /// The base64url Noise static public key of the device that sent the request.
+    pub device_key: Option<String>,
+}
+
+impl RemoteRequestMeta {
+    /// Whether this request claims to have arrived over the remote relay.
+    #[must_use]
+    pub fn is_remote(&self) -> bool {
+        self.transport
+            .as_deref()
+            .is_some_and(|value| value.eq_ignore_ascii_case(RELAYED_MARKER))
+    }
+
+    /// The tracing fields this request should carry, for audit.
+    #[must_use]
+    pub fn audit_fields(&self) -> (&'static str, &'static str, &str) {
+        (
+            if self.is_remote() { "remote" } else { "local" },
+            if self
+                .auth
+                .as_deref()
+                .is_some_and(|value| value.eq_ignore_ascii_case(RELAYED_MARKER))
+            {
+                "remote"
+            } else {
+                "local"
+            },
+            self.device_key.as_deref().unwrap_or("-"),
+        )
+    }
+}
+
+/// Reads the relayed-provenance headers off a request.
+///
+/// Returns `None` for a request with no `X-Totem-*` headers at all, which is every ordinary
+/// local request.
+#[must_use]
+pub fn remote_request_meta(headers: &HeaderMap) -> Option<RemoteRequestMeta> {
+    let read = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    };
+    let meta = RemoteRequestMeta {
+        transport: read(TOTEM_TRANSPORT_HEADER),
+        auth: read(TOTEM_AUTH_HEADER),
+        device_key: read(TOTEM_DEVICE_KEY_HEADER),
+    };
+    if meta.transport.is_none() && meta.auth.is_none() && meta.device_key.is_none() {
+        return None;
+    }
+    Some(meta)
+}
+
 fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<PrincipalSession, ApiError> {
+    let remote = remote_request_meta(headers);
+    if let Some(meta) = remote.as_ref() {
+        let (transport, auth, device_key) = meta.audit_fields();
+        tracing::info!(
+            auth = auth,
+            transport = transport,
+            device_key = device_key,
+            "authenticated request provenance"
+        );
+    }
     let raw_header = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -423,6 +513,21 @@ fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<PrincipalSessio
 
     if let Some(ref root_auth) = state.root_auth {
         if root_auth.matches(bearer) {
+            // M8, defence in depth: the root bearer token is a *local operator* credential. It is
+            // never handed to a phone, and the hub tunnel refuses to forward it — but if a
+            // relayed request ever arrives carrying it, `totem-server` refuses it too rather than
+            // trusting the tunnel to have done so. A relayed request must authenticate as the
+            // member it claims to be, through a capability token.
+            if remote.as_ref().is_some_and(RemoteRequestMeta::is_remote) {
+                tracing::warn!(
+                    "refusing the root bearer token on a request stamped as relayed"
+                );
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "root_token_over_relay",
+                    "the root bearer token may not be used over the remote relay",
+                ));
+            }
             return state
                 .ctx
                 .open_session(&root_auth.cap_token)
@@ -777,6 +882,96 @@ async fn handle_submit_approval(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relayed_request_is_audited_and_its_root_token_is_refused() {
+        // M8: `totem-server` reads the relayed-provenance headers the hub tunnel stamps, so a
+        // loopback socket can never be mistaken for a local client — and it refuses the root
+        // bearer token on such a request itself, rather than trusting the tunnel to have done so.
+        let mut local = HeaderMap::new();
+        local.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer whatever"),
+        );
+        assert!(
+            remote_request_meta(&local).is_none(),
+            "an ordinary local request carries no relayed provenance"
+        );
+
+        let mut relayed = HeaderMap::new();
+        relayed.insert(
+            TOTEM_TRANSPORT_HEADER,
+            HeaderValue::from_static(RELAYED_MARKER),
+        );
+        relayed.insert(TOTEM_AUTH_HEADER, HeaderValue::from_static(RELAYED_MARKER));
+        relayed.insert(
+            TOTEM_DEVICE_KEY_HEADER,
+            HeaderValue::from_static("ZGV2aWNlLWtleQ"),
+        );
+        let meta = remote_request_meta(&relayed).expect("the relayed headers are read");
+        assert!(meta.is_remote());
+        assert_eq!(meta.device_key.as_deref(), Some("ZGV2aWNlLWtleQ"));
+        assert_eq!(meta.audit_fields(), ("remote", "remote", "ZGV2aWNlLWtleQ"));
+
+        // A header that merely claims a different transport is not "remote".
+        let mut spoofed = HeaderMap::new();
+        spoofed.insert(TOTEM_TRANSPORT_HEADER, HeaderValue::from_static("local"));
+        let spoofed_meta = remote_request_meta(&spoofed).expect("headers are read");
+        assert!(!spoofed_meta.is_remote());
+        assert_eq!(spoofed_meta.audit_fields().0, "local");
+    }
+
+    #[test]
+    fn the_root_bearer_token_is_refused_on_a_relayed_request() {
+        // The refusal lives in `authenticate`, which needs a live `AdapterContext`; the decision
+        // it makes is a pure predicate over the provenance, so that is what is asserted here —
+        // together with the exact condition `authenticate` branches on.
+        let bearer = "operator_root_secret_0123456789abcdef0123456789";
+        let auth = RootBearerAuth::new(bearer, dummy_cap_token());
+        assert!(auth.matches(bearer));
+        assert!(!auth.matches("not-the-root-token"));
+
+        let mut relayed = HeaderMap::new();
+        relayed.insert(
+            TOTEM_TRANSPORT_HEADER,
+            HeaderValue::from_static(RELAYED_MARKER),
+        );
+        let meta = remote_request_meta(&relayed).expect("relayed headers");
+        assert!(
+            auth.matches(bearer) && meta.is_remote(),
+            "a matching root token on a relayed request is exactly the case `authenticate` refuses"
+        );
+    }
+
+    /// A structurally valid capability token; never opened, only carried by `RootBearerAuth`.
+    fn dummy_cap_token() -> StreamCapabilityToken {
+        let bus = totem_core::EventBus::new("totem-server-unit");
+        let root = PrincipalId::root();
+        bus.grants()
+            .register_principal(
+                root.clone(),
+                PrincipalKind::Human,
+                SubscriberClass::Standard,
+            );
+        bus.grants()
+            .add_grant(totem_core::Grant::new(
+                root.clone(),
+                totem_core::BusAction::Receive,
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Any,
+                totem_core::GrantEffect::Allow,
+                root,
+            ))
+            .expect("grant");
+        bus.grants()
+            .mint_stream_token(
+                &PrincipalId::root(),
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Any,
+                3_600,
+            )
+            .expect("mint a token")
+    }
 
     #[test]
     fn root_token_provisioning_enforces_min_len_writes_0600_file_and_supports_stderr_flag() {

@@ -1064,6 +1064,25 @@ impl GrantTable {
         self.state.read().kernel.has_any_grants(principal)
     }
 
+    /// Returns `true` when **any** non-root principal holds a live (non-expired)
+    /// `GrantEffect::Allow` grant for [`BusAction::Approve`].
+    ///
+    /// This is the whole-table sweep a first-admin latch needs. [`Self::list_for_principal`]
+    /// can only answer for a principal the caller already knows, so a caller whose own
+    /// bookkeeping was lost — a deleted state file, a restored backup — would otherwise see an
+    /// empty household and be willing to bootstrap a *second* first admin. This answers from the
+    /// live table alone, with no caller-supplied candidate set.
+    #[must_use]
+    pub fn has_any_non_root_admin(&self) -> bool {
+        let now = Utc::now();
+        self.state.read().kernel.grants().iter().any(|grant| {
+            !grant.principal.is_root()
+                && grant.action == BusAction::Approve
+                && grant.effect == GrantEffect::Allow
+                && !grant.is_expired(now)
+        })
+    }
+
     /// Marks whether a policy adapter / approval handler is currently active.
     ///
     /// When set to `false` (policy adapter absent, crashed, or removed), the core keeps

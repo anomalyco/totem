@@ -73,6 +73,20 @@ use uuid::Uuid;
 
 /// Mounted path of the one voice satellite every test uses.
 const SATELLITE_PATH: &str = "/home/rooms/kitchen/voice_satellite";
+/// Owned prefix — and therefore the mounted Thing — of the speech-to-text adapter.
+///
+/// Invariant 1 (the owner-fact rule) lets a `Fact` land only on a Thing owned by its emitter, so
+/// every transform stage emits on a Thing of its own instead of on the satellite's.
+const STT_PATH: &str = "/home/voice/stt";
+/// Owned prefix — and therefore the mounted Thing — of the intent adapter.
+const INTENT_PATH: &str = "/home/voice/intent";
+/// Owned prefix — and therefore the mounted Thing — of the text-to-speech adapter.
+const TTS_PATH: &str = "/home/voice/tts";
+/// Path of an unowned Thing the tests inject `voice.transcript@1` on, standing in for whatever
+/// stage really produced the transcript. Being unowned, any emitter may emit a `Fact` on it.
+const INJECTED_TRANSCRIPT_PATH: &str = "/home/voice/injected-transcripts";
+/// Path of an unowned Thing inside `/home/**` used to prove a Recorder's capture route is live.
+const RECORDER_PROBE_PATH: &str = "/home/voice/recorder-probe";
 /// Kitchen light, a `Switch` target.
 const KITCHEN_LIGHT_PATH: &str = "/home/rooms/kitchen/lights";
 /// Bedroom light, a `Brightness` target.
@@ -596,6 +610,10 @@ async fn start_pipeline(harness: TestHarness, options: Options) -> Pipeline {
     let satellite = VoiceSatellite::new(
         VoiceSatelliteConfig::new(SATELLITE_PATH, "kitchen", "hey totem")
             .expect("the satellite configuration is valid")
+            // Replies are emitted on the text-to-speech adapter's own Thing, not on the
+            // satellite's, so the satellite observes them there.
+            .with_reply_glob(TTS_PATH)
+            .expect("the reply glob is valid")
             .with_min_wake_interval(options.min_wake_interval)
             .expect("the minimum wake interval is accepted"),
         wake_source,
@@ -612,7 +630,7 @@ async fn start_pipeline(harness: TestHarness, options: Options) -> Pipeline {
     let stt_backend = Arc::new(MockSttBackend::new().with_default_text(options.transcript.clone()));
     let stt_engine: Arc<dyn SttBackend> = Arc::clone(&stt_backend) as Arc<dyn SttBackend>;
     let stt = SttAdapter::new(
-        SttConfig::new("/home/voice/stt", "/home/**").expect("the STT configuration is valid"),
+        SttConfig::new(STT_PATH, "/home/**").expect("the STT configuration is valid"),
         stt_engine,
         Arc::clone(&clips),
     )
@@ -624,7 +642,7 @@ async fn start_pipeline(harness: TestHarness, options: Options) -> Pipeline {
 
     // Stage 3: the offline intent adapter, with the guarded agent fallback when asked for.
     let mut intent_config = IntentConfig::new(
-        "/home/voice/intent",
+        INTENT_PATH,
         "/home/**",
         "/home/**",
         options.targets.clone().unwrap_or_else(intent_targets),
@@ -670,7 +688,7 @@ async fn start_pipeline(harness: TestHarness, options: Options) -> Pipeline {
     }
     let tts_engine: Arc<dyn TtsBackend> = Arc::clone(&tts_backend) as Arc<dyn TtsBackend>;
     let tts = TtsAdapter::new(
-        TtsConfig::new("/home/voice/tts", "/home/**", "/home/**")
+        TtsConfig::new(TTS_PATH, "/home/**", "/home/**")
             .expect("the TTS configuration is valid"),
         tts_engine,
         Arc::clone(&clips),
@@ -710,9 +728,10 @@ async fn wait_for(what: &str, budget: Duration, mut condition: impl FnMut() -> b
     }
 }
 
-/// Awaits the next `voice.intent@1` on the satellite path whose route is `route`.
+/// Awaits the next `voice.intent@1` on the intent adapter's own Thing whose route is `route`.
 ///
-/// The intent adapter may emit more than one intent per wake (for example `ask_required` and
+/// The intent adapter emits on a Thing it owns (Invariant 1, the owner-fact rule), never on the
+/// satellite's. It may emit more than one intent per wake (for example `ask_required` and
 /// then `completed`), so this skips the earlier ones instead of asserting on the first.
 async fn next_intent_with_route(
     harness: &TestHarness,
@@ -727,9 +746,9 @@ async fn next_intent_with_route(
             "no voice.intent@1 with route {route:?} arrived within {budget:?}"
         );
         let event = harness
-            .next_fact_matching(SATELLITE_PATH, voice_intent(), remaining)
+            .next_fact_matching(INTENT_PATH, voice_intent(), remaining)
             .await
-            .expect("a voice.intent@1 fact arrives on the satellite path");
+            .expect("a voice.intent@1 fact arrives on the intent adapter's own path");
         let intent: VoiceIntent = serde_json::from_value(event.payload)
             .expect("the voice.intent@1 payload decodes into a VoiceIntent");
         if intent.route == route {
@@ -738,7 +757,7 @@ async fn next_intent_with_route(
     }
 }
 
-/// Awaits the next `voice.intent@1` on the satellite path whose reason is `reason`.
+/// Awaits the next `voice.intent@1` on the intent adapter's own Thing whose reason is `reason`.
 async fn next_intent_with_reason(
     harness: &TestHarness,
     reason: &str,
@@ -752,9 +771,9 @@ async fn next_intent_with_reason(
             "no voice.intent@1 with reason {reason} arrived within {budget:?}"
         );
         let event = harness
-            .next_fact_matching(SATELLITE_PATH, voice_intent(), remaining)
+            .next_fact_matching(INTENT_PATH, voice_intent(), remaining)
             .await
-            .expect("a voice.intent@1 fact arrives on the satellite path");
+            .expect("a voice.intent@1 fact arrives on the intent adapter's own path");
         let intent: VoiceIntent = serde_json::from_value(event.payload)
             .expect("the voice.intent@1 payload decodes into a VoiceIntent");
         if intent.reason.as_deref() == Some(reason) {
@@ -839,7 +858,13 @@ fn subscribe_transcript_observer(
     ))
 }
 
-/// Emits one `voice.transcript@1` on the satellite path as `emitter`.
+/// Emits one `voice.transcript@1` as `emitter`.
+///
+/// The transcript is injected on an **unowned** Thing inside the intent adapter's subscribe glob:
+/// Invariant 1 (the owner-fact rule) forbids a `Fact` on a Thing owned by another principal, so
+/// neither the satellite's Thing nor the speech-to-text adapter's is available to an arbitrary
+/// emitter. The payload still names the satellite that woke, so the pipeline answers the right
+/// room.
 fn emit_transcript_as(
     harness: &TestHarness,
     emitter: &PrincipalId,
@@ -848,6 +873,7 @@ fn emit_transcript_as(
 ) {
     let transcript = VoiceTranscript {
         wake_id: Uuid::now_v7(),
+        satellite_path: SATELLITE_PATH.to_string(),
         text: text.to_string(),
         confidence: None,
         language: Some("en".to_string()),
@@ -855,14 +881,17 @@ fn emit_transcript_as(
         audio_handle_id: Uuid::now_v7(),
         transcribed_at: Utc::now(),
     };
+    // Registering twice in the same test is fine: an already-mounted path is exactly what we want,
+    // and `emit_as` below fails loudly if the path is not mounted at all.
+    let _ = harness.register_thing(INJECTED_TRANSCRIPT_PATH, vec![voice_transcript()], Vec::new());
     harness
         .emit_as(
             emitter,
-            SATELLITE_PATH,
+            INJECTED_TRANSCRIPT_PATH,
             voice_transcript(),
             serde_json::to_value(&transcript).expect("the transcript serialises"),
         )
-        .expect("the transcript is emitted on the satellite path");
+        .expect("the transcript is emitted on the injected transcript path");
 }
 
 // ---------------------------------------------------------------------------
@@ -1950,10 +1979,19 @@ async fn enabling_the_fallback_keeps_the_utterance_out_of_a_scoped_recorder() {
     );
 
     // A probe event under `/home/**`, so the assertion below cannot pass vacuously: the capture
-    // route really is live and really does store non-ephemeral events in the home.
+    // route really is live and really does store non-ephemeral events in the home. It goes on an
+    // unowned Thing because Invariant 1 (the owner-fact rule) forbids a `Fact` on a Thing owned by
+    // another principal, and every fake target owns its own Thing.
+    harness
+        .register_thing(
+            RECORDER_PROBE_PATH,
+            vec![switch_request()],
+            Vec::new(),
+        )
+        .expect("the probe Thing registers");
     harness
         .emit(
-            KITCHEN_LIGHT_PATH,
+            RECORDER_PROBE_PATH,
             switch_request(),
             json!({ "probe": true }),
         )
@@ -2195,7 +2233,7 @@ async fn a_failing_tts_backend_emits_no_reply() {
 
     assert!(
         harness
-            .next_fact_matching(SATELLITE_PATH, voice_reply(), ABSENCE_TIMEOUT)
+            .next_fact_matching(TTS_PATH, voice_reply(), ABSENCE_TIMEOUT)
             .await
             .is_err(),
         "a failed synthesis must emit no voice.reply@1 rather than a false confirmation"
@@ -2357,7 +2395,9 @@ async fn the_satellite_owns_only_its_own_path() {
         "the kitchen light must not be inside the satellite's owned prefix"
     );
 
-    // The reply grant is scoped to the satellite's exact path.
+    // The reply grant is scoped to where replies are actually emitted: the text-to-speech
+    // adapter's own Thing, because Invariant 1 forbids a Fact on a Thing owned by another
+    // principal. A reply for another satellite is ignored even when it is observed.
     let reply_grants: Vec<_> = manifest
         .bus_grants
         .iter()
@@ -2373,8 +2413,8 @@ async fn the_satellite_owns_only_its_own_path() {
     );
     for grant in reply_grants {
         assert!(
-            matches!(&grant.target, GrantTarget::PathGlob(glob) if glob.as_str() == SATELLITE_PATH),
-            "the voice.reply@1 grant must be scoped to the satellite's exact path, got {:?}",
+            matches!(&grant.target, GrantTarget::PathGlob(glob) if glob.as_str() == TTS_PATH),
+            "the voice.reply@1 grant must be scoped to the configured reply glob, got {:?}",
             grant.target
         );
     }

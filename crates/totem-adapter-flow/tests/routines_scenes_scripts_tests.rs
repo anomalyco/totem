@@ -897,6 +897,22 @@ async fn e2e_scene_capture_then_activate_restores_multi_thing_state() {
     let admin = principal("/principals/admin");
     allow_all_with_kind(&bus, &admin, PrincipalKind::Human, SubscriberClass::Standard);
 
+    // Invariant 1 (owner-fact rule): the actuator owns both Things, so only the actuator may
+    // emit facts on them. Seed the device state as the device itself.
+    let actuator_p = principal("/adapters/scene-actuator");
+    for state_schema in [schema("brightness@1"), schema("switch@1")] {
+        bus.grants()
+            .add_grant(Grant::new(
+                actuator_p.clone(),
+                BusAction::Emit,
+                GrantTarget::PathGlob(pg("/rooms/**")),
+                SchemaPattern::Exact(state_schema),
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            ))
+            .unwrap();
+    }
+
     let engine = start_engine(
         &supervisor,
         FlowEngineConfig::new()
@@ -914,8 +930,8 @@ async fn e2e_scene_capture_then_activate_restores_multi_thing_state() {
         p("/rooms/office/lamp"),
         schema("brightness@1"),
         json!({ "level": 40 }),
-        admin.clone(),
-        Origin::Human,
+        actuator_p.clone(),
+        Origin::Adapter,
     ))
     .unwrap();
     bus.emit(Event::fact(
@@ -923,8 +939,8 @@ async fn e2e_scene_capture_then_activate_restores_multi_thing_state() {
         p("/rooms/office/switch"),
         schema("switch@1"),
         json!({ "on": true }),
-        admin.clone(),
-        Origin::Human,
+        actuator_p,
+        Origin::Adapter,
     ))
     .unwrap();
 
@@ -2135,6 +2151,20 @@ async fn e2e_a_scene_captured_by_an_llm_manager_activates_with_llm_provenance() 
     .await;
     let flow_tid = bus.paths().resolve(&p("/adapters/flow")).unwrap();
 
+    // Invariant 1 (owner-fact rule): the actuator owns the lamp, so the seeded device state is
+    // emitted by the device itself rather than by the human admin.
+    let actuator_p = principal("/adapters/scene-actuator");
+    bus.grants()
+        .add_grant(Grant::new(
+            actuator_p.clone(),
+            BusAction::Emit,
+            GrantTarget::PathGlob(pg("/sandbox/**")),
+            SchemaPattern::Exact(schema("brightness@1")),
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ))
+        .unwrap();
+
     // A clean Fact, so the passive Scene state cache has something to capture.
     let lamp_tid = bus.paths().resolve(&p("/sandbox/lamp")).unwrap();
     bus.emit(Event::fact(
@@ -2142,8 +2172,8 @@ async fn e2e_a_scene_captured_by_an_llm_manager_activates_with_llm_provenance() 
         p("/sandbox/lamp"),
         schema("brightness@1"),
         json!({ "level": 25 }),
-        admin.clone(),
-        Origin::Human,
+        actuator_p,
+        Origin::Adapter,
     ))
     .unwrap();
 

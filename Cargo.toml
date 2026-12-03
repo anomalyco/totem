@@ -17,6 +17,7 @@ members = [
     "crates/totem-adapter-esphome",
     "crates/totem-adapter-federation",
     "crates/totem-registry",
+    "crates/totem-relay",
     "crates/totem-adapter-homekit",
     "crates/totem-adapter-presence",
     "crates/totem-adapter-notify",

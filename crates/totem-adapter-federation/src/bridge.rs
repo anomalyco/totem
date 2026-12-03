@@ -23,13 +23,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use chrono::Utc;
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, watch, Semaphore};
 use totem_core::{
-    AdapterContext, BusId, CoreError, CorrelationId, DeliveryClass, Event, EventId, EventKind,
-    GrantEpoch, GrantTarget, Path, PathGlob, PrincipalSession, RouteFilter, SchemaName,
-    SchemaPattern, StreamCapabilityToken, Subscription, ThingId, DEFAULT_HOP_COUNT,
-    MAX_REQUEST_DEADLINE_MS,
+    AdapterContext, BusAction, BusId, CoreError, CorrelationId, DeliveryClass, Event, EventId,
+    EventKind, GrantCheck, GrantDecision, GrantEpoch, GrantTarget, KernelGrantState,
+    KernelRateLimiter, Path, PathGlob, PrincipalId, PrincipalSession, RouteFilter, SchemaName,
+    SchemaPattern, StreamCapabilityToken, SubscriberClass, Subscription, ThingId,
+    DEFAULT_HOP_COUNT, MAX_REQUEST_DEADLINE_MS,
 };
 use tracing::{debug, trace, warn};
 
@@ -170,6 +172,10 @@ pub enum BusEndpoint {
         token: StreamCapabilityToken,
         bus_id: BusId,
         hub_ctx: Option<AdapterContext>,
+        /// Sliding-window buckets for the peer's own rate limits, enforced on every forwarded
+        /// Fact that is re-emitted through the Hub adapter (M6). One limiter per link, so a
+        /// peer's buckets are its own and cannot be reset by reconnecting mid-window.
+        rate_limiter: Arc<Mutex<KernelRateLimiter>>,
     },
     /// Supervised adapter context on an Edge node (paired with a self-session for
     /// authoritative local path-to-`ThingId` resolution).
@@ -192,6 +198,7 @@ impl BusEndpoint {
             token,
             bus_id,
             hub_ctx,
+            rate_limiter: Arc::new(Mutex::new(KernelRateLimiter::default())),
         }
     }
 
@@ -377,6 +384,77 @@ impl BusEndpoint {
         }
     }
 
+    /// Emits a verified inbound forwarded `Fact` received from the authenticated peer.
+    ///
+    /// Invariant 1 (owner-fact rule): on a Thing that declares an owner, only that owner may
+    /// emit a `Fact` — no `Emit` grant, however broad, lets another principal replace the
+    /// retained state of an owned Thing. Every Hub proxy Thing under a peer's mounted prefix is
+    /// registered through `hub_ctx.register_thing`, so the Hub federation adapter owns it and
+    /// the peer's session can never emit Facts on it.
+    ///
+    /// On a Hub session with a `hub_ctx`, a forwarded Fact whose authoritative local Thing is
+    /// owned by another principal is therefore re-emitted through `hub_ctx` (the authoritative
+    /// owner, so `event.emitter` becomes the Hub adapter's principal) AFTER independently
+    /// re-verifying the peer's own authority:
+    /// 1. `session.verify_active()` — the capability token and its `GrantEpoch` are still live,
+    /// 2. the token's `(target, schema)` scope covers the resolved local `(thing_id, path, schema)`,
+    ///    and
+    /// 3. the peer's **full** [`GrantCheck`] for `Emit` evaluates to `Allow` under
+    ///    `totem-core`'s own grant evaluation, with every matching rate-limit bucket enforced
+    ///    atomically (M6). That is what preserves the peer's `max_rate`, `max_hops` and
+    ///    `deny_tainted_llm` constraints on this path: a hand-rolled "is there an Allow and no
+    ///    Deny" scan silently dropped all three.
+    ///
+    /// # What is and is not preserved
+    ///
+    /// `causality` (`visited_buses`, hop budget, trace), `payload`, `schema`, `path` and the
+    /// locally resolved `thing_id` are preserved untouched, and the **taint flags** of
+    /// `provenance` (`tainted_by_external`, `llm_derived`) survive monotonically because the bus
+    /// merges them rather than replacing them — so a `deny_tainted_llm` constraint still sees the
+    /// peer's taint.
+    ///
+    /// `provenance.origin` is **not** preserved on this path, and must not be claimed to be: the
+    /// bus stamps `Origin` authoritatively from the emitting principal's registered
+    /// [`totem_core::PrincipalKind`], and on this path the emitter is the Hub adapter. The peer's
+    /// own classification therefore reads as `Adapter` here. That is a deliberate consequence of
+    /// re-emitting through the Thing's owner; a Fact on an unowned Thing keeps the stricter
+    /// `session.emit` path, where the peer's own identity and bus-stamped `Origin` stay exactly
+    /// as before.
+    pub fn emit_forwarded_fact(&self, event: Event) -> Result<EventId, CoreError> {
+        match self {
+            Self::Session {
+                session,
+                token,
+                hub_ctx,
+                rate_limiter,
+                ..
+            } => {
+                session.verify_active()?;
+                let Some(ctx) = hub_ctx else {
+                    return session.emit(event);
+                };
+                let owner = local_thing_owner(session, event.thing_id)?;
+                if owner.as_ref() == Some(session.principal()) || owner.is_none() {
+                    // Unowned Thing (or one the peer itself owns): the kernel's own `Emit` grant
+                    // check plus the peer's bus-stamped provenance apply unchanged.
+                    return session.emit(event);
+                }
+                if !token.allows_event(event.thing_id, &event.path, &event.schema) {
+                    return Err(CoreError::Denied(format!(
+                        "peer capability token scope does not permit fact on '{}' ({})",
+                        event.path, event.schema
+                    )));
+                }
+                verify_peer_emit_authority(session, rate_limiter, &event)?;
+                // `ctx.emit` stamps the Hub adapter's principal — the authoritative owner of the
+                // proxy Thing — while preserving causality, payload, schema, path and the
+                // monotonic taint flags of provenance.
+                ctx.emit(event)
+            }
+            Self::Adapter { ctx, .. } => ctx.emit(event),
+        }
+    }
+
     pub async fn request(&self, event: Event) -> Result<Event, CoreError> {
         match self {
             Self::Session { session, .. } => session.request(event).await,
@@ -448,6 +526,122 @@ fn token_allows_proxy_path_and_schema(
         // A ThingId-pinned token cannot auto-register brand-new paths.
         GrantTarget::Thing(_) => false,
     }
+}
+
+/// Returns the registered owner of `thing_id` as visible to this peer session.
+///
+/// `PrincipalSession::list_paths` is the only public-API view of a Thing's registered owner,
+/// and it only reports Things inside the peer's `Receive` grants and token scope. A Thing that
+/// is not visible is reported as unowned, which keeps the caller on the stricter
+/// `session.emit` path (fail-closed: the kernel then rejects a Fact on an owned Thing).
+fn local_thing_owner(
+    session: &PrincipalSession,
+    thing_id: ThingId,
+) -> Result<Option<PrincipalId>, CoreError> {
+    Ok(session
+        .list_paths()?
+        .into_iter()
+        .find(|rec| rec.thing_id == thing_id)
+        .and_then(|rec| rec.owner))
+}
+
+/// Re-verifies the peer's own live `Emit` authority for `event` before a forwarded Fact is
+/// re-emitted through the Hub adapter (which owns the proxy Thing).
+///
+/// This runs `totem-core`'s **own** grant evaluation over the peer's live grants instead of a
+/// hand-rolled scan, so every rule the kernel applies applies here: monotone `Deny`-wins,
+/// most-specific-wins, `Ask` failing closed, the newly-mounted-Thing downgrade, and — the point
+/// of M6 — the combined constraints `max_hops` and `deny_tainted_llm`, plus the rate-limit
+/// buckets, which are enforced atomically through `limiter`.
+///
+/// `subscriber_class` is `Standard` because this is an `Emit` check: the ephemeral-schema
+/// invariant only binds `Receive`. A schema the peer cannot see is refused outright rather than
+/// evaluated against a guessed safety class.
+///
+/// This never widens what the peer may do: it can only reject.
+fn verify_peer_emit_authority(
+    session: &PrincipalSession,
+    limiter: &Mutex<KernelRateLimiter>,
+    event: &Event,
+) -> Result<(), CoreError> {
+    let now = Utc::now();
+
+    // The peer's own non-expired grants, re-installed into a scratch kernel grant state so the
+    // kernel's evaluator — not a re-implementation of it — decides.
+    let mut state = KernelGrantState::new();
+    for grant in session.list_grants()? {
+        state.add_grant(grant, now)?;
+    }
+
+    let schema = session
+        .list_schemas()?
+        .into_iter()
+        .find(|schema| schema.name == event.schema)
+        .ok_or_else(|| {
+            CoreError::Denied(format!(
+                "peer '{}' cannot see schema '{}', so its emit authority cannot be verified",
+                session.principal(),
+                event.schema
+            ))
+        })?;
+    let mounted_at = session
+        .list_paths()?
+        .into_iter()
+        .find(|record| record.thing_id == event.thing_id)
+        .and_then(|record| {
+            record
+                .mount_timestamps
+                .get(event.path.as_str())
+                .copied()
+                .or(Some(record.created_at))
+        });
+
+    let check = GrantCheck {
+        principal: session.principal(),
+        subscriber_class: SubscriberClass::Standard,
+        action: BusAction::Emit,
+        thing_id: event.thing_id,
+        path: &event.path,
+        schema: &event.schema,
+        schema_ephemeral: schema.ephemeral,
+        schema_safety: schema.safety,
+        thing_mounted_at: mounted_at,
+        provenance: event.provenance,
+        hop_count: event.causality.hop_count,
+        now,
+    };
+    let (decision, rate_limits) = state.evaluate_with_limits(&check);
+    match decision {
+        GrantDecision::Allow { .. } => {}
+        GrantDecision::Ask { reason, .. } => {
+            return Err(CoreError::Denied(format!(
+                "peer '{}' may not emit on '{}' ({}) without approval: {reason}",
+                session.principal(),
+                event.path,
+                event.schema
+            )))
+        }
+        GrantDecision::Deny(reason) => {
+            return Err(CoreError::Denied(format!(
+                "peer '{}' may not emit on '{}' ({}): {reason}",
+                session.principal(),
+                event.path,
+                event.schema
+            )))
+        }
+    }
+
+    if !rate_limits.is_empty() {
+        let now_ns = now
+            .timestamp_nanos_opt()
+            .unwrap_or_else(|| now.timestamp_micros().saturating_mul(1_000))
+            .max(0) as u64;
+        limiter
+            .lock()
+            .check_and_record_all(&rate_limits, now_ns)
+            .map_err(|retry_after_ms| CoreError::RateLimited { retry_after_ms })?;
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -1245,7 +1439,7 @@ async fn handle_inbound_frame(
                     };
                     event.thing_id = resolved_tid;
 
-                    match endpoint.emit(event) {
+                    match endpoint.emit_forwarded_fact(event) {
                         Ok(_) => {
                             metrics.inbound_accepted.fetch_add(1, Ordering::Relaxed);
                             false

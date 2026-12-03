@@ -9,6 +9,7 @@ description = "Clean-room bidirectional federation adapter bridging Totem EventB
 [dependencies]
 async-trait.workspace = true
 axum = { workspace = true, features = ["ws"] }
+chrono.workspace = true
 futures-util.workspace = true
 parking_lot.workspace = true
 # `rustls` (with the workspace's `ring` provider) and `webpki-roots` build the `wss://` edge

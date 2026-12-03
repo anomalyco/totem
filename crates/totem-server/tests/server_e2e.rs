@@ -1538,3 +1538,90 @@ async fn sse_stream_survives_unrelated_grant_changes_and_own_token_ttl() {
 
     supervisor.shutdown_all();
 }
+
+/// M8: `totem-server` itself refuses the root bearer token on a request the hub tunnel stamped
+/// as relayed, and accepts it on an ordinary local request. This is defence in depth: the tunnel
+/// already refuses to forward the root token, so a 403 here means the guarantee does not depend
+/// on the tunnel being correct.
+#[tokio::test]
+async fn the_root_bearer_token_is_refused_on_a_relayed_request_end_to_end() {
+    let bus = EventBus::new("bus-m8-relayed-root");
+    let root = PrincipalId::root();
+    bus.schemas()
+        .register(Schema::new(schema("unit.state@1"), json!({})).with_retained(true))
+        .unwrap();
+    bus.paths()
+        .register(p("/zone/unit-1"), vec![schema("unit.state@1")], vec![])
+        .unwrap();
+    for action in [BusAction::Emit, BusAction::Receive] {
+        bus.grants()
+            .add_grant(Grant::new(
+                root.clone(),
+                action,
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                root.clone(),
+            ))
+            .unwrap();
+    }
+
+    let provisioned = totem_server::provision_root_token(None, None, true).unwrap();
+    let root_cap = bus
+        .grants()
+        .mint_stream_token(
+            &root,
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Any,
+            300,
+        )
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Arc::new(
+        ServerAdapter::with_listener(listener)
+            .unwrap()
+            .with_root_bearer(&provisioned.token, root_cap),
+    );
+    let supervisor = Supervisor::new(Arc::clone(&bus));
+    supervisor.start_root_adapter(server).unwrap();
+    tokio::task::yield_now().await;
+
+    // A local request with the root token works.
+    let local = http_request(addr, "GET", "/v1/grants", Some(&provisioned.token), None).await;
+    assert_eq!(local.status, 200, "local root token: {}", local.body);
+
+    // The same token on a request stamped `X-Totem-Transport: remote` is refused by the server.
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "GET /v1/grants HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+         Authorization: Bearer {}\r\nX-Totem-Transport: remote\r\nX-Totem-Auth: remote\r\n\
+         X-Totem-Device-Key: ZGV2aWNlLWtleQ\r\n\r\n",
+        provisioned.token
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let (head, _rest) = text.split_once("\r\n\r\n").expect("valid HTTP response");
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        status, 403,
+        "the root bearer token must be refused on a relayed request, got {status}: {text}"
+    );
+    assert!(
+        text.contains("root_token_over_relay"),
+        "the refusal must name the reason: {text}"
+    );
+
+    supervisor.shutdown_all();
+}

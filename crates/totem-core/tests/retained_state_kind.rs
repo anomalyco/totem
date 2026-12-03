@@ -127,17 +127,41 @@ fn a_response_on_a_retained_schema_never_becomes_the_retained_last_value() {
 }
 
 #[test]
-fn a_request_on_a_retained_schema_never_becomes_the_retained_last_value() {
+fn a_request_never_reaches_the_retained_map_and_emit_refuses_one_outright() {
     let (bus, thing_id, schema) = bus_with_retained_thing();
 
     bus.emit(fact(thing_id, &schema, 7))
         .expect("state Fact emits");
-    bus.emit(request(thing_id, &schema, 1))
-        .expect("Request emits");
+
+    // H-1a: a Request may never travel through `emit()` — it has to be routed to a handler,
+    // registered as a pending waiter and bounded by its deadline, which only `request()` does.
+    let err = bus
+        .emit(request(thing_id, &schema, 1))
+        .expect_err("emit() must refuse an EventKind::Request");
+    assert!(
+        matches!(err, totem_core::CoreError::Denied(_)),
+        "expected CoreError::Denied, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("request()"),
+        "the denial must name the request path, got: {err}"
+    );
 
     let retained = bus.retained_event(thing_id, &schema).expect("retained");
     assert_eq!(retained.payload["value"], json!(7), "{retained:?}");
     assert!(matches!(retained.kind, EventKind::Fact));
+
+    // And the pure decision agrees: even if a Request ever reached the retained step, it is
+    // never the cached last value.
+    let schema_desc = bus.schemas().get(&schema).expect("schema is registered");
+    assert_eq!(
+        totem_core::kernel::decide_retained_update(&schema_desc, &EventKind::Request {
+            correlation_id: CorrelationId::mint(),
+            deadline_ms: 1_000,
+        }, true),
+        totem_core::kernel::RetainedUpdate::Skip,
+        "a Request must never become the retained last value"
+    );
 }
 
 #[test]

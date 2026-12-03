@@ -160,6 +160,24 @@ pub const MAX_SAMPLE_RATE_HZ: u32 = 192_000;
 /// Highest accepted audio channel count.
 pub const MAX_CHANNELS: u8 = 8;
 
+/// Validates one `satellite_path` carried as data in a voice payload.
+///
+/// Every voice stage emits its own `Fact`s on a Thing it owns (Invariant 1, the owner-fact rule),
+/// so the waking satellite travels in the payload instead of being read off the event's path.
+/// The bound and the path grammar are the same ones [`VoiceReply::satellite_path`] has always
+/// enforced.
+fn validate_satellite_path(satellite_path: &str) -> VoiceResult<()> {
+    if satellite_path.chars().count() > MAX_SATELLITE_PATH_LEN {
+        return Err(VoiceError::InvalidPayload(format!(
+            "satellite_path must be at most {MAX_SATELLITE_PATH_LEN} characters"
+        )));
+    }
+    Path::new(satellite_path).map_err(|err| {
+        VoiceError::InvalidPayload(format!("satellite_path is not a valid path: {err}"))
+    })?;
+    Ok(())
+}
+
 /// Parses one of the static voice schema names.
 ///
 /// The five literals above all satisfy `SchemaName`'s `name@major` grammar, so the error arm is
@@ -343,6 +361,7 @@ pub fn voice_transcript_schema() -> Schema {
             "additionalProperties": false,
             "required": [
                 "wake_id",
+                "satellite_path",
                 "text",
                 "speaker",
                 "audio_handle_id",
@@ -350,6 +369,11 @@ pub fn voice_transcript_schema() -> Schema {
             ],
             "properties": {
                 "wake_id": { "type": "string", "format": "uuid" },
+                "satellite_path": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_SATELLITE_PATH_LEN
+                },
                 "text": {
                     "type": "string",
                     "minLength": 1,
@@ -398,6 +422,7 @@ pub fn voice_transcript_retained_schema() -> Schema {
                     "additionalProperties": false,
                     "required": [
                         "wake_id",
+                        "satellite_path",
                         "text",
                         "speaker",
                         "audio_handle_id",
@@ -405,6 +430,11 @@ pub fn voice_transcript_retained_schema() -> Schema {
                     ],
                     "properties": {
                         "wake_id": { "type": "string", "format": "uuid" },
+                        "satellite_path": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": MAX_SATELLITE_PATH_LEN
+                        },
                         "text": {
                             "type": "string",
                             "minLength": 1,
@@ -450,6 +480,7 @@ pub fn voice_intent_schema() -> Schema {
             "additionalProperties": false,
             "required": [
                 "wake_id",
+                "satellite_path",
                 "route",
                 "speaker",
                 "match_micros",
@@ -458,6 +489,11 @@ pub fn voice_intent_schema() -> Schema {
             ],
             "properties": {
                 "wake_id": { "type": "string", "format": "uuid" },
+                "satellite_path": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_SATELLITE_PATH_LEN
+                },
                 "route": {
                     "type": "string",
                     "enum": [
@@ -872,6 +908,13 @@ impl TypedSchema for VoiceWake {
 pub struct VoiceTranscript {
     /// Wake this transcript belongs to.
     pub wake_id: Uuid,
+    /// Path of the satellite whose wake produced this transcript; must parse as a [`Path`] and be
+    /// at most [`MAX_SATELLITE_PATH_LEN`] characters.
+    ///
+    /// Every stage emits its own `Fact`s on a Thing **it owns** (Invariant 1, the owner-fact
+    /// rule), so a transcript no longer travels on the satellite's own path and the waking
+    /// satellite is carried here as data instead of being inferred from the event's path.
+    pub satellite_path: String,
     /// Recognised text: non-empty, at most [`MAX_TRANSCRIPT_CHARS`] characters and
     /// [`MAX_TRANSCRIPT_BYTES`] bytes, and free of control characters.
     pub text: String,
@@ -890,8 +933,10 @@ pub struct VoiceTranscript {
 }
 
 impl VoiceTranscript {
-    /// Validates the text, the confidence, the language tag and the speaker claim.
+    /// Validates the satellite path, the text, the confidence, the language tag and the speaker
+    /// claim.
     pub fn validate(&self) -> VoiceResult<()> {
+        validate_satellite_path(self.satellite_path.as_str())?;
         if self.text.is_empty() {
             return Err(VoiceError::InvalidPayload(
                 "transcript text must not be empty".to_string(),
@@ -1101,6 +1146,13 @@ impl IntentAction {
 pub struct VoiceIntent {
     /// Wake this decision belongs to.
     pub wake_id: Uuid,
+    /// Path of the satellite that should be told the outcome; must parse as a [`Path`] and be at
+    /// most [`MAX_SATELLITE_PATH_LEN`] characters.
+    ///
+    /// This adapter emits `voice.intent@1` on a Thing **it owns** (Invariant 1, the owner-fact
+    /// rule), so the waking satellite travels as data and the text-to-speech stage reads it from
+    /// here rather than from the intent event's path.
+    pub satellite_path: String,
     /// How the decision was reached, or why nothing was actuated.
     pub route: IntentRoute,
     /// The action to perform, when there is one.
@@ -1127,12 +1179,14 @@ pub struct VoiceIntent {
 }
 
 impl VoiceIntent {
-    /// Validates the action, the target path, the reason, the reply text and the speaker claim.
+    /// Validates the satellite path, the action, the target path, the reason, the reply text and
+    /// the speaker claim.
     ///
     /// The action is validated too, so an intent carrying an action the action schema would reject
     /// — for example an LLM-supplied `Query` question that is not 1..=64 characters of `[a-z_]` —
     /// never reaches the bus.
     pub fn validate(&self) -> VoiceResult<()> {
+        validate_satellite_path(self.satellite_path.as_str())?;
         if let Some(action) = &self.action {
             action.validate()?;
         }
@@ -1222,14 +1276,7 @@ pub struct VoiceReply {
 impl VoiceReply {
     /// Validates the satellite path, the text, the optional audio handle and the optional voice.
     pub fn validate(&self) -> VoiceResult<()> {
-        if self.satellite_path.chars().count() > MAX_SATELLITE_PATH_LEN {
-            return Err(VoiceError::InvalidPayload(format!(
-                "satellite_path must be at most {MAX_SATELLITE_PATH_LEN} characters"
-            )));
-        }
-        Path::new(self.satellite_path.as_str()).map_err(|err| {
-            VoiceError::InvalidPayload(format!("satellite_path is not a valid path: {err}"))
-        })?;
+        validate_satellite_path(self.satellite_path.as_str())?;
         if self.text.is_empty() {
             return Err(VoiceError::InvalidPayload(
                 "reply text must not be empty".to_string(),
@@ -1286,6 +1333,7 @@ mod tests {
     fn transcript() -> VoiceTranscript {
         VoiceTranscript {
             wake_id: Uuid::nil(),
+            satellite_path: "/home/rooms/kitchen/voice_satellite".to_string(),
             text: "turn off the kitchen lights".to_string(),
             confidence: Some(0.91),
             language: Some("en".to_string()),
@@ -1298,6 +1346,7 @@ mod tests {
     fn intent() -> VoiceIntent {
         VoiceIntent {
             wake_id: Uuid::nil(),
+            satellite_path: "/home/rooms/kitchen/voice_satellite".to_string(),
             route: IntentRoute::LocalFast,
             action: Some(IntentAction::Switch { on: false }),
             target_path: Some("/home/rooms/kitchen/lights".to_string()),

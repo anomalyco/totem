@@ -387,7 +387,17 @@ async fn e2e_a_edge_sensor_event_arrives_on_hub_under_remapped_path() {
     assert_eq!(received.event.path.as_str(), "/edge/node-1/sensors/garage-temp");
     assert_eq!(received.event.schema, schema("telemetry.temp@1"));
     assert_eq!(received.event.payload, json!({ "celsius": 22.4 }));
-    assert_eq!(received.event.emitter, harness.peer_principal);
+    // Invariant 1 (owner-fact rule): the Hub's auto-registered proxy Thing is owned by the Hub
+    // federation adapter, so only that adapter may emit a Fact on it. The forwarded Fact is
+    // re-emitted through the Hub adapter after re-verifying the peer's live session epoch,
+    // token scope, and own Emit grants — so the emitter is the proxy Thing's owner, never the
+    // peer's own (or any peer-asserted) principal.
+    assert_eq!(
+        received.event.emitter,
+        harness.hub_adapter.manifest().principal
+    );
+    assert_ne!(received.event.emitter, harness.peer_principal);
+    assert_ne!(received.event.emitter, principal("/adapters/edge-sensor"));
     // Hub MUST mint/resolve its own local proxy ThingId, never trusting Edge's wire ThingId.
     let hub_resolved_tid = harness
         .hub_bus

@@ -8,6 +8,17 @@
 //! | 3 | [`intent`] | `voice.intent@1` + actuation requests | sub-50 ms offline matcher, guarded agent fallback |
 //! | 4 | [`tts`] | `voice.reply@1` | spoken back to the waking satellite |
 //!
+//! # Ownership: every stage emits on a Thing it owns
+//!
+//! Invariant 1 (the owner-fact rule) lets a `Fact` land only on a Thing owned by its emitter, so
+//! no stage may write onto the satellite's Thing. Each transform stage therefore mounts one Thing
+//! of its own — at its configured `owned_prefix` — and emits there, causally derived from the
+//! event it consumed so `trace_id`, hop budget and monotonic provenance (taint) still carry. The
+//! waking satellite travels as data instead of being read off the event's path:
+//! [`schemas::VoiceTranscript::satellite_path`] and [`schemas::VoiceIntent::satellite_path`] name
+//! it, [`schemas::VoiceReply::satellite_path`] carries it to the satellite, and the satellite only
+//! records a reply addressed to itself.
+//!
 //! # Privacy
 //!
 //! Audio bytes never travel on the bus: a wake event carries an [`AudioStreamHandle`] whose

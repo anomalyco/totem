@@ -4,10 +4,12 @@
 //!
 //! It observes `voice.wake@1` events emitted by other adapters' satellites, redeems the
 //! wake's out-of-band audio handle against the in-process [`AudioClipStore`], transcribes the
-//! clip through an [`SttBackend`] and emits one `voice.transcript@1` fact on the **wake
-//! event's own path and thing id**, causally derived from the wake event. It mounts no things
-//! of its own: it is a transform adapter that sits on top of the satellite adapters
-//! (PRINCIPLES.md principle 2, "adapters stack").
+//! clip through an [`SttBackend`] and emits one `voice.transcript@1` fact on **its own Thing**,
+//! mounted at [`SttConfig::owned_prefix`], causally derived from the wake event. Invariant 1
+//! (the owner-fact rule) forbids a `Fact` on a Thing owned by another principal, so a transcript
+//! is never written onto the satellite's Thing: the waking satellite travels in
+//! [`VoiceTranscript::satellite_path`] instead. It is a transform adapter that sits on top of the
+//! satellite adapters (PRINCIPLES.md principle 2, "adapters stack").
 //!
 //! # Why the transcript schema is ephemeral by default
 //!
@@ -88,10 +90,11 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use totem_adapter_sdk::{
     AdapterApp, AdapterRuntime, EgressPolicy, HttpClient, HttpClientConfig, SdkError, SdkResult,
+    ThingHandle,
 };
 use totem_core::{
     monotonic_utc_now, validate_sandbox_capabilities, Delivery, DeliveryClass, EgressRule, Event,
-    EventKind, Origin, Path, PathGlob, SandboxCapability, SchemaName, SchemaPattern,
+    Path, PathGlob, SandboxCapability, SchemaName, SchemaPattern,
 };
 use url::Url;
 use uuid::Uuid;
@@ -805,12 +808,17 @@ impl SttAdapter {
 
     /// Builds the runnable [`AdapterApp`].
     ///
+    /// Mounts this adapter's **own** Thing at `owned_prefix` and emits `voice.transcript@1`
+    /// (and, only when [`SttConfig::retain_transcripts`] is `true`, `voice.transcript.retained@1`)
+    /// on it. Invariant 1 (the owner-fact rule) forbids emitting a `Fact` on a Thing owned by
+    /// another principal, so a transcript is never written onto the satellite's Thing: the waking
+    /// satellite travels in [`VoiceTranscript::satellite_path`] instead.
+    ///
     /// Declares a `Receive` grant for `voice.wake@1` and an `Emit` grant for
     /// `voice.transcript@1` on `subscribe_glob`, plus the retained schema's `Emit` grant only
-    /// when [`SttConfig::retain_transcripts`] is `true`. No things are mounted. Only the
-    /// schemas this adapter speaks are registered: `voice.wake@1` (parsed) and
-    /// `voice.transcript@1` (emitted), plus `voice.transcript.retained@1` inside the retain
-    /// branch and nowhere else.
+    /// when [`SttConfig::retain_transcripts`] is `true`. Only the schemas this adapter speaks are
+    /// registered: `voice.wake@1` (parsed) and `voice.transcript@1` (emitted), plus
+    /// `voice.transcript.retained@1` inside the retain branch and nowhere else.
     pub fn build(self) -> VoiceResult<AdapterApp<SttState>> {
         self.config.validate()?;
         let SttAdapter {
@@ -830,6 +838,11 @@ impl SttAdapter {
             config,
         };
 
+        let mut emitted = vec![voice_transcript()];
+        if retain {
+            emitted.push(voice_transcript_retained());
+        }
+
         let mut builder = AdapterApp::builder(STT_ADAPTER_NAME, owned_prefix.as_str())
             .map_err(VoiceError::Sdk)?
             .egress(egress)
@@ -844,6 +857,8 @@ impl SttAdapter {
                 subscribe_glob.as_str(),
                 SchemaPattern::Exact(voice_transcript()),
             )
+            .map_err(VoiceError::Sdk)?
+            .mount_thing(owned_prefix.as_str(), emitted, Vec::new())
             .map_err(VoiceError::Sdk)?;
 
         if retain {
@@ -1002,6 +1017,9 @@ async fn transcribe_and_emit(rt: &AdapterRuntime<SttState>, wake_event: &Event) 
     let speaker = combine_speaker(&wake.speaker, result.speaker.as_ref());
     let transcript = VoiceTranscript {
         wake_id: wake.wake_id,
+        // The transcript is emitted on this adapter's own Thing, so the waking satellite travels
+        // as data: it is the path the wake itself was emitted on.
+        satellite_path: wake_event.path.as_str().to_string(),
         text,
         confidence: result.confidence,
         language: result.language,
@@ -1022,8 +1040,18 @@ async fn transcribe_and_emit(rt: &AdapterRuntime<SttState>, wake_event: &Event) 
 }
 
 /// Emits the ephemeral transcript, and the retained copy only when retention is opted in.
+///
+/// Both are emitted on this adapter's **own** Thing: Invariant 1 (the owner-fact rule) forbids a
+/// `Fact` on a Thing owned by another principal, so nothing is ever written onto the satellite's
+/// Thing.
 fn emit_transcripts(rt: &AdapterRuntime<SttState>, wake_event: &Event, transcript: VoiceTranscript) {
-    let origin = rt.ctx().manifest().principal_kind.origin();
+    let Some(thing) = own_thing(rt) else {
+        tracing::warn!(
+            path = %wake_event.path,
+            "this adapter's own transcript Thing is not mounted; skipping"
+        );
+        return;
+    };
 
     let ephemeral = match serde_json::to_value(&transcript) {
         Ok(value) => value,
@@ -1036,12 +1064,12 @@ fn emit_transcripts(rt: &AdapterRuntime<SttState>, wake_event: &Event, transcrip
             return;
         }
     };
-    emit_derived(rt, wake_event, voice_transcript(), ephemeral, origin);
+    emit_derived(&thing, wake_event, voice_transcript(), ephemeral);
 
     if rt.state().config.retain_transcripts {
         let retained = RetainedVoiceTranscript { transcript };
         match serde_json::to_value(&retained) {
-            Ok(value) => emit_derived(rt, wake_event, voice_transcript_retained(), value, origin),
+            Ok(value) => emit_derived(&thing, wake_event, voice_transcript_retained(), value),
             Err(err) => {
                 tracing::warn!(
                     path = %wake_event.path,
@@ -1053,28 +1081,22 @@ fn emit_transcripts(rt: &AdapterRuntime<SttState>, wake_event: &Event, transcrip
     }
 }
 
-/// Emits one fact on the wake event's own path and thing id, causally derived from it.
+/// This adapter's own mounted Thing, the only Thing it may emit `Fact`s on.
+fn own_thing(rt: &AdapterRuntime<SttState>) -> Option<ThingHandle> {
+    rt.thing(rt.state().config.owned_prefix.as_str())
+}
+
+/// Emits one fact on this adapter's own Thing, causally derived from the wake event.
 ///
 /// Deriving keeps the wake's `trace_id`, hop budget and monotonic provenance, so taint
 /// inherited from an untrusted satellite survives into the transcript (invariants 2 and 9).
 fn emit_derived(
-    rt: &AdapterRuntime<SttState>,
+    thing: &ThingHandle,
     wake_event: &Event,
     schema: SchemaName,
     payload: serde_json::Value,
-    origin: Origin,
 ) {
-    let fact = Event::derived_from(
-        wake_event,
-        wake_event.thing_id,
-        wake_event.path.clone(),
-        schema,
-        payload,
-        EventKind::Fact,
-        rt.principal().clone(),
-        origin,
-    );
-    if let Err(err) = rt.ctx().emit(fact) {
+    if let Err(err) = thing.emit_caused_by(wake_event, schema, payload) {
         tracing::warn!(
             path = %wake_event.path,
             error = %err,

@@ -1,9 +1,11 @@
 //! Stage 3 of the voice pipeline: the fast offline intent adapter with a guarded agent fallback.
 //!
 //! This adapter observes `voice.transcript@1`, decides what the person asked for, and either
-//! submits a request to the Thing's owner or says it could not help. It mounts no Things of its
-//! own: it reads transcripts and emits `voice.intent@1` on the transcript's own path and Thing
-//! id, plus request events on target paths it was granted.
+//! submits a request to the Thing's owner or says it could not help. It mounts exactly one Thing
+//! of its own — at [`IntentConfig::owned_prefix`] — and emits `voice.intent@1` on it, plus
+//! request events on target paths it was granted. Invariant 1 (the owner-fact rule) forbids a
+//! `Fact` on a Thing owned by another principal, so the decision never lands on the satellite's
+//! Thing: the waking satellite travels in [`VoiceIntent::satellite_path`].
 //!
 //! # Why the local matcher runs before any LLM
 //!
@@ -153,7 +155,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Semaphore;
 use totem_adapter_sdk::schemas as sdk_schemas;
-use totem_adapter_sdk::{AdapterApp, AdapterRuntime, SdkResult};
+use totem_adapter_sdk::{AdapterApp, AdapterRuntime, SdkResult, ThingHandle};
 use totem_core::{
     monotonic_utc_now, AdapterContext, BusAction, Causality, Delivery, DeliveryClass, Event,
     EventKind, Grant, GrantConstraints, GrantEffect, GrantTarget, Origin, Path, PathGlob,
@@ -829,6 +831,16 @@ impl IntentAdapter {
                 SchemaPattern::Exact(voice_intent()),
             )
             .map_err(VoiceError::Sdk)?;
+        // Invariant 1 (the owner-fact rule): a `Fact` may only be emitted by the owner of the Thing
+        // it lands on, so this adapter emits `voice.intent@1` on a Thing of its own rather than on
+        // the satellite's. The waking satellite travels in [`VoiceIntent::satellite_path`].
+        builder = builder
+            .mount_thing(
+                state.config.owned_prefix.as_str(),
+                vec![voice_intent()],
+                Vec::new(),
+            )
+            .map_err(VoiceError::Sdk)?;
 
         for target in &state.config.targets {
             let configured_critical = target.safety == SafetyClass::Critical;
@@ -1237,11 +1249,12 @@ struct Turn<'a> {
 }
 
 impl<'a> Turn<'a> {
-    /// A blank intent emission for this transcript, on the transcript's own path and Thing id.
+    /// A blank intent emission for this transcript, on this adapter's own Thing.
     fn emission(&self, route: IntentRoute) -> IntentEmission<'a> {
         IntentEmission {
             parent: self.parent,
             wake_id: self.transcript.wake_id,
+            satellite_path: self.transcript.satellite_path.clone(),
             route,
             action: None,
             target_path: None,
@@ -1258,6 +1271,9 @@ impl<'a> Turn<'a> {
 struct IntentEmission<'a> {
     parent: &'a Event,
     wake_id: Uuid,
+    /// Path of the satellite that woke, carried as data because this adapter emits on its own
+    /// Thing (Invariant 1, the owner-fact rule).
+    satellite_path: String,
     route: IntentRoute,
     action: Option<IntentAction>,
     target_path: Option<String>,
@@ -1268,7 +1284,13 @@ struct IntentEmission<'a> {
     started: Instant,
 }
 
-/// Emits one `voice.intent@1`, causally derived from the transcript event.
+/// Emits one `voice.intent@1` on this adapter's **own** Thing, causally derived from the
+/// transcript event.
+///
+/// Invariant 1 (the owner-fact rule) forbids a `Fact` on a Thing owned by another principal, so
+/// the intent never lands on the satellite's Thing; the waking satellite travels in
+/// [`VoiceIntent::satellite_path`]. Deriving from the transcript keeps `trace_id`, hop budget and
+/// monotonic provenance, so taint can never be laundered here.
 ///
 /// The event is dropped (with a warning) when the intent does not validate, so an invalid intent
 /// never reaches the bus. `total_micros` is measured from transcript receipt to this emit. No
@@ -1277,6 +1299,7 @@ struct IntentEmission<'a> {
 fn emit_intent(rt: &AdapterRuntime<IntentState>, emission: IntentEmission<'_>) {
     let intent = VoiceIntent {
         wake_id: emission.wake_id,
+        satellite_path: emission.satellite_path,
         route: emission.route,
         action: emission.action,
         target_path: emission.target_path,
@@ -1305,20 +1328,21 @@ fn emit_intent(rt: &AdapterRuntime<IntentState>, emission: IntentEmission<'_>) {
             return;
         }
     };
-    let origin = rt.ctx().manifest().principal_kind.origin();
-    let event = Event::derived_from(
-        emission.parent,
-        emission.parent.thing_id,
-        emission.parent.path.clone(),
-        voice_intent(),
-        payload,
-        EventKind::Fact,
-        rt.principal().clone(),
-        origin,
-    );
-    if rt.ctx().emit(event).is_err() {
+    let Some(thing) = own_thing(rt) else {
+        tracing::warn!("this adapter's own intent Thing is not mounted; dropping the intent");
+        return;
+    };
+    if thing
+        .emit_caused_by(emission.parent, voice_intent(), payload)
+        .is_err()
+    {
         tracing::warn!("failed to emit a voice intent");
     }
+}
+
+/// This adapter's own mounted Thing, the only Thing it may emit `Fact`s on.
+fn own_thing(rt: &AdapterRuntime<IntentState>) -> Option<ThingHandle> {
+    rt.thing(rt.state().config.owned_prefix.as_str())
 }
 
 /// The speaker claim this adapter is willing to act on for one transcript event.
@@ -1431,6 +1455,7 @@ fn emit_backlog_refusal(rt: &AdapterRuntime<IntentState>, event: &Event) {
         IntentEmission {
             parent: event,
             wake_id: transcript.wake_id,
+            satellite_path: transcript.satellite_path.clone(),
             route: IntentRoute::Failed,
             action: None,
             target_path: None,

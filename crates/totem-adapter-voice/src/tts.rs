@@ -4,14 +4,19 @@
 //!
 //! [`TtsAdapter`] observes `voice.intent@1` Facts (Stage 3, see [`crate::intent`]) and, when an
 //! intent carries a `reply_text`, synthesizes it with a pluggable [`TtsBackend`] and emits one
-//! `voice.reply@1` Fact. It mounts no Things of its own: it is a pure observer plus emitter, so
-//! it can be removed without breaking the rest of the pipeline (RULES.md rule 2).
+//! `voice.reply@1` Fact on its **own** Thing, mounted at [`TtsConfig::owned_prefix`]. It is a
+//! pure observer plus emitter, so it can be removed without breaking the rest of the pipeline
+//! (RULES.md rule 2).
 //!
-//! # Why the reply is emitted on the intent's own path
+//! # Why the reply is emitted on this adapter's own Thing
 //!
-//! The reply is emitted on the **intent event's own path and `ThingId`**, causally derived from
-//! that intent. A satellite that wakes in the kitchen must be the speaker that answers, so the
-//! reply goes back to whoever asked instead of being broadcast to every satellite in the house.
+//! Invariant 1 (the owner-fact rule) allows a `Fact` only from the owner of the Thing it lands on,
+//! so a reply is never written onto the satellite's Thing. The reply is instead emitted on this
+//! adapter's own Thing, causally derived from the intent, and names the satellite that must speak
+//! in [`crate::schemas::VoiceReply::satellite_path`], copied from
+//! [`crate::schemas::VoiceIntent::satellite_path`]. A satellite that wakes in the kitchen must be
+//! the speaker that answers, so the reply goes back to whoever asked instead of being broadcast to
+//! every satellite in the house — and a satellite only records a reply addressed to itself.
 //! Causality is never dropped: [`totem_core::Event::derived_from`] inherits the intent's trace
 //! id, `caused_by` link, hop budget and monotonic provenance (Invariants 2 and 9), so a reply
 //! derived from an untrusted or LLM-mediated intent stays tainted.
@@ -89,6 +94,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use totem_adapter_sdk::{
     AdapterApp, AdapterRuntime, EgressPolicy, HttpClient, HttpClientConfig, SdkError, SdkResult,
+    ThingHandle,
 };
 use totem_core::{
     monotonic_utc_now, Delivery, DeliveryClass, EgressRule, Event, EventKind, Path, PathGlob,
@@ -818,6 +824,11 @@ impl TtsAdapter {
     /// Declares the two schemas this adapter speaks (`voice.intent@1` parsed, `voice.reply@1`
     /// emitted), an `Emit` grant for `voice.reply@1` on `emit_glob`, a `Receive` grant for
     /// `voice.intent@1` on `subscribe_glob`, and the manifest egress rule.
+    ///
+    /// Mounts this adapter's **own** Thing at `owned_prefix` and emits `voice.reply@1` on it:
+    /// Invariant 1 (the owner-fact rule) forbids a `Fact` on a Thing owned by another principal,
+    /// so a reply is never written onto the satellite's Thing. The satellite that must speak is
+    /// read from [`VoiceIntent::satellite_path`] and carried in [`VoiceReply::satellite_path`].
     pub fn build(self) -> VoiceResult<AdapterApp<TtsState>> {
         let Self {
             config,
@@ -844,6 +855,8 @@ impl TtsAdapter {
             .allow_receive(subscribe_glob.as_str(), SchemaPattern::Exact(voice_intent()))
             .map_err(VoiceError::Sdk)?
             .allow_emit(emit_glob.as_str(), SchemaPattern::Exact(voice_reply()))
+            .map_err(VoiceError::Sdk)?
+            .mount_thing(owned_prefix.as_str(), vec![voice_reply()], Vec::new())
             .map_err(VoiceError::Sdk)?
             .with_state(state)
             .on_run(run_loop)
@@ -983,7 +996,9 @@ async fn speak_intent(rt: AdapterRuntime<TtsState>, intent_event: Event) -> Voic
 
     let reply = VoiceReply {
         wake_id: intent.wake_id,
-        satellite_path: intent_event.path.as_str().to_string(),
+        // The reply is emitted on this adapter's own Thing (Invariant 1, the owner-fact rule), so
+        // the satellite that must speak is the one the intent named, not the intent's own path.
+        satellite_path: intent.satellite_path.clone(),
         text,
         audio: Some(handle),
         voice,
@@ -994,13 +1009,18 @@ async fn speak_intent(rt: AdapterRuntime<TtsState>, intent_event: Event) -> Voic
     let payload = serde_json::to_value(&reply).map_err(|_| {
         VoiceError::InvalidPayload("voice.reply@1 payload could not be serialized".to_string())
     })?;
+    let Some(thing) = own_thing(&rt) else {
+        return Err(VoiceError::InvalidPayload(
+            "this adapter's own reply Thing is not mounted".to_string(),
+        ));
+    };
     let origin = rt.ctx().manifest().principal_kind.origin();
     // Derived from the intent, so trace id, hop budget and monotonic provenance (including any
     // taint) carry over and cannot be laundered here (Invariants 2 and 9).
     let reply_event = Event::derived_from(
         &intent_event,
-        intent_event.thing_id,
-        intent_event.path.clone(),
+        thing.id(),
+        thing.path().clone(),
         voice_reply(),
         payload,
         EventKind::Fact,
@@ -1015,6 +1035,11 @@ async fn speak_intent(rt: AdapterRuntime<TtsState>, intent_event: Event) -> Voic
 
     rt.ctx().emit(reply_event).map_err(VoiceError::Core)?;
     Ok(())
+}
+
+/// This adapter's own mounted Thing, the only Thing it may emit `Fact`s on.
+fn own_thing(rt: &AdapterRuntime<TtsState>) -> Option<ThingHandle> {
+    rt.thing(rt.state().config.owned_prefix.as_str())
 }
 
 #[cfg(test)]

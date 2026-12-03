@@ -287,22 +287,37 @@ async fn live_pair_discover_events_and_control_against_totem_homekit_bridge() {
         "/rooms/front/lock",
         lock(),
     );
+    // Invariant 1 (owner-fact rule): the demo adapter owns these Things, so the seeded
+    // accessory state is emitted by the adapter itself rather than by root.
+    for state_schema in [schemas::switch(), schemas::brightness(), schemas::temperature()] {
+        bridge_harness
+            .allow(
+                &principal(DEMO_PRINCIPAL),
+                BusAction::Emit,
+                "/rooms/**",
+                SchemaPattern::Exact(state_schema),
+            )
+            .expect("the demo adapter's Emit grant on its own state schemas installs");
+    }
     bridge_harness
-        .emit(
+        .emit_as(
+            &principal(DEMO_PRINCIPAL),
             "/rooms/living/lamp",
             schemas::switch(),
             json!({ "on": false }),
         )
         .expect("seed lamp switch");
     bridge_harness
-        .emit(
+        .emit_as(
+            &principal(DEMO_PRINCIPAL),
             "/rooms/living/lamp",
             schemas::brightness(),
             json!({ "level": 0 }),
         )
         .expect("seed lamp brightness");
     bridge_harness
-        .emit(
+        .emit_as(
+            &principal(DEMO_PRINCIPAL),
             "/rooms/living/temp",
             schemas::temperature(),
             json!({ "celsius": 21.0 }),
@@ -314,7 +329,8 @@ async fn live_pair_discover_events_and_control_against_totem_homekit_bridge() {
     // report a bolt as moved before it has. An owner Fact must therefore carry
     // `current_state` to move the bridge's confirmed lock state at all.
     bridge_harness
-        .emit(
+        .emit_as(
+            &principal(DEMO_PRINCIPAL),
             "/rooms/front/lock",
             lock(),
             json!({ "locked": true, "state": 1, "current_state": 1 }),
@@ -382,7 +398,8 @@ async fn live_pair_discover_events_and_control_against_totem_homekit_bridge() {
         lock(),
     );
     bridge_harness
-        .emit(
+        .emit_as(
+            &principal(DEMO_PRINCIPAL),
             "/rooms/front/lock",
             lock(),
             json!({ "locked": false, "state": 0, "current_state": 0 }),
@@ -397,7 +414,8 @@ async fn live_pair_discover_events_and_control_against_totem_homekit_bridge() {
 
     // --- Encrypted EVENT/1.0 push: temperature and lamp switch ---
     bridge_harness
-        .emit(
+        .emit_as(
+            &principal(DEMO_PRINCIPAL),
             "/rooms/living/temp",
             schemas::temperature(),
             json!({ "celsius": 23.5 }),
@@ -410,7 +428,8 @@ async fn live_pair_discover_events_and_control_against_totem_homekit_bridge() {
     assert_eq!(pushed_temperature.payload["celsius"], json!(23.5));
 
     bridge_harness
-        .emit(
+        .emit_as(
+            &principal(DEMO_PRINCIPAL),
             "/rooms/living/lamp",
             schemas::switch(),
             json!({ "on": true }),
@@ -618,7 +637,8 @@ async fn critical_lock_schema_enforces_ask_approval() {
         lock(),
     );
     bridge_harness
-        .emit(
+        .emit_as(
+            &principal(DEMO_PRINCIPAL),
             "/rooms/front/lock",
             lock(),
             json!({ "locked": false, "state": 0 }),
@@ -748,7 +768,8 @@ async fn lock_request_returns_response_without_optimistic_retained_fact() {
         lock(),
     );
     bridge_harness
-        .emit(
+        .emit_as(
+            &principal(DEMO_PRINCIPAL),
             "/rooms/front/lock",
             lock(),
             json!({ "locked": true, "state": 1 }),
@@ -2071,7 +2092,8 @@ async fn projects_every_supported_service_from_a_paired_bridge() {
     pin_controller_cover(&controller_harness, "/homekit/door");
     controller_harness.drain_events();
     bridge_harness
-        .emit(
+        .emit_as(
+            &principal(DEMO_PRINCIPAL),
             "/rooms/garage/door",
             schemas::cover(),
             json!({ "state": "closing", "obstructed": true, "target_state": "open" }),
@@ -2472,7 +2494,8 @@ async fn forced_reverify_never_pairs_and_keeps_the_session_usable() {
 
     // Subscriptions were re-sent: an `EVENT/1.0` push still reaches the Controller.
     bridge_harness
-        .emit(
+        .emit_as(
+            &principal(DEMO_PRINCIPAL),
             "/rooms/entry/sensor",
             battery(),
             json!({ "level": 42, "charging": true, "low": false }),
@@ -2638,7 +2661,8 @@ async fn controller_reconnects_after_a_bridge_restart_without_re_pairing() {
     // ... re-subscribed ...
     controller_harness.drain_events();
     second_harness
-        .emit(
+        .emit_as(
+            &principal(DEMO_PRINCIPAL),
             "/rooms/entry/sensor",
             battery(),
             json!({ "level": 55, "charging": true, "low": false }),

@@ -18,9 +18,10 @@ use totem_adapter_state::{
     StartupRestoreReport, StateAdapter, StateConfig, StateStorage, StateStore,
 };
 use totem_core::{
-    BusAction, Event, EventBus, Grant, GrantCheck, GrantDecision, GrantEffect, GrantTarget, Origin,
-    Path, PathGlob, PathTree, PrincipalId, PrincipalKind, Provenance, RouteFilter, SafetyClass,
-    SchemaName, SchemaPattern, SubscriberClass, Supervisor, ThingId,
+    BusAction, DeliveryClass, Event, EventBus, EventKind, Grant, GrantCheck, GrantDecision,
+    GrantEffect, GrantTarget, Origin, Path, PathGlob, PathTree, PrincipalId, PrincipalKind,
+    Provenance, Route, RouteFilter, SafetyClass, SchemaName, SchemaPattern, SubscriberClass,
+    Supervisor, ThingId,
 };
 
 struct TempDir(PathBuf);
@@ -623,7 +624,73 @@ async fn adapter_persists_flows_only_after_confirmed_flow_responses() {
     adapter.wait_ready().await.expect("ready");
 
     let spec = sample_flow("flow-observed");
-    let request = Event::request(
+
+    // A stand-in Flow adapter: an **active handler** route that answers each request with the
+    // canned payload the test wants. A `Request` may only travel through `bus.request()`, which
+    // routes it to a handler and registers a waiter — `emit()` refuses one outright (H-1a), so
+    // the request has to go through the real path here.
+    bus.grants()
+        .add_grant(
+            Grant::new(
+                flow_principal.clone(),
+                BusAction::Receive,
+                any_glob(),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                root.clone(),
+            )
+            .with_follow_new(true),
+        )
+        .expect("flow receive grant");
+    let canned: Arc<std::sync::Mutex<std::collections::VecDeque<(SchemaName, serde_json::Value)>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(vec![
+            (
+                flow_upsert_response_schema_name(),
+                json!({ "ok": false, "id": spec.id, "replaced": false, "active_flows": 0 }),
+            ),
+            (
+                flow_upsert_response_schema_name(),
+                json!({ "ok": true, "id": spec.id, "replaced": false, "active_flows": 1 }),
+            ),
+            (
+                flow_remove_response_schema_name(),
+                json!({ "ok": true, "id": spec.id, "removed": true, "active_flows": 0 }),
+            ),
+        ])));
+    let handler_sub = bus.subscribe(Route::new(
+        flow_principal.clone(),
+        SubscriberClass::Standard,
+        RouteFilter::new(any_glob(), SchemaPattern::Any),
+        DeliveryClass::Latest { capacity: 32 },
+    ));
+    let responder_bus = Arc::clone(&bus);
+    let responder_principal = flow_principal.clone();
+    let responder_canned = Arc::clone(&canned);
+    tokio::spawn(async move {
+        while let Some(delivery) = handler_sub.recv().await {
+            // Only requests are answered: this route also sees the responses it emits.
+            if !matches!(delivery.event.kind, EventKind::Request { .. }) {
+                continue;
+            }
+            let Some((schema, payload)) = responder_canned
+                .lock()
+                .expect("canned lock")
+                .pop_front()
+            else {
+                continue;
+            };
+            let _ = responder_bus.emit(Event::response_to(
+                &delivery.event,
+                schema,
+                payload,
+                responder_principal.clone(),
+                Origin::Adapter,
+            ));
+        }
+    });
+
+    // 1. A rejected upsert response must persist nothing.
+    bus.request(Event::request(
         flow_thing,
         flow_path.clone(),
         flow_upsert_request_schema_name(),
@@ -631,17 +698,9 @@ async fn adapter_persists_flows_only_after_confirmed_flow_responses() {
         5_000,
         root.clone(),
         Origin::Human,
-    );
-    bus.emit(request.clone()).expect("emit upsert request");
-
-    let rejected = Event::response_to(
-        &request,
-        flow_upsert_response_schema_name(),
-        json!({ "ok": false, "id": spec.id, "replaced": false, "active_flows": 0 }),
-        flow_principal.clone(),
-        Origin::Adapter,
-    );
-    bus.emit(rejected).expect("emit rejected response");
+    ))
+    .await
+    .expect("the rejected upsert request is answered");
 
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(adapter
@@ -650,7 +709,8 @@ async fn adapter_persists_flows_only_after_confirmed_flow_responses() {
         .expect("read store")
         .is_none());
 
-    let accepted_request = Event::request(
+    // 2. A confirmed upsert response persists the Flow.
+    bus.request(Event::request(
         flow_thing,
         flow_path.clone(),
         flow_upsert_request_schema_name(),
@@ -658,17 +718,9 @@ async fn adapter_persists_flows_only_after_confirmed_flow_responses() {
         5_000,
         root.clone(),
         Origin::Human,
-    );
-    bus.emit(accepted_request.clone())
-        .expect("emit accepted upsert request");
-    let accepted = Event::response_to(
-        &accepted_request,
-        flow_upsert_response_schema_name(),
-        json!({ "ok": true, "id": spec.id, "replaced": false, "active_flows": 1 }),
-        flow_principal.clone(),
-        Origin::Adapter,
-    );
-    bus.emit(accepted).expect("emit accepted response");
+    ))
+    .await
+    .expect("the accepted upsert request is answered");
     wait_until(|| {
         adapter
             .store()
@@ -678,7 +730,8 @@ async fn adapter_persists_flows_only_after_confirmed_flow_responses() {
     })
     .await;
 
-    let remove_request = Event::request(
+    // 3. A confirmed remove response deletes it again.
+    bus.request(Event::request(
         flow_thing,
         flow_path,
         flow_remove_request_schema_name(),
@@ -688,17 +741,9 @@ async fn adapter_persists_flows_only_after_confirmed_flow_responses() {
         5_000,
         root,
         Origin::Human,
-    );
-    bus.emit(remove_request.clone())
-        .expect("emit remove request");
-    let removed = Event::response_to(
-        &remove_request,
-        flow_remove_response_schema_name(),
-        json!({ "ok": true, "id": spec.id, "removed": true, "active_flows": 0 }),
-        flow_principal,
-        Origin::Adapter,
-    );
-    bus.emit(removed).expect("emit remove response");
+    ))
+    .await
+    .expect("the remove request is answered");
     wait_until(|| {
         adapter
             .store()

@@ -533,12 +533,20 @@ impl EventBus {
 
     /// Emits a `Fact` or `Response` event onto the bus.
     ///
+    /// An `EventKind::Request` is **refused**: a correlated command has to be routed to a
+    /// handler, registered as a pending waiter and bounded by its deadline, which only
+    /// [`Self::request`] does. Use [`Self::request`] for a Request.
+    ///
     /// The whole authorization decision is [`kernel::decide_emit`], which enforces:
     /// - C1: Authoritative `paths.resolve(&event.path)` check (rejects unknown paths / forged `thing_id`)
-    /// - C3 / H2: Rejects non-bus `Rejection` events and reserved `grant.*` / `request.rejected@1` schemas
+    /// - C3 / H2: Rejects non-bus `Rejection` events, reserved `grant.*` / `request.rejected@1` schemas
+    ///   and every `EventKind::Request` (H-1a)
     /// - C4 / M3: Bus-stamped `Origin` from `PrincipalKind`, bus-enforced `hop_count` & `visited_buses`
     /// - C5: Rejects unregistered schemas; runs the per-route `Receive` + ephemeral check on delivery
     /// - H2: Accepts `Response` ONLY from the authorized thing/path owner matching `(thing_id, path)`
+    /// - Invariant 1: Accepts a `Fact` — and a `Response`, solicited or not — on an owned Thing ONLY
+    ///   from that Thing's registered owner (a non-owner may still `Request` against it, and unowned
+    ///   Things keep relying on `Emit`)
     ///
     /// This shell then performs the effects: atomic rate-limit enforcement (M1 & H1), retained
     /// state update, isolated fan-out (N1), and pending-waiter resolution.
@@ -571,6 +579,8 @@ impl EventBus {
         };
 
         let mounted_at = self.paths.mounted_at(event.thing_id, &event.path);
+        // Invariant 1: the owner-fact rule needs the Thing's registered owner, if any.
+        let thing_owner = self.paths.owner_of(event.thing_id);
         let now = Utc::now();
 
         let decision = kernel::decide_emit(
@@ -585,6 +595,7 @@ impl EventBus {
                 parent,
                 pending_request,
                 thing_mounted_at: mounted_at,
+                thing_owner: thing_owner.as_ref(),
                 now,
             },
             event,

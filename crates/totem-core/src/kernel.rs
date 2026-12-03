@@ -2687,6 +2687,10 @@ pub struct EmitInputs<'a> {
     /// The pending request this event answers, looked up by its `correlation_id`.
     pub pending_request: Option<PendingRequestBinding>,
     pub thing_mounted_at: Option<DateTime<Utc>>,
+    /// The registered owner of `event.thing_id`, if the Thing declares one.
+    ///
+    /// `None` means the Thing is unowned, so an `Emit` grant alone still authorizes a fact.
+    pub thing_owner: Option<&'a PrincipalId>,
     pub now: DateTime<Utc>,
 }
 
@@ -2712,6 +2716,15 @@ pub fn precheck_emit(event: &Event) -> Result<(), CoreError> {
             "only the bus may emit EventKind::Rejection".to_string(),
         ));
     }
+    // H-1a: a `Request` may never travel through the emit path. A Request is a correlated
+    // command that has to be routed to a handler, registered as a pending waiter and bounded by
+    // its deadline — all of which lives in `EventBus::request` / `Kernel::request`. Emitting one
+    // would fan it out like a fact, so it is refused here, before any state is read.
+    if matches!(event.kind, EventKind::Request { .. }) {
+        return Err(CoreError::Denied(
+            "a Request must be submitted through request(), never emit()".to_string(),
+        ));
+    }
     // C3: Reserve `grant.*` and `request.rejected@1` strictly for the bus.
     if event.schema.is_reserved_bus_schema() {
         return Err(CoreError::Denied(format!(
@@ -2728,6 +2741,12 @@ pub fn precheck_emit(event: &Event) -> Result<(), CoreError> {
 /// - C4 / M3: bus-stamped origin, sticky session taint, hop budget & federation loop detection
 /// - C5: registered schemas only
 /// - H2: a `Response` is accepted only from the authorized thing/path owner
+/// - H-1a: an `EventKind::Request` is refused outright — a Request must go through
+///   `EventBus::request` / `Kernel::request`, never `emit`
+/// - Invariant 1 (owner-fact rule): on a Thing that declares an owner, a `Fact` may only be
+///   emitted by that owner — a broad `Emit` grant never lets another principal forge retained
+///   state on an owned Thing. The same rule covers a `Response` on an owned Thing, solicited or
+///   not (H-1b). A `Request` to an owned Thing stays governed by request routing and grants.
 /// - Invariant 3 / M1: the emit grant decision plus every matching rate-limit bucket
 pub fn decide_emit<E: GrantEvaluator + ?Sized>(
     grants: &E,
@@ -2752,6 +2771,22 @@ pub fn decide_emit<E: GrantEvaluator + ?Sized>(
         )));
     }
 
+    // Invariant 1 (owner-fact rule): a `Fact` on a Thing that declares an owner may only come
+    // from that owner. This runs BEFORE grant evaluation, so no `Emit` grant — however broad —
+    // lets a non-owner replace the retained state of an owned Thing. A `Request` to an owned
+    // Thing stays governed by request routing and grants, and an unowned Thing keeps relying on
+    // its `Emit` grant alone.
+    if matches!(event.kind, EventKind::Fact) {
+        if let Some(owner) = inputs.thing_owner {
+            if &event.emitter != owner {
+                return Err(CoreError::Denied(format!(
+                    "principal '{}' cannot emit facts on thing {} ('{}') owned by '{}'",
+                    event.emitter, event.thing_id, event.path, owner
+                )));
+            }
+        }
+    }
+
     // C4 & M3: Bus-enforced provenance and causality.
     let pre_dispatch_visited = enforce_causality_and_provenance(
         CausalityInputs {
@@ -2762,6 +2797,22 @@ pub fn decide_emit<E: GrantEvaluator + ?Sized>(
         },
         &mut event,
     )?;
+
+    // H-1b (owner-response rule): on a Thing that declares an owner, a `Response` may only come
+    // from that owner — whether or not a pending request exists for this `correlation_id`. An
+    // unsolicited Response from a non-owner would otherwise be an unauthenticated write against
+    // an owned Thing that no grant, however broad, is allowed to make.
+    if let EventKind::Response { correlation_id } = event.kind {
+        if let Some(owner) = inputs.thing_owner {
+            if &event.emitter != owner {
+                return Err(CoreError::Denied(format!(
+                    "principal '{}' cannot emit a response on thing {} ('{}') owned by '{}' \
+                     (correlation_id {correlation_id})",
+                    event.emitter, event.thing_id, event.path, owner
+                )));
+            }
+        }
+    }
 
     // H2: If this is a Response to an active request, verify owner & target BEFORE committing.
     if let EventKind::Response { correlation_id } = event.kind {
@@ -4030,6 +4081,8 @@ impl KernelState {
             _ => None,
         };
         let thing_mounted_at = self.paths.mounted_at(event.thing_id, &event.path);
+        // Invariant 1: the owner-fact rule needs the Thing's registered owner, if any.
+        let thing_owner = self.paths.owner_of(event.thing_id);
 
         let decision = decide_emit(
             &self.grants,
@@ -4043,6 +4096,7 @@ impl KernelState {
                 parent,
                 pending_request,
                 thing_mounted_at,
+                thing_owner: thing_owner.as_ref(),
                 now,
             },
             event,
