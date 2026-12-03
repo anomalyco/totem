@@ -32,7 +32,24 @@ pub fn catalog_json() -> Value {
           "add": "form", "state": "not_added", "allowed": true, "fields": [] },
         { "id": "insteon", "name": "Insteon", "category": "lights",
           "summary": "Switches and dimmers through a USB modem.", "connection": "local",
-          "add": "config_file", "state": "not_added", "allowed": true },
+          "add": "form", "state": "not_added", "allowed": true,
+          "fields": [{ "key": "port", "label": "Modem", "kind": "select", "required": true,
+            "options_from": "/v1/integrations/insteon/options/port",
+            "help": "The Insteon modem plugged into the hub." }] },
+        { "id": "shelly", "name": "Shelly", "category": "lights",
+          "summary": "Shelly switches and plugs on your network.", "connection": "local",
+          "add": "form", "state": "not_added", "allowed": true,
+          "fields": [{ "key": "devices", "label": "Devices", "kind": "group", "required": true,
+            "min": 1, "max": 16, "add_label": "Add another device", "item_label": "Device",
+            "fields": [
+              { "key": "host", "label": "Address", "kind": "host", "required": true },
+              { "key": "name", "label": "Name", "kind": "text",
+                "help": "Shown on Home. Leave it empty to use the device's own name." }
+            ] }] },
+        { "id": "tuya", "name": "Tuya", "category": "lights",
+          "summary": "Tuya plugs, switches and lights on your network.", "connection": "local",
+          "add": "config_file", "state": "not_added", "allowed": false,
+          "blocked_reason": "This integration is set up in the hub's config file. Its guide shows how." },
         { "id": "nest", "name": "Google Nest", "category": "climate",
           "summary": "Thermostats and cameras in your Google account.", "connection": "cloud",
           "add": "form", "state": "not_added", "allowed": true },
@@ -149,6 +166,14 @@ pub fn settings(id: &str) -> Option<IntegrationSettings> {
     settings_from(&settings_json(id)?)
 }
 
+/// `GET /v1/integrations/insteon/options/port`: the serial ports plugged into the hub.
+pub fn serial_ports_json() -> Value {
+    json!({ "options": [
+        { "value": "/dev/ttyUSB0", "label": "USB serial port (ttyUSB0)" },
+        { "value": "/dev/ttyACM0", "label": "USB modem (ttyACM0)" }
+    ]})
+}
+
 /// `GET /v1/integrations/homekit/pairing`.
 pub fn homekit_json() -> Value {
     json!({ "setup_code": "482-91-375", "setup_uri": "X-HM://0023ISYWYTOTM", "paired": false })
@@ -204,7 +229,8 @@ mod tests {
 
     #[test]
     fn every_sample_reads_back() {
-        assert_eq!(catalog().len(), 15);
+        assert_eq!(catalog().len(), 17);
+        assert_eq!(crate::manage::wire::options_from(&serial_ports_json()).len(), 2);
         assert_eq!(found().len(), 2);
         assert!(settings("mqtt").is_some() && settings("lutron").unwrap().read_only());
         assert_eq!(homekit().setup_code, "482-91-375");

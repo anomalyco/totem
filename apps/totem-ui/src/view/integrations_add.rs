@@ -103,14 +103,19 @@ fn primary(k: &Kit, dark: bool, key: &str, label: &str, disabled: bool, msg: Man
 fn form_card(k: &Kit, dark: bool, form: &Form, target: FormTarget, key: &str) -> El {
     let mut body = col().key(key).w_full().gap(16.0).px(18.0).py(16.0);
     for field in &form.fields {
-        body = body.child(field_view(k, dark, field, target));
+        body = body.child(field_view(k, dark, field, target, &field.spec.key));
     }
     card(k, &format!("{key}-card")).child(body)
 }
 
-fn field_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget) -> El {
+/// One input. `path` names it for edits and the hub's errors: its key, or `devices.1.host`
+/// for a field inside a group's second copy.
+fn field_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: &str) -> El {
     let spec = &field.spec;
-    let key = spec.key.clone();
+    let key = path.to_owned();
+    if spec.kind == FieldKind::Group {
+        return group_view(k, dark, field, target, path);
+    }
     let label_row = row()
         .w_full()
         .center_y()
@@ -153,7 +158,34 @@ fn field_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget) -> El 
                         .key(format!("field-input-{key}")),
                 );
         }
-        FieldKind::Select => choice_row(k, dark, field, target),
+        FieldKind::Select if field.options_loading => {
+            loading_line(k, &format!("field-loading-{key}"), "Looking for them on the hub")
+        }
+        FieldKind::Select if field.spec.options.is_empty() && field.spec.options_route().is_some() => {
+            row()
+                .key(format!("field-input-{key}"))
+                .w_full()
+                .center_y()
+                .gap(10.0)
+                .child(
+                    text("Nothing found yet. Plug it into the hub, then look again.")
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                )
+                .child(
+                    Button::new("Look again")
+                        .icon(&icons::REFRESH)
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(send(ManageMsg::ReloadOptions { target, key: spec.key.clone() }))
+                        .build(k)
+                        .key(format!("field-reload-{key}")),
+                )
+        }
+        FieldKind::Select => choice_row(k, dark, field, target, path),
         _ => {
             // An empty field marked in red would draw its example address in red too, so it
             // would read as a typed value: the example goes while the error shows.
@@ -215,9 +247,76 @@ fn help(k: &Kit, field: &FormField) -> Option<El> {
         .map(|h| muted_line(k, &format!("field-help-{}", field.spec.key), h))
 }
 
+/// A group: each copy of its fields in its own block, numbered, with Remove while more
+/// copies than the hub needs are left, then "Add another".
+fn group_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: &str) -> El {
+    let spec = &field.spec;
+    let item_label = spec.item_label.clone().unwrap_or_else(|| "Item".to_owned());
+    let mut column = col()
+        .key(format!("field-{path}"))
+        .w_full()
+        .gap(8.0)
+        .child(text(&spec.label).font(k.ty.text_xsmall_medium).color(k.c.text_base))
+        .children(help(k, field));
+    let numbered = field.items.len() > 1;
+    for (i, item) in field.items.iter().enumerate() {
+        let item_path = format!("{path}.{i}");
+        let title = if numbered { format!("{item_label} {}", i + 1) } else { item_label.clone() };
+        let mut block = col()
+            .key(format!("group-item-{item_path}"))
+            .role("group")
+            .label(title.clone())
+            .w_full()
+            .gap(14.0)
+            .px(14.0)
+            .py(12.0)
+            .radius(k.radius.lg)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.border_muted)
+            .child(
+                row()
+                    .w_full()
+                    .h(22.0)
+                    .center_y()
+                    .justify_between()
+                    .child(text(&title).font(k.ty.text_xsmall_medium).color(k.c.text_muted).a11y_hidden())
+                    .children(field.can_remove().then(|| {
+                        Button::new("Remove")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(send(ManageMsg::RemoveItem { target, key: path.to_owned(), index: i }))
+                            .build(k)
+                            .key(format!("group-remove-{item_path}"))
+                    })),
+            );
+        for sub in &item.fields {
+            block = block.child(field_view(k, dark, sub, target, &format!("{item_path}.{}", sub.spec.key)));
+        }
+        column = column.child(block);
+    }
+    if field.can_add() {
+        let label = spec
+            .add_label
+            .clone()
+            .unwrap_or_else(|| format!("Add another {}", item_label.to_lowercase()));
+        column = column.child(
+            row().child(
+                Button::new(label)
+                    .icon(&icons::PLUS)
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(send(ManageMsg::AddItem { target, key: path.to_owned() }))
+                    .build(k)
+                    .key(format!("group-add-{path}")),
+            ),
+        );
+    }
+    column.children(field.error.as_deref().map(|e| error_line(k, &format!("field-error-{path}"), e)))
+}
+
 /// A select field as a row of choices: every option visible, the chosen one filled.
-fn choice_row(k: &Kit, _dark: bool, field: &FormField, target: FormTarget) -> El {
-    let key = field.spec.key.clone();
+fn choice_row(k: &Kit, _dark: bool, field: &FormField, target: FormTarget, path: &str) -> El {
+    let key = path.to_owned();
     field.spec.options.iter().fold(
         row()
             .key(format!("field-input-{key}"))
@@ -434,7 +533,7 @@ fn pairing_view(k: &Kit, dark: bool, adding: &Adding, view: &PairingView, steps:
     if !view.step_form.fields.is_empty() && !failed {
         let mut inputs = col().w_full().gap(16.0).pt(8.0);
         for field in &view.step_form.fields {
-            inputs = inputs.child(field_view(k, dark, field, FormTarget::Step));
+            inputs = inputs.child(field_view(k, dark, field, FormTarget::Step, &field.spec.key));
         }
         body = body.child(inputs);
     }
@@ -689,17 +788,27 @@ fn settings_rows(k: &Kit, entry: Option<&CatalogEntry>, settings: &IntegrationSe
                             .unwrap_or(false);
                         if on { "On" } else { "Off" }.to_owned()
                     }
-                    FieldKind::Select => value
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(|v| spec.options.iter().find(|o| o.value == v))
-                        .map_or_else(|| "Not set".to_owned(), |o| o.label.clone()),
+                    // Options the hub lists on request are not in the catalog: the saved value
+                    // (a serial port, say) is shown as it is.
+                    FieldKind::Select => match value.and_then(serde_json::Value::as_str) {
+                        Some(v) => spec
+                            .options
+                            .iter()
+                            .find(|o| o.value == v)
+                            .map_or_else(|| v.to_owned(), |o| o.label.clone()),
+                        None => "Not set".to_owned(),
+                    },
+                    // A group shows how many copies it holds.
+                    FieldKind::Group => value
+                        .and_then(serde_json::Value::as_array)
+                        .map_or_else(|| "None".to_owned(), |list| list.len().to_string()),
                     _ => match value {
                         Some(serde_json::Value::String(s)) if !s.is_empty() => s.clone(),
                         Some(serde_json::Value::Number(n)) => n.to_string(),
                         _ => "Not set".to_owned(),
                     },
                 };
-                let mono = matches!(spec.kind, FieldKind::Host | FieldKind::Number);
+                let mono = matches!(spec.kind, FieldKind::Host | FieldKind::Number | FieldKind::Group);
                 rows.push((spec.label.clone(), shown, mono));
             }
         }

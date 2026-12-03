@@ -56,6 +56,8 @@ pub enum FieldKind {
     Number,
     Toggle,
     Select,
+    /// A set of fields that repeats, one copy per device ("Add another device").
+    Group,
     #[serde(other)]
     Unknown,
 }
@@ -81,6 +83,42 @@ pub struct FieldSpec {
     pub default: Option<Value>,
     #[serde(default)]
     pub options: Vec<SelectOption>,
+    /// `select`: a hub route (`/v1/integrations/...`) that lists the options as they are now,
+    /// such as the serial ports plugged into the hub. Answers `{"options":[{value,label}]}`.
+    #[serde(default)]
+    pub options_from: Option<String>,
+    /// `group`: the fields of one copy.
+    #[serde(default)]
+    pub fields: Vec<FieldSpec>,
+    /// `group`: fewest and most copies.
+    #[serde(default)]
+    pub min: Option<u32>,
+    #[serde(default)]
+    pub max: Option<u32>,
+    /// `group`: the add button's words, like "Add another device".
+    #[serde(default)]
+    pub add_label: Option<String>,
+    /// `group`: what one copy is called, like "Device" (numbered on screen).
+    #[serde(default)]
+    pub item_label: Option<String>,
+}
+
+impl FieldSpec {
+    /// `options_from` when it is a hub route the app may call.
+    pub fn options_route(&self) -> Option<&str> {
+        self.options_from
+            .as_deref()
+            .filter(|r| r.starts_with("/v1/integrations/") && !r.contains("..") && !r.contains("//"))
+            .filter(|r| r.chars().all(|c| c.is_ascii_alphanumeric() || "/_-.".contains(c)))
+    }
+}
+
+/// `GET <options_from>`: the options of a select, as the hub sees them now.
+pub fn options_from(value: &Value) -> Vec<SelectOption> {
+    list(value, "options")
+        .filter_map(|o| serde_json::from_value::<SelectOption>(o.clone()).ok())
+        .filter(|o| !o.value.is_empty() && !o.label.trim().is_empty())
+        .collect()
 }
 
 /// One step of a pairing, such as pressing the button on a bridge.
