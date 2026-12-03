@@ -75,7 +75,7 @@ Configuration OK: ~/.config/totem/totem.toml
   Hub        http://127.0.0.1:8787
   Data       ~/.local/share/totem
   Token      ~/.local/share/totem/access-token
-  Web app    ~/.cargo/share/totem/ui (installed with the hub)
+  Web app    ~/.cargo/bin/../share/totem/ui (installed with the hub)
   Status     a hub is running with this data folder
 Integrations that will start (1):
   Device discovery
