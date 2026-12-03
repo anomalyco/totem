@@ -222,6 +222,11 @@ pub const INTEGRATION_IDS: &[&str] = &[
     "federation",
 ];
 
+/// The built-in id equal to `id`, with a `'static` lifetime, or `None` for unknown ids.
+pub fn static_id(id: &str) -> Option<&'static str> {
+    INTEGRATION_IDS.iter().copied().find(|known| *known == id)
+}
+
 /// The name people see for a built-in integration id.
 ///
 /// Unknown ids fall back to the id itself so a new section is never shown blank.

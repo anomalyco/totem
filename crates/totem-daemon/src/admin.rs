@@ -1,0 +1,1626 @@
+//! The hub side of adding, changing and removing integrations from the app.
+//!
+//! [`HubIntegrationAdmin`] implements `totem_server::IntegrationAdmin`. It checks a form
+//! against the catalog ([`crate::catalog`]), seals any secret in the vault, writes the
+//! section as the integration's saved file ([`crate::managed`]), swaps the configuration
+//! and starts (or stops) the integration under the hub's normal supervision, which then
+//! publishes `integration.status@1` for it.
+//!
+//! Every change is serialized behind one lock. totem.toml is never written, and no route
+//! returns a secret: settings report only whether one is saved.
+//!
+//! Pairing (Philips Hue's link button) and the found-on-network table use the guided
+//! setup engine ([`totem_adapter_setup::FlowRegistry`]) directly, so `[setup]` can stay
+//! off. [`FoundWatcher`] feeds the table from `discovery.found@1` / `discovery.lost@1`,
+//! which are not retained, so it lives in memory.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::http::StatusCode;
+use serde_json::{json, Value};
+use tokio::sync::watch;
+use totem_adapter_discovery::schemas::{discovery_found, discovery_lost};
+use totem_adapter_discovery::{DiscoveryFoundPayload, DiscoveryLostPayload};
+use totem_adapter_setup::{
+    default_local_cidrs, execute_pairing, DiscoveredFlowCandidate, FlowRegistry, FlowsConfig,
+    HuePairer, RealHuePairer, RealLutronPairer, SetupFlowKind, SetupFlowListRequest,
+    SetupFlowStartRequest, SetupFlowStatus, SetupFlowStepRequest, StepAction, StepResponse,
+};
+use totem_adapter_vault::{SecretKind, VaultStore};
+use totem_core::{
+    Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, DeliveryClass, EgressRule,
+    Grant, GrantEffect, GrantTarget, Path as TotemPath, PathGlob, PrincipalId, PrincipalKind,
+    RouteFilter, SandboxCapability, SchemaPattern, SubscriberClass,
+};
+use totem_protocol::{
+    AddIntegrationRequest, CatalogEntry, CatalogResponse, CatalogState, ChangeIntegrationRequest,
+    ContinuePairingRequest, FieldValues, FoundItem, FoundResponse, HomekitPairingResponse,
+    IntegrationChangeResponse, IntegrationConnection, IntegrationSettings, PairingIntegration,
+    PairingProblem, PairingResponse, PairingState, PairingStep, RemovedIntegrationResponse,
+    SecretState, SettingsSource,
+};
+use totem_server::{AdminError, AdminResult, IntegrationAdmin};
+use zeroize::Zeroizing;
+
+use crate::catalog::{self, Engine, FieldError, SectionContext, Spec, Validated};
+use crate::config::{DaemonConfig, SafetyProfile};
+use crate::integrations::{display_name, static_id, IntegrationState, IntegrationStatus};
+use crate::managed::{self, ManagedEntry};
+use crate::runtime::IntegrationRuntime;
+
+/// How long an add or change waits for the integration's first start attempt.
+const FIRST_STATUS_WAIT: Duration = Duration::from_secs(10);
+
+/// How long a pairing is kept.
+const PAIRING_TTL_MS: i64 = 15 * 60 * 1000;
+
+/// Principal of the found-on-network listener.
+pub const FOUND_WATCHER_PRINCIPAL: &str = "/adapters/integration-admin";
+
+/// Discovery facts are trusted only from the hub's own discovery.
+const DISCOVERY_PRINCIPAL: &str = "/adapters/discovery";
+
+/// Message when the button press was not seen.
+const BUTTON_NOT_PRESSED_MESSAGE: &str =
+    "The bridge did not see the button press. Press it, then select Continue within 30 seconds.";
+
+fn err(status: StatusCode, code: &str, message: impl Into<String>) -> AdminError {
+    AdminError::new(status, code, message)
+}
+
+fn unknown_integration() -> AdminError {
+    err(
+        StatusCode::NOT_FOUND,
+        "unknown_integration",
+        "The hub does not know that integration. Update the app and try again.",
+    )
+}
+
+fn not_added(id: &str) -> AdminError {
+    err(
+        StatusCode::NOT_FOUND,
+        "unknown_integration",
+        format!("{} is not added to this hub.", display_name(id)),
+    )
+}
+
+fn managed_by_config_file() -> AdminError {
+    err(
+        StatusCode::CONFLICT,
+        "managed_by_config_file",
+        catalog::MANAGED_BY_CONFIG_FILE_MESSAGE,
+    )
+}
+
+fn watch_only() -> AdminError {
+    err(StatusCode::CONFLICT, "watch_only", catalog::WATCH_ONLY_MESSAGE)
+}
+
+fn vault_off() -> AdminError {
+    err(
+        StatusCode::CONFLICT,
+        "vault_off",
+        "The hub's vault is turned off, so it can't keep this password or key. Turn on [vault] in totem.toml, then restart the hub.",
+    )
+}
+
+fn pairing_not_found() -> AdminError {
+    err(
+        StatusCode::NOT_FOUND,
+        "pairing_not_found",
+        "That pairing is over or has expired. Start again.",
+    )
+}
+
+fn internal(detail: impl std::fmt::Display) -> AdminError {
+    tracing::error!(error = %detail, "an integration change failed inside the hub");
+    err(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal",
+        "The hub could not complete that change. Try again; if it keeps happening, check the hub's log.",
+    )
+}
+
+fn field_error(error: FieldError) -> AdminError {
+    err(StatusCode::UNPROCESSABLE_ENTITY, error.code, error.message).with_field(error.field)
+}
+
+/// The home-network ranges addresses must be in: `[setup] allowed_cidrs`, or the defaults.
+pub fn local_cidrs(config: &DaemonConfig) -> Vec<String> {
+    config
+        .setup
+        .as_ref()
+        .map(|setup| setup.allowed_cidrs.clone())
+        .filter(|cidrs| !cidrs.is_empty())
+        .unwrap_or_else(default_local_cidrs)
+}
+
+/// Short, stable id for a found item: `f-` and eight hex digits of its fingerprint.
+pub fn found_id(fingerprint: &str) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in fingerprint.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("f-{hash:08x}")
+}
+
+/// The integration a guided-setup kind adds.
+pub fn integration_for(kind: SetupFlowKind) -> &'static str {
+    match kind {
+        SetupFlowKind::HomeAssistantMirror => "ha_bridge",
+        SetupFlowKind::PhilipsHue => "hue",
+        SetupFlowKind::LutronCaseta => "lutron",
+        SetupFlowKind::HomeKitController => "homekit_controller",
+        SetupFlowKind::InsteonPlm => "insteon",
+        SetupFlowKind::EsphomeNode => "esphome",
+        SetupFlowKind::MatterSidecar => "matter",
+        SetupFlowKind::MqttBroker => "mqtt",
+    }
+}
+
+/// The address an integration is configured for, to tell whether a found item is added.
+fn configured_host(id: &str, config: &DaemonConfig) -> Option<String> {
+    catalog::values_from_config(id, config)
+        .and_then(|saved| saved.values.get("host").and_then(Value::as_str).map(str::to_string))
+}
+
+/// Turns one discovered candidate into a found item.
+///
+/// Discovery is unauthenticated: the name is already cleaned up by the setup engine, and the
+/// address must pass the same home-network check as a typed one or the item is dropped.
+/// `values` is only a prefill; it is checked again when the integration is added.
+pub fn found_item(
+    candidate: &DiscoveredFlowCandidate,
+    config: &DaemonConfig,
+    cidrs: &[String],
+) -> Option<FoundItem> {
+    let integration = integration_for(candidate.flow_kind);
+    let spec = catalog::spec(integration)?;
+    let host_field = spec.field("host").copied().unwrap_or(catalog::FieldSpec {
+        ip_only: false,
+        ..*catalog::spec("hue")?.field("host")?
+    });
+    let address = candidate
+        .addresses
+        .iter()
+        .find(|address| address.parse::<std::net::Ipv4Addr>().is_ok())
+        .or(candidate.addresses.first())
+        .or(candidate.host.as_ref())?;
+    let address = catalog::check_host(&host_field, address, cidrs).ok()?;
+    let mut values = FieldValues::new();
+    values.insert("host".into(), Value::from(address.clone()));
+    if let (Some(port), Some(_)) = (candidate.port, spec.field("port")) {
+        values.insert("port".into(), Value::from(port));
+    }
+    let name: String = candidate
+        .display_name
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    let already_added = configured_host(integration, config).is_some_and(|host| host == address);
+    Some(FoundItem {
+        found_id: found_id(&candidate.fingerprint),
+        integration: integration.to_string(),
+        name: if name.trim().is_empty() {
+            display_name(integration).to_string()
+        } else {
+            name.trim().to_string()
+        },
+        address,
+        values,
+        already_added,
+        last_seen_ms: candidate.discovered_at.timestamp_millis(),
+    })
+}
+
+/// Maps a guided-setup error (`"<input>: <text>"`) to the app's field, one at a time.
+fn flow_error(spec: &Spec, raw: &str) -> AdminError {
+    tracing::debug!(integration = spec.id, error = %raw, "guided setup refused the values");
+    if raw.starts_with("vault_unavailable") {
+        return vault_off();
+    }
+    let input = raw.split(':').next().unwrap_or_default().trim();
+    let key = match input {
+        "ws_url" | "base_url" | "target" | "host" => Some("host"),
+        "port" => Some("port"),
+        "token" | "token_handle" => Some("token"),
+        "encryption_key" | "encryption_key_handle" => Some("encryption_key"),
+        "password" | "password_handle" => Some("password"),
+        "username" => Some("username"),
+        "setup_code" | "setup_code_handle" | "invalid_target" => {
+            if input == "invalid_target" {
+                Some("host")
+            } else {
+                Some("setup_code")
+            }
+        }
+        _ => None,
+    };
+    match key.and_then(|key| spec.field(key)) {
+        Some(field) if field.key == "host" => err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "host_not_local",
+            catalog::HOST_NOT_LOCAL_MESSAGE,
+        )
+        .with_field("host"),
+        Some(field) => err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_field",
+            format!("Check the {} and try again.", field.label.to_lowercase()),
+        )
+        .with_field(field.key),
+        None => err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_field",
+            "The hub could not use those settings. Check them and try again.",
+        ),
+    }
+}
+
+/// One pairing in progress.
+struct PairingSession {
+    integration: &'static str,
+    status: PairingState,
+    /// The guided-setup flow, waiting on the button step.
+    flow_id: Option<String>,
+    values: Validated,
+    expires_ms: i64,
+    error: Option<PairingProblem>,
+    done: Option<IntegrationStatus>,
+}
+
+impl PairingSession {
+    fn response(&self, pairing_id: &str) -> PairingResponse {
+        let step = (self.status == PairingState::Waiting)
+            .then(|| catalog::spec(self.integration))
+            .flatten()
+            .and_then(|spec| spec.steps.first().copied())
+            .map(|step| PairingStep {
+                id: step.id.to_string(),
+                title: step.title.to_string(),
+                message: step.message.to_string(),
+                physical: step.physical,
+                fields: Vec::new(),
+            });
+        PairingResponse {
+            pairing_id: pairing_id.to_string(),
+            integration: match &self.done {
+                Some(status) if self.status == PairingState::Done => {
+                    PairingIntegration::Status(to_wire(status))
+                }
+                _ => PairingIntegration::Id(self.integration.to_string()),
+            },
+            status: self.status,
+            expires_ms: self.expires_ms,
+            step,
+            error: self.error.clone(),
+        }
+    }
+
+    fn active(&self) -> bool {
+        matches!(self.status, PairingState::Waiting | PairingState::Pairing)
+    }
+}
+
+fn to_wire(status: &IntegrationStatus) -> totem_protocol::IntegrationStatus {
+    totem_protocol::IntegrationStatus {
+        id: status.id.clone(),
+        name: status.name.clone(),
+        state: match status.state {
+            IntegrationState::Starting => totem_protocol::IntegrationState::Starting,
+            IntegrationState::Running => totem_protocol::IntegrationState::Running,
+            IntegrationState::Failed => totem_protocol::IntegrationState::Failed,
+            IntegrationState::Retrying => totem_protocol::IntegrationState::Retrying,
+            IntegrationState::Stopped => totem_protocol::IntegrationState::Stopped,
+        },
+        message: status.message.clone(),
+        since_ms: status.since_ms,
+        retry_at_ms: status.retry_at_ms,
+    }
+}
+
+/// What the change lock guards.
+struct Books {
+    /// totem.toml as loaded; never written.
+    base: DaemonConfig,
+    /// Integrations added from the app.
+    managed: BTreeMap<String, ManagedEntry>,
+}
+
+/// State shared with the pairing tasks and the found-on-network listener.
+struct Inner {
+    runtime: Arc<IntegrationRuntime>,
+    books: tokio::sync::Mutex<Books>,
+    registry: StdMutex<FlowRegistry>,
+    pairings: StdMutex<BTreeMap<String, PairingSession>>,
+}
+
+/// Feeds the found-on-network table.
+#[derive(Clone)]
+pub struct FoundSink {
+    inner: Arc<Inner>,
+}
+
+impl FoundSink {
+    fn found(&self, payload: &DiscoveryFoundPayload) {
+        if let Ok(mut registry) = self.inner.registry.lock() {
+            registry.record_candidate(payload);
+        }
+    }
+
+    fn lost(&self, payload: &DiscoveryLostPayload) {
+        if let Ok(mut registry) = self.inner.registry.lock() {
+            registry.forget_candidate(&payload.fingerprint);
+        }
+    }
+}
+
+/// The hub's [`IntegrationAdmin`].
+pub struct HubIntegrationAdmin {
+    inner: Arc<Inner>,
+}
+
+impl HubIntegrationAdmin {
+    /// Builds the admin over the running integrations.
+    pub(crate) fn new(
+        runtime: Arc<IntegrationRuntime>,
+        base: DaemonConfig,
+        managed: BTreeMap<String, ManagedEntry>,
+        hue_pairer: Option<Arc<dyn HuePairer>>,
+    ) -> Self {
+        let flows = FlowsConfig {
+            allowed_cidrs: local_cidrs(&runtime.config()),
+            ..FlowsConfig::default()
+        };
+        let registry = FlowRegistry::new(
+            flows,
+            runtime.vault().cloned(),
+            hue_pairer.unwrap_or_else(|| Arc::new(RealHuePairer)),
+            Arc::new(RealLutronPairer),
+        );
+        Self {
+            inner: Arc::new(Inner {
+                runtime,
+                books: tokio::sync::Mutex::new(Books { base, managed }),
+                registry: StdMutex::new(registry),
+                pairings: StdMutex::new(BTreeMap::new()),
+            }),
+        }
+    }
+
+    /// The handle [`FoundWatcher`] feeds.
+    pub fn found_sink(&self) -> FoundSink {
+        FoundSink {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+fn spec_or_404(id: &str) -> AdminResult<(Spec, &'static str)> {
+    let spec = catalog::spec(id).ok_or_else(unknown_integration)?;
+    let id = static_id(spec.id).ok_or_else(unknown_integration)?;
+    Ok((spec, id))
+}
+
+fn refuse_config_file(spec: &Spec) -> AdminResult<()> {
+    if spec.addable() {
+        return Ok(());
+    }
+    if spec.connection == IntegrationConnection::Cloud && spec.id == "nest" {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "needs_cloud_sign_in",
+            catalog::NEEDS_CLOUD_SIGN_IN_MESSAGE,
+        ));
+    }
+    Err(err(
+        StatusCode::CONFLICT,
+        "managed_by_config_file",
+        catalog::CONFIG_FILE_MESSAGE,
+    ))
+}
+
+fn root() -> PrincipalId {
+    PrincipalId::root()
+}
+
+impl Inner {
+    fn watch_only(config: &DaemonConfig) -> bool {
+        config.daemon.safety_profile == SafetyProfile::SideBySideReadonly
+    }
+
+    fn vault(&self) -> Option<Arc<VaultStore>> {
+        self.runtime.vault().cloned()
+    }
+
+    fn section_context<'a>(config: &'a DaemonConfig, cidrs: &'a [String]) -> SectionContext<'a> {
+        SectionContext {
+            data_dir: &config.daemon.data_dir,
+            local_cidrs: cidrs,
+            watch_only: Self::watch_only(config),
+        }
+    }
+
+    /// Fills missing values from a found item (they are checked again like typed ones).
+    fn prefill(&self, id: &str, values: &mut FieldValues, found: Option<&str>) {
+        let Some(found) = found else {
+            return;
+        };
+        let config = self.runtime.config();
+        let cidrs = local_cidrs(&config);
+        let candidates = self
+            .registry
+            .lock()
+            .map(|registry| {
+                registry
+                    .list(&root(), &SetupFlowListRequest::default())
+                    .discovered_candidates
+            })
+            .unwrap_or_default();
+        let Some(item) = candidates
+            .iter()
+            .filter(|candidate| found_id(&candidate.fingerprint) == found)
+            .find_map(|candidate| found_item(candidate, &config, &cidrs))
+        else {
+            return;
+        };
+        if item.integration != id {
+            return;
+        }
+        for (key, value) in item.values {
+            values.entry(key).or_insert(value);
+        }
+    }
+
+    /// Checks `id` may be added now: not already added, not refused in watch-only mode.
+    fn check_addable(books: &Books, config: &DaemonConfig, spec: &Spec) -> AdminResult<()> {
+        refuse_config_file(spec)?;
+        if managed::has_section(&books.base, spec.id) {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "already_added",
+                format!("{} is already set up in the hub's totem.toml file.", display_name(spec.id)),
+            ));
+        }
+        if books.managed.contains_key(spec.id) || managed::has_section(config, spec.id) {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "already_added",
+                format!("{} is already added. Change it from its settings.", display_name(spec.id)),
+            ));
+        }
+        if Self::watch_only(config) && spec.controls_devices {
+            return Err(watch_only());
+        }
+        Ok(())
+    }
+
+    fn needs_vault(spec: &Spec, values: &Validated) -> bool {
+        spec.engine == Engine::HueLink || !values.secrets.is_empty()
+    }
+
+    /// Seals or keeps every secret and returns the handles the section refers to.
+    ///
+    /// `saved` holds the handles already in use (a change that leaves a secret out keeps it).
+    fn secret_handles(
+        &self,
+        spec: &Spec,
+        values: &Validated,
+        saved: &BTreeMap<String, String>,
+    ) -> AdminResult<BTreeMap<String, String>> {
+        match spec.engine {
+            Engine::Generic => {
+                let mut handles = saved.clone();
+                for (key, secret) in &values.secrets {
+                    let vault = self.vault().ok_or_else(vault_off)?;
+                    let scope = format!("/adapters/{}", spec.id.replace('_', "-"));
+                    let name = format!("{}.app.{key}", spec.id);
+                    let handle = totem_adapter_setup::seal_secret(
+                        &Some(vault),
+                        &scope,
+                        &name,
+                        values.str("host").map(str::to_string).into_iter().collect(),
+                        SecretKind::StaticToken,
+                        Zeroizing::new(secret.to_string()),
+                        true,
+                    )
+                    .map_err(internal)?;
+                    handles.insert(key.clone(), handle);
+                }
+                Ok(handles)
+            }
+            Engine::Flow(kind) => self.run_flow(spec, kind, values, saved),
+            Engine::HueLink | Engine::AppleHome | Engine::ConfigFile => Ok(saved.clone()),
+        }
+    }
+
+    /// Runs a guided-setup flow in one call: it checks the values again and seals secrets.
+    fn run_flow(
+        &self,
+        spec: &Spec,
+        kind: SetupFlowKind,
+        values: &Validated,
+        saved: &BTreeMap<String, String>,
+    ) -> AdminResult<BTreeMap<String, String>> {
+        let host = values.str("host").unwrap_or_default().to_string();
+        let port = values.port().unwrap_or_default();
+        let url_host = if host.contains(':') { format!("[{host}]") } else { host.clone() };
+        let secret = |key: &str| values.secrets.get(key).map(|value| Value::from(value.as_str()));
+        let handle = |key: &str| saved.get(key).map(|value| Value::from(value.as_str()));
+        let mut first: BTreeMap<String, Value> = BTreeMap::new();
+        let mut second: BTreeMap<String, Value> = BTreeMap::new();
+        second.insert("replace_existing".into(), Value::Bool(true));
+        let mut secret_key: Option<&str> = None;
+        match kind {
+            SetupFlowKind::HomeAssistantMirror => {
+                first.insert("ws_url".into(), json!(format!("ws://{url_host}:{port}/api/websocket")));
+                first.insert("read_only".into(), json!(values.toggle("watch_only").unwrap_or(true)));
+                match (secret("token"), handle("token")) {
+                    (Some(token), _) => second.insert("token".into(), token),
+                    (None, Some(saved)) => second.insert("token_handle".into(), saved),
+                    (None, None) => None,
+                };
+                secret_key = Some("token");
+            }
+            SetupFlowKind::EsphomeNode => {
+                first.insert("host".into(), json!(host));
+                first.insert("port".into(), json!(port));
+                match (secret("encryption_key"), handle("encryption_key")) {
+                    (Some(key), _) => second.insert("encryption_key".into(), key),
+                    (None, Some(saved)) => second.insert("encryption_key_handle".into(), saved),
+                    (None, None) => None,
+                };
+                secret_key = Some("encryption_key");
+            }
+            SetupFlowKind::MqttBroker => {
+                first.insert("host".into(), json!(host));
+                first.insert("port".into(), json!(port));
+                if let Some(username) = values.str("username").filter(|u| !u.is_empty()) {
+                    second.insert("username".into(), json!(username));
+                }
+                match (secret("password"), handle("password")) {
+                    (Some(password), _) => second.insert("password".into(), password),
+                    (None, Some(saved)) => second.insert("password_handle".into(), saved),
+                    (None, None) => None,
+                };
+                secret_key = Some("password");
+            }
+            SetupFlowKind::MatterSidecar => {
+                first.insert("ws_url".into(), json!(format!("ws://{url_host}:{port}/ws")));
+                second.insert("confirm_connected".into(), Value::Bool(true));
+            }
+            SetupFlowKind::HomeKitController => {
+                first.insert("target".into(), json!(format!("{url_host}:{port}")));
+                match (secret("setup_code"), handle("setup_code")) {
+                    (Some(code), _) => second.insert("setup_code".into(), code),
+                    (None, Some(saved)) => second.insert("setup_code_handle".into(), saved),
+                    (None, None) => None,
+                };
+                secret_key = Some("setup_code");
+            }
+            SetupFlowKind::PhilipsHue | SetupFlowKind::LutronCaseta | SetupFlowKind::InsteonPlm => {
+                return Err(internal("this integration is not added by a form"));
+            }
+        }
+        let mut registry = self.registry.lock().map_err(|_| internal("setup engine lock"))?;
+        let started = registry.start(
+            &root(),
+            &SetupFlowStartRequest {
+                flow_kind: Some(kind),
+                candidate_fingerprint: None,
+                label: Some(spec.id.to_string()),
+            },
+        );
+        let flow_id = started
+            .flow_id
+            .clone()
+            .ok_or_else(|| internal(started.error.clone().unwrap_or_default()))?;
+        let outcome = (|| {
+            for inputs in [first, second] {
+                let step = registry.begin_step(
+                    &root(),
+                    &SetupFlowStepRequest {
+                        flow_id: flow_id.clone(),
+                        action: StepAction::Submit,
+                        inputs,
+                    },
+                );
+                let snapshot = step_snapshot(spec, &step)?;
+                if snapshot.status == SetupFlowStatus::Completed {
+                    return Ok(snapshot.vault_handles);
+                }
+            }
+            Err(internal("guided setup did not finish"))
+        })();
+        if outcome.is_err() {
+            let _ = registry.begin_step(
+                &root(),
+                &SetupFlowStepRequest {
+                    flow_id,
+                    action: StepAction::Cancel,
+                    inputs: BTreeMap::new(),
+                },
+            );
+        }
+        let sealed = outcome?;
+        let mut handles = BTreeMap::new();
+        if let (Some(key), Some(handle)) = (secret_key, sealed.first()) {
+            handles.insert(key.to_string(), handle.clone());
+        }
+        Ok(handles)
+    }
+
+    /// Writes the saved file, swaps the configuration and (re)starts or stops the integration.
+    async fn apply(
+        &self,
+        books: &mut Books,
+        spec: &Spec,
+        values: &Validated,
+        handles: &BTreeMap<String, String>,
+        enabled: bool,
+    ) -> AdminResult<IntegrationChangeResponse> {
+        let id = static_id(spec.id).ok_or_else(unknown_integration)?;
+        let current = self.runtime.config();
+        let cidrs = local_cidrs(&current);
+        let ctx = Self::section_context(&current, &cidrs);
+        let section = catalog::build_section(id, values, handles, enabled, &ctx)
+            .ok_or_else(|| internal("missing value for the section"))?;
+        let contents = catalog::render_managed_file(id, section);
+        let fragment = managed::parse_managed(id, &contents, |_| None).map_err(internal)?;
+        let candidate = managed::with_section(&managed::without_section(&current, id), id, fragment)
+            .map_err(|problem| {
+                tracing::debug!(error = %problem, "the new settings were refused");
+                if Self::watch_only(&current) {
+                    watch_only()
+                } else {
+                    err(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "invalid_field",
+                        "The hub could not use those settings. Check them and try again.",
+                    )
+                }
+            })?;
+        if enabled && Self::watch_only(&candidate) && crate::config::first_write_adapter_section(&candidate).is_some() {
+            return Err(watch_only());
+        }
+        managed::write_file(&current.daemon.data_dir, id, &contents).map_err(internal)?;
+        self.runtime.stop(id).await;
+        self.runtime.swap_config(candidate);
+        books.managed.insert(
+            id.to_string(),
+            ManagedEntry {
+                enabled,
+                problem: None,
+            },
+        );
+        let status = if enabled {
+            self.runtime.spawn(id);
+            self.runtime.first_status(id, FIRST_STATUS_WAIT).await
+        } else {
+            self.runtime.set_status(id, IntegrationState::Stopped, None);
+            self.runtime.first_status(id, Duration::ZERO).await
+        }
+        .unwrap_or_else(|| IntegrationStatus::starting(id, crate::supervise::now_ms()));
+        tracing::info!(
+            "{} was {} from the app",
+            display_name(id),
+            if enabled { "set up" } else { "turned off" }
+        );
+        Ok(IntegrationChangeResponse {
+            integration: to_wire(&status),
+            source: SettingsSource::App,
+        })
+    }
+
+    /// Deletes vault secrets the hub sealed that the new settings no longer use.
+    fn forget_secrets(&self, id: &str, old: &BTreeMap<String, String>, keep: &BTreeMap<String, String>) {
+        let Some(vault) = self.vault() else {
+            return;
+        };
+        let kept: BTreeSet<&String> = keep.values().collect();
+        for handle in old.values().filter(|handle| !kept.contains(handle)) {
+            let mut names = vec![handle.clone()];
+            // A Hue pairing also sealed the bridge's streaming key next to the app key.
+            if id == "hue" {
+                if let Some(stem) = handle.strip_suffix(".application_key") {
+                    names.push(format!("{stem}.client_key"));
+                }
+            }
+            for handle in names {
+                if let Ok((owner, name)) = totem_adapter_setup::parse_vault_handle(&handle) {
+                    if let Err(problem) = vault.delete(&owner, &name) {
+                        tracing::warn!(
+                            "Could not delete a saved secret of {}: {problem}",
+                            display_name(id)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    async fn form_add(&self, id: &str, request: AddIntegrationRequest) -> AdminResult<IntegrationChangeResponse> {
+        let (spec, _) = spec_or_404(id)?;
+        let mut books = self.books.lock().await;
+        let config = self.runtime.config();
+        Self::check_addable(&books, &config, &spec)?;
+        if spec.engine == Engine::HueLink {
+            return Err(err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_field",
+                format!("{} is added by pairing. Start the pairing instead.", display_name(spec.id)),
+            ));
+        }
+        let mut values = request.values;
+        self.prefill(spec.id, &mut values, request.found_id.as_deref());
+        let validated = catalog::validate_values(
+            &spec,
+            &values,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &local_cidrs(&config),
+        )
+        .map_err(field_error)?;
+        if Self::needs_vault(&spec, &validated) && self.vault().is_none() {
+            return Err(vault_off());
+        }
+        let handles = self.secret_handles(&spec, &validated, &BTreeMap::new())?;
+        let result = self.apply(&mut books, &spec, &validated, &handles, true).await;
+        if result.is_err() {
+            self.forget_secrets(spec.id, &handles, &BTreeMap::new());
+        }
+        result
+    }
+
+    async fn change(&self, id: &str, request: ChangeIntegrationRequest) -> AdminResult<IntegrationChangeResponse> {
+        let (spec, id) = spec_or_404(id)?;
+        let mut books = self.books.lock().await;
+        if managed::has_section(&books.base, id) {
+            return Err(managed_by_config_file());
+        }
+        refuse_config_file(&spec)?;
+        if !books.managed.contains_key(id) {
+            return Err(not_added(id));
+        }
+        if self.pairing_active(id) {
+            return Err(pairing_in_progress(id));
+        }
+        let config = self.runtime.config();
+        let saved = catalog::values_from_config(id, &config).unwrap_or_default();
+        let enabled = request.enabled.unwrap_or(saved.enabled || books.managed.get(id).is_some_and(|entry| entry.problem.is_some()));
+        if enabled && Self::watch_only(&config) && spec.controls_devices {
+            return Err(watch_only());
+        }
+        let saved_secrets: BTreeSet<String> = saved
+            .secrets
+            .iter()
+            .filter(|(_, present)| **present)
+            .map(|(key, _)| key.clone())
+            .collect();
+        let submitted = request.values.unwrap_or_default();
+        let validated = catalog::validate_values(
+            &spec,
+            &submitted,
+            &saved.values,
+            &saved_secrets,
+            &local_cidrs(&config),
+        )
+        .map_err(field_error)?;
+        if !validated.secrets.is_empty() && self.vault().is_none() {
+            return Err(vault_off());
+        }
+        let handles = if submitted.is_empty() {
+            saved.handles.clone()
+        } else {
+            self.secret_handles(&spec, &validated, &saved.handles)?
+        };
+        let response = self.apply(&mut books, &spec, &validated, &handles, enabled).await?;
+        self.forget_secrets(id, &saved.handles, &handles);
+        Ok(response)
+    }
+
+    async fn remove(&self, id: &str) -> AdminResult<RemovedIntegrationResponse> {
+        let (_, id) = spec_or_404(id)?;
+        let mut books = self.books.lock().await;
+        if managed::has_section(&books.base, id) {
+            return Err(managed_by_config_file());
+        }
+        if !books.managed.contains_key(id) {
+            return Err(not_added(id));
+        }
+        self.cancel_pairings_for(id);
+        let config = self.runtime.config();
+        let saved = catalog::values_from_config(id, &config).unwrap_or_default();
+        self.runtime.stop(id).await;
+        self.runtime.unmount_things(id);
+        managed::remove_file(&config.daemon.data_dir, id).map_err(internal)?;
+        self.forget_secrets(id, &saved.handles, &BTreeMap::new());
+        let pairing_files: Vec<std::path::PathBuf> = match id {
+            "homekit" => vec![config.homekit_pairing_store()],
+            "homekit_controller" => config
+                .all_homekit_controllers()
+                .iter()
+                .map(|section| section.pairing_store_path.clone())
+                .collect(),
+            _ => Vec::new(),
+        };
+        for file in pairing_files {
+            if let Err(problem) = std::fs::remove_file(&file) {
+                if problem.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        "Could not delete the pairing file of {}: {}",
+                        display_name(id),
+                        crate::access::plain_io(&problem)
+                    );
+                }
+            }
+        }
+        self.runtime.swap_config(managed::without_section(&config, id));
+        books.managed.remove(id);
+        self.runtime.forget(id).await;
+        tracing::info!("{} was removed from the app", display_name(id));
+        Ok(RemovedIntegrationResponse {
+            id: id.to_string(),
+            removed: true,
+        })
+    }
+
+    fn pairing_active(&self, id: &str) -> bool {
+        self.pairings.lock().is_ok_and(|pairings| {
+            pairings
+                .values()
+                .any(|session| session.integration == id && session.active() && session.expires_ms > crate::supervise::now_ms())
+        })
+    }
+
+    fn cancel_pairings_for(&self, id: &str) {
+        let flows: Vec<String> = self
+            .pairings
+            .lock()
+            .map(|mut pairings| {
+                pairings
+                    .values_mut()
+                    .filter(|session| session.integration == id && session.active())
+                    .filter_map(|session| {
+                        session.status = PairingState::Cancelled;
+                        session.flow_id.take()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for flow_id in flows {
+            self.cancel_flow(flow_id);
+        }
+    }
+
+    fn cancel_flow(&self, flow_id: String) {
+        if let Ok(mut registry) = self.registry.lock() {
+            let _ = registry.begin_step(
+                &root(),
+                &SetupFlowStepRequest {
+                    flow_id,
+                    action: StepAction::Cancel,
+                    inputs: BTreeMap::new(),
+                },
+            );
+        }
+    }
+
+    /// Starts a Hue link-button flow and moves it to the button step.
+    fn hue_flow(&self, spec: &Spec, values: &Validated) -> AdminResult<String> {
+        let host = values.str("host").unwrap_or_default();
+        let host = if host.contains(':') { format!("[{host}]") } else { host.to_string() };
+        let mut registry = self.registry.lock().map_err(|_| internal("setup engine lock"))?;
+        let started = registry.start(
+            &root(),
+            &SetupFlowStartRequest {
+                flow_kind: Some(SetupFlowKind::PhilipsHue),
+                candidate_fingerprint: None,
+                label: Some(spec.id.to_string()),
+            },
+        );
+        let flow_id = started
+            .flow_id
+            .clone()
+            .ok_or_else(|| internal(started.error.clone().unwrap_or_default()))?;
+        let mut inputs = BTreeMap::new();
+        inputs.insert("base_url".to_string(), json!(format!("https://{host}")));
+        let step = registry.begin_step(
+            &root(),
+            &SetupFlowStepRequest {
+                flow_id: flow_id.clone(),
+                action: StepAction::Submit,
+                inputs,
+            },
+        );
+        match step_snapshot(spec, &step) {
+            Ok(_) => Ok(flow_id),
+            Err(problem) => {
+                drop(registry);
+                self.cancel_flow(flow_id);
+                Err(problem)
+            }
+        }
+    }
+
+    async fn start_pairing(self: &Arc<Self>, id: &str, request: AddIntegrationRequest) -> AdminResult<PairingResponse> {
+        let (spec, id) = spec_or_404(id)?;
+        if spec.engine != Engine::HueLink {
+            // Everything else is a form: add it now and report the pairing as done.
+            refuse_config_file(&spec)?;
+            let added = self.form_add(id, request).await?;
+            let pairing_id = new_pairing_id();
+            let status = from_wire(&added.integration);
+            let session = PairingSession {
+                integration: id,
+                status: PairingState::Done,
+                flow_id: None,
+                values: Validated::default(),
+                expires_ms: crate::supervise::now_ms() + PAIRING_TTL_MS,
+                error: None,
+                done: Some(status),
+            };
+            let response = session.response(&pairing_id);
+            self.store_pairing(pairing_id, session);
+            return Ok(response);
+        }
+        let books = self.books.lock().await;
+        let config = self.runtime.config();
+        Self::check_addable(&books, &config, &spec)?;
+        if self.pairing_active(id) {
+            return Err(pairing_in_progress(id));
+        }
+        if self.vault().is_none() {
+            return Err(vault_off());
+        }
+        let mut values = request.values;
+        self.prefill(id, &mut values, request.found_id.as_deref());
+        let validated = catalog::validate_values(
+            &spec,
+            &values,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &local_cidrs(&config),
+        )
+        .map_err(field_error)?;
+        drop(books);
+        let flow_id = self.hue_flow(&spec, &validated)?;
+        let pairing_id = new_pairing_id();
+        let session = PairingSession {
+            integration: id,
+            status: PairingState::Waiting,
+            flow_id: Some(flow_id),
+            values: validated,
+            expires_ms: crate::supervise::now_ms() + PAIRING_TTL_MS,
+            error: None,
+            done: None,
+        };
+        let response = session.response(&pairing_id);
+        self.store_pairing(pairing_id, session);
+        Ok(response)
+    }
+
+    fn store_pairing(&self, pairing_id: String, session: PairingSession) {
+        if let Ok(mut pairings) = self.pairings.lock() {
+            let now = crate::supervise::now_ms();
+            pairings.retain(|_, session| session.expires_ms > now || session.status == PairingState::Pairing);
+            pairings.insert(pairing_id, session);
+        }
+    }
+
+    fn pairing(&self, pairing_id: &str) -> AdminResult<PairingResponse> {
+        let mut pairings = self.pairings.lock().map_err(|_| internal("pairing lock"))?;
+        let now = crate::supervise::now_ms();
+        let expired = pairings
+            .get(pairing_id)
+            .is_some_and(|session| session.expires_ms <= now && session.status != PairingState::Pairing);
+        if expired {
+            if let Some(flow_id) = pairings.remove(pairing_id).and_then(|session| session.flow_id) {
+                drop(pairings);
+                self.cancel_flow(flow_id);
+            }
+            return Err(pairing_not_found());
+        }
+        pairings
+            .get(pairing_id)
+            .map(|session| session.response(pairing_id))
+            .ok_or_else(pairing_not_found)
+    }
+
+    fn continue_pairing(self: &Arc<Self>, pairing_id: &str, request: ContinuePairingRequest) -> AdminResult<PairingResponse> {
+        let current = self.pairing(pairing_id)?;
+        if let Some(key) = request.values.keys().next() {
+            return Err(err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_field",
+                "That setting is not part of this step. Update the app and try again.",
+            )
+            .with_field(key.clone()));
+        }
+        match current.status {
+            PairingState::Waiting => {}
+            PairingState::Pairing => return Err(pairing_in_progress_any()),
+            _ => return Ok(current),
+        }
+        let mut pairings = self.pairings.lock().map_err(|_| internal("pairing lock"))?;
+        let session = pairings.get_mut(pairing_id).ok_or_else(pairing_not_found)?;
+        let spec = catalog::spec(session.integration).ok_or_else(unknown_integration)?;
+        let flow_id = session.flow_id.clone().ok_or_else(|| internal("pairing has no flow"))?;
+        let mut inputs = BTreeMap::new();
+        // Continue is the physical confirmation: the person pressed the button.
+        inputs.insert("confirm_link_button".to_string(), Value::Bool(true));
+        inputs.insert("replace_existing".to_string(), Value::Bool(true));
+        let mut step = self
+            .registry
+            .lock()
+            .map_err(|_| internal("setup engine lock"))?
+            .begin_step(
+                &root(),
+                &SetupFlowStepRequest {
+                    flow_id: flow_id.clone(),
+                    action: StepAction::Submit,
+                    inputs,
+                },
+            );
+        let Some(invocation) = step.pairing.take() else {
+            let problem = step_snapshot(&spec, &step).err();
+            session.status = PairingState::Failed;
+            session.error = Some(PairingProblem {
+                code: "pairing_failed".into(),
+                message: problem.map_or_else(
+                    || "The hub could not pair with the bridge. Try again.".to_string(),
+                    |problem| problem.message,
+                ),
+            });
+            return Ok(session.response(pairing_id));
+        };
+        session.status = PairingState::Pairing;
+        session.error = None;
+        let response = session.response(pairing_id);
+        drop(pairings);
+        let inner = Arc::clone(self);
+        let pairing_id = pairing_id.to_string();
+        tokio::spawn(async move {
+            let outcome = execute_pairing(invocation.call, invocation.cancel_rx).await;
+            let completed = inner
+                .registry
+                .lock()
+                .map(|mut registry| registry.complete_pairing(&flow_id, outcome))
+                .ok();
+            inner.finish_pairing(&pairing_id, completed).await;
+        });
+        Ok(response)
+    }
+
+    async fn finish_pairing(&self, pairing_id: &str, completed: Option<StepResponse>) {
+        let snapshot = completed.and_then(|response| response.snapshot);
+        let (integration, values) = match self.pairings.lock() {
+            Ok(pairings) => match pairings.get(pairing_id) {
+                Some(session) if session.status == PairingState::Pairing => {
+                    (session.integration, session.values.clone())
+                }
+                _ => return,
+            },
+            Err(_) => return,
+        };
+        let Some(spec) = catalog::spec(integration) else {
+            return;
+        };
+        let outcome: Result<IntegrationStatus, PairingProblem> = match snapshot {
+            Some(snapshot) if snapshot.status == SetupFlowStatus::Completed => {
+                let mut handles = BTreeMap::new();
+                if let Some(key) = snapshot
+                    .vault_handles
+                    .iter()
+                    .find(|handle| handle.ends_with(".application_key"))
+                {
+                    handles.insert("application_key".to_string(), key.clone());
+                }
+                let mut books = self.books.lock().await;
+                let config = self.runtime.config();
+                match Self::check_addable(&books, &config, &spec) {
+                    Err(problem) => Err(PairingProblem {
+                        code: problem.code,
+                        message: problem.message,
+                    }),
+                    Ok(()) => match self.apply(&mut books, &spec, &values, &handles, true).await {
+                        Ok(added) => Ok(from_wire(&added.integration)),
+                        Err(problem) => {
+                            self.forget_secrets(integration, &handles, &BTreeMap::new());
+                            Err(PairingProblem {
+                                code: problem.code,
+                                message: problem.message,
+                            })
+                        }
+                    },
+                }
+            }
+            Some(snapshot) if snapshot.status == SetupFlowStatus::Cancelled => return,
+            Some(snapshot) => {
+                let raw = snapshot.error.unwrap_or_default();
+                tracing::debug!(error = %raw, "pairing did not finish");
+                if raw.contains("not pressed") {
+                    // Ready for another press: a fresh flow waiting on the button step.
+                    match self.hue_flow(&spec, &values) {
+                        Ok(flow_id) => {
+                            if let Ok(mut pairings) = self.pairings.lock() {
+                                if let Some(session) = pairings.get_mut(pairing_id) {
+                                    session.status = PairingState::Waiting;
+                                    session.flow_id = Some(flow_id);
+                                    session.error = Some(PairingProblem {
+                                        code: "button_not_pressed".into(),
+                                        message: BUTTON_NOT_PRESSED_MESSAGE.into(),
+                                    });
+                                }
+                            }
+                            return;
+                        }
+                        Err(problem) => Err(PairingProblem {
+                            code: problem.code,
+                            message: problem.message,
+                        }),
+                    }
+                } else {
+                    Err(PairingProblem {
+                        code: "pairing_failed".into(),
+                        message: "The hub could not pair with the bridge. Check that it is on and connected to your network, then try again.".into(),
+                    })
+                }
+            }
+            None => Err(PairingProblem {
+                code: "pairing_failed".into(),
+                message: "The hub could not pair with the bridge. Try again.".into(),
+            }),
+        };
+        if let Ok(mut pairings) = self.pairings.lock() {
+            if let Some(session) = pairings.get_mut(pairing_id) {
+                session.flow_id = None;
+                match outcome {
+                    Ok(status) => {
+                        session.status = PairingState::Done;
+                        session.done = Some(status);
+                        session.error = None;
+                    }
+                    Err(problem) => {
+                        session.status = PairingState::Failed;
+                        session.error = Some(problem);
+                    }
+                }
+            }
+        }
+    }
+
+    fn cancel_pairing(&self, pairing_id: &str) -> AdminResult<PairingResponse> {
+        let mut pairings = self.pairings.lock().map_err(|_| internal("pairing lock"))?;
+        let session = pairings.get_mut(pairing_id).ok_or_else(pairing_not_found)?;
+        let flow = if session.active() {
+            session.status = PairingState::Cancelled;
+            session.error = None;
+            session.flow_id.take()
+        } else {
+            None
+        };
+        let response = session.response(pairing_id);
+        drop(pairings);
+        if let Some(flow_id) = flow {
+            self.cancel_flow(flow_id);
+        }
+        Ok(response)
+    }
+}
+
+fn pairing_in_progress(id: &str) -> AdminError {
+    err(
+        StatusCode::CONFLICT,
+        "pairing_in_progress",
+        format!("{} is being paired right now. Finish or cancel that first.", display_name(id)),
+    )
+}
+
+fn pairing_in_progress_any() -> AdminError {
+    err(
+        StatusCode::CONFLICT,
+        "pairing_in_progress",
+        "The hub is pairing right now. Wait a moment, then check again.",
+    )
+}
+
+fn from_wire(status: &totem_protocol::IntegrationStatus) -> IntegrationStatus {
+    IntegrationStatus {
+        id: status.id.clone(),
+        name: status.name.clone(),
+        state: match status.state {
+            totem_protocol::IntegrationState::Running => IntegrationState::Running,
+            totem_protocol::IntegrationState::Failed => IntegrationState::Failed,
+            totem_protocol::IntegrationState::Retrying => IntegrationState::Retrying,
+            totem_protocol::IntegrationState::Stopped => IntegrationState::Stopped,
+            totem_protocol::IntegrationState::Starting | totem_protocol::IntegrationState::Unknown => {
+                IntegrationState::Starting
+            }
+        },
+        message: status.message.clone(),
+        since_ms: status.since_ms,
+        retry_at_ms: status.retry_at_ms,
+    }
+}
+
+fn new_pairing_id() -> String {
+    let simple = uuid::Uuid::now_v7().simple().to_string();
+    format!("p_{}", &simple[simple.len() - 12..])
+}
+
+/// Reads a guided-setup answer: the snapshot, or the field error it carries.
+fn step_snapshot(spec: &Spec, step: &StepResponse) -> AdminResult<totem_adapter_setup::SetupFlowSnapshot> {
+    match &step.snapshot {
+        Some(snapshot) => match (&snapshot.error, snapshot.status) {
+            (Some(problem), _) => Err(flow_error(spec, problem)),
+            (None, SetupFlowStatus::Failed | SetupFlowStatus::Cancelled) => {
+                Err(flow_error(spec, ""))
+            }
+            (None, _) => Ok(snapshot.clone()),
+        },
+        None => Err(flow_error(spec, step.error.as_deref().unwrap_or_default())),
+    }
+}
+
+#[async_trait]
+impl IntegrationAdmin for HubIntegrationAdmin {
+    async fn catalog(&self) -> AdminResult<CatalogResponse> {
+        let books = self.inner.books.lock().await;
+        let config = self.inner.runtime.config();
+        let watch = Inner::watch_only(&config);
+        let integrations = catalog::catalog_ids()
+            .filter_map(catalog::spec)
+            .map(|spec| {
+                let state = if managed::has_section(&books.base, spec.id) {
+                    CatalogState::AddedInConfigFile
+                } else if books.managed.contains_key(spec.id) {
+                    CatalogState::Added
+                } else {
+                    CatalogState::NotAdded
+                };
+                let blocked_reason = if !spec.addable() {
+                    Some(spec.config_file_reason().to_string())
+                } else if watch && spec.controls_devices {
+                    Some(catalog::WATCH_ONLY_MESSAGE.to_string())
+                } else {
+                    None
+                };
+                CatalogEntry {
+                    id: spec.id.to_string(),
+                    name: display_name(spec.id).to_string(),
+                    category: spec.category.to_string(),
+                    summary: spec.summary.to_string(),
+                    connection: spec.connection,
+                    add: spec.add_method(),
+                    state,
+                    allowed: blocked_reason.is_none(),
+                    blocked_reason,
+                    fields: spec.fields.iter().map(catalog::FieldSpec::form_field).collect(),
+                    steps: spec.steps.iter().map(catalog::StepSpec::catalog_step).collect(),
+                }
+            })
+            .collect();
+        Ok(CatalogResponse { integrations })
+    }
+
+    async fn found(&self) -> AdminResult<FoundResponse> {
+        let config = self.inner.runtime.config();
+        let cidrs = local_cidrs(&config);
+        let candidates = self
+            .inner
+            .registry
+            .lock()
+            .map(|registry| {
+                registry
+                    .list(&root(), &SetupFlowListRequest::default())
+                    .discovered_candidates
+            })
+            .unwrap_or_default();
+        let mut found: Vec<FoundItem> = candidates
+            .iter()
+            .filter_map(|candidate| found_item(candidate, &config, &cidrs))
+            .collect();
+        found.sort_by(|a, b| b.last_seen_ms.cmp(&a.last_seen_ms).then_with(|| a.found_id.cmp(&b.found_id)));
+        found.dedup_by(|a, b| a.found_id == b.found_id);
+        Ok(FoundResponse { found })
+    }
+
+    async fn settings(&self, id: &str) -> AdminResult<IntegrationSettings> {
+        let (spec, id) = spec_or_404(id)?;
+        let books = self.inner.books.lock().await;
+        let config = self.inner.runtime.config();
+        let source = if managed::has_section(&books.base, id) {
+            SettingsSource::ConfigFile
+        } else if books.managed.contains_key(id) {
+            SettingsSource::App
+        } else {
+            return Err(not_added(id));
+        };
+        let saved = catalog::values_from_config(id, &config).unwrap_or_default();
+        let enabled = match source {
+            SettingsSource::ConfigFile => managed::section_enabled(&config, id),
+            SettingsSource::App => saved.enabled,
+        };
+        let values = saved
+            .values
+            .into_iter()
+            .filter(|(key, _)| spec.field(key).is_some_and(|field| field.kind != totem_protocol::FieldKind::Secret))
+            .collect();
+        let secrets = spec
+            .fields
+            .iter()
+            .filter(|field| field.kind == totem_protocol::FieldKind::Secret)
+            .map(|field| {
+                (
+                    field.key.to_string(),
+                    SecretState {
+                        saved: saved.secrets.get(field.key).copied().unwrap_or(false),
+                    },
+                )
+            })
+            .collect();
+        Ok(IntegrationSettings {
+            id: id.to_string(),
+            source,
+            enabled,
+            values,
+            secrets,
+        })
+    }
+
+    async fn add(&self, id: &str, request: AddIntegrationRequest) -> AdminResult<IntegrationChangeResponse> {
+        self.inner.form_add(id, request).await
+    }
+
+    async fn change(&self, id: &str, request: ChangeIntegrationRequest) -> AdminResult<IntegrationChangeResponse> {
+        self.inner.change(id, request).await
+    }
+
+    async fn remove(&self, id: &str) -> AdminResult<RemovedIntegrationResponse> {
+        self.inner.remove(id).await
+    }
+
+    async fn start_pairing(&self, id: &str, request: AddIntegrationRequest) -> AdminResult<PairingResponse> {
+        self.inner.start_pairing(id, request).await
+    }
+
+    async fn pairing(&self, pairing_id: &str) -> AdminResult<PairingResponse> {
+        self.inner.pairing(pairing_id)
+    }
+
+    async fn continue_pairing(&self, pairing_id: &str, request: ContinuePairingRequest) -> AdminResult<PairingResponse> {
+        self.inner.continue_pairing(pairing_id, request)
+    }
+
+    async fn cancel_pairing(&self, pairing_id: &str) -> AdminResult<PairingResponse> {
+        self.inner.cancel_pairing(pairing_id)
+    }
+
+    async fn homekit_pairing(&self) -> AdminResult<HomekitPairingResponse> {
+        let config = self.inner.runtime.config();
+        let Some(section) = config.homekit.as_ref().filter(|section| section.enabled) else {
+            return Err(not_added("homekit"));
+        };
+        let configured = section.setup_code.trim().to_string();
+        let code = if crate::config::is_vault_handle(&configured) {
+            crate::runtime::resolve_config_secret(
+                self.inner.runtime.vault(),
+                "homekit.setup_code",
+                "/adapters/homekit",
+                &configured,
+            )
+            .map_err(internal)?
+        } else {
+            configured
+        };
+        let store = config.homekit_pairing_store();
+        let details = tokio::task::spawn_blocking(move || {
+            crate::homekit_setup::load_pairing_details(&store, &code)
+        })
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+        Ok(HomekitPairingResponse {
+            setup_code: details.setup_code,
+            setup_uri: details.setup_uri.ok_or_else(|| internal("no setup link"))?,
+            paired: details.paired,
+        })
+    }
+}
+
+/// Listens for `discovery.found@1` / `discovery.lost@1` and keeps the found table.
+pub struct FoundWatcher {
+    manifest: AdapterManifest,
+    sink: FoundSink,
+}
+
+impl FoundWatcher {
+    /// Builds the listener over `sink`.
+    pub fn new(sink: FoundSink) -> Result<Self, CoreError> {
+        let principal = PrincipalId::new(FOUND_WATCHER_PRINCIPAL)?;
+        let discovery = TotemPath::new(DISCOVERY_PRINCIPAL)?;
+        let discovery_glob = PathGlob::new(format!("{DISCOVERY_PRINCIPAL}/**"))?;
+        let mut bus_grants = Vec::new();
+        for schema in [discovery_found(), discovery_lost()] {
+            for target in [
+                GrantTarget::ExactPath(discovery.clone()),
+                GrantTarget::PathGlob(discovery_glob.clone()),
+            ] {
+                bus_grants.push(
+                    Grant::new(
+                        principal.clone(),
+                        BusAction::Receive,
+                        target,
+                        SchemaPattern::Exact(schema.clone()),
+                        GrantEffect::Allow,
+                        PrincipalId::root(),
+                    )
+                    .with_follow_new(true),
+                );
+            }
+        }
+        Ok(Self {
+            manifest: AdapterManifest {
+                name: "totem-integration-admin".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                principal,
+                principal_kind: PrincipalKind::Adapter,
+                subscriber_class: SubscriberClass::Standard,
+                owned_prefix: TotemPath::new(FOUND_WATCHER_PRINCIPAL)?,
+                is_policy_adapter: false,
+                schemas_emitted: Vec::new(),
+                schemas_accepted: Vec::new(),
+                bus_grants,
+                sandbox: vec![SandboxCapability::Egress(EgressRule::None)],
+            },
+            sink,
+        })
+    }
+}
+
+#[async_trait]
+impl Adapter for FoundWatcher {
+    fn manifest(&self) -> &AdapterManifest {
+        &self.manifest
+    }
+
+    async fn run(&self, ctx: AdapterContext, mut shutdown: watch::Receiver<bool>) -> Result<(), CoreError> {
+        let trusted = PrincipalId::new(DISCOVERY_PRINCIPAL)?;
+        let subscribe = |target: GrantTarget, schema| {
+            ctx.subscribe_observer(
+                RouteFilter::new(target, SchemaPattern::Exact(schema)).with_retained(true),
+                DeliveryClass::Latest { capacity: 256 },
+            )
+        };
+        let exact = GrantTarget::ExactPath(TotemPath::new(DISCOVERY_PRINCIPAL)?);
+        let glob = GrantTarget::PathGlob(PathGlob::new(format!("{DISCOVERY_PRINCIPAL}/**"))?);
+        let found_exact = subscribe(exact.clone(), discovery_found());
+        let found_glob = subscribe(glob.clone(), discovery_found());
+        let lost_exact = subscribe(exact, discovery_lost());
+        let lost_glob = subscribe(glob, discovery_lost());
+        loop {
+            let delivery = tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                maybe = found_exact.recv() => maybe,
+                maybe = found_glob.recv() => maybe,
+                maybe = lost_exact.recv() => maybe,
+                maybe = lost_glob.recv() => maybe,
+            };
+            let Some(delivery) = delivery else {
+                return Ok(());
+            };
+            let event = delivery.event;
+            if let Some(ack) = delivery.ack {
+                ack.ack();
+            }
+            if event.emitter != trusted {
+                tracing::debug!(emitter = %event.emitter, "ignoring discovery from an untrusted part");
+                continue;
+            }
+            if event.schema == discovery_found() {
+                match serde_json::from_value::<DiscoveryFoundPayload>(event.payload) {
+                    Ok(payload) => self.sink.found(&payload),
+                    Err(problem) => tracing::debug!(error = %problem, "ignoring an unreadable discovery"),
+                }
+            } else if let Ok(payload) = serde_json::from_value::<DiscoveryLostPayload>(event.payload) {
+                self.sink.lost(&payload);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    fn config() -> DaemonConfig {
+        DaemonConfig::from_toml_str_with_env(
+            "[daemon]\ndata_dir = \"/tmp/t\"\nstate_db = \"/tmp/t/state.db\"\n\
+             [mqtt]\nenabled = true\nhost = \"192.168.1.20\"\n",
+            |_| None,
+        )
+        .unwrap()
+    }
+
+    fn candidate(kind: SetupFlowKind, name: &str, addresses: &[&str]) -> DiscoveredFlowCandidate {
+        DiscoveredFlowCandidate {
+            fingerprint: format!("fp-{name}"),
+            flow_kind: kind,
+            adapter_id: "x".into(),
+            display_name: name.into(),
+            instance_name: name.into(),
+            host: None,
+            addresses: addresses.iter().map(|a| (*a).to_string()).collect(),
+            port: Some(1883),
+            suggested_endpoint: None,
+            unverified: true,
+            discovered_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn found_items_are_local_cleaned_and_joined_to_the_config() {
+        let config = config();
+        let cidrs = default_local_cidrs();
+        let item = found_item(
+            &candidate(SetupFlowKind::MqttBroker, "Broker\u{7}\nIn Hall", &["fe80::1", "192.168.1.20"]),
+            &config,
+            &cidrs,
+        )
+        .unwrap();
+        assert_eq!(item.integration, "mqtt");
+        assert_eq!(item.name, "BrokerIn Hall");
+        assert_eq!(item.address, "192.168.1.20");
+        assert!(item.already_added);
+        assert_eq!(item.values["host"], json!("192.168.1.20"));
+        assert_eq!(item.values["port"], json!(1883));
+        assert!(item.found_id.starts_with("f-") && item.found_id.len() == 10);
+
+        // An announcement pointing outside the home network is dropped, not prefilled.
+        for address in ["203.0.113.9", "169.254.169.254", "evil.example.com"] {
+            assert!(found_item(&candidate(SetupFlowKind::PhilipsHue, "Hue", &[address]), &config, &cidrs).is_none(), "{address}");
+        }
+        let hue = found_item(&candidate(SetupFlowKind::PhilipsHue, "", &["192.168.1.10"]), &config, &cidrs).unwrap();
+        assert_eq!(hue.name, "Philips Hue");
+        assert!(!hue.values.contains_key("port"), "Hue has no port field");
+        assert!(!hue.already_added);
+    }
+
+    #[test]
+    fn setup_errors_map_to_app_fields_without_internal_words() {
+        let mqtt = catalog::spec("mqtt").unwrap();
+        let host = flow_error(&mqtt, "host: '203.0.113.1' is not a local address, localhost or a .local name");
+        assert_eq!((host.code.as_str(), host.field.as_deref()), ("host_not_local", Some("host")));
+        let password = flow_error(&mqtt, "password: must not contain control characters");
+        assert_eq!(password.field.as_deref(), Some("password"));
+        assert_eq!(password.message, "Check the password and try again.");
+        let other = flow_error(&mqtt, "invalid_flow_state: something");
+        assert_eq!(other.field, None);
+        assert_eq!(flow_error(&mqtt, totem_adapter_setup::VAULT_UNAVAILABLE).code, "vault_off");
+        for error in [host, password, other] {
+            for word in ["flow", "vault_", "adapter", "secret://"] {
+                assert!(!error.message.contains(word), "{}", error.message);
+            }
+        }
+    }
+
+    #[test]
+    fn pairing_ids_and_found_ids_are_short_and_stable() {
+        assert_eq!(found_id("abc"), found_id("abc"));
+        assert_ne!(found_id("abc"), found_id("abd"));
+        let id = new_pairing_id();
+        assert!(id.starts_with("p_") && id.len() == 14);
+    }
+}

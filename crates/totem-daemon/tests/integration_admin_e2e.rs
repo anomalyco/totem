@@ -1,0 +1,491 @@
+//! End to end: adding, changing and removing integrations from the app, against a real hub.
+//!
+//! A hub starts with no integrations. Through the HTTP routes only it adds Sunrise and
+//! sunset (a form), pairs a simulated Philips Hue bridge (the link-button pairing, with
+//! one missed press first), sees each integration's status fact and a device, restarts and
+//! sees them come back, changes and turns one off, and removes them again.
+//!
+//! The simulated bridge is a [`HuePairer`] that answers like a bridge: "not pressed" the
+//! first time, then an application key. Fixture addresses are loopback or RFC 1918.
+
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use reqwest::StatusCode;
+use serde_json::{json, Value};
+use tokio::sync::watch;
+use totem_adapter_discovery::schemas::all_discovery_schemas;
+use totem_adapter_discovery::{CatalogMatch, DiscoveryFoundPayload, DiscoveryTransport};
+use totem_adapter_setup::{HueCredentials, HuePairer};
+use totem_adapter_state::PrincipalRole;
+use totem_core::{Event, Origin, Path, PrincipalId};
+use totem_daemon::config::DaemonConfig;
+use totem_daemon::runtime::{DaemonOptions, DaemonRuntime, RunningDaemon};
+
+const ROOT_TOKEN: &str = "totem_e2e_root_token_0123456789abcdef";
+const VAULT_PASSPHRASE: &str = "totem-e2e-vault-passphrase";
+const HUE_APPLICATION_KEY: &str = "e2e-app-added-hue-key-4242";
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("totem-admin-e2e-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&path).expect("temporary directory");
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn env(name: &str) -> Option<String> {
+    match name {
+        "TOTEM_ROOT_TOKEN" => Some(ROOT_TOKEN.to_string()),
+        "TOTEM_VAULT_KEY" => Some(VAULT_PASSPHRASE.to_string()),
+        _ => None,
+    }
+}
+
+/// A hub with its own parts only: no integration at all.
+fn config_toml(dir: &FsPath) -> String {
+    let dir = dir.display();
+    format!(
+        r#"
+[daemon]
+bus_id = "admin-e2e"
+bind_addr = "127.0.0.1:0"
+data_dir = "{dir}"
+state_db = "{dir}/state.db"
+root_token = "${{TOTEM_ROOT_TOKEN}}"
+log_level = "warn"
+
+[vault]
+enabled = true
+path = "{dir}/vault.bin"
+passphrase = "${{TOTEM_VAULT_KEY}}"
+
+[clock]
+enabled = true
+
+[[clock.schedules]]
+name = "e2e"
+interval_ms = 3600000
+emit_on_start = false
+
+[flows]
+enabled = true
+max_concurrent_requests = 8
+definitions = []
+"#
+    )
+}
+
+fn load(dir: &FsPath) -> DaemonConfig {
+    DaemonConfig::from_toml_str_with_env(&config_toml(dir), env).expect("fixture config")
+}
+
+/// A simulated Hue bridge: the first press is missed, the second one pairs.
+struct SimulatedBridge {
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl HuePairer for SimulatedBridge {
+    async fn pair(
+        &self,
+        config: totem_adapter_hue::HuePairingConfig,
+        _shutdown: watch::Receiver<bool>,
+    ) -> Result<HueCredentials, String> {
+        assert!(config.base_url.starts_with("https://127.0.0.1"), "{}", config.base_url);
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err("Hue bridge link button was not pressed before pairing timeout".into());
+        }
+        Ok(HueCredentials::new(HUE_APPLICATION_KEY, Some("e2e-client-key".into())))
+    }
+}
+
+async fn start(dir: &FsPath, bridge: &Arc<SimulatedBridge>) -> RunningDaemon {
+    DaemonRuntime::start_with_options(
+        load(dir),
+        DaemonOptions {
+            hue_pairer: Some(Arc::clone(bridge) as Arc<dyn HuePairer>),
+        },
+    )
+    .await
+    .expect("hub starts")
+}
+
+struct Api {
+    client: reqwest::Client,
+    base: String,
+    token: String,
+}
+
+impl Api {
+    fn new(daemon: &RunningDaemon, token: &str) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            base: format!("http://{}", daemon.http_addr()),
+            token: token.to_string(),
+        }
+    }
+
+    async fn call(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let mut request = self
+            .client
+            .request(method, format!("{}{path}", self.base))
+            .bearer_auth(&self.token);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.expect("request");
+        let status = response.status();
+        let text = response.text().await.expect("body");
+        let body = if text.is_empty() { Value::Null } else { serde_json::from_str(&text).expect("json body") };
+        (status, body)
+    }
+
+    async fn get(&self, path: &str) -> (StatusCode, Value) {
+        self.call(reqwest::Method::GET, path, None).await
+    }
+
+    async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
+        self.call(reqwest::Method::POST, path, Some(body)).await
+    }
+
+    async fn status_of(&self, id: &str) -> Option<Value> {
+        let (status, body) = self.get("/v1/integrations").await;
+        assert_eq!(status, StatusCode::OK);
+        body["integrations"]
+            .as_array()
+            .expect("integrations")
+            .iter()
+            .find(|entry| entry["id"] == id)
+            .cloned()
+    }
+
+    async fn devices(&self) -> Vec<Value> {
+        let (status, body) = self.get("/v1/devices").await;
+        assert_eq!(status, StatusCode::OK);
+        body["devices"].as_array().cloned().unwrap_or_default()
+    }
+
+    /// Polls a pairing the way the app does, until it leaves `pairing`.
+    async fn settle(&self, pairing_id: &str) -> Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let (status, body) = self.get(&format!("/v1/integrations/pairing/{pairing_id}")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            if body["status"] != "pairing" {
+                return body;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "pairing never finished: {body}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+fn catalog_entry<'a>(catalog: &'a Value, id: &str) -> &'a Value {
+    catalog["integrations"]
+        .as_array()
+        .expect("catalog")
+        .iter()
+        .find(|entry| entry["id"] == id)
+        .unwrap_or_else(|| panic!("{id} is in the catalog"))
+}
+
+fn contains(haystack: &[u8], needle: &str) -> bool {
+    haystack.windows(needle.len()).any(|window| window == needle.as_bytes())
+}
+
+#[tokio::test]
+async fn add_pair_restart_change_and_remove_integrations_through_the_api() {
+    let dir = TempDir::new();
+    let bridge = Arc::new(SimulatedBridge { calls: AtomicUsize::new(0) });
+    let daemon = start(&dir.0, &bridge).await;
+    let api = Api::new(&daemon, ROOT_TOKEN);
+
+    // No integrations at all to begin with.
+    let (_, listed) = api.get("/v1/integrations").await;
+    assert_eq!(listed["integrations"], json!([]));
+    let (status, catalog) = api.get("/v1/integrations/catalog").await;
+    assert_eq!(status, StatusCode::OK);
+    let sun = catalog_entry(&catalog, "sun");
+    assert_eq!((sun["add"].as_str(), sun["state"].as_str(), sun["allowed"].as_bool()), (Some("form"), Some("not_added"), Some(true)));
+    let hue = catalog_entry(&catalog, "hue");
+    assert_eq!(hue["add"], "pairing");
+    assert_eq!(hue["steps"][0]["id"], "press_link_button");
+    let nest = catalog_entry(&catalog, "nest");
+    assert_eq!((nest["connection"].as_str(), nest["allowed"].as_bool()), (Some("cloud"), Some(false)));
+    assert!(nest["blocked_reason"].as_str().unwrap().starts_with("Google Nest needs a sign-in"));
+    assert!(catalog["integrations"].as_array().unwrap().iter().all(|entry| entry["id"] != "discovery"));
+
+    // A member token may not manage integrations.
+    let member = daemon
+        .state_store()
+        .mint_principal(PrincipalId::new("/principals/alice").unwrap(), PrincipalRole::Admin, "Alice")
+        .expect("member token");
+    let as_member = Api::new(&daemon, &member.bearer_token);
+    let (status, body) = as_member.get("/v1/integrations/catalog").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["code"], "root_only");
+    let (status, _) = as_member.post("/v1/integrations/sun", json!({"values":{"latitude":52.37,"longitude":4.9}})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Refusals: one field at a time, in plain words.
+    let (status, body) = api.post("/v1/integrations/mqtt", json!({"values":{"host":"8.8.8.8"}})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["error"]["code"], "host_not_local");
+    assert_eq!(body["error"]["field"], "host");
+    assert_eq!(body["error"]["message"], "Enter an address on your home network, like 192.168.1.20.");
+    let (status, body) = api.post("/v1/integrations/zwave", json!({"values":{"host":"192.168.1.30","server_url":"ws://203.0.113.5:1"}})).await;
+    assert_eq!((status, body["error"]["field"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("server_url")));
+    let (status, body) = api.post("/v1/integrations/nest", json!({"values":{}})).await;
+    assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("needs_cloud_sign_in")));
+    let (status, body) = api.post("/v1/integrations/insteon", json!({"values":{}})).await;
+    assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("managed_by_config_file")));
+    let (status, body) = api.post("/v1/integrations/toaster", json!({"values":{}})).await;
+    assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::NOT_FOUND, Some("unknown_integration")));
+    assert!(!dir.0.join("integrations/mqtt.toml").exists());
+
+    // Form add: Sunrise and sunset starts right away under supervision.
+    let (status, added) = api.post("/v1/integrations/sun", json!({"values":{"latitude":52.37,"longitude":4.9},"found_id":null})).await;
+    assert_eq!(status, StatusCode::CREATED, "{added}");
+    assert_eq!(added["source"], "app");
+    assert_eq!(added["integration"]["id"], "sun");
+    assert_eq!(added["integration"]["state"], "running");
+    let fact = api.status_of("sun").await.expect("status fact for sun");
+    assert_eq!(fact["state"], "running");
+    assert_eq!(fact["name"], "Sunrise and sunset");
+    let saved = std::fs::read_to_string(dir.0.join("integrations/sun.toml")).expect("saved file");
+    assert!(saved.contains("[sun]") && saved.contains("latitude = 52.37"));
+    let (status, body) = api.post("/v1/integrations/sun", json!({"values":{"latitude":1,"longitude":2}})).await;
+    assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("already_added")));
+    let (_, settings) = api.get("/v1/integrations/sun/settings").await;
+    assert_eq!(settings, json!({"id":"sun","source":"app","enabled":true,"values":{"latitude":52.37,"longitude":4.9},"secrets":{}}));
+
+    // Found on the network: the hub's discovery announces a bridge; the app sees it.
+    for schema in all_discovery_schemas() {
+        let _ = daemon.bus().schemas().register(schema);
+    }
+    let candidates = Path::new("/adapters/discovery/candidates/e2e").unwrap();
+    let thing = daemon
+        .bus()
+        .paths()
+        .register(candidates.clone(), all_discovery_schemas().into_iter().map(|s| s.name).collect(), Vec::new())
+        .expect("discovery fixture path");
+    let discovery = PrincipalId::new("/adapters/discovery").unwrap();
+    daemon.bus().grants().register_principal(discovery.clone(), totem_core::PrincipalKind::Adapter, totem_core::SubscriberClass::Standard);
+    daemon
+        .bus()
+        .grants()
+        .add_grant(totem_core::Grant::new(
+            discovery.clone(),
+            totem_core::BusAction::Emit,
+            totem_core::GrantTarget::PathGlob(totem_core::PathGlob::new("/adapters/discovery/**").unwrap()),
+            totem_core::SchemaPattern::Any,
+            totem_core::GrantEffect::Allow,
+            PrincipalId::root(),
+        ))
+        .expect("discovery may emit");
+    let now = Utc::now();
+    let announce = |fingerprint: &str, name: &str, address: &str| DiscoveryFoundPayload {
+        fingerprint: fingerprint.into(),
+        transport: DiscoveryTransport::Mdns,
+        scope: "loopback".into(),
+        service_type: "_hue._tcp".into(),
+        instance_name: name.into(),
+        host: None,
+        addresses: vec![address.into()],
+        port: Some(443),
+        location: None,
+        properties: Default::default(),
+        ttl_secs: 300,
+        first_seen: now,
+        last_seen: now,
+        expires_at: now + chrono::Duration::seconds(300),
+        matched_adapters: vec![CatalogMatch {
+            adapter_id: "totem-adapter-hue".into(),
+            rule_name: "philips-hue".into(),
+            display_name: name.into(),
+            third_party: false,
+        }],
+    };
+    for payload in [
+        announce("fp-e2e-hue", "Hall Bridge\u{1b}[31m", "127.0.0.1"),
+        // A hostile announcement pointing off the home network is never offered.
+        announce("fp-e2e-far", "Far Bridge", "203.0.113.7"),
+    ] {
+        daemon
+            .bus()
+            .emit(Event::fact(thing, candidates.clone(), all_discovery_schemas()[0].name.clone(), serde_json::to_value(payload).unwrap(), discovery.clone(), Origin::Adapter))
+            .expect("announce");
+    }
+    let found = {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (_, body) = api.get("/v1/integrations/found").await;
+            if !body["found"].as_array().unwrap().is_empty() {
+                break body;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "nothing found");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    let found = found["found"].as_array().unwrap().clone();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["integration"], "hue");
+    assert_eq!(found[0]["address"], "127.0.0.1");
+    assert_eq!(found[0]["name"], "Hall Bridge[31m");
+    assert_eq!(found[0]["already_added"], false);
+    let found_id = found[0]["found_id"].as_str().unwrap().to_string();
+
+    // Pairing: the hub waits for the button; a missed press goes back to waiting.
+    let (status, pairing) = api.post("/v1/integrations/hue/pairing", json!({"values":{},"found_id":found_id})).await;
+    assert_eq!(status, StatusCode::CREATED, "{pairing}");
+    assert_eq!((pairing["status"].as_str(), pairing["integration"].as_str()), (Some("waiting"), Some("hue")));
+    assert_eq!(pairing["step"]["id"], "press_link_button");
+    assert_eq!(pairing["error"], Value::Null);
+    let pairing_id = pairing["pairing_id"].as_str().unwrap().to_string();
+    let (status, body) = api.post("/v1/integrations/hue/pairing", json!({"values":{"host":"127.0.0.1"}})).await;
+    assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("pairing_in_progress")));
+
+    let (status, body) = api.post(&format!("/v1/integrations/pairing/{pairing_id}"), json!({"values":{}})).await;
+    assert_eq!((status, body["status"].as_str()), (StatusCode::ACCEPTED, Some("pairing")));
+    let missed = api.settle(&pairing_id).await;
+    assert_eq!(missed["status"], "waiting");
+    assert_eq!(missed["error"]["code"], "button_not_pressed");
+    assert_eq!(missed["error"]["message"], "The bridge did not see the button press. Press it, then select Continue within 30 seconds.");
+    let (status, _) = api.post(&format!("/v1/integrations/pairing/{pairing_id}"), json!({"values":{}})).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let done = api.settle(&pairing_id).await;
+    assert_eq!(done["status"], "done", "{done}");
+    assert_eq!(done["integration"]["id"], "hue");
+    assert!(done["integration"]["state"].is_string());
+    assert_eq!(bridge.calls.load(Ordering::SeqCst), 2);
+
+    // The key lives only in the vault; the saved file holds its handle.
+    let hue_file = std::fs::read_to_string(dir.0.join("integrations/hue.toml")).expect("hue file");
+    assert!(hue_file.contains("base_url = \"https://127.0.0.1\""));
+    assert!(hue_file.contains("application_key = \"secret://adapters/hue/hue.hue.application_key\""));
+    assert!(hue_file.contains("allowed_cidrs = [\"127.0.0.1/32\"]"));
+    assert!(!hue_file.contains(HUE_APPLICATION_KEY));
+    let vault = daemon.vault_store().expect("vault");
+    let hue_scope = PrincipalId::new("/adapters/hue").unwrap();
+    assert!(vault.get(&hue_scope, "hue.hue.application_key").unwrap().is_some());
+    let (_, settings) = api.get("/v1/integrations/hue/settings").await;
+    assert_eq!(settings["values"], json!({"host":"127.0.0.1"}));
+    assert!(!settings.to_string().contains(HUE_APPLICATION_KEY));
+    assert!(api.status_of("hue").await.is_some(), "Hue publishes a status fact");
+    let (_, found) = api.get("/v1/integrations/found").await;
+    assert_eq!(found["found"][0]["already_added"], true);
+
+    // A device from an app-added integration (Sun is served as a sensor).
+    let devices = api.devices().await;
+    assert!(devices.iter().any(|device| device["integration"] == "sun" || device["path"].as_str().is_some_and(|path| path.starts_with("/astronomy"))), "{devices:?}");
+
+    daemon.shutdown().await.expect("clean shutdown");
+
+    // Restart: both come back from their saved files.
+    let daemon = start(&dir.0, &bridge).await;
+    let api = Api::new(&daemon, ROOT_TOKEN);
+    assert_eq!(api.status_of("sun").await.expect("sun after restart")["state"], "running");
+    assert!(api.status_of("hue").await.is_some(), "hue after restart");
+    let (_, catalog) = api.get("/v1/integrations/catalog").await;
+    assert_eq!(catalog_entry(&catalog, "sun")["state"], "added");
+    assert_eq!(catalog_entry(&catalog, "hue")["state"], "added");
+
+    // Change, then turn off and on again.
+    let (status, changed) = api.call(reqwest::Method::PATCH, "/v1/integrations/sun", Some(json!({"values":{"latitude":48.85}}))).await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(changed["integration"]["state"], "running");
+    assert!(std::fs::read_to_string(dir.0.join("integrations/sun.toml")).unwrap().contains("latitude = 48.85"));
+    let (status, off) = api.call(reqwest::Method::PATCH, "/v1/integrations/sun", Some(json!({"enabled":false}))).await;
+    assert_eq!((status, off["integration"]["state"].as_str()), (StatusCode::OK, Some("stopped")));
+    assert_eq!(api.status_of("sun").await.unwrap()["state"], "stopped");
+    assert!(std::fs::read_to_string(dir.0.join("integrations/sun.toml")).unwrap().contains("enabled = false"));
+    let (status, on) = api.call(reqwest::Method::PATCH, "/v1/integrations/sun", Some(json!({"enabled":true}))).await;
+    assert_eq!((status, on["integration"]["state"].as_str()), (StatusCode::OK, Some("running")));
+
+    // Remove: stopped, file and secrets deleted, status gone.
+    let (status, removed) = api.call(reqwest::Method::DELETE, "/v1/integrations/sun", None).await;
+    assert_eq!((status, removed), (StatusCode::OK, json!({"id":"sun","removed":true})));
+    assert!(api.status_of("sun").await.is_none(), "sun's status is gone");
+    assert!(!dir.0.join("integrations/sun.toml").exists());
+    let left = api.devices().await;
+    assert!(
+        !left.iter().any(|device| device["integration"] == "sun" || device["path"].as_str().is_some_and(|path| path.starts_with("/astronomy"))),
+        "{left:?}"
+    );
+    let (status, _) = api.call(reqwest::Method::DELETE, "/v1/integrations/hue", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(api.status_of("hue").await.is_none());
+    let vault = daemon.vault_store().expect("vault");
+    assert!(vault.get(&hue_scope, "hue.hue.application_key").unwrap().is_none());
+    assert!(vault.get(&hue_scope, "hue.hue.client_key").unwrap().is_none());
+    let (status, body) = api.call(reqwest::Method::DELETE, "/v1/integrations/hue", None).await;
+    assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::NOT_FOUND, Some("unknown_integration")));
+
+    // Nothing secret reached the state database.
+    daemon.sync_state().expect("sync");
+    let db = std::fs::read(dir.0.join("state.db")).unwrap_or_default();
+    assert!(!contains(&db, HUE_APPLICATION_KEY));
+    daemon.shutdown().await.expect("clean shutdown");
+
+    // And after another restart nothing comes back.
+    let daemon = start(&dir.0, &bridge).await;
+    let api = Api::new(&daemon, ROOT_TOKEN);
+    let (_, listed) = api.get("/v1/integrations").await;
+    assert_eq!(listed["integrations"], json!([]));
+    daemon.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn a_hub_set_in_totem_toml_keeps_control_of_its_sections() {
+    let dir = TempDir::new();
+    // An app-saved file for an integration totem.toml also sets is ignored.
+    std::fs::create_dir_all(dir.0.join("integrations")).unwrap();
+    std::fs::write(
+        dir.0.join("integrations/sun.toml"),
+        "[sun]\nenabled = true\nlatitude = 1.0\nlongitude = 1.0\n",
+    )
+    .unwrap();
+    std::fs::write(dir.0.join("integrations/weather.toml"), "[weather]\nenabled = true\nlatitude = 1.0\nlongitude = 1.0\ncolour = \"red\"\n").unwrap();
+    let raw = format!(
+        "{}\n[sun]\nenabled = true\nlatitude = 51.5\nlongitude = -0.1\n",
+        config_toml(&dir.0)
+    );
+    let config = DaemonConfig::from_toml_str_with_env(&raw, env).unwrap();
+    let daemon = DaemonRuntime::start(config).await.expect("hub starts despite a bad saved file");
+    let api = Api::new(&daemon, ROOT_TOKEN);
+
+    let (_, settings) = api.get("/v1/integrations/sun/settings").await;
+    assert_eq!(settings["source"], "config_file");
+    assert_eq!(settings["values"]["latitude"], json!(51.5));
+    let (status, body) = api.call(reqwest::Method::PATCH, "/v1/integrations/sun", Some(json!({"enabled":false}))).await;
+    assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("managed_by_config_file")));
+    assert_eq!(body["error"]["message"], "Set up in the hub's totem.toml file. Change it there, then restart the hub.");
+    let (status, _) = api.call(reqwest::Method::DELETE, "/v1/integrations/sun", None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, catalog) = api.get("/v1/integrations/catalog").await;
+    assert_eq!(catalog_entry(&catalog, "sun")["state"], "added_in_config_file");
+
+    // The unusable saved file marks only Weather failed; the rest of the hub runs.
+    let weather = api.status_of("weather").await.expect("weather reports its problem");
+    assert_eq!(weather["state"], "failed");
+    assert!(weather["message"].as_str().unwrap().starts_with("The settings saved from the app could not be used"));
+    assert_eq!(api.status_of("sun").await.unwrap()["state"], "running");
+    // Removing it from the app clears it.
+    let (status, _) = api.call(reqwest::Method::DELETE, "/v1/integrations/weather", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(api.status_of("weather").await.is_none());
+    daemon.shutdown().await.expect("clean shutdown");
+}

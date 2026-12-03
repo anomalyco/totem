@@ -565,7 +565,9 @@ fn run_init(args: InitArgs) -> CliResult {
 
 fn run_check(flag: Option<&Path>) -> CliResult {
     let path = existing_config(flag)?;
-    let config = load_config(&path)?;
+    let base = load_config(&path)?;
+    let report = totem_daemon::managed::merge_managed(&base);
+    let config = report.config;
     let integrations = configured_integrations(&config);
     println!("Configuration OK: {}", path.display());
     println!(
@@ -588,8 +590,36 @@ fn run_check(flag: Option<&Path>) -> CliResult {
     } else {
         println!("Integrations that will start ({}):", integrations.len());
         for id in integrations {
-            println!("  {}", display_name(id));
+            if report.managed.contains_key(id) {
+                println!("  {} (added from the app)", display_name(id));
+            } else {
+                println!("  {}", display_name(id));
+            }
         }
+    }
+    let turned_off: Vec<&str> = report
+        .managed
+        .iter()
+        .filter(|(_, entry)| !entry.enabled && entry.problem.is_none())
+        .map(|(id, _)| display_name(id))
+        .collect();
+    if !turned_off.is_empty() {
+        println!("Added from the app but turned off: {}", turned_off.join(", "));
+    }
+    for (id, entry) in &report.managed {
+        if let Some(problem) = &entry.problem {
+            println!("  Problem   {}: {problem}", display_name(id));
+            println!(
+                "            Fix: change or remove it in the app, or delete {}",
+                totem_daemon::managed::managed_file(&config.daemon.data_dir, id).display()
+            );
+        }
+    }
+    for id in &report.shadowed {
+        println!(
+            "  Note      {} is set in totem.toml, so the settings saved from the app are not used.",
+            display_name(id)
+        );
     }
     Ok(())
 }
@@ -613,7 +643,8 @@ fn run_token(flag: Option<&Path>, args: TokenArgs) -> CliResult {
 
 fn run_homekit(flag: Option<&Path>) -> CliResult {
     let path = existing_config(flag)?;
-    let config = load_config(&path)?;
+    // Apple Home may have been turned on from the app rather than in totem.toml.
+    let config = totem_daemon::managed::merge_managed(&load_config(&path)?).config;
     let section = config.homekit.as_ref();
     let enabled = section.is_some_and(|hk| hk.enabled);
     let configured = section
@@ -712,6 +743,14 @@ async fn run_backup_create(flag: Option<&Path>, args: BackupCreateArgs) -> CliRe
     ] {
         if file.exists() && !extra_key_files.iter().any(|(existing, _)| existing == name) {
             extra_key_files.push((name.to_string(), file));
+        }
+    }
+    // Integrations added from the app live next to the data, not in totem.toml.
+    for (id, _) in totem_daemon::managed::read_files(&config.daemon.data_dir) {
+        let name = format!("integration-{id}.toml");
+        if !extra_key_files.iter().any(|(existing, _)| *existing == name) {
+            let file = totem_daemon::managed::managed_file(&config.daemon.data_dir, &id);
+            extra_key_files.push((name, file));
         }
     }
 

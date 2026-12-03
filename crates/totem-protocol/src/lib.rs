@@ -10,6 +10,9 @@ use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{IntoParams, Modify, OpenApi, ToSchema};
 use uuid::Uuid;
 
+pub mod integration_admin;
+pub use integration_admin::*;
+
 // Re-export core primitives directly so consumers use one canonical vocabulary.
 pub use totem_core::{
     AdapterHealth, AdapterManifest, AdapterStatus, BusAction, BusId, Causality, CorrelationId,
@@ -378,6 +381,9 @@ pub struct ApiErrorDetail {
     pub code: String,
     /// Plain sentence saying what happened and what to do next.
     pub message: String,
+    /// The form field the problem is about, when there is one (integration routes only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
 }
 
 /// Wire form of every HTTP error: `{"error": {"code", "message"}}`.
@@ -392,6 +398,7 @@ impl From<ApiErrorResponse> for ApiErrorEnvelope {
             error: ApiErrorDetail {
                 code: value.code,
                 message: value.message,
+                field: None,
             },
         }
     }
@@ -649,6 +656,17 @@ impl Modify for BearerSecurityAddon {
         openapi_paths::list_schemas,
         openapi_paths::list_grants,
         openapi_paths::submit_approval,
+        integration_admin::paths::catalog,
+        integration_admin::paths::found,
+        integration_admin::paths::settings,
+        integration_admin::paths::add,
+        integration_admin::paths::change,
+        integration_admin::paths::remove,
+        integration_admin::paths::start_pairing,
+        integration_admin::paths::get_pairing,
+        integration_admin::paths::continue_pairing,
+        integration_admin::paths::cancel_pairing,
+        integration_admin::paths::homekit_pairing,
     ),
     components(schemas(
         // Protocol envelopes
@@ -679,6 +697,32 @@ impl Modify for BearerSecurityAddon {
         ApprovalDecisionResponse,
         ApiErrorEnvelope,
         ApiErrorDetail,
+        // Adding, changing and removing integrations from the app
+        IntegrationConnection,
+        AddMethod,
+        CatalogState,
+        FieldKind,
+        SelectOption,
+        FormField,
+        CatalogStep,
+        CatalogEntry,
+        CatalogResponse,
+        FoundItem,
+        FoundResponse,
+        AddIntegrationRequest,
+        SettingsSource,
+        IntegrationChangeResponse,
+        ChangeIntegrationRequest,
+        SecretState,
+        IntegrationSettings,
+        PairingState,
+        PairingStep,
+        PairingProblem,
+        PairingIntegration,
+        PairingResponse,
+        ContinuePairingRequest,
+        HomekitPairingResponse,
+        RemovedIntegrationResponse,
         // Core primitives (derived directly from totem-core, zero duplication)
         ThingId,
         totem_core::Path,

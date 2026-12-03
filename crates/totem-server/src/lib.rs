@@ -3,6 +3,7 @@
 
 pub mod approvals;
 pub mod devices;
+pub mod integration_admin;
 pub mod integrations;
 pub mod ui;
 
@@ -51,6 +52,7 @@ use totem_protocol::{
 use uuid::Uuid;
 
 use crate::approvals::{ApprovalIndex, InFlightRequests};
+pub use crate::integration_admin::{AdminError, AdminResult, IntegrationAdmin};
 pub use crate::ui::UiAssets;
 
 /// Largest request body accepted (JSON commands and events are small).
@@ -226,6 +228,7 @@ struct AppState {
     root_auth: Option<Arc<RootBearerAuth>>,
     ui: Arc<UiAssets>,
     approvals: Arc<ApprovalTracker>,
+    integration_admin: Option<Arc<dyn IntegrationAdmin>>,
 }
 
 /// Remembers announced `grant.ask@1` facts so `GET /v1/approvals` can list them later.
@@ -353,18 +356,29 @@ pub fn hub_view_grants() -> Vec<Grant> {
 
 /// Builds the Axum HTTP + SSE router strictly over a public `AdapterContext`, with no web app.
 pub fn build_router(ctx: AdapterContext) -> Router {
-    build_router_inner(ctx, None, UiAssets::None)
+    build_router_inner(ctx, None, UiAssets::None, None)
 }
 
 /// Builds the router and serves the web app from `ui` on every non-`/v1` GET.
 pub fn build_router_with_ui(ctx: AdapterContext, ui: UiAssets) -> Router {
-    build_router_inner(ctx, None, ui)
+    build_router_inner(ctx, None, ui, None)
+}
+
+/// Builds the router with the web app and the routes that add, change and remove
+/// integrations, backed by `admin`.
+pub fn build_router_with_integration_admin(
+    ctx: AdapterContext,
+    ui: UiAssets,
+    admin: Arc<dyn IntegrationAdmin>,
+) -> Router {
+    build_router_inner(ctx, None, ui, Some(admin))
 }
 
 fn build_router_inner(
     ctx: AdapterContext,
     root_auth: Option<RootBearerAuth>,
     ui: UiAssets,
+    integration_admin: Option<Arc<dyn IntegrationAdmin>>,
 ) -> Router {
     let approvals = Arc::new(ApprovalTracker::start(&ctx));
     let state = AppState {
@@ -372,6 +386,7 @@ fn build_router_inner(
         root_auth: root_auth.map(Arc::new),
         ui: Arc::new(ui),
         approvals,
+        integration_admin,
     };
     Router::new()
         .route("/v1/hub", get(handle_hub))
@@ -387,6 +402,7 @@ fn build_router_inner(
         .route("/v1/rooms", get(handle_list_rooms))
         .route("/v1/approvals", get(handle_list_approvals))
         .route("/v1/approvals/{id}", post(handle_submit_approval))
+        .merge(integration_admin::routes())
         .fallback(handle_fallback)
         .method_not_allowed_fallback(handle_method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
@@ -402,6 +418,7 @@ pub struct ServerAdapter {
     bound_addr_rx: watch::Receiver<Option<SocketAddr>>,
     root_auth: Option<RootBearerAuth>,
     ui: UiAssets,
+    integration_admin: Option<Arc<dyn IntegrationAdmin>>,
 }
 
 impl ServerAdapter {
@@ -416,6 +433,7 @@ impl ServerAdapter {
             bound_addr_rx,
             root_auth: None,
             ui: UiAssets::None,
+            integration_admin: None,
         }
     }
 
@@ -431,6 +449,7 @@ impl ServerAdapter {
             bound_addr_rx,
             root_auth: None,
             ui: UiAssets::None,
+            integration_admin: None,
         })
     }
 
@@ -445,6 +464,12 @@ impl ServerAdapter {
     /// no access token; `/v1` stays authenticated.
     pub fn with_ui(mut self, ui: UiAssets) -> Self {
         self.ui = ui;
+        self
+    }
+
+    /// Lets the app add, change and remove integrations through `admin`.
+    pub fn with_integration_admin(mut self, admin: Arc<dyn IntegrationAdmin>) -> Self {
+        self.integration_admin = Some(admin);
         self
     }
 
@@ -495,7 +520,12 @@ impl Adapter for ServerAdapter {
             let _ = self.bound_addr_tx.send(Some(addr));
         }
 
-        let app = build_router_inner(ctx, self.root_auth.clone(), self.ui.clone());
+        let app = build_router_inner(
+            ctx,
+            self.root_auth.clone(),
+            self.ui.clone(),
+            self.integration_admin.clone(),
+        );
         axum::serve(listener, app)
             .with_graceful_shutdown(async move {
                 loop {

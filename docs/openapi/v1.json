@@ -144,12 +144,44 @@
           }
         ]
       },
+      "AddIntegrationRequest": {
+        "description": "Body of `POST /v1/integrations/{id}` and `POST /v1/integrations/{id}/pairing`.",
+        "properties": {
+          "found_id": {
+            "description": "The `found_id` this add started from, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "values": {
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "AddMethod": {
+        "description": "How an integration is added.",
+        "enum": [
+          "form",
+          "pairing",
+          "config_file"
+        ],
+        "type": "string"
+      },
       "ApiErrorDetail": {
         "description": "The `error` member of [`ApiErrorEnvelope`].",
         "properties": {
           "code": {
             "description": "Stable `snake_case` identifier, for example `invalid_token`.",
             "type": "string"
+          },
+          "field": {
+            "description": "The form field the problem is about, when there is one (integration routes only).",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "message": {
             "description": "Plain sentence saying what happened and what to do next.",
@@ -259,6 +291,117 @@
         "description": "Identifier of an EventBus instance, recorded in `visited_buses` for federation loop prevention.",
         "type": "string"
       },
+      "CatalogEntry": {
+        "description": "One integration the app can show in its catalog.",
+        "properties": {
+          "add": {
+            "$ref": "#/components/schemas/AddMethod"
+          },
+          "allowed": {
+            "description": "`false` when this hub may not add it; `blocked_reason` then says why.",
+            "type": "boolean"
+          },
+          "blocked_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "category": {
+            "description": "`lights`, `climate`, `security`, `media`, `hubs`, `sensors`, `energy` or `other`.",
+            "type": "string"
+          },
+          "connection": {
+            "$ref": "#/components/schemas/IntegrationConnection"
+          },
+          "fields": {
+            "items": {
+              "$ref": "#/components/schemas/FormField"
+            },
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/CatalogState"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/CatalogStep"
+            },
+            "type": "array"
+          },
+          "summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "category",
+          "summary",
+          "connection",
+          "add",
+          "state",
+          "allowed",
+          "fields",
+          "steps"
+        ],
+        "type": "object"
+      },
+      "CatalogResponse": {
+        "description": "Response returned by `GET /v1/integrations/catalog`.",
+        "properties": {
+          "integrations": {
+            "items": {
+              "$ref": "#/components/schemas/CatalogEntry"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "integrations"
+        ],
+        "type": "object"
+      },
+      "CatalogState": {
+        "description": "Whether an integration is already part of the hub.",
+        "enum": [
+          "not_added",
+          "added",
+          "added_in_config_file"
+        ],
+        "type": "string"
+      },
+      "CatalogStep": {
+        "description": "One step a person takes while pairing.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "physical": {
+            "description": "`true` when the person must do something to the device itself.",
+            "type": "boolean"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "message",
+          "physical"
+        ],
+        "type": "object"
+      },
       "Causality": {
         "description": "Causality envelope preventing multi-hop and federation loops (Invariant 2).",
         "properties": {
@@ -297,6 +440,34 @@
           "hop_count",
           "visited_buses"
         ],
+        "type": "object"
+      },
+      "ChangeIntegrationRequest": {
+        "description": "Body of `PATCH /v1/integrations/{id}`: new values, or turning it off or on.",
+        "properties": {
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "values": {
+            "description": "Changed values. A secret field that is left out keeps the saved secret.",
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ContinuePairingRequest": {
+        "description": "Body of `POST /v1/integrations/pairing/{pairing_id}` (Continue).",
+        "properties": {
+          "values": {
+            "type": "object"
+          }
+        },
         "type": "object"
       },
       "CorrelationId": {
@@ -761,6 +932,114 @@
         },
         "type": "object"
       },
+      "FieldKind": {
+        "description": "Input kind of one form field.",
+        "enum": [
+          "text",
+          "secret",
+          "host",
+          "number",
+          "toggle",
+          "select"
+        ],
+        "type": "string"
+      },
+      "FormField": {
+        "description": "One form field.",
+        "properties": {
+          "default": {
+            "description": "Prefilled value (a number, a toggle or a select value), or `null`."
+          },
+          "help": {
+            "description": "One plain sentence shown under the field.",
+            "type": "string"
+          },
+          "key": {
+            "description": "App-facing key, used in `values`.",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/FieldKind"
+          },
+          "label": {
+            "type": "string"
+          },
+          "options": {
+            "description": "Present only for `select` fields.",
+            "items": {
+              "$ref": "#/components/schemas/SelectOption"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "required": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "key",
+          "label",
+          "kind",
+          "required",
+          "help"
+        ],
+        "type": "object"
+      },
+      "FoundItem": {
+        "description": "Something supported that the hub saw on the home network.\n\nEverything here came from the network unauthenticated: names are cleaned up and\n`values` are only a prefill that is checked again when the integration is added.",
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "already_added": {
+            "type": "boolean"
+          },
+          "found_id": {
+            "description": "Pass back as `found_id` when adding.",
+            "type": "string"
+          },
+          "integration": {
+            "type": "string"
+          },
+          "last_seen_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "values": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "found_id",
+          "integration",
+          "name",
+          "address",
+          "values",
+          "already_added",
+          "last_seen_ms"
+        ],
+        "type": "object"
+      },
+      "FoundResponse": {
+        "description": "Response returned by `GET /v1/integrations/found`.",
+        "properties": {
+          "found": {
+            "items": {
+              "$ref": "#/components/schemas/FoundItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "found"
+        ],
+        "type": "object"
+      },
       "Grant": {
         "description": "Core Grant primitive authorizing or restricting a principal's bus actions.",
         "properties": {
@@ -1080,6 +1359,29 @@
         ],
         "type": "object"
       },
+      "HomekitPairingResponse": {
+        "description": "Response returned by `GET /v1/integrations/homekit/pairing`.\n\nThe only route that returns a code: the person types it or scans `setup_uri` as a QR code\nin the Home app.",
+        "properties": {
+          "paired": {
+            "description": "Whether a Home app already added the hub.",
+            "type": "boolean"
+          },
+          "setup_code": {
+            "description": "`XXX-XX-XXX`.",
+            "type": "string"
+          },
+          "setup_uri": {
+            "description": "`X-HM://` link to draw as a QR code.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "setup_code",
+          "setup_uri",
+          "paired"
+        ],
+        "type": "object"
+      },
       "HubInfoResponse": {
         "description": "Response returned by `GET /v1/hub` (no authentication).\n\nLets a client confirm it is talking to a Totem hub, and which one, before it has a token.",
         "properties": {
@@ -1108,6 +1410,31 @@
         ],
         "type": "object"
       },
+      "IntegrationChangeResponse": {
+        "description": "Response of a form add (`201`) or a change (`200`).",
+        "properties": {
+          "integration": {
+            "$ref": "#/components/schemas/IntegrationStatus",
+            "description": "Status after the first start attempt, or after 10 seconds at most."
+          },
+          "source": {
+            "$ref": "#/components/schemas/SettingsSource"
+          }
+        },
+        "required": [
+          "integration",
+          "source"
+        ],
+        "type": "object"
+      },
+      "IntegrationConnection": {
+        "description": "Whether an integration talks to devices on the home network or to an online account.",
+        "enum": [
+          "local",
+          "cloud"
+        ],
+        "type": "string"
+      },
       "IntegrationCounts": {
         "description": "Integration counts reported by `GET /v1/health`.",
         "properties": {
@@ -1124,6 +1451,42 @@
         "required": [
           "running",
           "failed"
+        ],
+        "type": "object"
+      },
+      "IntegrationSettings": {
+        "description": "Response returned by `GET /v1/integrations/{id}/settings`.",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "secrets": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/SecretState"
+            },
+            "description": "One entry per secret field.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "source": {
+            "$ref": "#/components/schemas/SettingsSource"
+          },
+          "values": {
+            "description": "Current values of every non-secret field.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "id",
+          "source",
+          "enabled",
+          "values",
+          "secrets"
         ],
         "type": "object"
       },
@@ -1206,6 +1569,123 @@
           "llm_derived"
         ],
         "type": "string"
+      },
+      "PairingIntegration": {
+        "description": "The integration a pairing is for: its id, and once `done`, its status.",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/IntegrationStatus"
+          },
+          {
+            "type": "string"
+          }
+        ]
+      },
+      "PairingProblem": {
+        "description": "A problem with the last attempt; the pairing can still go on when `status` is `waiting`.",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "type": "object"
+      },
+      "PairingResponse": {
+        "description": "Response of every pairing route.",
+        "properties": {
+          "error": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PairingProblem"
+              }
+            ]
+          },
+          "expires_ms": {
+            "description": "After this time, in Unix milliseconds, the pairing is forgotten.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "integration": {
+            "$ref": "#/components/schemas/PairingIntegration",
+            "description": "The integration id while pairing, its status once `done`."
+          },
+          "pairing_id": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/PairingState"
+          },
+          "step": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PairingStep",
+                "description": "What the person should do next; `null` when nothing is waiting on them."
+              }
+            ]
+          }
+        },
+        "required": [
+          "pairing_id",
+          "integration",
+          "status",
+          "expires_ms"
+        ],
+        "type": "object"
+      },
+      "PairingState": {
+        "description": "Where a pairing is.",
+        "enum": [
+          "waiting",
+          "pairing",
+          "done",
+          "failed",
+          "cancelled"
+        ],
+        "type": "string"
+      },
+      "PairingStep": {
+        "description": "The step a pairing is waiting on.",
+        "properties": {
+          "fields": {
+            "items": {
+              "$ref": "#/components/schemas/FormField"
+            },
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "physical": {
+            "type": "boolean"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "message",
+          "physical",
+          "fields"
+        ],
+        "type": "object"
       },
       "Path": {
         "description": "Validated absolute path in the Totem tree, e.g. `/zones/alpha/unit-1`.",
@@ -1476,6 +1956,22 @@
             "type": "object"
           }
         ]
+      },
+      "RemovedIntegrationResponse": {
+        "description": "Response returned by `DELETE /v1/integrations/{id}`.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "removed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "removed"
+        ],
+        "type": "object"
       },
       "RequestResponse": {
         "description": "Response body for `POST /v1/requests` containing either the adapter's `Response`\nor the bus's synthetic `Rejection` event.",
@@ -1781,6 +2277,42 @@
             "type": "object"
           }
         ]
+      },
+      "SecretState": {
+        "description": "Whether a secret field has a saved value. The value itself is never returned.",
+        "properties": {
+          "saved": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "saved"
+        ],
+        "type": "object"
+      },
+      "SelectOption": {
+        "description": "One choice of a `select` field.",
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "value",
+          "label"
+        ],
+        "type": "object"
+      },
+      "SettingsSource": {
+        "description": "Who manages an integration's settings.",
+        "enum": [
+          "app",
+          "config_file"
+        ],
+        "type": "string"
       },
       "StreamCapabilityToken": {
         "description": "Short-lived capability token bound to `(principal, grant_epoch, target, schema, expires_at)` (Invariant 10).\n\nRevoking any grant for `principal` increments their `GrantEpoch` and immediately\ninvalidates all previously minted tokens and active streams.",
@@ -2503,6 +3035,911 @@
         ],
         "tags": [
           "home"
+        ]
+      }
+    },
+    "/v1/integrations/catalog": {
+      "get": {
+        "operationId": "catalog",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CatalogResponse"
+                }
+              }
+            },
+            "description": "Every integration the app can show, with what adding it takes"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, expired or revoked access token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`root_only`: only the hub's own access token may manage integrations"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`not_available`: this hub cannot manage integrations"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "integrations"
+        ]
+      }
+    },
+    "/v1/integrations/found": {
+      "get": {
+        "operationId": "found",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FoundResponse"
+                }
+              }
+            },
+            "description": "Supported devices seen on the home network"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, expired or revoked access token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`root_only`"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`not_available`"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "integrations"
+        ]
+      }
+    },
+    "/v1/integrations/homekit/pairing": {
+      "get": {
+        "operationId": "homekit_pairing",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HomekitPairingResponse"
+                }
+              }
+            },
+            "description": "The Apple Home pairing code and the data for its QR code"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, expired or revoked access token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`root_only`"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`unknown_integration`: Apple Home is not added"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`not_available`"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "integrations"
+        ]
+      }
+    },
+    "/v1/integrations/pairing/{pairing_id}": {
+      "delete": {
+        "operationId": "cancel_pairing",
+        "parameters": [
+          {
+            "description": "From the start of the pairing",
+            "in": "path",
+            "name": "pairing_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PairingResponse"
+                }
+              }
+            },
+            "description": "Cancelled"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, expired or revoked access token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`root_only`"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`pairing_not_found`"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`not_available`"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "integrations"
+        ]
+      },
+      "get": {
+        "operationId": "get_pairing",
+        "parameters": [
+          {
+            "description": "From the start of the pairing",
+            "in": "path",
+            "name": "pairing_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PairingResponse"
+                }
+              }
+            },
+            "description": "Where the pairing is"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, expired or revoked access token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`root_only`"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`pairing_not_found`"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`not_available`"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "integrations"
+        ]
+      },
+      "post": {
+        "operationId": "continue_pairing",
+        "parameters": [
+          {
+            "description": "From the start of the pairing",
+            "in": "path",
+            "name": "pairing_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ContinuePairingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PairingResponse"
+                }
+              }
+            },
+            "description": "Continue accepted; the hub is pairing"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, expired or revoked access token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`root_only`"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`pairing_not_found`"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`pairing_in_progress`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_field` or `button_not_pressed`"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`not_available`"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "integrations"
+        ]
+      }
+    },
+    "/v1/integrations/{id}": {
+      "delete": {
+        "operationId": "remove",
+        "parameters": [
+          {
+            "description": "Integration id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemovedIntegrationResponse"
+                }
+              }
+            },
+            "description": "Stopped, and its settings and saved secrets deleted"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, expired or revoked access token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`root_only`"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`unknown_integration`"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`managed_by_config_file`"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`not_available`"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "integrations"
+        ]
+      },
+      "patch": {
+        "operationId": "change",
+        "parameters": [
+          {
+            "description": "Integration id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangeIntegrationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntegrationChangeResponse"
+                }
+              }
+            },
+            "description": "Changed, or turned off or on, and restarted"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, expired or revoked access token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`root_only`"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`unknown_integration`"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`managed_by_config_file`, `watch_only`, `vault_off` or `pairing_in_progress`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_field` or `host_not_local`, with `field`"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`not_available`"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "integrations"
+        ]
+      },
+      "post": {
+        "operationId": "add",
+        "parameters": [
+          {
+            "description": "Integration id, for example `weather`",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddIntegrationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntegrationChangeResponse"
+                }
+              }
+            },
+            "description": "Added and started; the status is taken after the first attempt, or after 10 seconds at most"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, expired or revoked access token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`root_only`"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`unknown_integration`"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`already_added`, `managed_by_config_file`, `watch_only`, `vault_off`, `needs_cloud_sign_in` or `pairing_in_progress`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_field` or `host_not_local`, with `field`"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`not_available`"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "integrations"
+        ]
+      }
+    },
+    "/v1/integrations/{id}/pairing": {
+      "post": {
+        "operationId": "start_pairing",
+        "parameters": [
+          {
+            "description": "Integration id, for example `hue`",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddIntegrationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PairingResponse"
+                }
+              }
+            },
+            "description": "Pairing started; poll it every second"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, expired or revoked access token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`root_only`"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`unknown_integration`"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`already_added`, `managed_by_config_file`, `watch_only`, `vault_off`, `needs_cloud_sign_in` or `pairing_in_progress`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_field` or `host_not_local`, with `field`"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`not_available`"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "integrations"
+        ]
+      }
+    },
+    "/v1/integrations/{id}/settings": {
+      "get": {
+        "operationId": "settings",
+        "parameters": [
+          {
+            "description": "Integration id, for example `mqtt`",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntegrationSettings"
+                }
+              }
+            },
+            "description": "Current values, without secrets"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, expired or revoked access token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`root_only`"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`unknown_integration`: not known, or not added"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`not_available`"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "integrations"
         ]
       }
     },

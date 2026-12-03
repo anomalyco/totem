@@ -782,12 +782,23 @@ impl DaemonConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
+        let config = Self::parse_unvalidated(raw, lookup)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Steps 1 to 4 of [`Self::from_toml_str_with_env`], without semantic validation.
+    ///
+    /// Used for one-section documents (the files the app saves), which are validated only
+    /// once they are merged into the whole configuration.
+    pub(crate) fn parse_unvalidated<F>(raw: &str, lookup: F) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let mut value: toml::Value = toml::from_str(raw)?;
         reject_plaintext_secrets(&value)?;
         expand_value(&mut value, &lookup)?;
-        let config: Self = value.try_into()?;
-        config.validate()?;
-        Ok(config)
+        Ok(value.try_into()?)
     }
 
     /// Returns a commented starter document for `data_dir`.
@@ -3776,7 +3787,7 @@ fn validate_homekit_controller_section(
 /// `unifi`, `ble`, `frigate`, `solar`, `ups`, `powercalc`, `health`,
 /// `room_presence`, and `ha_bridge` with `read_only = true`) are deliberately absent from
 /// this list.
-fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'static str> {
+pub(crate) fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'static str> {
     let hub_enabled = config
         .federation
         .as_ref()
