@@ -58,7 +58,7 @@ async fn cli_health_openapi_discovery_grants_emit_and_request_e2e() {
 
     // 1. `totem health` (human + --json)
     let out = Command::new(totem_bin())
-        .args(["--url", &base_url, "--json", "health"])
+        .args(["--url", &base_url, "--json", "dev", "health"])
         .output()
         .await
         .unwrap();
@@ -74,7 +74,7 @@ async fn cli_health_openapi_discovery_grants_emit_and_request_e2e() {
 
     let out_human = Command::new(totem_bin())
         .env("TOTEM_URL", &base_url)
-        .arg("health")
+        .args(["dev", "health"])
         .output()
         .await
         .unwrap();
@@ -84,7 +84,7 @@ async fn cli_health_openapi_discovery_grants_emit_and_request_e2e() {
 
     // 2. `totem openapi` prints the live OpenAPI 3.1 contract
     let out_openapi = Command::new(totem_bin())
-        .args(["--url", &base_url, "openapi"])
+        .args(["--url", &base_url, "dev", "openapi"])
         .output()
         .await
         .unwrap();
@@ -167,7 +167,7 @@ async fn cli_health_openapi_discovery_grants_emit_and_request_e2e() {
     let out_paths = Command::new(totem_bin())
         .env("TOTEM_URL", &base_url)
         .env("TOTEM_TOKEN", &token)
-        .args(["--json", "paths"])
+        .args(["--json", "dev", "paths"])
         .output()
         .await
         .unwrap();
@@ -178,7 +178,7 @@ async fn cli_health_openapi_discovery_grants_emit_and_request_e2e() {
 
     // 5. `totem schemas` human output strips ANSI control sequences & `--json` returns filtered schemas
     let out_schemas_human = Command::new(totem_bin())
-        .args(["--url", &base_url, "--token", &token, "schemas"])
+        .args(["--url", &base_url, "--token", &token, "dev", "schemas"])
         .output()
         .await
         .unwrap();
@@ -191,7 +191,7 @@ async fn cli_health_openapi_discovery_grants_emit_and_request_e2e() {
     );
 
     let out_schemas = Command::new(totem_bin())
-        .args(["--url", &base_url, "--token", &token, "--json", "schemas"])
+        .args(["--url", &base_url, "--token", &token, "--json", "dev", "schemas"])
         .output()
         .await
         .unwrap();
@@ -205,7 +205,7 @@ async fn cli_health_openapi_discovery_grants_emit_and_request_e2e() {
 
     // 6. `totem grants --json`
     let out_grants = Command::new(totem_bin())
-        .args(["--url", &base_url, "--token", &token, "--json", "grants"])
+        .args(["--url", &base_url, "--token", &token, "--json", "dev", "grants"])
         .output()
         .await
         .unwrap();
@@ -222,6 +222,7 @@ async fn cli_health_openapi_discovery_grants_emit_and_request_e2e() {
             "--token",
             &token,
             "--json",
+            "dev",
             "emit",
             "--path",
             "/zones/alpha/node-1",
@@ -247,6 +248,7 @@ async fn cli_health_openapi_discovery_grants_emit_and_request_e2e() {
             &base_url,
             "--token",
             &token,
+            "dev",
             "emit",
             "--path",
             "/zones/restricted/node-2",
@@ -259,7 +261,9 @@ async fn cli_health_openapi_discovery_grants_emit_and_request_e2e() {
         .await
         .unwrap();
     assert!(!out_emit_denied.status.success());
-    assert!(String::from_utf8_lossy(&out_emit_denied.stderr).contains("403"));
+    assert_eq!(out_emit_denied.status.code(), Some(4), "not allowed exits 4");
+    let denied_text = String::from_utf8_lossy(&out_emit_denied.stderr);
+    assert!(denied_text.contains("Ask the hub's owner"), "{denied_text}");
 
     // 8. `totem request` correlated response from owning adapter
     let owner = principal("/adapters/unit-owner");
@@ -302,6 +306,7 @@ async fn cli_health_openapi_discovery_grants_emit_and_request_e2e() {
             "--token",
             &token,
             "--json",
+            "dev",
             "request",
             "--path",
             "/zones/alpha/node-1",
@@ -386,6 +391,7 @@ async fn cli_watch_streams_live_sse_events_and_handles_revocation() {
             "--token",
             &token,
             "--json",
+            "dev",
             "watch",
             "--pattern",
             "/live/**",
@@ -593,6 +599,7 @@ async fn cli_approve_requires_confirmation_rejects_bad_hash_and_unblocks_with_ye
                 "--token",
                 &agent_tok,
                 "--json",
+                "dev",
                 "request",
                 "--path",
                 "/ops/unit-1",
@@ -621,6 +628,7 @@ async fn cli_approve_requires_confirmation_rejects_bad_hash_and_unblocks_with_ye
             &base_url,
             "--token",
             &root_tok,
+            "dev",
             "approve",
             &ask.approval_id.to_string(),
             "--correlation-id",
@@ -648,7 +656,7 @@ async fn cli_approve_requires_confirmation_rejects_bad_hash_and_unblocks_with_ye
     assert!(cancelled_err.contains(&ask.approval_id.to_string()));
     assert!(cancelled_err.contains(&ask.correlation_id.to_string()));
     assert!(cancelled_err.contains(&ask.payload_hash));
-    assert!(cancelled_err.contains("cancelled"));
+    assert!(cancelled_err.contains("Cancelled"));
 
     // 2. Wrong payload hash with `--yes` fails cleanly with HTTP 400.
     let bad = Command::new(totem_bin())
@@ -657,6 +665,7 @@ async fn cli_approve_requires_confirmation_rejects_bad_hash_and_unblocks_with_ye
             &base_url,
             "--token",
             &root_tok,
+            "dev",
             "approve",
             &ask.approval_id.to_string(),
             "--correlation-id",
@@ -671,7 +680,9 @@ async fn cli_approve_requires_confirmation_rejects_bad_hash_and_unblocks_with_ye
         .await
         .unwrap();
     assert!(!bad.status.success());
-    assert!(String::from_utf8_lossy(&bad.stderr).contains("400"));
+    assert_eq!(bad.status.code(), Some(1));
+    let bad_text = String::from_utf8_lossy(&bad.stderr);
+    assert!(bad_text.contains("does not match"), "{bad_text}");
 
     // 3. Valid `totem approve --yes` succeeds and unblocks the suspended request!
     let ok = Command::new(totem_bin())
@@ -681,6 +692,7 @@ async fn cli_approve_requires_confirmation_rejects_bad_hash_and_unblocks_with_ye
             "--token",
             &root_tok,
             "--json",
+            "dev",
             "approve",
             &ask.approval_id.to_string(),
             "--correlation-id",

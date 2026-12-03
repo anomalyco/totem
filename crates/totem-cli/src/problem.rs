@@ -1,0 +1,240 @@
+//! Everything that can go wrong, as a sentence with a next step and a documented exit code.
+//!
+//! | Exit | Meaning |
+//! | ---- | ------- |
+//! | 0 | Done |
+//! | 1 | Failed (the hub or a device said no, or something else broke) |
+//! | 2 | Usage: the command line was wrong or ambiguous |
+//! | 3 | Can't reach the hub |
+//! | 4 | Not signed in, or not allowed |
+//! | 5 | Not found (an unknown device, room, routine, scene or approval) |
+//!
+//! With `--json` a problem is printed as `{"error":{"code","message"}}`.
+
+use serde_json::{json, Value};
+use totem_client::ClientError;
+
+/// The exit codes `totem` documents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    Failed,
+    Usage,
+    Unreachable,
+    NotAllowed,
+    NotFound,
+}
+
+impl Exit {
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Failed => 1,
+            Self::Usage => 2,
+            Self::Unreachable => 3,
+            Self::NotAllowed => 4,
+            Self::NotFound => 5,
+        }
+    }
+}
+
+/// One problem: its exit code, a stable `snake_case` code and a plain sentence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    pub exit: Exit,
+    pub code: String,
+    pub message: String,
+    /// Exit code override for `totem dev adapter` gate outcomes (2 escalation, 3 revoked).
+    pub raw_exit: Option<u8>,
+}
+
+impl Problem {
+    pub fn new(exit: Exit, code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            exit,
+            code: code.into(),
+            message: message.into(),
+            raw_exit: None,
+        }
+    }
+
+    pub fn usage(code: &str, message: impl Into<String>) -> Self {
+        Self::new(Exit::Usage, code, message)
+    }
+
+    pub fn not_found(code: &str, message: impl Into<String>) -> Self {
+        Self::new(Exit::NotFound, code, message)
+    }
+
+    pub fn failed(code: &str, message: impl Into<String>) -> Self {
+        Self::new(Exit::Failed, code, message)
+    }
+
+    pub fn exit_code(&self) -> u8 {
+        self.raw_exit.unwrap_or_else(|| self.exit.code())
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({ "error": { "code": self.code, "message": self.message } })
+    }
+}
+
+/// How to sign in, added to every "not signed in" problem.
+pub const SIGN_IN_HINT: &str = "On the hub's machine, run `totemd token` to see the access \
+     token, then pass it with --token or set TOTEM_TOKEN.";
+
+/// Turns a client error into a problem for the hub at `url`. `token_note` explains why the
+/// hub's own token could not be used, when that is known.
+pub fn from_client(err: &ClientError, url: &str, token_note: Option<&str>) -> Problem {
+    match err {
+        ClientError::Transport(inner) if inner.is_timeout() => Problem::new(
+            Exit::Unreachable,
+            "hub_timeout",
+            format!(
+                "The hub at {url} did not answer in time. Check that totemd is running and that \
+                 this machine can reach it."
+            ),
+        ),
+        ClientError::Transport(_) | ClientError::Timeout(_) => Problem::new(
+            Exit::Unreachable,
+            "hub_unreachable",
+            format!(
+                "Can't reach the hub at {url}. Is totemd running? Start it with `totemd`, or pass \
+                 --url if it runs somewhere else."
+            ),
+        ),
+        ClientError::MissingToken => {
+            let note = token_note.map(|n| format!("{n} ")).unwrap_or_default();
+            Problem::new(
+                Exit::NotAllowed,
+                "not_signed_in",
+                format!("Not signed in: no access token was found. {note}{SIGN_IN_HINT}"),
+            )
+        }
+        ClientError::InvalidBaseUrl(_) => Problem::usage(
+            "invalid_address",
+            format!(
+                "\"{url}\" is not a hub address. Use a form like http://127.0.0.1:8787 with --url \
+                 or TOTEM_URL."
+            ),
+        ),
+        ClientError::InvalidHeader(_) => Problem::usage(
+            "invalid_token",
+            "That access token contains characters that can't be sent. Copy it again from \
+             `totemd token`.",
+        ),
+        ClientError::Api {
+            status: 401,
+            code,
+            ..
+        } => Problem::new(
+            Exit::NotAllowed,
+            if code.is_empty() { "invalid_token" } else { code },
+            format!("The hub at {url} did not accept this access token. {SIGN_IN_HINT}"),
+        ),
+        ClientError::Api {
+            status: 403,
+            code,
+            message,
+        } => Problem::new(
+            Exit::NotAllowed,
+            code.clone(),
+            format!(
+                "{} Ask the hub's owner for access.",
+                sentence(message, "This access token is not allowed to do that.")
+            ),
+        ),
+        ClientError::Api {
+            status: 404,
+            code,
+            message,
+        } => Problem::not_found(code, sentence(message, "The hub doesn't know that.")),
+        ClientError::Api {
+            status, code, message,
+        } if *status >= 500 => Problem::failed(
+            code,
+            format!(
+                "{} Check the hub's log for details.",
+                sentence(message, "The hub ran into a problem.")
+            ),
+        ),
+        ClientError::Api { code, message, .. } => {
+            Problem::failed(code, sentence(message, "The hub refused the request."))
+        }
+        ClientError::Decode(_) | ClientError::Sse(_) => Problem::failed(
+            "unexpected_answer",
+            "The hub sent an answer this version of totem doesn't understand. Check that totem \
+             and totemd are the same version.",
+        ),
+        ClientError::StreamRevoked { .. } => Problem::new(
+            Exit::NotAllowed,
+            "access_changed",
+            "The hub closed the activity feed because this token's access changed. Run the \
+             command again.",
+        ),
+    }
+}
+
+/// `message` as a sentence (capitalised, ending in a full stop), or `fallback` when empty.
+fn sentence(message: &str, fallback: &str) -> String {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return fallback.to_owned();
+    }
+    let mut chars = trimmed.chars();
+    let mut out: String = match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    };
+    if !out.ends_with(['.', '?']) {
+        out.push('.');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn api(status: u16, code: &str, message: &str) -> ClientError {
+        ClientError::Api {
+            status,
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+
+    #[test]
+    fn each_failure_has_its_exit_code_and_a_next_step() {
+        let url = "http://127.0.0.1:8787";
+        let missing = from_client(&ClientError::MissingToken, url, None);
+        assert_eq!(missing.exit_code(), 4);
+        assert!(missing.message.contains("totemd token"), "{}", missing.message);
+
+        let wrong = from_client(&api(401, "invalid_token", "That access token is not valid."), url, None);
+        assert_eq!(wrong.exit_code(), 4);
+        assert!(wrong.message.contains("did not accept"), "{}", wrong.message);
+
+        let missing_route = from_client(&api(404, "unknown_device", "no such device"), url, None);
+        assert_eq!(missing_route.exit_code(), 5);
+        assert_eq!(missing_route.message, "No such device.");
+
+        let refused = from_client(&api(400, "invalid_json", "The request body is not valid JSON."), url, None);
+        assert_eq!(refused.exit_code(), 1);
+
+        let address = from_client(&ClientError::InvalidBaseUrl("x".into()), "nope", None);
+        assert_eq!(address.exit_code(), 2);
+    }
+
+    #[test]
+    fn a_known_reason_for_a_missing_token_is_included() {
+        let problem = from_client(
+            &ClientError::MissingToken,
+            "http://127.0.0.1:8787",
+            Some("You don't have permission to read the hub's access token."),
+        );
+        assert!(problem.message.contains("permission"), "{}", problem.message);
+        assert_eq!(
+            problem.to_json()["error"]["code"],
+            serde_json::json!("not_signed_in")
+        );
+    }
+}

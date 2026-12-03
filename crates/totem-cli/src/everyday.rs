@@ -1,0 +1,1055 @@
+//! The everyday commands: status, devices, rooms, control, alarm, routines, scenes,
+//! approvals, integrations and live activity.
+//!
+//! Each command talks to the hub through [`TotemClient`], turns the answer into the home's
+//! words with the pure helpers in [`crate::home`], and returns a [`Problem`] (a sentence with
+//! a next step and an exit code) when something goes wrong.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+
+use chrono::{DateTime, Local, Utc};
+use serde_json::{json, Value};
+use totem_client::{ClientError, SseMessage, TotemClient};
+use totem_core::compute_request_payload_hash;
+use totem_protocol::{
+    Device, DeviceKind, EventKind, EventStreamQuery, GrantAskPayload, IntegrationStatus, Path,
+    PendingApproval, PrincipalId, RejectionReason, RequestResponse, SchemaName, StreamControl,
+    SubmitRequestBody,
+};
+
+use crate::cli::{
+    ApprovalsCommand, ArmArgs, CliArmMode, DeviceArgs, DevicesArgs, HomeWatchArgs,
+    OptionalDeviceArgs, ScenesCommand, SetArgs,
+};
+use crate::connect::Connection;
+use crate::format::{sanitize_terminal, write_json, write_ndjson};
+use crate::home::control::{self, Action, ArmMode, Planned, Setting};
+use crate::home::find::{self, Found};
+use crate::home::text;
+use crate::problem::{self, Exit, Problem};
+
+/// Where routines and scenes are managed.
+const ROUTINES_PATH: &str = "/adapters/flow";
+const ROUTINE_LIST: &str = "flow.list.request@1";
+const SCENE_LIST: &str = "scene.list.request@1";
+const SCENE_ACTIVATE: &str = "scene.activate.request@1";
+
+/// A command's connection to the hub.
+pub struct Hub {
+    pub client: TotemClient,
+    pub conn: Connection,
+    pub json: bool,
+}
+
+type Done = Result<(), Problem>;
+
+impl Hub {
+    fn problem(&self, err: &ClientError) -> Problem {
+        problem::from_client(err, &self.conn.url, self.conn.problem.as_deref())
+    }
+
+    async fn devices(&self) -> Result<Vec<Device>, Problem> {
+        self.client
+            .list_devices()
+            .await
+            .map(|r| r.devices)
+            .map_err(|e| self.problem(&e))
+    }
+
+    async fn accepted(&self, device: &Device) -> Result<Vec<String>, Problem> {
+        let paths = self
+            .client
+            .list_paths()
+            .await
+            .map_err(|e| self.problem(&e))?;
+        Ok(paths
+            .paths
+            .into_iter()
+            .find(|record| record.thing_id.id == device.id)
+            .map(|record| {
+                record
+                    .schemas_accepted
+                    .iter()
+                    .map(|s| s.as_str().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+}
+
+fn io(err: std::io::Error) -> Problem {
+    Problem::failed("output_failed", format!("Couldn't write the output: {err}."))
+}
+
+fn print<W: Write>(out: &mut W, text: &str) -> Done {
+    out.write_all(text.as_bytes()).map_err(io)
+}
+
+fn json_out<W: Write>(out: &mut W, value: &Value) -> Done {
+    write_json(out, value).map_err(io)
+}
+
+fn now_ms() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
+fn quoted_list(labels: &[String]) -> String {
+    labels.join(", ")
+}
+
+/// Resolves the device a person named, or explains which ones they might mean.
+fn pick_device<'a>(devices: &'a [Device], words: &[String], verb: &str) -> Result<&'a Device, Problem> {
+    let query = words.join(" ");
+    match find::find_device(devices, &query) {
+        Found::One(device) => Ok(device),
+        Found::Many(list) => {
+            let labels: Vec<String> = list.iter().map(|d| find::label(d)).collect();
+            Err(Problem::usage(
+                "ambiguous_device",
+                format!(
+                    "\"{query}\" could be {}. Say which one, for example: totem {verb} \"{}\"",
+                    quoted_list(&labels),
+                    labels[0]
+                ),
+            ))
+        }
+        Found::None(close) => {
+            let hint = match close.first() {
+                Some(device) => format!(" Did you mean {}?", find::label(device)),
+                None => String::new(),
+            };
+            Err(Problem::not_found(
+                "unknown_device",
+                format!(
+                    "No device is called \"{query}\".{hint} Run `totem devices` to see them all."
+                ),
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// status, devices, rooms, integrations
+// ---------------------------------------------------------------------------------------
+
+pub async fn status<W: Write>(hub: &Hub, out: &mut W) -> Done {
+    let info = hub.client.hub().await.map_err(|e| hub.problem(&e))?;
+    let integrations = hub
+        .client
+        .list_integrations()
+        .await
+        .map_err(|e| hub.problem(&e))?
+        .integrations;
+    let devices = hub.devices().await?;
+    let approvals = hub
+        .client
+        .list_approvals()
+        .await
+        .map_err(|e| hub.problem(&e))?
+        .approvals;
+
+    let total = integrations.len();
+    let failed = integrations.iter().filter(|i| text::is_problem(i)).count();
+    let running = integrations
+        .iter()
+        .filter(|i| i.state == totem_protocol::IntegrationState::Running)
+        .count();
+    let mut rooms: Vec<&str> = devices.iter().map(|d| d.room.as_str()).collect();
+    rooms.sort_unstable();
+    rooms.dedup();
+    let problems: Vec<&IntegrationStatus> = integrations.iter().filter(|i| text::is_problem(i)).collect();
+    let degraded = !problems.is_empty();
+
+    if hub.json {
+        return json_out(
+            out,
+            &json!({
+                "hub": {
+                    "name": info.name,
+                    "version": info.version,
+                    "hub_id": info.hub_id,
+                    "address": hub.conn.url,
+                },
+                "status": if degraded { "degraded" } else { "ok" },
+                "integrations": { "total": total, "running": running, "failed": failed },
+                "devices": devices.len(),
+                "rooms": rooms.len(),
+                "approvals": approvals.len(),
+                "problems": problems.iter().map(|p| json!({
+                    "integration": p.id,
+                    "name": p.name,
+                    "state": p.state,
+                    "message": p.message,
+                    "retry_at_ms": p.retry_at_ms,
+                })).collect::<Vec<_>>(),
+            }),
+        );
+    }
+
+    let now = now_ms();
+    let mut lines = vec![
+        ("Hub", format!("{} {} at {}", info.name, info.version, hub.conn.url)),
+        (
+            "Status",
+            if degraded {
+                "Running, something needs attention".to_owned()
+            } else {
+                "Running".to_owned()
+            },
+        ),
+        ("Integrations", text::integration_counts(running, failed, total)),
+        (
+            "Devices",
+            format!(
+                "{} in {}",
+                text::count(devices.len(), "device", "devices"),
+                text::count(rooms.len(), "room", "rooms")
+            ),
+        ),
+        (
+            "Approvals",
+            if approvals.is_empty() {
+                "Nothing waiting".to_owned()
+            } else {
+                format!("{} waiting: run `totem approvals`", approvals.len())
+            },
+        ),
+    ];
+    for p in &problems {
+        let detail = text::integration_detail(p, now);
+        let state = text::integration_state(p.state);
+        let line = if detail.is_empty() {
+            format!("{}: {state}", p.name)
+        } else {
+            format!("{}: {detail}", p.name)
+        };
+        lines.push(("Problem", line));
+    }
+    print(out, &text::pairs(&lines))
+}
+
+pub async fn devices<W: Write>(hub: &Hub, args: &DevicesArgs, out: &mut W) -> Done {
+    let mut devices = hub.devices().await?;
+    if let Some(room) = &args.room {
+        let rooms = hub
+            .client
+            .list_rooms()
+            .await
+            .map_err(|e| hub.problem(&e))?
+            .rooms;
+        let chosen = match find::find_room(&rooms, room) {
+            Found::One(r) => r.name.clone(),
+            Found::Many(list) => {
+                let names: Vec<String> = list.iter().map(|r| r.name.clone()).collect();
+                return Err(Problem::usage(
+                    "ambiguous_room",
+                    format!("\"{room}\" could be {}. Say which one.", names.join(", ")),
+                ));
+            }
+            Found::None(close) => {
+                let hint = close
+                    .first()
+                    .map(|r| format!(" Did you mean {}?", r.name))
+                    .unwrap_or_default();
+                return Err(Problem::not_found(
+                    "unknown_room",
+                    format!("No room is called \"{room}\".{hint} Run `totem rooms` to see them all."),
+                ));
+            }
+        };
+        devices.retain(|d| d.room == chosen);
+    }
+    if hub.json {
+        return json_out(out, &json!({ "devices": devices }));
+    }
+    if devices.is_empty() {
+        return print(
+            out,
+            "No devices yet. Turn on an integration in the hub's configuration, then run \
+             `totem integrations` to check it is working.\n",
+        );
+    }
+    let rows: Vec<Vec<String>> = devices
+        .iter()
+        .map(|d| {
+            let state = if d.available || d.summary != "No data" {
+                d.summary.clone()
+            } else {
+                "No data".to_owned()
+            };
+            vec![d.room.clone(), d.name.clone(), state]
+        })
+        .collect();
+    print(out, &text::table(&["Room", "Device", "State"], &rows))
+}
+
+pub async fn rooms<W: Write>(hub: &Hub, out: &mut W) -> Done {
+    let rooms = hub
+        .client
+        .list_rooms()
+        .await
+        .map_err(|e| hub.problem(&e))?
+        .rooms;
+    if hub.json {
+        return json_out(out, &json!({ "rooms": rooms }));
+    }
+    if rooms.is_empty() {
+        return print(out, "No rooms yet. Rooms appear as devices are added.\n");
+    }
+    let rows: Vec<Vec<String>> = rooms
+        .iter()
+        .map(|r| vec![r.name.clone(), r.device_count.to_string()])
+        .collect();
+    print(out, &text::table(&["Room", "Devices"], &rows))
+}
+
+pub async fn integrations<W: Write>(hub: &Hub, out: &mut W) -> Done {
+    let list = hub
+        .client
+        .list_integrations()
+        .await
+        .map_err(|e| hub.problem(&e))?
+        .integrations;
+    if hub.json {
+        return json_out(out, &json!({ "integrations": list }));
+    }
+    if list.is_empty() {
+        return print(
+            out,
+            "No integrations are set up yet. Turn one on in the hub's configuration; \
+             `totemd check` lists what will start.\n",
+        );
+    }
+    let now = now_ms();
+    let rows: Vec<Vec<String>> = list
+        .iter()
+        .map(|i| {
+            vec![
+                i.name.clone(),
+                text::integration_state(i.state).to_owned(),
+                text::integration_detail(i, now),
+            ]
+        })
+        .collect();
+    print(out, &text::table(&["Integration", "State", "Detail"], &rows))
+}
+
+// ---------------------------------------------------------------------------------------
+// Control
+// ---------------------------------------------------------------------------------------
+
+/// What happened to a request that may have needed approval.
+struct Sent {
+    reply: Result<RequestResponse, ClientError>,
+    approval: Option<GrantAskPayload>,
+}
+
+/// Sends `body` and watches for an approval request that matches it.
+///
+/// When the hub asks for approval the person is told how to give it (on `err`, so `--json`
+/// output stays clean), and the command keeps waiting for the answer.
+async fn send_watching_approval<E: Write>(hub: &Hub, body: SubmitRequestBody, doing: &str, err: &mut E) -> Sent {
+    let query = EventStreamQuery {
+        path_glob: Some("/system/bus".to_owned()),
+        schema: Some("grant.ask@1".to_owned()),
+        delivery: Some("latest".to_owned()),
+        capacity: Some(16),
+        include_retained: Some(false),
+    };
+    // Without the approval feed the request still goes through; only the hint is lost.
+    let mut asks = hub.client.watch_events(&query).await.ok();
+    let mut me: Option<PrincipalId> = None;
+    if let Some(stream) = asks.as_mut() {
+        if let Ok(Some(Ok(SseMessage::Control(StreamControl::Connected { principal, .. })))) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), stream.next_message()).await
+        {
+            me = Some(principal);
+        }
+    }
+
+    let client = hub.client.clone();
+    let (path, schema, payload) = (body.path.clone(), body.schema.clone(), body.payload.clone());
+    let mut task = tokio::spawn(async move { client.send_request(&body).await });
+    let mut approval = None;
+    loop {
+        let next_ask = async {
+            match asks.as_mut() {
+                Some(stream) => stream.next_message().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            done = &mut task => {
+                let reply = done.unwrap_or_else(|_| Err(ClientError::Timeout("request stopped".into())));
+                return Sent { reply, approval };
+            }
+            message = next_ask => match message {
+                Some(Ok(SseMessage::Event(frame))) => {
+                    let Ok(ask) = serde_json::from_value::<GrantAskPayload>(frame.event.payload) else {
+                        continue;
+                    };
+                    let mine = me.as_ref().is_none_or(|p| *p == ask.principal);
+                    let same = ask.path == path
+                        && ask.schema == schema
+                        && ask.payload_hash
+                            == compute_request_payload_hash(ask.thing_id, &schema, &payload);
+                    if mine && same && approval.is_none() {
+                        let short: String = ask.approval_id.to_string().chars().take(8).collect();
+                        if !hub.json {
+                            let _ = writeln!(
+                                err,
+                                "{doing} needs your approval. Waiting while someone allows it in the \
+                                 Totem app, or runs: totem approvals allow {short}"
+                            );
+                        }
+                        approval = Some(ask);
+                    }
+                }
+                Some(Ok(SseMessage::Control(_))) => {}
+                Some(Err(_)) | None => asks = None,
+            },
+        }
+    }
+}
+
+/// Turns a request's outcome into "done" or a problem.
+fn outcome(sent: &Sent, hub: &Hub, device: &Device, plan: &Planned) -> Result<Value, Problem> {
+    let reply = sent.reply.as_ref().map_err(|e| hub.problem(e))?;
+    let name = &device.name;
+    match &reply.outcome.kind {
+        EventKind::Response { .. } => Ok(reply.outcome.payload.clone()),
+        EventKind::Rejection { reason, .. } => Err(match reason {
+            RejectionReason::Denied { .. } if sent.approval.is_some() => Problem::new(
+                Exit::NotAllowed,
+                "not_approved",
+                format!("{} was not approved.", plan.doing),
+            ),
+            RejectionReason::Denied { .. } => Problem::new(
+                Exit::NotAllowed,
+                "not_allowed",
+                format!(
+                    "This access token is not allowed to control {name}. Ask the hub's owner for \
+                     access."
+                ),
+            ),
+            RejectionReason::Timeout if sent.approval.is_some() => Problem::failed(
+                "approval_expired",
+                format!("No one approved {} in time, so nothing changed.", lower_first(&plan.doing)),
+            ),
+            RejectionReason::Timeout => Problem::failed(
+                "device_timeout",
+                format!(
+                    "{name} didn't answer in time. Check that it is powered and in range, then try \
+                     again."
+                ),
+            ),
+            RejectionReason::NoRoute => Problem::failed(
+                "not_connected",
+                format!(
+                    "Nothing is handling {name} right now; its integration may have stopped. Run \
+                     `totem status`."
+                ),
+            ),
+            RejectionReason::RateLimited { retry_after_ms } => Problem::failed(
+                "too_many_changes",
+                format!(
+                    "Too many changes to {name} at once. Try again in {} s.",
+                    retry_after_ms.div_ceil(1000).max(1)
+                ),
+            ),
+            RejectionReason::LoopDetected { .. } => Problem::failed(
+                "loop_stopped",
+                format!("The hub stopped this change to {name} because it would repeat itself."),
+            ),
+        }),
+        _ => Ok(reply.outcome.payload.clone()),
+    }
+}
+
+fn lower_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+async fn run_action<W: Write, E: Write>(
+    hub: &Hub,
+    device: &Device,
+    action: Action,
+    wait_secs: u64,
+    out: &mut W,
+    err: &mut E,
+) -> Done {
+    let accepted = hub.accepted(device).await?;
+    let plan = control::plan(device, &accepted, action)
+        .map_err(|cannot| Problem::usage("not_supported", cannot.0))?;
+    let path = Path::new(device.path.as_str())
+        .map_err(|_| Problem::failed("bad_device", "The hub listed a device it cannot address."))?;
+    let schema = SchemaName::parse(&plan.schema)
+        .map_err(|_| Problem::failed("bad_device", "The hub listed a device it cannot address."))?;
+    let body = SubmitRequestBody {
+        path,
+        schema,
+        payload: plan.payload.clone(),
+        deadline_ms: totem_client::clamp_deadline_ms(wait_secs.saturating_mul(1000)),
+        caused_by: None,
+    };
+    let sent = send_watching_approval(hub, body, &plan.doing, err).await;
+    let result = outcome(&sent, hub, device, &plan)?;
+    if hub.json {
+        return json_out(
+            out,
+            &json!({
+                "ok": true,
+                "device": { "id": device.id, "name": device.name, "room": device.room },
+                "done": plan.done,
+                "approval_id": sent.approval.as_ref().map(|a| a.approval_id),
+                "result": result,
+            }),
+        );
+    }
+    print(out, &format!("{}\n", plan.done))
+}
+
+pub async fn control<W: Write, E: Write>(
+    hub: &Hub,
+    args: &DeviceArgs,
+    action: Action,
+    verb: &str,
+    out: &mut W,
+    err: &mut E,
+) -> Done {
+    let devices = hub.devices().await?;
+    let device = pick_device(&devices, &args.device, verb)?;
+    run_action(hub, device, action, args.wait.wait, out, err).await
+}
+
+pub async fn set<W: Write, E: Write>(hub: &Hub, args: &SetArgs, out: &mut W, err: &mut E) -> Done {
+    let n = args.words.len();
+    let (device_words, tail) = args.words.split_at(n - 2);
+    let setting = Setting::parse(&tail[0]).ok_or_else(|| {
+        Problem::usage(
+            "unknown_setting",
+            format!(
+                "\"{}\" is not a setting totem knows. Use {}, for example: totem set \"{}\" \
+                 brightness 40",
+                tail[0],
+                Setting::NAMES,
+                device_words.join(" ")
+            ),
+        )
+    })?;
+    let value = control::parse_value(&tail[1]).ok_or_else(|| {
+        Problem::usage(
+            "bad_value",
+            format!("\"{}\" is not a number. For example: totem set lamp {} 40", tail[1], setting.word().replace(' ', "-")),
+        )
+    })?;
+    let devices = hub.devices().await?;
+    let device = pick_device(&devices, device_words, "set")?;
+    run_action(hub, device, Action::Set(setting, value), args.wait.wait, out, err).await
+}
+
+fn alarm<'a>(devices: &'a [Device], words: &[String], verb: &str) -> Result<&'a Device, Problem> {
+    if !words.is_empty() {
+        return pick_device(devices, words, verb);
+    }
+    let alarms: Vec<&Device> = devices.iter().filter(|d| d.kind == DeviceKind::Alarm).collect();
+    match alarms.as_slice() {
+        [one] => Ok(one),
+        [] => Err(Problem::not_found(
+            "no_alarm",
+            "This home has no alarm. Run `totem devices` to see what it has.",
+        )),
+        many => {
+            let labels: Vec<String> = many.iter().map(|d| find::label(d)).collect();
+            Err(Problem::usage(
+                "ambiguous_device",
+                format!(
+                    "This home has {} alarms: {}. Say which one, for example: totem {verb} \"{}\"",
+                    labels.len(),
+                    labels.join(", "),
+                    labels[0]
+                ),
+            ))
+        }
+    }
+}
+
+pub async fn arm<W: Write, E: Write>(hub: &Hub, args: &ArmArgs, out: &mut W, err: &mut E) -> Done {
+    let mode = match args.mode {
+        CliArmMode::Home => ArmMode::Home,
+        CliArmMode::Away => ArmMode::Away,
+        CliArmMode::Night => ArmMode::Night,
+    };
+    let devices = hub.devices().await?;
+    let verb = format!("arm {}", mode.word());
+    let device = alarm(&devices, &args.device, &verb)?;
+    run_action(hub, device, Action::Arm(mode), args.wait.wait, out, err).await
+}
+
+pub async fn disarm<W: Write, E: Write>(hub: &Hub, args: &OptionalDeviceArgs, out: &mut W, err: &mut E) -> Done {
+    let devices = hub.devices().await?;
+    let device = alarm(&devices, &args.device, "disarm")?;
+    run_action(hub, device, Action::Disarm, args.wait.wait, out, err).await
+}
+
+// ---------------------------------------------------------------------------------------
+// Routines and scenes
+// ---------------------------------------------------------------------------------------
+
+/// Sends one routines-engine request and returns its answer's payload.
+async fn manage(hub: &Hub, schema: &str, payload: Value, what: &str) -> Result<Value, Problem> {
+    let body = SubmitRequestBody {
+        path: Path::new(ROUTINES_PATH).expect("static path valid"),
+        schema: SchemaName::parse(schema).expect("static schema valid"),
+        payload,
+        deadline_ms: 30_000,
+        caused_by: None,
+    };
+    let unavailable = || {
+        Problem::failed(
+            "routines_unavailable",
+            format!("{what} are not available on this hub: its routines engine is not running."),
+        )
+    };
+    let reply = match hub.client.send_request(&body).await {
+        Ok(reply) => reply,
+        Err(ClientError::Api { status: 400 | 404, code, .. })
+            if code == "unknown_path" || code == "unknown_device" =>
+        {
+            return Err(unavailable())
+        }
+        Err(e) => return Err(hub.problem(&e)),
+    };
+    match &reply.outcome.kind {
+        EventKind::Rejection { reason: RejectionReason::NoRoute, .. } => Err(unavailable()),
+        EventKind::Rejection { reason: RejectionReason::Denied { .. }, .. } => Err(Problem::new(
+            Exit::NotAllowed,
+            "not_allowed",
+            format!("This access token is not allowed to see or run {}. Ask the hub's owner for access.", what.to_lowercase()),
+        )),
+        EventKind::Rejection { .. } => Err(Problem::failed(
+            "routines_busy",
+            "The routines engine didn't answer in time. Try again.",
+        )),
+        _ => {
+            let payload = reply.outcome.payload.clone();
+            if payload.get("ok").and_then(Value::as_bool) == Some(false) {
+                let message = payload
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("The routines engine refused the request.");
+                return Err(Problem::failed("refused", sanitize_terminal(message)));
+            }
+            Ok(payload)
+        }
+    }
+}
+
+/// A calm title from an id: `flow-garage-motion` -> `Garage Motion`.
+fn title_from_id(id: &str) -> String {
+    let trimmed = id
+        .strip_prefix("flow-")
+        .or_else(|| id.strip_prefix("scene-"))
+        .unwrap_or(id);
+    trimmed
+        .split(['-', '_', '.'])
+        .filter(|w| !w.is_empty())
+        .map(text::capitalize)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn display_name(item: &Value) -> String {
+    let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
+    item.get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| title_from_id(id))
+}
+
+pub async fn routines<W: Write>(hub: &Hub, out: &mut W) -> Done {
+    let payload = manage(hub, ROUTINE_LIST, json!({}), "Routines").await?;
+    let flows = payload.get("flows").and_then(Value::as_array).cloned().unwrap_or_default();
+    let list: Vec<Value> = flows
+        .iter()
+        .map(|f| {
+            json!({
+                "id": f.get("id").cloned().unwrap_or(Value::Null),
+                "name": display_name(f),
+                "enabled": f.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+            })
+        })
+        .collect();
+    if hub.json {
+        return json_out(out, &json!({ "routines": list }));
+    }
+    if list.is_empty() {
+        return print(out, "No routines yet. Create one in the Totem app under Routines.\n");
+    }
+    let rows: Vec<Vec<String>> = list
+        .iter()
+        .map(|r| {
+            let on = r["enabled"].as_bool().unwrap_or(true);
+            vec![
+                r["name"].as_str().unwrap_or_default().to_owned(),
+                if on { "On" } else { "Off" }.to_owned(),
+            ]
+        })
+        .collect();
+    print(out, &text::table(&["Routine", "State"], &rows))
+}
+
+pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &mut W) -> Done {
+    let payload = manage(hub, SCENE_LIST, json!({}), "Scenes").await?;
+    let scenes = payload.get("scenes").and_then(Value::as_array).cloned().unwrap_or_default();
+    let Some(ScenesCommand::Activate { scene }) = command else {
+        let list: Vec<Value> = scenes
+            .iter()
+            .map(|s| {
+                json!({
+                    "id": s.get("id").cloned().unwrap_or(Value::Null),
+                    "name": display_name(s),
+                    "devices": s.get("entries").and_then(Value::as_array).map_or(0, Vec::len),
+                })
+            })
+            .collect();
+        if hub.json {
+            return json_out(out, &json!({ "scenes": list }));
+        }
+        if list.is_empty() {
+            return print(out, "No scenes yet. Save one in the Totem app under Routines.\n");
+        }
+        let rows: Vec<Vec<String>> = list
+            .iter()
+            .map(|s| {
+                vec![
+                    s["name"].as_str().unwrap_or_default().to_owned(),
+                    s["devices"].as_u64().unwrap_or(0).to_string(),
+                ]
+            })
+            .collect();
+        return print(out, &text::table(&["Scene", "Devices"], &rows));
+    };
+
+    let query = scene.join(" ");
+    let wanted = find::normalize(&query);
+    let matches: Vec<&Value> = scenes
+        .iter()
+        .filter(|s| {
+            find::normalize(&display_name(s)) == wanted
+                || s.get("id").and_then(Value::as_str).is_some_and(|id| find::normalize(id) == wanted)
+        })
+        .collect();
+    let chosen = match matches.as_slice() {
+        [one] => *one,
+        [] => {
+            let names: Vec<String> = scenes.iter().map(display_name).collect();
+            let hint = if names.is_empty() {
+                " This hub has no scenes yet.".to_owned()
+            } else {
+                format!(" The scenes are: {}.", names.join(", "))
+            };
+            return Err(Problem::not_found(
+                "unknown_scene",
+                format!("No scene is called \"{query}\".{hint}"),
+            ));
+        }
+        _ => {
+            return Err(Problem::usage(
+                "ambiguous_scene",
+                format!("More than one scene is called \"{query}\". Rename one in the app."),
+            ))
+        }
+    };
+    let id = chosen.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let name = display_name(chosen);
+    let result = manage(hub, SCENE_ACTIVATE, json!({ "id": id }), "Scenes").await?;
+    let count = |key: &str| result.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let (requested, confirmed, rejected) = (count("requested"), count("confirmed"), count("rejected"));
+    if hub.json {
+        return json_out(
+            out,
+            &json!({
+                "ok": true,
+                "scene": { "id": id, "name": name },
+                "requested": requested,
+                "confirmed": confirmed,
+                "rejected": rejected,
+                "unresolved": count("unresolved"),
+            }),
+        );
+    }
+    let mut line = format!("Activated {name}: {confirmed} of {requested} devices changed");
+    if rejected > 0 {
+        line.push_str(&format!(", {rejected} refused"));
+    }
+    line.push('\n');
+    print(out, &line)
+}
+
+// ---------------------------------------------------------------------------------------
+// Approvals
+// ---------------------------------------------------------------------------------------
+
+fn approval_rows(list: &[PendingApproval], now: i64) -> Vec<Vec<String>> {
+    list.iter()
+        .map(|a| {
+            vec![
+                text::short_id(a),
+                a.device_name.clone(),
+                text::approval_change(a),
+                a.requested_by.clone(),
+                text::time_until(now, a.expires_ms),
+            ]
+        })
+        .collect()
+}
+
+pub async fn approvals<W: Write>(hub: &Hub, command: Option<&ApprovalsCommand>, out: &mut W) -> Done {
+    let list = hub
+        .client
+        .list_approvals()
+        .await
+        .map_err(|e| hub.problem(&e))?
+        .approvals;
+    let Some(command) = command else {
+        if hub.json {
+            return json_out(out, &json!({ "approvals": list }));
+        }
+        if list.is_empty() {
+            return print(out, "Nothing is waiting for approval.\n");
+        }
+        return print(
+            out,
+            &text::table(
+                &["Id", "Device", "Change", "Requested by", "Expires"],
+                &approval_rows(&list, now_ms()),
+            ),
+        );
+    };
+    let (id, allow, reason) = match command {
+        ApprovalsCommand::Allow { id } => (id, true, None),
+        ApprovalsCommand::Deny { id, reason } => (id, false, reason.clone()),
+    };
+    let wanted = id.trim().to_ascii_lowercase();
+    let found: Vec<&PendingApproval> = list
+        .iter()
+        .filter(|a| !wanted.is_empty() && a.id.to_string().starts_with(&wanted))
+        .collect();
+    let pending = match found.as_slice() {
+        [one] => *one,
+        [] => {
+            return Err(Problem::not_found(
+                "unknown_approval",
+                format!(
+                    "No approval {id} is waiting. It may have been answered or expired; run \
+                     `totem approvals` to see what is."
+                ),
+            ))
+        }
+        _ => {
+            return Err(Problem::usage(
+                "ambiguous_approval",
+                format!("More than one approval starts with {id}. Type more of its id."),
+            ))
+        }
+    };
+    if allow && pending.change.is_none() {
+        return Err(Problem::failed(
+            "change_unknown",
+            format!(
+                "The hub can't say exactly what approval {} would change, so it can't be allowed \
+                 from here. Deny it with `totem approvals deny {}`.",
+                text::short_id(pending),
+                text::short_id(pending)
+            ),
+        ));
+    }
+    hub.client
+        .answer_approval(pending, allow, reason)
+        .await
+        .map_err(|e| hub.problem(&e))?;
+    let decision = if allow { "allowed" } else { "denied" };
+    if hub.json {
+        return json_out(
+            out,
+            &json!({ "ok": true, "decision": decision, "approval": pending }),
+        );
+    }
+    print(
+        out,
+        &format!(
+            "{}: {} on {}, requested by {}\n",
+            text::capitalize(decision),
+            text::approval_change(pending),
+            pending.device_name,
+            pending.requested_by
+        ),
+    )
+}
+
+// ---------------------------------------------------------------------------------------
+// Live activity
+// ---------------------------------------------------------------------------------------
+
+fn clock(at: DateTime<Utc>) -> String {
+    at.with_timezone(&Local).format("%H:%M:%S").to_string()
+}
+
+pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mut W, err: &mut E) -> Done {
+    let mut known: BTreeMap<String, Device> = hub
+        .devices()
+        .await?
+        .into_iter()
+        .map(|d| (d.path.as_str().to_owned(), d))
+        .collect();
+    let room = match &args.room {
+        Some(room) => {
+            let rooms = hub.client.list_rooms().await.map_err(|e| hub.problem(&e))?.rooms;
+            match find::find_room(&rooms, room) {
+                Found::One(r) => Some(r.name.clone()),
+                _ => {
+                    return Err(Problem::not_found(
+                        "unknown_room",
+                        format!("No room is called \"{room}\". Run `totem rooms` to see them all."),
+                    ))
+                }
+            }
+        }
+        None => None,
+    };
+    let query = EventStreamQuery {
+        path_glob: Some("/**".to_owned()),
+        schema: Some("*".to_owned()),
+        delivery: Some("latest".to_owned()),
+        capacity: None,
+        include_retained: Some(false),
+    };
+    let mut stream = hub.client.watch_events(&query).await.map_err(|e| hub.problem(&e))?;
+    let mut lines = 0usize;
+    while let Some(message) = stream.next_message().await {
+        let frame = match message.map_err(|e| hub.problem(&e))? {
+            SseMessage::Control(StreamControl::Connected { .. }) => {
+                if !hub.json {
+                    let _ = writeln!(err, "Watching activity at {}. Press Ctrl-C to stop.", hub.conn.url);
+                }
+                continue;
+            }
+            SseMessage::Control(StreamControl::Lagged { .. }) => {
+                if !hub.json {
+                    let _ = writeln!(err, "Some activity arrived too fast to show and was skipped.");
+                }
+                continue;
+            }
+            SseMessage::Control(StreamControl::Revoked { .. }) => {
+                return Err(hub.problem(&ClientError::StreamRevoked { reason: String::new() }));
+            }
+            SseMessage::Control(StreamControl::Heartbeat { .. }) => continue,
+            SseMessage::Event(frame) => frame,
+        };
+        let event = frame.event;
+        let time = event.timestamp;
+        let path = event.path.as_str().to_owned();
+        let schema = event.schema.as_str().to_owned();
+
+        let line: Option<(Value, String)> = if schema == "grant.ask@1" {
+            serde_json::from_value::<GrantAskPayload>(event.payload.clone()).ok().map(|ask| {
+                let device = known
+                    .get(ask.path.as_str())
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| ask.path.as_str().rsplit('/').next().unwrap_or("").replace('-', " "));
+                let short: String = ask.approval_id.to_string().chars().take(8).collect();
+                (
+                    json!({ "type": "approval", "time": time, "approval_id": ask.approval_id, "device": device }),
+                    format!("{}  Needs approval  A change to {device} is waiting: totem approvals allow {short}", clock(time)),
+                )
+            })
+        } else if schema == "integration.status@1" {
+            serde_json::from_value::<IntegrationStatus>(event.payload.clone()).ok().map(|status| {
+                let detail = text::integration_detail(&status, now_ms());
+                let state = text::integration_state(status.state);
+                let words = if detail.is_empty() { state.to_owned() } else { format!("{state}, {detail}") };
+                (
+                    json!({ "type": "integration", "time": time, "integration": status }),
+                    format!("{}  Integration  {}: {words}", clock(time), status.name),
+                )
+            })
+        } else if matches!(event.kind, EventKind::Fact)
+            && (known.contains_key(&path)
+                || !["/system/", "/adapters/", "/principals/"]
+                    .iter()
+                    .any(|prefix| path.starts_with(prefix)))
+        {
+            // A device's state changed (or a new device appeared): reread the hub's own words
+            // for it and show the line only when they changed.
+            let fresh = hub.devices().await?;
+            let mut changed = None;
+            for device in fresh {
+                let key = device.path.as_str().to_owned();
+                let before = known.get(&key).map(|d| d.summary.clone());
+                if key == path && before.as_deref() != Some(device.summary.as_str()) {
+                    changed = Some((device.clone(), before.is_none()));
+                }
+                known.insert(key, device);
+            }
+            changed.map(|(device, added)| {
+                let summary = if added { format!("Added: {}", device.summary) } else { device.summary.clone() };
+                (
+                    json!({
+                        "type": "device",
+                        "time": time,
+                        "device": { "id": device.id, "name": device.name, "room": device.room },
+                        "summary": device.summary,
+                        "state": device.state,
+                    }),
+                    format!("{}  {}  {}  {summary}", clock(time), device.room, device.name),
+                )
+            })
+        } else {
+            None
+        };
+
+        let Some((value, human)) = line else { continue };
+        if let Some(room) = &room {
+            let in_room = value
+                .get("device")
+                .and_then(|d| d.get("room"))
+                .and_then(Value::as_str)
+                .is_some_and(|r| r == room);
+            if !in_room {
+                continue;
+            }
+        }
+        if hub.json {
+            write_ndjson(out, &value).map_err(io)?;
+        } else {
+            print(out, &format!("{}\n", sanitize_terminal(&human)))?;
+            out.flush().map_err(io)?;
+        }
+        lines += 1;
+        if args.limit.is_some_and(|limit| lines >= limit) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routine_and_scene_titles_read_as_words() {
+        assert_eq!(title_from_id("flow-garage-motion"), "Garage Motion");
+        assert_eq!(title_from_id("movie_night"), "Movie Night");
+        assert_eq!(display_name(&json!({"id": "x", "name": " Good night "})), "Good night");
+        assert_eq!(display_name(&json!({"id": "scene-wake-up"})), "Wake Up");
+    }
+}

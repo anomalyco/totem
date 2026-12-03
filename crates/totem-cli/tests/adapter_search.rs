@@ -189,6 +189,7 @@ fn keyring_for(keypair: &SigningKeyPair) -> TrustedKeyRing {
 /// Runs `totem adapter search` with the positional query, both required paths and `extra` flags.
 fn search(index: &FsPath, keys: &FsPath, query: &str, extra: &[&str]) -> Output {
     let mut args: Vec<String> = vec![
+        "dev".to_string(),
         "adapter".to_string(),
         "search".to_string(),
         query.to_string(),
@@ -403,6 +404,7 @@ fn missing_trusted_keys_flag_is_rejected() {
     let (index_path, _keys_path) = signed_index_fixture(&dir);
 
     let args = vec![
+        "dev".to_string(),
         "adapter".to_string(),
         "search".to_string(),
         "alpha".to_string(),

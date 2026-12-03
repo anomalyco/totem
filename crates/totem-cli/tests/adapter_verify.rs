@@ -230,7 +230,8 @@ struct Run {
 
 fn run_verify(args: &[String]) -> Run {
     let mut command = Command::new(totem_bin());
-    command.arg("adapter").arg("verify");
+    command.arg("dev")
+        .arg("adapter").arg("verify");
     for arg in args {
         command.arg(arg);
     }
@@ -1083,7 +1084,7 @@ fn signed_local_unverified_package_is_not_publishable() {
 fn clap_usage_error_exits_64_while_escalation_still_exits_two() {
     // An unknown flag is a usage error: exit 64, never the escalation code 2.
     let usage = Command::new(totem_bin())
-        .args(["adapter", "verify", "--no-such-flag"])
+        .args(["dev", "adapter", "verify", "--no-such-flag"])
         .output()
         .expect("totem binary should be spawnable");
     assert_eq!(
@@ -1125,6 +1126,7 @@ fn clap_usage_error_exits_64_while_escalation_still_exits_two() {
     std::fs::write(&new_path, serde_json::to_string_pretty(&new).unwrap()).unwrap();
 
     let escalation = Command::new(totem_bin())
+        .arg("dev")
         .arg("adapter")
         .arg("diff")
         .arg(&old_path)
@@ -1201,6 +1203,7 @@ fn bidi_override_in_an_adapter_name_never_reaches_stdout() {
     std::fs::write(&new_path, serde_json::to_string_pretty(&new).unwrap()).unwrap();
 
     let out = Command::new(totem_bin())
+        .arg("dev")
         .arg("adapter")
         .arg("diff")
         .arg(&old_path)

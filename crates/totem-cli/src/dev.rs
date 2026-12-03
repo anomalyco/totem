@@ -1,0 +1,174 @@
+//! `totem dev`: the raw API for developers, unchanged from the earlier top-level commands.
+
+use std::io::{BufRead, Write};
+
+use totem_client::{clamp_deadline_ms, SseMessage, TotemClient};
+use totem_protocol::{
+    ApprovalDecisionRequest, CorrelationId, EmitEventRequest, EventId, EventStreamQuery, Path,
+    SchemaName, StreamControl, SubmitRequestBody,
+};
+
+use crate::adapter::{self, AdapterOutcome};
+use crate::cli::DevCommand;
+use crate::format;
+use crate::CliError;
+
+/// Runs one `totem dev` command. `client` is only built for commands that talk to the hub.
+pub async fn run<R: BufRead, W: Write, E: Write>(
+    command: DevCommand,
+    client: impl FnOnce() -> Result<TotemClient, CliError>,
+    json: bool,
+    input: &mut R,
+    out: &mut W,
+    err: &mut E,
+) -> Result<(), CliError> {
+    // `totem dev adapter` is strictly offline: it never needs a hub address or token.
+    if let DevCommand::Adapter(args) = &command {
+        let outcome = adapter::run(&args.command, json, out)?;
+        return match outcome {
+            AdapterOutcome::Success => Ok(()),
+            other => Err(CliError::AdapterExit {
+                code: other.exit_code(),
+                message: other.message().to_string(),
+            }),
+        };
+    }
+
+    let client = client()?;
+
+    match command {
+        DevCommand::Health => {
+            let resp = client.health().await?;
+            format::write_health(out, &resp, json)?;
+        }
+        DevCommand::Openapi => {
+            let spec = client.openapi().await?;
+            format::write_json(out, &spec)?;
+        }
+        DevCommand::Paths => {
+            let resp = client.list_paths().await?;
+            format::write_paths(out, &resp, json)?;
+        }
+        DevCommand::Schemas => {
+            let resp = client.list_schemas().await?;
+            format::write_schemas(out, &resp, json)?;
+        }
+        DevCommand::Grants => {
+            let resp = client.list_grants().await?;
+            format::write_grants(out, &resp, json)?;
+        }
+        DevCommand::Watch(args) => {
+            let query = EventStreamQuery {
+                path_glob: Some(args.pattern),
+                schema: Some(args.schema),
+                delivery: args.delivery,
+                capacity: None,
+                include_retained: Some(!args.no_retained),
+            };
+            let mut stream = client.watch_events(&query).await?;
+            let mut seen_events = 0usize;
+
+            while let Some(item) = stream.next_message().await {
+                match item? {
+                    SseMessage::Control(ctrl) => {
+                        let is_revoked = matches!(ctrl, StreamControl::Revoked { .. });
+                        format::write_stream_control(out, err, &ctrl, json)?;
+                        if is_revoked {
+                            break;
+                        }
+                    }
+                    SseMessage::Event(frame) => {
+                        format::write_stream_event(out, &frame, json)?;
+                        seen_events += 1;
+                        if let Some(limit) = args.limit {
+                            if seen_events >= limit {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        DevCommand::Emit(args) => {
+            let path = Path::new(&args.path).map_err(|e| CliError::InvalidArg(e.to_string()))?;
+            let schema =
+                SchemaName::parse(&args.schema).map_err(|e| CliError::InvalidArg(e.to_string()))?;
+            let payload: serde_json::Value = serde_json::from_str(&args.payload)
+                .map_err(|e| CliError::InvalidArg(format!("invalid JSON payload: {e}")))?;
+
+            let body = EmitEventRequest {
+                path,
+                schema,
+                payload,
+                caused_by: args.caused_by.map(EventId),
+                idempotency_key: args.idempotency_key,
+            };
+            let resp = client.emit_event(&body).await?;
+            format::write_emit_response(out, &resp, json)?;
+        }
+        DevCommand::Request(args) => {
+            let path = Path::new(&args.path).map_err(|e| CliError::InvalidArg(e.to_string()))?;
+            let schema =
+                SchemaName::parse(&args.schema).map_err(|e| CliError::InvalidArg(e.to_string()))?;
+            let payload: serde_json::Value = serde_json::from_str(&args.payload)
+                .map_err(|e| CliError::InvalidArg(format!("invalid JSON payload: {e}")))?;
+
+            let body = SubmitRequestBody {
+                path,
+                schema,
+                payload,
+                deadline_ms: clamp_deadline_ms(args.timeout_ms),
+                caused_by: args.caused_by.map(EventId),
+            };
+            let resp = client.send_request(&body).await?;
+            format::write_request_response(out, &resp, json)?;
+        }
+        DevCommand::Approve(args) => {
+            let expires_at = args.expires_at;
+            let correlation_id = CorrelationId(args.correlation_id);
+            let approved = !args.deny;
+
+            // Always show clear approval details to stderr before submitting/confirming
+            // (writing to stderr preserves pure JSON on stdout when `--json` is used).
+            format::write_approval_review(
+                err,
+                args.approval_id,
+                correlation_id,
+                &args.payload_hash,
+                expires_at,
+                approved,
+                args.reason.as_deref(),
+            )?;
+
+            if !args.yes {
+                let verb = if approved { "approval" } else { "denial" };
+                write!(err, "Confirm {verb}? [y/N]: ")?;
+                err.flush()?;
+
+                let mut answer = String::new();
+                input.read_line(&mut answer)?;
+                let trimmed = answer.trim();
+                if !trimmed.eq_ignore_ascii_case("y") && !trimmed.eq_ignore_ascii_case("yes") {
+                    return Err(CliError::Cancelled);
+                }
+            }
+
+            let body = ApprovalDecisionRequest {
+                correlation_id,
+                payload_hash: args.payload_hash,
+                expires_at,
+                approved,
+                reason: args.reason,
+            };
+            let resp = client.approve(args.approval_id, &body).await?;
+            format::write_approval_response(out, &resp, json)?;
+        }
+        DevCommand::Adapter(_) => {
+            return Err(CliError::InvalidArg(
+                "adapter commands never contact a Totem hub".to_string(),
+            ));
+        }
+    }
+
+    Ok(())
+}

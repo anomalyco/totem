@@ -1,50 +1,96 @@
 //! `totem` binary entry point.
+//!
+//! Exit codes: 0 done, 1 failed, 2 usage, 3 can't reach the hub, 4 not signed in or not
+//! allowed, 5 not found. `totem dev` keeps its own codes: a usage error there exits 64,
+//! because `totem dev adapter diff --fail-on-escalation` uses 2 for an escalation and
+//! `totem dev adapter verify` uses 3 for a revoked package.
 
+use std::ffi::OsString;
 use std::io::{self, Write as _};
 use std::process::ExitCode;
 
 use clap::Parser;
 use totem_cli::cli::Cli;
 use totem_cli::format::sanitize_terminal;
-use totem_cli::{run_cli, CliError};
-use totem_client::ClientError;
+use totem_cli::problem::{Exit, Problem};
+
+/// Whether the first word that is not a flag (or a flag's value) is `dev`.
+fn is_dev(args: &[OsString]) -> bool {
+    let mut skip_next = false;
+    for arg in args.iter().skip(1) {
+        let text = arg.to_string_lossy();
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(text.as_ref(), "--url" | "--token" | "--config") {
+            skip_next = true;
+            continue;
+        }
+        if text.starts_with('-') {
+            continue;
+        }
+        return text == "dev";
+    }
+    false
+}
+
+/// The first line of a clap error, without its `error: ` prefix.
+fn usage_message(err: &clap::Error) -> String {
+    let rendered = err.render().to_string();
+    let first = rendered.lines().next().unwrap_or("").trim();
+    let first = first.strip_prefix("error: ").unwrap_or(first);
+    let mut message = totem_cli::home::text::capitalize(first);
+    if !message.ends_with('.') {
+        message.push('.');
+    }
+    message.push_str(" Run `totem --help` to see how to use it.");
+    message
+}
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    // A clap usage error must not share an exit code with a capability escalation: exit code 2 is
-    // reserved for `totem adapter diff --fail-on-escalation`, so a typo exits 64 (EX_USAGE) while
-    // `--help` and `--version` (which clap writes to stdout) still exit 0.
-    let cli = match Cli::try_parse() {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let json = args.iter().any(|a| a == "--json");
+    let cli = match Cli::try_parse_from(&args) {
         Ok(cli) => cli,
         Err(err) => {
-            let _ = err.print();
-            return ExitCode::from(if err.use_stderr() { 64 } else { 0 });
+            // `--help` and `--version` are not errors: clap prints them to stdout.
+            if !err.use_stderr() {
+                let _ = err.print();
+                return ExitCode::SUCCESS;
+            }
+            let code = if is_dev(&args) { 64 } else { Exit::Usage.code() };
+            if json {
+                let problem = Problem::usage("usage", usage_message(&err));
+                let _ = writeln!(io::stdout(), "{}", problem.to_json());
+            } else {
+                let _ = err.print();
+            }
+            return ExitCode::from(code);
         }
     };
+
     let stdin = io::stdin();
-    let mut stdin_lock = stdin.lock();
+    let mut input = stdin.lock();
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
 
-    match run_cli(cli, &mut stdin_lock, &mut stdout, &mut stderr).await {
+    match totem_cli::run(cli, &mut input, &mut stdout, &mut stderr).await {
         Ok(()) => ExitCode::SUCCESS,
-        Err(CliError::AdapterExit { code, message }) => {
-            let _ = writeln!(stderr, "error: {}", sanitize_terminal(&message));
-            ExitCode::from(code)
+        Err(problem) if problem.raw_exit.is_some() => {
+            // `totem dev adapter` keeps its earlier output, with its report on stdout untouched.
+            let _ = writeln!(stderr, "error: {}", sanitize_terminal(&problem.message));
+            ExitCode::from(problem.exit_code())
         }
-        Err(err) => {
-            // Errors can embed server-supplied text, so strip ANSI escapes and control
-            // characters before they reach the operator's terminal.
-            if matches!(&err, CliError::Client(ClientError::MissingToken)) {
-                let _ = writeln!(
-                    stderr,
-                    "error: {} (pass --token or set TOTEM_TOKEN)",
-                    sanitize_terminal(&err.to_string())
-                );
+        Err(problem) => {
+            if json {
+                let _ = writeln!(stdout, "{}", problem.to_json());
             } else {
-                let _ = writeln!(stderr, "error: {}", sanitize_terminal(&err.to_string()));
+                // Problems can carry text from the hub: strip terminal escapes first.
+                let _ = writeln!(stderr, "{}", sanitize_terminal(&problem.message));
             }
-            ExitCode::FAILURE
+            ExitCode::from(problem.exit_code())
         }
     }
 }

@@ -66,6 +66,7 @@ fn keygen(dir: &TempDir, key_id: &str, roles: &[&str], tiers: &[&str]) -> (PathB
     let private = dir.path().join(format!("{key_id}.private.json"));
     let public = dir.path().join(format!("{key_id}.public.json"));
     let mut args: Vec<String> = vec![
+        "dev".to_string(),
         "adapter".to_string(),
         "keygen".to_string(),
         "--key-id".to_string(),
@@ -101,6 +102,7 @@ fn sign_args(
     artifact: Option<&FsPath>,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
+        "dev".to_string(),
         "adapter".to_string(),
         "sign".to_string(),
         "--key".to_string(),
@@ -181,6 +183,7 @@ fn keygen_writes_both_files_and_keeps_private_material_private() {
 
     let args = vec![
         "--json".to_string(),
+        "dev".to_string(),
         "adapter".to_string(),
         "keygen".to_string(),
         "--key-id".to_string(),
@@ -274,6 +277,7 @@ fn keygen_refuses_to_overwrite_an_existing_private_file() {
     // Same private path, fresh public path: the refusal must come from the private file.
     let second_public = dir.path().join("second.public.json");
     let args = vec![
+        "dev".to_string(),
         "adapter".to_string(),
         "keygen".to_string(),
         "--key-id".to_string(),
@@ -313,6 +317,7 @@ fn keygen_refuses_to_overwrite_an_existing_public_keyring() {
 
     let second_private = dir.path().join("second.private.json");
     let args = vec![
+        "dev".to_string(),
         "adapter".to_string(),
         "keygen".to_string(),
         "--key-id".to_string(),
@@ -347,6 +352,7 @@ fn keygen_refuses_a_package_role_without_trust_tiers() {
     let public = dir.path().join("no-tiers.public.json");
 
     let args = vec![
+        "dev".to_string(),
         "adapter".to_string(),
         "keygen".to_string(),
         "--key-id".to_string(),
@@ -379,7 +385,8 @@ fn keygen_rejects_a_malformed_key_id() {
         let private = dir.path().join("bad.private.json");
         let public = dir.path().join("bad.public.json");
         let args = vec![
-            "adapter".to_string(),
+            "dev".to_string(),
+        "adapter".to_string(),
             "keygen".to_string(),
             "--key-id".to_string(),
             bad.to_string(),
@@ -400,6 +407,7 @@ fn keygen_rejects_a_malformed_key_id() {
 
     let long = "k".repeat(129);
     let args = vec![
+        "dev".to_string(),
         "adapter".to_string(),
         "keygen".to_string(),
         "--key-id".to_string(),
@@ -425,7 +433,8 @@ fn keygen_refuses_equal_private_and_public_paths() {
 
     let args = |private: &FsPath, public: &FsPath| -> Vec<String> {
         vec![
-            "adapter".to_string(),
+            "dev".to_string(),
+        "adapter".to_string(),
             "keygen".to_string(),
             "--key-id".to_string(),
             "registry-ci-2026".to_string(),
@@ -493,6 +502,7 @@ fn keygen_refuses_a_dangling_symlink_public_path() {
     );
 
     let args = vec![
+        "dev".to_string(),
         "adapter".to_string(),
         "keygen".to_string(),
         "--key-id".to_string(),
@@ -543,7 +553,8 @@ fn keygen_leaves_no_private_key_when_the_public_write_fails() {
 
     let args = |private: &FsPath, public: &FsPath| -> Vec<String> {
         vec![
-            "adapter".to_string(),
+            "dev".to_string(),
+        "adapter".to_string(),
             "keygen".to_string(),
             "--key-id".to_string(),
             "registry-ci-2026".to_string(),
@@ -785,6 +796,7 @@ fn keygen_refuses_a_dangling_symlink_private_path() {
     );
 
     let args = vec![
+        "dev".to_string(),
         "adapter".to_string(),
         "keygen".to_string(),
         "--key-id".to_string(),
@@ -1301,6 +1313,7 @@ fn keygen_sign_verify_round_trip_using_only_the_cli() {
 
     // And the CLI's own search command agrees with the library.
     let args = vec![
+        "dev".to_string(),
         "adapter".to_string(),
         "search".to_string(),
         "alpha".to_string(),

@@ -37,6 +37,7 @@ fn adapter_sdk_dir() -> PathBuf {
 fn try_run_new(out_dir: &Path, name: &str, kind: &str, extra: &[&str]) -> std::io::Result<Output> {
     let mut command = Command::new(totem_bin());
     command
+        .arg("dev")
         .arg("adapter")
         .arg("new")
         .arg(name)
@@ -788,6 +789,7 @@ fn a_render_failure_leaves_an_existing_project_untouched() {
 
     let mut command = Command::new(totem_bin());
     command
+        .arg("dev")
         .arg("adapter")
         .arg("new")
         .arg("demo")
@@ -831,6 +833,7 @@ fn an_sdk_directory_with_the_wrong_package_name_is_refused() {
     // The adapter SDK is not the guest SDK.
     let mut command = Command::new(totem_bin());
     command
+        .arg("dev")
         .arg("adapter")
         .arg("new")
         .arg("demo")
@@ -873,6 +876,7 @@ fn an_auto_detected_sdk_with_the_wrong_package_name_is_refused() {
 
     let output = Command::new(totem_bin())
         .current_dir(&out)
+        .arg("dev")
         .arg("adapter")
         .arg("new")
         .arg("demo")
@@ -912,6 +916,7 @@ fn auto_detection_never_walks_past_a_repository_boundary() {
 
     let output = Command::new(totem_bin())
         .current_dir(&out)
+        .arg("dev")
         .arg("adapter")
         .arg("new")
         .arg("demo")
@@ -1228,6 +1233,7 @@ fn scaffolding_inside_this_repo_emits_relative_sdk_paths() {
     let mut command = Command::new(totem_bin());
     command
         .current_dir(temp.path())
+        .arg("dev")
         .arg("adapter")
         .arg("new")
         .arg("inrepo")
@@ -1283,6 +1289,7 @@ fn an_undetectable_sdk_fails_before_writing_anything() {
 
     let output = Command::new(totem_bin())
         .current_dir(temp.path())
+        .arg("dev")
         .arg("adapter")
         .arg("new")
         .arg("demo")
@@ -1332,7 +1339,8 @@ fn generated_sources_avoid_forbidden_words_and_machine_paths() {
         let mut command = Command::new(totem_bin());
         command
             .current_dir(temp.path())
-            .arg("adapter")
+            .arg("dev")
+        .arg("adapter")
             .arg("new")
             .arg(&name)
             .arg("--kind")
@@ -1384,7 +1392,8 @@ fn every_scaffolded_kind_builds_for_wasm_and_passes_its_own_tests() {
         let mut command = Command::new(totem_bin());
         command
             .current_dir(temp.path())
-            .arg("adapter")
+            .arg("dev")
+        .arg("adapter")
             .arg("new")
             .arg(&name)
             .arg("--kind")

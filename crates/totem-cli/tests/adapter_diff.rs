@@ -56,7 +56,7 @@ fn write_fixture(dir: &Path, name: &str, value: &Value) -> PathBuf {
 
 fn run_diff(args: &[&str]) -> Output {
     Command::new(totem_bin())
-        .args(["adapter", "diff"])
+        .args(["dev", "adapter", "diff"])
         .args(args)
         .output()
         .expect("spawn totem binary")

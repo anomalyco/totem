@@ -6,24 +6,42 @@ use chrono::{DateTime, Utc};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use uuid::Uuid;
 
-/// Command-line client for Totem over the public HTTP and SSE API.
-#[derive(Debug, Parser)]
-#[command(name = "totem", version, about = "Totem CLI client")]
-pub struct Cli {
-    /// Base URL of the Totem HTTP server.
-    #[arg(
-        long,
-        env = "TOTEM_URL",
-        default_value = "http://127.0.0.1:8080",
-        global = true
-    )]
-    pub url: String,
+/// Exit codes, shown at the end of `totem --help`.
+pub const EXIT_CODES: &str = "Exit codes: 0 done, 1 failed, 2 usage, 3 can't reach the hub, \
+4 not signed in or not allowed, 5 not found.";
 
-    /// Capability token for authenticated requests (Bearer token).
-    #[arg(long, env = "TOTEM_TOKEN", global = true)]
+const ABOUT: &str = "Control your Totem home from the terminal.";
+
+const LONG_ABOUT: &str = "Control your Totem home from the terminal.
+
+On the hub's own machine no flags are needed: totem finds the hub's address and access \
+token the same way totemd finds its configuration. Elsewhere, pass --url and --token (or \
+set TOTEM_URL and TOTEM_TOKEN). Name devices the way the app does, by name or as \
+Room/Name, in any case.";
+
+/// `totem`: everyday control of a Totem home, plus `totem dev` for developers.
+#[derive(Debug, Parser)]
+#[command(
+    name = "totem",
+    version,
+    about = ABOUT,
+    long_about = LONG_ABOUT,
+    after_help = EXIT_CODES
+)]
+pub struct Cli {
+    /// The hub's address [default: the hub on this machine, or http://127.0.0.1:8787]
+    #[arg(long, env = "TOTEM_URL", global = true, value_name = "URL")]
+    pub url: Option<String>,
+
+    /// Access token [default: the hub's own token, when the hub runs on this machine]
+    #[arg(long, env = "TOTEM_TOKEN", global = true, hide_env_values = true)]
     pub token: Option<String>,
 
-    /// Emit machine-readable JSON output for scripting.
+    /// The hub's configuration file, used to find its address and token
+    #[arg(long, global = true, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    /// Print JSON instead of text, for scripts (errors too)
     #[arg(long, global = true)]
     pub json: bool,
 
@@ -31,36 +49,250 @@ pub struct Cli {
     pub command: Command,
 }
 
+/// Everyday commands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Check bus and server adapter health.
+    /// Show the hub, its version, its integrations and anything that needs attention
+    Status,
+
+    /// List devices and their state
+    Devices(DevicesArgs),
+
+    /// List rooms
+    Rooms,
+
+    /// Turn a device on
+    On(DeviceArgs),
+
+    /// Turn a device off
+    Off(DeviceArgs),
+
+    /// Turn a device on if it is off, off if it is on
+    Toggle(DeviceArgs),
+
+    /// Change a setting, for example: totem set kitchen light brightness 40
+    #[command(
+        after_help = "Settings: brightness (0 to 100), temperature (degrees C), position (0 to \
+100, percent open), volume (0 to 100), speed (0 to 100), color-temp (kelvin)."
+    )]
+    Set(SetArgs),
+
+    /// Lock a lock
+    Lock(DeviceArgs),
+
+    /// Unlock a lock
+    Unlock(DeviceArgs),
+
+    /// Open a door, shade, blind or valve
+    Open(DeviceArgs),
+
+    /// Close a door, shade, blind or valve
+    Close(DeviceArgs),
+
+    /// Arm the alarm: home, away or night
+    Arm(ArmArgs),
+
+    /// Disarm the alarm
+    Disarm(OptionalDeviceArgs),
+
+    /// List routines
+    Routines,
+
+    /// List scenes, or activate one
+    Scenes(ScenesArgs),
+
+    /// List changes waiting for your approval, or allow or deny one
+    Approvals(ApprovalsArgs),
+
+    /// List integrations and whether they are working
+    Integrations,
+
+    /// Follow what happens in the home as it happens (Ctrl-C to stop)
+    Watch(HomeWatchArgs),
+
+    /// Print a shell completion script, for example: totem completions zsh
+    Completions(CompletionsArgs),
+
+    /// Developer tools: the raw API, events, access rules and integration packages
+    Dev(DevArgs),
+}
+
+/// Arguments for `totem devices`.
+#[derive(Debug, Args)]
+pub struct DevicesArgs {
+    /// Only devices in this room
+    #[arg(long)]
+    pub room: Option<String>,
+}
+
+/// How long a command waits for a device to answer.
+#[derive(Debug, Args)]
+pub struct WaitArgs {
+    /// Seconds to wait for the device to answer, or for someone to approve the change
+    #[arg(long, value_name = "SECONDS", default_value_t = 60)]
+    pub wait: u64,
+}
+
+/// A device named in one or more words.
+#[derive(Debug, Args)]
+pub struct DeviceArgs {
+    /// The device: its name, or Room/Name
+    #[arg(required = true, num_args = 1.., value_name = "DEVICE")]
+    pub device: Vec<String>,
+
+    #[command(flatten)]
+    pub wait: WaitArgs,
+}
+
+/// An optional device, for commands with a sensible default.
+#[derive(Debug, Args)]
+pub struct OptionalDeviceArgs {
+    /// The alarm, when the home has more than one
+    #[arg(value_name = "DEVICE")]
+    pub device: Vec<String>,
+
+    #[command(flatten)]
+    pub wait: WaitArgs,
+}
+
+/// Arguments for `totem set`.
+#[derive(Debug, Args)]
+pub struct SetArgs {
+    /// The device, then the setting, then the value
+    #[arg(required = true, num_args = 3.., value_name = "DEVICE SETTING VALUE")]
+    pub words: Vec<String>,
+
+    #[command(flatten)]
+    pub wait: WaitArgs,
+}
+
+/// How to arm an alarm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliArmMode {
+    /// People are home: doors and windows only
+    Home,
+    /// Nobody is home
+    Away,
+    /// Everyone is in bed
+    Night,
+}
+
+/// Arguments for `totem arm`.
+#[derive(Debug, Args)]
+pub struct ArmArgs {
+    /// home, away or night
+    #[arg(value_enum)]
+    pub mode: CliArmMode,
+
+    /// The alarm, when the home has more than one
+    #[arg(value_name = "DEVICE")]
+    pub device: Vec<String>,
+
+    #[command(flatten)]
+    pub wait: WaitArgs,
+}
+
+/// Arguments for `totem scenes`.
+#[derive(Debug, Args)]
+pub struct ScenesArgs {
+    #[command(subcommand)]
+    pub command: Option<ScenesCommand>,
+}
+
+/// `totem scenes` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum ScenesCommand {
+    /// Activate a scene
+    Activate {
+        /// The scene's name
+        #[arg(required = true, num_args = 1.., value_name = "SCENE")]
+        scene: Vec<String>,
+    },
+}
+
+/// Arguments for `totem approvals`.
+#[derive(Debug, Args)]
+pub struct ApprovalsArgs {
+    #[command(subcommand)]
+    pub command: Option<ApprovalsCommand>,
+}
+
+/// `totem approvals` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum ApprovalsCommand {
+    /// Allow a change that is waiting for approval
+    Allow {
+        /// The approval's id, as shown by `totem approvals` (the first characters are enough)
+        id: String,
+    },
+    /// Deny a change that is waiting for approval
+    Deny {
+        /// The approval's id, as shown by `totem approvals` (the first characters are enough)
+        id: String,
+        /// Why, kept with the decision
+        #[arg(long)]
+        reason: Option<String>,
+    },
+}
+
+/// Arguments for `totem watch`.
+#[derive(Debug, Args)]
+pub struct HomeWatchArgs {
+    /// Only activity in this room
+    #[arg(long)]
+    pub room: Option<String>,
+
+    /// Stop after this many lines
+    #[arg(long, value_name = "N")]
+    pub limit: Option<usize>,
+}
+
+/// Arguments for `totem completions`.
+#[derive(Debug, Args)]
+pub struct CompletionsArgs {
+    /// bash, zsh, fish, elvish or powershell
+    #[arg(value_enum)]
+    pub shell: clap_complete::Shell,
+}
+
+/// Arguments for `totem dev`.
+#[derive(Debug, Args)]
+pub struct DevArgs {
+    #[command(subcommand)]
+    pub command: DevCommand,
+}
+
+/// Developer commands: the raw API, unchanged.
+#[derive(Debug, Subcommand)]
+pub enum DevCommand {
+    /// Print the hub's raw health response
     Health,
 
-    /// Print the live public OpenAPI 3.1 contract from the server.
+    /// Print the hub's OpenAPI 3.1 description
     Openapi,
 
-    /// List registered Thing paths visible to your active grants.
+    /// List the technical paths this token can see
     Paths,
 
-    /// List versioned schemas visible to your active grants.
+    /// List the message schemas this token can see
     Schemas,
 
-    /// Stream live events over Server-Sent Events (SSE).
+    /// Stream raw events over Server-Sent Events
     Watch(WatchArgs),
 
-    /// Emit a Fact event onto the Totem event bus.
+    /// Publish a raw event as this token
     Emit(EmitArgs),
 
-    /// Submit a correlated Request event and await its Response or Rejection.
+    /// Send a raw request and wait for its answer
     Request(RequestArgs),
 
-    /// List your principal's active grants and current grant epoch.
+    /// List this token's access rules
     Grants,
 
-    /// Approve (or deny) a suspended Ask grant request.
+    /// Answer a pending approval by its exact technical details
     Approve(ApproveArgs),
 
-    /// Author, verify, diff, search and sign adapters (fully offline; needs no running server).
+    /// Author, verify, diff, search and sign integration packages (offline; needs no hub)
     Adapter(AdapterArgs),
 }
 

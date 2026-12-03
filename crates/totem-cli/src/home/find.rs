@@ -1,0 +1,265 @@
+//! Finding the device or room a person named.
+//!
+//! Devices are named the way the app names them: by name ("Ceiling Lamp") or by room and
+//! name ("Living Room/Ceiling Lamp" or "living room ceiling lamp"), case-insensitively. A
+//! name that fits more than one device is never guessed at: the caller gets every candidate
+//! so it can ask which one. Pure: no I/O.
+
+use totem_protocol::{Device, Room};
+
+/// Lowercases and collapses separators so `Living-Room/ceiling_lamp` reads as words.
+pub fn normalize(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '/' | '-' | '_' | '.' | ',' => ' ',
+            c => c,
+        })
+        .collect::<String>()
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// How a device is written so it is unique: `Room/Name`, or the name when it has no room.
+pub fn label(device: &Device) -> String {
+    if device.room.trim().is_empty() {
+        device.name.clone()
+    } else {
+        format!("{}/{}", device.room, device.name)
+    }
+}
+
+/// What a lookup found.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Found<'a, T> {
+    /// Exactly one match.
+    One(&'a T),
+    /// Several equally good matches; the person must say which.
+    Many(Vec<&'a T>),
+    /// Nothing matched; the closest names, best first (possibly empty).
+    None(Vec<&'a T>),
+}
+
+fn words(text: &str) -> Vec<String> {
+    normalize(text).split(' ').map(str::to_owned).collect()
+}
+
+/// Every word of `query` starts a word of `target`, in order.
+fn words_prefix(query: &[String], target: &[String]) -> bool {
+    let mut rest = target.iter();
+    query
+        .iter()
+        .all(|q| rest.by_ref().any(|t| t.starts_with(q.as_str())))
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut current = vec![i + 1; b.len() + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            current[j + 1] = (previous[j] + cost)
+                .min(previous[j + 1] + 1)
+                .min(current[j] + 1);
+        }
+        previous = current;
+    }
+    previous[b.len()]
+}
+
+/// Up to three items whose names are close to `query` (a small typo, or a shared word),
+/// closest first.
+fn suggestions<'a, T>(items: &'a [T], query: &str, names: impl Fn(&T) -> Vec<String>) -> Vec<&'a T> {
+    let q = normalize(query);
+    let q_words: Vec<String> = words(query).into_iter().filter(|w| w.len() > 2).collect();
+    let limit = (q.chars().count() / 3).max(2);
+    let mut scored: Vec<(usize, &T)> = items
+        .iter()
+        .filter_map(|item| {
+            let candidates: Vec<String> = names(item).iter().map(|n| normalize(n)).collect();
+            let distance = candidates.iter().map(|n| edit_distance(&q, n)).min()?;
+            let shares = candidates.iter().any(|n| {
+                n.split(' ')
+                    .any(|word| q_words.iter().any(|w| word.starts_with(w.as_str())))
+            });
+            (distance <= limit || shares).then_some((distance, item))
+        })
+        .collect();
+    scored.sort_by_key(|(score, _)| *score);
+    scored.into_iter().take(3).map(|(_, item)| item).collect()
+}
+
+/// Finds the device `query` names.
+///
+/// In order: the exact id or technical path; the exact room and name; the exact name; then
+/// every device whose name (or room and name) starts with the query's words.
+pub fn find_device<'a>(devices: &'a [Device], query: &str) -> Found<'a, Device> {
+    let trimmed = query.trim();
+    if let Some(device) = devices
+        .iter()
+        .find(|d| d.id.to_string() == trimmed || d.path.as_str() == trimmed)
+    {
+        return Found::One(device);
+    }
+    let q = normalize(trimmed);
+    if q.is_empty() {
+        return Found::None(Vec::new());
+    }
+    let full = |d: &Device| normalize(&format!("{} {}", d.room, d.name));
+
+    let exact_full: Vec<&Device> = devices.iter().filter(|d| full(d) == q).collect();
+    if !exact_full.is_empty() {
+        return one_or_many(exact_full);
+    }
+    let exact_name: Vec<&Device> = devices.iter().filter(|d| normalize(&d.name) == q).collect();
+    if !exact_name.is_empty() {
+        return one_or_many(exact_name);
+    }
+    let q_words = words(trimmed);
+    let partial: Vec<&Device> = devices
+        .iter()
+        .filter(|d| {
+            words_prefix(&q_words, &words(&d.name)) || words_prefix(&q_words, &words(&full(d)))
+        })
+        .collect();
+    if !partial.is_empty() {
+        return one_or_many(partial);
+    }
+    Found::None(suggestions(devices, trimmed, |d| {
+        vec![d.name.clone(), format!("{} {}", d.room, d.name)]
+    }))
+}
+
+/// Finds the room `query` names, by name or id, case-insensitively.
+pub fn find_room<'a>(rooms: &'a [Room], query: &str) -> Found<'a, Room> {
+    let q = normalize(query);
+    let exact: Vec<&Room> = rooms
+        .iter()
+        .filter(|r| normalize(&r.name) == q || normalize(&r.id) == q)
+        .collect();
+    if !exact.is_empty() {
+        return one_or_many(exact);
+    }
+    let q_words = words(query);
+    let partial: Vec<&Room> = rooms
+        .iter()
+        .filter(|r| words_prefix(&q_words, &words(&r.name)))
+        .collect();
+    if !partial.is_empty() {
+        return one_or_many(partial);
+    }
+    Found::None(suggestions(rooms, query, |r| vec![r.name.clone()]))
+}
+
+fn one_or_many<T>(mut found: Vec<&T>) -> Found<'_, T> {
+    if found.len() == 1 {
+        Found::One(found.remove(0))
+    } else {
+        Found::Many(found)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use serde_json::Map;
+    use totem_protocol::{DeviceKind, Path};
+    use uuid::Uuid;
+
+    pub(crate) fn device(room: &str, name: &str, kind: DeviceKind) -> Device {
+        let slug = |s: &str| s.to_lowercase().replace(' ', "-");
+        Device {
+            id: Uuid::now_v7(),
+            path: Path::new(format!("/home/{}/{}", slug(room), slug(name))).unwrap(),
+            name: name.to_owned(),
+            room: room.to_owned(),
+            integration: "demo".to_owned(),
+            kind,
+            available: true,
+            summary: "Off".to_owned(),
+            state: Map::new(),
+            capabilities: Vec::new(),
+        }
+    }
+
+    fn home() -> Vec<Device> {
+        vec![
+            device("Living Room", "Ceiling Lamp", DeviceKind::Light),
+            device("Living Room", "Front Door Lock", DeviceKind::Lock),
+            device("Kitchen", "Counter Light", DeviceKind::Switch),
+            device("Bedroom", "Lamp", DeviceKind::Light),
+            device("Patio", "Lamp", DeviceKind::Light),
+        ]
+    }
+
+    fn name(found: Found<'_, Device>) -> String {
+        match found {
+            Found::One(d) => label(d),
+            Found::Many(list) => format!(
+                "many: {}",
+                list.iter().map(|d| label(d)).collect::<Vec<_>>().join(", ")
+            ),
+            Found::None(list) => format!(
+                "none: {}",
+                list.iter().map(|d| label(d)).collect::<Vec<_>>().join(", ")
+            ),
+        }
+    }
+
+    #[test]
+    fn names_match_case_insensitively_by_name_or_room_and_name() {
+        let devices = home();
+        assert_eq!(name(find_device(&devices, "ceiling lamp")), "Living Room/Ceiling Lamp");
+        assert_eq!(
+            name(find_device(&devices, "Living Room/Ceiling Lamp")),
+            "Living Room/Ceiling Lamp"
+        );
+        assert_eq!(name(find_device(&devices, "living-room ceiling-lamp")), "Living Room/Ceiling Lamp");
+        assert_eq!(name(find_device(&devices, "bedroom lamp")), "Bedroom/Lamp");
+        assert_eq!(name(find_device(&devices, "front door")), "Living Room/Front Door Lock");
+        assert_eq!(name(find_device(&devices, "/home/kitchen/counter-light")), "Kitchen/Counter Light");
+        let id = devices[2].id.to_string();
+        assert_eq!(name(find_device(&devices, &id)), "Kitchen/Counter Light");
+    }
+
+    #[test]
+    fn a_name_that_fits_several_devices_is_never_guessed() {
+        let devices = home();
+        assert_eq!(name(find_device(&devices, "lamp")), "many: Bedroom/Lamp, Patio/Lamp");
+        assert_eq!(
+            name(find_device(&devices, "living")),
+            "many: Living Room/Ceiling Lamp, Living Room/Front Door Lock"
+        );
+    }
+
+    #[test]
+    fn an_unknown_name_suggests_close_ones() {
+        let devices = home();
+        assert!(
+            name(find_device(&devices, "celing lamp")).starts_with("none: Living Room/Ceiling Lamp"),
+            "the closest name comes first"
+        );
+        assert_eq!(name(find_device(&devices, "counter")), "Kitchen/Counter Light");
+        assert_eq!(name(find_device(&devices, "garage door")), "none: Living Room/Front Door Lock");
+        match find_device(&devices, "sprinkler") {
+            Found::None(list) => assert!(list.is_empty(), "{list:?}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(find_device(&devices, "  "), Found::None(_)));
+    }
+
+    #[test]
+    fn rooms_match_by_name_or_id() {
+        let rooms = vec![
+            Room { id: "living-room".into(), name: "Living Room".into(), device_count: 2 },
+            Room { id: "kitchen".into(), name: "Kitchen".into(), device_count: 1 },
+        ];
+        assert!(matches!(find_room(&rooms, "living room"), Found::One(r) if r.id == "living-room"));
+        assert!(matches!(find_room(&rooms, "living-room"), Found::One(_)));
+        assert!(matches!(find_room(&rooms, "kit"), Found::One(r) if r.name == "Kitchen"));
+        assert!(matches!(find_room(&rooms, "kitchn"), Found::None(list) if list.len() == 1));
+    }
+}

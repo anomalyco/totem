@@ -1,0 +1,404 @@
+//! End-to-end tests for the everyday `totem` commands against a real hub API on an
+//! ephemeral port: device names, control, the documented exit codes and JSON errors, finding
+//! the hub's own address and token with zero flags, and a change that needs approval.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::{Output, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::net::TcpListener;
+use tokio::process::Command;
+use totem_core::{
+    BusAction, DeliveryClass, Event, EventBus, EventKind, Grant, GrantEffect, GrantTarget, Origin,
+    Path, PathGlob, PrincipalId, PrincipalKind, Route, RouteFilter, Schema,
+    SchemaName, SchemaPattern, SubscriberClass, Supervisor,
+};
+use totem_server::ServerAdapter;
+
+fn p(raw: &str) -> Path {
+    Path::new(raw).unwrap()
+}
+
+fn schema(raw: &str) -> SchemaName {
+    SchemaName::parse(raw).unwrap()
+}
+
+fn totem_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_totem")
+}
+
+/// A scratch folder used as `$HOME` and the working directory, so the test never finds a
+/// real hub configuration on the machine running it.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("totem-cli-e2e-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Home {
+    bus: Arc<EventBus>,
+    supervisor: Arc<Supervisor>,
+    addr: SocketAddr,
+    url: String,
+    root_token: String,
+    scratch: Scratch,
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        self.supervisor.shutdown_all();
+    }
+}
+
+const OWNER: &str = "/adapters/demo";
+const AGENT: &str = "/agents/helper";
+
+fn allow(bus: &EventBus, who: &PrincipalId, action: BusAction, glob: &str) {
+    bus.grants()
+        .add_grant(Grant::new(
+            who.clone(),
+            action,
+            GrantTarget::PathGlob(PathGlob::new(glob).unwrap()),
+            SchemaPattern::Any,
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ))
+        .unwrap();
+}
+
+/// A small home: two lamps that share a name, a ceiling lamp and a front door lock, all owned
+/// by a demo integration that answers every request and reports the new state.
+async fn start_home() -> Home {
+    let bus = EventBus::new("home");
+    bus.grants().set_policy_active(true);
+    let root = PrincipalId::root();
+    let owner = PrincipalId::new(OWNER).unwrap();
+    for action in [BusAction::Emit, BusAction::Receive, BusAction::Approve, BusAction::Request] {
+        allow(&bus, &root, action, "/**");
+    }
+    for action in [BusAction::Emit, BusAction::Receive] {
+        allow(&bus, &owner, action, "/**");
+    }
+    bus.schemas()
+        .register(Schema::new(schema("switch@1"), json!({})).with_retained(true))
+        .unwrap();
+    bus.schemas()
+        .register(Schema::new(schema("lock@1"), json!({})).with_retained(true))
+        .unwrap();
+    for (path, family) in [
+        ("/home/living-room/ceiling-lamp", "switch@1"),
+        ("/home/bedroom/lamp", "switch@1"),
+        ("/home/patio/lamp", "switch@1"),
+        ("/home/hall/front-door", "lock@1"),
+    ] {
+        bus.paths()
+            .register_owned(p(path), vec![schema(family)], vec![schema(family)], owner.clone())
+            .unwrap();
+        let thing = bus.paths().resolve(&p(path)).unwrap();
+        let state = if family == "lock@1" {
+            json!({"locked": true})
+        } else {
+            json!({"on": false})
+        };
+        bus.emit(Event::fact(thing, p(path), schema(family), state, owner.clone(), Origin::Adapter))
+            .unwrap();
+    }
+
+    // The integration: answer each request and report the device's new state.
+    let requests = bus.subscribe(Route::new(
+        owner.clone(),
+        SubscriberClass::Standard,
+        RouteFilter::new(GrantTarget::PathGlob(PathGlob::new("/home/**").unwrap()), SchemaPattern::Any),
+        DeliveryClass::Latest { capacity: 64 },
+    ));
+    let integration_bus = Arc::clone(&bus);
+    tokio::spawn(async move {
+        while let Some(delivery) = requests.recv().await {
+            let event = &delivery.event;
+            if !matches!(event.kind, EventKind::Request { .. }) {
+                continue;
+            }
+            let _ = integration_bus.emit(Event::response_to(
+                event,
+                event.schema.clone(),
+                event.payload.clone(),
+                owner.clone(),
+                Origin::Adapter,
+            ));
+            let _ = integration_bus.emit(Event::fact(
+                event.thing_id,
+                event.path.clone(),
+                event.schema.clone(),
+                event.payload.clone(),
+                owner.clone(),
+                Origin::Adapter,
+            ));
+        }
+    });
+
+    let root_token = bus
+        .grants()
+        .mint_stream_token(&root, GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, 600)
+        .unwrap()
+        .encode_bearer()
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Arc::new(ServerAdapter::with_listener(listener).unwrap());
+    let supervisor = Supervisor::new(Arc::clone(&bus));
+    supervisor.start_root_adapter(server).unwrap();
+    let url = format!("http://{addr}");
+    Home {
+        bus,
+        supervisor,
+        addr,
+        url,
+        root_token,
+        scratch: Scratch::new(),
+    }
+}
+
+impl Home {
+    /// `totem` with no address, token or hub configuration from the environment.
+    fn bare(&self) -> Command {
+        let mut command = Command::new(totem_bin());
+        command
+            .env_remove("TOTEM_URL")
+            .env_remove("TOTEM_TOKEN")
+            .env_remove("TOTEM_CONFIG")
+            .env("HOME", &self.scratch.0)
+            .current_dir(&self.scratch.0)
+            .kill_on_drop(true);
+        command
+    }
+
+    fn totem_as(&self, token: &str) -> Command {
+        let mut command = self.bare();
+        command.args(["--url", &self.url, "--token", token]);
+        command
+    }
+
+    fn totem(&self) -> Command {
+        self.totem_as(&self.root_token)
+    }
+
+    fn agent_token(&self) -> String {
+        let agent = PrincipalId::new(AGENT).unwrap();
+        self.bus
+            .grants()
+            .register_principal(agent.clone(), PrincipalKind::LlmAgent, SubscriberClass::Agent);
+        allow(&self.bus, &agent, BusAction::Receive, "/**");
+        let door = self.bus.paths().resolve(&p("/home/hall/front-door")).unwrap();
+        self.bus
+            .grants()
+            .add_grant(Grant::new(
+                agent.clone(),
+                BusAction::Request,
+                GrantTarget::Thing(door),
+                SchemaPattern::Exact(schema("lock@1")),
+                GrantEffect::Ask,
+                PrincipalId::root(),
+            ))
+            .unwrap();
+        self.bus
+            .grants()
+            .mint_stream_token(&agent, GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, 600)
+            .unwrap()
+            .encode_bearer()
+            .unwrap()
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn json_of(out: &Output) -> Value {
+    serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|err| panic!("not JSON ({err}): {}{}", text(&out.stdout), text(&out.stderr)))
+}
+
+async fn run(mut command: Command, args: &[&str]) -> Output {
+    command.args(args).output().await.unwrap()
+}
+
+#[tokio::test]
+async fn devices_are_listed_and_controlled_by_the_names_the_app_uses() {
+    let home = start_home().await;
+
+    let table = run(home.totem(), &["devices"]).await;
+    assert!(table.status.success(), "{}", text(&table.stderr));
+    let shown = text(&table.stdout);
+    assert!(shown.starts_with("Room"), "{shown}");
+    assert!(shown.contains("Living Room  Ceiling Lamp"), "{shown}");
+    assert!(!shown.contains("/home/"), "no technical paths in the table: {shown}");
+
+    let listed = json_of(&run(home.totem(), &["--json", "devices"]).await);
+    assert_eq!(listed["devices"].as_array().unwrap().len(), 4, "{listed}");
+    let in_room = json_of(&run(home.totem(), &["--json", "devices", "--room", "patio"]).await);
+    assert_eq!(in_room["devices"].as_array().unwrap().len(), 1, "{in_room}");
+
+    let rooms = run(home.totem(), &["rooms"]).await;
+    assert!(text(&rooms.stdout).contains("Living Room"), "{}", text(&rooms.stdout));
+
+    // Case-insensitive name, then Room/Name, then toggle reads the state back.
+    let on = run(home.totem(), &["on", "ceiling", "LAMP"]).await;
+    assert!(on.status.success(), "{}", text(&on.stderr));
+    assert_eq!(text(&on.stdout), "Ceiling Lamp is on\n");
+    let off = run(home.totem(), &["--json", "off", "Bedroom/Lamp"]).await;
+    let off = json_of(&off);
+    assert_eq!(off["ok"], json!(true));
+    assert_eq!(off["device"]["room"], json!("Bedroom"));
+    let toggled = run(home.totem(), &["toggle", "patio lamp"]).await;
+    assert_eq!(text(&toggled.stdout), "Lamp is on\n", "{}", text(&toggled.stderr));
+
+    // A device that can't do it says what it can.
+    let wrong = run(home.totem(), &["set", "front door", "brightness", "40"]).await;
+    assert_eq!(wrong.status.code(), Some(2));
+    assert!(text(&wrong.stderr).contains("It can: lock, unlock"), "{}", text(&wrong.stderr));
+}
+
+#[tokio::test]
+async fn ambiguous_and_unknown_names_and_every_failure_have_their_exit_code() {
+    let home = start_home().await;
+
+    let ambiguous = run(home.totem(), &["on", "lamp"]).await;
+    assert_eq!(ambiguous.status.code(), Some(2));
+    let said = text(&ambiguous.stderr);
+    assert!(said.contains("Bedroom/Lamp") && said.contains("Patio/Lamp"), "{said}");
+
+    let unknown = run(home.totem(), &["--json", "on", "sofa"]).await;
+    assert_eq!(unknown.status.code(), Some(5));
+    let error = json_of(&unknown);
+    assert_eq!(error["error"]["code"], json!("unknown_device"));
+    assert_eq!(error.as_object().unwrap().len(), 1);
+
+    let suggestion = run(home.totem(), &["on", "celing lamp"]).await;
+    assert!(text(&suggestion.stderr).contains("Did you mean Living Room/Ceiling Lamp?"));
+
+    // The hub is not running.
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let unreachable = run(home.bare(), &["--url", &dead, "--token", "x", "status"]).await;
+    assert_eq!(unreachable.status.code(), Some(3));
+    let said = text(&unreachable.stderr);
+    assert!(said.starts_with(&format!("Can't reach the hub at {dead}. Is totemd running?")), "{said}");
+    let unreachable_json = run(home.bare(), &["--json", "--url", &dead, "--token", "x", "devices"]).await;
+    assert_eq!(json_of(&unreachable_json)["error"]["code"], json!("hub_unreachable"));
+
+    // A wrong token, and no token at all.
+    let wrong = run(home.totem_as("totem_cap_not-a-real-token"), &["devices"]).await;
+    assert_eq!(wrong.status.code(), Some(4));
+    assert!(text(&wrong.stderr).contains("did not accept this access token"), "{}", text(&wrong.stderr));
+    let missing = run(home.bare(), &["--url", &home.url, "devices"]).await;
+    assert_eq!(missing.status.code(), Some(4));
+    assert!(text(&missing.stderr).starts_with("Not signed in"), "{}", text(&missing.stderr));
+
+    // A usage mistake exits 2, and as JSON when asked.
+    let usage = run(home.totem(), &["--json", "arm", "sideways"]).await;
+    assert_eq!(usage.status.code(), Some(2));
+    assert_eq!(json_of(&usage)["error"]["code"], json!("usage"));
+
+    // Nothing anywhere is Debug-formatted.
+    for out in [&ambiguous, &unknown, &unreachable, &wrong, &missing] {
+        let all = format!("{}{}", text(&out.stdout), text(&out.stderr));
+        assert!(!all.contains("Error {") && !all.contains("kind:") && !all.contains("Some("), "{all}");
+    }
+}
+
+#[tokio::test]
+async fn zero_flags_find_the_hubs_address_and_token_like_totemd_does() {
+    let home = start_home().await;
+    let data_dir = home.scratch.0.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::write(data_dir.join("access-token"), &home.root_token).unwrap();
+    let template = totem_daemon::DaemonConfig::default_template(&data_dir.to_string_lossy())
+        .replace("127.0.0.1:8787", &home.addr.to_string());
+    let config_dir = home.scratch.0.join(".config").join("totem");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(config_dir.join("totem.toml"), template).unwrap();
+
+    // `~/.config/totem/totem.toml`, exactly where `totemd` looks.
+    let status = run(home.bare(), &["--json", "status"]).await;
+    assert!(status.status.success(), "{}{}", text(&status.stdout), text(&status.stderr));
+    let status = json_of(&status);
+    assert_eq!(status["hub"]["name"], json!("Totem"));
+    assert_eq!(status["hub"]["address"], json!(home.url));
+    assert_eq!(status["devices"], json!(4));
+    assert_eq!(status["approvals"], json!(0));
+
+    let human = run(home.bare(), &["status"]).await;
+    let said = text(&human.stdout);
+    assert!(said.contains("Hub           Totem"), "{said}");
+    assert!(said.contains("4 devices in 4 rooms"), "{said}");
+}
+
+#[tokio::test]
+async fn a_change_that_needs_approval_says_so_and_completes_once_allowed() {
+    let home = start_home().await;
+    let agent = home.agent_token();
+
+    let mut asking = home
+        .totem_as(&agent)
+        .args(["unlock", "front", "door", "--wait", "20"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut hint = String::new();
+    let mut stderr = BufReader::new(asking.stderr.take().unwrap());
+    tokio::time::timeout(Duration::from_secs(10), stderr.read_line(&mut hint))
+        .await
+        .expect("the approval hint arrives")
+        .unwrap();
+    assert!(hint.starts_with("Unlocking Front Door needs your approval."), "{hint}");
+    assert!(hint.contains("totem approvals allow "), "{hint}");
+
+    // The owner sees exactly what would change, and can allow it by its short id.
+    let listed = json_of(&run(home.totem(), &["--json", "approvals"]).await);
+    let approval = &listed["approvals"][0];
+    assert_eq!(approval["change"], json!("Unlock"), "{listed}");
+    assert_eq!(approval["device_name"], json!("Front Door"));
+    let table = text(&run(home.totem(), &["approvals"]).await.stdout);
+    assert!(table.contains("Unlock"), "{table}");
+    let short: String = approval["id"].as_str().unwrap().chars().take(8).collect();
+
+    let allowed = run(home.totem(), &["approvals", "allow", &short]).await;
+    assert!(allowed.status.success(), "{}", text(&allowed.stderr));
+    assert_eq!(text(&allowed.stdout), "Allowed: Unlock on Front Door, requested by Helper\n");
+
+    let finished = tokio::time::timeout(Duration::from_secs(10), asking.wait_with_output())
+        .await
+        .expect("the request finishes once allowed")
+        .unwrap();
+    assert!(finished.status.success(), "{}", text(&finished.stderr));
+    assert_eq!(text(&finished.stdout), "Front Door is unlocked\n");
+
+    let after = json_of(&run(home.totem(), &["--json", "approvals"]).await);
+    assert_eq!(after["approvals"], json!([]));
+}
+
+#[tokio::test]
+async fn completions_are_printed_for_each_shell() {
+    let home = start_home().await;
+    for shell in ["bash", "zsh", "fish"] {
+        let out = run(home.bare(), &["completions", shell]).await;
+        assert!(out.status.success(), "{shell}");
+        assert!(text(&out.stdout).contains("totem"), "{shell}");
+    }
+}
