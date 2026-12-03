@@ -11,8 +11,8 @@ use crate::protocol::{
     Provenance, SafetyClass, SchemaDescriptor, SchemaPattern, ThingId, ThingRecord,
 };
 use crate::state::{
-    ActionKind, AdapterHealthKind, AdapterSummary, FlowSummary, PendingApproval, RoutineSpec,
-    TriggerKind,
+    ActionKind, AdapterHealthKind, AdapterSummary, FlowSummary, PendingApproval, RoutineAction,
+    RoutineCondition, RoutineSpec, TriggerKind,
 };
 
 /// Structured bundle returned by [`build_preview_bundle`].
@@ -652,133 +652,96 @@ pub fn build_preview_bundle() -> FixtureBundle {
         },
     ];
 
-    let sunset_spec = RoutineSpec {
-        trigger_kind: TriggerKind::Sunset,
-        sunset_offset_min: 0,
-        time_hour: 19,
-        time_minute: 30,
-        room: "Entry".to_owned(),
-        vacant_minutes: 5,
-        action_kind: ActionKind::Light,
-        target: "Exterior Lights".to_owned(),
-        target_path: None,
-        turn_on: true,
-        brightness_pct: 80,
-        notify_message: String::new(),
-        then_more: Vec::new(),
-        conditions: Vec::new(),
+    // Every sample routine acts on a device the demo home really has, so each one opens, saves
+    // and runs like a routine on a real hub would.
+    let patio = |turn_on: bool| {
+        let mut action = RoutineAction::at_path(
+            ActionKind::Light,
+            "Garden Patio Lights",
+            "/home/garden/patio-lights",
+        );
+        action.turn_on = turn_on;
+        action.brightness_pct = 100;
+        action
     };
-    let exterior_off_spec = RoutineSpec {
-        trigger_kind: TriggerKind::TimeOfDay,
-        sunset_offset_min: 0,
-        time_hour: 22,
-        time_minute: 0,
-        room: "Entry".to_owned(),
-        vacant_minutes: 5,
-        action_kind: ActionKind::Light,
-        target: "Exterior Lights".to_owned(),
-        target_path: None,
-        turn_on: false,
-        brightness_pct: 80,
-        notify_message: String::new(),
-        then_more: Vec::new(),
-        conditions: Vec::new(),
-    };
-    let garage_motion_spec = RoutineSpec {
-        trigger_kind: TriggerKind::Motion,
-        sunset_offset_min: 0,
-        time_hour: 22,
-        time_minute: 0,
-        room: "Garage".to_owned(),
-        vacant_minutes: 5,
-        action_kind: ActionKind::Light,
-        target: "Garage Lights".to_owned(),
-        target_path: None,
-        turn_on: true,
-        brightness_pct: 100,
-        notify_message: String::new(),
-        then_more: Vec::new(),
-        conditions: Vec::new(),
-    };
-    let garage_vacant_spec = RoutineSpec {
-        trigger_kind: TriggerKind::VacantFor,
-        sunset_offset_min: 0,
-        time_hour: 22,
-        time_minute: 0,
-        room: "Garage".to_owned(),
-        vacant_minutes: 5,
-        action_kind: ActionKind::Light,
-        target: "Garage Lights".to_owned(),
-        target_path: None,
-        turn_on: false,
-        brightness_pct: 100,
-        notify_message: String::new(),
-        then_more: Vec::new(),
-        conditions: Vec::new(),
-    };
-    let lock_night_spec = RoutineSpec {
-        trigger_kind: TriggerKind::TimeOfDay,
-        sunset_offset_min: 0,
-        time_hour: 23,
-        time_minute: 0,
-        room: "Entry".to_owned(),
-        vacant_minutes: 10,
-        action_kind: ActionKind::Lock,
-        target: "Front Lock".to_owned(),
-        target_path: Some("/home/entry/front-lock".to_owned()),
-        turn_on: true,
-        brightness_pct: 100,
-        notify_message: String::new(),
-        then_more: Vec::new(),
-        conditions: Vec::new(),
+    let routine = |trigger_kind: TriggerKind, actions: Vec<RoutineAction>| {
+        let mut spec = RoutineSpec {
+            trigger_kind,
+            room: "Studio".to_owned(),
+            ..RoutineSpec::default()
+        };
+        spec.set_actions(actions);
+        spec
     };
 
+    let sunset_spec = routine(TriggerKind::Sunset, vec![patio(true)]);
+    let mut patio_off_spec = routine(TriggerKind::TimeOfDay, vec![patio(false)]);
+    patio_off_spec.time_hour = 23;
+    let mut studio_lamp = RoutineAction::at_path(ActionKind::Light, "Studio Desk Lamp", "/home/studio/desk-lamp");
+    studio_lamp.brightness_pct = 80;
+    let studio_motion_spec = routine(TriggerKind::Motion, vec![studio_lamp]);
+    let mut door_spec = routine(
+        TriggerKind::Device,
+        vec![patio(true), RoutineAction::wait(300), patio(false)],
+    );
+    door_spec.subject = Some(crate::routine_model::TriggerSubject {
+        path: "/home/entry/front-door".to_owned(),
+        label: "Entry Front Door".to_owned(),
+        change: crate::routine_model::DeviceChange::Opens,
+    });
+    door_spec.conditions.push(RoutineCondition::TimeWindow {
+        from_hour: 19,
+        from_minute: 0,
+        to_hour: 6,
+        to_minute: 0,
+    });
+    let mut washer_off = RoutineAction::at_path(ActionKind::Light, "Laundry Washer", "/home/laundry/washer");
+    washer_off.turn_on = false;
+    let mut leak_spec = routine(TriggerKind::Device, vec![washer_off]);
+    leak_spec.subject = Some(crate::routine_model::TriggerSubject {
+        path: "/home/laundry/sink-leak".to_owned(),
+        label: "Laundry Sink Leak".to_owned(),
+        change: crate::routine_model::DeviceChange::Leak,
+    });
+    let mut warm_spec = routine(
+        TriggerKind::TimeOfDay,
+        vec![RoutineAction::device_request(
+            "Living Thermostat",
+            "/home/living/thermostat",
+            crate::routine_model::ActionRequest {
+                schema: "thermostat@1".to_owned(),
+                payload: json!({ "mode": "heat" }),
+            },
+        )],
+    );
+    warm_spec.time_hour = 6;
+    warm_spec.time_minute = 30;
+    let lock_night_spec = {
+        let mut spec = routine(
+            TriggerKind::TimeOfDay,
+            vec![RoutineAction::at_path(ActionKind::Lock, "Front Lock", "/home/entry/front-lock")],
+        );
+        spec.time_hour = 23;
+        spec
+    };
+
+    let sample = |id: &str, name: &str, active: bool, spec: RoutineSpec| FlowSummary {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        trigger_summary: spec.trigger_summary(),
+        action_summary: spec.action_summary(),
+        active,
+        raw_spec: None,
+        spec: Some(spec),
+    };
     let flows = vec![
-        FlowSummary {
-            id: "flow-exterior-sunset".to_owned(),
-            name: "Exterior lights at sunset".to_owned(),
-            trigger_summary: sunset_spec.trigger_summary(),
-            action_summary: sunset_spec.action_summary(),
-            active: true,
-            raw_spec: None,
-            spec: Some(sunset_spec),
-        },
-        FlowSummary {
-            id: "flow-exterior-off-10pm".to_owned(),
-            name: "Exterior lights off at 10 PM".to_owned(),
-            trigger_summary: exterior_off_spec.trigger_summary(),
-            action_summary: exterior_off_spec.action_summary(),
-            active: true,
-            raw_spec: None,
-            spec: Some(exterior_off_spec),
-        },
-        FlowSummary {
-            id: "flow-garage-motion".to_owned(),
-            name: "Garage lights on motion".to_owned(),
-            trigger_summary: garage_motion_spec.trigger_summary(),
-            action_summary: garage_motion_spec.action_summary(),
-            active: true,
-            raw_spec: None,
-            spec: Some(garage_motion_spec),
-        },
-        FlowSummary {
-            id: "flow-garage-vacant-5m".to_owned(),
-            name: "Garage lights off after 5 min vacant".to_owned(),
-            trigger_summary: garage_vacant_spec.trigger_summary(),
-            action_summary: garage_vacant_spec.action_summary(),
-            active: true,
-            raw_spec: None,
-            spec: Some(garage_vacant_spec),
-        },
-        FlowSummary {
-            id: "flow-front-lock-night".to_owned(),
-            name: "Lock front door at 11 PM".to_owned(),
-            trigger_summary: lock_night_spec.trigger_summary(),
-            action_summary: lock_night_spec.action_summary(),
-            active: false,
-            raw_spec: None,
-            spec: Some(lock_night_spec),
-        },
+        sample("flow-patio-sunset", "Patio lights at sunset", true, sunset_spec),
+        sample("flow-patio-off-11pm", "Patio lights off at 11 PM", true, patio_off_spec),
+        sample("flow-studio-motion", "Studio lamp on motion", true, studio_motion_spec),
+        sample("flow-front-door-night", "Light the way in after dark", true, door_spec),
+        sample("flow-laundry-leak", "Stop the washer if there's a leak", true, leak_spec),
+        sample("flow-morning-heat", "Warm the living room at 6:30 AM", true, warm_spec),
+        sample("flow-front-lock-night", "Lock the front door at 11 PM", false, lock_night_spec),
     ];
 
     let adapters = vec![

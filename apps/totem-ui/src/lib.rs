@@ -12,6 +12,12 @@ pub mod hub_error;
 pub mod integrations;
 pub mod nl_parser;
 pub mod protocol;
+pub mod routine_choices;
+pub mod routine_edit;
+#[cfg(test)]
+mod routine_flow_tests;
+pub mod routine_model;
+pub mod routine_wire;
 pub mod sse;
 pub mod state;
 pub mod store;
@@ -121,7 +127,7 @@ pub const SCENES: &[SceneEntry] = &[
     ("routines-dark", |s| {
         demo_scene(s, ColorScheme::Dark);
         s.section = Section::Routines;
-        let _ = update(s, Msg::EditRoutine("flow-garage-vacant-5m".to_owned()));
+        let _ = update(s, Msg::EditRoutine("flow-front-door-night".to_owned()));
     }),
     ("routines-prompt-dark", |s| {
         demo_scene(s, ColorScheme::Dark);
@@ -1272,10 +1278,17 @@ mod tests {
         assert_eq!(rt.state.routine_builder.spec.action_count(), 1);
 
         // Adding a condition is not idempotent, so it is driven through the state machine.
-        assert!(rt.find("routine-condition-add-sunset").is_some());
+        // Only what the hub can check is offered: a time window, never daylight or devices.
+        assert!(rt.find("routine-condition-add-window").is_some());
+        assert!(rt.find("routine-condition-add-sunset").is_none());
         let _ = update(
             &mut rt.state,
-            Msg::AddRoutineCondition(crate::state::RoutineCondition::AfterSunset),
+            Msg::AddRoutineCondition(crate::state::RoutineCondition::TimeWindow {
+                from_hour: 22,
+                from_minute: 0,
+                to_hour: 6,
+                to_minute: 0,
+            }),
         );
         settle(&mut rt);
         assert_eq!(rt.state.routine_builder.spec.conditions.len(), 1);
@@ -1296,7 +1309,13 @@ mod tests {
         // Each action owns its own message slot, so a cascade of notifications stays editable.
         assert_eq!(rt.state.routine_builder.notify_texts.len(), 2);
 
-        // Saving folds each editor back into its own action.
+        // Saving folds each editor back into its own action. The demo home has nothing that
+        // sends notifications, so this hub gets one.
+        let mut notifier = rt.state.things[0].clone();
+        notifier.primary_path = "/notify/send".to_owned();
+        notifier.schemas_emitted.clear();
+        notifier.schemas_accepted = vec!["notify.send.request@1".to_owned()];
+        rt.state.things.push(notifier);
         rt.state.routine_builder.notify_texts[1] = rune::TextEdit::new("Front door was left open");
         let _ = update(&mut rt.state, Msg::SaveRoutine);
         let saved = rt.state.flows.last().expect("saved routine");
