@@ -399,10 +399,13 @@ fn send(state: &mut State, path: &str, action: DeviceAction, pin: Option<&str>) 
 /// Records a refused command on its row, opening the keypad when the panel asked for a code.
 fn reject(state: &mut State, path: &str, action: &DeviceAction, code: &str) {
     let name = human_thing_name(path);
-    state
-        .devices
-        .failures
-        .insert(path.to_owned(), failure_sentence(code, &name, action));
+    // A panel asking for its code is a prompt, not a failure: the keypad says it.
+    if !(action.is_alarm() && code == "missing_pin") {
+        state
+            .devices
+            .failures
+            .insert(path.to_owned(), failure_sentence(code, &name, action));
+    }
     if action.is_alarm() && asks_for_code(code) {
         state.devices.code_required.insert(path.to_owned());
         open_keypad(state, path.to_owned(), action.clone());
@@ -557,7 +560,12 @@ mod tests {
         dev(&mut s, DeviceMsg::Confirm { path: path.clone(), action: DeviceAction::AlarmDisarm });
         // The panel wants a code: the keypad opens with a plain sentence.
         assert!(s.devices.keypad.is_some());
-        assert_eq!(s.devices.failures.get(ALARM).unwrap(), "Enter your code to disarm.");
+        assert!(!s.devices.failures.contains_key(ALARM), "the keypad prompts; nothing failed");
+        // A short code is refused on the row and the keypad stays open.
+        dev(&mut s, DeviceMsg::KeypadDigit('1'));
+        dev(&mut s, DeviceMsg::KeypadSubmit);
+        assert_eq!(s.devices.failures.get(ALARM).unwrap(), "Enter at least 4 digits.");
+        dev(&mut s, DeviceMsg::KeypadBackspace);
 
         for d in "2580".chars() {
             dev(&mut s, DeviceMsg::KeypadDigit(d));
@@ -664,11 +672,11 @@ mod tests {
         };
         let effects = dev(
             &mut s,
-            DeviceMsg::Run { path: "/home/den/tv".to_owned(), action: DeviceAction::MediaPause },
+            DeviceMsg::Run { path: "/home/den/television".to_owned(), action: DeviceAction::MediaPause },
         );
         assert!(effects.is_empty());
         assert_eq!(
-            s.devices.failures.get("/home/den/tv").unwrap(),
+            s.devices.failures.get("/home/den/television").unwrap(),
             "The hub is offline. Reconnect, then try again."
         );
     }

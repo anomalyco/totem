@@ -1,0 +1,915 @@
+//! Controls for the device kinds beyond lights, switches, locks and doors: alarm panels,
+//! thermostat modes and ranges, colour, fans, media, vacuums, irrigation, printers, cameras.
+//!
+//! Every control here reads a [`DeviceView`] from the pure mapping in `crate::devices` and sends
+//! [`DeviceMsg`]s; nothing here decides what a payload means.
+
+use rune::{Align, Color, El, Icon, Key, KeyEvent, TextStyle, Tx, col, el, icon, row, text};
+use rune_kit::Kit;
+use rune_theme_opencode::icons;
+
+use crate::devices::command::{ArmMode, DeviceAction};
+use crate::devices::format::{self, TempUnit};
+use crate::devices::model::{
+    AlarmDialect, AlarmState, Detail, DeviceKind, DeviceView, MediaState, Presence, ThermoMode,
+    Tone,
+};
+use crate::devices::ui::{DeviceMsg, Setpoint};
+use crate::protocol::ThingRecord;
+use crate::state::{Msg, State, dispatch};
+use crate::view::controls::{
+    CoverBadgeTone, PILL_HEIGHT, cover_status_badge_keyed, pill_action_button_compact,
+};
+
+/// Numbers people read at a glance: tabular figures so digits never shift as they change.
+pub(super) const fn ty_value() -> TextStyle {
+    TextStyle::new(12.5, 520.0).features("'tnum' 1").lh(17.0)
+}
+
+const fn ty_label() -> TextStyle {
+    TextStyle::new(11.5, 500.0).lh(15.0)
+}
+
+const STEP_CAP: f32 = 26.0;
+
+fn send(path: &str, action: DeviceAction) -> impl Fn(&mut State, &mut Tx) + 'static {
+    let path = path.to_owned();
+    move |s: &mut State, tx: &mut Tx| {
+        dispatch(
+            s,
+            Msg::Device(DeviceMsg::Run {
+                path: path.clone(),
+                action: action.clone(),
+            }),
+            tx,
+        )
+    }
+}
+
+fn device_msg(msg: DeviceMsg) -> impl Fn(&mut State, &mut Tx) + 'static {
+    move |s: &mut State, tx: &mut Tx| dispatch(s, Msg::Device(msg.clone()), tx)
+}
+
+/// Colour for a fact's tone. Neutral facts stay muted.
+pub(super) fn tone_color(k: &Kit, dark: bool, tone: Tone) -> Color {
+    match tone {
+        Tone::Neutral => k.c.text_muted,
+        Tone::Warning => super::signal_warn(k, dark),
+        Tone::Danger => super::signal_danger(k),
+    }
+}
+
+/// Read-only value text for the control slot.
+fn readout(k: &Kit, dark: bool, key: String, value: &str, tone: Tone) -> El {
+    text(value)
+        .key(key)
+        .font(ty_value())
+        .color(match tone {
+            Tone::Neutral => k.c.text_base,
+            other => tone_color(k, dark, other),
+        })
+        .min_w(0.0)
+        .shrink()
+        .truncate()
+}
+
+fn badge(k: &Kit, dark: bool, key: String, label: &str, tone: Tone) -> El {
+    let tone = match tone {
+        Tone::Neutral => CoverBadgeTone::Resting,
+        Tone::Warning => CoverBadgeTone::Warning,
+        Tone::Danger => CoverBadgeTone::Critical,
+    };
+    cover_status_badge_keyed(k, dark, key, label, tone)
+}
+
+fn button(
+    k: &Kit,
+    dark: bool,
+    key: String,
+    label: &str,
+    primary: bool,
+    disabled: bool,
+    on_press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    pill_action_button_compact(k, dark, key, label, None, primary, disabled, on_press)
+}
+
+fn icon_button(
+    k: &Kit,
+    dark: bool,
+    key: String,
+    label: &str,
+    glyph: &'static Icon,
+    disabled: bool,
+    on_press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let mut b = el()
+        .key(key)
+        .role("button")
+        .label(label)
+        .disabled(disabled)
+        .focusable(!disabled)
+        .size(30.0, 30.0)
+        .radius(15.0)
+        .center()
+        .fill(if dark { k.c.layer_02 } else { k.c.white })
+        .border(1.0, k.c.border_base)
+        .hover(k.c.hover)
+        .press(k.c.pressed)
+        .child(
+            icon(glyph, 13.0)
+                .color(if disabled { k.c.icon_faint } else { k.c.icon_base })
+                .a11y_hidden(),
+        );
+    if !disabled {
+        b = b.on_press_tx(on_press);
+    }
+    b
+}
+
+/// A `−  value  +` stepper sharing the thermostat pill's geometry.
+#[allow(clippy::too_many_arguments)]
+fn stepper(
+    k: &Kit,
+    dark: bool,
+    key: String,
+    value: &str,
+    noun: &str,
+    width: f32,
+    disabled: bool,
+    on_dec: impl Fn(&mut State, &mut Tx) + 'static,
+    on_inc: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let track_bg = if dark { k.c.layer_02 } else { k.c.layer_03 };
+    let cap_bg = if dark { k.c.layer_03 } else { k.c.white };
+    let cap = |suffix: &str, label: String, glyph: &'static Icon| {
+        let mut c = el()
+            .key(format!("{key}-{suffix}"))
+            .role("button")
+            .label(label)
+            .disabled(disabled)
+            .focusable(!disabled)
+            .size(STEP_CAP, STEP_CAP)
+            .radius(STEP_CAP / 2.0)
+            .center()
+            .fill(cap_bg)
+            .border(1.0, k.c.border_muted)
+            .hover(k.c.hover)
+            .press(k.c.pressed)
+            .child(
+                icon(glyph, 11.0)
+                    .color(if disabled { k.c.icon_faint } else { k.c.icon_base })
+                    .a11y_hidden(),
+            );
+        if disabled {
+            c = c.a11y_hidden();
+        }
+        c
+    };
+    let mut dec = cap("dec", format!("Decrease {noun}"), &icons::MINUS);
+    let mut inc = cap("inc", format!("Increase {noun}"), &icons::PLUS);
+    if !disabled {
+        dec = dec.on_press_tx(on_dec);
+        inc = inc.on_press_tx(on_inc);
+    }
+    row()
+        .key(key.clone())
+        .role("group")
+        .label(format!("{noun} {value}"))
+        .w(width)
+        .h(PILL_HEIGHT - 4.0)
+        .px(2.0)
+        .center_y()
+        .justify_between()
+        .radius((PILL_HEIGHT - 4.0) / 2.0)
+        .fill(track_bg)
+        .border(1.0, k.c.border_base)
+        .child(dec)
+        .child(
+            text(value)
+                .grow(1.0)
+                .font(ty_value())
+                .color(if disabled { k.c.text_faint } else { k.c.text_base })
+                .align(Align::Center)
+                .nowrap(),
+        )
+        .child(inc)
+}
+
+/// A row of mutually exclusive choices; the active one is filled.
+fn segmented(k: &Kit, key: String, label: &str, options: Vec<Segment>) -> El {
+    options.into_iter().fold(
+        row()
+            .key(key.clone())
+            .role("radiogroup")
+            .label(label)
+            .center_y()
+            .gap(2.0)
+            .padding(2.0)
+            .radius(14.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_muted),
+        |r, seg| {
+            let mut item = el()
+                .key(format!("{key}-{}", seg.label.to_ascii_lowercase().replace(' ', "-")))
+                .role("radio")
+                .label(seg.label.clone())
+                .checked(seg.active)
+                .disabled(seg.disabled)
+                .focusable(!seg.disabled)
+                .h(24.0)
+                .px(8.0)
+                .center()
+                .radius(12.0)
+                .fill(if seg.active { k.c.layer_03 } else { Color::TRANSPARENT })
+                .hover(if seg.active { Color::TRANSPARENT } else { k.c.hover })
+                .child(
+                    text(seg.label.clone())
+                        .font(k.ty.text_xsmall)
+                        .color(if seg.active {
+                            k.c.text_base
+                        } else if seg.disabled {
+                            k.c.text_faint
+                        } else {
+                            k.c.text_muted
+                        })
+                        .nowrap()
+                        .a11y_hidden(),
+                );
+            if !seg.disabled && !seg.active {
+                item = item.on_press_tx(seg.on_press);
+            }
+            r.child(item)
+        },
+    )
+}
+
+type PressHandler = Box<dyn Fn(&mut State, &mut Tx)>;
+
+struct Segment {
+    label: String,
+    active: bool,
+    disabled: bool,
+    on_press: PressHandler,
+}
+
+impl Segment {
+    fn new(label: impl Into<String>, active: bool, on_press: impl Fn(&mut State, &mut Tx) + 'static) -> Self {
+        Self {
+            label: label.into(),
+            active,
+            disabled: false,
+            on_press: Box::new(on_press),
+        }
+    }
+}
+
+/// One labelled line inside a detail strip (`Mode  [Off Heat Cool Auto]`).
+fn labeled(k: &Kit, label: &str, control: El) -> El {
+    row()
+        .w_full()
+        .center_y()
+        .gap(10.0)
+        .flex_wrap()
+        .child(
+            text(label)
+                .w(64.0)
+                .font(ty_label())
+                .color(k.c.text_muted)
+                .nowrap(),
+        )
+        .child(control)
+}
+
+fn strip(key: String, label: &str) -> El {
+    col()
+        .key(key)
+        .role("group")
+        .label(label)
+        .w_full()
+        .px(16.0)
+        .pb(12.0)
+        .gap(8.0)
+}
+
+/// `true` when a row has extra controls behind its disclosure.
+pub(super) fn has_details(view: &DeviceView) -> bool {
+    if !view.operable() {
+        return false;
+    }
+    match &view.detail {
+        Detail::Light(l) => l.supports_ct || l.supports_color,
+        Detail::Thermostat(_) => true,
+        Detail::Media(m) => m.volume.is_some() || !m.sources.is_empty(),
+        Detail::Valve(_) => true,
+        Detail::Printer(_) => true,
+        _ => false,
+    }
+}
+
+/// The control-slot element for kinds this module owns, or `None` to use the original control.
+pub(super) fn slot_control(
+    s: &State,
+    k: &Kit,
+    dark: bool,
+    thing: &ThingRecord,
+    view: &DeviceView,
+    name: &str,
+    slot_w: f32,
+) -> Option<El> {
+    let path = thing.primary_path.as_str();
+    let busy = s.devices.pending.contains_key(path);
+    if !view.operable() {
+        return Some(el().key(format!("slot-empty-{path}")).a11y_hidden());
+    }
+    let no_data = view.presence == Presence::NoData;
+    match &view.detail {
+        Detail::Switch { on: None } | Detail::Light(crate::devices::model::LightView { on: None, level: None, .. }) => {
+            // Unknown power: offer both, assert neither.
+            Some(
+                row()
+                    .key(format!("power-unknown-{path}"))
+                    .gap(6.0)
+                    .child(button(k, dark, format!("power-off-{path}"), "Off", false, busy, send(path, DeviceAction::TurnOff)))
+                    .child(button(k, dark, format!("power-on-{path}"), "On", false, busy, send(path, DeviceAction::TurnOn))),
+            )
+        }
+        Detail::Lock(lock) if lock.locked.is_none() => Some(badge(
+            k,
+            dark,
+            format!("lock-badge-{path}"),
+            if lock.jammed { "Jammed" } else { "Unknown" },
+            if lock.jammed { Tone::Warning } else { Tone::Neutral },
+        )),
+        Detail::Fan(fan) => {
+            let speed = if fan.on == Some(false) { 0.0 } else { fan.speed.unwrap_or(0.0) };
+            let level = |pct: f64| if pct <= 0.0 { 0 } else if pct <= 34.0 { 1 } else if pct <= 67.0 { 2 } else { 3 };
+            let current = if fan.on.is_none() && fan.speed.is_none() { None } else { Some(level(speed)) };
+            let opts = [("Off", 0.0), ("Low", 33.0), ("Med", 66.0), ("High", 100.0)]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (label, pct))| {
+                    let mut seg = Segment::new(label, current == Some(i), send(path, DeviceAction::SetFanSpeed(pct)));
+                    seg.disabled = busy;
+                    seg
+                })
+                .collect();
+            Some(segmented(k, format!("fan-speed-{path}"), &format!("{name} speed"), opts))
+        }
+        Detail::Thermostat(t) => {
+            let unit = s.devices.unit;
+            if no_data {
+                return Some(el().key(format!("slot-empty-{path}")).a11y_hidden());
+            }
+            if t.mode == Some(ThermoMode::Off) {
+                return Some(readout(k, dark, format!("thermo-readout-{path}"), "Off", Tone::Neutral));
+            }
+            if let Some((h, c)) = t.range {
+                return Some(readout(
+                    k,
+                    dark,
+                    format!("thermo-readout-{path}"),
+                    &format!(
+                        "{}–{}{}",
+                        format::temp_number(h, unit),
+                        format::temp_number(c, unit),
+                        unit.suffix()
+                    ),
+                    Tone::Neutral,
+                ));
+            }
+            let value = t
+                .target_c
+                .map(|c| format::temp(c, unit))
+                .unwrap_or_else(|| "—".to_owned());
+            Some(stepper(
+                k,
+                dark,
+                format!("thermo-target-{path}"),
+                &value,
+                &format!("{name} target temperature"),
+                128.0_f32.min(slot_w),
+                t.target_c.is_none(),
+                device_msg(DeviceMsg::StepThermostat { path: path.to_owned(), which: Setpoint::Target, steps: -1 }),
+                device_msg(DeviceMsg::StepThermostat { path: path.to_owned(), which: Setpoint::Target, steps: 1 }),
+            ))
+        }
+        Detail::Media(m) => {
+            if !m.transport {
+                let word = match m.state {
+                    Some(MediaState::Off) => "Off",
+                    Some(_) => "On",
+                    None => "—",
+                };
+                return Some(readout(k, dark, format!("media-readout-{path}"), word, Tone::Neutral));
+            }
+            let playing = m.state == Some(MediaState::Playing);
+            let off = m.state == Some(MediaState::Off);
+            Some(
+                row()
+                    .key(format!("media-transport-{path}"))
+                    .center_y()
+                    .gap(6.0)
+                    .child(icon_button(k, dark, format!("media-prev-{path}"), "Previous track", &icons::CHEVRON_LEFT, busy || off, send(path, DeviceAction::MediaPrevious)))
+                    .child(button(
+                        k,
+                        dark,
+                        format!("media-play-{path}"),
+                        if playing { "Pause" } else { "Play" },
+                        false,
+                        busy,
+                        send(path, if playing { DeviceAction::MediaPause } else { DeviceAction::MediaPlay }),
+                    ))
+                    .child(icon_button(k, dark, format!("media-next-{path}"), "Next track", &icons::CHEVRON_RIGHT, busy || off, send(path, DeviceAction::MediaNext))),
+            )
+        }
+        Detail::Vacuum(v) => {
+            let state = v.state.as_deref();
+            let mut r = row().key(format!("vacuum-actions-{path}")).center_y().gap(6.0);
+            if state == Some("cleaning") {
+                r = r.child(button(k, dark, format!("vacuum-pause-{path}"), "Pause", false, busy, send(path, DeviceAction::VacuumPause)));
+            } else {
+                r = r.child(button(k, dark, format!("vacuum-start-{path}"), if state == Some("paused") { "Resume" } else { "Start" }, false, busy || no_data, send(path, DeviceAction::VacuumStart)));
+            }
+            if !matches!(state, Some("docked" | "returning")) {
+                r = r.child(button(k, dark, format!("vacuum-dock-{path}"), "Dock", false, busy || no_data, send(path, DeviceAction::VacuumDock)));
+            }
+            Some(r)
+        }
+        Detail::Valve(v) => {
+            if v.open == Some(true) {
+                return Some(button(k, dark, format!("valve-stop-{path}"), "Stop", false, busy, send(path, DeviceAction::ValveStop)));
+            }
+            let minutes = s.devices.valve_minutes(path);
+            Some(button(
+                k,
+                dark,
+                format!("valve-run-{path}"),
+                &format!("Run {minutes} min"),
+                false,
+                busy,
+                send(path, DeviceAction::ValveRun { minutes }),
+            ))
+        }
+        Detail::Irrigation(i) => {
+            if i.zones_running.unwrap_or(0) > 0 {
+                return Some(button(k, dark, format!("irrigation-stop-{path}"), "Stop all", false, busy, send(path, DeviceAction::IrrigationStopAll)));
+            }
+            Some(el().key(format!("slot-empty-{path}")).a11y_hidden())
+        }
+        Detail::Alarm(a) => {
+            // Armed, arming, pending or triggered: the one thing to do is disarm (two steps).
+            // Disarmed: the arm modes sit in the strip beneath the row.
+            let keypad_open = s.devices.keypad.as_ref().is_some_and(|kp| kp.path == path);
+            match a.state {
+                Some(state)
+                    if state.is_armed_or_active()
+                        && a.dialect != AlarmDialect::None
+                        && !keypad_open =>
+                {
+                    Some(button(
+                        k,
+                        dark,
+                        format!("alarm-disarm-{path}"),
+                        "Disarm",
+                        true,
+                        busy,
+                        send(path, DeviceAction::AlarmDisarm),
+                    ))
+                }
+                _ => Some(el().key(format!("slot-empty-{path}")).a11y_hidden()),
+            }
+        }
+        Detail::Printer(p) => {
+            let state = p.state.as_deref();
+            if matches!(state, Some("printing" | "paused" | "preparing")) {
+                let paused = state == Some("paused");
+                return Some(
+                    row()
+                        .key(format!("printer-actions-{path}"))
+                        .gap(6.0)
+                        .child(button(
+                            k,
+                            dark,
+                            format!("printer-pause-{path}"),
+                            if paused { "Resume" } else { "Pause" },
+                            false,
+                            busy,
+                            send(path, if paused { DeviceAction::PrinterResume } else { DeviceAction::PrinterPause }),
+                        ))
+                        .child(button(k, dark, format!("printer-cancel-{path}"), "Cancel", false, busy, send(path, DeviceAction::PrinterCancel))),
+                );
+            }
+            Some(el().key(format!("slot-empty-{path}")).a11y_hidden())
+        }
+        Detail::Camera(_) => Some(readout(
+            k,
+            dark,
+            format!("camera-readout-{path}"),
+            view.readout.as_deref().unwrap_or(""),
+            Tone::Neutral,
+        )),
+        Detail::None if matches!(view.kind, DeviceKind::Sensor | DeviceKind::Other) => {
+            let tone = view.alert.as_ref().map_or(Tone::Neutral, |a| a.tone);
+            Some(readout(
+                k,
+                dark,
+                format!("readout-{path}"),
+                view.readout.as_deref().unwrap_or(""),
+                if tone == Tone::Danger { Tone::Danger } else { Tone::Neutral },
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Strips shown beneath a row: the alarm's actions, the critical confirm, the keypad, the
+/// expanded details, and the last failure.
+pub(super) fn strips(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, view: &DeviceView, name: &str) -> Vec<El> {
+    let path = thing.primary_path.as_str();
+    let mut out = Vec::new();
+    let keypad_open = s.devices.keypad.as_ref().is_some_and(|kp| kp.path == path);
+
+    if let Detail::Alarm(a) = &view.detail
+        && view.operable()
+        && a.dialect != AlarmDialect::None
+        && !keypad_open
+        && a.state == Some(AlarmState::Disarmed)
+    {
+        out.push(alarm_actions(s, k, dark, path, name));
+    }
+    if let Some(confirm) = s.devices.confirm.as_ref().filter(|c| c.path == path)
+        && let Some((question, confirm_label)) = confirm.action.confirm_copy(name)
+    {
+        out.push(confirm_strip(k, dark, path, &question, confirm_label, confirm.action.clone()));
+    }
+    if keypad_open && let Some(kp) = s.devices.keypad.as_ref() {
+        out.push(keypad(k, dark, path, name, &kp.action, kp.digits.len()));
+    }
+    if s.devices.expanded.contains(path) && has_details(view) {
+        out.extend(details(s, k, dark, path, name, view));
+    }
+    if let Some(failure) = s.devices.failures.get(path) {
+        out.push(failure_line(k, dark, path, failure));
+    }
+    out
+}
+
+fn alarm_actions(s: &State, k: &Kit, dark: bool, path: &str, name: &str) -> El {
+    let busy = s.devices.pending.contains_key(path);
+    let mut r = row().w_full().center_y().gap(8.0).flex_wrap().justify_end();
+    r = r.child(text("Arm").font(ty_label()).color(k.c.text_muted).grow(1.0));
+    for mode in ArmMode::ALL {
+        r = r.child(button(
+            k,
+            dark,
+            format!("alarm-arm-{}-{path}", mode.label().to_ascii_lowercase()),
+            mode.label(),
+            false,
+            busy,
+            send(path, DeviceAction::AlarmArm(mode)),
+        ));
+    }
+    strip(format!("alarm-actions-{path}"), &format!("{name} actions")).child(r)
+}
+
+/// The second step of a critical action, matching the lock and door confirm strips.
+fn confirm_strip(k: &Kit, dark: bool, path: &str, question: &str, confirm_label: &str, action: DeviceAction) -> El {
+    let p = path.to_owned();
+    strip(format!("device-confirm-{path}"), question)
+        .child(
+            text(question)
+                .w_full()
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted)
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .flex_wrap()
+                .child(pill_action_button_compact(
+                    k,
+                    dark,
+                    format!("device-confirm-cancel-{path}"),
+                    "Not now",
+                    None,
+                    false,
+                    false,
+                    device_msg(DeviceMsg::CancelConfirm),
+                ))
+                .child(pill_action_button_compact(
+                    k,
+                    dark,
+                    format!("device-confirm-yes-{path}"),
+                    confirm_label,
+                    Some(&icons::CHEVRON_RIGHT),
+                    true,
+                    false,
+                    device_msg(DeviceMsg::Confirm { path: p, action }),
+                )),
+        )
+}
+
+/// The alarm keypad: masked code, digits, and the action it completes.
+fn keypad(k: &Kit, dark: bool, path: &str, name: &str, action: &DeviceAction, entered: usize) -> El {
+    let verb = match action {
+        DeviceAction::AlarmDisarm => "Disarm".to_owned(),
+        DeviceAction::AlarmArm(m) => format!("Arm {}", m.label().to_lowercase()),
+        _ => "Continue".to_owned(),
+    };
+    let dots: String = if entered == 0 {
+        format!("Enter your code to {}", verb.to_lowercase())
+    } else {
+        "•".repeat(entered)
+    };
+    let key_cell = |label: &str, msg: DeviceMsg, a11y: String| {
+        el().key(format!("keypad-{}-{path}", label.to_ascii_lowercase()))
+            .role("button")
+            .label(a11y)
+            .focusable(false)
+            .w(56.0)
+            .h(34.0)
+            .radius(10.0)
+            .center()
+            .fill(if dark { k.c.layer_02 } else { k.c.white })
+            .border(1.0, k.c.border_base)
+            .hover(k.c.hover)
+            .press(k.c.pressed)
+            .on_press_tx(device_msg(msg))
+            .child(text(label.to_owned()).font(ty_value()).color(k.c.text_base).a11y_hidden())
+    };
+    let mut grid = col().gap(6.0);
+    for line in [["1", "2", "3"], ["4", "5", "6"], ["7", "8", "9"]] {
+        let mut r = row().gap(6.0);
+        for d in line {
+            let c = d.chars().next().unwrap_or('0');
+            r = r.child(key_cell(d, DeviceMsg::KeypadDigit(c), d.to_owned()));
+        }
+        grid = grid.child(r);
+    }
+    grid = grid.child(
+        row()
+            .gap(6.0)
+            .child(el().w(56.0).h(34.0).a11y_hidden())
+            .child(key_cell("0", DeviceMsg::KeypadDigit('0'), "0".to_owned()))
+            .child(key_cell("⌫", DeviceMsg::KeypadBackspace, "Delete last digit".to_owned())),
+    );
+
+    strip(format!("keypad-{path}"), &format!("Code for {name}"))
+        .focusable(true)
+        .on_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+            let msg = match &ev.key {
+                Key::Text(t) => t.chars().next().filter(char::is_ascii_digit).map(DeviceMsg::KeypadDigit),
+                Key::Backspace => Some(DeviceMsg::KeypadBackspace),
+                Key::Enter => Some(DeviceMsg::KeypadSubmit),
+                Key::Escape => Some(DeviceMsg::KeypadCancel),
+                _ => None,
+            };
+            match msg {
+                Some(m) => {
+                    dispatch(s, Msg::Device(m), tx);
+                    true
+                }
+                None => false,
+            }
+        })
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(12.0)
+                .child(
+                    text(dots)
+                        .key(format!("keypad-code-{path}"))
+                        .grow(1.0)
+                        .font(if entered == 0 { k.ty.text_xsmall } else { TextStyle::new(16.0, 600.0).lh(20.0).tracking(2.0) })
+                        .color(if entered == 0 { k.c.text_muted } else { k.c.text_base }),
+                ),
+        )
+        .child(grid)
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .flex_wrap()
+                .child(pill_action_button_compact(
+                    k,
+                    dark,
+                    format!("keypad-cancel-{path}"),
+                    "Cancel",
+                    None,
+                    false,
+                    false,
+                    device_msg(DeviceMsg::KeypadCancel),
+                ))
+                .child(pill_action_button_compact(
+                    k,
+                    dark,
+                    format!("keypad-submit-{path}"),
+                    &verb,
+                    Some(&icons::CHEVRON_RIGHT),
+                    true,
+                    entered < 4,
+                    device_msg(DeviceMsg::KeypadSubmit),
+                )),
+        )
+}
+
+fn failure_line(k: &Kit, dark: bool, path: &str, message: &str) -> El {
+    row()
+        .key(format!("device-failure-{path}"))
+        .role("alert")
+        .label(message.to_owned())
+        .w_full()
+        .px(16.0)
+        .pb(10.0)
+        .center_y()
+        .gap(8.0)
+        .child(
+            text(message.to_owned())
+                .grow(1.0)
+                .min_w(0.0)
+                .font(k.ty.text_xsmall)
+                .color(tone_color(k, dark, Tone::Danger))
+                .wrap(),
+        )
+        .child(
+            el().key(format!("device-failure-dismiss-{path}"))
+                .role("button")
+                .label("Dismiss message")
+                .focusable(true)
+                .size(22.0, 22.0)
+                .radius(11.0)
+                .center()
+                .hover(k.c.hover)
+                .on_press_tx(device_msg(DeviceMsg::DismissFailure(path.to_owned())))
+                .child(icon(&icons::CLOSE_SMALL, 12.0).color(k.c.icon_base).a11y_hidden()),
+        )
+}
+
+/// Colours offered on a colour bulb: hue, saturation, and the theme scale that previews it.
+const SWATCHES: [(&str, f64, &str); 7] = [
+    ("Red", 5.0, "coral"),
+    ("Orange", 32.0, "amber"),
+    ("Yellow", 52.0, "solaris"),
+    ("Green", 120.0, "apple"),
+    ("Cyan", 175.0, "mint"),
+    ("Blue", 225.0, "blue"),
+    ("Purple", 275.0, "lilac"),
+];
+
+/// White temperatures offered on a tunable bulb.
+const WHITES: [(&str, u32); 4] = [("Candle", 2200), ("Warm", 2700), ("Neutral", 4000), ("Daylight", 6500)];
+
+fn details(s: &State, k: &Kit, dark: bool, path: &str, name: &str, view: &DeviceView) -> Vec<El> {
+    let busy = s.devices.pending.contains_key(path);
+    let unit = s.devices.unit;
+    let mut body = strip(format!("device-details-{path}"), &format!("More controls for {name}"));
+    match &view.detail {
+        Detail::Light(l) => {
+            if l.supports_ct {
+                let in_white = l.color.is_none_or(|(_, sat)| sat < 0.05);
+                let opts = WHITES
+                    .iter()
+                    .map(|(label, kelvin)| {
+                        let active = in_white && l.kelvin.is_some_and(|k| (i64::from(k) - i64::from(*kelvin)).abs() < 150);
+                        Segment::new(*label, active, send(path, DeviceAction::SetColorTemp(*kelvin)))
+                    })
+                    .collect();
+                body = body.child(labeled(k, "White", segmented(k, format!("light-white-{path}"), &format!("{name} white"), opts)));
+            }
+            if l.supports_color {
+                let mut swatches = row().key(format!("light-colors-{path}")).role("radiogroup").label(format!("{name} colour")).gap(8.0).flex_wrap();
+                for (label, hue, scale) in SWATCHES {
+                    let active = l.color.is_some_and(|(h, sat)| sat >= 0.05 && crate::devices::model::color_name(h, sat) == label);
+                    let mut sw = el()
+                        .key(format!("light-color-{}-{path}", label.to_ascii_lowercase()))
+                        .role("radio")
+                        .label(label)
+                        .checked(active)
+                        .focusable(!busy)
+                        .size(22.0, 22.0)
+                        .radius(11.0)
+                        .fill(rune_theme_opencode::scale(scale, false, 9))
+                        .border(if active { 2.0 } else { 1.0 }, if active { k.c.text_base } else { k.c.border_muted });
+                    if !busy {
+                        sw = sw.on_press_tx(send(path, DeviceAction::SetColor { hue, saturation: 1.0 }));
+                    }
+                    swatches = swatches.child(sw);
+                }
+                body = body.child(labeled(k, "Colour", swatches));
+            }
+        }
+        Detail::Thermostat(t) => {
+            let modes = ThermoMode::ALL
+                .iter()
+                .map(|m| {
+                    let mut seg = Segment::new(m.label(), t.mode == Some(*m), send(path, DeviceAction::SetThermostatMode(*m)));
+                    seg.disabled = busy;
+                    seg
+                })
+                .collect();
+            body = body.child(labeled(k, "Mode", segmented(k, format!("thermo-mode-{path}"), &format!("{name} mode"), modes)));
+            if let Some((h, c)) = t.range {
+                for (label, which, value) in [("Heat to", Setpoint::Heat, h), ("Cool to", Setpoint::Cool, c)] {
+                    let slug = label.split(' ').next().unwrap_or("").to_ascii_lowercase();
+                    body = body.child(labeled(
+                        k,
+                        label,
+                        stepper(
+                            k,
+                            dark,
+                            format!("thermo-{slug}-{path}"),
+                            &format::temp(value, unit),
+                            &format!("{name} {}", label.to_lowercase()),
+                            128.0,
+                            busy,
+                            device_msg(DeviceMsg::StepThermostat { path: path.to_owned(), which, steps: -1 }),
+                            device_msg(DeviceMsg::StepThermostat { path: path.to_owned(), which, steps: 1 }),
+                        ),
+                    ));
+                }
+            }
+            let units = [TempUnit::Celsius, TempUnit::Fahrenheit]
+                .into_iter()
+                .map(|u| Segment::new(u.suffix(), unit == u, device_msg(DeviceMsg::SetTempUnit(u))))
+                .collect();
+            body = body.child(labeled(k, "Units", segmented(k, format!("temp-unit-{path}"), "Temperature units", units)));
+        }
+        Detail::Media(m) => {
+            if let Some(v) = m.volume {
+                let pct = (v * 100.0).round();
+                let step = |d: f64| send(path, DeviceAction::MediaSetVolume(((pct + d) / 100.0).clamp(0.0, 1.0)));
+                body = body.child(labeled(
+                    k,
+                    "Volume",
+                    stepper(k, dark, format!("media-volume-{path}"), &format::percent(pct), &format!("{name} volume"), 128.0, busy, step(-5.0), step(5.0)),
+                ));
+            }
+            if !m.sources.is_empty() {
+                let opts = m
+                    .sources
+                    .iter()
+                    .map(|src| {
+                        Segment::new(
+                            src.label.clone(),
+                            src.active,
+                            send(path, DeviceAction::MediaSelectSource { id: src.id.clone(), label: src.label.clone() }),
+                        )
+                    })
+                    .collect();
+                body = body.child(labeled(k, "Source", segmented(k, format!("media-source-{path}"), &format!("{name} source"), opts)));
+            }
+        }
+        Detail::Valve(_) => {
+            let minutes = s.devices.valve_minutes(path);
+            body = body.child(labeled(
+                k,
+                "Run for",
+                stepper(
+                    k,
+                    dark,
+                    format!("valve-minutes-{path}"),
+                    &format!("{minutes} min"),
+                    &format!("{name} run length"),
+                    128.0,
+                    false,
+                    device_msg(DeviceMsg::StepValveMinutes { path: path.to_owned(), delta: -1 }),
+                    device_msg(DeviceMsg::StepValveMinutes { path: path.to_owned(), delta: 1 }),
+                ),
+            ));
+        }
+        Detail::Printer(p) => {
+            let pair = |now: Option<f64>, target: Option<f64>| match (now, target) {
+                (Some(n), Some(t)) if t > 0.0 => format!("{} of {}", format::temp(n, unit), format::temp(t, unit)),
+                (Some(n), _) => format::temp(n, unit),
+                (None, Some(t)) => format!("Set to {}", format::temp(t, unit)),
+                (None, None) => "No data".to_owned(),
+            };
+            body = body
+                .child(labeled(k, "Nozzle", text(pair(p.nozzle_c, p.nozzle_target_c)).font(ty_value()).color(k.c.text_base)))
+                .child(labeled(k, "Bed", text(pair(p.bed_c, p.bed_target_c)).font(ty_value()).color(k.c.text_base)));
+            if let (Some(l), Some(t)) = (p.layer, p.total_layers) {
+                body = body.child(labeled(k, "Layer", text(format!("{l} of {t}")).font(ty_value()).color(k.c.text_base)));
+            }
+        }
+        _ => {}
+    }
+    vec![body]
+}
+
+/// The kinds whose disclosure label reads "More" rather than naming what is behind it.
+pub(super) fn disclosure_label(kind: DeviceKind) -> &'static str {
+    match kind {
+        DeviceKind::Light => "Colour",
+        DeviceKind::Thermostat => "Mode",
+        DeviceKind::Media => "Volume",
+        DeviceKind::Valve => "Run length",
+        DeviceKind::Printer => "Temperatures",
+        _ => "More",
+    }
+}

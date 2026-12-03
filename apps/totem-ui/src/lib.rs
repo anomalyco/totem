@@ -138,11 +138,27 @@ pub const SCENES: &[SceneEntry] = &[
     }),
 ];
 
+/// [`SCENES`] plus one scene per device control (`devices::scenes::SCENES`).
+pub fn all_scenes() -> &'static [SceneEntry] {
+    static ALL: std::sync::OnceLock<Vec<SceneEntry>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        SCENES
+            .iter()
+            .copied()
+            .chain(
+                devices::scenes::SCENES
+                    .iter()
+                    .map(|(name, _, _, setup)| (*name, *setup)),
+            )
+            .collect()
+    })
+}
+
 /// Builds the configured Rune `App<State>` shared across native, web, and headless runners.
 pub fn build_app() -> App<State> {
     let mut spec = AppSpec::new("Totem", (1280.0, 800.0), State::default, view::view);
     spec.min_size = Some((1080.0, 640.0));
-    spec.scenes = SCENES;
+    spec.scenes = all_scenes();
     spec.fonts = rune_theme_opencode::FONTS;
     spec.families = rune_theme_opencode::FAMILIES;
 

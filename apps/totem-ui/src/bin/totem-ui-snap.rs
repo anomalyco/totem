@@ -48,15 +48,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("system-setup-dark", "dark", "system-setup-dark.png"),
     ];
 
-    for (scene, theme, file_name) in shots {
-        let out_path = out_dir.join(file_name);
+    // Device controls render into `devices/`, each at its own window size.
+    let device_dir = out_dir.join("devices");
+    fs::create_dir_all(&device_dir)?;
+    let device_shots = totem_ui::devices::scenes::SCENES.iter().map(|(name, dark, (w, h), _)| {
+        (
+            *name,
+            if *dark { "dark" } else { "light" },
+            device_dir.join(format!("{name}.png")),
+            format!("{w}x{h}"),
+        )
+    });
+    let all_shots = shots
+        .into_iter()
+        .map(|(scene, theme, file_name)| (scene, theme, out_dir.join(file_name), "1280x800".to_owned()))
+        .chain(device_shots);
+
+    for (scene, theme, out_path, size) in all_shots {
         let status = Command::new(&ui_bin)
             .arg("--snap")
             .arg(&out_path)
             .arg("--scene")
             .arg(scene)
             .arg("--size")
-            .arg("1280x800")
+            .arg(&size)
             .arg("--scale")
             .arg("2")
             .arg("--theme")

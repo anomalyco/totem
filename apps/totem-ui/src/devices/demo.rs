@@ -23,7 +23,7 @@ pub mod paths {
     pub const ALARM: &str = "/home/hallway/alarm";
     pub const DOORBELL: &str = "/home/porch/doorbell";
     pub const FLOOR_LAMP: &str = "/home/den/floor-lamp";
-    pub const TV: &str = "/home/den/tv";
+    pub const TV: &str = "/home/den/television";
     pub const VACUUM: &str = "/home/den/robot-vacuum";
     pub const SPEAKER: &str = "/home/den/speaker";
     pub const SINK_LEAK: &str = "/home/laundry/sink-leak";
