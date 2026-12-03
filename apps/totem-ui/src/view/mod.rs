@@ -1,10 +1,12 @@
 //! Pure functional Rune view layer (`fn view(&State, &mut Cx<State>) -> El`).
 //!
-//! Modern consumer-first home app with a clean 4-item left rail (Home, Timeline,
-//! Routines, System), human room list, tactile full-pill controls, visual vertical
-//! Timeline, and plain-English approval requests.
+//! Home app shell: a 4-item left rail (Home, Activity, Routines, Settings), the room list,
+//! the connection banner, and the Connect screen that replaces the shell until a hub (or the
+//! demo home) is chosen.
 
+mod connect;
 mod controls;
+mod empty;
 mod home;
 mod requests;
 mod routines;
@@ -51,6 +53,19 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = is_dark(s, cx);
     let k = rune_theme_opencode::kit(dark);
     let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
+
+    if s.connect.open {
+        let screen = col()
+            .w_full()
+            .h_full()
+            .pt(safe_top)
+            .pr(safe_right)
+            .pb(safe_bottom)
+            .pl(safe_left)
+            .fill(k.c.bg_base)
+            .child(connect::view(s, k, dark));
+        return rune_kit::root(screen, Vec::new());
+    }
 
     let mut overlays = Vec::new();
     let main_pane = match s.section {
@@ -103,7 +118,8 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
                         .key("brand-name")
                         .font(ty_page_title())
                         .color(k.c.text_base),
-                ),
+                )
+                .children(s.preview_mode.then(|| demo_tag(k))),
         )
         .child(
             IconButton::new(&icons::APPEARANCE)
@@ -135,7 +151,7 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
             ),
             Section::Timeline => (&icons::WAVEFORM, None, false),
             Section::Routines => (&icons::BRANCH, None, false),
-            Section::System => (&icons::SERVER, None, false),
+            Section::System => (&icons::SETTINGS_GEAR, None, false),
             Section::Requests => (&icons::SHIELD, None, false),
         };
         nav = nav.child(nav_row(k, dark, section, glyph, selected, trailing_count, attention));
@@ -195,8 +211,9 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
 
     let (status_color, status_sub) = match &s.connection {
         ConnectionStatus::Connected { .. } => (k.c.text_muted, "Connected"),
-        ConnectionStatus::Connecting => (signal_warn(k, dark), "Connecting…"),
-        ConnectionStatus::Offline { preview: true, .. } => (k.c.text_muted, "Preview"),
+        ConnectionStatus::Connecting => (k.c.text_muted, "Connecting…"),
+        ConnectionStatus::SignedOut => (k.c.text_muted, "Not connected"),
+        ConnectionStatus::Offline { preview: true, .. } => (k.c.text_muted, "Sample devices"),
         ConnectionStatus::Offline { preview: false, .. } => (signal_danger(k), "Offline"),
     };
 
@@ -267,6 +284,24 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
         .child(rooms)
         .child(el().key("rail-ftr-sep").w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
         .child(footer)
+}
+
+/// The persistent mark that every device and event on screen is sample data.
+fn demo_tag(k: &Kit) -> El {
+    el().key("demo-tag")
+        .role("status")
+        .label("Demo home: sample devices only")
+        .h(20.0)
+        .px(7.0)
+        .center()
+        .radius(10.0)
+        .border(1.0, k.c.border_base)
+        .child(
+            text("Demo")
+                .font(k.ty.text_xsmall_medium)
+                .color(k.c.text_base)
+                .a11y_hidden(),
+        )
 }
 
 fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, overlays: &mut Vec<El>) {
@@ -357,7 +392,7 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, overlays: &mut Vec
 
     if s.add_home_open {
         let can_add = !s.add_home_name.text.trim().is_empty()
-            && !s.add_home_url.text.trim().is_empty();
+            && crate::connection::normalize_address(&s.add_home_url.text).is_ok();
         body = body.child(
             col()
                 .key("add-home-form")
@@ -391,14 +426,14 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, overlays: &mut Vec
                         .w_full()
                         .gap(4.0)
                         .child(
-                            text("Server URL")
+                            text("Hub address")
                                 .font(k.ty.text_xsmall)
                                 .color(k.c.text_muted),
                         )
                         .child(
                             TextInput::new(&s.add_home_url)
-                                .label("Server URL")
-                                .placeholder("http://totem.local:7777")
+                                .label("Hub address")
+                                .placeholder(crate::connection::DEFAULT_HUB_URL)
                                 .width(None)
                                 .on_edit(|s: &mut State| &mut s.add_home_url)
                                 .build(k)
@@ -410,14 +445,14 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, overlays: &mut Vec
                         .w_full()
                         .gap(4.0)
                         .child(
-                            text("Access token (optional)")
+                            text("Access token")
                                 .font(k.ty.text_xsmall)
                                 .color(k.c.text_muted),
                         )
                         .child(
                             TextInput::new(&s.add_home_token)
                                 .label("Access token")
-                                .placeholder("Paste Totem access token…")
+                                .placeholder("Paste the access token")
                                 .secure()
                                 .width(None)
                                 .on_edit(|s: &mut State| &mut s.add_home_token)
@@ -471,7 +506,15 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, overlays: &mut Vec
                     false,
                     |s: &mut State, tx| dispatch(s, Msg::ToggleAddHomeForm, tx),
                 ))
-                .children((!s.connection.is_connected()).then(|| {
+                .children(s.preview_mode.then(|| {
+                    Button::new("Connect to your hub")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Regular)
+                        .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::OpenConnect, tx))
+                        .build(k)
+                        .key("home-switcher-connect")
+                }))
+                .children((!s.preview_mode && !s.connection.is_connected()).then(|| {
                     Button::new("Reconnect")
                         .icon(&icons::REFRESH)
                         .variant(ButtonVariant::GhostMuted)
@@ -490,7 +533,7 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, overlays: &mut Vec
         .open(true)
         .fit()
         .width(420.0)
-        .description("Choose a Totem hub or add another home.")
+        .description("Choose a hub, or add another one.")
         .on_close(|s: &mut State| {
             let _ = crate::state::update(s, Msg::CloseHomeSwitcher);
         })
@@ -498,7 +541,7 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, overlays: &mut Vec
         .build(k, overlays);
 }
 
-fn totem_mark(k: &Kit, _dark: bool) -> El {
+pub(super) fn totem_mark(k: &Kit, _dark: bool) -> El {
     static MARK_PIXELS: std::sync::OnceLock<rune::Pixels> = std::sync::OnceLock::new();
     let pixels = MARK_PIXELS.get_or_init(|| {
         let p = rune::Pixels::new();
@@ -665,46 +708,120 @@ pub(super) fn workspace_header(k: &Kit, title: &str, trailing: El) -> El {
         .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
 }
 
-/// Optional dismissible error bar rendered beneath the header when a transport/API error occurs.
+/// Banners under the header: the hub connection when it is down, then the last error.
+///
+/// Every workspace view places this right below its header, so the offline banner and its
+/// Retry are on every screen, not only Home.
 pub(super) fn error_banner(s: &State, k: &Kit) -> Option<El> {
-    let msg = s.last_error.as_deref()?;
+    let offline = offline_banner(s, k);
+    let error = s.last_error.as_deref().map(|msg| error_strip(k, msg));
+    match (offline, error) {
+        (None, None) => None,
+        (Some(one), None) | (None, Some(one)) => Some(one),
+        (Some(a), Some(b)) => Some(col().key("banners").w_full().child(a).child(b)),
+    }
+}
+
+/// "Can't reach the hub at …" with what to do and a Retry, while the hub is unreachable.
+fn offline_banner(s: &State, k: &Kit) -> Option<El> {
+    if s.preview_mode {
+        return None;
+    }
+    let connecting = s.connection == ConnectionStatus::Connecting;
+    let problem = s.connection_problem.as_ref()?;
+    let next = if s.reconnect.scheduled_ms.is_some() {
+        format!("{} Trying again automatically.", problem.next)
+    } else {
+        problem.next.clone()
+    };
     Some(
         col()
-            .key("error-banner")
+            .key("offline-banner")
             .role("alert")
             .w_full()
-            .fill(k.c.danger.bg)
+            .fill(k.c.layer_01)
             .child(
                 row()
                     .w_full()
                     .px(GUTTER)
-                    .py(8.0)
+                    .py(10.0)
                     .center_y()
                     .justify_between()
-                    .gap(12.0)
+                    .gap(16.0)
                     .child(
-                        text(msg)
-                            .font(k.ty.text_xsmall)
-                            .color(k.c.danger.fg)
+                        col()
                             .grow(1.0)
                             .min_w(0.0)
-                            .truncate()
-                            .shrink(),
+                            .gap(2.0)
+                            .child(
+                                text(&problem.what)
+                                    .key("offline-what")
+                                    .font(k.ty.text_xsmall_medium)
+                                    .color(k.c.text_base)
+                                    .w_full()
+                                    .wrap(),
+                            )
+                            .child(
+                                text(next)
+                                    .key("offline-next")
+                                    .font(k.ty.text_xsmall)
+                                    .color(k.c.text_muted)
+                                    .w_full()
+                                    .wrap(),
+                            ),
                     )
                     .child(
-                        Button::new("Dismiss")
-                            .variant(ButtonVariant::GhostMuted)
+                        Button::new(if connecting { "Connecting…" } else { "Retry" })
+                            .icon(&icons::REFRESH)
+                            .variant(ButtonVariant::Neutral)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::DismissError, tx))
+                            .disabled(connecting)
+                            .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::RetryConnect, tx))
                             .build(k)
-                            .key("error-dismiss")
-                            // A long error truncates; the action never does. Without an explicit
-                            // minimum the label was squeezed to "Dismi" beside a long message.
-                            .min_w(80.0),
+                            .key("offline-retry")
+                            .min_w(92.0),
                     ),
             )
-            .child(el().w_full().h(1.0).fill(k.c.danger.border).a11y_hidden()),
+            .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden()),
     )
+}
+
+/// Dismissible red bar for the last failed action.
+fn error_strip(k: &Kit, msg: &str) -> El {
+    col()
+        .key("error-banner")
+        .role("alert")
+        .w_full()
+        .fill(k.c.danger.bg)
+        .child(
+            row()
+                .w_full()
+                .px(GUTTER)
+                .py(8.0)
+                .center_y()
+                .justify_between()
+                .gap(12.0)
+                .child(
+                    text(msg)
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.danger.fg)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                )
+                .child(
+                    Button::new("Dismiss")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::DismissError, tx))
+                        .build(k)
+                        .key("error-dismiss")
+                        // The message wraps; the action never shrinks. Without an explicit
+                        // minimum the label was squeezed to "Dismi" beside a long message.
+                        .min_w(80.0),
+                ),
+        )
+        .child(el().w_full().h(1.0).fill(k.c.danger.border).a11y_hidden())
 }
 
 pub(super) fn signal_ok(k: &Kit) -> Color {

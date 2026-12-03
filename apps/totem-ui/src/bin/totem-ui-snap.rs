@@ -40,12 +40,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let shots = [
+        ("connect-dark", "dark", "connect-dark.png"),
+        ("connect-light", "light", "connect-light.png"),
+        ("connect-unauthorized-dark", "dark", "connect-unauthorized-dark.png"),
+        ("offline-dark", "dark", "offline-dark.png"),
+        ("empty-home-dark", "dark", "empty-home-dark.png"),
         ("home-dark", "dark", "home-dark.png"),
         ("home-light", "light", "home-light.png"),
+        ("requests-dark", "dark", "requests-dark.png"),
         ("timeline-dark", "dark", "timeline-dark.png"),
         ("routines-dark", "dark", "routines-dark.png"),
-        ("system-dark", "dark", "system-dark.png"),
-        ("system-setup-dark", "dark", "system-setup-dark.png"),
+        ("settings-integrations-dark", "dark", "settings-integrations-dark.png"),
+        ("settings-integrations-empty-dark", "dark", "settings-integrations-empty-dark.png"),
+        ("settings-about-dark", "dark", "settings-about-dark.png"),
+        ("settings-developer-dark", "dark", "settings-developer-dark.png"),
     ];
 
     for (scene, theme, file_name) in shots {

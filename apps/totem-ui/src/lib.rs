@@ -5,50 +5,125 @@
 #![forbid(unsafe_code)]
 
 pub mod client;
+pub mod connection;
 pub mod fixtures;
+pub mod hub_error;
+pub mod integrations;
 pub mod nl_parser;
 pub mod protocol;
 pub mod sse;
 pub mod state;
+pub mod store;
 pub mod view;
 
 use rune::{App, AppSpec, ColorScheme};
 
-use crate::client::{ConnectionConfig, run_effects};
-use crate::state::{Effect, HomeLayout, Msg, Section, State, update};
+use crate::client::{ConnectionConfig, ServerSnapshot, run_effects};
+use crate::state::{HomeLayout, Msg, Section, State, SystemTab, update};
 
 /// Named scene definition accepted by `rune::AppSpec::scenes`.
 pub type SceneEntry = (&'static str, fn(&mut State));
 
+/// Replaces the launch state with the demo home, detached from any hub.
+///
+/// Every scene starts from a fixed state rather than whatever the machine running the snap
+/// has saved, and with no app handle, so no scene ever reaches the network.
+fn demo_scene(s: &mut State, scheme: ColorScheme) {
+    *s = State::default();
+    s.color_scheme = scheme;
+}
+
+/// A first launch with nothing saved: the Connect screen.
+fn connect_scene(s: &mut State, scheme: ColorScheme) {
+    *s = State::new(None, None);
+    s.color_scheme = scheme;
+}
+
+/// A hub that answered with an empty snapshot: connected, no devices yet.
+fn live_scene(s: &mut State, scheme: ColorScheme) {
+    *s = State::new(
+        Some(ConnectionConfig {
+            base_url: crate::connection::DEFAULT_HUB_URL.to_owned(),
+            token: Some("scene-token".to_owned()),
+        }),
+        None,
+    );
+    s.color_scheme = scheme;
+    s.persist_connection = false;
+    let _ = update(s, Msg::SnapshotLoaded(Box::new(empty_snapshot())));
+    let _ = update(
+        s,
+        Msg::HubInfoLoaded(crate::integrations::HubInfo {
+            name: Some("Totem".to_owned()),
+            version: Some("0.1.0".to_owned()),
+            hub_id: Some("home".to_owned()),
+        }),
+    );
+}
+
+/// An answer from a hub with no devices, rooms, routines or permissions configured.
+pub fn empty_snapshot() -> ServerSnapshot {
+    ServerSnapshot {
+        health: crate::protocol::HealthResponse {
+            status: "ok".to_owned(),
+            bus_id: String::new(),
+            adapters_running: 0,
+        },
+        paths: crate::protocol::PathsResponse { paths: Vec::new() },
+        schemas: crate::protocol::SchemasResponse {
+            schemas: Vec::new(),
+        },
+        grants: crate::protocol::GrantsResponse {
+            principal: String::new(),
+            grant_epoch: 0,
+            grants: Vec::new(),
+        },
+    }
+}
+
+/// Four integrations as a hub reports them, one of them failing and retrying.
+fn sample_integrations(now_ms: u64) -> Vec<serde_json::Value> {
+    vec![
+        serde_json::json!({
+            "id": "hue", "name": "Philips Hue", "state": "retrying",
+            "message": "Could not reach the bridge at 192.0.2.10",
+            "since_ms": now_ms.saturating_sub(120_000), "retry_at_ms": now_ms + 30_000
+        }),
+        serde_json::json!({ "id": "caseta", "name": "Lutron Caséta", "state": "running" }),
+        serde_json::json!({ "id": "homekit", "name": "HomeKit", "state": "running" }),
+        serde_json::json!({ "id": "weather", "name": "Weather", "state": "stopped" }),
+    ]
+}
+
 /// Named headless scenes used by `--snap` and `totem-ui-snap`.
 pub const SCENES: &[SceneEntry] = &[
     ("home-dark", |s| {
-        s.color_scheme = ColorScheme::Dark;
+        demo_scene(s, ColorScheme::Dark);
         s.section = Section::Home;
         s.home_layout = HomeLayout::Grid;
     }),
     ("home-light", |s| {
-        s.color_scheme = ColorScheme::Light;
+        demo_scene(s, ColorScheme::Light);
         s.section = Section::Home;
         s.home_layout = HomeLayout::Grid;
     }),
     ("timeline-dark", |s| {
-        s.color_scheme = ColorScheme::Dark;
+        demo_scene(s, ColorScheme::Dark);
         s.section = Section::Timeline;
         s.selected_event_id = Some("0196a1c2-0003-7000-8000-00000000b012".to_owned());
         s.inspector_raw_json_open = true;
     }),
     ("requests-dark", |s| {
-        s.color_scheme = ColorScheme::Dark;
+        demo_scene(s, ColorScheme::Dark);
         s.section = Section::Requests;
     }),
     ("routines-dark", |s| {
-        s.color_scheme = ColorScheme::Dark;
+        demo_scene(s, ColorScheme::Dark);
         s.section = Section::Routines;
         let _ = update(s, Msg::EditRoutine("flow-garage-vacant-5m".to_owned()));
     }),
     ("routines-prompt-dark", |s| {
-        s.color_scheme = ColorScheme::Dark;
+        demo_scene(s, ColorScheme::Dark);
         s.section = Section::Routines;
         let _ = update(s, Msg::OpenNewRoutine);
         s.routine_builder.prompt = rune::TextEdit::new(
@@ -57,7 +132,7 @@ pub const SCENES: &[SceneEntry] = &[
         let _ = update(s, Msg::SubmitRoutinePrompt);
     }),
     ("routines-cascade-dark", |s| {
-        s.color_scheme = ColorScheme::Dark;
+        demo_scene(s, ColorScheme::Dark);
         s.section = Section::Routines;
         let _ = update(s, Msg::OpenNewRoutine);
         let _ = update(
@@ -73,7 +148,7 @@ pub const SCENES: &[SceneEntry] = &[
         );
     }),
     ("scenes-dark", |s| {
-        s.color_scheme = ColorScheme::Dark;
+        demo_scene(s, ColorScheme::Dark);
         s.section = Section::Routines;
         s.routines_tab = crate::state::RoutinesTab::Scenes;
         s.scenes = vec![crate::state::SceneSummary {
@@ -102,13 +177,13 @@ pub const SCENES: &[SceneEntry] = &[
         let _ = update(s, Msg::InspectScene("scene-movie-night".to_owned()));
     }),
     ("scenes-empty-dark", |s| {
-        s.color_scheme = ColorScheme::Dark;
+        demo_scene(s, ColorScheme::Dark);
         s.section = Section::Routines;
         s.routines_tab = crate::state::RoutinesTab::Scenes;
         s.scenes.clear();
     }),
     ("home-lock-confirm-dark", |s| {
-        s.color_scheme = ColorScheme::Dark;
+        demo_scene(s, ColorScheme::Dark);
         s.section = Section::Home;
         let _ = update(
             s,
@@ -118,22 +193,55 @@ pub const SCENES: &[SceneEntry] = &[
             },
         );
     }),
-    ("system-adapters-expanded-dark", |s| {
-        s.color_scheme = ColorScheme::Dark;
-        s.section = Section::System;
+    ("connect-dark", |s| connect_scene(s, ColorScheme::Dark)),
+    ("connect-light", |s| connect_scene(s, ColorScheme::Light)),
+    ("connect-unauthorized-dark", |s| {
+        connect_scene(s, ColorScheme::Dark);
+        s.connect.token = rune::TextEdit::new("expired-token");
+        let _ = update(s, Msg::SubmitConnect);
         let _ = update(
             s,
-            Msg::ToggleAdapterExpanded("/adapters/homekit-controller".to_owned()),
+            Msg::TransportOffline(crate::hub_error::HubError::Unauthorized),
         );
     }),
-    ("system-dark", |s| {
-        s.color_scheme = ColorScheme::Dark;
-        s.section = Section::System;
+    ("offline-dark", |s| {
+        // A hub that was connected and then dropped: the last-known devices stay visible
+        // under a banner, and nothing is sample data.
+        demo_scene(s, ColorScheme::Dark);
+        s.preview_mode = false;
+        s.approvals.clear();
+        s.connection = crate::state::ConnectionStatus::Connecting;
+        let _ = update(
+            s,
+            Msg::TransportOffline(crate::hub_error::HubError::Unreachable),
+        );
     }),
-    ("system-setup-dark", |s| {
-        s.color_scheme = ColorScheme::Dark;
+    ("empty-home-dark", |s| {
+        live_scene(s, ColorScheme::Dark);
+        s.section = Section::Home;
+    }),
+    ("settings-integrations-dark", |s| {
+        live_scene(s, ColorScheme::Dark);
         s.section = Section::System;
-        let _ = update(s, Msg::OpenDeviceSetup("disc-ha".to_owned()));
+        s.system_tab = SystemTab::Integrations;
+        let list = sample_integrations(crate::store::now_ms());
+        let _ = update(s, Msg::IntegrationsLoaded(list));
+    }),
+    ("settings-integrations-empty-dark", |s| {
+        live_scene(s, ColorScheme::Dark);
+        s.section = Section::System;
+        s.system_tab = SystemTab::Integrations;
+    }),
+    ("settings-about-dark", |s| {
+        live_scene(s, ColorScheme::Dark);
+        s.section = Section::System;
+        s.system_tab = SystemTab::About;
+    }),
+    ("settings-developer-dark", |s| {
+        demo_scene(s, ColorScheme::Dark);
+        s.section = Section::System;
+        s.system_tab = SystemTab::Developer;
+        let _ = update(s, Msg::ToggleDevPanel(crate::state::DevPanel::Parts));
     }),
 ];
 
@@ -145,17 +253,28 @@ pub fn build_app() -> App<State> {
     spec.fonts = rune_theme_opencode::FONTS;
     spec.families = rune_theme_opencode::FAMILIES;
 
-    let config = ConnectionConfig::from_env();
     let app = App::new(spec).color_scheme(ColorScheme::Dark);
     let handle = app.handle();
     let init_handle = handle.clone();
-    let init_config = config.clone();
     let ready_handle = handle.clone();
 
-    app.init(move || State::new(init_config.clone(), Some(init_handle.clone())))
-        .on_ready(move |_| {
-            run_effects(Some(&ready_handle), &config, vec![Effect::Bootstrap]);
-        })
+    app.init(move || {
+        let startup = crate::store::startup();
+        let mut s = State::new(startup.config, Some(init_handle.clone()));
+        s.persist_connection = !startup.from_env;
+        if s.connect.open {
+            s.connect.address = rune::TextEdit::new(crate::store::suggested_address());
+        }
+        s
+    })
+    .on_ready(move |_| {
+        ready_handle.update(|s, _| {
+            let effects = s.startup_effects();
+            let handle = s.app_handle.clone();
+            let config = s.config.clone();
+            run_effects(handle.as_ref(), &config, effects);
+        });
+    })
 }
 
 /// Unified entry point for native desktop binaries and `wasm32` browsers.
@@ -172,6 +291,7 @@ pub fn start() {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use crate::state::Effect;
     use rune::{Env, Runtime};
 
     fn make_runtime(dark: bool) -> Runtime<State> {
@@ -196,7 +316,7 @@ mod tests {
                 ("nav-home", "home-pane"),
                 ("nav-timeline", "timeline-split"),
                 ("nav-routines", "routines-pane"),
-                ("nav-system", "system-pane"),
+                ("nav-settings", "settings-pane"),
             ] {
                 let (x, y) = rt.find(nav_key).expect("nav row exists");
                 rt.pointer_down(x, y);
@@ -321,42 +441,218 @@ mod tests {
     }
 
     #[test]
-    fn system_discovered_home_assistant_setup_defaults_to_read_only_mirror() {
-        let mut rt = make_runtime(true);
-        let (nx, ny) = rt.find("nav-system").expect("system nav");
-        rt.pointer_down(nx, ny);
-        rt.pointer_up(nx, ny);
-        rt.frame(1.0 / 60.0);
+    fn a_first_launch_shows_the_connect_screen_not_a_sample_home() {
+        let s = State::new(None, None);
+        assert!(s.connect.open);
+        assert_eq!(s.connect.address.text, "http://127.0.0.1:8787");
+        assert!(s.things.is_empty() && s.events.is_empty() && s.approvals.is_empty());
+        assert!(!s.preview_mode);
+        assert!(s.startup_effects().is_empty(), "nothing to connect to yet");
 
-        let (sx, sy) = rt.find("setup-btn-disc-ha").expect("HA setup button");
-        rt.pointer_down(sx, sy);
-        rt.pointer_up(sx, sy);
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.setup_modal.bridge_id.as_deref(), Some("disc-ha"));
-        assert!(rt.state.setup_modal.read_only_mirror);
-        assert!(rt.find("setup-ha-readonly-switch").is_some());
+        let mut rt = Runtime::new(s, view::view, (1280.0, 800.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(rt.find("connect-screen").is_some());
+        assert!(rt.find("connect-demo").is_some());
+        assert!(rt.find("left-rail").is_none(), "no app chrome before a hub is chosen");
+        assert!(rt.find("demo-tag").is_none());
+    }
 
-        // Empty token keeps confirm disabled so unvalidated setups cannot fake success.
-        let (cx, cy) = rt.find("setup-confirm").expect("confirm setup button");
-        rt.pointer_down(cx, cy);
-        rt.pointer_up(cx, cy);
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.setup_modal.bridge_id.as_deref(), Some("disc-ha"));
+    #[test]
+    fn a_saved_connection_connects_on_launch() {
+        let s = State::new(
+            Some(ConnectionConfig {
+                base_url: "http://127.0.0.1:8787".to_owned(),
+                token: Some("t".to_owned()),
+            }),
+            None,
+        );
+        assert!(!s.connect.open);
+        assert_eq!(s.connection, crate::state::ConnectionStatus::Connecting);
+        assert_eq!(s.startup_effects(), vec![crate::state::Effect::Bootstrap]);
+        assert!(s.things.is_empty(), "never sample data while connecting");
+    }
 
-        // Supplying a local token enables completion and clears token hygiene on submit.
-        rt.state.setup_modal.token_input = rune::TextEdit::new("test-local-token");
-        let _ = update(&mut rt.state, Msg::CompleteDeviceSetup);
-        rt.frame(1.0 / 60.0);
-        assert!(rt.state.setup_modal.bridge_id.is_none());
-        assert!(rt.state.setup_modal.token_input.text.is_empty());
-        let ha = rt
-            .state
-            .discovered
-            .iter()
-            .find(|d| d.id == "disc-ha")
-            .expect("disc-ha");
-        assert!(ha.configured);
-        assert!(ha.read_only_mirror);
+    #[test]
+    fn the_demo_home_is_explicit_and_tagged() {
+        let mut s = State::new(None, None);
+        let _ = update(&mut s, Msg::ExploreDemo);
+        assert!(s.preview_mode && !s.connect.open);
+        assert!(!s.things.is_empty());
+        let mut rt = Runtime::new(s, view::view, (1280.0, 800.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(rt.find("demo-tag").is_some(), "the Demo tag must show in the header");
+
+        // Leaving the demo drops every sample device.
+        let _ = update(&mut rt.state, Msg::OpenConnect);
+        assert!(rt.state.connect.open && rt.state.things.is_empty() && !rt.state.preview_mode);
+    }
+
+    #[test]
+    fn connect_submits_saves_on_success_and_returns_to_the_token_on_refusal() {
+        let mut s = State::new(None, None);
+        s.connect.address = rune::TextEdit::new("hub.local:8787/");
+        assert!(update(&mut s, Msg::SubmitConnect).is_empty(), "no token, no attempt");
+        s.connect.token = rune::TextEdit::new("secret");
+        assert_eq!(update(&mut s, Msg::SubmitConnect), vec![crate::state::Effect::Bootstrap]);
+        assert_eq!(s.config.base_url, "http://hub.local:8787");
+        assert!(s.connect.open && s.connect.submitting);
+
+        // A refused token keeps the Connect screen, says why, clears the token field and
+        // forgets the saved one.
+        let effects = update(
+            &mut s,
+            Msg::TransportOffline(crate::hub_error::HubError::Unauthorized),
+        );
+        assert_eq!(effects, vec![Effect::ForgetConnection]);
+        assert!(s.connect.open && !s.connect.submitting);
+        assert!(s.connect.token.text.is_empty());
+        let notice = s.connect.notice.clone().expect("notice");
+        assert!(notice.starts_with("The hub didn't accept this access token."), "{notice}");
+
+        // A good answer closes the screen and saves the connection for the next launch.
+        s.connect.token = rune::TextEdit::new("secret");
+        let _ = update(&mut s, Msg::SubmitConnect);
+        let effects = update(&mut s, Msg::SnapshotLoaded(Box::new(empty_snapshot())));
+        assert!(!s.connect.open);
+        assert!(s.connection.is_connected());
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            crate::state::Effect::SaveConnection(saved)
+                if saved.url == "http://hub.local:8787" && saved.token.as_deref() == Some("secret")
+        )));
+    }
+
+    #[test]
+    fn a_dropped_hub_shows_a_plain_banner_and_reconnects_with_backoff() {
+        let mut s = State::new(None, None);
+        s.connect.token = rune::TextEdit::new("secret");
+        let _ = update(&mut s, Msg::SubmitConnect);
+        let _ = update(&mut s, Msg::SnapshotLoaded(Box::new(empty_snapshot())));
+
+        let mut delays = Vec::new();
+        for _ in 0..3 {
+            let effects = update(
+                &mut s,
+                Msg::TransportOffline(crate::hub_error::HubError::Unreachable),
+            );
+            let crate::state::Effect::ScheduleReconnect {
+                delay_ms,
+                generation,
+            } = effects[0]
+            else {
+                panic!("expected a scheduled reconnect, got {effects:?}");
+            };
+            delays.push(delay_ms);
+            assert_eq!(update(&mut s, Msg::ReconnectDue(generation)), vec![crate::state::Effect::Bootstrap]);
+        }
+        assert_eq!(delays, [1_000, 2_000, 4_000]);
+
+        let _ = update(
+            &mut s,
+            Msg::TransportOffline(crate::hub_error::HubError::Unreachable),
+        );
+        let problem = s.connection_problem.clone().expect("problem");
+        assert_eq!(problem.what, "Can't reach the hub at 127.0.0.1:8787.");
+
+        // Retry cancels the pending timer: its late firing must not start a second loop.
+        let stale = s.reconnect.generation;
+        assert_eq!(update(&mut s, Msg::RetryConnect), vec![crate::state::Effect::Bootstrap]);
+        let _ = update(
+            &mut s,
+            Msg::TransportOffline(crate::hub_error::HubError::Unreachable),
+        );
+        assert!(update(&mut s, Msg::ReconnectDue(stale)).is_empty());
+
+        let mut rt = Runtime::new(s, view::view, (1280.0, 800.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(rt.find("offline-banner").is_some());
+        assert!(rt.find("offline-retry").is_some());
+        assert!(rt.find("home-empty").is_some(), "the empty Home explains itself");
+    }
+
+    #[test]
+    fn a_revoked_session_goes_back_to_the_token_field() {
+        let mut s = State::new(None, None);
+        s.connect.token = rune::TextEdit::new("secret");
+        let _ = update(&mut s, Msg::SubmitConnect);
+        let _ = update(&mut s, Msg::SnapshotLoaded(Box::new(empty_snapshot())));
+        let _ = update(
+            &mut s,
+            Msg::SseControl(crate::protocol::StreamControl::Revoked {
+                reason: "grant epoch advanced".to_owned(),
+            }),
+        );
+        assert!(s.connect.open);
+        assert_eq!(
+            s.connect.notice.as_deref(),
+            Some("The hub ended this session. Sign in again with your access token.")
+        );
+    }
+
+    #[test]
+    fn a_new_hub_with_no_devices_points_to_integrations() {
+        let mut s = State::new(None, None);
+        s.connect.token = rune::TextEdit::new("secret");
+        let _ = update(&mut s, Msg::SubmitConnect);
+        let _ = update(&mut s, Msg::SnapshotLoaded(Box::new(empty_snapshot())));
+        let mut rt = Runtime::new(s, view::view, (1280.0, 800.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(rt.find("home-empty-integrations").is_some());
+        click(&mut rt, "home-empty-integrations");
+        assert_eq!(rt.state.section, Section::System);
+        assert_eq!(rt.state.system_tab, SystemTab::Integrations);
+        assert!(rt.find("integrations-empty").is_some(), "an honest empty list");
+        assert!(rt.find("integrations-add-howto").is_some());
+    }
+
+    #[test]
+    fn settings_lists_integrations_from_hub_facts_with_the_failure_in_words() {
+        let mut s = State::new(None, None);
+        s.connect.token = rune::TextEdit::new("secret");
+        let _ = update(&mut s, Msg::SubmitConnect);
+        let _ = update(&mut s, Msg::SnapshotLoaded(Box::new(empty_snapshot())));
+        let _ = update(&mut s, Msg::IntegrationsLoaded(sample_integrations(0)));
+        s.section = Section::System;
+        let mut rt = Runtime::new(s, view::view, (1280.0, 800.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(rt.find("integration-hue").is_some());
+        assert!(rt.find("integration-detail-hue").is_some());
+        assert!(rt.find("integration-caseta").is_some());
+        // No raw tables in the default Settings view.
+        assert!(rt.find("adapters-table").is_none());
+        assert!(rt.find("grants-table").is_none());
+    }
+
+    #[test]
+    fn developer_tables_stay_closed_until_opened() {
+        let mut s = State {
+            section: Section::System,
+            system_tab: SystemTab::Developer,
+            ..State::default()
+        };
+        let mut rt = Runtime::new(
+            std::mem::take(&mut s),
+            view::view,
+            (1280.0, 800.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("dev-toggle-Paths").is_some());
+        assert!(rt.find("paths-table").is_none());
+        let _ = update(&mut rt.state, Msg::ToggleDevPanel(crate::state::DevPanel::Paths));
+        settle(&mut rt);
+        assert!(rt.find("paths-table").is_some());
+    }
+
+    #[test]
+    fn sign_out_forgets_the_connection() {
+        let mut s = State::new(None, None);
+        s.connect.token = rune::TextEdit::new("secret");
+        let _ = update(&mut s, Msg::SubmitConnect);
+        let _ = update(&mut s, Msg::SnapshotLoaded(Box::new(empty_snapshot())));
+        assert_eq!(update(&mut s, Msg::SignOut), vec![crate::state::Effect::ForgetConnection]);
+        assert!(s.connect.open && s.config.token.is_none());
+        assert_eq!(s.connection, crate::state::ConnectionStatus::SignedOut);
     }
 
     #[test]
@@ -562,7 +858,7 @@ mod tests {
         assert!(rt.state.add_home_open);
 
         rt.state.add_home_name = rune::TextEdit::new("Lake House");
-        rt.state.add_home_url = rune::TextEdit::new("http://lake-totem.local:7777");
+        rt.state.add_home_url = rune::TextEdit::new("http://lake-totem.local:8787");
         rt.frame(1.0 / 60.0);
 
         let effects = update(&mut rt.state, Msg::SubmitAddHome);
@@ -909,10 +1205,10 @@ mod tests {
     #[test]
     fn adapter_rows_expand_to_show_their_mounted_paths_and_schemas() {
         let mut rt = make_runtime(true);
-        let (nx, ny) = rt.find("nav-system").expect("system nav");
-        rt.pointer_down(nx, ny);
-        rt.pointer_up(nx, ny);
-        rt.frame(1.0 / 60.0);
+        rt.state.section = Section::System;
+        rt.state.system_tab = SystemTab::Developer;
+        let _ = update(&mut rt.state, Msg::ToggleDevPanel(crate::state::DevPanel::Parts));
+        settle(&mut rt);
         assert!(rt.find("adapter-row-/adapters/homekit-controller").is_some());
         assert!(rt.find("adapter-paths-/adapters/homekit-controller").is_none());
 
@@ -968,7 +1264,7 @@ mod tests {
     fn no_card_stops_halfway_across_a_wide_window() {
         for (nav, pane, card) in [
             ("nav-routines", "routines-pane", "routines-card"),
-            ("nav-system", "system-pane", "adapters-table"),
+            ("nav-settings", "settings-pane", "integrations-card"),
         ] {
             let mut rt = make_runtime(true);
             let (x, y) = rt.find(nav).expect("nav row");

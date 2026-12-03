@@ -110,7 +110,9 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         body = body.child(inline_request_banner(k, dark, first, pending.len()));
     }
 
-    if groups.is_empty() {
+    if groups.is_empty() && s.home_things_count() == 0 {
+        body = body.child(crate::view::empty::no_devices(s, k, dark));
+    } else if groups.is_empty() {
         body = body.child(
             col()
                 .key("home-empty")

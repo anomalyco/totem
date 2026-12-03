@@ -4,15 +4,21 @@
 //!   onto the UI thread through `AppHandle::update`.
 //! - Web (`wasm32`): browser `fetch` + `ReadableStream` SSE reader in `spawn_local`,
 //!   delivering results through `AppHandle::update`.
+//!
+//! Every failure is classified into a [`HubError`] here and put into words by
+//! [`crate::hub_error::describe`]; no status code, URL or OS error text reaches a person.
 
 use std::fmt;
 
 use rune::AppHandle;
+use serde_json::Value;
 
+use crate::connection::{DEFAULT_HUB_URL, display_host};
+use crate::hub_error::{HubError, classify_status, describe};
+use crate::integrations::HubInfo;
 use crate::protocol::{
-    ApiErrorResponse, ApprovalDecisionRequest, ApprovalDecisionResponse, GrantsResponse,
-    HealthResponse, PathsResponse, RequestResponse, SchemasResponse, SubmitRequestBody,
-    is_safe_path_segment,
+    ApprovalDecisionRequest, ApprovalDecisionResponse, GrantsResponse, HealthResponse,
+    PathsResponse, RequestResponse, SchemasResponse, SubmitRequestBody, is_safe_path_segment,
 };
 use crate::sse::SseMessage;
 use crate::state::{Effect, Msg, State};
@@ -20,7 +26,7 @@ use crate::state::{Effect, Msg, State};
 /// Encoded SSE subscription query string for `GET /v1/events`.
 const SSE_QUERY: &str = "path_glob=%2F**&schema=*&include_retained=true";
 
-/// Connection configuration resolved from environment (`TOTEM_URL`, `TOTEM_TOKEN`) or defaults.
+/// The hub to talk to: its address and access token.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ConnectionConfig {
     pub base_url: String,
@@ -39,45 +45,20 @@ impl fmt::Debug for ConnectionConfig {
 impl Default for ConnectionConfig {
     fn default() -> Self {
         Self {
-            base_url: "http://127.0.0.1:7777".to_owned(),
+            base_url: DEFAULT_HUB_URL.to_owned(),
             token: None,
         }
     }
 }
 
 impl ConnectionConfig {
-    pub fn from_env() -> Self {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let base_url = std::env::var("TOTEM_URL")
-                .ok()
-                .map(|s| s.trim().trim_end_matches('/').to_owned())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "http://127.0.0.1:7777".to_owned());
-            let token = std::env::var("TOTEM_TOKEN")
-                .ok()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty());
-            Self { base_url, token }
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let base_url = web_sys::window()
-                .and_then(|w| w.location().origin().ok())
-                .filter(|o| o.starts_with("http://") || o.starts_with("https://"))
-                .unwrap_or_else(|| "http://127.0.0.1:7777".to_owned());
-            Self {
-                base_url,
-                token: None,
-            }
-        }
+    pub fn host_label(&self) -> &str {
+        display_host(&self.base_url)
     }
 
-    pub fn host_label(&self) -> &str {
-        self.base_url
-            .strip_prefix("https://")
-            .or_else(|| self.base_url.strip_prefix("http://"))
-            .unwrap_or(&self.base_url)
+    /// One sentence for a failed request against this hub.
+    fn sentence(&self, err: &HubError) -> String {
+        describe(err, self.host_label()).sentence()
     }
 }
 
@@ -114,6 +95,17 @@ pub fn run_effects(
             Effect::SubmitApproval { approval_id, body } => {
                 spawn_approval(handle.clone(), config.clone(), approval_id, body);
             }
+            Effect::ScheduleReconnect {
+                delay_ms,
+                generation,
+            } => {
+                schedule_reconnect(handle.clone(), delay_ms, generation);
+            }
+            Effect::SaveConnection(saved) => {
+                // A failed save only means the next launch asks again; nothing to show now.
+                let _ = crate::store::save(&saved);
+            }
+            Effect::ForgetConnection => crate::store::forget(),
         }
     }
 }
@@ -130,14 +122,46 @@ fn deliver_msg(handle: &AppHandle<State>, msg: Msg, instant: bool) {
     });
 }
 
-fn format_api_error(status: u16, body: &str) -> String {
-    if let Ok(api) = serde_json::from_str::<ApiErrorResponse>(body) {
-        format!("HTTP {status} ({}): {}", api.code, api.message)
-    } else if body.trim().is_empty() {
-        format!("HTTP {status}")
-    } else {
-        let preview: String = body.trim().chars().take(120).collect();
-        format!("HTTP {status}: {preview}")
+/// Reads `/v1/health` leniently: only reachability matters, and hubs differ in what else
+/// they report there.
+fn health_from(value: &Value) -> Result<HealthResponse, HubError> {
+    let status = value
+        .get("status")
+        .and_then(Value::as_str)
+        .ok_or(HubError::UnexpectedReply)?;
+    Ok(HealthResponse {
+        status: status.to_owned(),
+        bus_id: value
+            .get("bus_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        adapters_running: value
+            .get("adapters_running")
+            .and_then(Value::as_u64)
+            .unwrap_or_default() as usize,
+    })
+}
+
+/// Pulls the payload list out of `GET /v1/integrations`.
+fn integrations_from(value: Value) -> Vec<Value> {
+    match value {
+        Value::Object(mut obj) => match obj.remove("integrations") {
+            Some(Value::Array(list)) => list,
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// Sends the hub's identity and integration list after a successful snapshot. Both are
+/// optional: an older hub without these endpoints simply leaves them empty.
+fn deliver_extras(handle: &AppHandle<State>, hub: Option<HubInfo>, integrations: Option<Value>) {
+    if let Some(info) = hub {
+        deliver_msg(handle, Msg::HubInfoLoaded(info), false);
+    }
+    if let Some(list) = integrations {
+        deliver_msg(handle, Msg::IntegrationsLoaded(integrations_from(list)), false);
     }
 }
 
@@ -147,6 +171,7 @@ mod native {
     use std::time::Duration;
 
     use super::*;
+    use crate::hub_error::classify_transport_text;
     use crate::sse::SseParser;
     use crate::state::OptimisticRollback;
 
@@ -157,16 +182,35 @@ mod native {
             .build()
     }
 
+    fn transport_error(t: &ureq::Transport) -> HubError {
+        match t.kind() {
+            ureq::ErrorKind::InvalidUrl | ureq::ErrorKind::UnknownScheme => HubError::BadAddress,
+            ureq::ErrorKind::Dns
+            | ureq::ErrorKind::ConnectionFailed
+            | ureq::ErrorKind::ProxyConnect => HubError::Unreachable,
+            ureq::ErrorKind::BadStatus | ureq::ErrorKind::BadHeader => HubError::UnexpectedReply,
+            _ => classify_transport_text(&t.to_string()),
+        }
+    }
+
+    fn call_error(err: ureq::Error) -> HubError {
+        match err {
+            ureq::Error::Status(code, resp) => {
+                let body = resp.into_string().unwrap_or_default();
+                classify_status(code, &body)
+            }
+            ureq::Error::Transport(t) => transport_error(&t),
+        }
+    }
+
     fn decode_call<T: serde::de::DeserializeOwned>(
         result: Result<ureq::Response, ureq::Error>,
-    ) -> Result<T, String> {
+    ) -> Result<T, HubError> {
         match result {
-            Ok(resp) => resp.into_json::<T>().map_err(|e| e.to_string()),
-            Err(ureq::Error::Status(code, resp)) => {
-                let body = resp.into_string().unwrap_or_default();
-                Err(format_api_error(code, &body))
-            }
-            Err(ureq::Error::Transport(t)) => Err(t.to_string()),
+            Ok(resp) => resp
+                .into_json::<T>()
+                .map_err(|e| classify_transport_text(&e.to_string())),
+            Err(err) => Err(call_error(err)),
         }
     }
 
@@ -174,7 +218,7 @@ mod native {
         http: &ureq::Agent,
         url: &str,
         token: Option<&str>,
-    ) -> Result<T, String> {
+    ) -> Result<T, HubError> {
         let mut req = http.get(url).set("Accept", "application/json");
         if let Some(tok) = token {
             req = req.set("Authorization", &format!("Bearer {tok}"));
@@ -187,7 +231,7 @@ mod native {
         url: &str,
         token: Option<&str>,
         body: &B,
-    ) -> Result<T, String> {
+    ) -> Result<T, HubError> {
         let mut req = http
             .post(url)
             .set("Accept", "application/json")
@@ -203,8 +247,9 @@ mod native {
             let http = agent(Duration::from_secs(15));
             let base = config.base_url.trim_end_matches('/');
             let token = config.token.as_deref();
-            let result: Result<ServerSnapshot, String> = (|| {
-                let health: HealthResponse = get_json(&http, &format!("{base}/v1/health"), None)?;
+            let result: Result<ServerSnapshot, HubError> = (|| {
+                let health: Value = get_json(&http, &format!("{base}/v1/health"), None)?;
+                let health = health_from(&health)?;
                 let paths: PathsResponse = get_json(&http, &format!("{base}/v1/paths"), token)?;
                 let schemas: SchemasResponse =
                     get_json(&http, &format!("{base}/v1/schemas"), token)?;
@@ -217,7 +262,13 @@ mod native {
                 })
             })();
             match result {
-                Ok(snap) => deliver_msg(&handle, Msg::SnapshotLoaded(Box::new(snap)), true),
+                Ok(snap) => {
+                    deliver_msg(&handle, Msg::SnapshotLoaded(Box::new(snap)), true);
+                    let hub = get_json::<HubInfo>(&http, &format!("{base}/v1/hub"), None).ok();
+                    let integrations =
+                        get_json::<Value>(&http, &format!("{base}/v1/integrations"), token).ok();
+                    deliver_extras(&handle, hub, integrations);
+                }
                 Err(err) => deliver_msg(&handle, Msg::TransportOffline(err), false),
             }
         });
@@ -239,13 +290,8 @@ mod native {
                 .call()
             {
                 Ok(r) => r,
-                Err(ureq::Error::Status(code, r)) => {
-                    let body = r.into_string().unwrap_or_default();
-                    deliver_msg(&handle, Msg::TransportOffline(format_api_error(code, &body)), false);
-                    return;
-                }
-                Err(ureq::Error::Transport(err)) => {
-                    deliver_msg(&handle, Msg::TransportOffline(err.to_string()), false);
+                Err(err) => {
+                    deliver_msg(&handle, Msg::TransportOffline(call_error(err)), false);
                     return;
                 }
             };
@@ -258,11 +304,7 @@ mod native {
                         for parsed in parser.finish() {
                             forward_sse(&handle, parsed);
                         }
-                        deliver_msg(
-                            &handle,
-                            Msg::TransportOffline("Event stream closed".to_owned()),
-                            false,
-                        );
+                        deliver_msg(&handle, Msg::TransportOffline(HubError::StreamEnded), false);
                         break;
                     }
                     Ok(n) => {
@@ -270,8 +312,8 @@ mod native {
                             forward_sse(&handle, parsed);
                         }
                     }
-                    Err(err) => {
-                        deliver_msg(&handle, Msg::TransportOffline(err.to_string()), false);
+                    Err(_) => {
+                        deliver_msg(&handle, Msg::TransportOffline(HubError::StreamEnded), false);
                         break;
                     }
                 }
@@ -285,8 +327,18 @@ mod native {
             Ok(SseMessage::Event(frame)) => {
                 deliver_msg(handle, Msg::EventReceived(Box::new(frame.event)), false);
             }
-            Err(err) => deliver_msg(handle, Msg::RequestFailed { message: err, rollback: None, approval_id: None }, false),
+            // One malformed frame is skipped; the stream itself is still healthy.
+            Err(_) => {}
         }
+    }
+
+    pub fn schedule_reconnect(handle: AppHandle<State>, delay_ms: u64, generation: u64) {
+        let _ = rune::task::spawn("totem-reconnect", move || {
+            // This worker only waits out the backoff; the state machine decides whether the
+            // attempt is still wanted when it fires.
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            deliver_msg(&handle, Msg::ReconnectDue(generation), false);
+        });
     }
 
     pub fn spawn_request(
@@ -299,17 +351,17 @@ mod native {
             let timeout = Duration::from_millis(body.deadline_ms.saturating_add(15_000));
             let http = agent(timeout);
             let url = format!("{}/v1/requests", config.base_url.trim_end_matches('/'));
-            let result: Result<RequestResponse, String> =
+            let result: Result<RequestResponse, HubError> =
                 post_json(&http, &url, config.token.as_deref(), &body);
             match result {
                 Ok(resp) => {
                     deliver_msg(&handle, Msg::EventReceived(Box::new(resp.outcome)), false);
                 }
-                Err(message) => {
+                Err(err) => {
                     deliver_msg(
                         &handle,
                         Msg::RequestFailed {
-                            message,
+                            message: config.sentence(&err),
                             rollback,
                             approval_id: None,
                         },
@@ -331,13 +383,14 @@ mod native {
             let timeout = Duration::from_millis(body.deadline_ms.saturating_add(15_000));
             let http = agent(timeout);
             let url = format!("{}/v1/requests", config.base_url.trim_end_matches('/'));
-            let result: Result<RequestResponse, String> =
+            let result: Result<RequestResponse, HubError> =
                 post_json(&http, &url, config.token.as_deref(), &body);
             match result {
                 Ok(resp) => {
                     deliver_msg(&handle, Msg::EventReceived(Box::new(resp.outcome)), false);
                 }
-                Err(message) => {
+                Err(err) => {
+                    let message = config.sentence(&err);
                     deliver_msg(&handle, Msg::ManagementRequestFailed { message }, false);
                 }
             }
@@ -354,7 +407,8 @@ mod native {
             deliver_msg(
                 &handle,
                 Msg::RequestFailed {
-                    message: "Invalid approval identifier".to_owned(),
+                    message: "This approval can't be answered from here. Refresh and try again."
+                        .to_owned(),
                     rollback: None,
                     approval_id: Some(approval_id),
                 },
@@ -368,7 +422,7 @@ mod native {
                 "{}/v1/approvals/{approval_id}",
                 config.base_url.trim_end_matches('/')
             );
-            let result: Result<ApprovalDecisionResponse, String> =
+            let result: Result<ApprovalDecisionResponse, HubError> =
                 post_json(&http, &url, config.token.as_deref(), &body);
             match result {
                 Ok(resp) => deliver_msg(
@@ -379,10 +433,10 @@ mod native {
                     },
                     false,
                 ),
-                Err(message) => deliver_msg(
+                Err(err) => deliver_msg(
                     &handle,
                     Msg::RequestFailed {
-                        message,
+                        message: config.sentence(&err),
                         rollback: None,
                         approval_id: Some(approval_id),
                     },
@@ -396,20 +450,25 @@ mod native {
 #[cfg(target_arch = "wasm32")]
 mod web {
     use wasm_bindgen::JsCast;
+    use wasm_bindgen::closure::Closure;
     use wasm_bindgen_futures::JsFuture;
 
     use super::*;
+    use crate::hub_error::classify_transport_text;
     use crate::sse::SseParser;
     use crate::state::OptimisticRollback;
 
-    fn js_error_string(val: wasm_bindgen::JsValue) -> String {
-        val.as_string()
+    /// Classifies a rejected `fetch` (the browser only says "Failed to fetch" or similar).
+    fn js_error(val: wasm_bindgen::JsValue) -> HubError {
+        let text = val
+            .as_string()
             .or_else(|| {
                 js_sys::Reflect::get(&val, &wasm_bindgen::JsValue::from_str("message"))
                     .ok()
                     .and_then(|v| v.as_string())
             })
-            .unwrap_or_else(|| "browser network error".to_owned())
+            .unwrap_or_default();
+        classify_transport_text(&text)
     }
 
     async fn fetch_json<T: serde::de::DeserializeOwned>(
@@ -417,19 +476,19 @@ mod web {
         url: &str,
         token: Option<&str>,
         body: Option<String>,
-    ) -> Result<T, String> {
-        let window = web_sys::window().ok_or_else(|| "no browser window".to_owned())?;
-        let headers = web_sys::Headers::new().map_err(js_error_string)?;
-        headers.set("Accept", "application/json").map_err(js_error_string)?;
+    ) -> Result<T, HubError> {
+        let window = web_sys::window().ok_or(HubError::Unreachable)?;
+        let headers = web_sys::Headers::new().map_err(js_error)?;
+        headers.set("Accept", "application/json").map_err(js_error)?;
         if body.is_some() {
             headers
                 .set("Content-Type", "application/json")
-                .map_err(js_error_string)?;
+                .map_err(js_error)?;
         }
         if let Some(tok) = token {
             headers
                 .set("Authorization", &format!("Bearer {tok}"))
-                .map_err(js_error_string)?;
+                .map_err(js_error)?;
         }
         let init = web_sys::RequestInit::new();
         init.set_method(method);
@@ -440,28 +499,29 @@ mod web {
         let promise = window.fetch_with_str_and_init(url, &init);
         let resp: web_sys::Response = JsFuture::from(promise)
             .await
-            .map_err(js_error_string)?
+            .map_err(js_error)?
             .dyn_into()
-            .map_err(|_| "unexpected fetch response".to_owned())?;
+            .map_err(|_| HubError::UnexpectedReply)?;
         let status = resp.status();
-        let text_promise = resp.text().map_err(js_error_string)?;
+        let text_promise = resp.text().map_err(js_error)?;
         let text = JsFuture::from(text_promise)
             .await
-            .map_err(js_error_string)?
+            .map_err(js_error)?
             .as_string()
-            .ok_or_else(|| "non-string response body".to_owned())?;
+            .ok_or(HubError::UnexpectedReply)?;
         if !resp.ok() {
-            return Err(format_api_error(status, &text));
+            return Err(classify_status(status, &text));
         }
-        serde_json::from_str(&text).map_err(|e| e.to_string())
+        serde_json::from_str(&text).map_err(|_| HubError::UnexpectedReply)
     }
 
     pub fn spawn_bootstrap(handle: AppHandle<State>, config: ConnectionConfig) {
         wasm_bindgen_futures::spawn_local(async move {
             let base = config.base_url.trim_end_matches('/');
             let tok = config.token.as_deref();
-            let result: Result<ServerSnapshot, String> = async {
-                let health = fetch_json("GET", &format!("{base}/v1/health"), None, None).await?;
+            let result: Result<ServerSnapshot, HubError> = async {
+                let health: Value = fetch_json("GET", &format!("{base}/v1/health"), None, None).await?;
+                let health = health_from(&health)?;
                 let paths = fetch_json("GET", &format!("{base}/v1/paths"), tok, None).await?;
                 let schemas = fetch_json("GET", &format!("{base}/v1/schemas"), tok, None).await?;
                 let grants = fetch_json("GET", &format!("{base}/v1/grants"), tok, None).await?;
@@ -474,7 +534,17 @@ mod web {
             }
             .await;
             match result {
-                Ok(snap) => deliver_msg(&handle, Msg::SnapshotLoaded(Box::new(snap)), true),
+                Ok(snap) => {
+                    deliver_msg(&handle, Msg::SnapshotLoaded(Box::new(snap)), true);
+                    let hub = fetch_json::<HubInfo>("GET", &format!("{base}/v1/hub"), None, None)
+                        .await
+                        .ok();
+                    let integrations =
+                        fetch_json::<Value>("GET", &format!("{base}/v1/integrations"), tok, None)
+                            .await
+                            .ok();
+                    deliver_extras(&handle, hub, integrations);
+                }
                 Err(err) => deliver_msg(&handle, Msg::TransportOffline(err), false),
             }
         });
@@ -485,6 +555,7 @@ mod web {
             return;
         };
         wasm_bindgen_futures::spawn_local(async move {
+            let offline = |err: HubError| deliver_msg(&handle, Msg::TransportOffline(err), false);
             let Some(window) = web_sys::window() else { return };
             let Ok(headers) = web_sys::Headers::new() else { return };
             let _ = headers.set("Accept", "text/event-stream");
@@ -493,38 +564,28 @@ mod web {
             init.set_method("GET");
             init.set_headers(&headers);
             let url = format!("{}/v1/events?{SSE_QUERY}", config.base_url.trim_end_matches('/'));
-            let resp: web_sys::Response = match JsFuture::from(window.fetch_with_str_and_init(&url, &init)).await {
-                Ok(val) => match val.dyn_into() {
-                    Ok(r) => r,
-                    Err(_) => {
-                        deliver_msg(&handle, Msg::TransportOffline("unexpected SSE response".to_owned()), false);
-                        return;
-                    }
-                },
-                Err(e) => {
-                    deliver_msg(&handle, Msg::TransportOffline(js_error_string(e)), false);
-                    return;
-                }
-            };
+            let resp: web_sys::Response =
+                match JsFuture::from(window.fetch_with_str_and_init(&url, &init)).await {
+                    Ok(val) => match val.dyn_into() {
+                        Ok(r) => r,
+                        Err(_) => return offline(HubError::UnexpectedReply),
+                    },
+                    Err(e) => return offline(js_error(e)),
+                };
             if !resp.ok() {
-                deliver_msg(&handle, Msg::TransportOffline(format!("SSE HTTP {}", resp.status())), false);
-                return;
+                return offline(classify_status(resp.status(), ""));
             }
             let Some(body) = resp.body() else {
-                deliver_msg(&handle, Msg::TransportOffline("SSE response has no stream body".to_owned()), false);
-                return;
+                return offline(HubError::UnexpectedReply);
             };
-            let Ok(reader) = body.get_reader().dyn_into::<web_sys::ReadableStreamDefaultReader>() else {
-                return;
+            let Ok(reader) = body.get_reader().dyn_into::<web_sys::ReadableStreamDefaultReader>()
+            else {
+                return offline(HubError::UnexpectedReply);
             };
             let mut parser = SseParser::new();
             loop {
-                let chunk_val = match JsFuture::from(reader.read()).await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        deliver_msg(&handle, Msg::TransportOffline(js_error_string(e)), false);
-                        break;
-                    }
+                let Ok(chunk_val) = JsFuture::from(reader.read()).await else {
+                    return offline(HubError::StreamEnded);
                 };
                 let done = js_sys::Reflect::get(&chunk_val, &wasm_bindgen::JsValue::from_str("done"))
                     .ok()
@@ -534,10 +595,10 @@ mod web {
                     for parsed in parser.finish() {
                         forward_sse(&handle, parsed);
                     }
-                    deliver_msg(&handle, Msg::TransportOffline("Event stream closed".to_owned()), false);
-                    break;
+                    return offline(HubError::StreamEnded);
                 }
-                let Ok(val) = js_sys::Reflect::get(&chunk_val, &wasm_bindgen::JsValue::from_str("value")) else {
+                let Ok(val) = js_sys::Reflect::get(&chunk_val, &wasm_bindgen::JsValue::from_str("value"))
+                else {
                     continue;
                 };
                 let bytes = js_sys::Uint8Array::new(&val).to_vec();
@@ -554,16 +615,26 @@ mod web {
             Ok(SseMessage::Event(frame)) => {
                 deliver_msg(handle, Msg::EventReceived(Box::new(frame.event)), false);
             }
-            Err(err) => deliver_msg(
-                handle,
-                Msg::RequestFailed {
-                    message: err,
-                    rollback: None,
-                    approval_id: None,
-                },
-                false,
-            ),
+            // One malformed frame is skipped; the stream itself is still healthy.
+            Err(_) => {}
         }
+    }
+
+    pub fn schedule_reconnect(handle: AppHandle<State>, delay_ms: u64, generation: u64) {
+        let Some(window) = web_sys::window() else { return };
+        let fire = Closure::once_into_js(move || {
+            deliver_msg(&handle, Msg::ReconnectDue(generation), false);
+        });
+        let delay = i32::try_from(delay_ms).unwrap_or(i32::MAX);
+        let _ = window
+            .set_timeout_with_callback_and_timeout_and_arguments_0(fire.unchecked_ref(), delay);
+    }
+
+    fn encode<B: serde::Serialize>(body: &B) -> Result<String, HubError> {
+        serde_json::to_string(body).map_err(|_| HubError::Refused {
+            server_fault: false,
+            message: None,
+        })
     }
 
     pub fn spawn_request(
@@ -572,31 +643,20 @@ mod web {
         body: SubmitRequestBody,
         rollback: Option<OptimisticRollback>,
     ) {
-        let payload = match serde_json::to_string(&body) {
-            Ok(p) => p,
-            Err(e) => {
-                deliver_msg(
-                    &handle,
-                    Msg::RequestFailed {
-                        message: e.to_string(),
-                        rollback,
-                        approval_id: None,
-                    },
-                    false,
-                );
-                return;
-            }
-        };
         wasm_bindgen_futures::spawn_local(async move {
             let url = format!("{}/v1/requests", config.base_url.trim_end_matches('/'));
-            let result: Result<RequestResponse, String> =
-                fetch_json("POST", &url, config.token.as_deref(), Some(payload)).await;
+            let result: Result<RequestResponse, HubError> = match encode(&body) {
+                Ok(payload) => {
+                    fetch_json("POST", &url, config.token.as_deref(), Some(payload)).await
+                }
+                Err(err) => Err(err),
+            };
             match result {
                 Ok(resp) => deliver_msg(&handle, Msg::EventReceived(Box::new(resp.outcome)), false),
-                Err(message) => deliver_msg(
+                Err(err) => deliver_msg(
                     &handle,
                     Msg::RequestFailed {
-                        message,
+                        message: config.sentence(&err),
                         rollback,
                         approval_id: None,
                     },
@@ -613,26 +673,18 @@ mod web {
         config: ConnectionConfig,
         body: SubmitRequestBody,
     ) {
-        let payload = match serde_json::to_string(&body) {
-            Ok(p) => p,
-            Err(e) => {
-                deliver_msg(
-                    &handle,
-                    Msg::ManagementRequestFailed {
-                        message: e.to_string(),
-                    },
-                    false,
-                );
-                return;
-            }
-        };
         wasm_bindgen_futures::spawn_local(async move {
             let url = format!("{}/v1/requests", config.base_url.trim_end_matches('/'));
-            let result: Result<RequestResponse, String> =
-                fetch_json("POST", &url, config.token.as_deref(), Some(payload)).await;
+            let result: Result<RequestResponse, HubError> = match encode(&body) {
+                Ok(payload) => {
+                    fetch_json("POST", &url, config.token.as_deref(), Some(payload)).await
+                }
+                Err(err) => Err(err),
+            };
             match result {
                 Ok(resp) => deliver_msg(&handle, Msg::EventReceived(Box::new(resp.outcome)), false),
-                Err(message) => {
+                Err(err) => {
+                    let message = config.sentence(&err);
                     deliver_msg(&handle, Msg::ManagementRequestFailed { message }, false)
                 }
             }
@@ -649,7 +701,8 @@ mod web {
             deliver_msg(
                 &handle,
                 Msg::RequestFailed {
-                    message: "Invalid approval identifier".to_owned(),
+                    message: "This approval can't be answered from here. Refresh and try again."
+                        .to_owned(),
                     rollback: None,
                     approval_id: Some(approval_id),
                 },
@@ -657,28 +710,17 @@ mod web {
             );
             return;
         }
-        let payload = match serde_json::to_string(&body) {
-            Ok(p) => p,
-            Err(e) => {
-                deliver_msg(
-                    &handle,
-                    Msg::RequestFailed {
-                        message: e.to_string(),
-                        rollback: None,
-                        approval_id: Some(approval_id),
-                    },
-                    false,
-                );
-                return;
-            }
-        };
         wasm_bindgen_futures::spawn_local(async move {
             let url = format!(
                 "{}/v1/approvals/{approval_id}",
                 config.base_url.trim_end_matches('/')
             );
-            let result: Result<ApprovalDecisionResponse, String> =
-                fetch_json("POST", &url, config.token.as_deref(), Some(payload)).await;
+            let result: Result<ApprovalDecisionResponse, HubError> = match encode(&body) {
+                Ok(payload) => {
+                    fetch_json("POST", &url, config.token.as_deref(), Some(payload)).await
+                }
+                Err(err) => Err(err),
+            };
             match result {
                 Ok(resp) => deliver_msg(
                     &handle,
@@ -688,10 +730,10 @@ mod web {
                     },
                     false,
                 ),
-                Err(message) => deliver_msg(
+                Err(err) => deliver_msg(
                     &handle,
                     Msg::RequestFailed {
-                        message,
+                        message: config.sentence(&err),
                         rollback: None,
                         approval_id: Some(approval_id),
                     },
@@ -703,6 +745,53 @@ mod web {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-use native::{spawn_approval, spawn_bootstrap, spawn_management_request, spawn_request, spawn_sse};
+use native::{
+    schedule_reconnect, spawn_approval, spawn_bootstrap, spawn_management_request, spawn_request,
+    spawn_sse,
+};
 #[cfg(target_arch = "wasm32")]
-use web::{spawn_approval, spawn_bootstrap, spawn_management_request, spawn_request, spawn_sse};
+use web::{
+    schedule_reconnect, spawn_approval, spawn_bootstrap, spawn_management_request, spawn_request,
+    spawn_sse,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn health_is_read_from_old_and_new_hub_shapes() {
+        let old = health_from(&json!({ "status": "ok", "bus_id": "b", "adapters_running": 3 }))
+            .expect("old shape");
+        assert_eq!((old.bus_id.as_str(), old.adapters_running), ("b", 3));
+        let new = health_from(&json!({
+            "status": "degraded", "version": "0.1.0",
+            "integrations": { "running": 5, "failed": 1 }
+        }))
+        .expect("new shape");
+        assert_eq!(new.status, "degraded");
+        assert_eq!(health_from(&json!({ "hello": "world" })), Err(HubError::UnexpectedReply));
+    }
+
+    #[test]
+    fn integrations_list_is_unwrapped_or_empty() {
+        let list = integrations_from(json!({ "integrations": [{ "id": "hue" }] }));
+        assert_eq!(list.len(), 1);
+        assert!(integrations_from(json!([1, 2])).is_empty());
+    }
+
+    #[test]
+    fn request_failures_read_as_sentences() {
+        let config = ConnectionConfig::default();
+        assert_eq!(config.base_url, "http://127.0.0.1:8787");
+        let text = config.sentence(&classify_status(
+            403,
+            r#"{"error":{"code":"forbidden","message":"not permitted"}}"#,
+        ));
+        assert_eq!(
+            text,
+            "This access token isn't allowed to do that. Ask the person who runs the hub for more access."
+        );
+    }
+}
