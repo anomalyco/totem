@@ -2020,6 +2020,7 @@ mod tests {
         known.payload = Some(serde_json::json!({ "locked": false }));
         let _ = update(&mut s, Msg::ApprovalsLoaded(vec![known, hub_approval("a2")]));
         assert_eq!(s.approvals[0].change.as_deref(), Some("Unlock"));
+        assert_eq!(s.approvals[0].change_line(), None, "the headline already says unlock");
         assert_eq!(s.approvals[0].headline, "Assistant wants to unlock Front Lock");
         assert_eq!(s.approvals[1].change, None, "no words without the exact request");
 

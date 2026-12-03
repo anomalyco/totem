@@ -272,6 +272,16 @@ pub struct PendingApproval {
     pub submitting: bool,
 }
 
+impl PendingApproval {
+    /// What Allow would change, in words, when the headline doesn't already say it
+    /// ("wants to unlock Front Lock" needs no "Unlock" under it; "wants to update Lamp" does).
+    pub fn change_line(&self) -> Option<&str> {
+        self.payload.as_ref()?;
+        let change = self.change.as_deref().filter(|c| !c.trim().is_empty())?;
+        (!self.headline.to_lowercase().contains(&change.to_lowercase())).then_some(change)
+    }
+}
+
 /// Resolved approval entry retained for the current session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedApproval {

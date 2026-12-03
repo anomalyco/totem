@@ -313,7 +313,8 @@ fn inline_request_banner(
                         }),
                 )
                 .child({
-                    let t = text(&item.ask.reason)
+                    // What Allow changes, when the headline doesn't say it; else why it asks.
+                    let t = text(item.change_line().unwrap_or(&item.ask.reason))
                         .pl(22.0)
                         .font(k.ty.text_xsmall)
                         .color(k.c.text_muted);
