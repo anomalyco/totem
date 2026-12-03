@@ -4112,7 +4112,7 @@ dependencies = [
  "parking_lot",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.10.9",
  "subtle",
  "tokio",
  "totem-adapter-sdk",
@@ -4125,11 +4125,11 @@ name = "totem-adapter-tuya"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.4.3",
- "hmac",
+ "hmac 0.12.1",
  "parking_lot",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.10.9",
  "subtle",
  "tokio",
  "totem-adapter-sdk",
