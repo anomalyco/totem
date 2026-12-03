@@ -334,16 +334,19 @@ pub enum ActionKind {
     Device,
     /// Wait before the next action.
     Wait,
+    /// Activate a saved scene, by reference: `target` is its name, `target_path` its id.
+    Scene,
 }
 
 impl ActionKind {
-    pub const ALL: [ActionKind; 6] = [
+    pub const ALL: [ActionKind; 7] = [
         Self::Light,
         Self::Lock,
         Self::Cover,
         Self::Notify,
         Self::Device,
         Self::Wait,
+        Self::Scene,
     ];
 
     pub fn label(self) -> &'static str {
@@ -354,6 +357,7 @@ impl ActionKind {
             Self::Notify => "Notify",
             Self::Device => "Device",
             Self::Wait => "Wait",
+            Self::Scene => "Scene",
         }
     }
 
@@ -404,6 +408,15 @@ impl RoutineAction {
         Self {
             wait_seconds: seconds.clamp(1, crate::routine_model::MAX_WAIT_SECONDS),
             ..Self::new(ActionKind::Wait, "")
+        }
+    }
+
+    /// Activates the saved scene `id` (called `name`) when the routine runs, as the scene is then.
+    pub fn scene(id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            target_path: Some(id.into()),
+            turn_on: false,
+            ..Self::new(ActionKind::Scene, name)
         }
     }
 
@@ -481,6 +494,13 @@ impl RoutineAction {
             ActionKind::Device | ActionKind::Wait => {
                 self.summary_in(crate::devices::format::TempUnit::Celsius)
             }
+            ActionKind::Scene => {
+                if self.target.trim().is_empty() {
+                    "Choose a scene".to_owned()
+                } else {
+                    format!("Set the scene {}", self.target)
+                }
+            }
         }
     }
 }
@@ -509,30 +529,30 @@ pub enum RoutineCondition {
 }
 
 impl RoutineCondition {
-    /// `true` when the flow engine can evaluate this condition against `trigger`'s events.
+    /// `true` when the hub can check this condition for a routine with `trigger`.
     ///
-    /// The engine evaluates predicates against the trigger event's own payload, so it cannot
-    /// read another Thing's retained state, and a sun test is meaningless on a trigger that
-    /// carries no `above_horizon` field. Offering an unevaluable condition would produce a
-    /// routine that saves cleanly and never fires.
+    /// The hub checks every condition when the routine is about to act: the time it acts, the
+    /// sun's latest report, or another device's latest state.
     pub fn is_supported_for(&self, _trigger: TriggerKind) -> bool {
-        // Only a time window is read from the trigger itself. The sun and other devices are
-        // somewhere else, and the engine cannot look there while it decides.
-        matches!(self, Self::TimeWindow { .. })
+        self.unsupported_reason().is_none()
     }
 
     /// Why the hub cannot check this condition, in the homeowner's words; `None` when it can.
     pub fn unsupported_reason(&self) -> Option<String> {
         match self {
-            Self::TimeWindow { .. } => None,
-            Self::AfterSunset | Self::Daytime => Some(
-                "Totem can't check whether it's light or dark yet. Use a time window instead."
-                    .to_owned(),
-            ),
-            Self::DeviceState { .. } => Some(format!(
-                "Totem can't check another device's state yet, so \"{}\" can't be a condition.",
-                lowercase_first(&self.label())
-            )),
+            Self::TimeWindow { .. } | Self::AfterSunset | Self::Daytime => None,
+            Self::DeviceState { target, schema, .. } => {
+                if !target.starts_with('/') || schema.trim().is_empty() {
+                    Some("Choose the device this condition checks.".to_owned())
+                } else {
+                    crate::routine_wire::condition_value(self).is_none().then(|| {
+                        format!(
+                            "Totem can't check \"{}\". Choose another state.",
+                            lowercase_first(&self.label())
+                        )
+                    })
+                }
+            }
         }
     }
 
@@ -549,7 +569,7 @@ impl RoutineCondition {
                 format_time_12h(*from_hour, *from_minute),
                 format_time_12h(*to_hour, *to_minute)
             ),
-            Self::AfterSunset => "It's after sunset".to_owned(),
+            Self::AfterSunset => "It's dark".to_owned(),
             Self::Daytime => "It's daytime".to_owned(),
             Self::DeviceState {
                 target,
@@ -569,6 +589,17 @@ impl RoutineCondition {
                 ("locked", Value::Bool(false)) => format!("{target} is unlocked"),
                 ("open", Value::Bool(true)) => format!("{target} is open"),
                 ("open", Value::Bool(false)) => format!("{target} is closed"),
+                ("occupied", Value::Bool(true)) => "Someone is home".to_owned(),
+                ("occupied", Value::Bool(false)) => "Nobody is home".to_owned(),
+                ("home", Value::Bool(true)) => format!("{target} is home"),
+                ("home", Value::Bool(false)) => format!("{target} is away"),
+                ("celsius", Value::Object(obj)) => {
+                    let threshold = obj.get("threshold").and_then(Value::as_f64).unwrap_or(0.0);
+                    match obj.get("op").and_then(Value::as_str) {
+                        Some("lt") => format!("{target} is below {threshold:.0}°C"),
+                        _ => format!("{target} is above {threshold:.0}°C"),
+                    }
+                }
                 ("level", Value::Object(obj)) => {
                     let threshold = obj.get("threshold").and_then(Value::as_f64).unwrap_or(0.0);
                     match obj.get("op").and_then(Value::as_str) {
@@ -634,6 +665,8 @@ pub struct RoutineSpec {
     pub request: Option<crate::routine_model::ActionRequest>,
     /// The primary action's wait when it is an [`ActionKind::Wait`].
     pub wait_seconds: u32,
+    /// Days a time or sun trigger runs on, as a bit set (Monday is bit 0); every day by default.
+    pub days: u8,
 }
 
 impl Default for RoutineSpec {
@@ -656,6 +689,7 @@ impl Default for RoutineSpec {
             subject: None,
             request: None,
             wait_seconds: 0,
+            days: crate::routine_model::EVERY_DAY,
         }
     }
 }
@@ -724,15 +758,17 @@ impl RoutineSpec {
                 } else {
                     "sunrise"
                 };
-                match self.sunset_offset_min {
+                let when = match self.sunset_offset_min {
                     0 => format!("At {event}"),
                     n if n < 0 => format!("{} min before {event}", -n),
                     n => format!("{n} min after {event}"),
+                };
+                match self.days & crate::routine_model::EVERY_DAY {
+                    crate::routine_model::EVERY_DAY | 0 => when,
+                    days => format!("{when} {}", crate::routine_model::days_phrase(days)),
                 }
             }
-            TriggerKind::TimeOfDay => {
-                format!("Every day at {}", format_time_12h(self.time_hour, self.time_minute))
-            }
+            TriggerKind::TimeOfDay => self.time_phrase(),
             TriggerKind::Device | TriggerKind::Presence => match &self.subject {
                 Some(subject) => subject.change.sentence(&subject.label, unit),
                 None if self.trigger_kind == TriggerKind::Device => "When a device changes".to_owned(),
@@ -740,6 +776,22 @@ impl RoutineSpec {
             },
             TriggerKind::Motion => format!("Motion in {}", self.room),
             TriggerKind::VacantFor => format!("{} vacant for {} min", self.room, self.vacant_minutes),
+        }
+    }
+
+    /// `Every day at 7:00 AM`, `Weekdays at 7:00 AM`, `On Mon and Thu at 7:00 AM`.
+    fn time_phrase(&self) -> String {
+        let at = format_time_12h(self.time_hour, self.time_minute);
+        match self.days & crate::routine_model::EVERY_DAY {
+            crate::routine_model::EVERY_DAY | 0 => format!("Every day at {at}"),
+            crate::routine_model::WEEKDAYS => format!("Weekdays at {at}"),
+            crate::routine_model::WEEKENDS => format!("Weekends at {at}"),
+            days => {
+                let phrase = crate::routine_model::days_phrase(days);
+                let mut chars = phrase.chars();
+                let first = chars.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
+                format!("{first}{} at {at}", chars.as_str())
+            }
         }
     }
 
@@ -791,15 +843,17 @@ impl RoutineSpec {
                 } else {
                     "sunrise"
                 };
-                match self.sunset_offset_min {
+                let when = match self.sunset_offset_min {
                     0 => format!("At {event}"),
                     n if n < 0 => format!("{} minutes before {event}", -n),
                     n => format!("{n} minutes after {event}"),
+                };
+                match self.days & crate::routine_model::EVERY_DAY {
+                    crate::routine_model::EVERY_DAY | 0 => when,
+                    days => format!("{when} {}", crate::routine_model::days_phrase(days)),
                 }
             }
-            TriggerKind::TimeOfDay => {
-                format!("Every day at {}", format_time_12h(self.time_hour, self.time_minute))
-            }
+            TriggerKind::TimeOfDay => self.time_phrase(),
             TriggerKind::Device | TriggerKind::Presence => match &self.subject {
                 Some(subject) => format!(
                     "When {}",
@@ -2245,7 +2299,13 @@ impl State {
         if !inspector.is_open() {
             return Err("No scene is open".to_owned());
         }
-        let name = self.scene_name.text.trim().to_owned();
+        // Updating the settings keeps the scene's name; renaming is its own action.
+        let name = self
+            .scenes
+            .iter()
+            .find(|scene| scene.id == inspector.id)
+            .map(|scene| scene.name.trim().to_owned())
+            .unwrap_or_default();
         if name.is_empty() {
             return Err("Give the scene a name first".to_owned());
         }
@@ -3284,6 +3344,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 subject: None,
                 request: None,
                 wait_seconds: 0,
+                days: crate::routine_model::EVERY_DAY,
             };
             let mut spec = spec;
             // Start from a real light, bound by its path, so the first action is saveable as is.
@@ -3342,10 +3403,13 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::StepRoutineSunsetOffset(delta) => {
-            // The hub can wait after the sun crosses the horizon, never start before it.
+            // Up to two hours before the sun crosses the horizon, or an hour after it.
             state.routine_builder.spec.sunset_offset_min = (state.routine_builder.spec.sunset_offset_min
                 + delta)
-                .clamp(0, crate::routine_model::MAX_SUN_OFFSET_MIN);
+                .clamp(
+                    crate::routine_model::MIN_SUN_OFFSET_MIN,
+                    crate::routine_model::MAX_SUN_OFFSET_MIN,
+                );
             mark_proposal_stale(state);
             Vec::new()
         }
@@ -4586,12 +4650,44 @@ fn build_routine_proposal(state: &State) -> Option<RoutineProposal> {
     if sentence.is_empty() {
         return None;
     }
-    let outcome = crate::nl_parser::parse(&sentence, &state.things);
-    Some(crate::routine_edit::proposal_from(
+    let scenes: Vec<(String, String)> = state
+        .scenes
+        .iter()
+        .map(|scene| (scene.id.clone(), scene.name.clone()))
+        .collect();
+    let outcome = crate::nl_parser::parse_with_scenes(&sentence, &state.things, &scenes);
+    let mut proposal = crate::routine_edit::proposal_from(
         &state.routine_builder.spec,
         sentence,
         outcome,
-    ))
+    );
+    resolve_parsed_colours(state, &mut proposal.candidate);
+    proposal.items = diff_routine(&state.routine_builder.spec, &proposal.candidate, &Default::default());
+    Some(proposal)
+}
+
+/// Placeholder schema for a colour the sentence reader named, before the home says how that
+/// device takes a colour.
+pub(crate) const PARSED_COLOUR_SCHEMA: &str = "parsed.colour";
+
+/// Replaces every colour the sentence reader named with the exact request Home's colour control
+/// would send that device.
+pub(crate) fn resolve_parsed_colours(state: &State, spec: &mut RoutineSpec) {
+    let mut actions = spec.actions();
+    let mut changed = false;
+    for action in &mut actions {
+        let Some(request) = &action.request else { continue };
+        if request.schema != PARSED_COLOUR_SCHEMA {
+            continue;
+        }
+        let colour = request.payload.get("colour").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let path = action.target_path.clone().unwrap_or_default();
+        action.request = crate::routine_choices::colour_request(state, &path, &colour);
+        changed = true;
+    }
+    if changed {
+        spec.set_actions(actions);
+    }
 }
 
 /// Overlays a parsed routine onto the current draft.
@@ -4608,11 +4704,17 @@ pub(crate) fn overlay_parsed_routine(
     match &parsed.trigger {
         Some(crate::nl_parser::ParsedTrigger::Sunset { offset_min }) => {
             next.trigger_kind = TriggerKind::Sunset;
-            next.sunset_offset_min = (*offset_min).clamp(0, crate::routine_model::MAX_SUN_OFFSET_MIN);
+            next.sunset_offset_min = (*offset_min).clamp(
+                crate::routine_model::MIN_SUN_OFFSET_MIN,
+                crate::routine_model::MAX_SUN_OFFSET_MIN,
+            );
         }
         Some(crate::nl_parser::ParsedTrigger::Sunrise { offset_min }) => {
             next.trigger_kind = TriggerKind::Sunrise;
-            next.sunset_offset_min = (*offset_min).clamp(0, crate::routine_model::MAX_SUN_OFFSET_MIN);
+            next.sunset_offset_min = (*offset_min).clamp(
+                crate::routine_model::MIN_SUN_OFFSET_MIN,
+                crate::routine_model::MAX_SUN_OFFSET_MIN,
+            );
         }
         Some(crate::nl_parser::ParsedTrigger::TimeOfDay { hour, minute }) => {
             next.trigger_kind = TriggerKind::TimeOfDay;
@@ -4629,6 +4731,9 @@ pub(crate) fn overlay_parsed_routine(
             next.vacant_minutes = (*minutes).clamp(1, 120);
         }
         None => {}
+    }
+    if let Some(days) = parsed.days {
+        next.days = days;
     }
 
     for condition in &parsed.conditions {
@@ -4756,6 +4861,17 @@ fn routine_action_from_parsed(action: &crate::nl_parser::ParsedAction) -> Routin
             request: None,
             wait_seconds: 0,
         },
+        ParsedVerb::Scene => RoutineAction::scene(target_path.unwrap_or_default(), target),
+        // The device's exact colour request is filled in from the home by
+        // [`resolve_parsed_colours`]; until then it is a placeholder that can't be saved.
+        ParsedVerb::Colour => RoutineAction::device_request(
+            target,
+            target_path.unwrap_or_default(),
+            crate::routine_model::ActionRequest {
+                schema: PARSED_COLOUR_SCHEMA.to_owned(),
+                payload: json!({ "colour": action.colour.clone().unwrap_or_default() }),
+            },
+        ),
         ParsedVerb::Notify => RoutineAction {
             kind: ActionKind::Notify,
             target: if target.is_empty() {
@@ -4857,10 +4973,6 @@ fn scene_touches_critical(state: &State, scene_id: &str) -> bool {
 }
 
 /// Reads the `(path, schema, payload)` entries out of a raw scene document.
-pub(crate) fn scene_entries(raw: &Value) -> Vec<SceneEntryView> {
-    scene_entry_views(raw)
-}
-
 fn scene_entry_views(raw: &Value) -> Vec<SceneEntryView> {
     array_field(raw, "entries")
         .iter()
@@ -4879,7 +4991,7 @@ fn scene_entry_views(raw: &Value) -> Vec<SceneEntryView> {
 }
 
 /// Builds one management request effect aimed at the Flow adapter's management Thing.
-fn management_effect(schema: &str, payload: Value) -> Effect {    Effect::SendManagementRequest {
+pub(crate) fn management_effect(schema: &str, payload: Value) -> Effect {    Effect::SendManagementRequest {
         body: SubmitRequestBody {
             path: FLOW_MANAGEMENT_PATH.to_owned(),
             schema: schema.to_owned(),
@@ -4922,6 +5034,41 @@ fn array_field<'a>(value: &'a Value, key: &str) -> &'a [Value] {
         .unwrap_or(&[])
 }
 
+/// Names every scene action after its scene as the hub lists it, so a routine reads "Set the
+/// scene Movie night" and follows a rename.
+pub(crate) fn refresh_scene_labels(state: &mut State) {
+    let names: BTreeMap<String, String> = state
+        .scenes
+        .iter()
+        .map(|scene| (scene.id.clone(), scene.name.clone()))
+        .collect();
+    let rename = |spec: &mut RoutineSpec| {
+        let mut actions = spec.actions();
+        let mut changed = false;
+        for action in &mut actions {
+            if action.kind == ActionKind::Scene
+                && let Some(name) = action.target_path.as_ref().and_then(|id| names.get(id))
+                && &action.target != name
+            {
+                action.target = name.clone();
+                changed = true;
+            }
+        }
+        if changed {
+            spec.set_actions(actions);
+        }
+        changed
+    };
+    for flow in &mut state.flows {
+        if let Some(spec) = &mut flow.spec
+            && rename(spec)
+        {
+            flow.action_summary = spec.action_summary();
+        }
+    }
+    rename(&mut state.routine_builder.spec);
+}
+
 /// Applies one Flow/Scene management response, returning any follow-up effects.
 fn apply_management_response(state: &mut State, event: &Event) -> Vec<Effect> {
     let payload = &event.payload;
@@ -4940,6 +5087,7 @@ fn apply_management_response(state: &mut State, event: &Event) -> Vec<Effect> {
                     .collect();
                 state.routines_live = true;
                 state.routines_status = None;
+                refresh_scene_labels(state);
                 state.flow_rollback.clear();
                 state.flow_removed.clear();
                 if let Some(selected) = state.dry_run.selected_flow_id.clone()
@@ -5018,6 +5166,7 @@ fn apply_management_response(state: &mut State, event: &Event) -> Vec<Effect> {
                     .filter_map(scene_summary_from_value)
                     .collect();
                 state.scene_removed.clear();
+                refresh_scene_labels(state);
                 // Rebuild the open inspector from the refreshed document, so a re-capture never
                 // leaves the panel showing payloads or exclusion indices the scene no longer has.
                 if state.scene_inspector.is_open() {
@@ -5100,6 +5249,13 @@ fn apply_management_response(state: &mut State, event: &Event) -> Vec<Effect> {
             }
             Vec::new()
         }
+        crate::routine_edit::FLOW_RUN_RESPONSE_SCHEMA => {
+            crate::routine_edit::apply_run_response(state, payload);
+            Vec::new()
+        }
+        crate::routine_edit::SCENE_RENAME_RESPONSE_SCHEMA => {
+            crate::routine_edit::apply_rename_response(state, payload)
+        }
         FLOW_SIMULATE_RESPONSE_SCHEMA => {
             state.dry_run.running = false;
             let report = parse_dry_run_report(payload);
@@ -5159,6 +5315,10 @@ fn flow_summary_from_spec(spec: &Value) -> Option<FlowSummary> {
 /// actions, per-action deadlines and idempotency keys) stays in `raw_spec` and is preserved by
 /// [`synthesise_flow_spec`] when the routine is saved again.
 fn routine_spec_from_raw(raw: &Value) -> RoutineSpec {
+    // A routine the editor reads in full is exactly what it reads.
+    if let Some(spec) = crate::routine_wire::read(raw) {
+        return spec;
+    }
     let mut spec = RoutineSpec {
         notify_message: String::new(),
         ..RoutineSpec::default()
@@ -5945,7 +6105,7 @@ pub(crate) fn resolve_action(state: &State, action: &RoutineAction) -> Option<Va
                 "payload_override": request.payload
             }));
         }
-        ActionKind::Wait => return None,
+        ActionKind::Wait | ActionKind::Scene => return None,
         ActionKind::Notify => {
             let thing = state.things.iter().find(|t| {
                 t.schemas_accepted
@@ -6236,8 +6396,8 @@ pub fn compilable_schemas(kind: ActionKind) -> &'static [&'static str] {
         ActionKind::Lock => &["lock@1"],
         ActionKind::Cover => &["cover@1", "blind@1"],
         ActionKind::Notify => &["notify.send.request@1"],
-        // A device request names its own schema; a wait sends nothing.
-        ActionKind::Device | ActionKind::Wait => &[],
+        // A device request names its own schema; a wait or a scene sends nothing itself.
+        ActionKind::Device | ActionKind::Wait | ActionKind::Scene => &[],
     }
 }
 
@@ -8018,10 +8178,10 @@ mod tests {
         assert_eq!(actions[2]["target_path"], json!("/home/entry/front-lock"));
         assert_eq!(actions[2]["schema"], json!("lock@1"));
         assert!(
-            body.payload["spec"]["filter_predicates"]
+            body.payload["spec"]["conditions"]
                 .as_array()
-                .is_some_and(|p| p.len() >= 2),
-            "the ONLY IF condition must become a predicate"
+                .is_some_and(|p| p.len() == 1),
+            "the ONLY IF condition must become one of the hub's checks"
         );
 
         // Reading the saved spec back must rebuild the same cascade.

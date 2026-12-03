@@ -7,11 +7,12 @@
 
 use serde_json::{Value, json};
 
-use crate::protocol::SubmitRequestBody;
 use crate::routine_model::{
     ActionRequest, CHANGE_HOLD_MS, DEFAULT_SUN_PATH, DeviceChange, MAX_SUN_OFFSET_MIN,
-    MAX_WAIT_SECONDS, SUN_TRANSITION_SCHEMA, TriggerSubject, all_of, change_hold,
-    compose_transform, decompose_transform, script_delay, split_all,
+    MAX_WAIT_SECONDS, MIN_SUN_OFFSET_MIN, SUN_STATE_SCHEMA, SUN_TRANSITION_SCHEMA, TriggerSubject,
+    change_hold, compose_transform, days_from_predicate, days_predicate,
+    decompose_transform, script_delay, split_all, sun_before_from_predicate, sun_before_guard,
+    sun_before_predicate,
 };
 use crate::state::{
     ActionKind, DEFAULT_REQUEST_DEADLINE_MS, RoutineAction, RoutineCondition, RoutineSpec, State,
@@ -31,12 +32,16 @@ struct Trigger {
     hold: Option<(Value, u64)>,
     /// Minutes after sunrise or sunset, as a script delay.
     delay_ms: u64,
+    /// The guard that keeps a before-the-sun trigger from running twice.
+    guard: Option<Value>,
 }
 
 /// One compiled action.
 enum Step {
     Request(Value),
     Delay(u64),
+    /// A scene, activated by reference; only a script can do that.
+    Scene(Value),
 }
 
 /// The complete routine the hub runs for `spec`, or the sentence that says what stops it.
@@ -46,14 +51,19 @@ pub fn compile(state: &State, spec: &RoutineSpec, id: &str, enabled: bool) -> Re
         if let Some(reason) = condition.unsupported_reason() {
             return Err(reason);
         }
-        conditions.push(condition_predicate(condition));
+        conditions.push(condition_value(condition).ok_or_else(|| {
+            "Totem can't check one of this routine's conditions. Remove it to save.".to_owned()
+        })?);
     }
 
     let trigger = trigger(state, spec)?;
     let steps = steps(state, spec)?;
 
-    let last_wait = steps.iter().rposition(|step| matches!(step, Step::Delay(_)));
-    let split = last_wait.map_or(0, |index| index + 1);
+    // Everything up to the last wait or scene runs in the script; the rest after it.
+    let last_scripted = steps
+        .iter()
+        .rposition(|step| matches!(step, Step::Delay(_) | Step::Scene(_)));
+    let split = last_scripted.map_or(0, |index| index + 1);
     let mut script: Vec<Value> = Vec::new();
     if trigger.delay_ms > 0 {
         script.push(script_delay(trigger.delay_ms));
@@ -61,7 +71,7 @@ pub fn compile(state: &State, spec: &RoutineSpec, id: &str, enabled: bool) -> Re
     let mut emit: Vec<Value> = Vec::new();
     for (index, step) in steps.into_iter().enumerate() {
         let value = match step {
-            Step::Request(value) => value,
+            Step::Request(value) | Step::Scene(value) => value,
             Step::Delay(ms) => script_delay(ms),
         };
         if index < split {
@@ -71,19 +81,10 @@ pub fn compile(state: &State, spec: &RoutineSpec, id: &str, enabled: bool) -> Re
         }
     }
 
+    // Conditions are the hub's own: it checks them when the routine is about to act.
     let (filter, hold) = match trigger.hold {
-        Some((predicate, duration_ms)) => {
-            // Conditions sit inside the hold, so an event outside the window still resets it and
-            // the next change inside the window fires.
-            let mut parts = split_all(&predicate);
-            parts.extend(conditions);
-            (Vec::new(), Some(change_hold(all_of(parts), duration_ms)))
-        }
-        None => {
-            let mut filter = trigger.filter;
-            filter.extend(conditions);
-            (filter, None)
-        }
+        Some((predicate, duration_ms)) => (Vec::new(), Some(change_hold(predicate, duration_ms))),
+        None => (trigger.filter, trigger.guard),
     };
 
     Ok(json!({
@@ -100,6 +101,7 @@ pub fn compile(state: &State, spec: &RoutineSpec, id: &str, enabled: bool) -> Re
         },
         "filter_predicates": filter,
         "transform": compose_transform(hold, script),
+        "conditions": conditions,
         "emit_actions": emit
     }))
 }
@@ -109,53 +111,145 @@ pub fn save_blocker(state: &State, spec: &RoutineSpec) -> Option<String> {
     compile(state, spec, "draft", true).err()
 }
 
-/// The requests "Run now" sends: every action before the first wait.
-///
-/// Returns the requests and how many actions come after a wait (those run only when the
-/// routine itself is triggered, never by hand).
-pub fn run_now(state: &State, spec: &RoutineSpec) -> Result<(Vec<SubmitRequestBody>, usize), String> {
-    let actions = spec.actions();
-    let first_wait = actions
-        .iter()
-        .position(|action| action.kind == ActionKind::Wait)
-        .unwrap_or(actions.len());
-    let mut bodies = Vec::new();
-    for (index, action) in actions.iter().enumerate().take(first_wait) {
-        let value = action_request(state, index, action)?;
-        let body = SubmitRequestBody {
-            path: value["target_path"].as_str().unwrap_or_default().to_owned(),
-            schema: value["schema"].as_str().unwrap_or_default().to_owned(),
-            payload: value["payload_override"].clone(),
-            deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
-            caused_by: None,
-        };
-        bodies.push(body);
-    }
-    let later = actions
-        .iter()
-        .skip(first_wait)
-        .filter(|action| action.kind != ActionKind::Wait)
-        .count();
-    Ok((bodies, later))
+fn window_predicate(from_hour: u8, from_minute: u8, to_hour: u8, to_minute: u8) -> Value {
+    json!({
+        "op": "time_of_day",
+        "hour": from_hour.min(23),
+        "minute": from_minute.min(59),
+        "end_hour": to_hour.min(23),
+        "end_minute": to_minute.min(59),
+        "timezone": { "kind": "local" }
+    })
 }
 
-fn condition_predicate(condition: &RoutineCondition) -> Value {
+/// The predicate a device-state condition checks on the device's latest report.
+fn state_predicate(schema: &str, field: &str, value: &Value) -> Option<Value> {
+    let equals = |pointer: &str, value: Value| json!({ "op": "field_equals", "pointer": pointer, "value": value });
+    let compare = |pointer: &str, op: &str, threshold: f64| {
+        let op = if op == "lt" { "less_than" } else { "greater_than" };
+        json!({ "op": op, "pointer": pointer, "threshold": threshold })
+    };
+    match (field, value) {
+        ("on" | "locked" | "occupied", Value::Bool(b)) => Some(equals(field, json!(b))),
+        ("open", Value::Bool(open)) => Some(match schema {
+            "contact@1" => {
+                if *open {
+                    DeviceChange::Opens.predicate()
+                } else {
+                    DeviceChange::Closes.predicate()
+                }
+            }
+            _ => {
+                if *open {
+                    json!({ "op": "greater_than", "pointer": "position", "threshold": 0.0 })
+                } else {
+                    json!({ "op": "less_or_equal", "pointer": "position", "threshold": 0.0 })
+                }
+            }
+        }),
+        ("home", Value::Bool(home)) => Some(if *home {
+            DeviceChange::Arrives.predicate()
+        } else {
+            DeviceChange::Leaves.predicate()
+        }),
+        ("celsius", Value::Object(obj)) => {
+            let threshold = obj.get("threshold")?.as_f64()?;
+            Some(compare("celsius", obj.get("op")?.as_str()?, threshold))
+        }
+        ("level", Value::Object(obj)) => {
+            let threshold = obj.get("threshold")?.as_f64()? / 100.0;
+            Some(compare("level", obj.get("op")?.as_str()?, threshold))
+        }
+        _ => None,
+    }
+}
+
+/// The condition as the hub checks it, or `None` when it can't be checked.
+pub fn condition_value(condition: &RoutineCondition) -> Option<Value> {
     match condition {
         RoutineCondition::TimeWindow {
             from_hour,
             from_minute,
             to_hour,
             to_minute,
-        } => json!({
-            "op": "time_of_day",
-            "hour": (*from_hour).min(23),
-            "minute": (*from_minute).min(59),
-            "end_hour": (*to_hour).min(23),
-            "end_minute": (*to_minute).min(59),
-            "timezone": { "kind": "local" }
+        } => Some(json!({
+            "kind": "time",
+            "predicate": window_predicate(*from_hour, *from_minute, *to_hour, *to_minute)
+        })),
+        RoutineCondition::AfterSunset => Some(json!({ "kind": "sun", "daytime": false })),
+        RoutineCondition::Daytime => Some(json!({ "kind": "sun", "daytime": true })),
+        RoutineCondition::DeviceState {
+            target,
+            schema,
+            field,
+            value,
+        } => {
+            if !target.starts_with('/') || schema.trim().is_empty() {
+                return None;
+            }
+            Some(json!({
+                "kind": "state",
+                "path": target,
+                "schema": schema,
+                "predicate": state_predicate(schema, field, value)?
+            }))
+        }
+    }
+}
+
+/// Reads one condition back; `None` for anything the editor can't show.
+fn condition_from_value(value: &Value) -> Option<RoutineCondition> {
+    match value.get("kind").and_then(Value::as_str)? {
+        "time" => time_window(value.get("predicate")?),
+        "sun" => Some(if value.get("daytime")?.as_bool()? {
+            RoutineCondition::Daytime
+        } else {
+            RoutineCondition::AfterSunset
         }),
-        // Refused by `unsupported_reason` before this is reached.
-        _ => json!({ "op": "field_exists", "pointer": "__unsupported__" }),
+        "state" => {
+            let path = value.get("path")?.as_str()?;
+            let schema = value.get("schema")?.as_str()?;
+            let predicate = value.get("predicate")?;
+            let candidates: Vec<(&str, Value)> = vec![
+                ("on", json!(true)),
+                ("on", json!(false)),
+                ("locked", json!(true)),
+                ("locked", json!(false)),
+                ("occupied", json!(true)),
+                ("occupied", json!(false)),
+                ("open", json!(true)),
+                ("open", json!(false)),
+                ("home", json!(true)),
+                ("home", json!(false)),
+            ];
+            let found = candidates
+                .into_iter()
+                .find(|(field, value)| state_predicate(schema, field, value).as_ref() == Some(predicate))
+                .or_else(|| {
+                    let op = match predicate.get("op")?.as_str()? {
+                        "greater_than" => "gt",
+                        "less_than" => "lt",
+                        _ => return None,
+                    };
+                    let pointer = predicate.get("pointer")?.as_str()?;
+                    let threshold = predicate.get("threshold")?.as_f64()?;
+                    let (field, shown) = match pointer {
+                        "celsius" => ("celsius", threshold),
+                        "level" => ("level", (threshold * 100.0).round()),
+                        _ => return None,
+                    };
+                    let value = json!({ "op": op, "threshold": shown });
+                    (state_predicate(schema, field, &value).as_ref() == Some(predicate))
+                        .then_some((field, value))
+                })?;
+            Some(RoutineCondition::DeviceState {
+                target: path.to_owned(),
+                schema: schema.to_owned(),
+                field: found.0.to_owned(),
+                value: found.1,
+            })
+        }
+        _ => None,
     }
 }
 
@@ -181,21 +275,43 @@ fn trigger(state: &State, spec: &RoutineSpec) -> Result<Trigger, String> {
             } else {
                 "sunrise"
             };
-            if spec.sunset_offset_min < 0 {
-                return Err(format!("Totem can't start a routine before {event} yet."));
-            }
             if spec.sunset_offset_min > MAX_SUN_OFFSET_MIN {
                 return Err(format!("Totem can wait up to an hour after {event}."));
             }
-            let path = first_thing_emitting(state, "sun@1", None).unwrap_or(DEFAULT_SUN_PATH);
+            if spec.sunset_offset_min < MIN_SUN_OFFSET_MIN {
+                return Err(format!("Totem can start up to two hours before {event}."));
+            }
+            let path = first_thing_emitting(state, SUN_STATE_SCHEMA, None).unwrap_or(DEFAULT_SUN_PATH);
+            let days = days_predicate(spec.days);
+            if spec.sunset_offset_min < 0 {
+                // Before the sun crosses the horizon: the sun's own report says when it will.
+                let mut filter = vec![sun_before_predicate(
+                    spec.trigger_kind == TriggerKind::Sunrise,
+                    spec.sunset_offset_min.unsigned_abs(),
+                )];
+                filter.extend(days);
+                return Ok(Trigger {
+                    target_kind: "exact_path",
+                    target_value: path.to_owned(),
+                    schema: SUN_STATE_SCHEMA.to_owned(),
+                    include_retained: false,
+                    filter,
+                    hold: None,
+                    delay_ms: 0,
+                    guard: Some(sun_before_guard()),
+                });
+            }
+            let mut filter = vec![json!({ "op": "field_equals", "pointer": "transition", "value": event })];
+            filter.extend(days);
             Ok(Trigger {
                 target_kind: "exact_path",
                 target_value: path.to_owned(),
                 schema: SUN_TRANSITION_SCHEMA.to_owned(),
                 include_retained: false,
-                filter: vec![json!({ "op": "field_equals", "pointer": "transition", "value": event })],
+                filter,
                 hold: None,
                 delay_ms: u64::from(spec.sunset_offset_min.unsigned_abs()) * 60_000,
+                guard: None,
             })
         }
         TriggerKind::TimeOfDay => {
@@ -203,19 +319,22 @@ fn trigger(state: &State, spec: &RoutineSpec) -> Result<Trigger, String> {
                 Some(path) => ("exact_path", path.to_owned()),
                 None => ("path_glob", "/adapters/clock/**".to_owned()),
             };
+            let mut filter = vec![json!({
+                "op": "time_of_day",
+                "hour": spec.time_hour.min(23),
+                "minute": spec.time_minute.min(59),
+                "timezone": { "kind": "local" }
+            })];
+            filter.extend(days_predicate(spec.days));
             Ok(Trigger {
                 target_kind,
                 target_value,
                 schema: "clock.tick@1".to_owned(),
                 include_retained: false,
-                filter: vec![json!({
-                    "op": "time_of_day",
-                    "hour": spec.time_hour.min(23),
-                    "minute": spec.time_minute.min(59),
-                    "timezone": { "kind": "local" }
-                })],
+                filter,
                 hold: None,
                 delay_ms: 0,
+                guard: None,
             })
         }
         TriggerKind::Motion => {
@@ -229,6 +348,7 @@ fn trigger(state: &State, spec: &RoutineSpec) -> Result<Trigger, String> {
                 filter: vec![json!({ "op": "field_equals", "pointer": "detected", "value": true })],
                 hold: None,
                 delay_ms: 0,
+                guard: None,
             })
         }
         TriggerKind::VacantFor => {
@@ -245,6 +365,7 @@ fn trigger(state: &State, spec: &RoutineSpec) -> Result<Trigger, String> {
                     u64::from(spec.vacant_minutes.max(1)) * 60_000,
                 )),
                 delay_ms: 0,
+                guard: None,
             })
         }
         TriggerKind::Device | TriggerKind::Presence => {
@@ -266,6 +387,7 @@ fn trigger(state: &State, spec: &RoutineSpec) -> Result<Trigger, String> {
                 filter: Vec::new(),
                 hold: Some((subject.change.predicate(), CHANGE_HOLD_MS)),
                 delay_ms: 0,
+                guard: None,
             })
         }
     }
@@ -291,11 +413,27 @@ fn steps(state: &State, spec: &RoutineSpec) -> Result<Vec<Step>, String> {
                 ));
             }
             steps.push(Step::Delay(u64::from(action.wait_seconds) * 1_000));
+        } else if action.kind == ActionKind::Scene {
+            let Some(id) = action.target_path.as_deref().filter(|id| !id.trim().is_empty()) else {
+                return Err(format!("Choose a scene for action {}.", index + 1));
+            };
+            if !state.scenes.is_empty() && !state.scenes.iter().any(|scene| scene.id == id) {
+                return Err(format!(
+                    "Choose a scene for action {}. {} isn't a scene on your hub any more.",
+                    index + 1,
+                    action.target
+                ));
+            }
+            steps.push(Step::Scene(json!({
+                "kind": "activate_scene",
+                "scene_id": id,
+                "deadline_ms": DEFAULT_REQUEST_DEADLINE_MS
+            })));
         } else {
             steps.push(Step::Request(action_request(state, index, action)?));
         }
     }
-    if !steps.iter().any(|step| matches!(step, Step::Request(_))) {
+    if !steps.iter().any(|step| matches!(step, Step::Request(_) | Step::Scene(_))) {
         return Err("Add something for this routine to do.".to_owned());
     }
     if matches!(steps.last(), Some(Step::Delay(_))) {
@@ -350,6 +488,7 @@ fn action_request(state: &State, index: usize, action: &RoutineAction) -> Result
             }))
         }
         ActionKind::Wait => Err(format!("Action {number} is a wait, not a request.")),
+        ActionKind::Scene => Err(format!("Action {number} sets a scene, not one device.")),
         ActionKind::Light | ActionKind::Lock | ActionKind::Cover => {
             resolve_action(state, action).ok_or_else(missing_device)
         }
@@ -376,9 +515,24 @@ pub fn read(raw: &Value) -> Option<RoutineSpec> {
     let (hold, mut script) = decompose_transform(raw.get("transform"))?;
 
     let mut spec = RoutineSpec::default();
-    let condition_values: Vec<Value>;
+    let mut condition_values: Vec<Value>;
 
     match (schema, &hold) {
+        // Before sunrise or sunset: the sun's own report, guarded against running twice.
+        (SUN_STATE_SCHEMA, Some(guard)) if guard == &sun_before_guard() => {
+            let (first, rest) = predicates.split_first()?;
+            let (sunrise, minutes) = sun_before_from_predicate(first)?;
+            spec.trigger_kind = if sunrise {
+                TriggerKind::Sunrise
+            } else {
+                TriggerKind::Sunset
+            };
+            spec.sunset_offset_min = -i16::try_from(minutes).ok()?;
+            if spec.sunset_offset_min < MIN_SUN_OFFSET_MIN || minutes == 0 {
+                return None;
+            }
+            condition_values = rest.to_vec();
+        }
         (SUN_TRANSITION_SCHEMA, None) => {
             let (first, rest) = predicates.split_first()?;
             spec.trigger_kind = match field_equals(first, "transition")?.as_str()? {
@@ -455,6 +609,7 @@ pub fn read(raw: &Value) -> Option<RoutineSpec> {
         }
         (_, Some(hold)) => {
             if target_kind != "exact_path"
+                || hold.get("kind").and_then(Value::as_str) != Some("hold")
                 || hold.get("duration_ms").and_then(Value::as_u64) != Some(CHANGE_HOLD_MS)
                 || hold.get("retrigger").and_then(Value::as_bool) == Some(true)
                 || !predicates.is_empty()
@@ -481,8 +636,26 @@ pub fn read(raw: &Value) -> Option<RoutineSpec> {
         _ => return None,
     }
 
+    // Days come straight after a time or sun trigger's own check.
+    if matches!(
+        spec.trigger_kind,
+        TriggerKind::TimeOfDay | TriggerKind::Sunset | TriggerKind::Sunrise
+    ) && let Some(days) = condition_values.first().and_then(days_from_predicate)
+    {
+        spec.days = days;
+        condition_values.remove(0);
+    }
+    // Older routines kept a time window among the trigger's own checks.
     for value in condition_values {
         spec.conditions.push(time_window(&value)?);
+    }
+    for value in raw
+        .get("conditions")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+    {
+        spec.conditions.push(condition_from_value(value)?);
     }
 
     let mut actions: Vec<RoutineAction> = Vec::new();
@@ -492,6 +665,9 @@ pub fn read(raw: &Value) -> Option<RoutineSpec> {
                 return None;
             }
             actions.push(RoutineAction::wait(u32::try_from(ms / 1_000).ok()?));
+        } else if step.get("kind").and_then(Value::as_str) == Some("activate_scene") {
+            let id = step.get("scene_id")?.as_str()?;
+            actions.push(RoutineAction::scene(id, human_scene_name(id)));
         } else {
             actions.push(read_action(step)?);
         }
@@ -504,6 +680,12 @@ pub fn read(raw: &Value) -> Option<RoutineSpec> {
     }
     spec.set_actions(actions);
     Some(spec)
+}
+
+/// A scene's name from its id until the hub's scene list names it: `scene-movie-night` reads
+/// `Movie Night`.
+pub fn human_scene_name(id: &str) -> String {
+    human_thing_name(id.strip_prefix("scene-").unwrap_or(id))
 }
 
 /// The label for a trigger subject: a person by name, the house as "Everyone", a device by room

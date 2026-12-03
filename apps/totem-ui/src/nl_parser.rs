@@ -128,6 +128,10 @@ pub enum ParsedVerb {
     Close,
     /// Send a notification.
     Notify,
+    /// Set a saved scene (`target_path` is the scene's id).
+    Scene,
+    /// Set a light to a named colour or white (`colour`).
+    Colour,
 }
 
 /// One `THEN` action in the cascade.
@@ -144,6 +148,8 @@ pub struct ParsedAction {
     pub level_pct: Option<u8>,
     /// Notification body for `Notify`; `None` otherwise.
     pub message: Option<String>,
+    /// The named colour or white for `Colour` (`blue`, `warm white`); `None` otherwise.
+    pub colour: Option<String>,
 }
 
 /// Which clause a description line belongs to.
@@ -179,6 +185,9 @@ pub struct ParsedRoutine {
     pub actions: Vec<ParsedAction>,
     /// Suggested routine name, or `None` when the sentence gives no usable name.
     pub name_hint: Option<String>,
+    /// Days of the week a time or sun trigger runs on (Monday is bit 0), when the sentence
+    /// named some.
+    pub days: Option<u8>,
 }
 
 /// Complete, transparent result of parsing one sentence.
@@ -198,6 +207,8 @@ pub struct ParseOutcome {
 
 /// Longest wait after sunrise or sunset the hub can run, in minutes.
 pub const MAX_SUN_OFFSET_MIN: i16 = 60;
+/// Longest start before sunrise or sunset the hub can run, in minutes.
+pub const MAX_SUN_BEFORE_MIN: i16 = 120;
 
 /// One open question with the answers that settle it.
 ///
@@ -236,13 +247,6 @@ impl ParsedChoice {
         }
     }
 
-    fn condition(label: impl Into<String>, condition: ParsedCondition) -> Self {
-        Self {
-            label: label.into(),
-            fix: ParsedFix::Condition(condition),
-        }
-    }
-
     fn action(label: impl Into<String>, action: ParsedAction) -> Self {
         Self {
             label: label.into(),
@@ -259,6 +263,16 @@ impl ParsedChoice {
 /// A sentence with no trigger phrase produces `trigger: None` and no question about it; the
 /// caller decides whether a trigger-less routine is acceptable.
 pub fn parse(sentence: &str, things: &[ThingRecord]) -> ParseOutcome {
+    parse_with_scenes(sentence, things, &[])
+}
+
+/// [`parse`], also knowing the saved scenes as `(id, name)`, so "activate movie night" sets
+/// that scene.
+pub fn parse_with_scenes(
+    sentence: &str,
+    things: &[ThingRecord],
+    scenes: &[(String, String)],
+) -> ParseOutcome {
     let count = sentence.chars().count();
     if count > MAX_SENTENCE_CHARS {
         let text = clip(
@@ -295,6 +309,9 @@ pub fn parse(sentence: &str, things: &[ThingRecord]) -> ParseOutcome {
         };
     }
 
+    let mut cleaned = cleaned;
+    let days = extract_days(&mut cleaned);
+    let cleaned = clean_chars(&cleaned);
     let cleaned_text: String = cleaned.iter().collect();
     let lex = Lex::new(cleaned);
     let index = Index::build(things);
@@ -311,17 +328,35 @@ pub fn parse(sentence: &str, things: &[ThingRecord]) -> ParseOutcome {
         questions: Vec::new(),
         choices: Vec::new(),
         last_verb: None,
+        scenes,
     };
 
     for clause in build_clauses(&lex) {
         parser.process(&clause);
     }
+    if days.is_some()
+        && matches!(
+            parser.trigger,
+            Some(ParsedTrigger::Motion { .. } | ParsedTrigger::VacantFor { .. })
+        )
+    {
+        parser.ask(
+            "Days of the week only go with a time, sunrise or sunset, so I left them out.".to_owned(),
+        );
+    }
+    let days = days.filter(|_| {
+        !matches!(
+            parser.trigger,
+            Some(ParsedTrigger::Motion { .. } | ParsedTrigger::VacantFor { .. })
+        )
+    });
 
     let routine = ParsedRoutine {
         trigger: parser.trigger.clone(),
         conditions: parser.conditions.clone(),
         actions: parser.actions.clone(),
         name_hint: parser.name_hint(&cleaned_text),
+        days,
     };
     let clauses = parser.clauses();
     let questions = parser
@@ -386,8 +421,19 @@ pub fn describe_condition(condition: &ParsedCondition, things: &[ThingRecord]) -
             format_time_12h(*from_hour, *from_minute),
             format_time_12h(*to_hour, *to_minute)
         ),
-        ParsedCondition::AfterSunset => "It's after sunset".to_owned(),
+        ParsedCondition::AfterSunset => "It's dark".to_owned(),
         ParsedCondition::Daytime => "It's daytime".to_owned(),
+        ParsedCondition::DeviceState {
+            field,
+            value,
+            ..
+        } if field == "occupied" => {
+            if value == &json!(true) {
+                "Someone is home".to_owned()
+            } else {
+                "Nobody is home".to_owned()
+            }
+        }
         ParsedCondition::DeviceState {
             target,
             field,
@@ -413,6 +459,12 @@ pub fn describe_action(action: &ParsedAction) -> String {
         ParsedVerb::Unlock => format!("Unlock {}", action.target_label),
         ParsedVerb::Open => format!("Open {}", action.target_label),
         ParsedVerb::Close => format!("Close {}", action.target_label),
+        ParsedVerb::Scene => format!("Set the scene {}", action.target_label),
+        ParsedVerb::Colour => format!(
+            "Set {} to {}",
+            action.target_label,
+            action.colour.as_deref().unwrap_or("a colour")
+        ),
         ParsedVerb::Notify => {
             if action.target_label.is_empty() {
                 return "Send a notification".to_owned();
@@ -803,6 +855,19 @@ fn describe_state(field: &str, value: &Value) -> String {
         ("locked", Value::Bool(false)) => "unlocked".to_owned(),
         ("open", Value::Bool(true)) => "open".to_owned(),
         ("open", Value::Bool(false)) => "closed".to_owned(),
+        ("occupied", Value::Bool(true)) => "home".to_owned(),
+        ("occupied", Value::Bool(false)) => "away".to_owned(),
+        ("home", Value::Bool(true)) => "home".to_owned(),
+        ("home", Value::Bool(false)) => "away".to_owned(),
+        ("celsius", v) => {
+            let op = v.get("op").and_then(Value::as_str).unwrap_or("");
+            let threshold = v.get("threshold").and_then(Value::as_f64).unwrap_or(0.0);
+            if op == "lt" {
+                format!("below {threshold:.0}°C")
+            } else {
+                format!("above {threshold:.0}°C")
+            }
+        }
         ("level", v) => {
             let op = v.get("op").and_then(Value::as_str).unwrap_or("");
             let threshold = v.get("threshold").and_then(Value::as_u64);
@@ -823,6 +888,8 @@ fn verb_schemas(verb: ParsedVerb) -> &'static [&'static str] {
         ParsedVerb::Lock | ParsedVerb::Unlock => LOCK_SCHEMAS,
         ParsedVerb::Open | ParsedVerb::Close => COVER_SCHEMAS,
         ParsedVerb::Notify => &["notify.send.request@1"],
+        ParsedVerb::Scene => &[],
+        ParsedVerb::Colour => &["color@1", "color.request@1", "color_temp@1", "color_temp.request@1"],
     }
 }
 
@@ -836,6 +903,8 @@ fn verb_imperative(verb: ParsedVerb) -> &'static str {
         ParsedVerb::Open => "open",
         ParsedVerb::Close => "close",
         ParsedVerb::Notify => "notify",
+        ParsedVerb::Scene => "set",
+        ParsedVerb::Colour => "set the colour of",
     }
 }
 
@@ -849,6 +918,8 @@ fn verb_past(verb: ParsedVerb) -> &'static str {
         ParsedVerb::Open => "opened",
         ParsedVerb::Close => "closed",
         ParsedVerb::Notify => "notified",
+        ParsedVerb::Scene => "set",
+        ParsedVerb::Colour => "set to a colour",
     }
 }
 
@@ -857,6 +928,7 @@ fn state_word(field: &str) -> &'static str {
         "on" => "whether it's on or off",
         "locked" => "whether it's locked",
         "open" => "whether it's open",
+        "celsius" => "its temperature",
         _ => "its brightness",
     }
 }
@@ -1073,6 +1145,107 @@ fn clean_chars(chars: &[char]) -> Vec<char> {
         out.pop();
     }
     out
+}
+
+/// Day names, Monday first.
+const DAY_NAMES: [&str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
+
+/// Finds the days of the week a sentence names (`on weekdays`, `every Monday and Friday`,
+/// `Monday to Friday`, `on weekends`), blanks those words out of `chars` so the rest of the
+/// sentence reads as before, and returns them as a bit set (Monday is bit 0).
+fn extract_days(chars: &mut [char]) -> Option<u8> {
+    // Word spans outside quotes, lowercased.
+    let mut spans: Vec<(usize, usize, String)> = Vec::new();
+    let mut quoted = false;
+    let mut start: Option<usize> = None;
+    for (i, c) in chars.iter().enumerate() {
+        if *c == '"' {
+            quoted = !quoted;
+        }
+        let in_word = !quoted && (c.is_alphanumeric() || *c == '\'');
+        match (in_word, start) {
+            (true, None) => start = Some(i),
+            (false, Some(s)) => {
+                spans.push((s, i, chars[s..i].iter().collect::<String>().to_lowercase()));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = start {
+        spans.push((s, chars.len(), chars[s..].iter().collect::<String>().to_lowercase()));
+    }
+    let day_of = |word: &str| {
+        let bare = word.trim_end_matches('s');
+        DAY_NAMES.iter().position(|day| *day == bare || *day == word)
+    };
+    let mut days = 0_u8;
+    let mut used: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < spans.len() {
+        let word = spans[i].2.as_str();
+        let found: Option<(u8, usize)> = if matches!(word, "weekday" | "weekdays") {
+            Some((0x1F, i))
+        } else if matches!(word, "weekend" | "weekends") {
+            Some((0x60, i))
+        } else if let Some(first) = day_of(word) {
+            // `monday to friday`, `monday through friday`
+            let joiner = spans.get(i + 1).map(|s| s.2.as_str());
+            match (joiner, spans.get(i + 2).and_then(|s| day_of(&s.2))) {
+                (Some("to" | "through" | "thru" | "till" | "until"), Some(last)) => {
+                    let mut set = 0_u8;
+                    let mut day = first;
+                    loop {
+                        set |= 1 << day;
+                        if day == last {
+                            break;
+                        }
+                        day = (day + 1) % 7;
+                    }
+                    Some((set, i + 2))
+                }
+                _ => Some((1 << first, i)),
+            }
+        } else {
+            None
+        };
+        match found {
+            Some((set, last)) => {
+                days |= set;
+                // A lead word (`on`, `every`, `each`) and joining `and` / `or` go too.
+                if i > 0 && matches!(spans[i - 1].2.as_str(), "on" | "every" | "each" | "and" | "or")
+                    && !used.contains(&(i - 1))
+                {
+                    used.push(i - 1);
+                }
+                for k in i..=last {
+                    used.push(k);
+                }
+                i = last + 1;
+            }
+            None => i += 1,
+        }
+    }
+    if days == 0 {
+        return None;
+    }
+    for k in used {
+        let (s, e, _) = spans[k];
+        for c in &mut chars[s..e] {
+            *c = ' ';
+        }
+    }
+    // A comma left between day names reads as nothing.
+    for i in 0..chars.len() {
+        if chars[i] == ',' {
+            let before = chars[..i].iter().rev().find(|c| **c != ' ');
+            let after = chars[i + 1..].iter().find(|c| **c != ' ');
+            if before.is_none_or(|c| *c == ',') || after.is_none_or(|c| *c == ',') {
+                chars[i] = ' ';
+            }
+        }
+    }
+    Some(days)
 }
 
 // ---------------------------------------------------------------------------
@@ -1506,6 +1679,8 @@ struct Parser<'a> {
     /// The answers for each entry of `questions`, index for index.
     choices: Vec<Vec<ParsedChoice>>,
     last_verb: Option<ParsedVerb>,
+    /// Saved scenes as `(id, name)`.
+    scenes: &'a [(String, String)],
 }
 
 impl Parser<'_> {
@@ -1543,39 +1718,10 @@ impl Parser<'_> {
     }
 
     fn push_condition(&mut self, condition: ParsedCondition, detail: Option<String>, source: &str) {
-        // The hub checks a condition against the event that started the routine, so it can read
-        // the time but not the sun or another device. Those are refused here, in words, rather
-        // than turned into a routine that cannot be saved.
-        let window = |from_hour: u8, to_hour: u8| ParsedCondition::TimeWindow {
-            from_hour,
-            from_minute: 0,
-            to_hour,
-            to_minute: 0,
-        };
-        match &condition {
-            ParsedCondition::TimeWindow { .. } => {}
-            ParsedCondition::AfterSunset => {
-                self.ask_with(
-                    "Totem can't check whether it's dark yet. Use a time window instead?".to_owned(),
-                    vec![ParsedChoice::condition("Between 7 PM and 7 AM", window(19, 7))],
-                );
-                return;
-            }
-            ParsedCondition::Daytime => {
-                self.ask_with(
-                    "Totem can't check whether it's daytime yet. Use a time window instead?"
-                        .to_owned(),
-                    vec![ParsedChoice::condition("Between 7 AM and 7 PM", window(7, 19))],
-                );
-                return;
-            }
-            ParsedCondition::DeviceState { .. } => {
-                let label = describe_condition(&condition, self.things);
-                self.ask(format!(
-                    "Totem can't check another device yet, so \"{label}\" can't be a condition."
-                ));
-                return;
-            }
+        // The hub checks every condition just before the routine acts: the time, the sun's
+        // latest report, or another device's latest state.
+        if self.conditions.contains(&condition) {
+            return;
         }
         if self.conditions.len() >= MAX_PARSED_CONDITIONS {
             let question = format!(
@@ -2478,13 +2624,16 @@ impl Parser<'_> {
             }
         };
 
-        // The hub can wait after the sun crosses the horizon, but it cannot know ahead of time
-        // when that will be, and it waits at most an hour.
+        // The hub starts up to two hours before the sun crosses the horizon (from the sun's own
+        // forecast), or waits up to an hour after it.
         let offset_min = i16::try_from(offset).unwrap_or(i16::MAX);
-        if offset_min < 0 {
+        if offset_min < -MAX_SUN_BEFORE_MIN {
             self.ask_with(
-                format!("Totem can't start a routine before {event} yet. Run it at {event} instead?"),
-                vec![ParsedChoice::trigger(format!("At {event}"), sun(0))],
+                format!("Totem can start up to two hours before {event}. How early should it start?"),
+                vec![
+                    ParsedChoice::trigger(format!("At {event}"), sun(0)),
+                    ParsedChoice::trigger(format!("2 hours before {event}"), sun(-MAX_SUN_BEFORE_MIN)),
+                ],
             );
             return Some((start, end.max(j + 1)));
         }
@@ -2602,6 +2751,22 @@ impl Parser<'_> {
             Some((ParsedCondition::AfterSunset, end))
         } else if w0 == "it" && w1 == "is" && (w2 == "daytime" || w2 == "daylight") {
             Some((ParsedCondition::Daytime, j + 3))
+        } else if let Some((occupied, end)) = self.household_words(t, j) {
+            match self.household_path() {
+                Some(path) => Some((
+                    ParsedCondition::DeviceState {
+                        target: path,
+                        schema: "presence.house@1".to_owned(),
+                        field: "occupied".to_owned(),
+                        value: json!(occupied),
+                    },
+                    end,
+                )),
+                None => {
+                    self.ask("Nothing on your hub follows who is home, so I can't check that.".to_owned());
+                    return Some(end);
+                }
+            }
         } else {
             None
         };
@@ -2610,6 +2775,37 @@ impl Parser<'_> {
         let source = self.text_range(t, j, end);
         self.push_condition(condition, None, &source);
         Some(end)
+    }
+
+    /// `someone is home`, `anyone's home`, `nobody is home`, `everyone is away`: `(occupied, end)`.
+    fn household_words(&self, t: &[usize], j: usize) -> Option<(bool, usize)> {
+        let w = |k: usize| self.w(t, j + k).to_owned();
+        let (who, mut k) = (w(0), 1);
+        let someone = matches!(who.as_str(), "someone" | "somebody" | "anyone" | "anybody");
+        let nobody = matches!(who.as_str(), "nobody" | "noone");
+        let everyone = matches!(who.as_str(), "everyone" | "everybody");
+        if !(someone || nobody || everyone) {
+            return None;
+        }
+        if matches!(w(k).as_str(), "is" | "are" | "has") {
+            k += 1;
+        }
+        match w(k).as_str() {
+            "home" | "in" => Some((someone || everyone, j + k + 1)),
+            "away" | "out" | "gone" => Some((false, j + k + 1)),
+            "left" => Some((false, j + k + 1)),
+            _ if nobody => Some((false, j + k)),
+            _ => None,
+        }
+    }
+
+    /// The thing that reports whether anyone is home, if the hub has one.
+    fn household_path(&self) -> Option<String> {
+        self.index
+            .things
+            .iter()
+            .find(|thing| thing.emitted.iter().any(|s| s == "presence.house@1"))
+            .map(|thing| thing.path.clone())
     }
 
     fn strip_filler(&self, t: &[usize], p: usize, n: usize) -> usize {
@@ -2748,7 +2944,11 @@ impl Parser<'_> {
                     p += 1;
                 }
                 let (read, next) = self.read_level(t, p);
+                let degrees = matches!(self.w(t, next), "degrees" | "degree" | "°c" | "c" | "celsius");
                 match read {
+                    LevelRead::Bare(v) if degrees => {
+                        ("celsius", json!({ "op": op, "threshold": v as f64 }), next + 1)
+                    }
                     LevelRead::Pct(v) => ("level", json!({ "op": op, "threshold": v }), next),
                     LevelRead::Bare(v) => {
                         return Some(DeviceTry {
@@ -2784,7 +2984,8 @@ impl Parser<'_> {
         let candidates: &[&str] = match field {
             "on" => &["switch@1", "brightness@1", "outlet@1", "fan@1"],
             "locked" => &["lock@1"],
-            "open" => &["cover@1", "blind@1", "contact@1"],
+            "open" => &["contact@1", "cover@1", "blind@1"],
+            "celsius" => &["temperature@1"],
             _ => &["brightness@1"],
         };
 
@@ -2981,6 +3182,7 @@ impl Parser<'_> {
                     target_label: thing.label.clone(),
                     level_pct: level,
                     message: None,
+                    colour: None,
                 };
                 let detail = self.action_detail(verb, thing, &schema);
                 ChunkOut {
@@ -3052,6 +3254,128 @@ impl Parser<'_> {
             }
         }
         (None, body.to_vec())
+    }
+
+    /// `activate movie night`, `set the movie night scene`, `run scene good night`.
+    fn try_scene(&self, toks: &[usize]) -> Option<ChunkOut> {
+        if self.scenes.is_empty() || toks.iter().any(|gi| self.lex.quoted(*gi)) {
+            return None;
+        }
+        let words: Vec<&str> = toks.iter().map(|gi| self.lex.word(*gi)).collect();
+        let mut start = 0;
+        for lead in [
+            &["turn", "on"][..],
+            &["switch", "on"],
+            &["activate"],
+            &["set"],
+            &["start"],
+            &["run"],
+            &["apply"],
+            &["recall"],
+        ] {
+            if words.len() > lead.len() && words[..lead.len()] == *lead {
+                start = lead.len();
+                break;
+            }
+        }
+        let rest: Vec<&str> = words[start..]
+            .iter()
+            .copied()
+            .filter(|w| !matches!(*w, "the" | "my" | "our" | "scene"))
+            .collect();
+        let said_scene = words[start..].contains(&"scene");
+        if rest.is_empty() || (start == 0 && !said_scene) {
+            return None;
+        }
+        let wanted = rest.join(" ");
+        let norm = |name: &str| {
+            name.to_lowercase()
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty() && *w != "scene" && *w != "the")
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let (id, name) = self.scenes.iter().find(|(_, name)| norm(name) == wanted)?;
+        Some(ChunkOut {
+            action: Some(ParsedAction {
+                verb: ParsedVerb::Scene,
+                target_path: Some(id.clone()),
+                target_label: name.clone(),
+                level_pct: None,
+                message: None,
+                colour: None,
+            }),
+            verb: Some(ParsedVerb::Scene),
+            ..ChunkOut::default()
+        })
+    }
+
+    /// `set the living lamp to blue`, `turn the hall light warm white`.
+    fn try_colour(&self, toks: &[usize]) -> Option<ChunkOut> {
+        if toks.iter().any(|gi| self.lex.quoted(*gi)) {
+            return None;
+        }
+        let words: Vec<&str> = toks.iter().map(|gi| self.lex.word(*gi)).collect();
+        let lead = match words.first().copied()? {
+            "set" | "make" | "turn" | "change" | "switch" => 1,
+            _ => return None,
+        };
+        // The colour is the last word or two: `blue`, `warm white`.
+        let (colour, take) = crate::routine_model::NAMED_WHITES
+            .iter()
+            .map(|(name, _)| ((*name).to_owned(), 2))
+            .chain(crate::routine_model::NAMED_COLOURS.iter().map(|(name, _)| ((*name).to_owned(), 1)))
+            .find(|(name, n)| {
+                words.len() > lead + n && words[words.len() - n..].join(" ") == *name
+            })?;
+        let mut end = words.len() - take;
+        for filler in ["to", "in"] {
+            if end > lead && words[end - 1] == filler {
+                end -= 1;
+            }
+        }
+        if end <= lead {
+            return None;
+        }
+        let target = self.lex.text(&toks[lead..end]);
+        let white = crate::routine_model::NAMED_WHITES.iter().any(|(name, _)| *name == colour);
+        let schemas: &[&str] = if white {
+            &["color_temp@1", "color_temp.request@1"]
+        } else {
+            &["color@1", "color.request@1"]
+        };
+        let out = match self.index.resolve(&target) {
+            Pick::One(i) => {
+                let thing = &self.index.things[i];
+                match thing.accepts_any(schemas) {
+                    Some(_) => ChunkOut {
+                        action: Some(ParsedAction {
+                            verb: ParsedVerb::Colour,
+                            target_path: Some(thing.path.clone()),
+                            target_label: thing.label.clone(),
+                            level_pct: None,
+                            message: None,
+                            colour: Some(colour.clone()),
+                        }),
+                        verb: Some(ParsedVerb::Colour),
+                        ..ChunkOut::default()
+                    },
+                    None => ChunkOut {
+                        questions: vec![format!("{} can't be set to {colour}.", thing.label)],
+                        ..ChunkOut::default()
+                    },
+                }
+            }
+            Pick::Many(list) => ChunkOut {
+                questions: vec![self.ambiguous_question(&target, &list)],
+                ..ChunkOut::default()
+            },
+            Pick::None => ChunkOut {
+                questions: vec![self.unknown_question(&target)],
+                ..ChunkOut::default()
+            },
+        };
+        Some(out)
     }
 
     fn try_notify(&self, toks: &[usize]) -> Option<ChunkOut> {
@@ -3133,6 +3457,7 @@ impl Parser<'_> {
                     target_label: thing.label.clone(),
                     level_pct: None,
                     message: Some(message),
+                    colour: None,
                 };
                 let detail = None;
                 Some(ChunkOut {
@@ -3158,6 +3483,12 @@ impl Parser<'_> {
 
     fn parse_chunk(&self, toks: &[usize]) -> ChunkOut {
         if let Some(out) = self.try_notify(toks) {
+            return out;
+        }
+        if let Some(out) = self.try_scene(toks) {
+            return out;
+        }
+        if let Some(out) = self.try_colour(toks) {
             return out;
         }
 
@@ -3690,18 +4021,18 @@ mod tests {
     #[test]
     fn parses_combined_only_if_conditions() {
         let things = fixtures();
-        // The hub can't check the sun or another device, so both are refused as questions,
-        // and neither reaches the routine.
+        // The hub checks the sun and other devices just before the routine acts.
         let out = parse(
             "When motion is detected in Studio, only if it's after sunset and only if Front Lock is locked, turn on Desk Lamp to 60%",
             &things,
         );
-        assert!(out.routine.conditions.is_empty());
-        assert_eq!(out.questions.len(), 2);
-        assert!(out.questions[0].text.contains("can't check whether it's dark"));
-        assert_eq!(out.questions[0].choices.len(), 1);
-        assert!(out.questions[1].text.contains("Entry Front Lock is locked"));
-        assert!(out.questions[1].text.contains("can't be a condition"));
+        assert_eq!(out.questions, Vec::new());
+        assert_eq!(out.routine.conditions.len(), 2);
+        assert_eq!(out.routine.conditions[0], ParsedCondition::AfterSunset);
+        assert!(matches!(
+            &out.routine.conditions[1],
+            ParsedCondition::DeviceState { field, .. } if field == "locked"
+        ));
         assert_eq!(out.routine.actions.len(), 1);
         assert_eq!(out.routine.actions[0].level_pct, Some(60));
 
@@ -3811,13 +4142,19 @@ mod tests {
         assert_eq!(after.clauses[0].label, "15 minutes after sunset");
         assert_eq!(after.routine.actions.len(), 1);
 
-        // The hub can't run anything before the sun crosses the horizon: asked, with an answer.
+        // Before the sun crosses the horizon, up to two hours: the hub reads its forecast.
         let before = parse("Turn on Living Ceiling 10 minutes before sunset", &things);
-        assert_eq!(before.routine.trigger, None);
-        assert!(before.unresolved[0].contains("before sunset"));
+        assert_eq!(before.unresolved, Vec::<String>::new());
         assert_eq!(
-            before.questions[0].choices[0].fix,
-            ParsedFix::Trigger(ParsedTrigger::Sunset { offset_min: 0 })
+            before.routine.trigger,
+            Some(ParsedTrigger::Sunset { offset_min: -10 })
+        );
+        let too_early = parse("Turn on Living Ceiling 3 hours before sunset", &things);
+        assert_eq!(too_early.routine.trigger, None);
+        assert!(too_early.unresolved[0].contains("up to two hours before sunset"));
+        assert_eq!(
+            too_early.questions[0].choices[1].fix,
+            ParsedFix::Trigger(ParsedTrigger::Sunset { offset_min: -120 })
         );
 
         let sunrise = parse("Turn on Living Ceiling 20 minutes after sunrise", &things);
@@ -3975,7 +4312,7 @@ mod tests {
 
         assert_eq!(
             describe_condition(&ParsedCondition::AfterSunset, &things),
-            "It's after sunset"
+            "It's dark"
         );
         assert_eq!(
             describe_condition(&ParsedCondition::Daytime, &things),
@@ -4025,6 +4362,7 @@ mod tests {
                 target_label: label.to_owned(),
                 level_pct: level,
                 message: message.map(str::to_owned),
+                colour: None,
             }
         };
         assert_eq!(
@@ -4233,36 +4571,38 @@ mod tests {
     }
 
     #[test]
-    fn device_state_and_daylight_conditions_are_refused_with_a_sentence() {
+    fn device_state_daylight_and_people_conditions_are_understood() {
         let things = fixtures();
         let door = parse(
             "At sunset, turn on Living Ceiling only if Front Lock is locked",
             &things,
         );
-        assert!(door.routine.conditions.is_empty());
+        assert_eq!(door.questions, Vec::new());
         assert_eq!(door.routine.actions.len(), 1);
-        assert_eq!(door.questions.len(), 1);
         assert_eq!(
-            door.questions[0].text,
-            "Totem can't check another device yet, so \"Entry Front Lock is locked\" can't be a condition."
+            describe_condition(&door.routine.conditions[0], &things),
+            "Entry Front Lock is locked"
         );
-        assert!(door.questions[0].choices.is_empty());
 
         let day = parse(
             "When motion is detected in Studio, turn on Desk Lamp only if it's daytime",
             &things,
         );
-        assert!(day.routine.conditions.is_empty());
-        assert!(day.questions[0].text.contains("can't check whether it's daytime"));
-        assert_eq!(
-            day.questions[0].choices[0].fix,
-            ParsedFix::Condition(ParsedCondition::TimeWindow {
-                from_hour: 7,
-                from_minute: 0,
-                to_hour: 19,
-                to_minute: 0,
-            })
-        );
+        assert_eq!(day.questions, Vec::new());
+        assert_eq!(day.routine.conditions, vec![ParsedCondition::Daytime]);
+
+        let days = parse("Every weekday at 7am, turn on Living Ceiling", &things);
+        assert_eq!(days.unresolved, Vec::<String>::new());
+        assert_eq!(days.routine.days, Some(0x1F));
+        assert_eq!(days.routine.trigger, Some(ParsedTrigger::TimeOfDay { hour: 7, minute: 0 }));
+        let range = parse("At 6:30 PM Monday to Thursday, turn on Living Ceiling", &things);
+        assert_eq!(range.unresolved, Vec::<String>::new());
+        assert_eq!(range.routine.days, Some(0x0F));
+
+        // A quoted message keeps its day names.
+        let quoted = parse("At 8am on weekends notify \"Sunday brunch\"", &things);
+        assert_eq!(quoted.routine.days, Some(0x60));
+
         for question in door.questions.iter().chain(day.questions.iter()) {
             assert!(question.text.chars().count() <= MAX_PHRASE_CHARS);
         }

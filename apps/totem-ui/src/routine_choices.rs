@@ -10,8 +10,8 @@ use crate::devices::model::{DeviceKind, ThermoMode, classify};
 use crate::protocol::ThingRecord;
 use crate::routine_model::{ActionRequest, DeviceChange, changes_for};
 use crate::state::{
-    ActionKind, RoutineAction, State, human_thing_name, is_home_thing, is_namespace_noise,
-    thing_label_for_path,
+    ActionKind, RoutineAction, RoutineCondition, State, human_thing_name, is_home_thing,
+    is_namespace_noise, thing_label_for_path,
 };
 
 /// A device or person a trigger can listen to, with the changes it reports.
@@ -46,6 +46,104 @@ pub fn trigger_sources(state: &State, people: bool) -> Vec<TriggerSource> {
     out.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.path.cmp(&b.path)));
     out.dedup_by(|a, b| a.path == b.path);
     out
+}
+
+/// A device whose state a condition can check, with the states it can be checked for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConditionSource {
+    pub path: String,
+    pub label: String,
+    pub states: Vec<RoutineCondition>,
+}
+
+/// Devices (and the household) whose state a routine can check, by name, with the states each
+/// one reports.
+pub fn condition_sources(state: &State) -> Vec<ConditionSource> {
+    let mut out: Vec<ConditionSource> = state
+        .things
+        .iter()
+        .filter_map(|thing| {
+            let path = thing.primary_path.clone();
+            let has = |schema: &str| thing.schemas_emitted.iter().any(|s| s == schema);
+            let cond = |schema: &str, field: &str, value: serde_json::Value| RoutineCondition::DeviceState {
+                target: path.clone(),
+                schema: schema.to_owned(),
+                field: field.to_owned(),
+                value,
+            };
+            let mut states = Vec::new();
+            if has("presence.house@1") {
+                states.push(cond("presence.house@1", "occupied", serde_json::json!(true)));
+                states.push(cond("presence.house@1", "occupied", serde_json::json!(false)));
+            }
+            if has("presence@1") {
+                states.push(cond("presence@1", "home", serde_json::json!(true)));
+                states.push(cond("presence@1", "home", serde_json::json!(false)));
+            }
+            let people = !states.is_empty();
+            if !people && (!is_home_thing(thing) || is_namespace_noise(&thing.primary_path)) {
+                return None;
+            }
+            if has("lock@1") {
+                states.push(cond("lock@1", "locked", serde_json::json!(true)));
+                states.push(cond("lock@1", "locked", serde_json::json!(false)));
+            }
+            for schema in ["contact@1", "cover@1", "blind@1"] {
+                if has(schema) {
+                    states.push(cond(schema, "open", serde_json::json!(true)));
+                    states.push(cond(schema, "open", serde_json::json!(false)));
+                    break;
+                }
+            }
+            for schema in ["switch@1", "outlet@1", "fan@1"] {
+                if has(schema) {
+                    states.push(cond(schema, "on", serde_json::json!(true)));
+                    states.push(cond(schema, "on", serde_json::json!(false)));
+                    break;
+                }
+            }
+            if has("temperature@1") {
+                states.push(cond("temperature@1", "celsius", serde_json::json!({ "op": "gt", "threshold": 25.0 })));
+                states.push(cond("temperature@1", "celsius", serde_json::json!({ "op": "lt", "threshold": 18.0 })));
+            }
+            if states.is_empty() {
+                return None;
+            }
+            let label = if has("presence.house@1") {
+                "Everyone".to_owned()
+            } else if has("presence@1") {
+                human_thing_name(path.rsplit('/').next().unwrap_or(&path))
+            } else {
+                thing_label_for_path(&path)
+            };
+            Some(ConditionSource { path, label, states })
+        })
+        .collect();
+    out.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.path.cmp(&b.path)));
+    out.dedup_by(|a, b| a.path == b.path);
+    out
+}
+
+/// Short chip label for a checkable state: `Locked`, `Open`, `Above`, `Someone home`.
+pub fn state_chip_label(condition: &RoutineCondition) -> &'static str {
+    let RoutineCondition::DeviceState { field, value, .. } = condition else {
+        return "";
+    };
+    match (field.as_str(), value) {
+        ("locked", serde_json::Value::Bool(true)) => "Locked",
+        ("locked", _) => "Unlocked",
+        ("open", serde_json::Value::Bool(true)) => "Open",
+        ("open", _) => "Closed",
+        ("on", serde_json::Value::Bool(true)) => "On",
+        ("on", _) => "Off",
+        ("occupied", serde_json::Value::Bool(true)) => "Someone home",
+        ("occupied", _) => "Nobody home",
+        ("home", serde_json::Value::Bool(true)) => "Home",
+        ("home", _) => "Away",
+        ("celsius", v) if v.get("op").and_then(serde_json::Value::as_str) == Some("lt") => "Below",
+        ("celsius", _) => "Above",
+        _ => "State",
+    }
 }
 
 /// A device a routine action can control.
@@ -162,6 +260,21 @@ pub fn action_choices(state: &State, target: &ActionTarget, unit: TempUnit) -> V
                     out.push(simple(ActionKind::Light, true, pct, &format!("{pct}%")));
                 }
             }
+            // Colour temperature and colour, exactly as Home's colour controls send them.
+            for (name, kelvin) in crate::routine_model::NAMED_WHITES {
+                if let Some(choice) = request(DeviceAction::SetColorTemp(kelvin), capitalize(name)) {
+                    out.push(choice);
+                }
+            }
+            for (name, hue) in crate::routine_model::NAMED_COLOURS {
+                let colour = DeviceAction::SetColor {
+                    hue: f64::from(hue),
+                    saturation: 1.0,
+                };
+                if let Some(choice) = request(colour, capitalize(name)) {
+                    out.push(choice);
+                }
+            }
             out
         }
         DeviceKind::Lock => vec![
@@ -245,6 +358,34 @@ pub fn action_choices(state: &State, target: &ActionTarget, unit: TempUnit) -> V
     }
 }
 
+fn capitalize(word: &str) -> String {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// The request that sets `target` to the named colour or white, as Home would send it.
+pub fn colour_request(state: &State, path: &str, colour: &str) -> Option<ActionRequest> {
+    let thing = state.things.iter().find(|t| t.primary_path == path)?;
+    let devtarget = crate::devices::target_for(state, thing);
+    let lower = colour.to_ascii_lowercase();
+    let action = if let Some((_, kelvin)) = crate::routine_model::NAMED_WHITES.iter().find(|(n, _)| *n == lower) {
+        DeviceAction::SetColorTemp(*kelvin)
+    } else {
+        let (_, hue) = crate::routine_model::NAMED_COLOURS.iter().find(|(n, _)| *n == lower)?;
+        DeviceAction::SetColor {
+            hue: f64::from(*hue),
+            saturation: 1.0,
+        }
+    };
+    build_request(&devtarget, &action, None).map(|req| ActionRequest {
+        schema: req.schema,
+        payload: req.payload,
+    })
+}
+
 /// `true` when `current` already does what `choice` would set.
 pub fn is_selected(current: &RoutineAction, choice: &RoutineAction) -> bool {
     if current.kind != choice.kind || current.target_path != choice.target_path {
@@ -257,6 +398,7 @@ pub fn is_selected(current: &RoutineAction, choice: &RoutineAction) -> bool {
         }
         ActionKind::Lock | ActionKind::Cover => current.turn_on == choice.turn_on,
         ActionKind::Device => current.request == choice.request,
+        ActionKind::Scene => current.target_path == choice.target_path,
         ActionKind::Notify | ActionKind::Wait => false,
     }
 }
@@ -341,5 +483,25 @@ mod tests {
                 .iter()
                 .any(|src| src.changes.iter().any(|c| matches!(c, DeviceChange::TempAbove(_))))
         );
+    }
+
+    #[test]
+    fn a_colour_light_offers_whites_and_colours_as_home_sends_them() {
+        let s = demo();
+        let colour_lights: Vec<ActionTarget> = action_targets(&s)
+            .into_iter()
+            .filter(|t| {
+                action_choices(&s, t, TempUnit::Celsius)
+                    .iter()
+                    .any(|c| c.label == "Blue")
+            })
+            .collect();
+        assert!(!colour_lights.is_empty(), "the demo home has a colour light");
+        let target = &colour_lights[0];
+        let choices = action_choices(&s, target, TempUnit::Celsius);
+        let blue = choices.iter().find(|c| c.label == "Blue").expect("blue");
+        let request = blue.action.request.as_ref().expect("a request");
+        assert!(request.schema.starts_with("color"));
+        assert_eq!(colour_request(&s, &target.path, "blue").as_ref(), Some(request));
     }
 }
