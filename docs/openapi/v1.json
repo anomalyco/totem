@@ -392,7 +392,7 @@
             "type": "object"
           },
           "summary": {
-            "description": "One-line state in words, for example `On · 55%`, or `No data`.",
+            "description": "One-line state in words, for example `On, 55%`, or `No data`.",
             "type": "string"
           }
         },

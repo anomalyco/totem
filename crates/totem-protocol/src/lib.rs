@@ -181,7 +181,7 @@ pub struct Device {
     pub kind: DeviceKind,
     /// `false` when the hub holds no state for the device, or the device reports itself offline.
     pub available: bool,
-    /// One-line state in words, for example `On · 55%`, or `No data`.
+    /// One-line state in words, for example `On, 55%`, or `No data`.
     pub summary: String,
     /// Normalised state values (keys depend on `kind`). Empty when nothing is known.
     #[schema(value_type = Object)]
