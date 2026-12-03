@@ -510,13 +510,16 @@ impl IntegrationContext {
 /// Grace period for an integration's task to stop its Adapters and end.
 const INTEGRATION_STOP_WAIT: Duration = Duration::from_secs(5);
 
+/// One supervised integration: its stop signal and its task.
+type IntegrationTask = (watch::Sender<bool>, tokio::task::JoinHandle<()>);
+
 /// The live integrations: one supervised task per id, the status board and the current
 /// configuration. Shared by the hub and the app's integration routes.
 pub(crate) struct IntegrationRuntime {
     context: Arc<IntegrationContext>,
     start_fn: StartFn,
     board: watch::Sender<StatusBoard>,
-    tasks: StdMutex<BTreeMap<&'static str, (watch::Sender<bool>, tokio::task::JoinHandle<()>)>>,
+    tasks: StdMutex<BTreeMap<&'static str, IntegrationTask>>,
     mounted: watch::Receiver<std::collections::BTreeSet<String>>,
     /// Every principal each integration has started, to find the Things it mounted.
     principals: Arc<StdMutex<BTreeMap<&'static str, std::collections::BTreeSet<PrincipalId>>>>,

@@ -1236,7 +1236,7 @@ mod tests {
         assert_eq!(saved.values["host"], json!("192.168.1.20"));
         assert_eq!(saved.values["username"], json!("totem"));
         assert!(!saved.values.contains_key("password"));
-        assert_eq!(saved.secrets["password"], true);
+        assert!(saved.secrets["password"]);
         assert_eq!(saved.handles["password"], "secret://adapters/mqtt/mqtt.x.password");
     }
 
