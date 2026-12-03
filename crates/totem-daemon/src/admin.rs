@@ -837,6 +837,7 @@ impl Inner {
         let config = self.runtime.config();
         let saved = catalog::values_from_config(id, &config).unwrap_or_default();
         self.runtime.stop(id).await;
+        self.runtime.unmount_things(id);
         managed::remove_file(&config.daemon.data_dir, id).map_err(internal)?;
         self.forget_secrets(id, &saved.handles, &BTreeMap::new());
         let pairing_files: Vec<std::path::PathBuf> = match id {

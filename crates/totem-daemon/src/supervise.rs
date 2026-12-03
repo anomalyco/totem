@@ -533,6 +533,93 @@ mod tests {
         task.await.expect("supervision ends");
     }
 
+    /// Runs until it is told to stop.
+    struct RunsUntilStopped {
+        manifest: AdapterManifest,
+    }
+
+    #[async_trait]
+    impl Adapter for RunsUntilStopped {
+        fn manifest(&self) -> &AdapterManifest {
+            &self.manifest
+        }
+
+        async fn run(
+            &self,
+            _ctx: AdapterContext,
+            mut shutdown: watch::Receiver<bool>,
+        ) -> Result<(), CoreError> {
+            while !*shutdown.borrow() {
+                if shutdown.changed().await.is_err() {
+                    break;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_an_integration_stops_the_adapters_it_started() {
+        let bus = EventBus::new("test");
+        let supervisor = Supervisor::new(bus);
+        let (board_tx, mut board_rx) = watch::channel(StatusBoard::new());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let principal = PrincipalId::new("/adapters/runs-until-stopped").expect("principal");
+
+        let start: StartFn = {
+            let supervisor = Arc::clone(&supervisor);
+            let principal = principal.clone();
+            Arc::new(move |_id, started| {
+                let supervisor = Arc::clone(&supervisor);
+                let principal = principal.clone();
+                Box::pin(async move {
+                    let mut manifest = DiesLater::new().manifest;
+                    manifest.name = "runs-until-stopped".to_string();
+                    manifest.principal = principal.clone();
+                    manifest.owned_prefix = TotemPath::new(principal.as_str()).expect("prefix");
+                    let adapter: Arc<dyn Adapter> = Arc::new(RunsUntilStopped { manifest });
+                    let result = supervisor
+                        .start_root_adapter(adapter)
+                        .map(|_| ())
+                        .map_err(|err| err.to_string());
+                    if let Ok(mut list) = started.lock() {
+                        list.push(principal.clone());
+                    }
+                    StartAttempt {
+                        principals: vec![principal],
+                        result,
+                    }
+                })
+            })
+        };
+        let task = tokio::spawn(supervise_integration(
+            "lifx",
+            start,
+            Arc::clone(&supervisor),
+            board_tx,
+            stop_rx,
+        ));
+        board_rx
+            .wait_for(|board| board.get("lifx").map(|s| s.state) == Some(IntegrationState::Running))
+            .await
+            .expect("running");
+        assert_eq!(supervisor.status(&principal), Some(AdapterStatus::Running));
+
+        stop_tx.send(true).expect("task listens");
+        task.await.expect("supervision ends");
+        assert!(
+            !matches!(
+                supervisor.status(&principal),
+                Some(AdapterStatus::Running | AdapterStatus::Starting)
+            ),
+            "the integration's Adapter must not outlive it"
+        );
+        assert_eq!(
+            board_rx.borrow().get("lifx").map(|s| s.state),
+            Some(IntegrationState::Stopped)
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_failing_integration_is_retried_with_backoff_and_never_escapes() {
         let bus = EventBus::new("test");

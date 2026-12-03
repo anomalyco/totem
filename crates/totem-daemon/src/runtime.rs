@@ -518,6 +518,9 @@ pub(crate) struct IntegrationRuntime {
     board: watch::Sender<StatusBoard>,
     tasks: StdMutex<BTreeMap<&'static str, (watch::Sender<bool>, tokio::task::JoinHandle<()>)>>,
     mounted: watch::Receiver<std::collections::BTreeSet<String>>,
+    /// Every principal each integration has started, to find the Things it mounted.
+    principals: Arc<StdMutex<BTreeMap<&'static str, std::collections::BTreeSet<PrincipalId>>>>,
+    paths: Arc<totem_core::PathTree>,
 }
 
 impl IntegrationRuntime {
@@ -596,6 +599,29 @@ impl IntegrationRuntime {
             mounted.wait_for(|mounted| !mounted.contains(id)),
         )
         .await;
+    }
+
+    /// Unmounts every Thing the removed integration `id` mounted, so its devices are gone.
+    pub(crate) fn unmount_things(&self, id: &str) {
+        let owners = self
+            .principals
+            .lock()
+            .ok()
+            .and_then(|mut principals| principals.remove(id))
+            .unwrap_or_default();
+        if owners.is_empty() {
+            return;
+        }
+        for record in self.paths.list() {
+            if !record.owner.as_ref().is_some_and(|owner| owners.contains(owner)) {
+                continue;
+            }
+            for path in self.paths.paths_for(record.thing_id) {
+                if let Err(err) = self.paths.unmount(&path) {
+                    tracing::debug!(error = %err, "a removed integration's device was already gone");
+                }
+            }
+        }
     }
 
     /// Waits until `id` leaves `starting`, for at most `limit`, and returns its status.
@@ -1288,10 +1314,15 @@ impl DaemonRuntime {
             vault_store: vault_store.clone(),
             ha_bridge: Arc::clone(&ha_bridge),
         });
+        let started_principals: Arc<
+            StdMutex<BTreeMap<&'static str, std::collections::BTreeSet<PrincipalId>>>,
+        > = Arc::default();
         let start_fn: StartFn = {
             let context = Arc::clone(&context);
+            let started_principals = Arc::clone(&started_principals);
             Arc::new(move |id, collected| {
                 let context = Arc::clone(&context);
+                let started_principals = Arc::clone(&started_principals);
                 Box::pin(async move {
                     let result = STARTED_PRINCIPALS
                         .scope(Arc::clone(&collected), start_integration(id, &context))
@@ -1300,6 +1331,9 @@ impl DaemonRuntime {
                         .lock()
                         .map(|list| list.clone())
                         .unwrap_or_default();
+                    if let Ok(mut known) = started_principals.lock() {
+                        known.entry(id).or_default().extend(principals.iter().cloned());
+                    }
                     StartAttempt {
                         principals,
                         result: result.map_err(|err| err.to_string()),
@@ -1313,6 +1347,8 @@ impl DaemonRuntime {
             board: board_tx,
             tasks: StdMutex::new(BTreeMap::new()),
             mounted: mounted_rx,
+            principals: started_principals,
+            paths: Arc::clone(bus.paths()),
         });
 
         // The app's integration routes, and the found-on-network table they read.
