@@ -1,5 +1,5 @@
-//! Dry-run (time-travel replay) sub-view: replay a routine against recent events and read back
-//! exactly what it would have done. Nothing is sent — the hub only simulates.
+//! Test sub-view: replay a routine against what recently happened at home and read back exactly
+//! what it would have done. Nothing is sent; the hub only simulates.
 //!
 //! The report is deliberately plain: which actions would have gone out, why each condition
 //! passed or failed, and which triggers were skipped. Raw payloads never reach the screen.
@@ -11,7 +11,7 @@ use rune_theme_opencode::icons;
 use crate::protocol::{human_time_12h, summarize_payload};
 use crate::state::{
     DryRunAction, DryRunReport, DryRunSuppressed, DryRunTrace, Msg, State, dispatch,
-    human_thing_name,
+    thing_label_for_path,
 };
 use crate::view::controls::pill_action_button_compact;
 use crate::view::routines::choice_chip;
@@ -42,7 +42,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                     k,
                     dark,
                     "dryrun-run-btn".to_owned(),
-                    "Run dry-run",
+                    "Test routine",
                     None,
                     true,
                     !can_run,
@@ -97,14 +97,14 @@ fn intro(k: &Kit) -> El {
         .w_full()
         .gap(6.0)
         .child(
-            text("Dry-run")
+            text("Test a routine")
                 .key("dryrun-title")
                 .font(ty_section_title())
                 .color(k.c.text_base),
         )
         .child(
             text(
-                "Replay a routine against recent activity to see what it would have done. Nothing is sent to your devices.",
+                "Replays what just happened at home through a routine to show what it would have done, without touching a device.",
             )
             .key("dryrun-explainer")
             .font(k.ty.text_xsmall)
@@ -124,13 +124,13 @@ fn picker(s: &State, k: &Kit, dark: bool) -> El {
             .center()
             .gap(4.0)
             .child(
-                text("No routines to replay yet")
+                text("No routines to test yet")
                     .key("dryrun-empty-title")
                     .font(k.ty.ui_medium)
                     .color(k.c.text_muted),
             )
             .child(
-                text("Add a routine, then replay it here to see what it would have done.")
+                text("Add a routine, then test it here against what just happened at home.")
                     .key("dryrun-empty-note")
                     .font(k.ty.text_xsmall)
                     .color(k.c.text_faint)
@@ -142,7 +142,7 @@ fn picker(s: &State, k: &Kit, dark: bool) -> El {
     let mut chips = row()
         .key("dryrun-flow-chips")
         .role("radiogroup")
-        .label("Routine to replay")
+        .label("Routine to test")
         .w_full()
         .gap(6.0)
         .flex_wrap();
@@ -164,7 +164,7 @@ fn picker(s: &State, k: &Kit, dark: bool) -> El {
         .w_full()
         .gap(8.0)
         .child(
-            text("ROUTINE TO REPLAY")
+            text("ROUTINE")
                 .key("dryrun-picker-label")
                 .font(ty_overline())
                 .color(k.c.text_muted),
@@ -189,10 +189,19 @@ fn report_view(k: &Kit, report: &DryRunReport) -> El {
                 .fill(k.c.layer_01)
                 .border(1.0, k.c.border_muted)
                 .child(
-                    text(format!(
-                        "{} of {} events would have triggered it",
-                        report.triggers_matched, report.events_considered
-                    ))
+                    text(if report.events_considered == 0 {
+                        "Nothing has happened at home recently to test against.".to_owned()
+                    } else if report.triggers_matched == 0 {
+                        format!(
+                            "None of the last {} things that happened would have started it.",
+                            report.events_considered
+                        )
+                    } else {
+                        format!(
+                            "{} of the last {} things that happened would have started it.",
+                            report.triggers_matched, report.events_considered
+                        )
+                    })
                     .key("dryrun-summary-text")
                     .font(ty_section_title())
                     .color(k.c.text_base)
@@ -200,7 +209,7 @@ fn report_view(k: &Kit, report: &DryRunReport) -> El {
                     .wrap(),
                 )
                 .children(report.truncated.then(|| {
-                    text("Some results were truncated for safety.")
+                    text("The list is long, so only the first part is shown.")
                         .key("dryrun-summary-truncated")
                         .font(k.ty.text_xsmall)
                         .color(k.c.text_muted)
@@ -237,13 +246,12 @@ fn actions_card(k: &Kit, actions: &[DryRunAction]) -> El {
 }
 
 fn action_row(k: &Kit, index: usize, action: &DryRunAction) -> El {
-    let target = human_thing_name(&action.target_path);
+    let target = thing_label_for_path(&action.target_path);
     let summary = summarize_payload(&action.schema, &action.payload);
     let when = match action.at_timestamp.as_deref() {
         Some(timestamp) => human_time_12h(timestamp),
-        None => format!("+{} ms", action.at_ms),
+        None => String::new(),
     };
-    let provenance = action.provenance.trim();
 
     let mut meta = row()
         .key(format!("dryrun-action-meta-{index}"))
@@ -255,7 +263,7 @@ fn action_row(k: &Kit, index: usize, action: &DryRunAction) -> El {
         meta = meta.child(tag(
             k,
             format!("dryrun-action-unmounted-{index}"),
-            "not mounted",
+            "Device not found",
         ));
     }
 
@@ -269,7 +277,7 @@ fn action_row(k: &Kit, index: usize, action: &DryRunAction) -> El {
             .shrink(),
     );
 
-    let mut item = col()
+    col()
         .key(format!("dryrun-action-{index}"))
         .w_full()
         .px(18.0)
@@ -299,21 +307,7 @@ fn action_row(k: &Kit, index: usize, action: &DryRunAction) -> El {
                         .color(k.c.text_muted),
                 ),
         )
-        .child(meta);
-
-    if !provenance.is_empty() {
-        item = item.child(
-            text(provenance)
-                .key(format!("dryrun-action-provenance-{index}"))
-                .font(k.ty.text_xsmall)
-                .color(k.c.text_faint)
-                .w_full()
-                .truncate()
-                .shrink(),
-        );
-    }
-
-    item
+        .child(meta)
 }
 
 /// "Why": every condition and transform the replay evaluated.
@@ -373,7 +367,7 @@ fn trace_row(k: &Kit, index: usize, trace: &DryRunTrace) -> El {
 
 /// "Skipped triggers": events that matched nothing, in plain English.
 fn skipped_card(k: &Kit, suppressed: &[DryRunSuppressed]) -> El {
-    let mut card = list_card(k, "dryrun-skipped-card", "SKIPPED TRIGGERS");
+    let mut card = list_card(k, "dryrun-skipped-card", "SKIPPED");
 
     if suppressed.is_empty() {
         return card.child(list_empty(
@@ -405,12 +399,6 @@ fn skipped_card(k: &Kit, suppressed: &[DryRunSuppressed]) -> El {
                         .min_w(0.0)
                         .wrap(),
                 )
-                .child(
-                    text(format!("+{} ms", item.at_ms))
-                        .key(format!("dryrun-skip-time-{index}"))
-                        .font(ty_mono_sm())
-                        .color(k.c.text_faint),
-                ),
         );
     }
 
@@ -420,13 +408,13 @@ fn skipped_card(k: &Kit, suppressed: &[DryRunSuppressed]) -> El {
 /// Maps a machine suppression reason to plain English, keeping unknown reasons as they are.
 fn plain_reason(reason: &str) -> String {
     match reason {
-        "route_mismatch" => "didn't match the routine's trigger".to_owned(),
-        "filter" => "filtered out by a condition".to_owned(),
-        "transform_suppressed" => "suppressed by the routine's transform".to_owned(),
-        "mode_single_busy" => "a run was already in progress".to_owned(),
-        "mode_queue_full" => "the queue was full".to_owned(),
-        "mode_parallel_cap" => "too many runs in parallel".to_owned(),
-        other => other.to_owned(),
+        "route_mismatch" => "Not what this routine listens for".to_owned(),
+        "filter" => "A condition didn't hold".to_owned(),
+        "transform_suppressed" => "Already ran for this change".to_owned(),
+        "mode_single_busy" => "The routine was still running".to_owned(),
+        "mode_queue_full" => "Too many runs were waiting".to_owned(),
+        "mode_parallel_cap" => "Too many runs at once".to_owned(),
+        _ => "Skipped by the routine".to_owned(),
     }
 }
 

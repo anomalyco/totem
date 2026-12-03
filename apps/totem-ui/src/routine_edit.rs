@@ -91,6 +91,8 @@ pub fn update(state: &mut State, msg: RoutineMsg) -> Vec<Effect> {
         }
         RoutineMsg::RunNow(flow_id) => run_now(state, &flow_id),
         RoutineMsg::SetSubject(subject) => {
+            // A choice closes the list it was made in.
+            state.routine_ui.expanded.clear();
             let spec = &mut state.routine_builder.spec;
             spec.trigger_kind = if subject.change.is_presence() {
                 TriggerKind::Presence

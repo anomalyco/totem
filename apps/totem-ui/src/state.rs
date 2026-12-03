@@ -2242,8 +2242,8 @@ impl State {
         let scope = capture_scope(&kept_paths);
         let Some(target) = scope.to_grant_target() else {
             return Err(
-                "These devices share no common path, so they cannot be re-captured as one \
-                 scene. Delete this scene and capture a new one instead."
+                "These devices can't be updated together. Delete this scene and save a new \
+                 one instead."
                     .to_owned(),
             );
         };
@@ -2255,7 +2255,7 @@ impl State {
             }
             if covers(&entry.target_path) {
                 return Err(format!(
-                    "{} is grouped with the devices you are keeping, so saving again can't leave \
+                    "{} is grouped with the devices you are keeping, so an update can't leave \
                      it out. Delete this scene and save a new one instead.",
                     entry.label()
                 ));
@@ -2286,7 +2286,7 @@ impl State {
                     .any(|entry| entry.target_path == thing.primary_path && &entry.schema == schema);
                 if !already_kept {
                     return Err(format!(
-                        "Saving again would also add {}. Delete this scene and save a new one \
+                        "An update would also add {}. Delete this scene and save a new one \
                          instead.",
                         thing_label(thing)
                     ));
@@ -3025,6 +3025,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 return Vec::new();
             }
             state.scene_name = TextEdit::new(&scene.name);
+            state.routine_ui.recapture_armed = false;
             state.scene_inspector = SceneInspector {
                 id: scene.id.clone(),
                 entries: scene_entry_views(&scene.raw),
@@ -3034,6 +3035,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::CloseSceneInspector => {
+            state.routine_ui.recapture_armed = false;
             state.scene_inspector = SceneInspector::default();
             state.scene_name = TextEdit::new("");
             Vec::new()
@@ -3145,7 +3147,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
         Msg::RunDryRun => {
             if !state.connection.is_connected() {
                 state.dry_run.running = false;
-                state.dry_run.error = Some("Connect to a hub to dry-run a routine".to_owned());
+                state.dry_run.error = Some("Connect to your hub to test a routine.".to_owned());
                 return Vec::new();
             }
             let selected = state
@@ -3155,13 +3157,13 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 .or_else(|| state.flows.first().map(|f| f.id.clone()));
             let Some(flow_id) = selected else {
                 state.dry_run.running = false;
-                state.dry_run.error = Some("Add a routine first".to_owned());
+                state.dry_run.error = Some("Add a routine first.".to_owned());
                 return Vec::new();
             };
             state.dry_run.selected_flow_id = Some(flow_id.clone());
             let Some(flow) = state.flows.iter().find(|f| f.id == flow_id) else {
                 state.dry_run.running = false;
-                state.dry_run.error = Some("That routine is no longer available".to_owned());
+                state.dry_run.error = Some("That routine is no longer on your hub.".to_owned());
                 return Vec::new();
             };
             let raw_spec = flow.raw_spec.clone();
@@ -3174,7 +3176,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             };
             let Some(spec_json) = spec_json else {
                 state.dry_run.running = false;
-                state.dry_run.error = Some("This routine cannot be dry-run yet".to_owned());
+                state.dry_run.error = Some("This routine can't be tested yet.".to_owned());
                 return Vec::new();
             };
             let events: Vec<Value> = state
@@ -3306,6 +3308,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::SetRoutineRoom(room) => {
+            state.routine_ui.expanded.remove("routine-room-list");
             state.routine_builder.spec.room = room;
             mark_proposal_stale(state);
             Vec::new()
@@ -3403,6 +3406,13 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::SetRoutineAction { index, action } => {
+            // A device chosen from an open list closes it again.
+            if action.target_path.is_some() {
+                state
+                    .routine_ui
+                    .expanded
+                    .remove(&format!("routine-action-{index}-targets"));
+            }
             if index == 0 {
                 state.routine_builder.spec.set_primary(action);
                 state.routine_builder.sync_notify_texts();
@@ -5023,7 +5033,7 @@ fn apply_management_response(state: &mut State, event: &Event) -> Vec<Effect> {
                 let message = report
                     .error
                     .clone()
-                    .unwrap_or_else(|| "That routine could not be dry-run".to_owned());
+                    .unwrap_or_else(|| "The hub couldn't test that routine.".to_owned());
                 state.dry_run.report = None;
                 state.dry_run.error = Some(message);
             }
@@ -7664,7 +7674,7 @@ mod tests {
         assert!(!s.dry_run.running);
         assert_eq!(
             s.dry_run.error.as_deref(),
-            Some("Connect to a hub to dry-run a routine")
+            Some("Connect to your hub to test a routine.")
         );
         assert!(s.last_error.is_none());
     }

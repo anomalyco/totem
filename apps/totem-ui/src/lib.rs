@@ -1371,7 +1371,7 @@ mod tests {
         );
 
         // The first Delete press only arms; nothing is removed.
-        assert!(rt.find("scene-delete-idle").is_some());
+        assert!(rt.find("scene-delete-btn").is_some());
         let _ = update(&mut rt.state, Msg::ArmSceneDelete);
         settle(&mut rt);
         assert_eq!(rt.state.scenes.len(), 1, "arming must not delete");
@@ -1811,7 +1811,7 @@ mod tests {
         let err = s
             .scene_edit_plan()
             .expect_err("a root glob must be refused");
-        assert!(err.contains("share no common path"), "{err}");
+        assert!(err.contains("can't be updated together"), "{err}");
     }
 
     /// A connected, non-preview state used by the state-machine tests below.

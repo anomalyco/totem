@@ -576,7 +576,7 @@ fn prompt_bar(s: &State, k: &Kit, dark: bool) -> El {
                 )),
         )
         .child(
-            text("Describe it in a sentence and the steps below are filled in for you to check. Read on this device; no assistant is involved.")
+            text("Fills in the steps below for you to check. Read on this device; no assistant is involved.")
                 .key("routine-prompt-note")
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_faint)
@@ -1618,8 +1618,8 @@ struct ListOption {
     msg: Msg,
 }
 
-/// Compact selectable list: the first few options, the chosen one always among them, and a
-/// "Show all" that lists the rest.
+/// Compact selectable list. Once something is chosen only that row shows, with "Change" to
+/// pick again; before that, the first few options and "Show all".
 fn option_list(
     s: &State,
     k: &Kit,
@@ -1629,22 +1629,14 @@ fn option_list(
     total: usize,
 ) -> El {
     let expanded = s.routine_ui.expanded.contains(key);
-    let visible: Vec<ListOption> = if expanded || options.len() <= MAX_VISIBLE_OPTIONS {
+    let has_choice = options.iter().any(|option| option.selected);
+    let collapsed = has_choice && !expanded && total > 1;
+    let visible: Vec<ListOption> = if collapsed {
+        options.into_iter().filter(|option| option.selected).collect()
+    } else if expanded {
         options
     } else {
-        // Keep the chosen option on screen even when it sorts past the first few.
-        let chosen = options.iter().position(|option| option.selected);
-        let mut first: Vec<ListOption> = Vec::new();
-        let mut picked: Option<ListOption> = None;
-        for (index, option) in options.into_iter().enumerate() {
-            if Some(index) == chosen && index >= MAX_VISIBLE_OPTIONS - 1 {
-                picked = Some(option);
-            } else if first.len() < MAX_VISIBLE_OPTIONS - usize::from(chosen.is_some_and(|c| c >= MAX_VISIBLE_OPTIONS - 1)) {
-                first.push(option);
-            }
-        }
-        first.extend(picked);
-        first
+        options.into_iter().take(MAX_VISIBLE_OPTIONS).collect()
     };
     let shown = visible.len();
 
@@ -1666,12 +1658,15 @@ fn option_list(
 
     let hidden = total.saturating_sub(shown);
     let toggle_key = key.to_owned();
+    let label = if collapsed {
+        "Change".to_owned()
+    } else if expanded {
+        "Show fewer".to_owned()
+    } else {
+        format!("Show all {total}")
+    };
     let toggle = (hidden > 0 || expanded && total > MAX_VISIBLE_OPTIONS).then(|| {
-        Button::new(if expanded {
-            "Show fewer".to_owned()
-        } else {
-            format!("Show all {total}")
-        })
+        Button::new(label)
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
         .on_press_tx(move |s: &mut State, tx| {
@@ -1746,7 +1741,7 @@ fn option_row(k: &Kit, option: ListOption) -> El {
                 )
                 .children(meta.as_deref().map(|meta| {
                     text(meta)
-                        .font(ty_mono_sm())
+                        .font(k.ty.text_xsmall)
                         .color(k.c.text_faint)
                         .truncate()
                         .shrink()
