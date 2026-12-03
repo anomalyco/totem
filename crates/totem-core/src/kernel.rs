@@ -186,6 +186,16 @@ impl<T: PathLookup + ?Sized> PathLookup for &T {
     }
 }
 
+/// `true` when `principal` is `ancestor` itself or a child principal strictly derived from
+/// it (`<ancestor>/<child>`, the only way the supervisor names children).
+pub fn principal_is_or_descends_from(principal: &PrincipalId, ancestor: &PrincipalId) -> bool {
+    let (principal, ancestor) = (principal.as_str(), ancestor.as_str());
+    principal == ancestor
+        || principal
+            .strip_prefix(ancestor)
+            .is_some_and(|rest| rest.starts_with('/') && !ancestor.ends_with('/'))
+}
+
 /// Pure mount state: immutable `ThingId`s plus mutable path mounts (Invariant 1).
 ///
 /// Ordered maps throughout, so every derived list is deterministic. This is the single
@@ -341,6 +351,62 @@ impl KernelPathState {
             }
         }
         Ok(thing_id)
+    }
+
+    /// Unmounts `path` only when its Thing's registered owner is exactly `owner`.
+    ///
+    /// Returns the Thing and whether that was its last mount (its retained state must then
+    /// go, Invariant 1). A path on a Thing with another owner, or none, is refused.
+    pub fn unmount_owned_path(
+        &mut self,
+        path: &Path,
+        owner: &PrincipalId,
+    ) -> Result<(ThingId, bool), CoreError> {
+        let thing_id = self
+            .resolve(path)
+            .ok_or_else(|| CoreError::PathNotFound(path.to_string()))?;
+        if self.owner_of(thing_id).as_ref() != Some(owner) {
+            return Err(CoreError::Denied(format!(
+                "'{owner}' does not own the Thing mounted at '{path}'"
+            )));
+        }
+        self.unmount(path)?;
+        Ok((thing_id, !self.has_mounts(thing_id)))
+    }
+
+    /// Unmounts every path of every Thing whose registered owner is `owner` or a child
+    /// principal derived from it (`<owner>/<child>`), and returns each such Thing with the
+    /// paths it lost, ordered by `ThingId`.
+    ///
+    /// Only mounts go: every record keeps its immutable `ThingId` (Invariant 1), so a later
+    /// registration at the same path always mints a fresh identity and old grants never
+    /// transfer. Things with no mount left are not returned. The caller drops the retained
+    /// state of each returned Thing.
+    pub fn unmount_owned_by(&mut self, owner: &PrincipalId) -> Vec<(ThingId, Vec<Path>)> {
+        let owned: Vec<ThingId> = self
+            .things
+            .values()
+            .filter(|record| {
+                record
+                    .owner
+                    .as_ref()
+                    .is_some_and(|recorded| principal_is_or_descends_from(recorded, owner))
+            })
+            .map(|record| record.thing_id)
+            .collect();
+        let mut unmounted = Vec::new();
+        for thing_id in owned {
+            let paths = self.paths_for(thing_id);
+            if paths.is_empty() {
+                continue;
+            }
+            for path in &paths {
+                // Every path came from the reverse index of this same state, so it is mounted.
+                let _ = self.unmount(path);
+            }
+            unmounted.push((thing_id, paths));
+        }
+        unmounted
     }
 
     /// Explicitly replaces the backing hardware mounted at `path`.
@@ -3682,6 +3748,9 @@ pub enum KernelInput {
     },
     /// Remove one path mount.
     Unmount { path: Path },
+    /// Remove every mount of every Thing `owner` (or a child of it) owns, and the retained
+    /// state of those Things. Used once that owner has been stopped for good.
+    UnmountOwnedBy { owner: PrincipalId },
     /// Explicitly replace the hardware behind a path, minting a fresh `ThingId`.
     ReplaceHardware { path: Path },
     /// Attach a route and replay the retained snapshot it is entitled to.
@@ -4885,6 +4954,11 @@ fn apply_input(
         }
         KernelInput::Unmount { path } => {
             state.paths.unmount(&path)?;
+        }
+        KernelInput::UnmountOwnedBy { owner } => {
+            for (thing_id, _) in state.paths.unmount_owned_by(&owner) {
+                retained_remove_thing(&mut state.retained, thing_id);
+            }
         }
         KernelInput::ReplaceHardware { path } => {
             let new_uuid = state.ids.next_uuid();

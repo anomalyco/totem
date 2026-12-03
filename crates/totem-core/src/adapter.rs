@@ -192,6 +192,19 @@ impl AdapterContext {
             .rename_path_as(&self.manifest.principal, from, to)
     }
 
+    /// Unmounts `path`, a mount under this adapter's `owned_prefix` of a Thing this adapter
+    /// registered. Once the Thing has no mount left, its retained state is dropped, so a
+    /// later subscriber is never replayed a value for something that is gone.
+    pub fn unmount_owned(&self, path: &Path) -> Result<ThingId, CoreError> {
+        if !path.is_under(&self.manifest.owned_prefix) {
+            return Err(CoreError::Denied(format!(
+                "path '{path}' is outside adapter owned_prefix '{}'",
+                self.manifest.owned_prefix
+            )));
+        }
+        self.bus.unmount_owned_path(&self.manifest.principal, path)
+    }
+
     /// Explicitly replaces the backing hardware at `path`, minting a brand-new `ThingId`
     /// so old grants pinned to the previous identity never transfer.
     pub fn replace_hardware(&self, path: &Path) -> Result<ReplacementResult, CoreError> {
@@ -957,6 +970,25 @@ impl Supervisor {
         }
         self.bus.grants().unregister_principal(principal);
         true
+    }
+
+    /// Unmounts every Thing a stopped adapter (or any child derived from it) registered and
+    /// drops their retained state, so what it exposed leaves the tree with it.
+    ///
+    /// Refuses while that adapter or one of its children is starting or running: Things never
+    /// vanish from under a live owner. Records keep their `ThingId`s (Invariant 1), so if the
+    /// adapter is started again its Things are minted afresh and no old grant transfers.
+    pub fn retire_owned_things(&self, principal: &PrincipalId) -> Result<Vec<ThingId>, CoreError> {
+        let live = self.entries.read().iter().any(|(supervised, entry)| {
+            matches!(entry.status, AdapterStatus::Starting | AdapterStatus::Running)
+                && crate::kernel::principal_is_or_descends_from(supervised, principal)
+        });
+        if live {
+            return Err(CoreError::Denied(format!(
+                "adapter '{principal}' is still running; stop it before retiring its Things"
+            )));
+        }
+        Ok(self.bus.unmount_owned_by(principal))
     }
 
     /// Stops all supervised adapters and cleans up their grants.

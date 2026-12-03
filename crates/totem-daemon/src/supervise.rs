@@ -20,7 +20,7 @@ use tokio::sync::watch;
 use totem_core::{
     Adapter, AdapterContext, AdapterManifest, AdapterStatus, BusAction, CoreError, EgressRule,
     Event, Grant, GrantEffect, GrantTarget, Origin, Path as TotemPath, PathGlob, PrincipalId,
-    PathTree, PrincipalKind, SandboxCapability, Schema, SchemaName, SchemaPattern,
+    PrincipalKind, SandboxCapability, Schema, SchemaName, SchemaPattern,
     SubscriberClass, Supervisor, ThingId,
 };
 
@@ -203,7 +203,6 @@ pub async fn supervise_integration(
 pub struct IntegrationStatusAdapter {
     manifest: AdapterManifest,
     board: watch::Receiver<StatusBoard>,
-    paths: Option<Arc<PathTree>>,
     mounted: watch::Sender<std::collections::BTreeSet<String>>,
 }
 
@@ -251,7 +250,6 @@ impl IntegrationStatusAdapter {
         Ok(Self {
             manifest,
             board,
-            paths: None,
             mounted: watch::Sender::new(std::collections::BTreeSet::new()),
         })
     }
@@ -260,15 +258,6 @@ impl IntegrationStatusAdapter {
     /// can wait for a removed integration's status to be gone.
     pub fn mounted_watcher(&self) -> watch::Receiver<std::collections::BTreeSet<String>> {
         self.mounted.subscribe()
-    }
-
-    /// Lets the publisher unmount the status of a removed integration.
-    ///
-    /// The Adapter context has no unmount call, so the hub hands over its path tree; only
-    /// paths under `/system/integrations/` are ever unmounted through it.
-    pub fn with_path_tree(mut self, paths: Arc<PathTree>) -> Self {
-        self.paths = Some(paths);
-        self
     }
 }
 
@@ -339,10 +328,8 @@ impl Adapter for IntegrationStatusAdapter {
             for id in removed {
                 published.remove(&id);
                 if let Some((_, path)) = things.remove(&id) {
-                    if let Some(paths) = &self.paths {
-                        if let Err(err) = paths.unmount(&path) {
-                            tracing::debug!(error = %err, "integration status was already unmounted");
-                        }
+                    if let Err(err) = ctx.unmount_owned(&path) {
+                        tracing::debug!(error = %err, "integration status was already unmounted");
                     }
                 }
             }

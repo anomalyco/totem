@@ -515,6 +515,23 @@ impl PathTree {
         self.state.write().unmount(path)
     }
 
+    /// Removes every mount of every Thing owned by `owner` or by a child principal derived
+    /// from it, under one guard. Records keep their `ThingId`s; see
+    /// [`crate::kernel::KernelPathState::unmount_owned_by`].
+    pub fn unmount_owned_by(&self, owner: &PrincipalId) -> Vec<(ThingId, Vec<Path>)> {
+        self.state.write().unmount_owned_by(owner)
+    }
+
+    /// Unmounts `path` only when its Thing is owned by exactly `owner`, under one guard.
+    /// Returns the Thing and whether that was its last mount.
+    pub fn unmount_owned_path(
+        &self,
+        path: &Path,
+        owner: &PrincipalId,
+    ) -> Result<(ThingId, bool), CoreError> {
+        self.state.write().unmount_owned_path(path, owner)
+    }
+
     /// Explicitly replaces the backing hardware mounted at `path`.
     ///
     /// Mints a brand-new `ThingId` (fresh UUIDv7 and incremented generation)

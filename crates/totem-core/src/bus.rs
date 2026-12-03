@@ -295,6 +295,37 @@ impl EventBus {
         kernel::retained_remove_thing(&mut self.retained.write(), thing_id);
     }
 
+    /// Removes every mount of every Thing `owner` (or a child of it) owns and drops their
+    /// retained state, so a Thing that lost its last mount keeps nothing (Invariant 1).
+    ///
+    /// Reached only through [`crate::Supervisor::retire_owned_things`], which first checks the
+    /// owner is no longer running.
+    pub(crate) fn unmount_owned_by(&self, owner: &PrincipalId) -> Vec<ThingId> {
+        let unmounted = self.paths.unmount_owned_by(owner);
+        let mut retained = self.retained.write();
+        unmounted
+            .into_iter()
+            .map(|(thing_id, _)| {
+                kernel::retained_remove_thing(&mut retained, thing_id);
+                thing_id
+            })
+            .collect()
+    }
+
+    /// Unmounts `path` for its owner `owner`; once the Thing has no mount left its retained
+    /// state is dropped too.
+    pub(crate) fn unmount_owned_path(
+        &self,
+        owner: &PrincipalId,
+        path: &Path,
+    ) -> Result<ThingId, CoreError> {
+        let (thing_id, last) = self.paths.unmount_owned_path(path, owner)?;
+        if last {
+            self.evict_retained_for_thing(thing_id);
+        }
+        Ok(thing_id)
+    }
+
     /// Returns a snapshot of a pending `Ask` payload by `approval_id`.
     pub fn pending_ask(&self, approval_id: Uuid) -> Option<GrantAskPayload> {
         self.pending_asks

@@ -523,7 +523,6 @@ pub(crate) struct IntegrationRuntime {
     mounted: watch::Receiver<std::collections::BTreeSet<String>>,
     /// Every principal each integration has started, to find the Things it mounted.
     principals: Arc<StdMutex<BTreeMap<&'static str, std::collections::BTreeSet<PrincipalId>>>>,
-    paths: Arc<totem_core::PathTree>,
 }
 
 impl IntegrationRuntime {
@@ -605,6 +604,9 @@ impl IntegrationRuntime {
     }
 
     /// Unmounts every Thing the removed integration `id` mounted, so its devices are gone.
+    ///
+    /// Call it after [`Self::stop`]: the core refuses to retire the Things of an Adapter
+    /// that is still running.
     pub(crate) fn unmount_things(&self, id: &str) {
         let owners = self
             .principals
@@ -612,16 +614,13 @@ impl IntegrationRuntime {
             .ok()
             .and_then(|mut principals| principals.remove(id))
             .unwrap_or_default();
-        if owners.is_empty() {
-            return;
-        }
-        for record in self.paths.list() {
-            if !record.owner.as_ref().is_some_and(|owner| owners.contains(owner)) {
-                continue;
-            }
-            for path in self.paths.paths_for(record.thing_id) {
-                if let Err(err) = self.paths.unmount(&path) {
-                    tracing::debug!(error = %err, "a removed integration's device was already gone");
+        for owner in owners {
+            match self.context.supervisor.retire_owned_things(&owner) {
+                Ok(retired) => {
+                    tracing::debug!(principal = %owner, count = retired.len(), "unmounted a removed integration's devices");
+                }
+                Err(err) => {
+                    tracing::warn!(principal = %owner, error = %err, "a removed integration's devices could not be unmounted");
                 }
             }
         }
@@ -1289,8 +1288,7 @@ impl DaemonRuntime {
                 board.insert(id.to_string(), status);
             }
         });
-        let status_adapter = IntegrationStatusAdapter::new(board_rx.clone())?
-            .with_path_tree(Arc::clone(bus.paths()));
+        let status_adapter = IntegrationStatusAdapter::new(board_rx.clone())?;
         let mounted_rx = status_adapter.mounted_watcher();
         let status_principal = start_guarded_root_adapter(
             &supervisor,
@@ -1351,7 +1349,6 @@ impl DaemonRuntime {
             tasks: StdMutex::new(BTreeMap::new()),
             mounted: mounted_rx,
             principals: started_principals,
-            paths: Arc::clone(bus.paths()),
         });
 
         // The app's integration routes, and the found-on-network table they read.
