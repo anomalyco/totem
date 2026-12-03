@@ -10,7 +10,7 @@ use crate::routine_edit::RoutineMsg;
 use crate::routine_model::{DeviceChange, TriggerSubject};
 use crate::state::{
     ActionKind, ConnectionStatus, DryRunAction, DryRunReport, DryRunSuppressed, DryRunTrace, Msg,
-    RoutineAction, RoutinesTab, SceneSummary, Section, State, TriggerKind, update,
+    RoutineAction, RoutineCondition, RoutinesTab, SceneSummary, Section, State, TriggerKind, update,
 };
 
 /// Scene name, dark or light, window size in points, and setup.
@@ -253,7 +253,101 @@ pub const SCENES: &[RoutineScene] = &[
         s.event_search = TextEdit::new("sprinkler");
     }),
     ("narrow-activity-days-dark", true, PHONE, |s| activity(s, true)),
+    // Routines the hub can now run: days, before the sun, conditions, scenes, colours.
+    ("routine-weekday-time-dark", true, WIDE, |s| {
+        routines(s, true);
+        msg(s, Msg::EditRoutine("flow-weekday-wake".to_owned()));
+    }),
+    ("routine-weekday-time-light", false, WIDE, |s| {
+        routines(s, false);
+        msg(s, Msg::EditRoutine("flow-weekday-wake".to_owned()));
+    }),
+    ("routine-before-sunset-dark", true, TALL, |s| {
+        routines(s, true);
+        msg(s, Msg::EditRoutine("flow-weekend-patio".to_owned()));
+    }),
+    ("routine-conditions-dark", true, TALL, |s| conditions(s, true)),
+    ("routine-conditions-light", false, TALL, |s| conditions(s, false)),
+    ("routine-scene-action-dark", true, TALL, |s| {
+        live_routines(s, true);
+        s.scenes = movie_night();
+        msg(s, Msg::OpenNewRoutine);
+        msg(s, Msg::SetRoutineTriggerKind(TriggerKind::Sunrise));
+        routine(s, RoutineMsg::SetDays(crate::routine_model::WEEKDAYS));
+        msg(s, Msg::AddRoutineCondition(RoutineCondition::Daytime));
+        routine(s, RoutineMsg::AddScene("scene-movie-night".to_owned()));
+        s.routine_builder.name = TextEdit::new("Weekday sunrise scene");
+    }),
+    ("routine-colour-action-dark", true, TALL, |s| {
+        routines(s, true);
+        msg(s, Msg::OpenNewRoutine);
+        let choice = crate::routine_choices::action_targets(s).into_iter().find_map(|t| {
+            crate::routine_choices::action_choices(s, &t, s.devices.unit)
+                .into_iter()
+                .find(|c| c.label == "Warm white")
+        });
+        if let Some(choice) = choice {
+            msg(s, Msg::SetRoutineAction { index: 0, action: choice.action });
+        }
+    }),
+    ("routine-sentence-new-dark", true, WIDE, |s| {
+        live_routines(s, true);
+        s.scenes = movie_night();
+        msg(s, Msg::OpenNewRoutine);
+        s.routine_builder.prompt = TextEdit::new(
+            "Every weekday 30 minutes before sunrise, set the Movie Night scene only if Front Lock is locked",
+        );
+        msg(s, Msg::SubmitRoutinePrompt);
+    }),
+    ("routine-sentence-refused-dark", true, WIDE, |s| {
+        routines(s, true);
+        msg(s, Msg::OpenNewRoutine);
+        s.routine_builder.prompt =
+            TextEdit::new("3 hours before sunset on weekends, turn on Studio Desk Lamp");
+        msg(s, Msg::SubmitRoutinePrompt);
+    }),
+    ("routines-run-result-dark", true, WIDE, |s| {
+        live_routines(s, true);
+        s.routine_ui.last_run = Some((
+            "flow-front-door-night".to_owned(),
+            crate::routine_edit::run_message(false, false, Some("the time is between 7:00 PM and 6:00 AM"), false),
+        ));
+    }),
+    ("scenes-rename-dark", true, WIDE, |s| {
+        scenes(s, true);
+        msg(s, Msg::InspectScene("scene-movie-night".to_owned()));
+        s.scene_name = TextEdit::new("Film night");
+    }),
+    ("scenes-rename-light", false, WIDE, |s| {
+        scenes(s, false);
+        msg(s, Msg::InspectScene("scene-movie-night".to_owned()));
+        s.scene_name = TextEdit::new("Film night");
+    }),
 ];
+
+/// A routine with every kind of condition the hub checks.
+fn conditions(s: &mut State, dark: bool) {
+    routines(s, dark);
+    msg(s, Msg::OpenNewRoutine);
+    msg(s, Msg::AddRoutineCondition(RoutineCondition::Daytime));
+    msg(s, Msg::AddRoutineCondition(RoutineCondition::DeviceState {
+        target: "/home/entry/front-lock".to_owned(),
+        schema: "lock@1".to_owned(),
+        field: "locked".to_owned(),
+        value: json!(true),
+    }));
+    let warm = crate::routine_choices::condition_sources(s)
+        .into_iter()
+        .find_map(|source| {
+            source.states.into_iter().find(|state| {
+                matches!(state, RoutineCondition::DeviceState { field, .. } if field == "celsius")
+            })
+        });
+    if let Some(warm) = warm {
+        msg(s, Msg::AddRoutineCondition(warm));
+    }
+    s.routine_builder.name = TextEdit::new("Only when it makes sense");
+}
 
 fn sample_report() -> DryRunReport {
     DryRunReport {

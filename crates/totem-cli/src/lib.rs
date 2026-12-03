@@ -146,7 +146,7 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
         Command::Close(args) => everyday::control(&hub, args, Action::Close, "close", out, err).await,
         Command::Arm(args) => everyday::arm(&hub, args, out, err).await,
         Command::Disarm(args) => everyday::disarm(&hub, args, out, err).await,
-        Command::Routines => everyday::routines(&hub, out).await,
+        Command::Routines(args) => everyday::routines(&hub, args.command.as_ref(), out).await,
         Command::Scenes(args) => everyday::scenes(&hub, args.command.as_ref(), out).await,
         Command::Approvals(args) => everyday::approvals(&hub, args.command.as_ref(), out).await,
         Command::Integrations => everyday::integrations(&hub, out).await,

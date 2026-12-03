@@ -529,6 +529,7 @@ async fn principle_8_removing_recorder_leaves_core_and_flows_unaffected() {
         transform: TransformSpec::Template {
             template: json!({ "alert_value": "{{payload.value}}" }),
         },
+        conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitFact {
             target_path: p("/alerts/s1"),
             schema: schema("alert@1"),

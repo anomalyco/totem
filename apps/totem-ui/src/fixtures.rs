@@ -725,6 +725,27 @@ pub fn build_preview_bundle() -> FixtureBundle {
         spec
     };
 
+    // Weekdays at 6:45 AM, while it's still dark: the hallway light at half.
+    let mut wake_spec = {
+        let mut light = RoutineAction::at_path(ActionKind::Light, "Living Ceiling", "/home/living/ceiling");
+        light.brightness_pct = 50;
+        routine(TriggerKind::TimeOfDay, vec![light])
+    };
+    wake_spec.time_hour = 6;
+    wake_spec.time_minute = 45;
+    wake_spec.days = crate::routine_model::WEEKDAYS;
+    wake_spec.conditions.push(RoutineCondition::AfterSunset);
+    // Half an hour before sunset at weekends, only if someone's home: the patio lights.
+    let mut weekend_spec = routine(TriggerKind::Sunset, vec![patio(true)]);
+    weekend_spec.sunset_offset_min = -30;
+    weekend_spec.days = crate::routine_model::WEEKENDS;
+    weekend_spec.conditions.push(RoutineCondition::DeviceState {
+        target: "/home/entry/front-lock".to_owned(),
+        schema: "lock@1".to_owned(),
+        field: "locked".to_owned(),
+        value: json!(false),
+    });
+
     let sample = |id: &str, name: &str, active: bool, spec: RoutineSpec| FlowSummary {
         id: id.to_owned(),
         name: name.to_owned(),
@@ -742,6 +763,8 @@ pub fn build_preview_bundle() -> FixtureBundle {
         sample("flow-laundry-leak", "Stop the washer if there's a leak", true, leak_spec),
         sample("flow-morning-heat", "Warm the living room at 6:30 AM", true, warm_spec),
         sample("flow-front-lock-night", "Lock the front door at 11 PM", false, lock_night_spec),
+        sample("flow-weekday-wake", "Weekday wake-up light", true, wake_spec),
+        sample("flow-weekend-patio", "Patio lights before sunset at weekends", true, weekend_spec),
     ];
 
     let adapters = vec![

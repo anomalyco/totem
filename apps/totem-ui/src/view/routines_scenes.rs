@@ -2,8 +2,9 @@
 //!
 //! A new scene needs no form: the hub numbers each one, so the button only has to say "save
 //! what is true now". Every row opens the scene, which lists each device and the setting
-//! `Activate` restores, so nothing changes unseen. Opening a row never activates anything, and
-//! replacing a scene's settings is its own, confirmed action, never a side effect of a rename.
+//! `Activate` restores, so nothing changes unseen. Opening a row never activates anything.
+//! Renaming and replacing a scene's settings are separate, labelled actions: a rename keeps the
+//! settings, and replacing them keeps the name.
 
 use rune::{Align, Color, El, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, TextInput};
@@ -269,7 +270,7 @@ fn scene_inspector_card(s: &State, k: &Kit, dark: bool, inspector: &SceneInspect
     if updating {
         card = card.child(update_block(s, k, dark));
     } else {
-        card = card.child(inspector_actions(
+        card = card.child(rename_block(s, k, &name)).child(inspector_actions(
             k,
             dark,
             inspector,
@@ -573,8 +574,43 @@ fn inspector_actions(k: &Kit, dark: bool, inspector: &SceneInspector, armed: boo
         )
 }
 
-/// The explicit update: the name, what it replaces, and a confirming press. The hub saves a
-/// scene's name only together with its settings, so a new name is saved here too.
+/// The scene's name and its own Rename action. A rename changes nothing else.
+fn rename_block(s: &State, k: &Kit, name: &str) -> El {
+    let typed = s.scene_name.text.trim();
+    let changed = !typed.is_empty() && typed != name;
+    row()
+        .key("scene-rename-block")
+        .w_full()
+        .items_end()
+        .gap(8.0)
+        .child(
+            col().key("scene-rename-field").grow(1.0).min_w(0.0).child(
+                TextInput::new(&s.scene_name)
+                    .label("Scene name")
+                    .placeholder("Name this scene")
+                    .width(None)
+                    .on_edit(|s: &mut State| &mut s.scene_name)
+                    .build(k)
+                    .key("scene-name-input"),
+            ),
+        )
+        .child(
+            Button::new("Rename")
+                .variant(if changed {
+                    ButtonVariant::Outline
+                } else {
+                    ButtonVariant::GhostMuted
+                })
+                .control_size(ControlSize::Regular)
+                .on_press_tx(|s: &mut State, tx| {
+                    dispatch(s, Msg::Routine(RoutineMsg::RenameScene), tx);
+                })
+                .build(k)
+                .key("scene-rename-btn"),
+        )
+}
+
+/// The explicit update: what it replaces, and a confirming press. The name stays as it is.
 fn update_block(s: &State, k: &Kit, dark: bool) -> El {
     let reason = s.scene_edit_plan().err();
     col()
@@ -582,16 +618,7 @@ fn update_block(s: &State, k: &Kit, dark: bool) -> El {
         .w_full()
         .gap(8.0)
         .child(
-            TextInput::new(&s.scene_name)
-                .label("Scene name")
-                .placeholder("Name this scene")
-                .width(None)
-                .on_edit(|s: &mut State| &mut s.scene_name)
-                .build(k)
-                .key("scene-name-input"),
-        )
-        .child(
-            text("Replaces the saved settings with how these devices are set right now. The name is saved with them.")
+            text("Replaces the saved settings with how these devices are set right now. The name stays the same.")
                 .key("scene-update-note")
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_muted)

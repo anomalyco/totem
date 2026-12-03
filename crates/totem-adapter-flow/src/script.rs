@@ -214,6 +214,15 @@ pub enum ScriptStep {
         backoff_ms: u64,
         step: Box<ScriptStep>,
     },
+    /// Activates the stored Scene `scene_id` as it is when this step runs (a reference,
+    /// not a copy): one derived Request per entry, sent by the engine's own principal with
+    /// the run's provenance plus the Scene's capture provenance merged in, exactly as
+    /// `scene.activate.request@1` would send them.
+    ActivateScene {
+        scene_id: String,
+        #[serde(default = "default_script_deadline_ms")]
+        deadline_ms: u64,
+    },
 }
 
 impl ScriptStep {
@@ -237,6 +246,7 @@ impl ScriptStep {
             Self::Condition { .. } => "condition",
             Self::Parallel { .. } => "parallel",
             Self::Retry { .. } => "retry",
+            Self::ActivateScene { .. } => "activate_scene",
         }
     }
 
@@ -353,6 +363,22 @@ impl ScriptStep {
                 }
                 Ok(())
             }
+            Self::ActivateScene {
+                scene_id,
+                deadline_ms,
+            } => {
+                crate::scene::SceneSpec::validate_identity(scene_id, "scene")?;
+                if *deadline_ms < crate::spec::MIN_FLOW_REQUEST_DEADLINE_MS
+                    || *deadline_ms > crate::spec::MAX_FLOW_REQUEST_DEADLINE_MS
+                {
+                    return Err(format!(
+                        "script activate_scene deadline_ms ({deadline_ms}) must be within [{}, {}]",
+                        crate::spec::MIN_FLOW_REQUEST_DEADLINE_MS,
+                        crate::spec::MAX_FLOW_REQUEST_DEADLINE_MS
+                    ));
+                }
+                Ok(())
+            }
             Self::Retry {
                 max_attempts,
                 backoff_ms,
@@ -428,6 +454,48 @@ pub fn collect_wait_targets(steps: &[ScriptStep], out: &mut Vec<GrantTarget>) {
                 }
             }
             ScriptStep::Retry { step, .. } => collect_wait_targets(std::slice::from_ref(step), out),
+            _ => {}
+        }
+    }
+}
+
+/// `true` when any step in `steps` (at any depth) sends a request, emits a fact or
+/// activates a scene.
+pub fn steps_act(steps: &[ScriptStep]) -> bool {
+    steps.iter().any(|step| match step {
+        ScriptStep::EmitRequest { .. }
+        | ScriptStep::EmitFact { .. }
+        | ScriptStep::ActivateScene { .. } => true,
+        ScriptStep::Condition {
+            then_steps,
+            else_steps,
+            ..
+        } => steps_act(then_steps) || steps_act(else_steps),
+        ScriptStep::Parallel { branches } => branches.iter().any(|branch| steps_act(branch)),
+        ScriptStep::Retry { step, .. } => steps_act(std::slice::from_ref(step)),
+        ScriptStep::Delay { .. } | ScriptStep::WaitForEvent { .. } => false,
+    })
+}
+
+/// Collects the id of every Scene a step in `steps` activates.
+pub fn collect_scene_ids(steps: &[ScriptStep], out: &mut Vec<String>) {
+    for step in steps {
+        match step {
+            ScriptStep::ActivateScene { scene_id, .. } => out.push(scene_id.clone()),
+            ScriptStep::Condition {
+                then_steps,
+                else_steps,
+                ..
+            } => {
+                collect_scene_ids(then_steps, out);
+                collect_scene_ids(else_steps, out);
+            }
+            ScriptStep::Parallel { branches } => {
+                for branch in branches {
+                    collect_scene_ids(branch, out);
+                }
+            }
+            ScriptStep::Retry { step, .. } => collect_scene_ids(std::slice::from_ref(step), out),
             _ => {}
         }
     }
@@ -622,5 +690,39 @@ mod tests {
         };
         assert!(bomb.max_expanded_steps(0) > MAX_SCRIPT_TOTAL_STEPS);
         assert!(validate_script(&[bomb]).is_err());
+    }
+
+    #[test]
+    fn a_scene_step_is_a_reference_that_validates_and_acts() {
+        let step: ScriptStep = serde_json::from_value(json!({
+            "kind": "activate_scene",
+            "scene_id": "scene-movie"
+        }))
+        .unwrap();
+        assert_eq!(
+            step,
+            ScriptStep::ActivateScene {
+                scene_id: "scene-movie".into(),
+                deadline_ms: 5_000
+            }
+        );
+        assert_eq!(step.label(), "activate_scene");
+        assert!(step.target_path().is_none());
+        assert!(validate_script(std::slice::from_ref(&step)).is_ok());
+        assert!(steps_act(std::slice::from_ref(&step)));
+        assert!(!steps_act(&[ScriptStep::Delay { ms: 10 }]));
+
+        let mut ids = Vec::new();
+        collect_scene_ids(
+            &[ScriptStep::Delay { ms: 10 }, step],
+            &mut ids,
+        );
+        assert_eq!(ids, vec!["scene-movie".to_string()]);
+
+        let bad = ScriptStep::ActivateScene {
+            scene_id: "no spaces".into(),
+            deadline_ms: 5_000,
+        };
+        assert!(validate_script(&[bad]).is_err());
     }
 }

@@ -10,6 +10,7 @@
 //! `flow.remove.request@1`, `flow.list.request@1`).
 
 pub mod clock;
+pub mod conditions;
 pub mod eval;
 pub mod scene;
 pub mod script;
@@ -34,6 +35,10 @@ use totem_core::{
 };
 
 pub use clock::{FlowClock, SystemFlowClock, VirtualFlowClock};
+pub use conditions::{
+    evaluate_condition, first_unmet_condition, ObservedStates, StateCondition, StateLookup,
+    SUN_STATE_SCHEMA,
+};
 pub use eval::{
     apply_transform, apply_transform_at_elapsed, apply_transform_at_instant, build_derived_events,
     evaluate_predicate, evaluate_predicate_on_payload, evaluate_predicates, render_string_template,
@@ -45,10 +50,12 @@ pub use scene::{
     scene_activate_response_schema_name, scene_capture_request_schema_name,
     scene_capture_response_schema_name, scene_list_request_schema_name,
     scene_list_response_schema_name, scene_management_schemas,
-    scene_remove_request_schema_name, scene_remove_response_schema_name, SceneActivateRequest,
+    scene_remove_request_schema_name, scene_remove_response_schema_name,
+    scene_rename_request_schema_name, scene_rename_response_schema_name, SceneActivateRequest,
     SceneActivateResponse, SceneActivationPlan, SceneCaptureRequest, SceneCaptureResponse,
     SceneEntry, SceneListRequest, SceneListResponse, SceneRemoveRequest, SceneRemoveResponse,
-    SceneSpec, SceneStateCache, SceneStore,
+    SceneRenameRequest, SceneRenameResponse, SceneSpec, SceneStateCache, SceneStore,
+    SCENE_RENAME_REQUEST_SCHEMA, SCENE_RENAME_RESPONSE_SCHEMA,
     DEFAULT_SCENE_ACTIVATE_CONCURRENCY, MAX_SCENE_ACTIVATE_CONCURRENCY, MAX_SCENE_ENTRIES,
     MAX_SCENE_ENTRY_PAYLOAD_BYTES, MAX_SCENE_ID_LEN, MAX_SCENE_NAME_LEN, MAX_SCENE_STATE_KEYS,
     MAX_SCENES, SCENE_ACTIVATE_REQUEST_SCHEMA, SCENE_ACTIVATE_RESPONSE_SCHEMA,
@@ -56,7 +63,7 @@ pub use scene::{
     SCENE_LIST_RESPONSE_SCHEMA, SCENE_REMOVE_REQUEST_SCHEMA, SCENE_REMOVE_RESPONSE_SCHEMA,
 };
 pub use script::{
-    collect_target_paths, validate_script, ExecutionMode, ScriptStep, DEFAULT_PARALLEL_CONCURRENT,
+    collect_scene_ids, collect_target_paths, steps_act, validate_script, ExecutionMode, ScriptStep, DEFAULT_PARALLEL_CONCURRENT,
     DEFAULT_QUEUED_DEPTH, MAX_PARALLEL_CONCURRENT, MAX_QUEUED_DEPTH, MAX_SCRIPT_BACKOFF_MS,
     MAX_SCRIPT_BRANCHES, MAX_SCRIPT_DELAY_MS, MAX_SCRIPT_DEPTH, MAX_SCRIPT_RETRY_ATTEMPTS,
     MAX_SCRIPT_RUN_MS, MAX_SCRIPT_STEPS, MAX_SCRIPT_TOTAL_STEPS, MAX_SCRIPT_WAIT_TIMEOUT_MS,
@@ -68,13 +75,16 @@ pub use script_exec::{
 };
 pub use simulate::{
     flow_simulate_request_schema_name, flow_simulate_response_schema_name, simulate,
-    simulate_request, simulation_schemas, ConditionTrace, PredictedAction, SimulationOptions,
+    simulate_in_world, simulate_request, SimulatedState, SimulationWorld, simulation_schemas, ConditionTrace, PredictedAction, SimulationOptions,
     SimulationReport, SimulationRequest, SuppressedTrigger, FLOW_SIMULATE_REQUEST_SCHEMA,
     FLOW_SIMULATE_RESPONSE_SCHEMA, MAX_SIMULATED_ACTIONS, MAX_SIMULATION_EVENTS,
     MAX_SIMULATION_SUPPRESSED, MAX_SIMULATION_TRACES,
 };
 pub use spec::{
-    collect_script_paths, collect_script_wait_targets, flow_has_script, flow_script_run_schema_name, flow_list_request_schema_name,
+    collect_script_paths, collect_script_wait_targets, flow_has_script, flow_run_request_schema_name,
+    flow_run_response_schema_name, flow_script_run_schema_name, flow_script_steps,
+    flow_list_request_schema_name, DayOfWeek, FlowNotRun, FlowRunRequest, FlowRunResponse,
+    FLOW_RUN_REQUEST_SCHEMA, FLOW_RUN_RESPONSE_SCHEMA, MAX_FLOW_CONDITIONS, MAX_TIMESTAMP_AHEAD_MS,
     flow_list_response_schema_name, flow_management_schemas, flow_remove_request_schema_name,
     flow_remove_response_schema_name, flow_upsert_request_schema_name,
     flow_upsert_response_schema_name, validate_predicate_public, DebounceMode, EmitAction,
@@ -99,6 +109,12 @@ pub const MAX_SCENE_CAPTURE_PATTERNS: usize = 8;
 
 /// Overall wall-clock budget for one Scene activation (all entries together).
 pub const MAX_SCENE_ACTIVATE_TOTAL_MS: u64 = 30_000;
+
+/// Runs by hand that may wait for one flow's task at a time.
+pub const MAX_PENDING_MANUAL_RUNS: usize = 4;
+
+/// How long a `flow.run.request@1` waits for the flow's task to start the run.
+pub const MANUAL_RUN_ANSWER_MS: u64 = 10_000;
 
 /// Maximum number of Script runs a single Flow may have in flight or queued.
 pub const MAX_FLOW_SCRIPT_RUNS: usize = MAX_PARALLEL_CONCURRENT + MAX_QUEUED_DEPTH;
@@ -125,6 +141,8 @@ pub struct FlowEngineStats {
     scene_activations: AtomicU64,
     scene_entries_unresolved: AtomicU64,
     simulations_run: AtomicU64,
+    condition_skips: AtomicU64,
+    manual_runs: AtomicU64,
 }
 
 /// Snapshot of [`FlowEngineStats`] values.
@@ -149,6 +167,10 @@ pub struct FlowEngineStatsSnapshot {
     pub scene_activations: u64,
     pub scene_entries_unresolved: u64,
     pub simulations_run: u64,
+    /// Times a flow's trigger fired but one of its conditions did not hold.
+    pub condition_skips: u64,
+    /// Flows run by hand through `flow.run.request@1`.
+    pub manual_runs: u64,
 }
 
 impl FlowEngineStats {
@@ -175,6 +197,8 @@ impl FlowEngineStats {
             scene_activations: self.scene_activations.load(Ordering::Relaxed),
             scene_entries_unresolved: self.scene_entries_unresolved.load(Ordering::Relaxed),
             simulations_run: self.simulations_run.load(Ordering::Relaxed),
+            condition_skips: self.condition_skips.load(Ordering::Relaxed),
+            manual_runs: self.manual_runs.load(Ordering::Relaxed),
         }
     }
 }
@@ -303,7 +327,35 @@ struct RunningFlow {
     installed_by: PrincipalId,
     install_provenance: Provenance,
     cancel_tx: watch::Sender<bool>,
+    run_tx: mpsc::Sender<ManualRun>,
     task: JoinHandle<()>,
+}
+
+/// A `flow.run.request@1` handed to the flow's own task, so a run by hand goes through
+/// the same execution mode, conditions and dispatch as a triggered run.
+struct ManualRun {
+    request: Event,
+    check_conditions: bool,
+    reply: tokio::sync::oneshot::Sender<Result<(), FlowNotRun>>,
+}
+
+/// Shared state every flow task reads: the latest observed states (for conditions) and
+/// the stored Scenes (for `ActivateScene`).
+#[derive(Clone)]
+struct FlowShared {
+    states: Arc<parking_lot::Mutex<SceneStateCache>>,
+    scenes: Arc<parking_lot::Mutex<SceneStore>>,
+}
+
+impl FlowShared {
+    /// The index of the first of `spec`'s conditions that does not hold right now.
+    fn unmet_condition(&self, spec: &FlowSpec, trigger: &Event) -> Option<usize> {
+        if spec.conditions.is_empty() {
+            return None;
+        }
+        let states = self.states.lock();
+        first_unmet_condition(&spec.conditions, trigger, chrono::Utc::now(), &*states)
+    }
 }
 
 struct HoldCompletion {
@@ -727,6 +779,141 @@ impl FlowEngineAdapter {
         Ok((scene, deadline_ms))
     }
 
+    /// Authorizes and routes a `flow.run.request@1` to the flow's task. Running a flow by
+    /// hand needs the same rights as dry-running it: a manager whose policy covers the
+    /// flow's targets, and an untainted request from root.
+    fn prepare_manual_run(
+        &self,
+        req: &Event,
+        active: &BTreeMap<String, RunningFlow>,
+    ) -> Result<(mpsc::Sender<ManualRun>, FlowRunRequest), FlowRunResponse> {
+        let fail = |id: String, message: String| FlowRunResponse {
+            ok: false,
+            id,
+            ran: false,
+            not_run: None,
+            error: Some(message),
+        };
+        let parsed = serde_json::from_value::<FlowRunRequest>(req.payload.clone()).map_err(|err| {
+            fail(
+                String::new(),
+                format!("invalid flow.run.request@1 payload: {err}"),
+            )
+        })?;
+        self.authorize_management(req, "run flows")
+            .map_err(|msg| fail(parsed.id.clone(), msg))?;
+        let Some(running) = active.get(&parsed.id) else {
+            return Err(fail(parsed.id.clone(), format!("unknown flow '{}'", parsed.id)));
+        };
+        self.authorize_spec_targets(req, &running.spec)
+            .map_err(|msg| fail(parsed.id.clone(), msg))?;
+        Ok((running.run_tx.clone(), parsed))
+    }
+
+    /// Handles `scene.rename.request@1`: only the name changes. The same principals that
+    /// may delete a Scene may rename it.
+    fn handle_scene_rename(&self, req: &Event) -> SceneRenameResponse {
+        let parsed = match serde_json::from_value::<SceneRenameRequest>(req.payload.clone()) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return SceneRenameResponse {
+                    ok: false,
+                    error: Some(format!("invalid scene.rename.request@1 payload: {err}")),
+                    ..SceneRenameResponse::default()
+                }
+            }
+        };
+        let fail = |message: String| SceneRenameResponse {
+            ok: false,
+            id: parsed.id.clone(),
+            renamed: false,
+            name: None,
+            error: Some(message),
+        };
+        if let Err(msg) = self.authorize_management(req, "rename scenes") {
+            return fail(msg);
+        }
+        let owner = self
+            .scene_store
+            .lock()
+            .get(&parsed.id)
+            .map(|scene| scene.captured_by.clone());
+        let Some(owner) = owner else {
+            return fail(format!("unknown scene '{}'", parsed.id));
+        };
+        let permitted = match &owner {
+            None => self.is_untainted_root(req),
+            Some(owner) => owner == &req.emitter || self.is_untainted_root(req),
+        };
+        if !permitted {
+            return fail(format!(
+                "unauthorized: principal '{}' cannot rename a scene captured by another principal",
+                req.emitter
+            ));
+        }
+        let renamed = self.scene_store.lock().rename(&parsed.id, &parsed.name);
+        match renamed {
+            Ok(renamed) => SceneRenameResponse {
+                ok: true,
+                id: parsed.id.clone(),
+                renamed,
+                name: Some(parsed.name.trim().to_string()),
+                error: None,
+            },
+            Err(msg) => fail(msg),
+        }
+    }
+
+    /// Fills a dry run's missing home state and Scenes from what the engine knows now:
+    /// the latest states its conditions read, and the stored Scenes it activates.
+    fn fill_simulation_world(&self, mut parsed: SimulationRequest) -> SimulationRequest {
+        if parsed.initial_states.is_empty() && !parsed.spec.conditions.is_empty() {
+            let states = self.scene_cache.lock();
+            for condition in &parsed.spec.conditions {
+                match condition {
+                    StateCondition::State { path, schema, .. } => {
+                        if let Some(payload) = states.latest(path, schema) {
+                            parsed.initial_states.push(SimulatedState {
+                                path: path.clone(),
+                                schema: schema.clone(),
+                                payload: payload.clone(),
+                            });
+                        }
+                    }
+                    StateCondition::Sun { .. } => {
+                        let Ok(schema) = SchemaName::parse(SUN_STATE_SCHEMA) else {
+                            continue;
+                        };
+                        let path = states
+                            .capture(&GrantTarget::PathGlob(PathGlob::any()), &[SchemaPattern::Exact(schema.clone())], 1)
+                            .into_iter()
+                            .next();
+                        if let Some(entry) = path {
+                            parsed.initial_states.push(SimulatedState {
+                                path: entry.target_path,
+                                schema,
+                                payload: entry.payload,
+                            });
+                        }
+                    }
+                    StateCondition::Time { .. } => {}
+                }
+            }
+        }
+        if parsed.scenes.is_empty() {
+            if let Some(steps) = flow_script_steps(&parsed.spec) {
+                let mut ids = Vec::new();
+                collect_scene_ids(steps, &mut ids);
+                let store = self.scene_store.lock();
+                parsed.scenes = ids
+                    .iter()
+                    .filter_map(|id| store.get(id).cloned())
+                    .collect();
+            }
+        }
+        parsed
+    }
+
     fn authorize_upsert(
         &self,
         req: &Event,
@@ -929,11 +1116,13 @@ impl FlowEngineAdapter {
         stats: Arc<FlowEngineStats>,
         request_semaphore: Arc<Semaphore>,
         clock: Arc<dyn FlowClock>,
+        shared: FlowShared,
         spec: FlowSpec,
         installed_by: PrincipalId,
         install_provenance: Provenance,
     ) -> RunningFlow {
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (run_tx, run_rx) = mpsc::channel::<ManualRun>(MAX_PENDING_MANUAL_RUNS);
         // Attach trigger subscription synchronously as a passive Observer (M4) BEFORE spawning
         // so newly upserted flows are immediately live when the upsert response is emitted
         // and never mask NoRoute on other adapters' request paths.
@@ -948,26 +1137,29 @@ impl FlowEngineAdapter {
             None
         };
         let task_spec = spec.clone();
+        // A switched-off flow still has a task, so it can be run by hand; it just has no
+        // trigger subscription.
         let task = tokio::spawn(async move {
-            if let Some(subscription) = sub {
-                run_flow_loop(
-                    ctx,
-                    stats,
-                    request_semaphore,
-                    clock,
-                    task_spec,
-                    install_provenance,
-                    subscription,
-                    cancel_rx,
-                )
-                .await;
-            }
+            run_flow_loop(
+                ctx,
+                stats,
+                request_semaphore,
+                clock,
+                shared,
+                task_spec,
+                install_provenance,
+                sub,
+                run_rx,
+                cancel_rx,
+            )
+            .await;
         });
         RunningFlow {
             spec,
             installed_by,
             install_provenance,
             cancel_tx,
+            run_tx,
             task,
         }
     }
@@ -1002,9 +1194,31 @@ fn policy_covers_flow(policy: &FlowManagerPolicy, spec: &FlowSpec) -> bool {
     // otherwise a scoped manager could observe events it may not subscribe to.
     let mut wait_targets = Vec::new();
     collect_script_wait_targets(spec, &mut wait_targets);
-    wait_targets
+    if !wait_targets
         .iter()
         .all(|target| target_covered_by(target, &policy.allowed_trigger_targets))
+    {
+        return false;
+    }
+    // A Scene is read when the step runs, so its targets cannot be checked here: a
+    // manager whose emit targets are restricted may not install a flow that activates one.
+    if !policy.allowed_emit_targets.is_empty() {
+        if let Some(steps) = flow_script_steps(spec) {
+            let mut scene_ids = Vec::new();
+            collect_scene_ids(steps, &mut scene_ids);
+            if !scene_ids.is_empty() {
+                return false;
+            }
+        }
+    }
+    // A condition reads another thing's state: it must stay inside the trigger policy.
+    spec.conditions.iter().all(|condition| match condition {
+        StateCondition::State { path, .. } => target_covered_by(
+            &GrantTarget::ExactPath(path.clone()),
+            &policy.allowed_trigger_targets,
+        ),
+        StateCondition::Sun { .. } | StateCondition::Time { .. } => true,
+    })
 }
 
 fn target_covered_by(candidate: &GrantTarget, allowed: &[GrantTarget]) -> bool {
@@ -1029,6 +1243,7 @@ struct FlowScriptHost {
     request_semaphore: Arc<Semaphore>,
     session: Option<PrincipalSession>,
     flow_id: String,
+    scenes: Arc<parking_lot::Mutex<SceneStore>>,
 }
 
 impl FlowScriptHost {
@@ -1038,6 +1253,7 @@ impl FlowScriptHost {
         clock: Arc<dyn FlowClock>,
         request_semaphore: Arc<Semaphore>,
         flow_id: String,
+        scenes: Arc<parking_lot::Mutex<SceneStore>>,
     ) -> Self {
         let session = ctx
             .mint_stream_token(
@@ -1054,6 +1270,7 @@ impl FlowScriptHost {
             request_semaphore,
             session,
             flow_id,
+            scenes,
         }
     }
 }
@@ -1066,6 +1283,10 @@ impl ScriptHost for FlowScriptHost {
 
     fn resolve_path(&self, path: &Path) -> Option<ThingId> {
         self.session.as_ref().and_then(|s| s.resolve_path(path))
+    }
+
+    fn scene(&self, id: &str) -> Option<SceneSpec> {
+        self.scenes.lock().get(id).cloned()
     }
 
     fn emit_fact(&self, event: Event) -> Result<(), String> {
@@ -1292,6 +1513,7 @@ fn spawn_script_run(
     stats: Arc<FlowEngineStats>,
     request_semaphore: Arc<Semaphore>,
     clock: Arc<dyn FlowClock>,
+    scenes: Arc<parking_lot::Mutex<SceneStore>>,
     spec: FlowSpec,
     install_provenance: Provenance,
     request: ScriptRunRequest,
@@ -1313,6 +1535,7 @@ fn spawn_script_run(
             Arc::clone(&clock),
             Arc::clone(&request_semaphore),
             spec.id.clone(),
+            scenes,
         );
         let emitter = ctx.principal().clone();
         let outcome = execute_script(
@@ -1397,6 +1620,7 @@ fn admit_or_queue_script_run(
     stats: &Arc<FlowEngineStats>,
     request_semaphore: &Arc<Semaphore>,
     clock: &Arc<dyn FlowClock>,
+    scenes: &Arc<parking_lot::Mutex<SceneStore>>,
     spec: &FlowSpec,
     install_provenance: Provenance,
     mode: ExecutionMode,
@@ -1407,7 +1631,7 @@ fn admit_or_queue_script_run(
     done_tx: &mpsc::UnboundedSender<u64>,
     tasks: &mut JoinSet<()>,
     request: ScriptRunRequest,
-) {
+) -> bool {
     // Hard cap on runs this flow may have spawned and not yet joined, including
     // Restart-superseded runs that are still winding down.
     if *outstanding_runs >= MAX_FLOW_SCRIPT_RUNS {
@@ -1419,7 +1643,7 @@ fn admit_or_queue_script_run(
             reason = "mode_run_cap",
             "dropped script trigger because the flow run cap is reached"
         );
-        return;
+        return false;
     }
     match admit_script_run(mode, active_runs.len(), queued_runs.len()) {
         RunAdmission::Start => {
@@ -1436,6 +1660,7 @@ fn admit_or_queue_script_run(
                 Arc::clone(stats),
                 Arc::clone(request_semaphore),
                 Arc::clone(clock),
+                Arc::clone(scenes),
                 spec.clone(),
                 install_provenance,
                 request,
@@ -1445,10 +1670,12 @@ fn admit_or_queue_script_run(
             );
             active_runs.push((run_id, cancel));
             *outstanding_runs = outstanding_runs.saturating_add(1);
+            true
         }
         RunAdmission::Queue => {
             if queued_runs.len() < MAX_QUEUED_DEPTH {
                 queued_runs.push_back(request);
+                true
             } else {
                 stats
                     .script_runs_suppressed
@@ -1458,6 +1685,7 @@ fn admit_or_queue_script_run(
                     reason = "mode_queue_full",
                     "dropped script trigger because the run queue is full"
                 );
+                false
             }
         }
         RunAdmission::Drop(reason) => {
@@ -1469,7 +1697,30 @@ fn admit_or_queue_script_run(
                 reason = reason,
                 "dropped script trigger because of the flow execution mode"
             );
+            false
         }
+    }
+}
+
+/// Returns `true` (and counts the skip) when one of `spec`'s conditions does not hold, so
+/// the actions this trigger would start are skipped.
+fn skipped_for_conditions(
+    shared: &FlowShared,
+    stats: &FlowEngineStats,
+    spec: &FlowSpec,
+    trigger: &Event,
+) -> bool {
+    match shared.unmet_condition(spec, trigger) {
+        Some(index) => {
+            stats.condition_skips.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(
+                flow_id = %spec.id,
+                condition = index,
+                "skipped flow actions because a condition does not hold"
+            );
+            true
+        }
+        None => false,
     }
 }
 
@@ -1479,9 +1730,11 @@ async fn run_flow_loop(
     stats: Arc<FlowEngineStats>,
     request_semaphore: Arc<Semaphore>,
     clock: Arc<dyn FlowClock>,
+    shared: FlowShared,
     spec: FlowSpec,
     install_provenance: Provenance,
-    sub: Subscription,
+    sub: Option<Subscription>,
+    mut run_rx: mpsc::Receiver<ManualRun>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
     let mut state = FlowRuntimeState::new();
@@ -1543,6 +1796,7 @@ async fn run_flow_loop(
                         Arc::clone(&stats),
                         Arc::clone(&request_semaphore),
                         Arc::clone(&clock),
+                        Arc::clone(&shared.scenes),
                         spec.clone(),
                         install_provenance,
                         next,
@@ -1665,11 +1919,15 @@ async fn run_flow_loop(
                                     provenance,
                                     remaining_steps,
                                 } => {
-                                    admit_or_queue_script_run(
+                                    if skipped_for_conditions(&shared, &stats, &spec, &entry.trigger) {
+                                        continue;
+                                    }
+                                    let _ = admit_or_queue_script_run(
                                         &ctx,
                                         &stats,
                                         &request_semaphore,
                                         &clock,
+                                        &shared.scenes,
                                         &spec,
                                         install_provenance,
                                         mode,
@@ -1692,6 +1950,9 @@ async fn run_flow_loop(
                             }
                         };
                         if let Some((payload, transform_prov)) = resolved {
+                            if skipped_for_conditions(&shared, &stats, &spec, &entry.trigger) {
+                                continue;
+                            }
                             dispatch_outputs(
                                 &ctx,
                                 &stats,
@@ -1706,7 +1967,69 @@ async fn run_flow_loop(
                     }
                 }
             }
-            maybe_delivery = sub.recv() => {
+            Some(run) = run_rx.recv() => {
+                stats.manual_runs.fetch_add(1, Ordering::Relaxed);
+                let unmet = if run.check_conditions {
+                    shared.unmet_condition(&spec, &run.request)
+                } else {
+                    None
+                };
+                let answer = match unmet {
+                    Some(condition) => Err(FlowNotRun::ConditionNotMet { condition }),
+                    None => match flow_script_steps(&spec) {
+                        Some(steps) => {
+                            let started = admit_or_queue_script_run(
+                                &ctx,
+                                &stats,
+                                &request_semaphore,
+                                &clock,
+                                &shared.scenes,
+                                &spec,
+                                install_provenance,
+                                mode,
+                                &mut active_runs,
+                                &mut queued_runs,
+                                &mut next_run_id,
+                                &mut outstanding_runs,
+                                &run_done_tx,
+                                &mut run_tasks,
+                                ScriptRunRequest {
+                                    steps: steps.to_vec(),
+                                    trigger: run.request.clone(),
+                                    payload: Value::Object(serde_json::Map::new()),
+                                    provenance: run.request.provenance,
+                                    remaining_steps: Vec::new(),
+                                },
+                            );
+                            if started {
+                                Ok(())
+                            } else {
+                                Err(FlowNotRun::AlreadyRunning)
+                            }
+                        }
+                        None => {
+                            dispatch_outputs(
+                                &ctx,
+                                &stats,
+                                &request_semaphore,
+                                &spec,
+                                &run.request,
+                                &Value::Object(serde_json::Map::new()),
+                                install_provenance,
+                                run.request.provenance,
+                            );
+                            Ok(())
+                        }
+                    },
+                };
+                let _ = run.reply.send(answer);
+            }
+            maybe_delivery = async {
+                match &sub {
+                    Some(subscription) => subscription.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 let Some(delivery) = maybe_delivery else {
                     break;
                 };
@@ -1735,6 +2058,12 @@ async fn run_flow_loop(
                         payload,
                         provenance: transform_prov,
                     } => {
+                        if skipped_for_conditions(&shared, &stats, &spec, &incoming) {
+                            if let Some(ack) = delivery.ack {
+                                ack.ack();
+                            }
+                            continue;
+                        }
                         dispatch_outputs(
                             &ctx,
                             &stats,
@@ -1825,11 +2154,18 @@ async fn run_flow_loop(
                         provenance,
                         remaining_steps,
                     } => {
-                        admit_or_queue_script_run(
+                        if skipped_for_conditions(&shared, &stats, &spec, &incoming) {
+                            if let Some(ack) = delivery.ack {
+                                ack.ack();
+                            }
+                            continue;
+                        }
+                        let _ = admit_or_queue_script_run(
                             &ctx,
                             &stats,
                             &request_semaphore,
                             &clock,
+                            &shared.scenes,
                             &spec,
                             install_provenance,
                             mode,
@@ -2050,8 +2386,10 @@ impl Adapter for FlowEngineAdapter {
                 scene_activate_response_schema_name(),
                 scene_list_response_schema_name(),
                 scene_remove_response_schema_name(),
+                scene_rename_response_schema_name(),
                 flow_simulate_response_schema_name(),
                 flow_script_run_schema_name(),
+                flow_run_response_schema_name(),
             ],
             vec![
                 flow_upsert_request_schema_name(),
@@ -2061,7 +2399,9 @@ impl Adapter for FlowEngineAdapter {
                 scene_activate_request_schema_name(),
                 scene_list_request_schema_name(),
                 scene_remove_request_schema_name(),
+                scene_rename_request_schema_name(),
                 flow_simulate_request_schema_name(),
+                flow_run_request_schema_name(),
             ],
         )?;
 
@@ -2140,6 +2480,10 @@ impl Adapter for FlowEngineAdapter {
             });
         }
 
+        let shared = FlowShared {
+            states: Arc::clone(&self.scene_cache),
+            scenes: Arc::clone(&self.scene_store),
+        };
         let mut active: BTreeMap<String, RunningFlow> = BTreeMap::new();
         for spec in &self.config.initial_flows {
             let running = Self::spawn_flow_task(
@@ -2147,6 +2491,7 @@ impl Adapter for FlowEngineAdapter {
                 Arc::clone(&self.stats),
                 Arc::clone(&self.request_semaphore),
                 Arc::clone(&self.config.clock),
+                shared.clone(),
                 spec.clone(),
                 PrincipalId::root(),
                 Provenance::from_origin(Origin::Human),
@@ -2164,6 +2509,8 @@ impl Adapter for FlowEngineAdapter {
         let scene_list_schema = scene_list_request_schema_name();
         let scene_remove_schema = scene_remove_request_schema_name();
         let simulate_schema = flow_simulate_request_schema_name();
+        let run_schema = flow_run_request_schema_name();
+        let scene_rename_schema = scene_rename_request_schema_name();
 
         loop {
             if *shutdown.borrow() {
@@ -2200,6 +2547,7 @@ impl Adapter for FlowEngineAdapter {
                                                 Arc::clone(&self.stats),
                                                 Arc::clone(&self.request_semaphore),
                                                 Arc::clone(&self.config.clock),
+                                                shared.clone(),
                                                 parsed.spec,
                                                 req.emitter.clone(),
                                                 req.provenance,
@@ -2536,6 +2884,32 @@ impl Adapter for FlowEngineAdapter {
                             Origin::Adapter,
                         );
                         let _ = ctx.emit(resp_ev);
+                    } else if req.schema == run_schema {
+                        match self.prepare_manual_run(&req, &active) {
+                            Ok((run_tx, parsed)) => {
+                                spawn_manual_run(ctx.clone(), req.clone(), parsed, run_tx);
+                            }
+                            Err(response_payload) => {
+                                let resp_ev = Event::response_to(
+                                    &req,
+                                    flow_run_response_schema_name(),
+                                    serde_json::to_value(&response_payload).unwrap_or_default(),
+                                    ctx.principal().clone(),
+                                    Origin::Adapter,
+                                );
+                                let _ = ctx.emit(resp_ev);
+                            }
+                        }
+                    } else if req.schema == scene_rename_schema {
+                        let response_payload = self.handle_scene_rename(&req);
+                        let resp_ev = Event::response_to(
+                            &req,
+                            scene_rename_response_schema_name(),
+                            serde_json::to_value(&response_payload).unwrap_or_default(),
+                            ctx.principal().clone(),
+                            Origin::Adapter,
+                        );
+                        let _ = ctx.emit(resp_ev);
                     } else if req.schema == simulate_schema {
                         // Dry-run replay is PURE: it never emits, requests or subscribes.
                         // The only event produced is this request's own response, and the
@@ -2578,7 +2952,7 @@ impl Adapter for FlowEngineAdapter {
                                                     spawn_simulation(
                                                         ctx.clone(),
                                                         req.clone(),
-                                                        parsed,
+                                                        self.fill_simulation_world(parsed),
                                                         permit,
                                                     );
                                                     // The response is emitted by the task,
@@ -2745,6 +3119,72 @@ fn spawn_scene_activation(
                 error: None,
             })
             .unwrap_or_default(),
+            ctx.principal().clone(),
+            Origin::Adapter,
+        );
+        let _ = ctx.emit(resp_ev);
+    });
+}
+
+/// Hands a run by hand to the flow's task and emits the response once the task has
+/// started the run (or said why it did not), off the management loop.
+fn spawn_manual_run(
+    ctx: AdapterContext,
+    req: Event,
+    parsed: FlowRunRequest,
+    run_tx: mpsc::Sender<ManualRun>,
+) {
+    tokio::spawn(async move {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let run = ManualRun {
+            request: req.clone(),
+            check_conditions: parsed.check_conditions,
+            reply: reply_tx,
+        };
+        let answer = match run_tx.try_send(run) {
+            Ok(()) => {
+                match tokio::time::timeout(Duration::from_millis(MANUAL_RUN_ANSWER_MS), reply_rx)
+                    .await
+                {
+                    Ok(Ok(answer)) => Ok(answer),
+                    Ok(Err(_)) => Err("the flow stopped before it could run".to_string()),
+                    Err(_) => Err("the flow did not start in time".to_string()),
+                }
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                Ok(Err(FlowNotRun::AlreadyRunning))
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err("the flow stopped before it could run".to_string())
+            }
+        };
+        let response = match answer {
+            Ok(Ok(())) => FlowRunResponse {
+                ok: true,
+                id: parsed.id,
+                ran: true,
+                not_run: None,
+                error: None,
+            },
+            Ok(Err(not_run)) => FlowRunResponse {
+                ok: true,
+                id: parsed.id,
+                ran: false,
+                not_run: Some(not_run),
+                error: None,
+            },
+            Err(message) => FlowRunResponse {
+                ok: false,
+                id: parsed.id,
+                ran: false,
+                not_run: None,
+                error: Some(message),
+            },
+        };
+        let resp_ev = Event::response_to(
+            &req,
+            flow_run_response_schema_name(),
+            serde_json::to_value(&response).unwrap_or_default(),
             ctx.principal().clone(),
             Origin::Adapter,
         );

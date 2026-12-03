@@ -7,12 +7,12 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, FixedOffset, Local, Timelike, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, Local, Timelike, Utc};
 use serde_json::{Map, Value};
 use totem_core::{CorrelationId, Event, EventKind, Origin, Path, PrincipalId, Provenance, ThingId};
 
 use crate::spec::{
-    DebounceMode, EmitAction, EventKindMatch, FilterPredicate, FlowSpec, MapOp, TimeZoneSpec,
+    DayOfWeek, DebounceMode, EmitAction, EventKindMatch, FilterPredicate, FlowSpec, MapOp, TimeZoneSpec,
     TransformSpec,
 };
 use crate::script::ScriptStep;
@@ -195,6 +195,34 @@ pub fn evaluate_predicate_on_payload(
             *timezone,
             timestamp_pointer.as_deref(),
         ),
+        FilterPredicate::DayOfWeek {
+            days,
+            timezone,
+            timestamp_pointer,
+        } => event_time(event, payload, timestamp_pointer.as_deref())
+            .and_then(|utc| local_weekday(utc, *timezone))
+            .is_some_and(|day| days.contains(&day)),
+        FilterPredicate::TimestampAhead {
+            pointer,
+            from_ms,
+            to_ms,
+            timestamp_pointer,
+        } => {
+            let Some(now) = event_time(event, payload, timestamp_pointer.as_deref()) else {
+                return false;
+            };
+            let Some(target) = resolve_field(payload, pointer)
+                .and_then(Value::as_str)
+                .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+            else {
+                return false;
+            };
+            let ahead = target
+                .with_timezone(&Utc)
+                .signed_duration_since(now)
+                .num_milliseconds();
+            ahead >= *from_ms && ahead < *to_ms
+        }
         FilterPredicate::Not { predicate } => {
             !evaluate_predicate_on_payload(predicate, event, payload)
         }
@@ -222,20 +250,8 @@ fn evaluate_time_of_day(
         return false;
     }
 
-    let utc_ts: DateTime<Utc> = if let Some(ptr) = timestamp_pointer {
-        let Some(raw) = resolve_field(payload, ptr).and_then(Value::as_str) else {
-            return false;
-        };
-        let Ok(parsed) = DateTime::parse_from_rfc3339(raw) else {
-            return false;
-        };
-        parsed.with_timezone(&Utc)
-    } else if let Some(raw) = resolve_field(payload, "emitted_at").and_then(Value::as_str) {
-        DateTime::parse_from_rfc3339(raw)
-            .map(|dt| dt.with_timezone(&Utc))
-            .unwrap_or(event.timestamp)
-    } else {
-        event.timestamp
+    let Some(utc_ts) = event_time(event, payload, timestamp_pointer) else {
+        return false;
     };
 
     let (curr_h, curr_m) = match timezone {
@@ -277,6 +293,38 @@ fn evaluate_time_of_day(
         (None, None) => current_mod == start_mod,
         _ => false,
     }
+}
+
+/// The time an event happened, as time predicates read it: the RFC 3339 timestamp at
+/// `timestamp_pointer` when given (missing or invalid means no time), else the payload's
+/// `emitted_at` (used by `clock.tick@1`) when valid, else the event's own timestamp.
+fn event_time(event: &Event, payload: &Value, timestamp_pointer: Option<&str>) -> Option<DateTime<Utc>> {
+    if let Some(ptr) = timestamp_pointer {
+        let raw = resolve_field(payload, ptr).and_then(Value::as_str)?;
+        return DateTime::parse_from_rfc3339(raw)
+            .ok()
+            .map(|parsed| parsed.with_timezone(&Utc));
+    }
+    Some(
+        resolve_field(payload, "emitted_at")
+            .and_then(Value::as_str)
+            .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or(event.timestamp),
+    )
+}
+
+/// The day of the week `utc` falls on in `timezone`.
+fn local_weekday(utc: DateTime<Utc>, timezone: TimeZoneSpec) -> Option<DayOfWeek> {
+    let day = match timezone {
+        TimeZoneSpec::Utc => utc.weekday(),
+        TimeZoneSpec::Local => utc.with_timezone(&Local).weekday(),
+        TimeZoneSpec::FixedOffset { offset_minutes } => {
+            let offset = offset_minutes.checked_mul(60).and_then(FixedOffset::east_opt)?;
+            utc.with_timezone(&offset).weekday()
+        }
+    };
+    Some(DayOfWeek::from_chrono(day))
 }
 
 /// Coalesce state bucket maintaining both merged fields and accumulated monotonic taint.

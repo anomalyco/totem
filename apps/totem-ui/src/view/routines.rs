@@ -367,14 +367,30 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
             .truncate()
             .shrink(),
         );
-    let run_button = Button::new("Run now")
-        .variant(ButtonVariant::GhostMuted)
-        .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut State, tx| {
-            dispatch(s, Msg::Routine(RoutineMsg::RunNow(run_id.clone())), tx);
-        })
-        .build(k)
-        .key(format!("routine-run-{}", flow.id));
+    let has_conditions = flow.spec.as_ref().is_some_and(|spec| !spec.conditions.is_empty());
+    let checked_id = flow.id.clone();
+    let mut run_button = row().key(format!("routine-run-wrap-{}", flow.id)).center_y().gap(2.0).child(
+        Button::new("Run now")
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut State, tx| {
+                dispatch(s, Msg::Routine(RoutineMsg::RunNow(run_id.clone())), tx);
+            })
+            .build(k)
+            .key(format!("routine-run-{}", flow.id)),
+    );
+    if has_conditions {
+        run_button = run_button.child(
+            Button::new("Run if conditions met")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut State, tx| {
+                    dispatch(s, Msg::Routine(RoutineMsg::RunNowIfConditions(checked_id.clone())), tx);
+                })
+                .build(k)
+                .key(format!("routine-run-checked-{}", flow.id)),
+        );
+    }
     // A phone-width row keeps its summary readable: Run now sits under it instead of beside it.
     let narrow = super::is_narrow();
     let (inline_run, stacked_run) = if narrow {
@@ -841,6 +857,7 @@ fn trigger_controls(s: &State, k: &Kit, dark: bool, spec: &RoutineSpec) -> El {
             };
             let label = match spec.sunset_offset_min {
                 0 => format!("At {event}"),
+                minutes if minutes < 0 => format!("{} min before", -minutes),
                 minutes => format!("{minutes} min after"),
             };
             col()
@@ -856,10 +873,14 @@ fn trigger_controls(s: &State, k: &Kit, dark: bool, spec: &RoutineSpec) -> El {
                     "15 minutes earlier",
                     "15 minutes later",
                 ))
+                .child(days_controls(k, dark, spec.days))
                 .child(faint_note(
                     k,
                     "routine-sun-note",
-                    &format!("Runs at {event} or up to an hour after it, every day."),
+                    &format!(
+                        "Runs up to two hours before {event} or an hour after it, {}.",
+                        crate::routine_model::days_phrase(spec.days)
+                    ),
                 ))
         }
         TriggerKind::TimeOfDay => col()
@@ -875,10 +896,11 @@ fn trigger_controls(s: &State, k: &Kit, dark: bool, spec: &RoutineSpec) -> El {
                     delta_minutes: delta,
                 },
             ))
+            .child(days_controls(k, dark, spec.days))
             .child(faint_note(
                 k,
                 "routine-time-note",
-                "Runs every day. Totem can't pick days of the week yet.",
+                &format!("Runs {}.", crate::routine_model::days_phrase(spec.days)),
             )),
         TriggerKind::Device | TriggerKind::Presence => {
             subject_controls(s, k, dark, spec, spec.trigger_kind == TriggerKind::Presence)
@@ -899,6 +921,50 @@ fn trigger_controls(s: &State, k: &Kit, dark: bool, spec: &RoutineSpec) -> El {
                 "5 minutes longer",
             )),
     }
+}
+
+/// Which days a time or sun trigger runs: every day, weekdays, weekends, or chosen days.
+fn days_controls(k: &Kit, dark: bool, days: u8) -> El {
+    use crate::routine_model::{DAY_SHORT, EVERY_DAY, WEEKDAYS, WEEKENDS};
+    let set = match days & EVERY_DAY {
+        0 => EVERY_DAY,
+        set => set,
+    };
+    let mut presets = row()
+        .key("routine-days-presets")
+        .role("radiogroup")
+        .label("Days")
+        .w_full()
+        .gap(4.0)
+        .flex_wrap();
+    for (label, preset) in [("Every day", EVERY_DAY), ("Weekdays", WEEKDAYS), ("Weekends", WEEKENDS)] {
+        presets = presets.child(choice_chip(
+            k,
+            dark,
+            format!("routine-days-{}", label.to_lowercase().replace(' ', "-")),
+            label,
+            set == preset,
+            Msg::Routine(RoutineMsg::SetDays(preset)),
+        ));
+    }
+    let mut each = row()
+        .key("routine-days-each")
+        .role("group")
+        .label("Days of the week")
+        .w_full()
+        .gap(4.0)
+        .flex_wrap();
+    for (day, label) in DAY_SHORT.iter().enumerate() {
+        each = each.child(choice_chip(
+            k,
+            dark,
+            format!("routine-day-{}", label.to_lowercase()),
+            label,
+            set & (1 << day) != 0,
+            Msg::Routine(RoutineMsg::ToggleDay(day as u8)),
+        ));
+    }
+    col().key("routine-days").w_full().gap(4.0).child(presets).child(each)
 }
 
 /// An hour stepper and a five-minute stepper side by side.
@@ -1072,7 +1138,7 @@ fn only_if_card(s: &State, k: &Kit, spec: &RoutineSpec, dark: bool) -> El {
     }
 
     for (index, condition) in spec.conditions.iter().enumerate() {
-        card = card.child(condition_row(k, index, condition));
+        card = card.child(condition_row(s, k, dark, index, condition));
     }
 
     card.child(add_condition_row(
@@ -1083,8 +1149,9 @@ fn only_if_card(s: &State, k: &Kit, spec: &RoutineSpec, dark: bool) -> El {
     ))
 }
 
-/// One condition: its plain-English label, a quiet remove, and steppers for a time window.
-fn condition_row(k: &Kit, index: usize, condition: &RoutineCondition) -> El {
+/// One condition: its plain-English label, a quiet remove, steppers for a time window, and the
+/// device and state for a device condition.
+fn condition_row(s: &State, k: &Kit, dark: bool, index: usize, condition: &RoutineCondition) -> El {
     let mut body = col()
         .key(format!("routine-condition-{index}"))
         .w_full()
@@ -1120,6 +1187,10 @@ fn condition_row(k: &Kit, index: usize, condition: &RoutineCondition) -> El {
                         .key(format!("routine-condition-remove-{index}")),
                 ),
         );
+
+    if let RoutineCondition::DeviceState { target, .. } = condition {
+        body = body.child(device_condition_controls(s, k, dark, index, condition, target));
+    }
 
     if let Some(reason) = condition.unsupported_reason() {
         body = body.child(
@@ -1192,19 +1263,131 @@ fn labelled_row(k: &Kit, key: &str, label: &str, control: El) -> El {
         .child(control)
 }
 
-/// What can be added: a time window, the one condition the hub can check.
-fn add_condition_row(_s: &State, k: &Kit, dark: bool, full: bool) -> El {
-    col()
-        .key("routine-condition-add-wrap")
+/// The device a condition checks, then the state it checks for.
+fn device_condition_controls(
+    s: &State,
+    k: &Kit,
+    dark: bool,
+    index: usize,
+    condition: &RoutineCondition,
+    target: &str,
+) -> El {
+    let sources = crate::routine_choices::condition_sources(s);
+    let key = format!("routine-condition-{index}-devices");
+    if sources.is_empty() {
+        return empty_list_note(k, &key, "No devices that report a state yet");
+    }
+    let total = sources.len();
+    let options: Vec<ListOption> = sources
+        .iter()
+        .map(|source| ListOption {
+            key: format!("routine-condition-{index}-device-{}", source.path),
+            label: source.label.clone(),
+            meta: Some(
+                source
+                    .states
+                    .iter()
+                    .map(|state| crate::routine_choices::state_chip_label(state).to_lowercase())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+            selected: source.path == target,
+            msg: Msg::SetRoutineCondition {
+                index,
+                condition: source.states[0].clone(),
+            },
+        })
+        .collect();
+    let mut controls = col()
+        .key(format!("routine-condition-{index}-device"))
         .w_full()
+        .gap(8.0)
+        .child(option_list(s, k, &key, "DEVICE", options, total));
+    if let Some(source) = sources.iter().find(|source| source.path == target) {
+        let mut chips = row()
+            .key(format!("routine-condition-{index}-states"))
+            .role("radiogroup")
+            .label("State")
+            .w_full()
+            .gap(4.0)
+            .flex_wrap();
+        let current_label = crate::routine_choices::state_chip_label(condition);
+        for (state_index, state) in source.states.iter().enumerate() {
+            let label = crate::routine_choices::state_chip_label(state);
+            chips = chips.child(choice_chip(
+                k,
+                dark,
+                format!("routine-condition-{index}-state-{state_index}"),
+                label,
+                label == current_label,
+                Msg::SetRoutineCondition {
+                    index,
+                    condition: state.clone(),
+                },
+            ));
+        }
+        controls = controls.child(chips);
+        if let RoutineCondition::DeviceState {
+            target,
+            schema,
+            field,
+            value,
+        } = condition
+            && field == "celsius"
+        {
+            let threshold = value.get("threshold").and_then(serde_json::Value::as_f64).unwrap_or(20.0);
+            let op = value.get("op").cloned().unwrap_or(serde_json::json!("gt"));
+            let with = |delta: f64| Msg::SetRoutineCondition {
+                index,
+                condition: RoutineCondition::DeviceState {
+                    target: target.clone(),
+                    schema: schema.clone(),
+                    field: field.clone(),
+                    value: serde_json::json!({ "op": op, "threshold": (threshold + delta).clamp(-30.0, 60.0) }),
+                },
+            };
+            controls = controls.child(stepper(
+                k,
+                &format!("routine-condition-{index}-threshold"),
+                &crate::devices::format::temp(threshold, s.devices.unit),
+                with(-1.0),
+                with(1.0),
+                "1 degree lower",
+                "1 degree higher",
+            ));
+        }
+    }
+    controls
+}
+
+/// What can be added: a time window, daylight or dark, or another device's state.
+fn add_condition_row(s: &State, k: &Kit, dark: bool, full: bool) -> El {
+    let first_device = crate::routine_choices::condition_sources(s)
+        .into_iter()
+        .next()
+        .map(|source| source.states[0].clone());
+    let sun = |label: &'static str, key: &'static str, condition: RoutineCondition| {
+        pill_action_button_compact(
+            k,
+            dark,
+            key.to_owned(),
+            label,
+            Some(&icons::PLUS),
+            false,
+            full,
+            move |s: &mut State, tx| {
+                dispatch(s, Msg::AddRoutineCondition(condition.clone()), tx);
+            },
+        )
+    };
+    let mut buttons = row()
+        .key("routine-condition-add")
+        .w_full()
+        .center_y()
         .gap(6.0)
-        .child(
-            row()
-                .key("routine-condition-add")
-                .w_full()
-                .center_y()
-                .gap(6.0)
-                .child(pill_action_button_compact(
+        .flex_wrap();
+    buttons = buttons
+        .child(pill_action_button_compact(
                     k,
                     dark,
                     "routine-condition-add-window".to_owned(),
@@ -1224,12 +1407,21 @@ fn add_condition_row(_s: &State, k: &Kit, dark: bool, full: bool) -> El {
                             tx,
                         );
                     },
-                )),
-        )
+                ))
+        .child(sun("Daytime", "routine-condition-add-daytime", RoutineCondition::Daytime))
+        .child(sun("Dark", "routine-condition-add-dark", RoutineCondition::AfterSunset));
+    if let Some(condition) = first_device {
+        buttons = buttons.child(sun("A device", "routine-condition-add-device", condition));
+    }
+    col()
+        .key("routine-condition-add-wrap")
+        .w_full()
+        .gap(6.0)
+        .child(buttons)
         .child(faint_note(
             k,
             "routine-condition-add-note",
-            "Totem checks the time when the routine starts. It can't check other devices or daylight yet.",
+            "Totem checks these just before the routine acts: the time, whether the sun is up, and other devices.",
         ))
 }
 
@@ -1330,17 +1522,19 @@ fn action_head(s: &State, k: &Kit, index: usize, action: &RoutineAction, removab
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RowKind {
     Device,
+    Scene,
     Wait,
     Notify,
 }
 
 impl RowKind {
-    const ALL: [RowKind; 3] = [Self::Device, Self::Wait, Self::Notify];
+    const ALL: [RowKind; 4] = [Self::Device, Self::Scene, Self::Wait, Self::Notify];
 
     fn of(action: &RoutineAction) -> Self {
         match action.kind {
             ActionKind::Wait => Self::Wait,
             ActionKind::Notify => Self::Notify,
+            ActionKind::Scene => Self::Scene,
             _ => Self::Device,
         }
     }
@@ -1348,6 +1542,7 @@ impl RowKind {
     fn label(self) -> &'static str {
         match self {
             Self::Device => "Device",
+            Self::Scene => "Scene",
             Self::Wait => "Wait",
             Self::Notify => "Notify",
         }
@@ -1379,6 +1574,10 @@ fn action_kind_segments(
         if kind == RowKind::Notify && !can_notify && current != RowKind::Notify {
             continue;
         }
+        // A scene needs a saved scene; without one it isn't offered.
+        if kind == RowKind::Scene && s.scenes.is_empty() && current != RowKind::Scene {
+            continue;
+        }
         let next = if kind == current {
             action.clone()
         } else {
@@ -1389,6 +1588,11 @@ fn action_kind_segments(
                     .unwrap_or_else(|| RoutineAction::new(ActionKind::Device, "")),
                 RowKind::Wait => RoutineAction::wait(300),
                 RowKind::Notify => RoutineAction::new(ActionKind::Notify, "Household"),
+                RowKind::Scene => s
+                    .scenes
+                    .first()
+                    .map(|scene| RoutineAction::scene(scene.id.clone(), scene.name.clone()))
+                    .unwrap_or_else(|| RoutineAction::new(ActionKind::Scene, "")),
             }
         };
         segments = segments.child(choice_chip(
@@ -1425,7 +1629,45 @@ fn action_controls(s: &State, k: &Kit, dark: bool, index: usize, action: &Routin
             )),
         RowKind::Notify => notify_control(s, k, index),
         RowKind::Device => device_controls(s, k, dark, index, action),
+        RowKind::Scene => scene_controls(s, k, index, action),
     }
+}
+
+/// The saved scene a scene action sets. It is set as it is when the routine runs.
+fn scene_controls(s: &State, k: &Kit, index: usize, action: &RoutineAction) -> El {
+    let key = format!("routine-action-{index}-scenes");
+    if s.scenes.is_empty() {
+        return empty_list_note(k, &key, "No scenes saved yet. Save one under Scenes.");
+    }
+    let total = s.scenes.len();
+    let options: Vec<ListOption> = s
+        .scenes
+        .iter()
+        .map(|scene| ListOption {
+            key: format!("routine-action-{index}-scene-{}", scene.id),
+            label: scene.name.clone(),
+            meta: Some(if scene.entries == 1 {
+                "1 device".to_owned()
+            } else {
+                format!("{} devices", scene.entries)
+            }),
+            selected: action.target_path.as_deref() == Some(scene.id.as_str()),
+            msg: Msg::Routine(RoutineMsg::SetScene {
+                index,
+                id: scene.id.clone(),
+            }),
+        })
+        .collect();
+    col()
+        .key(format!("routine-action-{index}-scene"))
+        .w_full()
+        .gap(6.0)
+        .child(option_list(s, k, &key, "SCENE", options, total))
+        .child(faint_note(
+            k,
+            &format!("routine-action-{index}-scene-note"),
+            "Sets the scene as it is when the routine runs, so changes to the scene carry over.",
+        ))
 }
 
 /// A device picker, then the controls Home offers for the chosen device.
@@ -1592,7 +1834,7 @@ fn add_action_row(s: &State, k: &Kit, dark: bool, full: bool) -> El {
             k,
             dark,
             format!("routine-action-add-scene-{}", scene.id),
-            &format!("Set {}", scene.name),
+            &format!("Set scene {}", scene.name),
             Some(&icons::PLUS),
             false,
             full,
@@ -1606,7 +1848,7 @@ fn add_action_row(s: &State, k: &Kit, dark: bool, full: bool) -> El {
         wrap = wrap.child(faint_note(
             k,
             "routine-action-scene-note",
-            "A scene is added as its devices and their saved settings.",
+            "A routine sets a scene as it is when it runs. Change the scene and the routine follows.",
         ));
     }
     wrap

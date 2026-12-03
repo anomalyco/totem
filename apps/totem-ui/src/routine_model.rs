@@ -1,13 +1,15 @@
 //! What a routine can listen for and do, in the exact shapes the hub's routine engine runs.
 //!
-//! The hub decides whether to run a routine by looking at the one event that triggered it. It
-//! cannot read another device's state, the sun's position or the day of the week while it
-//! decides. So every trigger, condition and action here is one it can run as written:
+//! Every trigger, condition and action here is one the hub runs as written:
 //!
 //! - a device change is a hold on the device's own report, so it fires once per change instead
 //!   of on every repeat of the same state;
-//! - a time window is checked against the trigger's own time;
-//! - a wait, or starting some minutes after sunset, is a script delay before the actions.
+//! - days of the week are checked against the trigger's own time;
+//! - starting some minutes after sunrise or sunset is a script delay before the actions, and
+//!   starting before it reads the sun's own forecast of its next crossing;
+//! - conditions (a time window, daylight or dark, another device's state) are checked by the
+//!   hub when the routine is about to act;
+//! - a scene is activated by reference, so changing the scene later changes the routine too.
 //!
 //! Everything here is pure: no state, no clock, no network.
 
@@ -17,6 +19,132 @@ use crate::devices::format::{TempUnit, temp};
 
 /// Longest offset after sunrise or sunset, in minutes. The engine waits at most one hour.
 pub const MAX_SUN_OFFSET_MIN: i16 = 60;
+/// Longest offset before sunrise or sunset, in minutes (as a negative offset).
+pub const MIN_SUN_OFFSET_MIN: i16 = -120;
+/// Schema of the sun's own report, which carries its next sunrise and sunset.
+pub const SUN_STATE_SCHEMA: &str = "sun@1";
+/// A sun report repeats about once a minute: a routine starting before the sun crosses the
+/// horizon is matched in a two-minute window and kept from running twice by this guard.
+pub const SUN_BEFORE_GUARD_MS: u64 = 600_000;
+
+/// Days of the week as a bit set, Monday first (bit 0) to Sunday (bit 6).
+pub const EVERY_DAY: u8 = 0x7F;
+/// Monday to Friday.
+pub const WEEKDAYS: u8 = 0x1F;
+/// Saturday and Sunday.
+pub const WEEKENDS: u8 = 0x60;
+/// Day names as the hub spells them, Monday first.
+pub const DAY_KEYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+/// Short day labels for chips, Monday first.
+pub const DAY_SHORT: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+/// The days in plain words: `every day`, `on weekdays`, `on weekends`, `on Mon, Wed and Fri`.
+pub fn days_phrase(days: u8) -> String {
+    match days & EVERY_DAY {
+        EVERY_DAY | 0 => "every day".to_owned(),
+        WEEKDAYS => "on weekdays".to_owned(),
+        WEEKENDS => "on weekends".to_owned(),
+        set => {
+            let names: Vec<&str> = (0..7)
+                .filter(|day| set & (1 << day) != 0)
+                .map(|day| DAY_SHORT[day])
+                .collect();
+            match names.as_slice() {
+                [one] => format!("on {one}"),
+                [rest @ .., last] => format!("on {} and {last}", rest.join(", ")),
+                [] => "every day".to_owned(),
+            }
+        }
+    }
+}
+
+/// The hub's day-of-week check for `days`, or `None` when it runs every day.
+pub fn days_predicate(days: u8) -> Option<Value> {
+    let set = days & EVERY_DAY;
+    if set == EVERY_DAY || set == 0 {
+        return None;
+    }
+    let names: Vec<&str> = (0..7).filter(|day| set & (1 << day) != 0).map(|day| DAY_KEYS[day]).collect();
+    Some(json!({ "op": "day_of_week", "days": names, "timezone": { "kind": "local" } }))
+}
+
+/// Reads a day-of-week check back into a bit set; `None` for anything else.
+pub fn days_from_predicate(predicate: &Value) -> Option<u8> {
+    if predicate.get("op").and_then(Value::as_str) != Some("day_of_week")
+        || predicate.get("timestamp_pointer").is_some()
+        || predicate.get("timezone") != Some(&json!({ "kind": "local" }))
+    {
+        return None;
+    }
+    let mut set = 0_u8;
+    for name in predicate.get("days")?.as_array()? {
+        let day = DAY_KEYS.iter().position(|key| Some(*key) == name.as_str())?;
+        set |= 1 << day;
+    }
+    (set != 0).then_some(set)
+}
+
+/// The check that starts a routine `minutes` before the sun's next sunrise or sunset, read
+/// from the sun's own report (`next_rising` / `next_setting`).
+pub fn sun_before_predicate(sunrise: bool, minutes: u16) -> Value {
+    let ahead = i64::from(minutes) * 60_000;
+    json!({
+        "op": "timestamp_ahead",
+        "pointer": if sunrise { "next_rising" } else { "next_setting" },
+        "from_ms": ahead - 120_000 + 1,
+        "to_ms": ahead + 1
+    })
+}
+
+/// Reads a before-the-sun check back: `(sunrise, minutes)`.
+pub fn sun_before_from_predicate(predicate: &Value) -> Option<(bool, u16)> {
+    if predicate.get("op").and_then(Value::as_str) != Some("timestamp_ahead") {
+        return None;
+    }
+    let sunrise = match predicate.get("pointer").and_then(Value::as_str)? {
+        "next_rising" => true,
+        "next_setting" => false,
+        _ => return None,
+    };
+    let to = predicate.get("to_ms")?.as_i64()?;
+    let minutes = u16::try_from((to - 1) / 60_000).ok()?;
+    (sun_before_predicate(sunrise, minutes) == *predicate).then_some((sunrise, minutes))
+}
+
+/// The guard that keeps a before-the-sun routine from running twice in its window.
+pub fn sun_before_guard() -> Value {
+    json!({ "kind": "debounce", "window_ms": SUN_BEFORE_GUARD_MS, "mode": "leading" })
+}
+
+/// A named colour a light can be set to: hue in degrees.
+pub const NAMED_COLOURS: [(&str, u16); 8] = [
+    ("red", 0),
+    ("orange", 30),
+    ("yellow", 55),
+    ("green", 120),
+    ("cyan", 180),
+    ("blue", 230),
+    ("purple", 280),
+    ("pink", 330),
+];
+
+/// Named whites a light can be set to: colour temperature in kelvin.
+pub const NAMED_WHITES: [(&str, u32); 3] = [("warm white", 2_700), ("neutral white", 4_000), ("cool white", 6_500)];
+
+/// The closest named colour to `hue` degrees.
+pub fn colour_name(hue: f64) -> &'static str {
+    let hue = hue.rem_euclid(360.0);
+    NAMED_COLOURS
+        .iter()
+        .min_by(|a, b| {
+            let d = |h: u16| {
+                let diff = (f64::from(h) - hue).abs();
+                diff.min(360.0 - diff)
+            };
+            d(a.1).total_cmp(&d(b.1))
+        })
+        .map_or("red", |(name, _)| *name)
+}
 /// Longest single wait between actions, in seconds. The engine waits at most one hour.
 pub const MAX_WAIT_SECONDS: u32 = 3_600;
 /// The hold that turns a repeated state report into one change, in milliseconds.
@@ -328,6 +456,16 @@ pub fn request_summary(target: &str, request: &ActionRequest, unit: TempUnit) ->
                 _ => format!("Turn on {target}"),
             }
         }
+        "color@1" | "color.request@1" => {
+            let hue = payload
+                .get("hue")
+                .or_else(|| payload.get("h"))
+                .and_then(Value::as_f64);
+            match hue {
+                Some(hue) => format!("Set {target} to {}", colour_name(hue)),
+                None => format!("Change the colour of {target}"),
+            }
+        }
         "color_temp@1" | "color_temp.request@1" => match payload.get("kelvin").and_then(Value::as_u64) {
             Some(k) if k <= 3_000 => format!("Set {target} to warm white"),
             Some(k) if k >= 5_000 => format!("Set {target} to cool white"),
@@ -454,8 +592,8 @@ pub fn script_delay(ms: u64) -> Value {
     json!({ "kind": "delay", "ms": ms })
 }
 
-/// The transform for a trigger hold and/or a script, in the order the engine requires (a script
-/// always last).
+/// The transform for a trigger hold (or before-the-sun guard) and/or a script, in the order the
+/// engine requires (a script always last).
 pub fn compose_transform(hold: Option<Value>, script_steps: Vec<Value>) -> Value {
     let script = (!script_steps.is_empty()).then(|| json!({ "kind": "script", "steps": script_steps }));
     match (hold, script) {
@@ -478,14 +616,14 @@ pub fn decompose_transform(transform: Option<&Value>) -> Option<(Option<Value>, 
     };
     match kind {
         "identity" => Some((None, Vec::new())),
-        "hold" => Some((Some(transform.clone()), Vec::new())),
+        "hold" | "debounce" => Some((Some(transform.clone()), Vec::new())),
         "script" => Some((None, steps_of(transform)?)),
         "pipeline" => {
             let steps = transform.get("steps").and_then(Value::as_array)?;
             match steps.as_slice() {
                 [only] => decompose_transform(Some(only)),
                 [hold, script]
-                    if hold.get("kind").and_then(Value::as_str) == Some("hold")
+                    if matches!(hold.get("kind").and_then(Value::as_str), Some("hold" | "debounce"))
                         && script.get("kind").and_then(Value::as_str) == Some("script") =>
                 {
                     Some((Some(hold.clone()), steps_of(script)?))
@@ -504,6 +642,12 @@ pub fn decompose_transform(transform: Option<&Value>) -> Option<(Option<Value>, 
 pub fn plain_check(stage: &str, detail: &str) -> Option<String> {
     match stage {
         "filter" | "script:condition" => plain_predicate(detail.trim()),
+        "condition" => plain_condition(detail.trim()),
+        "script:activate_scene" => Some(if detail.starts_with("unknown scene") {
+            "The scene wasn't found".to_owned()
+        } else {
+            "Set the scene".to_owned()
+        }),
         "script:delay" => {
             let ms: u64 = detail
                 .strip_prefix("advanced virtual clock by ")?
@@ -514,6 +658,21 @@ pub fn plain_check(stage: &str, detail: &str) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// A condition the hub checked, from its dry-run description.
+fn plain_condition(detail: &str) -> Option<String> {
+    match detail {
+        "sun is up" => return Some("It was daytime".to_owned()),
+        "sun is down" => return Some("It was dark".to_owned()),
+        _ => {}
+    }
+    if let Some(time) = detail.strip_prefix("time ") {
+        return plain_predicate(time);
+    }
+    detail
+        .starts_with("state of ")
+        .then(|| "Another device was in the chosen state".to_owned())
 }
 
 fn split_top_level(inner: &str) -> Vec<&str> {
@@ -555,6 +714,15 @@ fn plain_predicate(detail: &str) -> Option<String> {
     }
     if let Some(inner) = detail.strip_prefix("not(").and_then(|d| d.strip_suffix(')')) {
         return (inner == "field_equals state == \"home\"").then(|| "They had left home".to_owned());
+    }
+    if detail.starts_with("day_of_week ") {
+        return Some("It was one of the chosen days".to_owned());
+    }
+    if detail.starts_with("timestamp_ahead next_setting") {
+        return Some("Sunset was coming up".to_owned());
+    }
+    if detail.starts_with("timestamp_ahead next_rising") {
+        return Some("Sunrise was coming up".to_owned());
     }
     if let Some(rest) = detail.strip_prefix("time_of_day ") {
         let (start, end) = rest.split_once(" until ")?;
@@ -706,7 +874,7 @@ mod tests {
             let composed = compose_transform(h.clone(), s.clone());
             assert_eq!(decompose_transform(Some(&composed)), Some((h, s)));
         }
-        assert_eq!(decompose_transform(Some(&json!({ "kind": "debounce" }))), None);
+        assert_eq!(decompose_transform(Some(&json!({ "kind": "coalesce" }))), None);
     }
 
     #[test]
@@ -741,5 +909,59 @@ mod tests {
         let b = json!({ "op": "time_of_day", "hour": 22, "minute": 0 });
         assert_eq!(all_of(vec![a.clone()]), a);
         assert_eq!(split_all(&all_of(vec![a.clone(), b.clone()])), vec![a, b]);
+    }
+
+    #[test]
+    fn days_read_as_words_and_round_trip_through_the_hubs_check() {
+        assert_eq!(days_phrase(EVERY_DAY), "every day");
+        assert_eq!(days_phrase(WEEKDAYS), "on weekdays");
+        assert_eq!(days_phrase(WEEKENDS), "on weekends");
+        assert_eq!(days_phrase(0b0010101), "on Mon, Wed and Fri");
+        assert_eq!(days_phrase(0b1000000), "on Sun");
+        assert_eq!(days_predicate(EVERY_DAY), None);
+        let weekdays = days_predicate(WEEKDAYS).expect("a check");
+        assert_eq!(weekdays["days"], json!(["mon", "tue", "wed", "thu", "fri"]));
+        assert_eq!(days_from_predicate(&weekdays), Some(WEEKDAYS));
+        assert_eq!(days_from_predicate(&json!({ "op": "time_of_day" })), None);
+    }
+
+    #[test]
+    fn starting_before_the_sun_reads_its_forecast_and_round_trips() {
+        let check = sun_before_predicate(false, 30);
+        assert_eq!(check["pointer"], "next_setting");
+        assert_eq!(check["to_ms"], json!(1_800_001));
+        assert_eq!(check["from_ms"], json!(1_680_001));
+        assert_eq!(sun_before_from_predicate(&check), Some((false, 30)));
+        assert_eq!(sun_before_from_predicate(&sun_before_predicate(true, 45)), Some((true, 45)));
+        let guarded = compose_transform(Some(sun_before_guard()), vec![script_delay(1_000)]);
+        assert_eq!(
+            decompose_transform(Some(&guarded)),
+            Some((Some(sun_before_guard()), vec![script_delay(1_000)]))
+        );
+    }
+
+    #[test]
+    fn colours_read_by_name() {
+        assert_eq!(colour_name(228.0), "blue");
+        assert_eq!(colour_name(355.0), "red");
+        let unit = TempUnit::Celsius;
+        let blue = ActionRequest { schema: "color@1".into(), payload: json!({ "hue": 230.0, "saturation": 1.0 }) };
+        assert_eq!(request_summary("Lamp", &blue, unit), "Set Lamp to blue");
+        let warm = ActionRequest { schema: "color_temp@1".into(), payload: json!({ "kelvin": 2700 }) };
+        assert_eq!(request_summary("Lamp", &warm, unit), "Set Lamp to warm white");
+    }
+
+    #[test]
+    fn condition_checks_read_in_plain_words() {
+        assert_eq!(plain_check("condition", "sun is down").as_deref(), Some("It was dark"));
+        assert_eq!(plain_check("condition", "sun is up").as_deref(), Some("It was daytime"));
+        assert_eq!(
+            plain_check("filter", "day_of_week mon,tue").as_deref(),
+            Some("It was one of the chosen days")
+        );
+        assert_eq!(
+            plain_check("filter", "timestamp_ahead next_setting in 1680001..1800001ms").as_deref(),
+            Some("Sunset was coming up")
+        );
     }
 }

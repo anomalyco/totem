@@ -37,6 +37,8 @@ pub const SCENE_LIST_REQUEST_SCHEMA: &str = "scene.list.request@1";
 pub const SCENE_LIST_RESPONSE_SCHEMA: &str = "scene.list.response@1";
 pub const SCENE_REMOVE_REQUEST_SCHEMA: &str = "scene.remove.request@1";
 pub const SCENE_REMOVE_RESPONSE_SCHEMA: &str = "scene.remove.response@1";
+pub const SCENE_RENAME_REQUEST_SCHEMA: &str = "scene.rename.request@1";
+pub const SCENE_RENAME_RESPONSE_SCHEMA: &str = "scene.rename.response@1";
 
 /// Maximum number of Scenes retained by a [`SceneStore`].
 pub const MAX_SCENES: usize = 64;
@@ -94,6 +96,14 @@ pub fn scene_list_response_schema_name() -> SchemaName {
     SchemaName::parse(SCENE_LIST_RESPONSE_SCHEMA).expect("static schema valid")
 }
 
+pub fn scene_rename_request_schema_name() -> SchemaName {
+    SchemaName::parse(SCENE_RENAME_REQUEST_SCHEMA).expect("static schema valid")
+}
+
+pub fn scene_rename_response_schema_name() -> SchemaName {
+    SchemaName::parse(SCENE_RENAME_RESPONSE_SCHEMA).expect("static schema valid")
+}
+
 /// Returns all Scene schema descriptors registered by the Flow Engine Adapter.
 pub fn scene_management_schemas() -> Vec<Schema> {
     vec![
@@ -147,6 +157,17 @@ pub fn scene_management_schemas() -> Vec<Schema> {
             json!({ "type": "object", "required": ["ok", "id", "removed", "scenes"] }),
         )
         .with_description("Confirmation response for scene.remove.request@1"),
+        Schema::new(
+            scene_rename_request_schema_name(),
+            json!({ "type": "object", "required": ["id", "name"] }),
+        )
+        .with_safety(SafetyClass::Standard)
+        .with_description("Request to change a stored Scene's display name without re-capturing it"),
+        Schema::new(
+            scene_rename_response_schema_name(),
+            json!({ "type": "object", "required": ["ok", "id", "renamed"] }),
+        )
+        .with_description("Confirmation response for scene.rename.request@1"),
     ]
 }
 
@@ -286,6 +307,26 @@ pub struct SceneRemoveResponse {
     pub id: String,
     pub removed: bool,
     pub scenes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Payload of `scene.rename.request@1`: a new display name, nothing else changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneRenameRequest {
+    pub id: String,
+    pub name: String,
+}
+
+/// Payload of `scene.rename.response@1`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SceneRenameResponse {
+    pub ok: bool,
+    pub id: String,
+    /// `true` when a stored Scene now carries the new name.
+    pub renamed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -494,6 +535,22 @@ impl SceneStateCache {
         (out, truncated)
     }
 
+    /// The latest payload reported at `path` under `schema`, if one was observed.
+    pub fn latest(&self, path: &Path, schema: &SchemaName) -> Option<&Value> {
+        self.entries
+            .get(&(path.as_str().to_string(), schema.as_str().to_string()))
+            .map(|state| &state.payload)
+    }
+
+    /// The latest payload reported under `schema` by the first path (in path order) that
+    /// reported it, if any.
+    pub fn latest_of_schema(&self, schema: &SchemaName) -> Option<&Value> {
+        self.entries
+            .iter()
+            .find(|((_, s), _)| s == schema.as_str())
+            .map(|(_, state)| &state.payload)
+    }
+
     /// Number of tracked `(path, schema)` keys.
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -553,6 +610,19 @@ impl SceneStore {
     /// Returns the stored Scene with `id`, if any.
     pub fn get(&self, id: &str) -> Option<&SceneSpec> {
         self.scenes.iter().find(|s| s.id == id)
+    }
+
+    /// Changes only the display name of the Scene with `id`, keeping its entries, capture
+    /// time, owner and provenance. Returns `Ok(false)` when no Scene has that id.
+    pub fn rename(&mut self, id: &str, name: &str) -> Result<bool, String> {
+        validate_scene_identity(id, name)?;
+        match self.scenes.iter_mut().find(|s| s.id == id) {
+            Some(scene) => {
+                scene.name = name.trim().to_string();
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     /// Removes the Scene with `id`, returning whether anything was removed.
@@ -1030,7 +1100,7 @@ mod tests {
     #[test]
     fn scene_management_schemas_cover_every_scene_name() {
         let schemas = scene_management_schemas();
-        assert_eq!(schemas.len(), 8);
+        assert_eq!(schemas.len(), 10);
         let names: Vec<String> = schemas
             .iter()
             .map(|s| s.name.as_str().to_string())
@@ -1044,6 +1114,8 @@ mod tests {
             SCENE_LIST_RESPONSE_SCHEMA,
             SCENE_REMOVE_REQUEST_SCHEMA,
             SCENE_REMOVE_RESPONSE_SCHEMA,
+            SCENE_RENAME_REQUEST_SCHEMA,
+            SCENE_RENAME_RESPONSE_SCHEMA,
         ] {
             assert!(names.iter().any(|n| n == expected), "missing {expected}");
         }
@@ -1100,5 +1172,45 @@ mod tests {
             Origin::Adapter,
         ));
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn rename_changes_only_the_name() {
+        let mut store = SceneStore::new(4);
+        let original = scene(
+            "scene-movie",
+            vec![entry("/rooms/den/lamp", "switch@1", json!({ "on": true }))],
+        );
+        store.upsert(original.clone()).unwrap();
+
+        assert_eq!(store.rename("scene-movie", "  Film night "), Ok(true));
+        let renamed = store.get("scene-movie").unwrap();
+        assert_eq!(renamed.name, "Film night");
+        assert_eq!(renamed.entries, original.entries);
+        assert_eq!(renamed.captured_at, original.captured_at);
+        assert_eq!(renamed.capture_provenance, original.capture_provenance);
+
+        assert_eq!(store.rename("scene-missing", "Anything"), Ok(false));
+        assert!(store.rename("scene-movie", "   ").is_err());
+        assert_eq!(store.get("scene-movie").unwrap().name, "Film night");
+    }
+
+    #[test]
+    fn latest_state_is_looked_up_by_path_and_by_schema() {
+        let mut cache = SceneStateCache::new(8);
+        cache.observe(&fact("/astronomy/sun", "sun@1", json!({ "above_horizon": true }), Origin::Adapter));
+        cache.observe(&fact("/entry/front", "lock@1", json!({ "locked": false }), Origin::Adapter));
+        cache.observe(&fact("/entry/front", "lock@1", json!({ "locked": true }), Origin::Adapter));
+
+        assert_eq!(
+            cache.latest(&path("/entry/front"), &schema("lock@1")),
+            Some(&json!({ "locked": true }))
+        );
+        assert_eq!(cache.latest(&path("/entry/back"), &schema("lock@1")), None);
+        assert_eq!(
+            cache.latest_of_schema(&schema("sun@1")),
+            Some(&json!({ "above_horizon": true }))
+        );
+        assert_eq!(cache.latest_of_schema(&schema("weather@1")), None);
     }
 }

@@ -1,6 +1,6 @@
 //! End-to-end tests of the routine and scene screens through the same messages a press sends:
-//! what the sentence reader refuses, how its questions are answered, what is saved, and what
-//! the hub's answers do to the list.
+//! what the sentence reader understands and refuses, how its questions are answered, what is
+//! saved, and what the hub's answers do to the list.
 
 use rune::TextEdit;
 use serde_json::{Value, json};
@@ -75,37 +75,35 @@ fn upsert_spec(effects: &[Effect]) -> Value {
 }
 
 #[test]
-fn a_locked_door_condition_is_refused_at_read_time_and_the_rest_still_applies() {
-    let mut s = State::default();
+fn a_locked_door_condition_is_read_and_saved_as_a_check_on_the_lock() {
+    let mut s = connected();
     let _ = update(&mut s, Msg::OpenNewRoutine);
     propose(
         &mut s,
         "When motion is detected in Studio, turn on Studio Desk Lamp only if Front Lock is locked",
     );
     let proposal = s.routine_proposal.clone().expect("proposal");
-    assert!(proposal.candidate.conditions.is_empty(), "never reaches the routine");
-    assert_eq!(proposal.questions.len(), 1);
-    assert!(proposal.questions[0].text.contains("can't check another device yet"));
-
-    // Apply waits for the question; leaving the phrase out settles it.
-    let draft = s.routine_builder.spec.clone();
-    let _ = update(&mut s, Msg::ApplyRoutineProposal);
-    assert_eq!(s.routine_builder.spec, draft, "an open question blocks Apply");
-    let _ = update(
-        &mut s,
-        Msg::Routine(RoutineMsg::AnswerQuestion {
-            question: 0,
-            choice: None,
-        }),
-    );
+    assert!(proposal.questions.is_empty(), "{:?}", proposal.questions);
+    assert_eq!(proposal.candidate.conditions.len(), 1);
     let _ = update(&mut s, Msg::ApplyRoutineProposal);
     assert_eq!(s.routine_builder.spec.trigger_kind, TriggerKind::Motion);
-    assert!(s.routine_builder.spec.conditions.is_empty());
-    assert!(crate::routine_wire::save_blocker(&s, &s.routine_builder.spec).is_none());
+    assert_eq!(s.routine_builder.spec.conditions[0].label(), "Entry Front Lock is locked");
+    let spec = upsert_spec(&update(&mut s, Msg::SaveRoutine));
+    assert_eq!(
+        spec["conditions"],
+        json!([{
+            "kind": "state",
+            "path": "/home/entry/front-lock",
+            "schema": "lock@1",
+            "predicate": { "op": "field_equals", "pointer": "locked", "value": true }
+        }])
+    );
+    let read = crate::routine_wire::read(&spec).expect("reads back");
+    assert_eq!(read.conditions, s.flows.iter().find(|f| f.id == spec["id"].as_str().unwrap()).and_then(|f| f.spec.clone()).unwrap().conditions);
 }
 
 #[test]
-fn a_daytime_condition_is_answered_with_a_time_window_that_saves() {
+fn daytime_and_dark_are_checked_by_the_hub_from_the_sun() {
     let mut s = connected();
     let _ = update(&mut s, Msg::OpenNewRoutine);
     propose(
@@ -113,26 +111,52 @@ fn a_daytime_condition_is_answered_with_a_time_window_that_saves() {
         "When motion is detected in Studio, turn on Studio Desk Lamp only if it's daytime",
     );
     let proposal = s.routine_proposal.clone().expect("proposal");
-    assert_eq!(proposal.questions[0].choices[0].0, "Between 7 AM and 7 PM");
-    let _ = update(
-        &mut s,
-        Msg::Routine(RoutineMsg::AnswerQuestion {
-            question: 0,
-            choice: Some(0),
-        }),
-    );
+    assert!(proposal.questions.is_empty(), "{:?}", proposal.questions);
     let _ = update(&mut s, Msg::ApplyRoutineProposal);
-    assert_eq!(
-        s.routine_builder.spec.conditions,
-        vec![RoutineCondition::TimeWindow {
-            from_hour: 7,
-            from_minute: 0,
-            to_hour: 19,
-            to_minute: 0,
-        }]
-    );
+    assert_eq!(s.routine_builder.spec.conditions, vec![RoutineCondition::Daytime]);
+    let _ = update(&mut s, Msg::AddRoutineCondition(RoutineCondition::AfterSunset));
     let spec = upsert_spec(&update(&mut s, Msg::SaveRoutine));
-    assert_eq!(spec["filter_predicates"][1]["op"], json!("time_of_day"));
+    assert_eq!(
+        spec["conditions"],
+        json!([{ "kind": "sun", "daytime": true }, { "kind": "sun", "daytime": false }])
+    );
+    assert_eq!(spec["filter_predicates"].as_array().map(Vec::len), Some(1));
+}
+
+#[test]
+fn a_weekday_sunrise_with_a_daytime_check_and_a_scene_saves_and_reads_back_unchanged() {
+    let mut s = State {
+        scenes: evening_scene(),
+        ..connected()
+    };
+    let _ = update(&mut s, Msg::OpenNewRoutine);
+    let _ = update(&mut s, Msg::SetRoutineTriggerKind(TriggerKind::Sunrise));
+    let _ = update(&mut s, Msg::Routine(RoutineMsg::SetDays(crate::routine_model::WEEKDAYS)));
+    let _ = update(&mut s, Msg::AddRoutineCondition(RoutineCondition::Daytime));
+    let _ = update(&mut s, Msg::Routine(RoutineMsg::AddScene("scene-evening".to_owned())));
+    let draft = s.routine_builder.spec.clone();
+    assert_eq!(draft.trigger_summary(), "At sunrise on weekdays");
+
+    let spec = upsert_spec(&update(&mut s, Msg::SaveRoutine));
+    assert_eq!(spec["trigger_route"]["filter"]["schema"]["value"], json!("sun.transition@1"));
+    assert_eq!(spec["filter_predicates"][1]["op"], json!("day_of_week"));
+    assert_eq!(spec["filter_predicates"][1]["days"], json!(["mon", "tue", "wed", "thu", "fri"]));
+    assert_eq!(spec["conditions"], json!([{ "kind": "sun", "daytime": true }]));
+    let steps = spec["transform"]["steps"].as_array().expect("script");
+    assert_eq!(
+        steps.last(),
+        Some(&json!({ "kind": "activate_scene", "scene_id": "scene-evening", "deadline_ms": 5000 }))
+    );
+
+    let read = crate::routine_wire::read(&spec).expect("reads back");
+    assert_eq!(read.days, crate::routine_model::WEEKDAYS);
+    assert_eq!(read.conditions, draft.conditions);
+    let last = read.actions().last().cloned().expect("an action");
+    assert_eq!(last.kind, ActionKind::Scene);
+    assert_eq!(last.target_path.as_deref(), Some("scene-evening"));
+    let again = crate::routine_wire::compile(&s, &read, spec["id"].as_str().unwrap_or(""), true)
+        .expect("compiles");
+    assert_eq!(again, spec, "a read routine saves back unchanged");
 }
 
 #[test]
@@ -224,7 +248,7 @@ fn saving_a_renamed_scene_never_recaptures_without_the_explicit_update() {
     }];
     let _ = update(&mut s, Msg::InspectScene("scene-evening".to_owned()));
     s.scene_name = TextEdit::new("Evening glow");
-    assert!(update(&mut s, Msg::SaveSceneEdits).is_empty(), "a rename alone sends nothing");
+    assert!(update(&mut s, Msg::SaveSceneEdits).is_empty(), "an unconfirmed update sends nothing");
     assert!(
         s.routines_status
             .as_deref()
@@ -233,6 +257,10 @@ fn saving_a_renamed_scene_never_recaptures_without_the_explicit_update() {
     let _ = update(&mut s, Msg::Routine(RoutineMsg::ArmRecapture));
     let effects = update(&mut s, Msg::SaveSceneEdits);
     assert_eq!(effects.len(), 1, "only the confirmed update re-captures");
+    let Effect::SendManagementRequest { body } = &effects[0] else {
+        panic!("expected a capture");
+    };
+    assert_eq!(body.payload["name"], json!("Evening"), "an update keeps the scene's name");
 }
 
 #[test]
@@ -284,7 +312,8 @@ fn a_door_trigger_with_a_wait_saves_as_a_hold_and_a_script_and_reads_back() {
     assert_eq!(pipeline["kind"], json!("pipeline"));
     assert_eq!(pipeline["steps"][0]["kind"], json!("hold"));
     assert_eq!(pipeline["steps"][0]["retrigger"], json!(false));
-    assert_eq!(pipeline["steps"][0]["predicate"]["op"], json!("all"));
+    assert_eq!(pipeline["steps"][0]["predicate"]["op"], json!("any"), "the door opening alone");
+    assert_eq!(spec["conditions"][0]["kind"], json!("time"), "the window is the hub's check");
     assert_eq!(pipeline["steps"][1]["steps"][1], json!({ "kind": "delay", "ms": 300_000 }));
     assert_eq!(spec["emit_actions"].as_array().map(Vec::len), Some(1));
 
@@ -308,8 +337,8 @@ fn sunrise_with_an_offset_waits_after_the_crossing() {
     let _ = update(&mut s, Msg::OpenNewRoutine);
     let _ = update(&mut s, Msg::SetRoutineTriggerKind(TriggerKind::Sunrise));
     let _ = update(&mut s, Msg::StepRoutineSunsetOffset(15));
-    let _ = update(&mut s, Msg::StepRoutineSunsetOffset(-30));
-    assert_eq!(s.routine_builder.spec.sunset_offset_min, 0, "never before sunrise");
+    let _ = update(&mut s, Msg::StepRoutineSunsetOffset(-15));
+    assert_eq!(s.routine_builder.spec.sunset_offset_min, 0);
     let _ = update(&mut s, Msg::StepRoutineSunsetOffset(30));
     let spec = upsert_spec(&update(&mut s, Msg::SaveRoutine));
     assert_eq!(
@@ -323,23 +352,83 @@ fn sunrise_with_an_offset_waits_after_the_crossing() {
 }
 
 #[test]
-fn run_now_sends_the_actions_before_the_first_wait_and_says_so() {
+fn minutes_before_sunset_read_the_suns_forecast_and_read_back() {
+    let mut s = connected();
+    let _ = update(&mut s, Msg::OpenNewRoutine);
+    let _ = update(&mut s, Msg::SetRoutineTriggerKind(TriggerKind::Sunset));
+    for _ in 0..12 {
+        let _ = update(&mut s, Msg::StepRoutineSunsetOffset(-15));
+    }
+    assert_eq!(s.routine_builder.spec.sunset_offset_min, -120, "two hours before at most");
+    for _ in 0..6 {
+        let _ = update(&mut s, Msg::StepRoutineSunsetOffset(15));
+    }
+    assert_eq!(s.routine_builder.spec.trigger_summary(), "30 min before sunset");
+    let spec = upsert_spec(&update(&mut s, Msg::SaveRoutine));
+    assert_eq!(spec["trigger_route"]["filter"]["schema"]["value"], json!("sun@1"));
+    assert_eq!(spec["filter_predicates"][0]["op"], json!("timestamp_ahead"));
+    assert_eq!(spec["filter_predicates"][0]["pointer"], json!("next_setting"));
+    assert_eq!(spec["transform"]["kind"], json!("debounce"), "kept from running twice");
+    let read = crate::routine_wire::read(&spec).expect("reads back");
+    assert_eq!(read.trigger_kind, TriggerKind::Sunset);
+    assert_eq!(read.sunset_offset_min, -30);
+}
+
+#[test]
+fn run_now_asks_the_hub_and_says_what_it_did() {
     let mut s = connected();
     let effects = update(
         &mut s,
         Msg::Routine(RoutineMsg::RunNow("flow-front-door-night".to_owned())),
     );
-    assert_eq!(effects.len(), 1);
-    match &effects[0] {
-        Effect::SendRequest { body, .. } => {
-            assert_eq!(body.path, "/home/garden/patio-lights");
-            assert_eq!(body.payload, json!({ "on": true }));
+    match effects.as_slice() {
+        [Effect::SendManagementRequest { body }] => {
+            assert_eq!(body.path, FLOW_MANAGEMENT_PATH);
+            assert_eq!(body.schema, crate::routine_edit::FLOW_RUN_REQUEST_SCHEMA);
+            assert_eq!(
+                body.payload,
+                json!({ "id": "flow-front-door-night", "check_conditions": false })
+            );
         }
-        other => panic!("expected a device request, got {other:?}"),
+        other => panic!("expected one run request, got {other:?}"),
     }
+    let _ = update(
+        &mut s,
+        hub_answer(
+            crate::routine_edit::FLOW_RUN_RESPONSE_SCHEMA,
+            json!({ "ok": true, "id": "flow-front-door-night", "ran": true }),
+        ),
+    );
     assert_eq!(
         s.routine_ui.last_run.as_ref().map(|(_, m)| m.as_str()),
-        Some("Sent 1 action just now. The one after the wait runs only when the routine is triggered.")
+        Some("Running now. Actions after a wait follow when the wait is over.")
+    );
+
+    // Asked to respect its conditions, the hub may decline, and the row says which one.
+    let effects = update(
+        &mut s,
+        Msg::Routine(RoutineMsg::RunNowIfConditions("flow-front-door-night".to_owned())),
+    );
+    let [Effect::SendManagementRequest { body }] = effects.as_slice() else {
+        panic!("expected one run request");
+    };
+    assert_eq!(body.payload["check_conditions"], json!(true));
+    let mut answer = hub_answer(
+        crate::routine_edit::FLOW_RUN_RESPONSE_SCHEMA,
+        json!({
+            "ok": true,
+            "id": "flow-front-door-night",
+            "ran": false,
+            "not_run": { "reason": "condition_not_met", "condition": 0 }
+        }),
+    );
+    if let Msg::EventReceived(event) = &mut answer {
+        event.id = "0196a1ee-0000-7000-8000-0000000000e2".to_owned();
+    }
+    let _ = update(&mut s, answer);
+    assert_eq!(
+        s.routine_ui.last_run.as_ref().map(|(_, m)| m.as_str()),
+        Some("Didn't run: it only runs when the time is between 7:00 PM and 6:00 AM, and right now that isn't so.")
     );
 }
 
@@ -372,19 +461,41 @@ fn every_sample_routine_can_be_saved_as_it_stands() {
 }
 
 #[test]
-fn a_scene_adds_its_devices_as_actions_with_their_saved_settings() {
+fn a_scene_is_added_by_reference_and_follows_a_rename() {
     let mut s = State {
         scenes: evening_scene(),
-        ..State::default()
+        ..connected()
     };
     let _ = update(&mut s, Msg::OpenNewRoutine);
     let _ = update(&mut s, Msg::Routine(RoutineMsg::AddScene("scene-evening".to_owned())));
     let actions = s.routine_builder.spec.actions();
-    assert!(actions.len() >= 2);
     let last = &actions[actions.len() - 1];
-    assert_eq!(last.kind, ActionKind::Device);
-    assert_eq!(last.target_path.as_deref(), Some("/home/kitchen/pendants"));
-    assert_eq!(last.summary(), "Turn off Kitchen Pendants");
+    assert_eq!(last.kind, ActionKind::Scene);
+    assert_eq!(last.target_path.as_deref(), Some("scene-evening"));
+    assert_eq!(last.summary(), "Set the scene Evening");
+
+    // Renaming the scene is its own request and leaves its settings alone.
+    let _ = update(&mut s, Msg::SelectRoutinesTab(crate::state::RoutinesTab::Scenes));
+    let _ = update(&mut s, Msg::InspectScene("scene-evening".to_owned()));
+    s.scene_name = TextEdit::new("Evening glow");
+    let effects = update(&mut s, Msg::Routine(RoutineMsg::RenameScene));
+    match effects.as_slice() {
+        [Effect::SendManagementRequest { body }] => {
+            assert_eq!(body.schema, crate::routine_edit::SCENE_RENAME_REQUEST_SCHEMA);
+            assert_eq!(body.payload, json!({ "id": "scene-evening", "name": "Evening glow" }));
+        }
+        other => panic!("expected one rename, got {other:?}"),
+    }
+    let _ = update(
+        &mut s,
+        hub_answer(
+            crate::routine_edit::SCENE_RENAME_RESPONSE_SCHEMA,
+            json!({ "ok": true, "id": "scene-evening", "renamed": true, "name": "Evening glow" }),
+        ),
+    );
+    assert_eq!(s.scenes[0].name, "Evening glow");
+    let last = s.routine_builder.spec.actions().last().cloned().expect("an action");
+    assert_eq!(last.summary(), "Set the scene Evening glow", "the routine follows the rename");
 }
 
 fn evening_scene() -> Vec<SceneSummary> {
@@ -432,5 +543,66 @@ fn activity_leaves_out_the_hubs_own_bookkeeping_and_filters_by_what_it_shows() {
         s.filtered_events()
             .iter()
             .all(|ev| !matches!(ev.kind, EventKind::Fact) || ev.schema.starts_with("grant."))
+    );
+}
+
+#[test]
+fn the_sentence_reader_understands_days_sun_offsets_scenes_and_colours() {
+    let mut s = State {
+        scenes: evening_scene(),
+        ..connected()
+    };
+    let _ = update(&mut s, Msg::OpenNewRoutine);
+    propose(&mut s, "Every weekday at 7:00 AM, set the Evening scene");
+    let proposal = s.routine_proposal.clone().expect("proposal");
+    assert!(proposal.questions.is_empty(), "{:?}", proposal.questions);
+    let _ = update(&mut s, Msg::ApplyRoutineProposal);
+    let spec = s.routine_builder.spec.clone();
+    assert_eq!(spec.trigger_summary(), "Weekdays at 7:00 AM");
+    assert_eq!(spec.actions()[0].kind, ActionKind::Scene);
+
+    propose(&mut s, "30 minutes before sunset on Saturday and Sunday, turn on Garden Patio Lights");
+    let proposal = s.routine_proposal.clone().expect("proposal");
+    assert!(proposal.questions.is_empty(), "{:?}", proposal.questions);
+    assert_eq!(proposal.candidate.sunset_offset_min, -30);
+    assert_eq!(proposal.candidate.days, crate::routine_model::WEEKENDS);
+
+    let colour_light = crate::routine_choices::action_targets(&s)
+        .into_iter()
+        .find(|t| {
+            crate::routine_choices::action_choices(&s, t, TempUnit::Celsius)
+                .iter()
+                .any(|c| c.label == "Blue")
+        })
+        .expect("a colour light");
+    propose(&mut s, &format!("At sunset, set {} to blue", colour_light.label));
+    let proposal = s.routine_proposal.clone().expect("proposal");
+    assert!(proposal.questions.is_empty(), "{:?}", proposal.questions);
+    let action = proposal.candidate.actions()[0].clone();
+    assert_eq!(action.kind, ActionKind::Device);
+    assert_eq!(
+        action.request,
+        crate::routine_choices::colour_request(&s, &colour_light.path, "blue"),
+        "the same request Home's colour control sends"
+    );
+    assert!(crate::routine_wire::save_blocker(&s, &proposal.candidate).is_none());
+}
+
+#[test]
+fn what_the_hub_cannot_run_is_still_refused_with_a_sentence() {
+    let mut s = State::default();
+    let _ = update(&mut s, Msg::OpenNewRoutine);
+    propose(&mut s, "3 hours before sunrise, turn on Studio Desk Lamp");
+    let proposal = s.routine_proposal.clone().expect("proposal");
+    assert!(proposal.questions[0].text.contains("up to two hours before sunrise"));
+    propose(&mut s, "When motion is detected in Studio on weekends, turn on Studio Desk Lamp");
+    let proposal = s.routine_proposal.clone().expect("proposal");
+    assert!(
+        proposal
+            .questions
+            .iter()
+            .any(|q| q.text.contains("Days of the week only go with a time")),
+        "{:?}",
+        proposal.questions
     );
 }

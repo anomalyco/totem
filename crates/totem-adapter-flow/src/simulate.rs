@@ -14,8 +14,8 @@
 //!
 //! The virtual timeline is anchored on the first (earliest) input event's timestamp. Every
 //! reported `at_ms` is the simulated elapsed milliseconds since that anchor; `at_timestamp`
-//! is `trigger.timestamp + at_ms` rendered as RFC 3339 (the trigger's own wall clock plus the
-//! simulated offset, so a report can be read against the historical log it replayed).
+//! is the anchor plus `at_ms` rendered as RFC 3339, so a report can be read against the
+//! historical log it replayed.
 //!
 //! Derived events are built through `totem_core`'s own derivation helpers so causality
 //! (`trace_id`, `caused_by`, remaining `hop_count`) and monotonic provenance are exactly what
@@ -43,6 +43,8 @@ use crate::script::{
     ExecutionMode, ScriptStep, MAX_SCRIPT_DEPTH, MAX_SCRIPT_RETRY_ATTEMPTS, MAX_SCRIPT_RUN_MS,
     MAX_SCRIPT_TOTAL_STEPS,
 };
+use crate::conditions::{evaluate_condition, ObservedStates, StateCondition};
+use crate::scene::{build_scene_activation_events, SceneSpec};
 use crate::spec::{flow_has_script, FilterPredicate, FlowSpec, TransformSpec};
 
 /// Schema name of the dry-run replay request.
@@ -153,6 +155,30 @@ pub struct SimulationRequest {
     /// Replay options.
     #[serde(default)]
     pub options: SimulationOptions,
+    /// The home's state before the first event, for the flow's conditions. The events
+    /// replayed update it as they go. When empty, the live engine fills in what it has
+    /// observed for the things the conditions read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub initial_states: Vec<SimulatedState>,
+    /// Scenes the flow activates, as they are now. When empty, the live engine fills in
+    /// the stored Scenes the flow refers to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scenes: Vec<SceneSpec>,
+}
+
+/// One known state for a dry run: the latest payload `path` reported under `schema`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimulatedState {
+    pub path: Path,
+    pub schema: SchemaName,
+    pub payload: Value,
+}
+
+/// What the replayed flow can read besides its events.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SimulationWorld {
+    pub states: Vec<SimulatedState>,
+    pub scenes: Vec<SceneSpec>,
 }
 
 /// Options controlling what a dry-run replay records.
@@ -211,7 +237,7 @@ pub struct PredictedAction {
     pub provenance: Provenance,
     /// Simulated elapsed milliseconds since the first input event.
     pub at_ms: u64,
-    /// `trigger timestamp + at_ms` as RFC 3339, when computable.
+    /// The first input event's time plus `at_ms`, as RFC 3339, when computable.
     pub at_timestamp: Option<String>,
     /// `true` when the target path was declared unmounted in [`SimulationOptions::unresolved_paths`].
     pub unresolved: bool,
@@ -273,6 +299,17 @@ pub struct SimulationReport {
 /// against a single [`FlowRuntimeState`] shared by the whole replay so debounce, hold and
 /// coalesce windows behave exactly as they would live.
 pub fn simulate(spec: &FlowSpec, events: &[Event], options: &SimulationOptions) -> SimulationReport {
+    simulate_in_world(spec, events, options, &SimulationWorld::default())
+}
+
+/// [`simulate`] with the home's state and Scenes, so conditions and Scene steps are
+/// replayed too.
+pub fn simulate_in_world(
+    spec: &FlowSpec,
+    events: &[Event],
+    options: &SimulationOptions,
+    world: &SimulationWorld,
+) -> SimulationReport {
     let mut truncated = false;
     let capped: &[Event] = if events.len() > MAX_SIMULATION_EVENTS {
         truncated = true;
@@ -305,6 +342,11 @@ pub fn simulate(spec: &FlowSpec, events: &[Event], options: &SimulationOptions) 
         .collect();
 
     let mut sim = Sim::new(spec, &sorted, &elapsed, options, truncated);
+    sim.anchor = anchor;
+    for state in &world.states {
+        sim.world.set(&state.path, &state.schema, state.payload.clone());
+    }
+    sim.scenes = world.scenes.clone();
     sim.replay();
     sim.into_report()
 }
@@ -326,7 +368,11 @@ pub fn simulate_request(req: &SimulationRequest) -> SimulationReport {
             error: Some(message),
         };
     }
-    simulate(&req.spec, &req.events, &req.options)
+    let world = SimulationWorld {
+        states: req.initial_states.clone(),
+        scenes: req.scenes.clone(),
+    };
+    simulate_in_world(&req.spec, &req.events, &req.options, &world)
 }
 
 fn elapsed_ms(later: DateTime<Utc>, earlier: DateTime<Utc>) -> u64 {
@@ -397,6 +443,19 @@ fn describe_predicate(pred: &FilterPredicate, depth: usize) -> String {
             end_minute,
             ..
         } => format!("time_of_day {hour:02}:{minute:02} until {end_hour:?}:{end_minute:?}"),
+        FilterPredicate::DayOfWeek { days, .. } => {
+            let names: Vec<String> = days
+                .iter()
+                .map(|day| format!("{day:?}").to_lowercase())
+                .collect();
+            format!("day_of_week {}", names.join(","))
+        }
+        FilterPredicate::TimestampAhead {
+            pointer,
+            from_ms,
+            to_ms,
+            ..
+        } => format!("timestamp_ahead {pointer} in {from_ms}..{to_ms}ms"),
         FilterPredicate::Not { predicate } => {
             format!("not({})", describe_predicate(predicate, depth + 1))
         }
@@ -503,6 +562,12 @@ struct Sim<'a> {
     has_script: bool,
     mode: ExecutionMode,
     step_budget_used: usize,
+    /// Wall-clock time of the first replayed event (`at_ms` is measured from here).
+    anchor: DateTime<Utc>,
+    /// Latest states seen so far, for the flow's conditions.
+    world: ObservedStates,
+    /// Scenes the flow may activate.
+    scenes: Vec<SceneSpec>,
 }
 
 impl<'a> Sim<'a> {
@@ -545,6 +610,9 @@ impl<'a> Sim<'a> {
             has_script: flow_has_script(spec),
             mode: spec.trigger_route.execution_mode,
             step_budget_used: 0,
+            anchor: DateTime::<Utc>::UNIX_EPOCH,
+            world: ObservedStates::new(),
+            scenes: Vec::new(),
         }
     }
 
@@ -631,6 +699,35 @@ impl<'a> Sim<'a> {
         });
     }
 
+    /// Checks the flow's conditions at `now_ms`, recording each one. Returns `true` (and
+    /// records the suppression) when one does not hold, exactly as the live engine skips.
+    fn conditions_block(&mut self, trigger: &Event, now_ms: u64) -> bool {
+        if self.spec.conditions.is_empty() {
+            return false;
+        }
+        let now = i64::try_from(now_ms)
+            .ok()
+            .and_then(TimeDelta::try_milliseconds)
+            .and_then(|delta| self.anchor.checked_add_signed(delta))
+            .unwrap_or(self.anchor);
+        let spec = self.spec;
+        for condition in &spec.conditions {
+            let holds = evaluate_condition(condition, trigger, now, &self.world);
+            let detail = match condition {
+                StateCondition::Time { predicate } => {
+                    format!("time {}", describe_predicate(predicate, 0))
+                }
+                other => other.describe(),
+            };
+            self.trace(trigger, now_ms, "condition", detail, holds);
+            if !holds {
+                self.suppress(trigger, now_ms, "condition");
+                return true;
+            }
+        }
+        false
+    }
+
     fn alloc_run_id(&mut self) -> u64 {
         let id = self.next_run_id;
         self.next_run_id = self.next_run_id.saturating_add(1);
@@ -653,6 +750,7 @@ impl<'a> Sim<'a> {
             }
             self.events_considered = self.events_considered.saturating_add(1);
             let event = self.events[index].clone();
+            self.world.observe(&event);
             self.process_trigger(index, &event, now_ms);
         }
 
@@ -754,6 +852,13 @@ impl<'a> Sim<'a> {
         run_id: Option<u64>,
         depth: usize,
     ) {
+        let acts = matches!(
+            outcome,
+            TransformOutcome::Emit { .. } | TransformOutcome::Script { .. }
+        );
+        if acts && depth == 0 && self.conditions_block(trigger, now_ms) {
+            return;
+        }
         match outcome {
             TransformOutcome::Emit {
                 payload,
@@ -868,6 +973,9 @@ impl<'a> Sim<'a> {
         depth: usize,
     ) {
         if remaining_steps.is_empty() {
+            if depth == 0 && self.conditions_block(trigger, now_ms) {
+                return;
+            }
             self.predict_emit_actions(trigger, &payload, provenance, now_ms, run_id);
             return;
         }
@@ -1111,7 +1219,7 @@ impl<'a> Sim<'a> {
             hop_count: event.causality.hop_count,
             provenance: event.provenance,
             at_ms,
-            at_timestamp: timestamp_at(trigger.timestamp, at_ms),
+            at_timestamp: timestamp_at(self.anchor, at_ms),
             unresolved,
         }
     }
@@ -1172,6 +1280,49 @@ impl<'a> Sim<'a> {
         }
 
         match step {
+            ScriptStep::ActivateScene {
+                scene_id,
+                deadline_ms,
+            } => {
+                let Some(scene) = self.scenes.iter().find(|scene| &scene.id == scene_id).cloned()
+                else {
+                    self.trace(
+                        trigger,
+                        env.now_ms,
+                        "script:activate_scene",
+                        format!("unknown scene {scene_id}"),
+                        false,
+                    );
+                    return;
+                };
+                self.trace(
+                    trigger,
+                    env.now_ms,
+                    "script:activate_scene",
+                    format!("scene {scene_id}"),
+                    true,
+                );
+                // Every entry is shown, mounted or not; unmounted ones are flagged.
+                let plan = build_scene_activation_events(
+                    &scene,
+                    trigger,
+                    &simulator_principal(),
+                    &|_: &Path| Some(ThingId::mint()),
+                    &[env.provenance],
+                    *deadline_ms,
+                );
+                for (index, event) in plan.events.iter().enumerate() {
+                    let unresolved = self.is_unresolved(&event.path);
+                    let predicted = self.action_from_event(
+                        event,
+                        format!("{path}:activate_scene[{index}]"),
+                        env.now_ms,
+                        trigger,
+                        unresolved,
+                    );
+                    self.push_action(predicted, run_id);
+                }
+            }
             ScriptStep::EmitRequest {
                 target_path,
                 schema,
@@ -1401,6 +1552,16 @@ impl<'a> Sim<'a> {
             ScriptStep::Retry { step: inner, .. } => {
                 self.step_targets_unresolved(inner, depth.saturating_add(1))
             }
+            ScriptStep::ActivateScene { scene_id, .. } => self
+                .scenes
+                .iter()
+                .find(|scene| &scene.id == scene_id)
+                .is_some_and(|scene| {
+                    scene
+                        .entries
+                        .iter()
+                        .any(|entry| self.is_unresolved(&entry.target_path))
+                }),
             ScriptStep::Delay { .. } | ScriptStep::WaitForEvent { .. } => false,
         }
     }
@@ -1658,6 +1819,7 @@ mod tests {
             trigger_route: TriggerRoute::new(sensor_route()),
             filter_predicates: predicates,
             transform,
+            conditions: Vec::new(),
             emit_actions: vec![fact_action("/actuators/valve-1", "valve.state@1")],
         }
     }
@@ -2081,6 +2243,8 @@ mod tests {
             spec,
             events: Vec::new(),
             options: SimulationOptions::default(),
+            initial_states: Vec::new(),
+            scenes: Vec::new(),
         };
 
         let report = simulate_request(&req);
@@ -2102,10 +2266,238 @@ mod tests {
             spec: flow(TransformSpec::Identity, Vec::new()),
             events: Vec::new(),
             options: SimulationOptions::default(),
+            initial_states: Vec::new(),
+            scenes: Vec::new(),
         };
         let encoded = serde_json::to_value(&req).expect("serialisable");
         let decoded: SimulationRequest = serde_json::from_value(encoded).expect("deserialisable");
         assert_eq!(decoded, req);
     }
-}
 
+    fn routine(
+        route: RouteFilter,
+        predicates: Vec<FilterPredicate>,
+        transform: TransformSpec,
+        conditions: Vec<StateCondition>,
+    ) -> FlowSpec {
+        FlowSpec {
+            id: "routine".to_string(),
+            enabled: true,
+            trigger_route: TriggerRoute::new(route),
+            filter_predicates: predicates,
+            transform,
+            conditions,
+            emit_actions: vec![EmitAction::EmitRequest {
+                target_path: path("/den/lamp"),
+                schema: schema("switch@1"),
+                deadline_ms: 5_000,
+                payload_override: Some(json!({ "on": true })),
+                idempotency_key_template: None,
+            }],
+        }
+    }
+
+    fn exact(path_raw: &str, schema_raw: &str) -> RouteFilter {
+        RouteFilter::new(
+            GrantTarget::ExactPath(path(path_raw)),
+            SchemaPattern::Exact(schema(schema_raw)),
+        )
+    }
+
+    const MINUTE: i64 = 60_000;
+    const DAY: i64 = 86_400_000;
+
+    #[test]
+    fn a_weekday_time_trigger_fires_only_on_the_chosen_days() {
+        use crate::spec::{DayOfWeek, TimeZoneSpec};
+        let spec = routine(
+            exact("/clock/minute", "clock.tick@1"),
+            vec![
+                FilterPredicate::at_time_utc(7, 0),
+                FilterPredicate::DayOfWeek {
+                    days: vec![
+                        DayOfWeek::Mon,
+                        DayOfWeek::Tue,
+                        DayOfWeek::Wed,
+                        DayOfWeek::Thu,
+                        DayOfWeek::Fri,
+                    ],
+                    timezone: TimeZoneSpec::Utc,
+                    timestamp_pointer: None,
+                },
+            ],
+            TransformSpec::Identity,
+            Vec::new(),
+        );
+        assert!(spec.validate().is_ok());
+        let clock = ThingId::mint();
+        // 2026-01-01 is a Thursday; then Saturday 3rd and Monday 5th, each at 07:00.
+        let events: Vec<Event> = [0, 2, 4]
+            .into_iter()
+            .map(|day| event_at(clock, day * DAY + 7 * 60 * MINUTE, "/clock/minute", "clock.tick@1", json!({})))
+            .collect();
+        let report = simulate(&spec, &events, &SimulationOptions::default());
+        let days: Vec<String> = report
+            .actions
+            .iter()
+            .map(|action| action.at_timestamp.clone().unwrap_or_default()[..10].to_string())
+            .collect();
+        assert_eq!(days, vec!["2026-01-01", "2026-01-05"]);
+        assert!(report
+            .traces
+            .iter()
+            .any(|trace| trace.detail.starts_with("day_of_week mon,tue,wed,thu,fri") && !trace.outcome));
+    }
+
+    #[test]
+    fn minutes_before_sunset_fires_once_from_the_suns_own_reports() {
+        let before = 30 * MINUTE;
+        let spec = routine(
+            exact("/astronomy/sun", "sun@1"),
+            vec![FilterPredicate::TimestampAhead {
+                pointer: "next_setting".into(),
+                from_ms: before - 2 * MINUTE + 1,
+                to_ms: before + 1,
+                timestamp_pointer: None,
+            }],
+            TransformSpec::Debounce {
+                window_ms: 10 * MINUTE as u64,
+                key_pointer: None,
+                mode: DebounceMode::Leading,
+            },
+            Vec::new(),
+        );
+        assert!(spec.validate().is_ok());
+        let sun = ThingId::mint();
+        // One report a minute from 16:00 to 16:40; the sun sets at 16:45.
+        let events: Vec<Event> = (0..=40)
+            .map(|minute| {
+                event_at(
+                    sun,
+                    16 * 60 * MINUTE + minute * MINUTE,
+                    "/astronomy/sun",
+                    "sun@1",
+                    json!({ "above_horizon": true, "next_setting": "2026-01-01T16:45:00Z" }),
+                )
+            })
+            .collect();
+        let report = simulate(&spec, &events, &SimulationOptions::default());
+        assert_eq!(report.actions.len(), 1, "{:?}", report.actions);
+        assert_eq!(
+            report.actions[0].at_timestamp.as_deref(),
+            Some("2026-01-01T16:15:00+00:00")
+        );
+        assert!(report.suppressed.iter().any(|s| s.reason == "transform_suppressed"));
+    }
+
+    #[test]
+    fn conditions_read_the_home_as_the_replay_goes() {
+        let spec = routine(
+            exact("/hall/motion", "motion@1"),
+            Vec::new(),
+            TransformSpec::Identity,
+            vec![StateCondition::Sun { daytime: false }],
+        );
+        let motion = ThingId::mint();
+        let sun = ThingId::mint();
+        let events = vec![
+            event_at(motion, 0, "/hall/motion", "motion@1", json!({ "detected": true })),
+            event_at(sun, MINUTE, "/astronomy/sun", "sun@1", json!({ "above_horizon": false })),
+            event_at(motion, 2 * MINUTE, "/hall/motion", "motion@1", json!({ "detected": true })),
+        ];
+        let world = SimulationWorld {
+            states: vec![SimulatedState {
+                path: path("/astronomy/sun"),
+                schema: schema("sun@1"),
+                payload: json!({ "above_horizon": true }),
+            }],
+            scenes: Vec::new(),
+        };
+        let report = simulate_in_world(&spec, &events, &SimulationOptions::default(), &world);
+        assert_eq!(report.actions.len(), 1);
+        assert_eq!(report.actions[0].at_ms, 2 * MINUTE as u64);
+        assert_eq!(
+            report
+                .suppressed
+                .iter()
+                .filter(|s| s.reason == "condition")
+                .count(),
+            1
+        );
+        let checks: Vec<(String, bool)> = report
+            .traces
+            .iter()
+            .filter(|trace| trace.stage == "condition")
+            .map(|trace| (trace.detail.clone(), trace.outcome))
+            .collect();
+        assert_eq!(
+            checks,
+            vec![("sun is down".to_string(), false), ("sun is down".to_string(), true)]
+        );
+
+        // Without any known sun state, the condition never holds.
+        let blind = simulate(&spec, &events[..1], &SimulationOptions::default());
+        assert!(blind.actions.is_empty());
+    }
+
+    #[test]
+    fn a_scene_step_predicts_one_request_per_entry_of_the_scene_as_it_is() {
+        let spec = FlowSpec {
+            emit_actions: Vec::new(),
+            ..routine(
+                exact("/hall/motion", "motion@1"),
+                Vec::new(),
+                TransformSpec::Script {
+                    steps: vec![ScriptStep::ActivateScene {
+                        scene_id: "scene-movie".into(),
+                        deadline_ms: 5_000,
+                    }],
+                },
+                Vec::new(),
+            )
+        };
+        assert!(spec.validate().is_ok());
+        let scene = SceneSpec {
+            id: "scene-movie".into(),
+            name: "Movie night".into(),
+            entries: vec![
+                crate::scene::SceneEntry {
+                    target_path: path("/den/lamp"),
+                    schema: schema("brightness@1"),
+                    payload: json!({ "brightness": 0.2 }),
+                    provenance: Provenance::default(),
+                },
+                crate::scene::SceneEntry {
+                    target_path: path("/den/blind"),
+                    schema: schema("cover@1"),
+                    payload: json!({ "position": 0.0 }),
+                    provenance: Provenance::default(),
+                },
+            ],
+            captured_at: None,
+            captured_by: None,
+            capture_provenance: Provenance::default(),
+        };
+        let events = vec![event_at(ThingId::mint(), 0, "/hall/motion", "motion@1", json!({}))];
+        let world = SimulationWorld {
+            states: Vec::new(),
+            scenes: vec![scene],
+        };
+        let report = simulate_in_world(&spec, &events, &SimulationOptions::default(), &world);
+        let targets: Vec<(&str, &str)> = report
+            .actions
+            .iter()
+            .map(|a| (a.target_path.as_str(), a.kind.as_str()))
+            .collect();
+        assert_eq!(targets, vec![("/den/lamp", "request"), ("/den/blind", "request")]);
+        assert!(report.actions[0].step.contains("activate_scene"));
+
+        // A scene the replay does not know is reported, not invented.
+        let unknown = simulate(&spec, &events, &SimulationOptions::default());
+        assert!(unknown.actions.is_empty());
+        assert!(unknown
+            .traces
+            .iter()
+            .any(|t| t.stage == "script:activate_scene" && !t.outcome));
+    }
+}

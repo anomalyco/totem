@@ -117,6 +117,7 @@ fn sample_flow(id: &str) -> FlowSpec {
         )),
         filter_predicates: Vec::new(),
         transform: TransformSpec::Identity,
+        conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitFact {
             target_path: path("/zones/alpha/lamp"),
             schema: schema("switch@1"),

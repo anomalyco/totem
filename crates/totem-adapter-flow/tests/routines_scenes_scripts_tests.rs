@@ -130,6 +130,7 @@ fn delay_script_flow(id: &str, mode: ExecutionMode, delay_ms: u64, out_path: &st
         transform: TransformSpec::Script {
             steps: vec![ScriptStep::Delay { ms: delay_ms }],
         },
+        conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitFact {
             target_path: p(out_path),
             schema: schema("alert@1"),
@@ -605,6 +606,7 @@ async fn e2e_script_delay_wait_for_event_and_condition_preserve_causality_and_pr
         )),
         filter_predicates: vec![],
         transform: TransformSpec::Script { steps },
+        conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitFact {
             target_path: p("/alerts/out"),
             schema: schema("alert@1"),
@@ -1255,6 +1257,7 @@ async fn e2e_scene_management_is_fail_closed_for_unauthorized_and_tainted_princi
         )),
         filter_predicates: vec![],
         transform: TransformSpec::Identity,
+        conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitFact {
             target_path: p("/sandbox/out"),
             schema: schema("alert@1"),
@@ -1275,6 +1278,8 @@ async fn e2e_scene_management_is_fail_closed_for_unauthorized_and_tainted_princi
             Origin::Adapter,
         )],
         options: SimulationOptions::default(),
+        initial_states: Vec::new(),
+        scenes: Vec::new(),
     })
     .unwrap();
 
@@ -1432,6 +1437,7 @@ fn dry_run_script_spec() -> FlowSpec {
                 },
             ],
         },
+        conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitRequest {
             target_path: p("/actuators/valve-1"),
             schema: schema("actuator.set.request@1"),
@@ -1511,6 +1517,8 @@ async fn e2e_dry_run_simulate_emits_zero_real_bus_requests() {
                 spec: spec.clone(),
                 events: history,
                 options: SimulationOptions::default(),
+                initial_states: Vec::new(),
+                scenes: Vec::new(),
             })
             .unwrap(),
             5_000,
@@ -1605,6 +1613,7 @@ async fn e2e_dry_run_matches_live_run_for_the_same_input() {
         transform: TransformSpec::Template {
             template: json!({ "status": "high", "value": "{{payload.value}}" }),
         },
+        conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitFact {
             target_path: p("/alerts/out"),
             schema: schema("alert@1"),
@@ -1667,6 +1676,8 @@ async fn e2e_dry_run_matches_live_run_for_the_same_input() {
                 spec: spec.clone(),
                 events: history,
                 options: SimulationOptions::default(),
+                initial_states: Vec::new(),
+                scenes: Vec::new(),
             })
             .unwrap(),
             5_000,
@@ -2024,6 +2035,7 @@ async fn e2e_a_removed_flow_never_fires_its_emit_actions_from_a_cancelled_script
                 timeout_ms: 3_600_000,
             }],
         },
+        conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitFact {
             target_path: p("/alerts/out"),
             schema: schema("alert@1"),
