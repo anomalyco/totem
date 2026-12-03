@@ -11,7 +11,7 @@
 	<key>CFBundleIconFile</key>
 	<string>Totem</string>
 	<key>CFBundleIdentifier</key>
-	<string>dev.totem.app</string>
+	<string>dev.totem.ui</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>

@@ -9,6 +9,8 @@ pub mod approval_words;
 pub mod client;
 pub mod connection;
 pub mod devices;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod first_frame;
 pub mod fixtures;
 pub mod hub_error;
 pub mod integrations;
@@ -497,20 +499,15 @@ pub fn build_app() -> App<State> {
     let init_handle = handle.clone();
     let ready_handle = handle.clone();
 
-    app.init(move || {
-        let startup = crate::store::startup();
-        let mut s = State::new(startup.config, Some(init_handle.clone()));
-        s.persist_connection = !startup.from_env;
-        s.apply_preferences(&saved);
-        s.connect.fixed_address = crate::store::address_is_fixed();
-        if s.connect.open {
-            s.connect.address = rune::TextEdit::new(crate::store::suggested_address());
-        }
-        s
-    })
-    .on_ready(move |_| {
+    #[cfg(not(target_arch = "wasm32"))]
+    let first_frame_prefs = saved.clone();
+    app.init(move || launch_state(Some(init_handle.clone()), &saved))
+    .on_ready(move |_window| {
         #[cfg(target_arch = "wasm32")]
         watch_sign_in_links(ready_handle.clone());
+        // `TOTEM_FIRST_FRAME`: proof that an installed app draws (see first_frame.rs).
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::first_frame::after_first_frame(_window, || launch_state(None, &first_frame_prefs));
         ready_handle.update(|s, _| {
             let effects = s.startup_effects();
             let handle = s.app_handle.clone();
@@ -518,6 +515,20 @@ pub fn build_app() -> App<State> {
             run_effects(handle.as_ref(), &config, effects);
         });
     })
+}
+
+/// The state the app opens with: the saved connection (or the Connect screen) and the saved
+/// display choices.
+fn launch_state(handle: Option<rune::AppHandle<State>>, prefs: &crate::connection::Preferences) -> State {
+    let startup = crate::store::startup();
+    let mut s = State::new(startup.config, handle);
+    s.persist_connection = !startup.from_env;
+    s.apply_preferences(prefs);
+    s.connect.fixed_address = crate::store::address_is_fixed();
+    if s.connect.open {
+        s.connect.address = rune::TextEdit::new(crate::store::suggested_address());
+    }
+    s
 }
 
 /// A `#token=` link pasted into a tab that already runs the app changes only the fragment, so
@@ -550,7 +561,12 @@ pub fn start() {
     #[cfg(not(target_arch = "wasm32"))]
     {
         rune::set_app_id("dev.totem.ui");
-        let _ = rune::set_app_icon(include_bytes!("../assets/totem-icon-512.png").as_slice());
+        // macOS shows app icons as an inset rounded square; the square art is for elsewhere.
+        #[cfg(target_os = "macos")]
+        let icon = include_bytes!("../assets/totem-icon-macos-512.png").as_slice();
+        #[cfg(not(target_os = "macos"))]
+        let icon = include_bytes!("../assets/totem-icon-512.png").as_slice();
+        let _ = rune::set_app_icon(icon);
     }
     build_app().run();
 }

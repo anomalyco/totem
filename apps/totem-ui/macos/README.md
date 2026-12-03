@@ -24,3 +24,18 @@ Developer ID and notarize it; otherwise Gatekeeper on their Mac will refuse to o
 
 The app remembers the hub you connect to in your user config folder, so the bundle itself holds
 no address or access token.
+
+## Checking that it draws
+
+```sh
+apps/totem-ui/macos/check.sh   # opens target/macos/Totem.app, writes target/macos/first-frame.png
+```
+
+`check.sh` opens the bundle the way Finder does, with `TOTEM_FIRST_FRAME=<file.png>` in its
+environment. Once the window has drawn its first frame, the app writes that frame to the PNG,
+and beside it a `.txt` with what the window reported (frames presented, size, scale) and the
+path it ran from, then closes. It works where screen capture is not allowed. The same variable
+works with a plain `open -n --env TOTEM_FIRST_FRAME=/tmp/first.png Totem.app`.
+
+The Dock, Finder and the app switcher show `assets/totem-icon-macos-512.png`, the macOS shape
+of the Totem icon; the menu bar and About take the name and version from `Info.plist`.
