@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod activity;
 pub mod client;
 pub mod connection;
 pub mod devices;

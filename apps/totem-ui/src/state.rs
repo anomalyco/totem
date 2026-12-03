@@ -242,7 +242,7 @@ impl EventFilter {
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "All",
-            Self::Activity => "Changes",
+            Self::Activity => "Device changes",
             Self::Requests => "Requests",
         }
     }
@@ -2009,6 +2009,10 @@ impl State {
                 if is_management_traffic(&ev.path, &ev.schema) {
                     return false;
                 }
+                // The hub's own bookkeeping (integration status, health) is not home activity.
+                if crate::activity::is_hub_housekeeping(&ev.path, &ev.schema) {
+                    return false;
+                }
                 if ev.schema.starts_with("clock.")
                     || ev.schema == "heartbeat@1"
                     || ev.path.starts_with("/adapters/clock")
@@ -2029,9 +2033,9 @@ impl State {
                 }
                 match self.event_filter {
                     EventFilter::All => true,
+                    // What devices reported: their own state changes, nothing anyone asked for.
                     EventFilter::Activity => {
-                        !ev.schema.starts_with("grant.")
-                            && !matches!(ev.kind, EventKind::Rejection { .. })
+                        !ev.schema.starts_with("grant.") && matches!(ev.kind, EventKind::Fact)
                     }
                     EventFilter::Requests => {
                         ev.schema.starts_with("grant.")

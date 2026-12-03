@@ -400,3 +400,37 @@ fn evening_scene() -> Vec<SceneSummary> {
     }]
 }
 
+#[test]
+fn activity_leaves_out_the_hubs_own_bookkeeping_and_filters_by_what_it_shows() {
+    let mut s = State::default();
+    let base = s.events.back().expect("demo activity").clone();
+    let mut status = base.clone();
+    status.id = "0196a1ee-0000-7000-8000-0000000000a9".to_owned();
+    status.path = "/system/integrations/hue".to_owned();
+    status.schema = "integration.status@1".to_owned();
+    status.kind = EventKind::Fact;
+    s.events.push_back(status);
+    assert!(
+        s.filtered_events()
+            .iter()
+            .all(|ev| ev.schema != "integration.status@1"),
+        "integration status belongs in Settings, not Activity"
+    );
+
+    let _ = update(
+        &mut s,
+        Msg::SetEventFilter(crate::state::EventFilter::Activity),
+    );
+    let changes = s.filtered_events();
+    assert!(!changes.is_empty());
+    assert!(changes.iter().all(|ev| matches!(ev.kind, EventKind::Fact)));
+    let _ = update(
+        &mut s,
+        Msg::SetEventFilter(crate::state::EventFilter::Requests),
+    );
+    assert!(
+        s.filtered_events()
+            .iter()
+            .all(|ev| !matches!(ev.kind, EventKind::Fact) || ev.schema.starts_with("grant."))
+    );
+}
