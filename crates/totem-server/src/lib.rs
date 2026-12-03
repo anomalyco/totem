@@ -795,7 +795,12 @@ fn is_api_path(path: &str) -> bool {
 }
 
 /// Unknown routes: the envelope under `/v1`, the web app everywhere else.
-async fn handle_fallback(State(state): State<AppState>, method: Method, uri: Uri) -> Response {
+async fn handle_fallback(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
     let path = uri.path();
     if is_api_path(path) {
         return ApiError::new(
@@ -808,7 +813,7 @@ async fn handle_fallback(State(state): State<AppState>, method: Method, uri: Uri
     if method != Method::GET && method != Method::HEAD {
         return handle_method_not_allowed().await;
     }
-    ui::serve(&state.ui, &method, path).await
+    ui::serve(&state.ui, &method, path, &headers).await
 }
 
 async fn handle_method_not_allowed() -> Response {

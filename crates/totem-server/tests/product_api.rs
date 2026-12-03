@@ -581,6 +581,74 @@ async fn the_web_app_is_served_without_a_token_and_cannot_leave_its_folder() {
 }
 
 #[tokio::test]
+async fn web_app_files_are_compressed_validated_and_never_stale() {
+    use std::io::Read as _;
+
+    let build = WebBuild::new();
+    // A wasm big enough to be worth compressing, and a prebuilt brotli copy of the script.
+    let wasm: Vec<u8> = (0..64 * 1024u32).flat_map(|i| (i % 251).to_le_bytes()).collect();
+    std::fs::write(build.root.join("assets/app_bg.wasm"), &wasm).unwrap();
+    let script = "export const answer = 42;\n".repeat(200);
+    std::fs::write(build.root.join("assets/app.js"), &script).unwrap();
+    std::fs::write(build.root.join("assets/app.js.br"), b"prebuilt brotli").unwrap();
+    let hub = Hub::start(UiAssets::Dir(build.root.clone())).await;
+    let get_with = |path: &'static str, extra: &'static str| async move {
+        raw(hub.addr, &format!("GET {path} HTTP/1.1{extra}"), b"").await
+    };
+
+    // gzip on the fly, with an ETag, Vary and a revalidate-every-time cache policy.
+    let gz = get_with("/assets/app_bg.wasm", "\r\nAccept-Encoding: gzip, deflate").await;
+    assert_eq!(gz.status, 200);
+    assert_eq!(gz.header("content-encoding").as_deref(), Some("gzip"));
+    assert_eq!(gz.header("vary").as_deref(), Some("accept-encoding"));
+    assert_eq!(gz.header("cache-control").as_deref(), Some("no-cache"));
+    assert!(gz.body.len() < wasm.len() / 2, "{} bytes", gz.body.len());
+    let mut unzipped = Vec::new();
+    flate2::read::GzDecoder::new(gz.body.as_slice())
+        .read_to_end(&mut unzipped)
+        .unwrap();
+    assert_eq!(unzipped, wasm);
+    let etag = gz.header("etag").expect("etag");
+
+    // The same copy again answers 304 with no body.
+    let again = raw(
+        hub.addr,
+        &format!("GET /assets/app_bg.wasm HTTP/1.1\r\nAccept-Encoding: gzip\r\nIf-None-Match: {etag}"),
+        b"",
+    )
+    .await;
+    assert_eq!(again.status, 304);
+    assert!(again.body.is_empty());
+
+    // Without Accept-Encoding the plain file comes back, under a different ETag.
+    let plain = get_with("/assets/app_bg.wasm", "").await;
+    assert_eq!(plain.header("content-encoding"), None);
+    assert_eq!(plain.body, wasm);
+    assert_ne!(plain.header("etag"), Some(etag));
+
+    // A prebuilt brotli copy is used when the browser accepts brotli.
+    let br = get_with("/assets/app.js", "\r\nAccept-Encoding: gzip, br").await;
+    assert_eq!(br.header("content-encoding").as_deref(), Some("br"));
+    assert_eq!(br.body, b"prebuilt brotli");
+
+    // index.html is revalidated on every load, so a new build is never served stale.
+    let index = get_with("/", "\r\nAccept-Encoding: gzip").await;
+    assert_eq!(index.header("cache-control").as_deref(), Some("no-cache"));
+    assert!(index.header("etag").is_some());
+    std::fs::write(build.root.join("index.html"), "<!doctype html><title>New build</title>")
+        .unwrap();
+    let old_etag = index.header("etag").unwrap();
+    let reloaded = raw(
+        hub.addr,
+        &format!("GET / HTTP/1.1\r\nIf-None-Match: {old_etag}"),
+        b"",
+    )
+    .await;
+    assert_eq!(reloaded.status, 200);
+    assert!(reloaded.text().contains("New build"));
+}
+
+#[tokio::test]
 async fn every_documented_operation_is_routed() {
     // The committed spec is checked against the generator in totem-protocol; this checks the
     // generator against the router, so a documented route the server lacks fails here.

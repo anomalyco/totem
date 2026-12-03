@@ -7,12 +7,24 @@
 //! that could leave the asset folder (`..`, encoded slashes or backslashes, NUL, dot-files);
 //! the resolved file is then canonicalised and must still sit inside the canonical folder, so
 //! a symlink cannot lead out either.
+//!
+//! Files are sent compressed when the browser accepts it: a prebuilt `<file>.br` or
+//! `<file>.gz` next to the file wins, otherwise text and wasm are gzipped once and kept in
+//! memory. Every file carries an ETag and is revalidated before reuse (`no-cache`), so a new
+//! build is never served stale; only file names that carry a content hash are cached for a
+//! year. The choices are pure functions ([`negotiate`], [`cache_control_for`],
+//! [`etag_matches`]) with unit tests.
 
+use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::{Path as FsPath, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
-use axum::body::Body;
-use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::body::{Body, Bytes};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
+use sha2::{Digest, Sha256};
 
 /// Where the hub finds the web app's built files.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -76,6 +88,148 @@ pub fn content_type_for(file_name: &str) -> &'static str {
         "xml" => "application/xml",
         _ => "application/octet-stream",
     }
+}
+
+/// How a response body is encoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encoding {
+    Identity,
+    Gzip,
+    Brotli,
+}
+
+impl Encoding {
+    fn header(self) -> Option<&'static str> {
+        match self {
+            Self::Identity => None,
+            Self::Gzip => Some("gzip"),
+            Self::Brotli => Some("br"),
+        }
+    }
+
+    fn etag_suffix(self) -> &'static str {
+        match self {
+            Self::Identity => "",
+            Self::Gzip => "-gz",
+            Self::Brotli => "-br",
+        }
+    }
+}
+
+/// The best encoding in `available` that `accept_encoding` allows, by the client's q-values
+/// (ties prefer brotli, then gzip, then none). Identity is always acceptable unless refused.
+pub fn negotiate(accept_encoding: &str, available: &[Encoding]) -> Encoding {
+    let quality = |name: &str| -> Option<f32> {
+        let mut star = None;
+        for item in accept_encoding.split(',') {
+            let mut parts = item.split(';');
+            let coding = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+            let q = parts
+                .filter_map(|p| p.trim().strip_prefix("q="))
+                .find_map(|q| q.trim().parse::<f32>().ok())
+                .unwrap_or(1.0);
+            if coding == name {
+                return Some(q);
+            }
+            if coding == "*" {
+                star = Some(q);
+            }
+        }
+        star
+    };
+    let mut best = Encoding::Identity;
+    let mut best_q = quality("identity").unwrap_or(1.0);
+    for encoding in [Encoding::Brotli, Encoding::Gzip] {
+        if !available.contains(&encoding) {
+            continue;
+        }
+        let q = quality(encoding.header().unwrap_or_default()).unwrap_or(0.0);
+        // A tie with the plain file goes to the compressed form; between two compressed
+        // forms the first (brotli) keeps it.
+        let wins = if best == Encoding::Identity { q >= best_q } else { q > best_q };
+        if q > 0.0 && wins {
+            best = encoding;
+            best_q = q;
+        }
+    }
+    best
+}
+
+/// Whether a file of this type is worth compressing (images and fonts already are).
+pub fn is_compressible(content_type: &str) -> bool {
+    content_type.starts_with("text/")
+        || content_type.starts_with("application/wasm")
+        || content_type.starts_with("application/json")
+        || content_type.starts_with("application/manifest+json")
+        || content_type.starts_with("application/xml")
+        || content_type.starts_with("image/svg+xml")
+}
+
+/// Smallest file compressed on the fly.
+const MIN_COMPRESS_BYTES: usize = 1024;
+
+/// Whether a file name carries a content hash (`app-3f9a1c2b7d.js`), so it can never change.
+fn has_content_hash(file_name: &str) -> bool {
+    file_name
+        .split(['-', '.', '_'])
+        .any(|part| part.len() >= 8 && part.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// `Cache-Control` for a served file: `index.html` and every unhashed file are revalidated
+/// each time (cheap with the ETag), hashed files are kept for a year.
+pub fn cache_control_for(file_name: &str) -> &'static str {
+    if file_name.eq_ignore_ascii_case("index.html") || !has_content_hash(file_name) {
+        "no-cache"
+    } else {
+        "public, max-age=31536000, immutable"
+    }
+}
+
+/// Whether an `If-None-Match` header value names `etag` (weak or strong, or `*`).
+pub fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    let bare = |tag: &str| tag.trim().trim_start_matches("W/").to_owned();
+    let wanted = bare(etag);
+    if_none_match
+        .split(',')
+        .map(bare)
+        .any(|tag| tag == "*" || tag == wanted)
+}
+
+/// One file's validator and, once made, its gzip form, kept until the file changes.
+#[derive(Clone)]
+struct Cached {
+    modified: Option<SystemTime>,
+    len: u64,
+    digest: String,
+    gzip: Option<Bytes>,
+}
+
+/// Upper bound on the bytes the in-memory gzip cache holds before it starts over.
+const MAX_GZIP_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
+fn cache() -> &'static Mutex<HashMap<PathBuf, Cached>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Cached>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_lock() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Cached>> {
+    cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn digest_of(bytes: &[u8]) -> String {
+    let hash = Sha256::digest(bytes);
+    hash.iter().take(12).map(|b| format!("{b:02x}")).collect()
+}
+
+fn gzip(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut encoder = flate2::write::GzEncoder::new(
+        Vec::with_capacity(bytes.len() / 3),
+        flate2::Compression::default(),
+    );
+    encoder.write_all(bytes).ok()?;
+    encoder.finish().ok()
 }
 
 fn hex_value(byte: u8) -> Option<u8> {
@@ -167,8 +321,16 @@ fn not_found() -> Response {
     )
 }
 
+/// A file read from the asset folder.
+struct Asset {
+    bytes: Vec<u8>,
+    name: String,
+    path: PathBuf,
+    modified: Option<SystemTime>,
+}
+
 /// Reads `segments` under `root` if it resolves to a regular file inside `root`.
-async fn read_inside(root: &FsPath, segments: &[String]) -> Option<(Vec<u8>, String)> {
+async fn read_inside(root: &FsPath, segments: &[String]) -> Option<Asset> {
     let canonical_root = tokio::fs::canonicalize(root).await.ok()?;
     let mut candidate = canonical_root.clone();
     for segment in segments {
@@ -187,21 +349,140 @@ async fn read_inside(root: &FsPath, segments: &[String]) -> Option<(Vec<u8>, Str
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    Some((bytes, name))
+    Some(Asset {
+        bytes,
+        name,
+        modified: metadata.modified().ok(),
+        path: resolved,
+    })
+}
+
+/// A prebuilt compressed copy next to `asset` (`<name><suffix>`), when it is at least as new.
+async fn sibling(root: &FsPath, segments: &[String], suffix: &str, asset: &Asset) -> Option<Vec<u8>> {
+    let mut with_suffix = segments.to_vec();
+    let last = with_suffix.last_mut()?;
+    last.push_str(suffix);
+    let found = read_inside(root, &with_suffix).await?;
+    match (found.modified, asset.modified) {
+        (Some(compressed), Some(original)) if compressed < original => None,
+        _ => Some(found.bytes),
+    }
+}
+
+/// The asset's digest and gzip form, from the cache while the file is unchanged.
+async fn cached(asset: &Asset, want_gzip: bool) -> Cached {
+    let len = asset.bytes.len() as u64;
+    let hit = cache_lock()
+        .get(&asset.path)
+        .filter(|c| c.modified == asset.modified && c.len == len)
+        .cloned();
+    let mut entry = match hit {
+        Some(entry) => entry,
+        None => Cached {
+            modified: asset.modified,
+            len,
+            digest: digest_of(&asset.bytes),
+            gzip: None,
+        },
+    };
+    if want_gzip && entry.gzip.is_none() {
+        let bytes = asset.bytes.clone();
+        entry.gzip = tokio::task::spawn_blocking(move || gzip(&bytes))
+            .await
+            .ok()
+            .flatten()
+            .map(Bytes::from);
+    }
+    let mut map = cache_lock();
+    let held: usize = map
+        .values()
+        .filter_map(|c| c.gzip.as_ref().map(|g| g.len()))
+        .sum();
+    if held > MAX_GZIP_CACHE_BYTES {
+        map.clear();
+    }
+    map.insert(asset.path.clone(), entry.clone());
+    entry
+}
+
+/// Answers with `asset`: compressed when accepted, `304` when the client's copy is current.
+async fn file_response(
+    root: &FsPath,
+    segments: &[String],
+    asset: Asset,
+    content_type: &'static str,
+    headers: &HeaderMap,
+) -> Response {
+    let accept = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let compressible = is_compressible(content_type);
+    let (mut brotli, mut gzipped) = (None, None);
+    let mut available = Vec::new();
+    if compressible && !accept.is_empty() {
+        brotli = sibling(root, segments, ".br", &asset).await;
+        gzipped = sibling(root, segments, ".gz", &asset).await;
+        if brotli.is_some() {
+            available.push(Encoding::Brotli);
+        }
+        if gzipped.is_some() || asset.bytes.len() >= MIN_COMPRESS_BYTES {
+            available.push(Encoding::Gzip);
+        }
+    }
+    let chosen = negotiate(accept, &available);
+    let entry = cached(&asset, chosen == Encoding::Gzip && gzipped.is_none()).await;
+    // Whatever cannot be produced (a failed on-the-fly gzip) falls back to the plain file.
+    let (encoding, body) = match (chosen, brotli, gzipped, &entry.gzip) {
+        (Encoding::Brotli, Some(prebuilt), _, _) => (Encoding::Brotli, Bytes::from(prebuilt)),
+        (Encoding::Gzip, _, Some(prebuilt), _) => (Encoding::Gzip, Bytes::from(prebuilt)),
+        (Encoding::Gzip, _, None, Some(made)) => (Encoding::Gzip, made.clone()),
+        _ => (Encoding::Identity, Bytes::from(asset.bytes)),
+    };
+    let etag = format!("\"{}{}\"", entry.digest, encoding.etag_suffix());
+    let not_modified = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|value| etag_matches(value, &etag));
+    let mut response = if not_modified {
+        plain_response(StatusCode::NOT_MODIFIED, content_type, Body::empty())
+    } else {
+        plain_response(StatusCode::OK, content_type, Body::from(body))
+    };
+    let out = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(&etag) {
+        out.insert(header::ETAG, value);
+    }
+    out.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(cache_control_for(&asset.name)),
+    );
+    if compressible {
+        out.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    }
+    if let Some(coding) = encoding.header() {
+        out.insert(header::CONTENT_ENCODING, HeaderValue::from_static(coding));
+    }
+    response
 }
 
 /// Answers a non-`/v1` request: a static file, the app's `index.html`, or the
 /// "not installed" page.
-pub async fn serve(assets: &UiAssets, method: &Method, request_path: &str) -> Response {
+pub async fn serve(
+    assets: &UiAssets,
+    method: &Method,
+    request_path: &str,
+    headers: &HeaderMap,
+) -> Response {
     let head_only = method == Method::HEAD;
-    let mut response = serve_inner(assets, request_path).await;
+    let mut response = serve_inner(assets, request_path, headers).await;
     if head_only {
         *response.body_mut() = Body::empty();
     }
     response
 }
 
-async fn serve_inner(assets: &UiAssets, request_path: &str) -> Response {
+async fn serve_inner(assets: &UiAssets, request_path: &str, headers: &HeaderMap) -> Response {
     let Some(segments) = asset_segments(request_path) else {
         return not_found();
     };
@@ -216,16 +497,15 @@ async fn serve_inner(assets: &UiAssets, request_path: &str) -> Response {
         }
         UiAssets::Dir(root) => root,
     };
-    if let Some((bytes, name)) = read_inside(root, &segments).await {
-        return plain_response(StatusCode::OK, content_type_for(&name), Body::from(bytes));
+    if let Some(asset) = read_inside(root, &segments).await {
+        let content_type = content_type_for(&asset.name);
+        return file_response(root, &segments, asset, content_type, headers).await;
     }
     if is_app_route(&segments) {
-        if let Some((bytes, _)) = read_inside(root, &["index.html".to_owned()]).await {
-            return plain_response(
-                StatusCode::OK,
-                "text/html; charset=utf-8",
-                Body::from(bytes),
-            );
+        let index = ["index.html".to_owned()];
+        if let Some(asset) = read_inside(root, &index).await {
+            let content_type = "text/html; charset=utf-8";
+            return file_response(root, &index, asset, content_type, headers).await;
         }
         // A folder was configured but holds no app: say so instead of an empty 404.
         return not_installed(StatusCode::OK);
@@ -277,5 +557,41 @@ mod tests {
         );
         assert!(is_app_route(&["devices".to_owned(), "kitchen".to_owned()]));
         assert!(!is_app_route(&["missing.js".to_owned()]));
+    }
+
+    #[test]
+    fn encoding_follows_the_clients_preference() {
+        let both = [Encoding::Brotli, Encoding::Gzip];
+        assert_eq!(negotiate("gzip, deflate, br", &both), Encoding::Brotli);
+        assert_eq!(negotiate("gzip, deflate, br", &[Encoding::Gzip]), Encoding::Gzip);
+        assert_eq!(negotiate("br;q=0.5, gzip", &both), Encoding::Gzip);
+        assert_eq!(negotiate("gzip;q=0", &[Encoding::Gzip]), Encoding::Identity);
+        assert_eq!(negotiate("", &both), Encoding::Identity);
+        assert_eq!(negotiate("*", &[Encoding::Gzip]), Encoding::Gzip);
+        assert_eq!(negotiate("identity", &both), Encoding::Identity);
+        assert_eq!(negotiate("gzip", &[]), Encoding::Identity);
+    }
+
+    #[test]
+    fn index_is_always_revalidated_and_only_hashed_files_are_kept() {
+        assert_eq!(cache_control_for("index.html"), "no-cache");
+        assert_eq!(cache_control_for("app_bg.wasm"), "no-cache");
+        assert_eq!(cache_control_for("app.js"), "no-cache");
+        assert_eq!(
+            cache_control_for("app-3f9a1c2b7d.js"),
+            "public, max-age=31536000, immutable"
+        );
+        assert!(is_compressible("application/wasm"));
+        assert!(is_compressible("text/html; charset=utf-8"));
+        assert!(!is_compressible("image/png"));
+        assert!(!is_compressible("font/woff2"));
+    }
+
+    #[test]
+    fn etags_match_weak_strong_and_any() {
+        assert!(etag_matches("\"abc\"", "\"abc\""));
+        assert!(etag_matches("W/\"abc\", \"def\"", "\"abc\""));
+        assert!(etag_matches("*", "\"abc\""));
+        assert!(!etag_matches("\"abc-gz\"", "\"abc\""));
     }
 }
