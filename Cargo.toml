@@ -57,6 +57,13 @@ members = [
     "crates/totem-cli",
     "crates/totem-adapter-camera",
     "crates/totem-adapter-voice",
+    "crates/totem-adapter-tuya",
+    "crates/totem-adapter-frigate",
+    "crates/totem-adapter-solar",
+    "crates/totem-adapter-ev",
+    "crates/totem-adapter-irrigation",
+    "crates/totem-adapter-vacuum",
+    "crates/totem-adapter-ups",
     "examples/simulated-home",
 ]
 

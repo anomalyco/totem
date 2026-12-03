@@ -485,6 +485,158 @@ impl DiscoveryCatalog {
                     properties_equals: BTreeMap::new(),
                     properties_contains: BTreeMap::new(),
                 },
+                // Wave 3 local adapters.
+                //
+                // Two of the seven declare no fingerprint at all, and a rule that could never
+                // match would only tell a host this adapter owns a service nobody announced:
+                //
+                // - `totem-adapter-tuya` is found on its own UDP surface (plaintext on 6666,
+                //   encrypted on 6667, a solicitation answered on 7000), which is neither mDNS
+                //   nor SSDP and therefore cannot be expressed here.
+                // - `totem-adapter-irrigation` is identified by probing the controller's own
+                //   status document, so an announcement would be redundant.
+                //
+                // The remaining five ship the fingerprints below.
+                //
+                // Enphase Envoy / IQ Gateway. `_enphase-envoy._tcp` is confirmed by an observed
+                // Zeroconf capture and by two independent integrations, so the service type is
+                // the whole fingerprint and no TXT key is required. No SSDP rule: none of the
+                // three solar dialects is known to announce over UPnP.
+                CatalogRule {
+                    adapter_id: "totem-adapter-solar".to_string(),
+                    rule_name: "mdns-enphase-envoy".to_string(),
+                    display_name: "Local solar and energy meter".to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Mdns,
+                    service_type: Some("_enphase-envoy._tcp".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
+                // OpenEVSE WiFi gateway. `_openevse._tcp` is announced by the firmware itself,
+                // so the service type is authoritative. OCPP 1.6J has no discovery mechanism at
+                // all, so no rule may claim it.
+                CatalogRule {
+                    adapter_id: "totem-adapter-ev".to_string(),
+                    rule_name: "mdns-openevse".to_string(),
+                    display_name: "OpenEVSE / OCPP 1.6J EV charger".to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Mdns,
+                    service_type: Some("_openevse._tcp".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
+                // The same gateway also advertises `_http._tcp`. The service type is verified but
+                // keying on an instance name that starts with `openevse` is inferred from the
+                // hostname convention, so this rule is a weaker hint than `mdns-openevse` and is
+                // kept separate so a host can weight it differently. The instance prefix is what
+                // stops it from attributing every HTTP service on the LAN.
+                CatalogRule {
+                    adapter_id: "totem-adapter-ev".to_string(),
+                    rule_name: "mdns-http-openevse".to_string(),
+                    display_name: "OpenEVSE / OCPP 1.6J EV charger (inferred: confirm the address)"
+                        .to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Mdns,
+                    service_type: Some("_http._tcp".to_string()),
+                    instance_prefix: Some("openevse".to_string()),
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
+                // Frigate NVR and Reolink cameras. **All three rules are unverified hints:**
+                // neither vendor documents an mDNS or SSDP announcement, and Reolink's
+                // authoritative fingerprint is ONVIF WS-Discovery, which no catalog rule can
+                // express. An operator configures the address directly.
+                CatalogRule {
+                    adapter_id: "totem-adapter-frigate".to_string(),
+                    rule_name: "mdns-frigate-nvr".to_string(),
+                    display_name: "Frigate NVR (unverified: configure the address)".to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Mdns,
+                    service_type: Some("_http._tcp".to_string()),
+                    instance_prefix: Some("frigate".to_string()),
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
+                CatalogRule {
+                    adapter_id: "totem-adapter-frigate".to_string(),
+                    rule_name: "mdns-reolink-camera".to_string(),
+                    display_name: "Reolink camera or NVR (unverified: configure the address)"
+                        .to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Mdns,
+                    service_type: Some("_rtsp._tcp".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::from([(
+                        "model".to_string(),
+                        "reolink".to_string(),
+                    )]),
+                },
+                CatalogRule {
+                    adapter_id: "totem-adapter-frigate".to_string(),
+                    rule_name: "ssdp-reolink-camera".to_string(),
+                    display_name: "Reolink camera or NVR (unverified: configure the address)"
+                        .to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Ssdp,
+                    service_type: Some("upnp:rootdevice".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::from([(
+                        "server".to_string(),
+                        "reolink".to_string(),
+                    )]),
+                },
+                // Network UPS Tools data server. `_upsd._tcp` is the service type NUT's own
+                // scanner browses, so the service type alone is the fingerprint and no TXT key is
+                // required: a server that publishes without `device_list` is still worth probing.
+                // mDNS is a build-time option in NUT (`--with-avahi`), so a match is a hint and
+                // an operator configures the address when passive discovery finds nothing. NUT
+                // speaks no SSDP, so no SSDP rule is declared.
+                CatalogRule {
+                    adapter_id: "totem-adapter-ups".to_string(),
+                    rule_name: "mdns-nut-upsd".to_string(),
+                    display_name: "NUT UPS Server".to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Mdns,
+                    service_type: Some("_upsd._tcp".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
+                // Valetudo robot vacuum. **Both rules are unverified hints:** Valetudo is not
+                // documented to run an mDNS responder or to answer `M-SEARCH`, so a robot may
+                // never appear through either. The authoritative fingerprint is the protocol
+                // itself (`GET /api/v2/robot/state`), which no catalog rule can express.
+                CatalogRule {
+                    adapter_id: "totem-adapter-vacuum".to_string(),
+                    rule_name: "mdns-valetudo".to_string(),
+                    display_name: "Valetudo Robot Vacuum (unverified: configure the address)"
+                        .to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Mdns,
+                    service_type: Some("_valetudo._tcp".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
+                CatalogRule {
+                    adapter_id: "totem-adapter-vacuum".to_string(),
+                    rule_name: "ssdp-valetudo".to_string(),
+                    display_name: "Valetudo Robot Vacuum (unverified: configure the address)"
+                        .to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Ssdp,
+                    service_type: None,
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::from([(
+                        "server".to_string(),
+                        "valetudo".to_string(),
+                    )]),
+                },
             ],
         }
     }
@@ -832,6 +984,147 @@ mod tests {
     }
 
     #[test]
+    fn builtin_rules_cover_the_wave_three_local_adapters() {
+        let catalog = DiscoveryCatalog::default_builtin();
+        let empty = BTreeMap::new();
+
+        // Tuya and irrigation declare no passive fingerprint at all: neither can be expressed as
+        // an mDNS or SSDP rule, so no rule may claim them.
+        for adapter_id in ["totem-adapter-tuya", "totem-adapter-irrigation"] {
+            assert!(
+                !catalog
+                    .rules
+                    .iter()
+                    .any(|rule| rule.adapter_id == adapter_id),
+                "{adapter_id} must declare no catalog rule"
+            );
+        }
+
+        // Enphase Envoy: the service type is the whole fingerprint, and the unconfirmed
+        // SolarEdge service type is deliberately absent.
+        let envoy = catalog.match_service(
+            DiscoveryTransport::Mdns,
+            "_enphase-envoy._tcp.local.",
+            "envoy-1234._enphase-envoy._tcp.local.",
+            &empty,
+        );
+        assert_eq!(envoy.len(), 1, "{envoy:?}");
+        assert_eq!(envoy[0].adapter_id, "totem-adapter-solar");
+        assert_eq!(envoy[0].rule_name, "mdns-enphase-envoy");
+        assert!(catalog
+            .match_service(
+                DiscoveryTransport::Mdns,
+                "_solaredge-modbus._tcp.local.",
+                "inverter._solaredge-modbus._tcp.local.",
+                &empty,
+            )
+            .is_empty());
+
+        // OpenEVSE: the authoritative service type, plus the weaker `_http._tcp` rule that only
+        // attributes an instance whose name starts with `openevse`.
+        let openevse = catalog.match_service(
+            DiscoveryTransport::Mdns,
+            "_openevse._tcp.local.",
+            "openevse-abcd._openevse._tcp.local.",
+            &empty,
+        );
+        assert_eq!(openevse.len(), 1, "{openevse:?}");
+        assert_eq!(openevse[0].adapter_id, "totem-adapter-ev");
+        assert_eq!(openevse[0].rule_name, "mdns-openevse");
+
+        let openevse_http = catalog.match_service(
+            DiscoveryTransport::Mdns,
+            "_http._tcp.local.",
+            "openevse-abcd._http._tcp.local.",
+            &empty,
+        );
+        assert_eq!(openevse_http.len(), 1, "{openevse_http:?}");
+        assert_eq!(openevse_http[0].rule_name, "mdns-http-openevse");
+
+        // An unrelated HTTP service is attributed to neither OpenEVSE nor Frigate.
+        assert!(catalog
+            .match_service(
+                DiscoveryTransport::Mdns,
+                "_http._tcp.local.",
+                "printer._http._tcp.local.",
+                &empty,
+            )
+            .is_empty());
+
+        // Frigate and Reolink: three unverified hints, each marked as such.
+        let frigate = catalog.match_service(
+            DiscoveryTransport::Mdns,
+            "_http._tcp.local.",
+            "frigate._http._tcp.local.",
+            &empty,
+        );
+        assert_eq!(frigate.len(), 1, "{frigate:?}");
+        assert_eq!(frigate[0].adapter_id, "totem-adapter-frigate");
+        assert_eq!(frigate[0].rule_name, "mdns-frigate-nvr");
+        assert!(frigate[0].display_name.contains("unverified"));
+
+        let reolink = catalog.match_service(
+            DiscoveryTransport::Mdns,
+            "_rtsp._tcp.local.",
+            "front-door._rtsp._tcp.local.",
+            &BTreeMap::from([("model".to_string(), "Reolink RLC-810A".to_string())]),
+        );
+        assert_eq!(reolink.len(), 1, "{reolink:?}");
+        assert_eq!(reolink[0].rule_name, "mdns-reolink-camera");
+
+        // An RTSP service that names another model is deliberately left unattributed.
+        assert!(catalog
+            .match_service(
+                DiscoveryTransport::Mdns,
+                "_rtsp._tcp.local.",
+                "front-door._rtsp._tcp.local.",
+                &BTreeMap::from([("model".to_string(), "SomeOtherCamera".to_string())]),
+            )
+            .is_empty());
+
+        let reolink_ssdp = catalog.match_service(
+            DiscoveryTransport::Ssdp,
+            "upnp:rootdevice",
+            "uuid:reolink-001::upnp:rootdevice",
+            &BTreeMap::from([("server".to_string(), "Reolink/1.0".to_string())]),
+        );
+        assert_eq!(reolink_ssdp.len(), 1, "{reolink_ssdp:?}");
+        assert_eq!(reolink_ssdp[0].rule_name, "ssdp-reolink-camera");
+
+        // NUT: the service type alone, with no TXT key required.
+        let ups = catalog.match_service(
+            DiscoveryTransport::Mdns,
+            "_upsd._tcp.local.",
+            "nut._upsd._tcp.local.",
+            &empty,
+        );
+        assert_eq!(ups.len(), 1, "{ups:?}");
+        assert_eq!(ups[0].adapter_id, "totem-adapter-ups");
+        assert_eq!(ups[0].rule_name, "mdns-nut-upsd");
+
+        // Valetudo: one mDNS rule and one SSDP rule, both unverified hints.
+        let valetudo = catalog.match_service(
+            DiscoveryTransport::Mdns,
+            "_valetudo._tcp.local.",
+            "robot._valetudo._tcp.local.",
+            &empty,
+        );
+        assert_eq!(valetudo.len(), 1, "{valetudo:?}");
+        assert_eq!(valetudo[0].adapter_id, "totem-adapter-vacuum");
+        assert_eq!(valetudo[0].rule_name, "mdns-valetudo");
+        assert!(valetudo[0].display_name.contains("unverified"));
+
+        let valetudo_ssdp = catalog.match_service(
+            DiscoveryTransport::Ssdp,
+            "upnp:rootdevice",
+            "uuid:valetudo-001::upnp:rootdevice",
+            &BTreeMap::from([("server".to_string(), "Valetudo/2024.01".to_string())]),
+        );
+        assert_eq!(valetudo_ssdp.len(), 1, "{valetudo_ssdp:?}");
+        assert_eq!(valetudo_ssdp[0].rule_name, "ssdp-valetudo");
+    }
+
+    #[test]
     fn no_builtin_rule_is_declared_twice() {
         let catalog = DiscoveryCatalog::default_builtin();
         let mut seen: Vec<(&str, &str)> = Vec::new();
@@ -839,6 +1132,18 @@ mod tests {
             let key = (rule.adapter_id.as_str(), rule.rule_name.as_str());
             assert!(!seen.contains(&key), "duplicate rule {key:?}");
             seen.push(key);
+        }
+
+        // A rule name is also the identity a host reports and a third-party manifest may
+        // collide with, so no two built-in rules may share one even across adapters.
+        let mut names: Vec<&str> = Vec::new();
+        for rule in &catalog.rules {
+            assert!(
+                !names.contains(&rule.rule_name.as_str()),
+                "rule name '{}' is declared by more than one built-in rule",
+                rule.rule_name
+            );
+            names.push(rule.rule_name.as_str());
         }
     }
 }

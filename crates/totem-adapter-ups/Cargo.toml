@@ -1,0 +1,27 @@
+[package]
+name = "totem-adapter-ups"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room local UPS adapter for Totem over the Network UPS Tools (NUT) upsd line protocol on TCP port 3493: a pure-functional wire codec and reducer (ups.status@1, battery@1, power@1) plus a thin async totem-core Adapter shell with LAN-only egress and no credential."
+
+[features]
+default = ["host"]
+host = [
+    "dep:parking_lot",
+    "dep:tokio",
+    "dep:tracing",
+]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }
+parking_lot = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio.workspace = true

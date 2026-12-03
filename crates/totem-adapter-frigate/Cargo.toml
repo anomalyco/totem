@@ -1,0 +1,24 @@
+[package]
+name = "totem-adapter-frigate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room local-first Frigate NVR and Reolink camera adapter for Totem: a pure-functional codec and reducer (motion@1, detection@1, doorbell.ring@1, availability@1 and credential-free camera.snapshot@1 metadata) plus a thin LAN-only HTTP shell."
+
+[dependencies]
+chrono.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+totem-adapter-camera = { path = "../totem-adapter-camera" }
+totem-adapter-sdk = { path = "../totem-adapter-sdk" }
+totem-adapter-vault = { path = "../totem-adapter-vault" }
+totem-core = { path = "../totem-core" }
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

@@ -18,8 +18,11 @@
 //!   `notify.channels[].user_secret_handle`, `shelly.devices[].secret_handle`,
 //!   `media.secret_handle`, `calendar.secret_handle`,
 //!   `camera.cameras[].secret_handle`, `tplink.devices[].secret_handle`,
-//!   `appletv.devices[].secret_handle`, `unifi.secret_handle` and
-//!   `tv.televisions[].secret_handle`
+//!   `appletv.devices[].secret_handle`, `unifi.secret_handle`,
+//!   `tv.televisions[].secret_handle`, `tuya.devices[].secret_handle`,
+//!   `frigate.sources[].secret_handle`, `solar.devices[].secret_handle`,
+//!   `ev.chargers[].secret_handle` and
+//!   `irrigation.controllers[].secret_handle`
 //!   must instead be opaque `secret://`
 //!   Vault references: the cleartext stays in the sealed Vault and only the
 //!   reference is written here.
@@ -88,7 +91,8 @@ const REDACTED: &str = "[REDACTED]";
 ///
 /// - passive / read-only / onboarding Adapters: `vault`, `recorder`, `clock`,
 ///   `sun`, `weather`, `discovery`, `setup`, `presence`, `energy`, `notify`,
-///   `diagnostics`, `calendar`, `http`, `unifi` and `ble`;
+///   `diagnostics`, `calendar`, `http`, `unifi`, `ble`, `frigate`, `solar` and
+///   `ups`;
 /// - `ha_bridge` with `read_only = true`.
 ///
 /// `http` is passive with respect to the house: it only receives inbound webhooks and
@@ -101,6 +105,12 @@ const REDACTED: &str = "[REDACTED]";
 /// mirroring an existing controller through it writes nothing. The BLE Adapter is a
 /// passive advertisement decoder with no egress at all: it reads what is already on the
 /// air (or on the bus under `ble.bus_source_glob`) and emits sensor facts.
+///
+/// `frigate`, `solar` and `ups` are read-only in the same sense: none of the three
+/// accepts a Request schema or exposes an actuator. Frigate publishes motion, detection
+/// and doorbell facts and credential-free snapshot metadata; solar publishes meter and
+/// inverter readings; UPS publishes unit status, battery and power. A mirror that reads
+/// them writes nothing to the house.
 ///
 /// `setup` is optional in this mode. Its steps only contact strictly local
 /// targets, but a Hue or Lutron link-button pairing still presses the local
@@ -116,7 +126,7 @@ const REDACTED: &str = "[REDACTED]";
 /// `esphome`, `zwave`, `matter`, `aladdin`, `federation.hub`,
 /// `federation.edge`, `config`, `backup`, `helpers`, `shelly`, `media`,
 /// `camera`, `voice`, `zigbee`, `sonos`, `tplink`, `wled`, `lifx`, `appletv`,
-/// `cast` and `tv`.
+/// `cast`, `tv`, `tuya`, `ev`, `irrigation` and `vacuum`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SafetyProfile {
@@ -546,6 +556,20 @@ pub struct DaemonConfig {
     pub ble: Option<BleSection>,
     /// Optional Smart TV (webOS / Tizen / Bravia / Roku) Adapter section.
     pub tv: Option<TvSection>,
+    /// Optional Tuya local LAN Adapter section.
+    pub tuya: Option<TuyaSection>,
+    /// Optional read-only Frigate NVR / Reolink camera Adapter section.
+    pub frigate: Option<FrigateSection>,
+    /// Optional read-only local solar and smart-meter Adapter section.
+    pub solar: Option<SolarSection>,
+    /// Optional local EV charger (OCPP 1.6J / OpenEVSE) Adapter section.
+    pub ev: Option<EvSection>,
+    /// Optional OpenSprinkler irrigation Adapter section.
+    pub irrigation: Option<IrrigationSection>,
+    /// Optional Valetudo robot vacuum Adapter section.
+    pub vacuum: Option<VacuumSection>,
+    /// Optional read-only Network UPS Tools Adapter section.
+    pub ups: Option<UpsSection>,
 }
 
 impl DaemonConfig {
@@ -836,7 +860,7 @@ max_discovered_candidates = 128
             }
             if let Some(section) = first_write_adapter_section(self) {
                 return Err(ConfigError::Validation(format!(
-                    "[{section}] writes to or actuates the house and must not be enabled when daemon.safety_profile is 'side_by_side_readonly'; allowed sections are vault, recorder, clock, sun, weather, discovery, setup, presence, energy, notify, diagnostics, calendar, and [ha_bridge] with read_only = true"
+                    "[{section}] writes to or actuates the house and must not be enabled when daemon.safety_profile is 'side_by_side_readonly'; allowed sections are vault, recorder, clock, sun, weather, discovery, setup, presence, energy, notify, diagnostics, calendar, frigate, solar, ups, and [ha_bridge] with read_only = true"
                 )));
             }
         }
@@ -1336,6 +1360,34 @@ max_discovered_candidates = 128
             validate_tv_section(section, &mut adapter_names)?;
         }
 
+        if let Some(section) = &self.tuya {
+            validate_tuya_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.frigate {
+            validate_frigate_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.solar {
+            validate_solar_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.ev {
+            validate_ev_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.irrigation {
+            validate_irrigation_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.vacuum {
+            validate_vacuum_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.ups {
+            validate_ups_section(section, &mut adapter_names)?;
+        }
+
         require_vault_for_secret_handles(self)?;
 
         Ok(())
@@ -1429,6 +1481,55 @@ fn require_vault_for_secret_handles(config: &DaemonConfig) -> Result<(), ConfigE
             .any(|television| secret_handle_of(television.secret_handle.as_deref()).is_some())
         {
             declared.push("tv.televisions[].secret_handle");
+        }
+    }
+    if let Some(section) = config.tuya.as_ref().filter(|section| section.enabled) {
+        if section
+            .devices
+            .iter()
+            .any(|device| secret_handle_of(device.secret_handle.as_deref()).is_some())
+        {
+            declared.push("tuya.devices[].secret_handle");
+        }
+    }
+    if let Some(section) = config.frigate.as_ref().filter(|section| section.enabled) {
+        if section
+            .sources
+            .iter()
+            .any(|source| secret_handle_of(source.secret_handle.as_deref()).is_some())
+        {
+            declared.push("frigate.sources[].secret_handle");
+        }
+    }
+    if let Some(section) = config.solar.as_ref().filter(|section| section.enabled) {
+        if section
+            .devices
+            .iter()
+            .any(|device| secret_handle_of(device.secret_handle.as_deref()).is_some())
+        {
+            declared.push("solar.devices[].secret_handle");
+        }
+    }
+    if let Some(section) = config.ev.as_ref().filter(|section| section.enabled) {
+        if section
+            .chargers
+            .iter()
+            .any(|charger| secret_handle_of(charger.secret_handle.as_deref()).is_some())
+        {
+            declared.push("ev.chargers[].secret_handle");
+        }
+    }
+    if let Some(section) = config
+        .irrigation
+        .as_ref()
+        .filter(|section| section.enabled)
+    {
+        if section
+            .controllers
+            .iter()
+            .any(|controller| secret_handle_of(controller.secret_handle.as_deref()).is_some())
+        {
+            declared.push("irrigation.controllers[].secret_handle");
         }
     }
     if declared.is_empty() {
@@ -3428,8 +3529,8 @@ fn validate_homekit_controller_section(
 /// [`SafetyProfile::SideBySideReadonly`]. Passive / read-only / onboarding
 /// sections (`vault`, `recorder`, `clock`, `sun`, `weather`, `discovery`,
 /// `setup`, `presence`, `energy`, `notify`, `diagnostics`, `calendar`, `http`,
-/// `unifi`, `ble`, and `ha_bridge` with `read_only = true`) are deliberately
-/// absent from this list.
+/// `unifi`, `ble`, `frigate`, `solar`, `ups`, and `ha_bridge` with
+/// `read_only = true`) are deliberately absent from this list.
 fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'static str> {
     let hub_enabled = config
         .federation
@@ -3442,7 +3543,7 @@ fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'static str> {
         .and_then(|federation| federation.edge.as_ref())
         .is_some_and(|edge| edge.enabled);
 
-    let candidates: [(&'static str, bool); 28] = [
+    let candidates: [(&'static str, bool); 32] = [
         ("flows", config.flows.enabled),
         ("hue", config.hue.as_ref().is_some_and(|s| s.enabled)),
         ("lutron", config.lutron.as_ref().is_some_and(|s| s.enabled)),
@@ -3499,6 +3600,13 @@ fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'static str> {
         ),
         ("cast", config.cast.as_ref().is_some_and(|s| s.enabled)),
         ("tv", config.tv.as_ref().is_some_and(|s| s.enabled)),
+        ("tuya", config.tuya.as_ref().is_some_and(|s| s.enabled)),
+        ("ev", config.ev.as_ref().is_some_and(|s| s.enabled)),
+        (
+            "irrigation",
+            config.irrigation.as_ref().is_some_and(|s| s.enabled),
+        ),
+        ("vacuum", config.vacuum.as_ref().is_some_and(|s| s.enabled)),
     ];
 
     candidates
@@ -6452,6 +6560,1196 @@ pub struct VoiceSection {
     pub tts: Option<VoiceTtsSection>,
 }
 
+/// One Tuya device on the local LAN.
+///
+/// The device's local key is its only secret and it is mandatory: the Adapter cannot be built
+/// without one, so `secret_handle` must name an opaque `secret://` Vault reference.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct TuyaDevice {
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this device owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Device host: a private IPv4 literal or a hostname the shell resolves and re-checks.
+    pub host: String,
+    /// Device port; `0` means the protocol's default port (6668).
+    pub port: u16,
+    /// Which local protocol revision the device speaks: `"3.3"`, `"3.4"` or `"3.5"`.
+    pub version: String,
+    /// Optional device identifier request documents carry.
+    pub device_id: Option<String>,
+    /// Optional `uid` member request documents carry.
+    pub uid: Option<String>,
+    /// Opaque `secret://` handle holding the device's local key. Required when enabled.
+    pub secret_handle: Option<String>,
+    /// Data-point to Totem mapping, as the JSON document `DpMap::from_json` reads.
+    pub dp_map: String,
+    /// Interval between polls in seconds.
+    pub poll_interval_secs: u64,
+    /// Interval between heartbeats on an open connection in seconds.
+    pub heartbeat_interval_secs: u64,
+    /// Per-exchange timeout in seconds.
+    pub request_timeout_secs: u64,
+    /// Strictly local CIDRs the device may be reached on.
+    pub allowed_cidrs: Vec<String>,
+}
+
+impl Default for TuyaDevice {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            owned_prefix: String::new(),
+            host: String::new(),
+            port: 0,
+            version: "3.3".to_string(),
+            device_id: None,
+            uid: None,
+            secret_handle: None,
+            dp_map: String::new(),
+            poll_interval_secs: totem_adapter_tuya::DEFAULT_POLL_INTERVAL.as_secs(),
+            heartbeat_interval_secs: totem_adapter_tuya::DEFAULT_HEARTBEAT_INTERVAL.as_secs(),
+            request_timeout_secs: totem_adapter_tuya::DEFAULT_REQUEST_TIMEOUT.as_secs(),
+            allowed_cidrs: totem_adapter_tuya::DEFAULT_DEVICE_CIDRS
+                .iter()
+                .map(|cidr| (*cidr).to_string())
+                .collect(),
+        }
+    }
+}
+
+impl fmt::Debug for TuyaDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TuyaDevice")
+            .field("name", &self.name)
+            .field("owned_prefix", &self.owned_prefix)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("version", &self.version)
+            .field("device_id", &self.device_id)
+            .field("uid", &self.uid)
+            .field(
+                "secret_handle",
+                &self.secret_handle.as_ref().map(|_| REDACTED),
+            )
+            .field("dp_map", &self.dp_map)
+            .field("poll_interval_secs", &self.poll_interval_secs)
+            .field("heartbeat_interval_secs", &self.heartbeat_interval_secs)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("allowed_cidrs", &self.allowed_cidrs)
+            .finish()
+    }
+}
+
+/// Tuya local LAN Adapter settings: one Adapter per declared device.
+///
+/// A device mapping can bind a `blind@1` surface, which actuates a physical barrier, and
+/// `switch@1`, `outlet@1`, `brightness@1`, `color@1`, `color_temp@1` and `fan@1` all accept
+/// Requests, so this section is refused under [`SafetyProfile::SideBySideReadonly`].
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct TuyaSection {
+    /// Whether the Adapters are started.
+    pub enabled: bool,
+    /// Declared devices.
+    pub devices: Vec<TuyaDevice>,
+}
+
+/// One Frigate NVR or Reolink camera channel.
+///
+/// The Adapter accepts no Request at all, so this section is safe under
+/// [`SafetyProfile::SideBySideReadonly`]. A credential is optional: Frigate's internal port is
+/// unauthenticated and a Reolink unit without a web password needs none.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct FrigateSource {
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this source owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Which device family is addressed: `"frigate"` or `"reolink"`.
+    pub backend: String,
+    /// Device host: a local address literal or a `.local` name, never a port.
+    pub host: String,
+    /// Device port; `0` means the backend's default port.
+    pub port: u16,
+    /// Reolink channel index; ignored for Frigate.
+    pub channel: u32,
+    /// Camera ids to track; empty means every camera the source names.
+    pub camera_allowlist: Vec<String>,
+    /// The MQTT topic prefix Frigate publishes under.
+    pub topic_prefix: String,
+    /// Optional opaque `secret://` handle holding this source's credential.
+    pub secret_handle: Option<String>,
+    /// How far back an event poll looks, in seconds.
+    pub event_lookback_secs: u64,
+    /// How many events one poll asks for.
+    pub max_events_per_poll: u32,
+    /// Interval between polls in seconds.
+    pub poll_interval_secs: u64,
+    /// How long startup waits for the first Thing, in seconds.
+    pub startup_wait_secs: u64,
+    /// Connect timeout in seconds.
+    pub connect_timeout_secs: u64,
+    /// Per-request timeout in seconds.
+    pub request_timeout_secs: u64,
+    /// Cap on one response body, in bytes.
+    pub max_response_bytes: usize,
+    /// Whether `detection@1` and `doorbell.ring@1` are registered `ephemeral`.
+    pub ephemeral_analytics: bool,
+    /// Strictly local CIDRs the source may be reached on.
+    pub allowed_cidrs: Vec<String>,
+}
+
+impl Default for FrigateSource {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            owned_prefix: String::new(),
+            backend: "frigate".to_string(),
+            host: String::new(),
+            port: 0,
+            channel: 0,
+            camera_allowlist: Vec::new(),
+            topic_prefix: totem_adapter_frigate::DEFAULT_TOPIC_PREFIX.to_string(),
+            secret_handle: None,
+            event_lookback_secs: 60,
+            max_events_per_poll: totem_adapter_frigate::DEFAULT_MAX_EVENTS_PER_POLL,
+            poll_interval_secs: totem_adapter_frigate::DEFAULT_POLL_INTERVAL.as_secs(),
+            startup_wait_secs: totem_adapter_frigate::DEFAULT_STARTUP_WAIT.as_secs(),
+            connect_timeout_secs: totem_adapter_frigate::DEFAULT_CONNECT_TIMEOUT.as_secs(),
+            request_timeout_secs: totem_adapter_frigate::DEFAULT_REQUEST_TIMEOUT.as_secs(),
+            max_response_bytes: totem_adapter_frigate::DEFAULT_MAX_RESPONSE_BYTES,
+            ephemeral_analytics: false,
+            allowed_cidrs: totem_adapter_frigate::DEFAULT_LOCAL_CIDRS
+                .iter()
+                .map(|cidr| (*cidr).to_string())
+                .collect(),
+        }
+    }
+}
+
+impl fmt::Debug for FrigateSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FrigateSource")
+            .field("name", &self.name)
+            .field("owned_prefix", &self.owned_prefix)
+            .field("backend", &self.backend)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("channel", &self.channel)
+            .field("camera_allowlist", &self.camera_allowlist)
+            .field("topic_prefix", &self.topic_prefix)
+            .field(
+                "secret_handle",
+                &self.secret_handle.as_ref().map(|_| REDACTED),
+            )
+            .field("event_lookback_secs", &self.event_lookback_secs)
+            .field("max_events_per_poll", &self.max_events_per_poll)
+            .field("poll_interval_secs", &self.poll_interval_secs)
+            .field("startup_wait_secs", &self.startup_wait_secs)
+            .field("connect_timeout_secs", &self.connect_timeout_secs)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("ephemeral_analytics", &self.ephemeral_analytics)
+            .field("allowed_cidrs", &self.allowed_cidrs)
+            .finish()
+    }
+}
+
+/// Read-only Frigate NVR and Reolink camera Adapter settings: one Adapter per declared source.
+///
+/// The Adapter accepts no Request, exposes no actuator and never carries video or an image, so
+/// this section is safe under [`SafetyProfile::SideBySideReadonly`].
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct FrigateSection {
+    /// Whether the Adapters are started.
+    pub enabled: bool,
+    /// Declared sources.
+    pub sources: Vec<FrigateSource>,
+}
+
+/// One solar gateway, inverter or smart meter.
+///
+/// The Adapter is read-only, so this section is safe under
+/// [`SafetyProfile::SideBySideReadonly`]. A bearer token is optional: only the Envoy dialect
+/// authenticates, and only when the gateway is configured to.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct SolarDevice {
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this device owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Which local protocol the device speaks: `"envoy"`, `"sunspec"` or `"dsmr"`.
+    pub dialect: String,
+    /// Device host: a private IPv4 literal or a hostname the shell resolves and re-checks.
+    pub host: String,
+    /// Device port; `0` means the dialect's default port.
+    pub port: u16,
+    /// URL scheme for the Envoy dialect: `"http"` or `"https"`.
+    pub scheme: String,
+    /// SunSpec base register address.
+    pub sunspec_base: u16,
+    /// Modbus unit id.
+    pub unit_id: u8,
+    /// How a SunSpec meter's signed real power is read: `"grid"`, `"production"` or
+    /// `"consumption"`.
+    pub meter_role: String,
+    /// Optional opaque `secret://` handle holding the Envoy bearer token.
+    pub secret_handle: Option<String>,
+    /// Optional PEM certificate(s) pinned as the only TLS trust anchor.
+    pub pinned_ca_pem: Option<String>,
+    /// Interval between polls in seconds.
+    pub poll_interval_secs: u64,
+    /// Per-exchange timeout in seconds.
+    pub request_timeout_secs: u64,
+    /// Strictly local CIDRs the device may be reached on.
+    pub allowed_cidrs: Vec<String>,
+}
+
+impl Default for SolarDevice {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            owned_prefix: String::new(),
+            dialect: "envoy".to_string(),
+            host: String::new(),
+            port: 0,
+            scheme: "https".to_string(),
+            sunspec_base: totem_adapter_solar::DEFAULT_SUNSPEC_BASE,
+            unit_id: totem_adapter_solar::DEFAULT_MODBUS_UNIT_ID,
+            meter_role: "grid".to_string(),
+            secret_handle: None,
+            pinned_ca_pem: None,
+            poll_interval_secs: totem_adapter_solar::DEFAULT_POLL_INTERVAL.as_secs(),
+            request_timeout_secs: totem_adapter_solar::DEFAULT_REQUEST_TIMEOUT.as_secs(),
+            allowed_cidrs: totem_adapter_solar::DEFAULT_DEVICE_CIDRS
+                .iter()
+                .map(|cidr| (*cidr).to_string())
+                .collect(),
+        }
+    }
+}
+
+impl fmt::Debug for SolarDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SolarDevice")
+            .field("name", &self.name)
+            .field("owned_prefix", &self.owned_prefix)
+            .field("dialect", &self.dialect)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("scheme", &self.scheme)
+            .field("sunspec_base", &self.sunspec_base)
+            .field("unit_id", &self.unit_id)
+            .field("meter_role", &self.meter_role)
+            .field(
+                "secret_handle",
+                &self.secret_handle.as_ref().map(|_| REDACTED),
+            )
+            .field("pinned_ca_pem", &self.pinned_ca_pem)
+            .field("poll_interval_secs", &self.poll_interval_secs)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("allowed_cidrs", &self.allowed_cidrs)
+            .finish()
+    }
+}
+
+/// Read-only local solar and smart-meter Adapter settings: one Adapter per declared device.
+///
+/// The Adapter accepts no Request schema and every surface stays standard-class telemetry, so
+/// this section is safe under [`SafetyProfile::SideBySideReadonly`].
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct SolarSection {
+    /// Whether the Adapters are started.
+    pub enabled: bool,
+    /// Declared devices.
+    pub devices: Vec<SolarDevice>,
+}
+
+/// One EV charger.
+///
+/// `ev_charger@1` and `switch@1` both accept Requests, so this section is refused under
+/// [`SafetyProfile::SideBySideReadonly`]. A credential is optional: OCPP 1.6J has no transport
+/// security and an OpenEVSE unit without a web password needs none.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct EvCharger {
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this charger owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Which local protocol the charger speaks: `"ocpp"` or `"openevse"`.
+    pub transport: String,
+    /// OpenEVSE host to dial; unused by the OCPP transport, which listens.
+    pub host: String,
+    /// Address the OCPP listener binds; unused by the OpenEVSE transport.
+    pub bind: String,
+    /// Device or listener port; `0` means the transport's default port.
+    pub port: u16,
+    /// Accept only this charge point identity, when set.
+    pub charge_point_id: Option<String>,
+    /// Identifier sent with a remote start.
+    pub id_tag: String,
+    /// Lowest current limit the Adapter will send, in amperes.
+    pub min_amps: u32,
+    /// Highest current limit the Adapter will send, in amperes.
+    pub max_amps: u32,
+    /// Number of phases used to convert a watt limit into an amp limit.
+    pub phases: u8,
+    /// Nominal voltage used to convert a watt limit into an amp limit.
+    pub nominal_voltage: f64,
+    /// Heartbeat interval the Adapter asks a charge point for, in seconds.
+    pub heartbeat_interval_secs: u32,
+    /// Charging-profile stack level; `0` is the protocol's lowest level and the Adapter default.
+    pub stack_level: u32,
+    /// Whether an OpenEVSE override is released when the vehicle disconnects.
+    pub auto_release: bool,
+    /// Optional opaque `secret://` handle holding the OpenEVSE credential.
+    pub secret_handle: Option<String>,
+    /// Interval between OpenEVSE polls in seconds.
+    pub poll_interval_secs: u64,
+    /// Per-exchange timeout in seconds.
+    pub request_timeout_secs: u64,
+    /// Strictly local CIDRs the charger may be reached on, and reached from.
+    pub allowed_cidrs: Vec<String>,
+}
+
+impl Default for EvCharger {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            owned_prefix: String::new(),
+            transport: "openevse".to_string(),
+            host: String::new(),
+            bind: "127.0.0.1".to_string(),
+            port: 0,
+            charge_point_id: None,
+            id_tag: "totem".to_string(),
+            min_amps: totem_adapter_ev::MIN_AMPS,
+            max_amps: totem_adapter_ev::MAX_AMPS_CEILING,
+            phases: totem_adapter_ev::DEFAULT_PHASES,
+            nominal_voltage: totem_adapter_ev::DEFAULT_NOMINAL_VOLTAGE,
+            heartbeat_interval_secs: totem_adapter_ev::DEFAULT_HEARTBEAT_INTERVAL_S,
+            stack_level: totem_adapter_ev::DEFAULT_STACK_LEVEL,
+            auto_release: true,
+            secret_handle: None,
+            poll_interval_secs: totem_adapter_ev::DEFAULT_POLL_INTERVAL.as_secs(),
+            request_timeout_secs: totem_adapter_ev::DEFAULT_REQUEST_TIMEOUT.as_secs(),
+            allowed_cidrs: totem_adapter_ev::DEFAULT_DEVICE_CIDRS
+                .iter()
+                .map(|cidr| (*cidr).to_string())
+                .collect(),
+        }
+    }
+}
+
+impl fmt::Debug for EvCharger {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EvCharger")
+            .field("name", &self.name)
+            .field("owned_prefix", &self.owned_prefix)
+            .field("transport", &self.transport)
+            .field("host", &self.host)
+            .field("bind", &self.bind)
+            .field("port", &self.port)
+            .field("charge_point_id", &self.charge_point_id)
+            .field("id_tag", &self.id_tag)
+            .field("min_amps", &self.min_amps)
+            .field("max_amps", &self.max_amps)
+            .field("phases", &self.phases)
+            .field("nominal_voltage", &self.nominal_voltage)
+            .field("heartbeat_interval_secs", &self.heartbeat_interval_secs)
+            .field("stack_level", &self.stack_level)
+            .field("auto_release", &self.auto_release)
+            .field(
+                "secret_handle",
+                &self.secret_handle.as_ref().map(|_| REDACTED),
+            )
+            .field("poll_interval_secs", &self.poll_interval_secs)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("allowed_cidrs", &self.allowed_cidrs)
+            .finish()
+    }
+}
+
+/// Local EV charger Adapter settings: one Adapter per declared charger.
+///
+/// `ev_charger@1` and `switch@1` accept Requests, so this section is refused under
+/// [`SafetyProfile::SideBySideReadonly`].
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct EvSection {
+    /// Whether the Adapters are started.
+    pub enabled: bool,
+    /// Declared chargers.
+    pub chargers: Vec<EvCharger>,
+}
+
+/// One OpenSprinkler irrigation controller.
+///
+/// Opening a valve releases water into a yard, so `valve@1`, `valve.request@1` and
+/// `irrigation.control@1` are all critical-class and this section is refused under
+/// [`SafetyProfile::SideBySideReadonly`].
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct IrrigationController {
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this controller owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Controller host: a private IPv4 literal or a hostname the shell resolves and re-checks.
+    pub host: String,
+    /// Controller HTTP port; `0` means the default HTTP port.
+    pub port: u16,
+    /// Optional opaque `secret://` handle holding the device password or its MD5 digest.
+    pub secret_handle: Option<String>,
+    /// Upper bound on one manual zone run, in seconds.
+    pub max_run_secs: u32,
+    /// Run applied when a request opens a zone without naming a duration, in seconds.
+    pub default_run_secs: u32,
+    /// Upper bound on a rain delay, in hours.
+    pub max_rain_delay_hours: u32,
+    /// Interval between polls in seconds.
+    pub poll_interval_secs: u64,
+    /// Per-exchange timeout in seconds.
+    pub request_timeout_secs: u64,
+    /// Strictly local CIDRs the controller may be reached on.
+    pub allowed_cidrs: Vec<String>,
+}
+
+impl Default for IrrigationController {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            owned_prefix: String::new(),
+            host: String::new(),
+            port: 0,
+            secret_handle: None,
+            max_run_secs: totem_adapter_irrigation::DEFAULT_MAX_RUN_SECS,
+            default_run_secs: totem_adapter_irrigation::DEFAULT_RUN_SECS,
+            max_rain_delay_hours: totem_adapter_irrigation::DEFAULT_MAX_RAIN_DELAY_HOURS,
+            poll_interval_secs: totem_adapter_irrigation::DEFAULT_POLL_INTERVAL.as_secs(),
+            request_timeout_secs: totem_adapter_irrigation::DEFAULT_REQUEST_TIMEOUT.as_secs(),
+            allowed_cidrs: totem_adapter_irrigation::DEFAULT_DEVICE_CIDRS
+                .iter()
+                .map(|cidr| (*cidr).to_string())
+                .collect(),
+        }
+    }
+}
+
+impl fmt::Debug for IrrigationController {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IrrigationController")
+            .field("name", &self.name)
+            .field("owned_prefix", &self.owned_prefix)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field(
+                "secret_handle",
+                &self.secret_handle.as_ref().map(|_| REDACTED),
+            )
+            .field("max_run_secs", &self.max_run_secs)
+            .field("default_run_secs", &self.default_run_secs)
+            .field("max_rain_delay_hours", &self.max_rain_delay_hours)
+            .field("poll_interval_secs", &self.poll_interval_secs)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("allowed_cidrs", &self.allowed_cidrs)
+            .finish()
+    }
+}
+
+/// OpenSprinkler irrigation Adapter settings: one Adapter per declared controller.
+///
+/// Every actuatable schema is critical-class, so this section is refused under
+/// [`SafetyProfile::SideBySideReadonly`].
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct IrrigationSection {
+    /// Whether the Adapters are started.
+    pub enabled: bool,
+    /// Declared controllers.
+    pub controllers: Vec<IrrigationController>,
+}
+
+/// One robot vacuum running Valetudo.
+///
+/// Valetudo's local API is unauthenticated by design, so this section carries no secret at all.
+/// Commands are carried over REST: the daemon wires no MQTT bridge behind the Adapter's MQTT
+/// seam, so a publishing command transport cannot be configured here.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct VacuumRobot {
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this robot owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Robot origin (`http://` or `https://`, no userinfo, no query, no path).
+    pub device_base_url: String,
+    /// Interval between state polls in seconds.
+    pub poll_interval_secs: u64,
+    /// Per-request timeout in seconds.
+    pub request_timeout_secs: u64,
+    /// TCP connect timeout in seconds.
+    pub connect_timeout_secs: u64,
+    /// Strictly local CIDRs the robot may be reached on.
+    pub allowed_cidrs: Vec<String>,
+}
+
+impl Default for VacuumRobot {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            owned_prefix: String::new(),
+            device_base_url: String::new(),
+            poll_interval_secs: totem_adapter_vacuum::DEFAULT_POLL_INTERVAL.as_secs(),
+            request_timeout_secs: totem_adapter_vacuum::DEFAULT_REQUEST_TIMEOUT.as_secs(),
+            connect_timeout_secs: totem_adapter_vacuum::DEFAULT_CONNECT_TIMEOUT.as_secs(),
+            allowed_cidrs: totem_adapter_vacuum::DEFAULT_DEVICE_CIDRS
+                .iter()
+                .map(|cidr| (*cidr).to_string())
+                .collect(),
+        }
+    }
+}
+
+/// Valetudo robot vacuum Adapter settings: one Adapter per declared robot.
+///
+/// `vacuum@1` accepts Requests, so this section is refused under
+/// [`SafetyProfile::SideBySideReadonly`].
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct VacuumSection {
+    /// Whether the Adapters are started.
+    pub enabled: bool,
+    /// Declared robots.
+    pub robots: Vec<VacuumRobot>,
+}
+
+/// Read-only Network UPS Tools Adapter settings.
+///
+/// The Adapter sends only the two read-only `LIST` commands and accepts no Request at all, so
+/// this section is safe under [`SafetyProfile::SideBySideReadonly`]. NUT read access is
+/// anonymous, so no credential exists to configure.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpsSection {
+    /// Whether the Adapter is started.
+    pub enabled: bool,
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this Adapter owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Data servers to dial, each `ip:port` or a bare private IPv4 literal.
+    pub targets: Vec<String>,
+    /// Interval between refreshes in seconds.
+    pub poll_interval_secs: u64,
+    /// How long a dial may take, in seconds.
+    pub connect_timeout_secs: u64,
+    /// How long startup waits for the first unit, in seconds.
+    pub discovery_wait_secs: u64,
+    /// Strictly local CIDRs the data servers may be reached on.
+    pub allowed_cidrs: Vec<String>,
+}
+
+impl Default for UpsSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: "ups".to_string(),
+            owned_prefix: totem_adapter_ups::DEFAULT_PREFIX.to_string(),
+            targets: Vec::new(),
+            poll_interval_secs: totem_adapter_ups::DEFAULT_POLL_INTERVAL.as_secs(),
+            connect_timeout_secs: totem_adapter_ups::DEFAULT_CONNECT_TIMEOUT.as_secs(),
+            discovery_wait_secs: totem_adapter_ups::DEFAULT_DISCOVERY_WAIT.as_secs(),
+            allowed_cidrs: totem_adapter_ups::DEFAULT_LOCAL_CIDRS
+                .iter()
+                .map(|cidr| (*cidr).to_string())
+                .collect(),
+        }
+    }
+}
+
+fn validate_tuya_section(
+    section: &TuyaSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    let mut prefixes: HashSet<String> = HashSet::new();
+    for (index, device) in section.devices.iter().enumerate() {
+        let field = format!("tuya.devices[{index}]");
+        require_flat_secret_handle(
+            device.secret_handle.as_deref(),
+            &format!("{field}.secret_handle"),
+        )?;
+        if !section.enabled {
+            continue;
+        }
+        require_adapter_name(&device.name, &format!("{field}.name"), adapter_names)?;
+        require_owned_prefix_outside_reserved(
+            &device.owned_prefix,
+            &format!("{field}.owned_prefix"),
+        )?;
+        require_totem_path(&device.owned_prefix, &format!("{field}.owned_prefix"))?;
+        if !prefixes.insert(device.owned_prefix.trim().to_string()) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.owned_prefix duplicates another Tuya device prefix"
+            )));
+        }
+        totem_adapter_tuya::net_policy::validate_host(device.host.trim()).map_err(|err| {
+            ConfigError::Validation(format!("{field}.host must be a local device host: {err}"))
+        })?;
+        // Port `0` means the protocol's default port, which the shell applies.
+        if device.port != 0 {
+            totem_adapter_tuya::net_policy::validate_port(device.port).map_err(|err| {
+                ConfigError::Validation(format!("{field}.port is not usable: {err}"))
+            })?;
+        }
+        if totem_adapter_tuya::TuyaVersion::parse(device.version.trim()).is_none() {
+            return Err(ConfigError::Validation(format!(
+                "{field}.version must be one of 3.3, 3.4, 3.5"
+            )));
+        }
+        for (label, value) in [
+            ("device_id", device.device_id.as_deref()),
+            ("uid", device.uid.as_deref()),
+        ] {
+            if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
+                // The codec's own rule: a short run of ASCII alphanumerics, `-` and `_`.
+                let safe = value.len() <= totem_adapter_tuya::MAX_IDENTIFIER_BYTES
+                    && value
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+                if !safe {
+                    return Err(ConfigError::Validation(format!(
+                        "{field}.{label} must be at most {} bytes of [A-Za-z0-9_-]",
+                        totem_adapter_tuya::MAX_IDENTIFIER_BYTES
+                    )));
+                }
+            }
+        }
+        // The Adapter cannot be built without a local key, so a missing handle is refused here
+        // rather than aborting the boot.
+        if secret_handle_of(device.secret_handle.as_deref()).is_none() {
+            return Err(ConfigError::Validation(format!(
+                "{field}.secret_handle must be set when the Tuya Adapter is enabled"
+            )));
+        }
+        totem_adapter_tuya::DpMap::from_json(device.dp_map.trim()).map_err(|err| {
+            ConfigError::Validation(format!("{field}.dp_map is not a usable mapping: {err}"))
+        })?;
+        if device.poll_interval_secs == 0
+            || device.heartbeat_interval_secs == 0
+            || device.request_timeout_secs == 0
+        {
+            return Err(ConfigError::Validation(format!(
+                "{field} poll_interval_secs, heartbeat_interval_secs and request_timeout_secs must all be greater than zero"
+            )));
+        }
+        require_strictly_local_cidrs(&format!("{field}.allowed_cidrs"), &device.allowed_cidrs)?;
+    }
+    if section.enabled && section.devices.is_empty() {
+        return Err(ConfigError::Validation(
+            "tuya.devices must not be empty when the Tuya Adapter is enabled".to_string(),
+        ));
+    }
+    if section.devices.len() > MAX_DECLARED_DEVICES {
+        return Err(ConfigError::Validation(format!(
+            "tuya.devices must declare at most {MAX_DECLARED_DEVICES} devices"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_frigate_section(
+    section: &FrigateSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    let mut prefixes: HashSet<String> = HashSet::new();
+    for (index, source) in section.sources.iter().enumerate() {
+        let field = format!("frigate.sources[{index}]");
+        require_flat_secret_handle(
+            source.secret_handle.as_deref(),
+            &format!("{field}.secret_handle"),
+        )?;
+        if !section.enabled {
+            continue;
+        }
+        require_adapter_name(&source.name, &format!("{field}.name"), adapter_names)?;
+        require_owned_prefix_outside_reserved(
+            &source.owned_prefix,
+            &format!("{field}.owned_prefix"),
+        )?;
+        require_totem_path(&source.owned_prefix, &format!("{field}.owned_prefix"))?;
+        if !prefixes.insert(source.owned_prefix.trim().to_string()) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.owned_prefix duplicates another Frigate source prefix"
+            )));
+        }
+        require_one_of(
+            &source.backend,
+            &["frigate", "reolink"],
+            &format!("{field}.backend"),
+        )?;
+        if !totem_adapter_frigate::is_local_host(source.host.trim()) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.host must be a local address literal or a .local name"
+            )));
+        }
+        // Port `0` means the backend's default port, which the shell applies.
+        if source.port != 0 {
+            totem_adapter_frigate::validate_port(source.port).map_err(|err| {
+                ConfigError::Validation(format!("{field}.port is not usable: {err}"))
+            })?;
+        }
+        if !totem_adapter_frigate::is_valid_topic_prefix(source.topic_prefix.trim()) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.topic_prefix must be 1 to 32 characters of [A-Za-z0-9_-]"
+            )));
+        }
+        if source.camera_allowlist.len() > totem_adapter_frigate::MAX_CAMERA_ALLOWLIST {
+            return Err(ConfigError::Validation(format!(
+                "{field}.camera_allowlist must name at most {} cameras",
+                totem_adapter_frigate::MAX_CAMERA_ALLOWLIST
+            )));
+        }
+        for camera in &source.camera_allowlist {
+            require_non_empty(camera, &format!("{field}.camera_allowlist[]"))?;
+        }
+        if source.event_lookback_secs == 0
+            || source.poll_interval_secs == 0
+            || source.startup_wait_secs == 0
+            || source.connect_timeout_secs == 0
+            || source.request_timeout_secs == 0
+        {
+            return Err(ConfigError::Validation(format!(
+                "{field} event_lookback_secs, poll_interval_secs, startup_wait_secs, connect_timeout_secs and request_timeout_secs must all be greater than zero"
+            )));
+        }
+        if source.max_events_per_poll == 0 {
+            return Err(ConfigError::Validation(format!(
+                "{field}.max_events_per_poll must be greater than zero"
+            )));
+        }
+        if source.max_response_bytes == 0 {
+            return Err(ConfigError::Validation(format!(
+                "{field}.max_response_bytes must be greater than zero"
+            )));
+        }
+        require_strictly_local_cidrs(&format!("{field}.allowed_cidrs"), &source.allowed_cidrs)?;
+    }
+    if section.enabled && section.sources.is_empty() {
+        return Err(ConfigError::Validation(
+            "frigate.sources must not be empty when the Frigate Adapter is enabled".to_string(),
+        ));
+    }
+    if section.sources.len() > MAX_DECLARED_DEVICES {
+        return Err(ConfigError::Validation(format!(
+            "frigate.sources must declare at most {MAX_DECLARED_DEVICES} sources"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_solar_section(
+    section: &SolarSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    let mut prefixes: HashSet<String> = HashSet::new();
+    for (index, device) in section.devices.iter().enumerate() {
+        let field = format!("solar.devices[{index}]");
+        require_flat_secret_handle(
+            device.secret_handle.as_deref(),
+            &format!("{field}.secret_handle"),
+        )?;
+        if !section.enabled {
+            continue;
+        }
+        require_adapter_name(&device.name, &format!("{field}.name"), adapter_names)?;
+        require_owned_prefix_outside_reserved(
+            &device.owned_prefix,
+            &format!("{field}.owned_prefix"),
+        )?;
+        require_totem_path(&device.owned_prefix, &format!("{field}.owned_prefix"))?;
+        if !prefixes.insert(device.owned_prefix.trim().to_string()) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.owned_prefix duplicates another solar device prefix"
+            )));
+        }
+        require_one_of(
+            &device.dialect,
+            &["envoy", "sunspec", "dsmr"],
+            &format!("{field}.dialect"),
+        )?;
+        totem_adapter_solar::net_policy::validate_host(device.host.trim()).map_err(|err| {
+            ConfigError::Validation(format!("{field}.host must be a local device host: {err}"))
+        })?;
+        // Port `0` means the dialect's default port, which the shell applies.
+        if device.port != 0 {
+            totem_adapter_solar::net_policy::validate_port(device.port).map_err(|err| {
+                ConfigError::Validation(format!("{field}.port is not usable: {err}"))
+            })?;
+        }
+        totem_adapter_solar::net_policy::validate_scheme(device.scheme.trim()).map_err(|err| {
+            ConfigError::Validation(format!("{field}.scheme must be http or https: {err}"))
+        })?;
+        require_one_of(
+            &device.meter_role,
+            &["grid", "production", "consumption"],
+            &format!("{field}.meter_role"),
+        )?;
+        if device.unit_id == 0 || device.unit_id > 247 {
+            return Err(ConfigError::Validation(format!(
+                "{field}.unit_id must be in 1..=247"
+            )));
+        }
+        if let Some(pem) = device
+            .pinned_ca_pem
+            .as_deref()
+            .filter(|pem| !pem.trim().is_empty())
+        {
+            require_non_empty(pem, &format!("{field}.pinned_ca_pem"))?;
+        }
+        if device.poll_interval_secs == 0 || device.request_timeout_secs == 0 {
+            return Err(ConfigError::Validation(format!(
+                "{field} poll_interval_secs and request_timeout_secs must both be greater than zero"
+            )));
+        }
+        require_strictly_local_cidrs(&format!("{field}.allowed_cidrs"), &device.allowed_cidrs)?;
+    }
+    if section.enabled && section.devices.is_empty() {
+        return Err(ConfigError::Validation(
+            "solar.devices must not be empty when the solar Adapter is enabled".to_string(),
+        ));
+    }
+    if section.devices.len() > MAX_DECLARED_DEVICES {
+        return Err(ConfigError::Validation(format!(
+            "solar.devices must declare at most {MAX_DECLARED_DEVICES} devices"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_ev_section(
+    section: &EvSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    let mut prefixes: HashSet<String> = HashSet::new();
+    for (index, charger) in section.chargers.iter().enumerate() {
+        let field = format!("ev.chargers[{index}]");
+        require_flat_secret_handle(
+            charger.secret_handle.as_deref(),
+            &format!("{field}.secret_handle"),
+        )?;
+        if !section.enabled {
+            continue;
+        }
+        require_adapter_name(&charger.name, &format!("{field}.name"), adapter_names)?;
+        require_owned_prefix_outside_reserved(
+            &charger.owned_prefix,
+            &format!("{field}.owned_prefix"),
+        )?;
+        require_totem_path(&charger.owned_prefix, &format!("{field}.owned_prefix"))?;
+        if !prefixes.insert(charger.owned_prefix.trim().to_string()) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.owned_prefix duplicates another EV charger prefix"
+            )));
+        }
+        require_one_of(
+            &charger.transport,
+            &["ocpp", "openevse"],
+            &format!("{field}.transport"),
+        )?;
+        // The OCPP transport listens, so only the OpenEVSE transport dials a host; the bind
+        // address is validated the other way round.
+        if charger.transport.trim() == "ocpp" {
+            totem_adapter_ev::net_policy::validate_bind(charger.bind.trim()).map_err(|err| {
+                ConfigError::Validation(format!("{field}.bind must be a local literal: {err}"))
+            })?;
+        } else {
+            totem_adapter_ev::net_policy::validate_host(charger.host.trim()).map_err(|err| {
+                ConfigError::Validation(format!("{field}.host must be a local device host: {err}"))
+            })?;
+        }
+        // Port `0` means the transport's default port, which the shell applies.
+        if charger.port != 0 {
+            totem_adapter_ev::net_policy::validate_port(charger.port).map_err(|err| {
+                ConfigError::Validation(format!("{field}.port is not usable: {err}"))
+            })?;
+        }
+        if let Some(identity) = charger
+            .charge_point_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|identity| !identity.is_empty())
+        {
+            totem_adapter_ev::net_policy::validate_identity(identity).map_err(|err| {
+                ConfigError::Validation(format!(
+                    "{field}.charge_point_id is not a safe identifier: {err}"
+                ))
+            })?;
+        }
+        if !totem_adapter_ev::is_valid_id_tag(charger.id_tag.trim()) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.id_tag must be 1..=20 characters of letters, digits, '-', '_' or '.'"
+            )));
+        }
+        if charger.min_amps == 0
+            || charger.max_amps == 0
+            || charger.min_amps > charger.max_amps
+            || charger.max_amps > totem_adapter_ev::MAX_AMPS_CEILING
+        {
+            return Err(ConfigError::Validation(format!(
+                "{field} min_amps and max_amps must satisfy 1 <= min_amps <= max_amps <= {}",
+                totem_adapter_ev::MAX_AMPS_CEILING
+            )));
+        }
+        if charger.phases == 0 || charger.phases > 3 {
+            return Err(ConfigError::Validation(format!(
+                "{field}.phases must be 1, 2 or 3"
+            )));
+        }
+        if !charger.nominal_voltage.is_finite()
+            || charger.nominal_voltage <= 0.0
+            || charger.nominal_voltage > totem_adapter_ev::MAX_VOLTS
+        {
+            return Err(ConfigError::Validation(format!(
+                "{field}.nominal_voltage must be a finite value in (0, {}]",
+                totem_adapter_ev::MAX_VOLTS
+            )));
+        }
+        if charger.heartbeat_interval_secs == 0 {
+            return Err(ConfigError::Validation(format!(
+                "{field}.heartbeat_interval_secs must be greater than zero"
+            )));
+        }
+        if charger.poll_interval_secs == 0 || charger.request_timeout_secs == 0 {
+            return Err(ConfigError::Validation(format!(
+                "{field} poll_interval_secs and request_timeout_secs must both be greater than zero"
+            )));
+        }
+        require_strictly_local_cidrs(&format!("{field}.allowed_cidrs"), &charger.allowed_cidrs)?;
+    }
+    if section.enabled && section.chargers.is_empty() {
+        return Err(ConfigError::Validation(
+            "ev.chargers must not be empty when the EV Adapter is enabled".to_string(),
+        ));
+    }
+    if section.chargers.len() > MAX_DECLARED_DEVICES {
+        return Err(ConfigError::Validation(format!(
+            "ev.chargers must declare at most {MAX_DECLARED_DEVICES} chargers"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_irrigation_section(
+    section: &IrrigationSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    let mut prefixes: HashSet<String> = HashSet::new();
+    for (index, controller) in section.controllers.iter().enumerate() {
+        let field = format!("irrigation.controllers[{index}]");
+        require_flat_secret_handle(
+            controller.secret_handle.as_deref(),
+            &format!("{field}.secret_handle"),
+        )?;
+        if !section.enabled {
+            continue;
+        }
+        require_adapter_name(&controller.name, &format!("{field}.name"), adapter_names)?;
+        require_owned_prefix_outside_reserved(
+            &controller.owned_prefix,
+            &format!("{field}.owned_prefix"),
+        )?;
+        require_totem_path(&controller.owned_prefix, &format!("{field}.owned_prefix"))?;
+        if !prefixes.insert(controller.owned_prefix.trim().to_string()) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.owned_prefix duplicates another irrigation controller prefix"
+            )));
+        }
+        totem_adapter_irrigation::net_policy::validate_host(controller.host.trim()).map_err(
+            |err| {
+                ConfigError::Validation(format!("{field}.host must be a local device host: {err}"))
+            },
+        )?;
+        // Port `0` means the default HTTP port, which the shell applies.
+        if controller.port != 0 {
+            totem_adapter_irrigation::net_policy::validate_port(controller.port).map_err(
+                |err| ConfigError::Validation(format!("{field}.port is not usable: {err}")),
+            )?;
+        }
+        // The pure core clamps both bounds, but a configuration that asks for more than the hard
+        // ceiling is refused here rather than silently shortened.
+        if controller.max_run_secs == 0
+            || controller.max_run_secs > totem_adapter_irrigation::HARD_MAX_RUN_SECS
+        {
+            return Err(ConfigError::Validation(format!(
+                "{field}.max_run_secs must be in 1..={}",
+                totem_adapter_irrigation::HARD_MAX_RUN_SECS
+            )));
+        }
+        if controller.default_run_secs == 0 || controller.default_run_secs > controller.max_run_secs
+        {
+            return Err(ConfigError::Validation(format!(
+                "{field}.default_run_secs must be in 1..={field}.max_run_secs"
+            )));
+        }
+        if controller.max_rain_delay_hours > totem_adapter_irrigation::HARD_MAX_RAIN_DELAY_HOURS {
+            return Err(ConfigError::Validation(format!(
+                "{field}.max_rain_delay_hours must be at most {}",
+                totem_adapter_irrigation::HARD_MAX_RAIN_DELAY_HOURS
+            )));
+        }
+        if controller.poll_interval_secs == 0 || controller.request_timeout_secs == 0 {
+            return Err(ConfigError::Validation(format!(
+                "{field} poll_interval_secs and request_timeout_secs must both be greater than zero"
+            )));
+        }
+        require_strictly_local_cidrs(
+            &format!("{field}.allowed_cidrs"),
+            &controller.allowed_cidrs,
+        )?;
+    }
+    if section.enabled && section.controllers.is_empty() {
+        return Err(ConfigError::Validation(
+            "irrigation.controllers must not be empty when the irrigation Adapter is enabled"
+                .to_string(),
+        ));
+    }
+    if section.controllers.len() > MAX_DECLARED_DEVICES {
+        return Err(ConfigError::Validation(format!(
+            "irrigation.controllers must declare at most {MAX_DECLARED_DEVICES} controllers"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_vacuum_section(
+    section: &VacuumSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    let mut prefixes: HashSet<String> = HashSet::new();
+    for (index, robot) in section.robots.iter().enumerate() {
+        let field = format!("vacuum.robots[{index}]");
+        require_url_hygiene(
+            Some(robot.device_base_url.as_str()),
+            &format!("{field}.device_base_url"),
+        )?;
+        if !section.enabled {
+            continue;
+        }
+        require_adapter_name(&robot.name, &format!("{field}.name"), adapter_names)?;
+        require_owned_prefix_outside_reserved(&robot.owned_prefix, &format!("{field}.owned_prefix"))?;
+        require_totem_path(&robot.owned_prefix, &format!("{field}.owned_prefix"))?;
+        if !prefixes.insert(robot.owned_prefix.trim().to_string()) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.owned_prefix duplicates another vacuum robot prefix"
+            )));
+        }
+        require_endpoint_url(
+            &robot.device_base_url,
+            &format!("{field}.device_base_url"),
+        )?;
+        // The Adapter resolves every relative request against this origin, so it must be an
+        // origin: a path, query or fragment would silently change every request target.
+        let url = url::Url::parse(robot.device_base_url.trim()).map_err(|err| {
+            ConfigError::Validation(format!("{field}.device_base_url is not a valid URL: {err}"))
+        })?;
+        if !url.path().is_empty() && url.path() != "/" {
+            return Err(ConfigError::Validation(format!(
+                "{field}.device_base_url must be an origin, without a path"
+            )));
+        }
+        if robot.poll_interval_secs == 0
+            || robot.request_timeout_secs == 0
+            || robot.connect_timeout_secs == 0
+        {
+            return Err(ConfigError::Validation(format!(
+                "{field} poll_interval_secs, request_timeout_secs and connect_timeout_secs must all be greater than zero"
+            )));
+        }
+        require_strictly_local_cidrs(&format!("{field}.allowed_cidrs"), &robot.allowed_cidrs)?;
+    }
+    if section.enabled && section.robots.is_empty() {
+        return Err(ConfigError::Validation(
+            "vacuum.robots must not be empty when the vacuum Adapter is enabled".to_string(),
+        ));
+    }
+    if section.robots.len() > MAX_DECLARED_DEVICES {
+        return Err(ConfigError::Validation(format!(
+            "vacuum.robots must declare at most {MAX_DECLARED_DEVICES} robots"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_ups_section(
+    section: &UpsSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    if !section.enabled {
+        return Ok(());
+    }
+    require_adapter_name(&section.name, "ups.name", adapter_names)?;
+    require_owned_prefix_outside_reserved(&section.owned_prefix, "ups.owned_prefix")?;
+    require_totem_path(&section.owned_prefix, "ups.owned_prefix")?;
+    if section.targets.is_empty() {
+        return Err(ConfigError::Validation(
+            "ups.targets must not be empty when the UPS Adapter is enabled".to_string(),
+        ));
+    }
+    if section.targets.len() > MAX_DECLARED_DEVICES {
+        return Err(ConfigError::Validation(format!(
+            "ups.targets must declare at most {MAX_DECLARED_DEVICES} data servers"
+        )));
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    for (index, target) in section.targets.iter().enumerate() {
+        let field = format!("ups.targets[{index}]");
+        require_non_empty(target, &field)?;
+        let trimmed = target.trim();
+        // The Adapter never resolves a name, so a target must already be an address literal.
+        let (host, port) = match trimmed.rsplit_once(':') {
+            Some((host, port)) => {
+                let port: u16 = port.parse().map_err(|_| {
+                    ConfigError::Validation(format!("{field} port is not a number"))
+                })?;
+                (host, port)
+            }
+            None => (trimmed, totem_adapter_ups::NUT_DEFAULT_PORT),
+        };
+        if !totem_adapter_ups::is_local_host(host) {
+            return Err(ConfigError::Validation(format!(
+                "{field} must be a private, loopback or link-local address literal"
+            )));
+        }
+        if port == 0 {
+            return Err(ConfigError::Validation(format!(
+                "{field} port must be greater than zero"
+            )));
+        }
+        if !seen.insert(format!("{host}:{port}")) {
+            return Err(ConfigError::Validation(format!(
+                "{field} duplicates another declared data server"
+            )));
+        }
+    }
+    if section.poll_interval_secs == 0
+        || section.connect_timeout_secs == 0
+        || section.discovery_wait_secs == 0
+    {
+        return Err(ConfigError::Validation(
+            "ups poll_interval_secs, connect_timeout_secs and discovery_wait_secs must all be greater than zero".to_string(),
+        ));
+    }
+    require_strictly_local_cidrs("ups.allowed_cidrs", &section.allowed_cidrs)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7081,6 +8379,22 @@ owned_prefix = "/adapters/ha-bridge"
             "tv",
             "[tv]\nenabled = true\nallowed_cidrs = [\"192.168.0.0/16\"]\n\n[[tv.televisions]]\nid = \"unit-tv\"\ndialect = \"roku\"\nhost = \"192.168.0.82\"\n",
         ),
+        (
+            "tuya",
+            "[vault]\nenabled = true\npath = \"/var/lib/totem-unit/vault.bin\"\npassphrase = \"${TOTEM_ROOT_TOKEN}\"\n\n[tuya]\nenabled = true\n\n[[tuya.devices]]\nname = \"unit-tuya\"\nowned_prefix = \"/tuya/unit\"\nhost = \"192.168.0.85\"\nversion = \"3.3\"\nsecret_handle = \"secret://tuya-unit\"\ndp_map = \"{\\\"bindings\\\":[{\\\"dp\\\":1,\\\"surface\\\":\\\"switch\\\"}]}\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+        ),
+        (
+            "ev",
+            "[ev]\nenabled = true\n\n[[ev.chargers]]\nname = \"unit-ev\"\nowned_prefix = \"/ev/unit\"\ntransport = \"openevse\"\nhost = \"192.168.0.86\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+        ),
+        (
+            "irrigation",
+            "[irrigation]\nenabled = true\n\n[[irrigation.controllers]]\nname = \"unit-irrigation\"\nowned_prefix = \"/irrigation/unit\"\nhost = \"192.168.0.87\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+        ),
+        (
+            "vacuum",
+            "[vacuum]\nenabled = true\n\n[[vacuum.robots]]\nname = \"unit-vacuum\"\nowned_prefix = \"/vacuum/unit\"\ndevice_base_url = \"http://192.168.0.88\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+        ),
     ];
 
     /// A Vault-enabled base document every Wave 2 section is layered onto.
@@ -7379,6 +8693,33 @@ secret_handle = "secret://unifi-console"
 
 [ble]
 enabled = true
+
+[frigate]
+enabled = true
+
+[[frigate.sources]]
+name = "unit-frigate"
+owned_prefix = "/frigate/unit"
+backend = "frigate"
+host = "192.168.0.91"
+allowed_cidrs = ["192.168.0.0/16"]
+
+[solar]
+enabled = true
+
+[[solar.devices]]
+name = "unit-solar"
+owned_prefix = "/solar/unit"
+dialect = "sunspec"
+host = "192.168.0.92"
+allowed_cidrs = ["192.168.0.0/16"]
+
+[ups]
+enabled = true
+name = "unit-ups"
+owned_prefix = "/ups/unit"
+targets = ["192.168.0.93"]
+allowed_cidrs = ["192.168.0.0/16"]
 "#;
         let config = DaemonConfig::from_toml_str_with_env(raw, secret_env_lookup)
             .expect("passive sections are allowed under side_by_side_readonly");
@@ -7390,6 +8731,9 @@ enabled = true
         assert!(config.setup.as_ref().is_some_and(|s| s.enabled));
         assert!(config.unifi.as_ref().is_some_and(|s| s.enabled));
         assert!(config.ble.as_ref().is_some_and(|s| s.enabled));
+        assert!(config.frigate.as_ref().is_some_and(|s| s.enabled));
+        assert!(config.solar.as_ref().is_some_and(|s| s.enabled));
+        assert!(config.ups.as_ref().is_some_and(|s| s.enabled));
 
         // The same passive set must still be refused when a single write Adapter
         // sneaks in next to it.
@@ -8611,5 +9955,190 @@ owned_prefix = "/homekit/three"
         let err = DaemonConfig::from_toml_str_with_env(raw, |_| None)
             .expect_err("a write-capable controller must be refused under side_by_side_readonly");
         assert!(err.to_string().contains("side_by_side_readonly"));
+    }
+
+    /// A Vault-enabled base document every Wave 3 section is layered onto.
+    const WAVE_THREE_BASE: &str = "[daemon]\nbus_id = \"home\"\nsafety_profile = \"standard\"\ndata_dir = \"/var/lib/totem-unit\"\nstate_db = \"/var/lib/totem-unit/state.db\"\n\n[vault]\nenabled = true\npath = \"/var/lib/totem-unit/vault.bin\"\npassphrase = \"${TOTEM_ROOT_TOKEN}\"\n";
+
+    /// One enabled Wave 3 section per case, each declaring its own Vault handle where the
+    /// Adapter has a credential at all.
+    const WAVE_THREE_SECTIONS: &[(&str, &str)] = &[
+        (
+            "tuya",
+            "[tuya]\nenabled = true\n\n[[tuya.devices]]\nname = \"unit-tuya\"\nowned_prefix = \"/tuya/unit\"\nhost = \"192.168.0.85\"\nversion = \"3.4\"\ndevice_id = \"abc123\"\nsecret_handle = \"secret://tuya-unit\"\ndp_map = \"{\\\"bindings\\\":[{\\\"dp\\\":1,\\\"surface\\\":\\\"switch\\\"},{\\\"dp\\\":18,\\\"surface\\\":\\\"power\\\"}]}\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+        ),
+        (
+            "frigate",
+            "[frigate]\nenabled = true\n\n[[frigate.sources]]\nname = \"unit-frigate\"\nowned_prefix = \"/frigate/unit\"\nbackend = \"reolink\"\nhost = \"192.168.0.91\"\nchannel = 1\nsecret_handle = \"secret://frigate-unit\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+        ),
+        (
+            "solar",
+            "[solar]\nenabled = true\n\n[[solar.devices]]\nname = \"unit-solar\"\nowned_prefix = \"/solar/unit\"\ndialect = \"envoy\"\nhost = \"192.168.0.92\"\nsecret_handle = \"secret://solar-unit\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+        ),
+        (
+            "ev",
+            "[ev]\nenabled = true\n\n[[ev.chargers]]\nname = \"unit-ev\"\nowned_prefix = \"/ev/unit\"\ntransport = \"ocpp\"\nbind = \"192.168.0.86\"\nsecret_handle = \"secret://ev-unit\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+        ),
+        (
+            "irrigation",
+            "[irrigation]\nenabled = true\n\n[[irrigation.controllers]]\nname = \"unit-irrigation\"\nowned_prefix = \"/irrigation/unit\"\nhost = \"192.168.0.87\"\nsecret_handle = \"secret://irrigation-unit\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+        ),
+        (
+            "vacuum",
+            "[vacuum]\nenabled = true\n\n[[vacuum.robots]]\nname = \"unit-vacuum\"\nowned_prefix = \"/vacuum/unit\"\ndevice_base_url = \"http://192.168.0.88\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+        ),
+        (
+            "ups",
+            "[ups]\nenabled = true\nname = \"unit-ups\"\nowned_prefix = \"/ups/unit\"\ntargets = [\"192.168.0.93\", \"192.168.0.94:3493\"]\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+        ),
+    ];
+
+    #[test]
+    fn wave_three_sections_parse_and_validate() {
+        for (section, body) in WAVE_THREE_SECTIONS {
+            let raw = format!("{WAVE_THREE_BASE}\n{body}");
+            let config = DaemonConfig::from_toml_str_with_env(&raw, secret_env_lookup)
+                .unwrap_or_else(|err| panic!("[{section}] must validate: {err}"));
+            match *section {
+                "tuya" => {
+                    let tuya = config.tuya.expect("tuya section");
+                    assert!(tuya.enabled);
+                    assert_eq!(tuya.devices.len(), 1);
+                    assert_eq!(tuya.devices[0].version, "3.4");
+                    assert_eq!(
+                        tuya.devices[0].secret_handle.as_deref(),
+                        Some("secret://tuya-unit")
+                    );
+                    // A redacted `Debug` must never render the handle.
+                    assert!(!format!("{tuya:?}").contains("secret://tuya-unit"));
+                }
+                "frigate" => {
+                    let frigate = config.frigate.expect("frigate section");
+                    assert!(frigate.enabled);
+                    assert_eq!(frigate.sources.len(), 1);
+                    assert_eq!(frigate.sources[0].backend, "reolink");
+                    assert_eq!(frigate.sources[0].channel, 1);
+                    assert!(!format!("{frigate:?}").contains("secret://frigate-unit"));
+                }
+                "solar" => {
+                    let solar = config.solar.expect("solar section");
+                    assert!(solar.enabled);
+                    assert_eq!(solar.devices.len(), 1);
+                    assert_eq!(solar.devices[0].dialect, "envoy");
+                    assert!(!format!("{solar:?}").contains("secret://solar-unit"));
+                }
+                "ev" => {
+                    let ev = config.ev.expect("ev section");
+                    assert!(ev.enabled);
+                    assert_eq!(ev.chargers.len(), 1);
+                    assert_eq!(ev.chargers[0].transport, "ocpp");
+                    assert!(!format!("{ev:?}").contains("secret://ev-unit"));
+                }
+                "irrigation" => {
+                    let irrigation = config.irrigation.expect("irrigation section");
+                    assert!(irrigation.enabled);
+                    assert_eq!(irrigation.controllers.len(), 1);
+                    assert!(!format!("{irrigation:?}").contains("secret://irrigation-unit"));
+                }
+                "vacuum" => {
+                    let vacuum = config.vacuum.expect("vacuum section");
+                    assert!(vacuum.enabled);
+                    assert_eq!(vacuum.robots.len(), 1);
+                    assert_eq!(vacuum.robots[0].device_base_url, "http://192.168.0.88");
+                }
+                "ups" => {
+                    let ups = config.ups.expect("ups section");
+                    assert!(ups.enabled);
+                    assert_eq!(ups.targets.len(), 2);
+                }
+                other => panic!("unexpected section {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn wave_three_secret_handles_require_a_vault() {
+        for (section, body) in WAVE_THREE_SECTIONS
+            .iter()
+            .filter(|(_, body)| body.contains("secret://"))
+        {
+            // The same section without a Vault must fail closed rather than start an Adapter
+            // whose credential can never be resolved.
+            let raw = format!(
+                "[daemon]\nbus_id = \"home\"\ndata_dir = \"/var/lib/totem-unit\"\nstate_db = \"/var/lib/totem-unit/state.db\"\n{body}"
+            );
+            let err = DaemonConfig::from_toml_str_with_env(&raw, secret_env_lookup)
+                .expect_err("a secret handle with no Vault must be refused");
+            assert!(
+                err.to_string().contains("requires [vault]"),
+                "[{section}] must name the Vault requirement: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave_three_sections_refuse_a_non_local_endpoint() {
+        let cases = [
+            (
+                "tuya",
+                "[tuya]\nenabled = true\n\n[[tuya.devices]]\nname = \"unit-tuya\"\nowned_prefix = \"/tuya/unit\"\nhost = \"203.0.113.10\"\nsecret_handle = \"secret://tuya-unit\"\ndp_map = \"{\\\"bindings\\\":[{\\\"dp\\\":1,\\\"surface\\\":\\\"switch\\\"}]}\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+                "tuya.devices[0].host",
+            ),
+            (
+                "frigate",
+                "[frigate]\nenabled = true\n\n[[frigate.sources]]\nname = \"unit-frigate\"\nowned_prefix = \"/frigate/unit\"\nbackend = \"frigate\"\nhost = \"203.0.113.10\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+                "frigate.sources[0].host",
+            ),
+            (
+                "solar",
+                "[solar]\nenabled = true\n\n[[solar.devices]]\nname = \"unit-solar\"\nowned_prefix = \"/solar/unit\"\ndialect = \"sunspec\"\nhost = \"203.0.113.10\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+                "solar.devices[0].host",
+            ),
+            (
+                "ev",
+                "[ev]\nenabled = true\n\n[[ev.chargers]]\nname = \"unit-ev\"\nowned_prefix = \"/ev/unit\"\ntransport = \"openevse\"\nhost = \"203.0.113.10\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+                "ev.chargers[0].host",
+            ),
+            (
+                "irrigation",
+                "[irrigation]\nenabled = true\n\n[[irrigation.controllers]]\nname = \"unit-irrigation\"\nowned_prefix = \"/irrigation/unit\"\nhost = \"203.0.113.10\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+                "irrigation.controllers[0].host",
+            ),
+            (
+                "vacuum",
+                "[vacuum]\nenabled = true\n\n[[vacuum.robots]]\nname = \"unit-vacuum\"\nowned_prefix = \"/vacuum/unit\"\ndevice_base_url = \"http://192.168.0.88/api\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+                "vacuum.robots[0].device_base_url",
+            ),
+            (
+                "ups",
+                "[ups]\nenabled = true\nname = \"unit-ups\"\nowned_prefix = \"/ups/unit\"\ntargets = [\"203.0.113.10\"]\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+                "ups.targets[0]",
+            ),
+        ];
+
+        for (section, body, expected) in cases {
+            let raw = format!("{WAVE_THREE_BASE}\n{body}");
+            let err = DaemonConfig::from_toml_str_with_env(&raw, secret_env_lookup)
+                .expect_err("a non-local endpoint must fail closed");
+            let message = err.to_string();
+            assert!(
+                message.contains(expected),
+                "[{section}] error must mention {expected}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave_three_sections_refuse_a_public_egress_cidr() {
+        for (section, body) in WAVE_THREE_SECTIONS {
+            let raw =
+                format!("{WAVE_THREE_BASE}\n{body}").replace("192.168.0.0/16", "0.0.0.0/0");
+            let err = DaemonConfig::from_toml_str_with_env(&raw, secret_env_lookup)
+                .expect_err("a public egress CIDR must be refused");
+            assert!(
+                err.to_string().contains("allowed_cidrs"),
+                "[{section}] error must name allowed_cidrs: {err}"
+            );
+        }
     }
 }

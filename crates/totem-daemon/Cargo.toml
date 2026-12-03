@@ -84,6 +84,13 @@ totem-adapter-cast = { path = "../totem-adapter-cast" }
 totem-adapter-unifi = { path = "../totem-adapter-unifi" }
 totem-adapter-ble = { path = "../totem-adapter-ble" }
 totem-adapter-tv = { path = "../totem-adapter-tv" }
+totem-adapter-tuya = { path = "../totem-adapter-tuya" }
+totem-adapter-frigate = { path = "../totem-adapter-frigate" }
+totem-adapter-solar = { path = "../totem-adapter-solar" }
+totem-adapter-ev = { path = "../totem-adapter-ev" }
+totem-adapter-irrigation = { path = "../totem-adapter-irrigation" }
+totem-adapter-vacuum = { path = "../totem-adapter-vacuum" }
+totem-adapter-ups = { path = "../totem-adapter-ups" }
 url.workspace = true
 
 [dev-dependencies]

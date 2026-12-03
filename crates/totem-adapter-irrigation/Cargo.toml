@@ -1,0 +1,27 @@
+[package]
+name = "totem-adapter-irrigation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room local OpenSprinkler HTTP/JSON adapter for Totem: a pure-functional codec (valve@1 per irrigation zone, valve.request@1, irrigation.status@1, irrigation.control@1) plus a thin async totem-core Adapter shell with LAN-only egress, a bounded maximum run duration and vault-held device credentials."
+
+[features]
+default = ["host"]
+host = [
+    "dep:parking_lot",
+    "dep:tokio",
+    "dep:totem-adapter-vault",
+    "dep:tracing",
+]
+
+[dependencies]
+serde_json.workspace = true
+totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }
+parking_lot = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+totem-adapter-vault = { path = "../totem-adapter-vault", optional = true }
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio.workspace = true

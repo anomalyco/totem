@@ -43,9 +43,13 @@ use totem_adapter_discovery::{
 };
 use totem_adapter_energy::{EnergyAdapter, EnergyConfig, EnergyRole, TariffSchedule, TariffTier};
 use totem_adapter_esphome::{build_esphome_adapter, EsphomeConfig, NoisePsk, TcpEsphomeConnector};
+use totem_adapter_ev::{build_ev_adapter_with_vault, EvConfig};
 use totem_adapter_federation::{
     validate_federation_ws_url, FederationEdgeAdapter, FederationEdgeConfig, FederationHubAdapter,
     FederationHubConfig, PathPrefixMap, PeerMountRule,
+};
+use totem_adapter_frigate::{
+    CredentialKind, DeviceCredential, FrigateAdapter, FrigateAdapterConfig, VaultSecretResolver,
 };
 use totem_adapter_flow::{FlowEngineAdapter, FlowEngineConfig, FlowSpec};
 use totem_adapter_ha_bridge::{BridgeStatus, HaBridgeAdapter, HaBridgeConfig, SecretToken};
@@ -71,6 +75,7 @@ use totem_adapter_http::{
 };
 use totem_adapter_hue::{HueAdapter, HueAdapterConfig};
 use totem_adapter_insteon::{InsteonAdapter, InsteonConfig, SerialPortTransport};
+use totem_adapter_irrigation::{build_irrigation_adapter_with_vault, IrrigationConfig};
 use totem_adapter_lifx::{LifxAdapter, LifxAdapterConfig};
 use totem_adapter_lutron::{build_lutron_tls_adapter, leap_tls_config, LutronConfig};
 use totem_adapter_matter::{build_matter_adapter, MatterConfig};
@@ -92,6 +97,7 @@ use totem_adapter_recorder::{
 use totem_adapter_sdk::{EgressPolicy, HttpClient, HttpClientConfig};
 use totem_adapter_setup::{SetupAdapter, SetupAdapterConfig};
 use totem_adapter_shelly::{build_shelly_adapter_with_broker, ShellyConfig, ShellyFamily};
+use totem_adapter_solar::{build_solar_adapter_with_vault, MeterRole, SolarConfig, SolarDialect};
 use totem_adapter_sonos::{build_sonos_adapter, SonosConfig, SpeakerEndpoint};
 use totem_adapter_state::{
     restore_state_into_bus, StartupRestoreReport, StateAdapter, StateConfig, StateStorage,
@@ -102,10 +108,13 @@ use totem_adapter_tplink::{
     build_tplink_adapter_with_vault, PowerUnit, TplinkConfig, TplinkFamily, TplinkTransport,
 };
 use totem_adapter_tv::{build_tv_adapter, TvConfig, TvDialect, TvEndpoint};
+use totem_adapter_tuya::{build_tuya_adapter_with_vault, DpMap, TuyaConfig, TuyaVersion};
 use totem_adapter_unifi::{
     UnifiAdapter, UnifiAdapterConfig, UnifiAuthKind, UnifiCredential, UnifiError,
     UnifiSecretResolver,
 };
+use totem_adapter_ups::{build_ups_adapter, UpsAdapterConfig};
+use totem_adapter_vacuum::{build_vacuum_adapter, VacuumConfig};
 use totem_adapter_vault::{
     DisabledOAuthRefresher, EgressBroker, EgressBrokerConfig, OAuthBroker, SystemDnsResolver,
     VaultAdapter, VaultStore,
@@ -775,6 +784,54 @@ impl DaemonRuntime {
         if let Some(section) = config.tv.as_ref().filter(|section| section.enabled) {
             start_tv_adapter(&supervisor, grants.as_ref(), section, vault_store.as_ref()).await?;
             enabled_adapters.push("tv");
+        }
+
+        if let Some(section) = config.tuya.as_ref().filter(|section| section.enabled) {
+            start_tuya_adapters(&supervisor, grants.as_ref(), section, vault_store.as_ref())
+                .await?;
+            enabled_adapters.push("tuya");
+        }
+
+        if let Some(section) = config.frigate.as_ref().filter(|section| section.enabled) {
+            start_frigate_adapters(&supervisor, grants.as_ref(), section, vault_store.as_ref())
+                .await?;
+            enabled_adapters.push("frigate");
+        }
+
+        if let Some(section) = config.solar.as_ref().filter(|section| section.enabled) {
+            start_solar_adapters(&supervisor, grants.as_ref(), section, vault_store.as_ref())
+                .await?;
+            enabled_adapters.push("solar");
+        }
+
+        if let Some(section) = config.ev.as_ref().filter(|section| section.enabled) {
+            start_ev_adapters(&supervisor, grants.as_ref(), section, vault_store.as_ref()).await?;
+            enabled_adapters.push("ev");
+        }
+
+        if let Some(section) = config
+            .irrigation
+            .as_ref()
+            .filter(|section| section.enabled)
+        {
+            start_irrigation_adapters(
+                &supervisor,
+                grants.as_ref(),
+                section,
+                vault_store.as_ref(),
+            )
+            .await?;
+            enabled_adapters.push("irrigation");
+        }
+
+        if let Some(section) = config.vacuum.as_ref().filter(|section| section.enabled) {
+            start_vacuum_adapters(&supervisor, grants.as_ref(), section).await?;
+            enabled_adapters.push("vacuum");
+        }
+
+        if let Some(section) = config.ups.as_ref().filter(|section| section.enabled) {
+            start_ups_adapter(&supervisor, grants.as_ref(), section).await?;
+            enabled_adapters.push("ups");
         }
 
         if let Some(federation) = config.federation.as_ref() {
@@ -3865,6 +3922,478 @@ async fn authorize_request(
     };
     request.headers_mut().insert(header::AUTHORIZATION, value);
     next.run(request).await
+}
+
+/// Starts one Tuya Adapter per declared device.
+///
+/// A device's local key is resolved from the Vault at build time, so a device whose sealed key is
+/// missing or malformed fails the boot rather than silently polling without a credential.
+async fn start_tuya_adapters(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::TuyaSection,
+    vault_store: Option<&Arc<VaultStore>>,
+) -> Result<(), DaemonError> {
+    let vault = vault_store
+        .cloned()
+        .unwrap_or_else(|| Arc::new(VaultStore::in_memory()));
+    for device in &section.devices {
+        let version = TuyaVersion::parse(device.version.trim()).ok_or_else(|| {
+            adapter_failed(
+                "tuya",
+                format!("unsupported tuya version '{}'", device.version.trim()),
+            )
+        })?;
+        let handle = device
+            .secret_handle
+            .as_deref()
+            .map(str::trim)
+            .filter(|handle| !handle.is_empty())
+            .ok_or_else(|| {
+                adapter_failed(
+                    "tuya",
+                    "tuya.devices[].secret_handle is required when the Adapter is enabled",
+                )
+            })?;
+        let map =
+            DpMap::from_json(device.dp_map.trim()).map_err(|err| adapter_failed("tuya", err))?;
+        let mut config = TuyaConfig::new(version, device.host.trim(), handle, map)
+            .map_err(|err| adapter_failed("tuya", err))?
+            .with_name(device.name.trim())
+            .with_owned_prefix(device.owned_prefix.trim())
+            .with_egress_cidrs(device.allowed_cidrs.iter().map(|cidr| cidr.trim().to_string()))
+            .with_poll_interval(Duration::from_secs(device.poll_interval_secs.max(1)))
+            .with_heartbeat_interval(Duration::from_secs(device.heartbeat_interval_secs.max(1)))
+            .with_request_timeout(Duration::from_secs(device.request_timeout_secs.max(1)));
+        // Port `0` in configuration means "the protocol's default port", which
+        // `TuyaConfig::new` has already applied.
+        if device.port != 0 {
+            config = config.with_port(device.port);
+        }
+        if let Some(device_id) = device
+            .device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|device_id| !device_id.is_empty())
+        {
+            config = config
+                .with_device_id(device_id)
+                .map_err(|err| adapter_failed("tuya", err))?;
+        }
+        if let Some(uid) = device
+            .uid
+            .as_deref()
+            .map(str::trim)
+            .filter(|uid| !uid.is_empty())
+        {
+            config = config
+                .with_uid(uid)
+                .map_err(|err| adapter_failed("tuya", err))?;
+        }
+
+        let app = build_tuya_adapter_with_vault(config, Arc::clone(&vault))
+            .map_err(|err| adapter_failed("tuya", err))?;
+        let principal =
+            start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+        wait_adapter_ready(
+            supervisor,
+            &principal,
+            async { app.wait_ready().await.map_err(CoreError::from) },
+            "tuya",
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Starts one read-only Frigate / Reolink Adapter per declared source.
+///
+/// A source with no declared handle is unauthenticated (Frigate's internal port, or a Reolink unit
+/// without a web password); a declared handle is resolved through the host-owned Vault.
+async fn start_frigate_adapters(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::FrigateSection,
+    vault_store: Option<&Arc<VaultStore>>,
+) -> Result<(), DaemonError> {
+    for source in &section.sources {
+        let reolink = source.backend.trim() == "reolink";
+        let mut config = FrigateAdapterConfig::new()
+            .with_name(source.name.trim())
+            .with_owned_prefix(source.owned_prefix.trim());
+        config = if reolink {
+            config.with_reolink(source.host.trim(), source.channel)
+        } else {
+            config.with_frigate(source.host.trim(), totem_adapter_frigate::FRIGATE_INTERNAL_PORT)
+        };
+        // Port `0` in configuration means "the backend's default port", which the constructors
+        // above have already applied.
+        if source.port != 0 {
+            config = config.with_host(source.host.trim(), source.port);
+        }
+        config = config
+            .with_camera_allowlist(
+                source
+                    .camera_allowlist
+                    .iter()
+                    .map(|camera| camera.trim().to_string()),
+            )
+            .with_topic_prefix(source.topic_prefix.trim())
+            .with_lookback(Duration::from_secs(source.event_lookback_secs.max(1)))
+            .with_max_events_per_poll(source.max_events_per_poll.max(1))
+            .with_intervals(
+                Duration::from_secs(source.poll_interval_secs.max(1)),
+                Duration::from_secs(source.startup_wait_secs.max(1)),
+            )
+            .with_budgets(
+                Duration::from_secs(source.connect_timeout_secs.max(1)),
+                Duration::from_secs(source.request_timeout_secs.max(1)),
+                source.max_response_bytes.max(1),
+            )
+            .with_allowed_cidrs(
+                source
+                    .allowed_cidrs
+                    .iter()
+                    .map(|cidr| cidr.trim().to_string()),
+            )
+            .with_ephemeral_analytics(source.ephemeral_analytics);
+
+        let credential = match source
+            .secret_handle
+            .as_deref()
+            .map(str::trim)
+            .filter(|handle| !handle.is_empty())
+        {
+            Some(handle) => {
+                let vault = vault_store.ok_or_else(|| {
+                    adapter_failed(
+                        "frigate",
+                        "frigate.sources[].secret_handle requires [vault] enabled = true",
+                    )
+                })?;
+                let principal = PrincipalId::new(format!("/adapters/{}", source.name.trim()))
+                    .map_err(|err| adapter_failed("frigate", err))?;
+                let kind = if reolink {
+                    CredentialKind::UserPassword
+                } else {
+                    CredentialKind::BearerToken
+                };
+                DeviceCredential::opaque(
+                    handle,
+                    kind,
+                    Arc::new(VaultSecretResolver::new(Arc::clone(vault), principal)),
+                )
+                .map_err(|err| adapter_failed("frigate", err))?
+            }
+            None => DeviceCredential::none(),
+        };
+
+        let adapter =
+            FrigateAdapter::build(config, credential).map_err(|err| adapter_failed("frigate", err))?;
+        let app = adapter.app();
+        let principal =
+            start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+        wait_adapter_ready(
+            supervisor,
+            &principal,
+            async { app.wait_ready().await.map_err(CoreError::from) },
+            "frigate",
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Starts one read-only solar Adapter per declared device.
+async fn start_solar_adapters(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::SolarSection,
+    vault_store: Option<&Arc<VaultStore>>,
+) -> Result<(), DaemonError> {
+    let vault = vault_store
+        .cloned()
+        .unwrap_or_else(|| Arc::new(VaultStore::in_memory()));
+    for device in &section.devices {
+        let dialect = match device.dialect.trim() {
+            "envoy" => SolarDialect::Envoy,
+            "sunspec" => SolarDialect::SunSpec,
+            "dsmr" => SolarDialect::Dsmr,
+            other => {
+                return Err(adapter_failed(
+                    "solar",
+                    format!("unsupported solar dialect '{other}'"),
+                ));
+            }
+        };
+        let meter_role = match device.meter_role.trim() {
+            "grid" => MeterRole::Grid,
+            "production" => MeterRole::Production,
+            "consumption" => MeterRole::Consumption,
+            other => {
+                return Err(adapter_failed(
+                    "solar",
+                    format!("unsupported solar meter_role '{other}'"),
+                ));
+            }
+        };
+        let mut config = SolarConfig::new(dialect, device.host.trim())
+            .map_err(|err| adapter_failed("solar", err))?
+            .with_name(device.name.trim())
+            .with_owned_prefix(device.owned_prefix.trim())
+            .with_scheme(device.scheme.trim())
+            .with_sunspec_base(device.sunspec_base)
+            .with_unit_id(device.unit_id)
+            .with_meter_role(meter_role)
+            .with_egress_cidrs(device.allowed_cidrs.iter().map(|cidr| cidr.trim().to_string()))
+            .with_poll_interval(Duration::from_secs(device.poll_interval_secs.max(1)))
+            .with_request_timeout(Duration::from_secs(device.request_timeout_secs.max(1)));
+        // Port `0` in configuration means "the dialect's default port", which
+        // `SolarConfig::new` has already applied.
+        if device.port != 0 {
+            config = config.with_port(device.port);
+        }
+        if let Some(handle) = device
+            .secret_handle
+            .as_deref()
+            .map(str::trim)
+            .filter(|handle| !handle.is_empty())
+        {
+            config = config
+                .with_secret_handle(handle)
+                .map_err(|err| adapter_failed("solar", err))?;
+        }
+        if let Some(pem) = device
+            .pinned_ca_pem
+            .as_deref()
+            .filter(|pem| !pem.trim().is_empty())
+        {
+            config = config.with_local_ca_pem(pem.as_bytes().to_vec());
+        }
+
+        let app = build_solar_adapter_with_vault(config, Arc::clone(&vault))
+            .map_err(|err| adapter_failed("solar", err))?;
+        let principal =
+            start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+        wait_adapter_ready(
+            supervisor,
+            &principal,
+            async { app.wait_ready().await.map_err(CoreError::from) },
+            "solar",
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Starts one EV charger Adapter per declared charger.
+///
+/// The OCPP transport listens for a charge point that dials in, so it needs no Vault credential;
+/// the OpenEVSE transport only needs one when the unit has a web password.
+async fn start_ev_adapters(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::EvSection,
+    vault_store: Option<&Arc<VaultStore>>,
+) -> Result<(), DaemonError> {
+    let vault = vault_store
+        .cloned()
+        .unwrap_or_else(|| Arc::new(VaultStore::in_memory()));
+    for charger in &section.chargers {
+        let mut config = match charger.transport.trim() {
+            "ocpp" => EvConfig::ocpp(charger.bind.trim()),
+            "openevse" => EvConfig::openevse(charger.host.trim()),
+            other => {
+                return Err(adapter_failed(
+                    "ev",
+                    format!("unsupported ev transport '{other}'"),
+                ));
+            }
+        }
+        .map_err(|err| adapter_failed("ev", err))?
+        .with_name(charger.name.trim())
+        .with_owned_prefix(charger.owned_prefix.trim())
+        .with_id_tag(charger.id_tag.trim())
+        .with_amp_bounds(charger.min_amps, charger.max_amps)
+        .with_phases(charger.phases)
+        .with_nominal_voltage(charger.nominal_voltage)
+        .with_heartbeat_interval(charger.heartbeat_interval_secs.max(1))
+        .with_stack_level(charger.stack_level)
+        .with_auto_release(charger.auto_release)
+        .with_egress_cidrs(
+            charger
+                .allowed_cidrs
+                .iter()
+                .map(|cidr| cidr.trim().to_string()),
+        )
+        .with_poll_interval(Duration::from_secs(charger.poll_interval_secs.max(1)))
+        .with_request_timeout(Duration::from_secs(charger.request_timeout_secs.max(1)));
+        // Port `0` in configuration means "the transport's default port", which the constructors
+        // above have already applied.
+        if charger.port != 0 {
+            config = config.with_port(charger.port);
+        }
+        if let Some(identity) = charger
+            .charge_point_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|identity| !identity.is_empty())
+        {
+            config = config.with_charge_point_id(identity);
+        }
+        if let Some(handle) = charger
+            .secret_handle
+            .as_deref()
+            .map(str::trim)
+            .filter(|handle| !handle.is_empty())
+        {
+            config = config
+                .with_secret_handle(handle)
+                .map_err(|err| adapter_failed("ev", err))?;
+        }
+
+        let app = build_ev_adapter_with_vault(config, Arc::clone(&vault))
+            .map_err(|err| adapter_failed("ev", err))?;
+        let principal =
+            start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+        wait_adapter_ready(
+            supervisor,
+            &principal,
+            async { app.wait_ready().await.map_err(CoreError::from) },
+            "ev",
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Starts one irrigation Adapter per declared controller.
+async fn start_irrigation_adapters(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::IrrigationSection,
+    vault_store: Option<&Arc<VaultStore>>,
+) -> Result<(), DaemonError> {
+    let vault = vault_store
+        .cloned()
+        .unwrap_or_else(|| Arc::new(VaultStore::in_memory()));
+    for controller in &section.controllers {
+        let mut config = IrrigationConfig::new(controller.host.trim())
+            .map_err(|err| adapter_failed("irrigation", err))?
+            .with_name(controller.name.trim())
+            .with_owned_prefix(controller.owned_prefix.trim())
+            .with_egress_cidrs(
+                controller
+                    .allowed_cidrs
+                    .iter()
+                    .map(|cidr| cidr.trim().to_string()),
+            )
+            .with_poll_interval(Duration::from_secs(controller.poll_interval_secs.max(1)))
+            .with_request_timeout(Duration::from_secs(controller.request_timeout_secs.max(1)))
+            .with_max_run_secs(controller.max_run_secs)
+            .with_default_run_secs(controller.default_run_secs)
+            .with_max_rain_delay_hours(controller.max_rain_delay_hours);
+        // Port `0` in configuration means the default HTTP port, which
+        // `IrrigationConfig::new` has already applied.
+        if controller.port != 0 {
+            config = config.with_port(controller.port);
+        }
+        if let Some(handle) = controller
+            .secret_handle
+            .as_deref()
+            .map(str::trim)
+            .filter(|handle| !handle.is_empty())
+        {
+            config = config
+                .with_secret_handle(handle)
+                .map_err(|err| adapter_failed("irrigation", err))?;
+        }
+
+        let app = build_irrigation_adapter_with_vault(config, Arc::clone(&vault))
+            .map_err(|err| adapter_failed("irrigation", err))?;
+        let principal =
+            start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+        wait_adapter_ready(
+            supervisor,
+            &principal,
+            async { app.wait_ready().await.map_err(CoreError::from) },
+            "irrigation",
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Starts one Valetudo robot vacuum Adapter per declared robot.
+///
+/// Valetudo's local API is unauthenticated and the daemon wires no MQTT bridge behind the
+/// Adapter's MQTT seam, so every command travels over REST.
+async fn start_vacuum_adapters(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::VacuumSection,
+) -> Result<(), DaemonError> {
+    for robot in &section.robots {
+        let config = VacuumConfig::new(robot.device_base_url.trim())
+            .map_err(|err| adapter_failed("vacuum", err))?
+            .with_name(robot.name.trim())
+            .with_owned_prefix(robot.owned_prefix.trim())
+            .with_egress_cidrs(robot.allowed_cidrs.iter().map(|cidr| cidr.trim().to_string()))
+            .with_poll_interval(Duration::from_secs(robot.poll_interval_secs.max(1)))
+            .with_request_timeout(Duration::from_secs(robot.request_timeout_secs.max(1)))
+            .with_connect_timeout(Duration::from_secs(robot.connect_timeout_secs.max(1)));
+
+        let app = Arc::new(
+            build_vacuum_adapter(config).map_err(|err| adapter_failed("vacuum", err))?,
+        );
+        let principal =
+            start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+        wait_adapter_ready(
+            supervisor,
+            &principal,
+            async { app.wait_ready().await.map_err(CoreError::from) },
+            "vacuum",
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Starts the read-only Network UPS Tools Adapter.
+///
+/// One Adapter owns every declared data server, so an operator may mirror several `upsd`
+/// instances under a single prefix.
+async fn start_ups_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::UpsSection,
+) -> Result<(), DaemonError> {
+    let config = UpsAdapterConfig::new()
+        .with_name(section.name.trim())
+        .with_owned_prefix(section.owned_prefix.trim())
+        .with_static_targets(section.targets.iter().map(|target| target.trim().to_string()))
+        .with_poll_interval(Duration::from_secs(section.poll_interval_secs.max(1)))
+        .with_connect_timeout(Duration::from_secs(section.connect_timeout_secs.max(1)))
+        .with_discovery_wait(Duration::from_secs(section.discovery_wait_secs.max(1)))
+        .with_allowed_cidrs(
+            section
+                .allowed_cidrs
+                .iter()
+                .map(|cidr| cidr.trim().to_string()),
+        );
+
+    let adapter = build_ups_adapter(config).map_err(|err| adapter_failed("ups", err))?;
+    let app = adapter.app();
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+    wait_adapter_ready(
+        supervisor,
+        &principal,
+        async { app.wait_ready().await.map_err(CoreError::from) },
+        "ups",
+    )
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]

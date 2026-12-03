@@ -3150,6 +3150,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-adapter-ev"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "parking_lot",
+ "serde_json",
+ "tokio",
+ "totem-adapter-sdk",
+ "totem-adapter-vault",
+ "tracing",
+]
+
+[[package]]
 name = "totem-adapter-federation"
 version = "0.1.0"
 dependencies = [
@@ -3180,6 +3193,24 @@ dependencies = [
  "serde_json",
  "tokio",
  "totem-adapter-clock",
+ "totem-core",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "totem-adapter-frigate"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "totem-adapter-camera",
+ "totem-adapter-sdk",
+ "totem-adapter-vault",
  "totem-core",
  "tracing",
  "uuid",
@@ -3320,6 +3351,18 @@ dependencies = [
  "tokio-serial",
  "totem-adapter-sdk",
  "totem-core",
+ "tracing",
+]
+
+[[package]]
+name = "totem-adapter-irrigation"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "serde_json",
+ "tokio",
+ "totem-adapter-sdk",
+ "totem-adapter-vault",
  "tracing",
 ]
 
@@ -3535,6 +3578,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-adapter-solar"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
+ "totem-adapter-sdk",
+ "totem-adapter-vault",
+ "tracing",
+]
+
+[[package]]
 name = "totem-adapter-sonos"
 version = "0.1.0"
 dependencies = [
@@ -3603,6 +3659,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-adapter-tuya"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "hmac",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tokio",
+ "totem-adapter-sdk",
+ "totem-adapter-vault",
+ "tracing",
+]
+
+[[package]]
 name = "totem-adapter-tv"
 version = "0.1.0"
 dependencies = [
@@ -3640,6 +3713,34 @@ dependencies = [
  "totem-core",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "totem-adapter-ups"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "totem-adapter-sdk",
+ "tracing",
+]
+
+[[package]]
+name = "totem-adapter-vacuum"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "parking_lot",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "totem-adapter-sdk",
+ "tracing",
+ "url",
 ]
 
 [[package]]
@@ -3857,8 +3958,10 @@ dependencies = [
  "totem-adapter-discovery",
  "totem-adapter-energy",
  "totem-adapter-esphome",
+ "totem-adapter-ev",
  "totem-adapter-federation",
  "totem-adapter-flow",
+ "totem-adapter-frigate",
  "totem-adapter-ha-bridge",
  "totem-adapter-helpers",
  "totem-adapter-homekit",
@@ -3866,6 +3969,7 @@ dependencies = [
  "totem-adapter-http",
  "totem-adapter-hue",
  "totem-adapter-insteon",
+ "totem-adapter-irrigation",
  "totem-adapter-lifx",
  "totem-adapter-lutron",
  "totem-adapter-matter",
@@ -3877,12 +3981,16 @@ dependencies = [
  "totem-adapter-sdk",
  "totem-adapter-setup",
  "totem-adapter-shelly",
+ "totem-adapter-solar",
  "totem-adapter-sonos",
  "totem-adapter-state",
  "totem-adapter-sun",
  "totem-adapter-tplink",
+ "totem-adapter-tuya",
  "totem-adapter-tv",
  "totem-adapter-unifi",
+ "totem-adapter-ups",
+ "totem-adapter-vacuum",
  "totem-adapter-vault",
  "totem-adapter-voice",
  "totem-adapter-weather",
