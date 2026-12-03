@@ -180,7 +180,7 @@ fn status_strip(s: &State, k: &Kit) -> El {
         .gap(8.0)
         .child(
             text(if s.preview_mode {
-                "Sample routines in the demo home"
+                "Sample routines and scenes in the demo home"
             } else if live {
                 "From your hub"
             } else if s.connection.is_connected() {
