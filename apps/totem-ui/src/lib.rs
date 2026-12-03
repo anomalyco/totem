@@ -5,9 +5,12 @@
 #![forbid(unsafe_code)]
 
 pub mod activity;
+pub mod approval_words;
 pub mod client;
 pub mod connection;
 pub mod devices;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod first_frame;
 pub mod fixtures;
 pub mod hub_error;
 pub mod integrations;
@@ -278,6 +281,17 @@ pub const SCENES: &[SceneEntry] = &[
         s.section = Section::Requests;
         let _ = update(s, Msg::ApprovalsLoaded(sample_hub_approvals()));
     }),
+    ("home-integration-notice-dark", |s| {
+        // Zigbee lost its coordinator: Home says so once, above the devices it brings in.
+        connected_demo_scene(s, ColorScheme::Dark);
+        let _ = update(
+            s,
+            Msg::IntegrationsLoaded(vec![serde_json::json!({
+                "id": "zigbee", "name": "Zigbee", "state": "retrying",
+                "message": "Could not reach the coordinator.", "retry_at_ms": crate::store::now_ms() + 30_000
+            })]),
+        );
+    }),
     ("home-lock-pending-dark", |s| {
         // A connected hub: the lock is being unlocked, and the garage door refused to move.
         connected_demo_scene(s, ColorScheme::Dark);
@@ -381,7 +395,9 @@ fn sample_hub_approvals() -> Vec<crate::integrations::HubApproval> {
             "principal": "/principals/home-agent",
             "correlation_id": "0196a1c2-0000-7000-8000-0000000000c1",
             "payload_hash": "5f0c1d2e",
-            "expires_at": "2026-12-03T18:05:00Z"
+            "expires_at": "2026-12-03T18:05:00Z",
+            "change": "Unlock",
+            "payload": { "locked": false }
         },
         {
             "id": "0196a1c2-0000-7000-8000-0000000000a2",
@@ -475,25 +491,23 @@ pub fn build_app() -> App<State> {
     spec.fonts = rune_theme_opencode::FONTS;
     spec.families = rune_theme_opencode::FAMILIES;
 
-    let app = App::new(spec).color_scheme(ColorScheme::Dark);
+    // The saved appearance from the first frame, so a light choice never flashes dark.
+    let saved = crate::store::load_preferences();
+    let scheme = if saved.light() { ColorScheme::Light } else { ColorScheme::Dark };
+    let app = App::new(spec).color_scheme(scheme);
     let handle = app.handle();
     let init_handle = handle.clone();
     let ready_handle = handle.clone();
 
-    app.init(move || {
-        let startup = crate::store::startup();
-        let mut s = State::new(startup.config, Some(init_handle.clone()));
-        s.persist_connection = !startup.from_env;
-        s.apply_preferences(&crate::store::load_preferences());
-        s.connect.fixed_address = crate::store::address_is_fixed();
-        if s.connect.open {
-            s.connect.address = rune::TextEdit::new(crate::store::suggested_address());
-        }
-        s
-    })
-    .on_ready(move |_| {
+    #[cfg(not(target_arch = "wasm32"))]
+    let first_frame_prefs = saved.clone();
+    app.init(move || launch_state(Some(init_handle.clone()), &saved))
+    .on_ready(move |_window| {
         #[cfg(target_arch = "wasm32")]
         watch_sign_in_links(ready_handle.clone());
+        // `TOTEM_FIRST_FRAME`: proof that an installed app draws (see first_frame.rs).
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::first_frame::after_first_frame(_window, || launch_state(None, &first_frame_prefs));
         ready_handle.update(|s, _| {
             let effects = s.startup_effects();
             let handle = s.app_handle.clone();
@@ -501,6 +515,20 @@ pub fn build_app() -> App<State> {
             run_effects(handle.as_ref(), &config, effects);
         });
     })
+}
+
+/// The state the app opens with: the saved connection (or the Connect screen) and the saved
+/// display choices.
+fn launch_state(handle: Option<rune::AppHandle<State>>, prefs: &crate::connection::Preferences) -> State {
+    let startup = crate::store::startup();
+    let mut s = State::new(startup.config, handle);
+    s.persist_connection = !startup.from_env;
+    s.apply_preferences(prefs);
+    s.connect.fixed_address = crate::store::address_is_fixed();
+    if s.connect.open {
+        s.connect.address = rune::TextEdit::new(crate::store::suggested_address());
+    }
+    s
 }
 
 /// A `#token=` link pasted into a tab that already runs the app changes only the fragment, so
@@ -533,7 +561,12 @@ pub fn start() {
     #[cfg(not(target_arch = "wasm32"))]
     {
         rune::set_app_id("dev.totem.ui");
-        let _ = rune::set_app_icon(include_bytes!("../assets/totem-icon-512.png").as_slice());
+        // macOS shows app icons as an inset rounded square; the square art is for elsewhere.
+        #[cfg(target_os = "macos")]
+        let icon = include_bytes!("../assets/totem-icon-macos-512.png").as_slice();
+        #[cfg(not(target_os = "macos"))]
+        let icon = include_bytes!("../assets/totem-icon-512.png").as_slice();
+        let _ = rune::set_app_icon(icon);
     }
     build_app().run();
 }
@@ -1989,7 +2022,55 @@ mod tests {
             correlation_id: format!("corr-{id}"),
             payload_hash: "abc123".to_owned(),
             expires_at: "2026-12-03T10:05:00Z".to_owned(),
+            change: None,
+            payload: None,
         }
+    }
+
+    #[test]
+    fn an_answered_approval_is_listed_with_the_time_it_was_answered() {
+        assert_eq!(crate::protocol::human_time_12h_from_ms(13 * 3_600_000 + 5 * 60_000), "1:05 PM");
+        assert_eq!(crate::protocol::human_time_12h_from_ms(86_400_000 + 30_000), "12:00 AM");
+        let mut s = connected();
+        s.approvals.clear();
+        let _ = update(&mut s, Msg::ApprovalsLoaded(vec![hub_approval("a1")]));
+        let _ = update(&mut s, Msg::ApprovalConfirmed { approval_id: "a1".to_owned(), approved: false });
+        let at = &s.resolved_approvals[0].decided_at;
+        assert!(at.ends_with(" AM") || at.ends_with(" PM"), "a time, not a word: {at}");
+    }
+
+    #[test]
+    fn an_approval_reloaded_from_the_hub_can_be_allowed_and_says_what_it_changes() {
+        let mut s = connected();
+        s.approvals.clear();
+        let mut known = hub_approval("a1");
+        known.change = Some("Unlock".to_owned());
+        known.payload = Some(serde_json::json!({ "locked": false }));
+        let _ = update(&mut s, Msg::ApprovalsLoaded(vec![known, hub_approval("a2")]));
+        assert_eq!(s.approvals[0].change.as_deref(), Some("Unlock"));
+        assert_eq!(s.approvals[0].change_line(), None, "the headline already says unlock");
+        assert_eq!(s.approvals[0].headline, "Assistant wants to unlock Front Lock");
+        assert_eq!(s.approvals[1].change, None, "no words without the exact request");
+
+        let effects = update(&mut s, Msg::DecideApproval { approval_id: "a1".to_owned(), approved: true });
+        let [crate::state::Effect::SubmitApproval { body, .. }] = effects.as_slice() else {
+            panic!("allowed: {effects:?}")
+        };
+        assert!(body.approved);
+        assert_eq!(body.correlation_id, "corr-a1");
+        assert_eq!(body.payload_hash, "abc123");
+
+        // One without the exact request still can't be allowed, only denied.
+        let effects = update(&mut s, Msg::DecideApproval { approval_id: "a2".to_owned(), approved: true });
+        assert!(effects.is_empty());
+        assert!(s.last_error.is_some());
+
+        // A payload with no words for it is not trusted on its own.
+        s.approvals.clear();
+        let mut odd = hub_approval("a3");
+        odd.payload = Some(serde_json::json!({ "locked": false }));
+        let _ = update(&mut s, Msg::ApprovalsLoaded(vec![odd]));
+        assert!(s.approvals[0].payload.is_none());
     }
 
     #[test]
@@ -2043,6 +2124,20 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.approvals.len(), before - 1);
         assert!(!rt.state.resolved_approvals[0].approved, "Deny denies the request");
+    }
+
+    #[test]
+    fn the_appearance_is_a_saved_setting() {
+        let mut s = State::default();
+        assert_eq!(s.color_scheme, ColorScheme::Dark);
+        let effects = update(&mut s, Msg::ToggleColorScheme);
+        let [crate::state::Effect::SavePreferences(prefs)] = effects.as_slice() else {
+            panic!("the choice is saved: {effects:?}")
+        };
+        assert!(prefs.light());
+        let mut next = State::default();
+        next.apply_preferences(&crate::connection::Preferences::from_file_text(&prefs.to_file_text()));
+        assert_eq!(next.color_scheme, ColorScheme::Light, "the next launch opens light");
     }
 
     #[test]

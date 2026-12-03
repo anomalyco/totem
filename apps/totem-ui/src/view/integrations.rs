@@ -6,8 +6,8 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner, TextInput};
 use rune_theme_opencode::icons;
 
 use crate::integrations::{IntegrationState, IntegrationStatus};
-use crate::manage::form::grouped;
-use crate::manage::wire::{CatalogEntry, Connection, EntryState, FoundItem};
+use crate::manage::form::{file_only, picker_list};
+use crate::manage::wire::{CatalogEntry, EntryState, FoundItem};
 use crate::manage::{Load, ManageMsg, Page, not_addable_reason};
 use crate::state::{ConnectionStatus, Msg, State, dispatch};
 use crate::view::controls::pill_action_button_compact;
@@ -58,7 +58,10 @@ pub(super) fn back_link(k: &Kit, key: &str, label: &str, msg: ManageMsg) -> El {
 /// Colour of a status word: red only for a problem.
 pub(super) fn state_color(k: &Kit, state: IntegrationState) -> Color {
     match state {
-        IntegrationState::Failed | IntegrationState::Retrying => signal_danger(k),
+        IntegrationState::Failed
+        | IntegrationState::Retrying
+        | IntegrationState::Degraded
+        | IntegrationState::Disconnected => signal_danger(k),
         IntegrationState::Running => k.c.text_base,
         IntegrationState::Starting | IntegrationState::Stopped | IntegrationState::Unknown => {
             k.c.text_muted
@@ -347,30 +350,35 @@ fn picker_page(s: &State, k: &Kit) -> El {
     let body = match (&s.manage.catalog, &s.manage.unavailable) {
         (_, Some(reason)) => quiet_block(k, "picker-unavailable", reason, None),
         (Load::Ready(entries), _) => {
-            let groups = grouped(entries, &query);
-            if groups.is_empty() {
+            let picker = picker_list(entries, &query);
+            if picker.is_empty() {
                 no_match(k, &query)
             } else {
                 let mut list = col().key("picker-groups").w_full().gap(18.0);
-                for (label, group) in groups {
+                for (label, group) in &picker.groups {
                     let mut group_card = card(k, &format!("picker-group-{label}"));
                     for (idx, entry) in group.iter().enumerate() {
                         if idx > 0 {
                             group_card = group_card.child(hairline(k, &format!("picker-sep-{}", entry.id)));
                         }
-                        group_card = group_card.child(entry_row(k, entry));
+                        group_card = group_card.child(entry_row(k, entry, None));
                     }
-                    list = list.child(
-                        col()
-                            .w_full()
-                            .gap(8.0)
-                            .child(
-                                text(label.to_uppercase())
-                                    .font(ty_overline())
-                                    .color(k.c.text_muted),
-                            )
-                            .child(group_card),
-                    );
+                    list = list.child(picker_group(k, label, None, group_card));
+                }
+                if !picker.file_only.is_empty() {
+                    let mut file_card = card(k, "picker-group-file-only");
+                    for (idx, entry) in picker.file_only.iter().enumerate() {
+                        if idx > 0 {
+                            file_card = file_card.child(hairline(k, &format!("picker-sep-{}", entry.id)));
+                        }
+                        file_card = file_card.child(entry_row(k, entry, picker.own_reason(entry)));
+                    }
+                    list = list.child(picker_group(
+                        k,
+                        "Set up in the hub's config file",
+                        picker.file_only_reason.as_deref(),
+                        file_card,
+                    ));
                 }
                 list
             }
@@ -406,19 +414,47 @@ fn picker_page(s: &State, k: &Kit) -> El {
     page
 }
 
-fn entry_row(k: &Kit, entry: &CatalogEntry) -> El {
-    let note = match entry.state {
+/// One picker heading, an optional line under it, and its card.
+fn picker_group(k: &Kit, label: &str, caption: Option<&str>, group_card: El) -> El {
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(text(label.to_uppercase()).font(ty_overline()).color(k.c.text_muted))
+        .children(caption.map(|c| {
+            text(c)
+                .key("picker-file-only-reason")
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap()
+        }))
+        .child(group_card)
+}
+
+/// The short word beside an entry's name, if any.
+pub(crate) fn entry_note(entry: &CatalogEntry) -> Option<&'static str> {
+    match entry.state {
         EntryState::Added => Some("Added"),
-        EntryState::AddedInConfigFile => Some("In totem.toml"),
-        _ if !entry.allowed => Some("Not allowed"),
-        _ if entry.connection == Connection::Cloud => Some("Needs a sign-in"),
-        _ if not_addable_reason(entry).is_some() => Some("totem.toml only"),
+        EntryState::AddedInConfigFile => Some("Set in the hub's config file"),
         _ => None,
-    };
+    }
+}
+
+/// `reason` replaces the summary line: why the hub can't add this one from the app.
+fn entry_row(k: &Kit, entry: &CatalogEntry, reason: Option<String>) -> El {
+    let note = entry_note(entry);
+    // A form or pairing the hub refuses here (a watch-only hub, a cloud sign-in) says why.
+    let reason = reason.or_else(|| {
+        (!file_only(entry) && !entry.is_added())
+            .then(|| not_addable_reason(entry))
+            .flatten()
+    });
     // A phone has no room beside the name: the note takes the summary's line instead.
     let narrow = is_narrow();
-    let subtitle = match (narrow, note) {
-        (true, Some(n)) => n.to_owned(),
+    let wraps = reason.is_some();
+    let subtitle = match (narrow, note, reason) {
+        (_, _, Some(r)) => r,
+        (true, Some(n), None) => n.to_owned(),
         _ => entry.summary.clone(),
     };
     let msg = if entry.is_added() {
@@ -458,11 +494,8 @@ fn entry_row(k: &Kit, entry: &CatalogEntry) -> El {
                         .a11y_hidden(),
                 )
                 .children((!subtitle.is_empty()).then(|| {
-                    text(subtitle)
-                        .font(k.ty.text_xsmall)
-                        .color(k.c.text_muted)
-                        .truncate()
-                        .shrink()
+                    let line = text(subtitle).font(k.ty.text_xsmall).color(k.c.text_muted);
+                    if wraps { line.w_full().wrap() } else { line.truncate().shrink() }
                 })),
         )
         .children(note.filter(|_| !narrow).map(|n| {

@@ -264,10 +264,22 @@ pub struct OptimisticRollback {
 pub struct PendingApproval {
     pub ask: GrantAskPayload,
     pub provenance: Provenance,
-    /// `None` when the originating request event was not observed; Allow stays disabled.
+    /// `None` when neither this app nor the hub saw the exact request; Allow stays disabled.
     pub payload: Option<Value>,
+    /// What the change does, in words ("Unlock"), shown on the card before Allow.
+    pub change: Option<String>,
     pub headline: String,
     pub submitting: bool,
+}
+
+impl PendingApproval {
+    /// What Allow would change, in words, when the headline doesn't already say it
+    /// ("wants to unlock Front Lock" needs no "Unlock" under it; "wants to update Lamp" does).
+    pub fn change_line(&self) -> Option<&str> {
+        self.payload.as_ref()?;
+        let change = self.change.as_deref().filter(|c| !c.trim().is_empty())?;
+        (!self.headline.to_lowercase().contains(&change.to_lowercase())).then_some(change)
+    }
 }
 
 /// Resolved approval entry retained for the current session.
@@ -1894,6 +1906,7 @@ impl State {
     pub fn preferences(&self) -> crate::connection::Preferences {
         crate::connection::Preferences {
             temperature_unit: Some(self.devices.unit.key().to_owned()),
+            theme: Some(if self.color_scheme == ColorScheme::Light { "light" } else { "dark" }.to_owned()),
         }
     }
 
@@ -1906,6 +1919,7 @@ impl State {
         {
             self.devices.unit = unit;
         }
+        self.color_scheme = if prefs.light() { ColorScheme::Light } else { ColorScheme::Dark };
     }
 
     /// Returns the display name of the currently selected Home profile.
@@ -2465,7 +2479,8 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 ColorScheme::Dark => ColorScheme::Light,
                 ColorScheme::Light | ColorScheme::System => ColorScheme::Dark,
             };
-            Vec::new()
+            // Kept for the next launch, and for the web page's loading cover.
+            vec![Effect::SavePreferences(state.preferences())]
         }
         Msg::SetTempUnit(unit) => {
             state.devices.unit = unit;
@@ -4049,7 +4064,8 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                         headline: item.headline,
                         room: human_room_name(&parent_prefix(&item.ask.path)),
                         approved,
-                        decided_at: "Confirmed".to_owned(),
+                        // The Recent row reads "<room> at <time>".
+                        decided_at: crate::protocol::human_time_12h_from_ms(crate::store::now_ms()),
                     },
                 );
             }
@@ -4240,9 +4256,13 @@ fn apply_incoming_event(state: &mut State, event: Event) -> Vec<Effect> {
                 .iter()
                 .any(|a| a.ask.approval_id == ask.approval_id)
             {
+                let change = req_payload
+                    .as_ref()
+                    .map(|p| crate::approval_words::change_words(&ask.schema, p));
                 state.approvals.push(PendingApproval {
                     provenance: event.provenance,
                     payload: req_payload,
+                    change,
                     headline,
                     submitting: false,
                     ask,
@@ -4307,7 +4327,16 @@ fn apply_hub_approvals(state: &mut State, list: Vec<crate::integrations::HubAppr
     let mut next = Vec::with_capacity(list.len());
     for item in list {
         if let Some(known) = state.approvals.iter().find(|a| a.ask.approval_id == item.id) {
-            next.push(known.clone());
+            let mut known = known.clone();
+            // The hub kept the exact request: an approval this app only half saw can now be
+            // allowed, and the hub's words for the change win.
+            if known.payload.is_none() && item.change.is_some() {
+                known.payload = item.payload.clone();
+            }
+            if let Some(change) = item.change.clone().filter(|c| !c.trim().is_empty()) {
+                known.change = Some(change);
+            }
+            next.push(known);
             continue;
         }
         let thing_id = state
@@ -4329,7 +4358,15 @@ fn apply_hub_approvals(state: &mut State, list: Vec<crate::integrations::HubAppr
         } else {
             item.requested_by.clone()
         };
-        let headline = describe_approval_headline(&item.principal, &item.device_path, &item.schema, None)
+        // The hub sends the exact request only beside its words for it, after checking it
+        // against the fingerprint the decision is bound to.
+        let payload = item.payload.clone().filter(|_| item.change.is_some());
+        let change = item
+            .change
+            .clone()
+            .filter(|c| !c.trim().is_empty())
+            .or_else(|| payload.as_ref().map(|p| crate::approval_words::change_words(&item.schema, p)));
+        let headline = describe_approval_headline(&item.principal, &item.device_path, &item.schema, payload.as_ref())
             .replacen(&human_actor_name(&item.principal), &actor, 1)
             .replace(&human_thing_name(&item.device_path), &name);
         next.push(PendingApproval {
@@ -4346,7 +4383,8 @@ fn apply_hub_approvals(state: &mut State, list: Vec<crate::integrations::HubAppr
                 reason: item.reason,
             },
             provenance: Provenance::default(),
-            payload: None,
+            payload,
+            change,
             headline,
             submitting: false,
         });

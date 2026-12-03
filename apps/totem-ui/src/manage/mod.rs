@@ -37,12 +37,14 @@ pub const ROOT_ONLY: &str =
     "This access token can't change integrations. Sign in with the one totemd token prints.";
 /// Settings from the hub's own config file.
 pub const READ_ONLY: &str =
-    "Set up in the hub's totem.toml file. Change it there, then restart the hub.";
-/// A cloud sign-in the app cannot do.
-pub const NEST_NOT_YET: &str = "Google Nest needs a sign-in with your Google account, which the app can't do. You can set it up in the hub's totem.toml file; the Google Nest guide shows how.";
-/// Any other integration only the config file can add.
+    "Set in the hub's config file. Change it there, then restart the hub.";
+/// A part of the hub that reports a status, such as device discovery.
+pub const HUB_PART: &str = "Part of the hub. It has no settings to change here.";
+/// A cloud sign-in the app cannot do, when the hub gave no reason of its own.
+pub const NEST_NOT_YET: &str = "Google Nest needs a sign-in with your Google account, which the app can't do. It can be set up in the hub's config file; the Google Nest guide shows how.";
+/// Any other integration only the config file can add, when the hub gave no reason.
 pub const CONFIG_FILE_ONLY: &str =
-    "This integration is set up in the hub's totem.toml file. Its guide shows how.";
+    "This integration is set up in the hub's config file. Its guide shows how.";
 
 /// HTTP method of one hub call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +81,8 @@ pub enum AdminOp {
     SetEnabled(String, bool),
     Remove(String),
     Homekit,
+    /// The options of the selects keyed `key` on one form, from the select's `options_from`.
+    Options { target: FormTarget, key: String },
 }
 
 /// One call to `/v1/integrations/...`.
@@ -235,16 +239,36 @@ impl ManageUi {
         self.catalog.ready()?.iter().find(|e| e.id == id)
     }
 
-    /// Found items worth offering: not added, and for an integration the catalog lists.
+    /// Found items worth offering: not added, for an integration the catalog lists, and each
+    /// device once (the hub can see one device more than once, under several found ids).
     pub fn offers(&self) -> Vec<&FoundItem> {
-        self.found
+        let mut out: Vec<&FoundItem> = Vec::new();
+        for item in self
+            .found
             .iter()
             .filter(|f| !f.already_added)
             .filter(|f| match self.entry(&f.integration) {
                 Some(entry) => !entry.is_added(),
                 None => self.catalog.ready().is_none(),
             })
-            .collect()
+        {
+            let same = |o: &&FoundItem| {
+                o.integration == item.integration && o.address == item.address && o.values == item.values
+            };
+            match out.iter().position(same) {
+                // Keep the one seen most recently: its found id is the freshest.
+                Some(i) if item.last_seen_ms > out[i].last_seen_ms => out[i] = item,
+                Some(_) => {}
+                None => out.push(item),
+            }
+        }
+        out
+    }
+
+    /// `true` for a running part of the hub itself (device discovery, say): it reports a
+    /// status but is not in the catalog, so it has nothing to change or remove.
+    pub fn is_hub_part(&self, id: &str) -> bool {
+        self.catalog.ready().is_some_and(|list| !list.iter().any(|e| e.id == id))
     }
 
     pub fn form(&self, target: FormTarget) -> Option<&Form> {
@@ -312,6 +336,22 @@ pub enum ManageMsg {
     },
     /// An input changed: its old error no longer applies.
     Edited {
+        target: FormTarget,
+        key: String,
+    },
+    /// A group's "Add another": one more empty copy of its fields.
+    AddItem {
+        target: FormTarget,
+        key: String,
+    },
+    /// Removes one copy of a group's fields.
+    RemoveItem {
+        target: FormTarget,
+        key: String,
+        index: usize,
+    },
+    /// Asks the hub again for a select's options ("Look again" after plugging something in).
+    ReloadOptions {
         target: FormTarget,
         key: String,
     },
@@ -413,21 +453,19 @@ pub fn update(state: &mut State, msg: ManageMsg) -> Vec<Effect> {
             state.manage.search = TextEdit::new("");
             Vec::new()
         }
-        ManageMsg::Choose(id) => {
-            if let Some(entry) = state.manage.entry(&id).cloned() {
-                begin_add(state, entry, &Map::new(), None);
-            }
-            Vec::new()
-        }
+        ManageMsg::Choose(id) => match state.manage.entry(&id).cloned() {
+            Some(entry) => begin_add(state, entry, &Map::new(), None),
+            None => Vec::new(),
+        },
         ManageMsg::AddFound(found_id) => {
             let Some(found) = state.manage.found.iter().find(|f| f.found_id == found_id).cloned()
             else {
                 return Vec::new();
             };
-            if let Some(entry) = state.manage.entry(&found.integration).cloned() {
-                begin_add(state, entry, &found.values, Some(found.found_id));
+            match state.manage.entry(&found.integration).cloned() {
+                Some(entry) => begin_add(state, entry, &found.values, Some(found.found_id)),
+                None => Vec::new(),
             }
-            Vec::new()
         }
         ManageMsg::SetToggle { target, key, on } => {
             if let Some(field) = state.manage.form_mut(target).and_then(|f| f.field_mut(&key)) {
@@ -449,6 +487,19 @@ pub fn update(state: &mut State, msg: ManageMsg) -> Vec<Effect> {
             }
             Vec::new()
         }
+        ManageMsg::AddItem { target, key } => {
+            if let Some(form) = state.manage.form_mut(target) {
+                form.add_item(&key);
+            }
+            Vec::new()
+        }
+        ManageMsg::RemoveItem { target, key, index } => {
+            if let Some(form) = state.manage.form_mut(target) {
+                form.remove_item(&key, index);
+            }
+            Vec::new()
+        }
+        ManageMsg::ReloadOptions { target, key } => load_options(state, target, Some(&key)),
         ManageMsg::Submit => submit(state),
         ManageMsg::ContinuePairing => continue_pairing(state),
         ManageMsg::RetryPairing => {
@@ -488,6 +539,7 @@ pub fn update(state: &mut State, msg: ManageMsg) -> Vec<Effect> {
                     details.error = None;
                     details.notice = None;
                     details.confirm_remove = false;
+                    return load_options(state, FormTarget::Change, None);
                 }
                 _ => {
                     details.error =
@@ -556,7 +608,12 @@ pub fn update(state: &mut State, msg: ManageMsg) -> Vec<Effect> {
     }
 }
 
-fn begin_add(state: &mut State, entry: CatalogEntry, prefill: &Map<String, Value>, found_id: Option<String>) {
+fn begin_add(
+    state: &mut State,
+    entry: CatalogEntry,
+    prefill: &Map<String, Value>,
+    found_id: Option<String>,
+) -> Vec<Effect> {
     let from_found = found_id.is_some();
     state.manage.adding = Some(Adding {
         form: Form::for_add(&entry.fields, prefill),
@@ -569,6 +626,30 @@ fn begin_add(state: &mut State, entry: CatalogEntry, prefill: &Map<String, Value
     state.manage.page = Page::Add;
     state.manage.notice = None;
     show_settings(state);
+    load_options(state, FormTarget::Add, None)
+}
+
+/// Asks the hub for the options of the selects on one form that list them on request (the
+/// serial ports plugged into the hub, say): every such select, or only those keyed `only`.
+fn load_options(state: &mut State, target: FormTarget, only: Option<&str>) -> Vec<Effect> {
+    if state.preview_mode || !state.connection.is_connected() {
+        return Vec::new();
+    }
+    let Some(form) = state.manage.form_mut(target) else {
+        return Vec::new();
+    };
+    let routes: Vec<(String, String)> = form
+        .option_routes()
+        .into_iter()
+        .filter(|(key, _)| only.is_none_or(|k| k == key))
+        .collect();
+    routes
+        .into_iter()
+        .map(|(key, route)| {
+            form.options_loading(&key);
+            call(AdminOp::Options { target, key }, AdminMethod::Get, route, None)
+        })
+        .collect()
 }
 
 /// Closes the add flow; cancels a pairing that is still open on the hub.
@@ -694,7 +775,9 @@ fn open_details(state: &mut State, id: String) -> Vec<Effect> {
         notice: None,
     };
     let mut effects = on_shown(state);
-    if state.preview_mode {
+    if state.manage.is_hub_part(&id) {
+        details.settings = Load::Failed(HUB_PART.to_owned());
+    } else if state.preview_mode {
         details.settings = samples::settings(&id).map_or_else(
             || Load::Failed("No saved settings for this integration.".to_owned()),
             Load::Ready,
@@ -878,6 +961,8 @@ fn answer(state: &mut State, op: AdminOp, result: Result<Value, AdminFailure>) -
                     ),
                     Err(f) if f.not_available() => Load::Failed(NOT_AVAILABLE.to_owned()),
                     Err(f) if f.code == "root_only" => Load::Failed(ROOT_ONLY.to_owned()),
+                    // Running, but not something the app can add: a part of the hub.
+                    Err(f) if f.code == "unknown_integration" => Load::Failed(HUB_PART.to_owned()),
                     Err(f) => Load::Failed(f.message),
                 };
             }
@@ -1016,6 +1101,17 @@ fn answer(state: &mut State, op: AdminOp, result: Result<Value, AdminFailure>) -
                     Vec::new()
                 }
             }
+        }
+        AdminOp::Options { target, key } => {
+            let options = match &result {
+                Ok(body) => wire::options_from(body),
+                // Nothing to choose from is said under the field, with Look again.
+                Err(_) => Vec::new(),
+            };
+            if let Some(form) = state.manage.form_mut(target) {
+                form.set_options(&key, &options);
+            }
+            Vec::new()
         }
         AdminOp::Homekit => {
             state.manage.homekit = match result {
@@ -1190,6 +1286,88 @@ mod tests {
     }
 
     #[test]
+    fn a_repeating_group_adds_and_removes_copies_and_sends_a_list() {
+        let mut s = loaded();
+        m(&mut s, ManageMsg::Choose("shelly".to_owned()));
+        let group = || FormTarget::Add;
+        *s.manage.edit_for(group(), "devices.0.host") = TextEdit::new("192.0.2.40");
+        m(&mut s, ManageMsg::AddItem { target: group(), key: "devices".to_owned() });
+        *s.manage.edit_for(group(), "devices.1.host") = TextEdit::new("192.0.2.41");
+        *s.manage.edit_for(group(), "devices.1.name") = TextEdit::new("Porch");
+        m(&mut s, ManageMsg::AddItem { target: group(), key: "devices".to_owned() });
+        m(&mut s, ManageMsg::RemoveItem { target: group(), key: "devices".to_owned(), index: 2 });
+        let fx = m(&mut s, ManageMsg::Submit);
+        assert_eq!(
+            calls(&fx)[0].3,
+            Some(json!({ "values": { "devices": [
+                { "host": "192.0.2.40" }, { "host": "192.0.2.41", "name": "Porch" }
+            ] }, "found_id": null }))
+        );
+        // The hub names a field inside the second copy.
+        refuse(&mut s, AdminOp::Add("shelly".to_owned()), 422,
+            r#"{"error":{"code":"host_not_local","message":"Enter an address on your home network, like 192.168.1.20.","field":"devices.1.host"}}"#);
+        let form = &s.manage.adding.as_ref().unwrap().form;
+        assert!(form.fields[0].items[1].fields[0].error.is_some(), "the error lands in the copy it names");
+        assert!(s.manage.adding.as_ref().unwrap().error.is_none());
+    }
+
+    #[test]
+    fn a_select_of_serial_ports_asks_the_hub_and_can_look_again() {
+        let mut s = loaded();
+        let fx = m(&mut s, ManageMsg::Choose("insteon".to_owned()));
+        let sent = calls(&fx);
+        let op = AdminOp::Options { target: FormTarget::Add, key: "port".to_owned() };
+        assert_eq!(sent, vec![(op.clone(), "GET", "/v1/integrations/insteon/options/port".to_owned(), None, 0)]);
+        assert!(s.manage.adding.as_ref().unwrap().form.fields[0].options_loading);
+
+        // Nothing plugged in: no options, and Look again asks once more.
+        hub(&mut s, op.clone(), json!({ "options": [] }));
+        let field = &s.manage.adding.as_ref().unwrap().form.fields[0];
+        assert!(!field.options_loading && field.spec.options.is_empty());
+        assert!(m(&mut s, ManageMsg::Submit).is_empty(), "a required port must be chosen");
+        let fx = m(&mut s, ManageMsg::ReloadOptions { target: FormTarget::Add, key: "port".to_owned() });
+        assert_eq!(calls(&fx).len(), 1);
+
+        hub(&mut s, op, samples::serial_ports_json());
+        let field = &s.manage.adding.as_ref().unwrap().form.fields[0];
+        assert_eq!(field.choice.as_deref(), Some("/dev/ttyUSB0"), "a required select takes the first port");
+        m(&mut s, ManageMsg::SetChoice { target: FormTarget::Add, key: "port".to_owned(), value: "/dev/ttyACM0".to_owned() });
+        let fx = m(&mut s, ManageMsg::Submit);
+        assert_eq!(calls(&fx)[0].3, Some(json!({ "values": { "port": "/dev/ttyACM0" }, "found_id": null })));
+    }
+
+    #[test]
+    fn one_device_seen_twice_is_offered_once() {
+        let mut s = loaded();
+        let twice = json!({ "found": [
+            { "found_id": "f-1", "integration": "matter", "name": "Matter server", "address": "192.0.2.30",
+              "values": { "host": "192.0.2.30", "port": 5580 }, "last_seen_ms": 10 },
+            { "found_id": "f-2", "integration": "matter", "name": "Matter server", "address": "192.0.2.30",
+              "values": { "host": "192.0.2.30", "port": 5580 }, "last_seen_ms": 20 },
+            { "found_id": "f-3", "integration": "matter", "name": "Matter server", "address": "192.0.2.31",
+              "values": { "host": "192.0.2.31", "port": 5580 }, "last_seen_ms": 5 }
+        ]});
+        hub(&mut s, AdminOp::Found, twice);
+        let ids: Vec<&str> = s.manage.offers().iter().map(|f| f.found_id.as_str()).collect();
+        assert_eq!(ids, ["f-2", "f-3"], "the freshest of the two, and the other address");
+    }
+
+    #[test]
+    fn a_part_of_the_hub_opens_without_asking_for_settings() {
+        let mut s = loaded();
+        let fx = m(&mut s, ManageMsg::OpenDetails("discovery".to_owned()));
+        assert!(!calls(&fx).iter().any(|c| c.2.ends_with("/settings")), "not in the catalog: nothing to read");
+        assert_eq!(s.manage.details.as_ref().unwrap().settings, Load::Failed(HUB_PART.to_owned()));
+
+        // Before the catalog arrives, the hub's 404 says the same thing in the app's words.
+        let mut early = connected();
+        m(&mut early, ManageMsg::OpenDetails("discovery".to_owned()));
+        refuse(&mut early, AdminOp::Settings("discovery".to_owned()), 404,
+            r#"{"error":{"code":"unknown_integration","message":"The hub does not know that integration. Update the app and try again."}}"#);
+        assert_eq!(early.manage.details.as_ref().unwrap().settings, Load::Failed(HUB_PART.to_owned()));
+    }
+
+    #[test]
     fn a_hub_without_the_routes_says_so_and_stops_asking() {
         let mut s = connected();
         m(&mut s, ManageMsg::OpenPicker);
@@ -1349,8 +1527,13 @@ mod tests {
         let adding = s.manage.adding.as_ref().unwrap();
         assert_eq!(not_addable_reason(&adding.entry).as_deref(), Some(NEST_NOT_YET));
         assert!(m(&mut s, ManageMsg::Submit).is_empty());
-        m(&mut s, ManageMsg::Choose("insteon".to_owned()));
-        assert_eq!(not_addable_reason(&s.manage.adding.as_ref().unwrap().entry).as_deref(), Some(CONFIG_FILE_ONLY));
+        m(&mut s, ManageMsg::Choose("tuya".to_owned()));
+        assert_eq!(
+            not_addable_reason(&s.manage.adding.as_ref().unwrap().entry).as_deref(),
+            Some("This integration is set up in the hub's config file. Its guide shows how."),
+            "the hub's own reason"
+        );
+        assert!(m(&mut s, ManageMsg::Submit).is_empty());
     }
 
     #[test]

@@ -162,9 +162,19 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
                     .child(meta)
             }
         })
+        // What Allow would do, in words, before the reason it needs approval.
+        .children(item.change_line().map(|change| {
+            text(change)
+                .key(format!("req-change-{id}"))
+                .pl(22.0)
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .w_full()
+                .wrap()
+        }))
         .child(
             text(&item.ask.reason)
-                .pl(15.0)
+                .pl(22.0)
                 .font(k.ty.ui)
                 .color(if is_tainted {
                     signal_danger(k)
@@ -176,7 +186,7 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
         )
         .children(missing_payload.then(|| {
             text("This app didn't receive the exact change, so it can't be allowed from here. Deny it, or ask for it again.")
-                .pl(15.0)
+                .pl(22.0)
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_muted)
                 .w_full()

@@ -14,6 +14,9 @@ pub const REQUIRED: &str = "Required.";
 /// Shown under a number field that does not hold a number.
 pub const NOT_A_NUMBER: &str = "Enter a number.";
 
+/// Shown under a group with fewer copies than the hub needs.
+pub const TOO_FEW: &str = "Add at least one.";
+
 /// One input on the form.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FormField {
@@ -26,6 +29,10 @@ pub struct FormField {
     pub choice: Option<String>,
     /// The hub already keeps a value for this secret; leaving it empty keeps that value.
     pub secret_saved: bool,
+    /// Group fields: one form per copy.
+    pub items: Vec<Form>,
+    /// Select fields with `options_from`: `true` while the hub is asked for them.
+    pub options_loading: bool,
     /// Why the last attempt did not accept this field.
     pub error: Option<String>,
 }
@@ -38,6 +45,8 @@ impl FormField {
             on: false,
             choice: None,
             secret_saved: false,
+            items: Vec::new(),
+            options_loading: false,
             error: None,
         };
         let value = value.filter(|v| !v.is_null());
@@ -49,6 +58,21 @@ impl FormField {
                     .filter(|v| spec.options.iter().any(|o| o.value == *v))
                     .map(str::to_owned)
                     .or_else(|| spec.options.first().map(|o| o.value.clone()).filter(|_| spec.required));
+            }
+            FieldKind::Group => {
+                field.items = value
+                    .and_then(Value::as_array)
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(Value::as_object)
+                            .map(|obj| Form::for_add(&spec.fields, obj))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                // A group starts with as many empty copies as it needs, and at least one.
+                while field.items.len() < field.min_items().max(1) && field.can_add() {
+                    field.items.push(Form::for_add(&spec.fields, &Map::new()));
+                }
             }
             // A secret is never prefilled: the hub does not send it, and a default is no secret.
             FieldKind::Secret => {}
@@ -71,24 +95,59 @@ impl FormField {
         self.spec.options.iter().find(|o| o.value == choice)
     }
 
+    /// Group fields: fewest copies the hub accepts.
+    pub fn min_items(&self) -> usize {
+        self.spec.min.map_or(usize::from(self.spec.required), |m| m as usize)
+    }
+
+    /// Group fields: `true` while another copy may be added.
+    pub fn can_add(&self) -> bool {
+        self.spec.max.is_none_or(|m| self.items.len() < m as usize)
+    }
+
+    /// Group fields: `true` while a copy may be removed.
+    pub fn can_remove(&self) -> bool {
+        self.items.len() > self.min_items().max(1)
+    }
+
     /// Reads the input as a JSON value; `Ok(None)` when it is empty and may be left out.
-    fn value(&self) -> Result<Option<Value>, &'static str> {
+    /// A group checks each copy; its copies' problems are marked on their own fields.
+    fn value(&mut self) -> Result<Option<Value>, Option<&'static str>> {
         let text = self.text.text.trim();
         match self.spec.kind {
             FieldKind::Toggle => Ok(Some(Value::Bool(self.on))),
             FieldKind::Select => match &self.choice {
                 Some(choice) => Ok(Some(Value::String(choice.clone()))),
-                None if self.spec.required => Err(REQUIRED),
+                None if self.spec.required => Err(Some(REQUIRED)),
                 None => Ok(None),
             },
+            FieldKind::Group => {
+                let mut out = Vec::with_capacity(self.items.len());
+                let mut ok = true;
+                for item in &mut self.items {
+                    match item.values() {
+                        Some(values) => out.push(Value::Object(values)),
+                        None => ok = false,
+                    }
+                }
+                if !ok {
+                    Err(None)
+                } else if out.len() < self.min_items() {
+                    Err(Some(TOO_FEW))
+                } else if out.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(Value::Array(out)))
+                }
+            }
             _ if text.is_empty() => {
                 if self.spec.required && !(self.spec.kind == FieldKind::Secret && self.secret_saved) {
-                    Err(REQUIRED)
+                    Err(Some(REQUIRED))
                 } else {
                     Ok(None)
                 }
             }
-            FieldKind::Number => parse_number(text).map(Some).ok_or(NOT_A_NUMBER),
+            FieldKind::Number => parse_number(text).map(Some).ok_or(Some(NOT_A_NUMBER)),
             FieldKind::Secret => Ok(Some(Value::String(self.text.text.clone()))),
             _ => Ok(Some(Value::String(text.to_owned()))),
         }
@@ -106,6 +165,16 @@ pub fn parse_number(text: &str) -> Option<Value> {
         return None;
     }
     Number::from_f64(f).map(Value::Number)
+}
+
+/// Splits `devices.1.host` (or `devices[1].host`) into the group key, the copy and the rest.
+fn split_path(path: &str) -> Option<(&str, usize, &str)> {
+    let i = path.find(['.', '['])?;
+    let (head, rest) = (&path[..i], path[i..].trim_start_matches(['.', '[']));
+    let end = rest.find(|c: char| !c.is_ascii_digit())?;
+    let index = rest[..end].parse().ok()?;
+    let tail = rest[end..].trim_start_matches(']').trim_start_matches('.');
+    (!tail.is_empty()).then_some((head, index, tail))
 }
 
 /// The inputs of one form, in the order the hub listed them.
@@ -127,15 +196,26 @@ impl Form {
     }
 
     /// The form for changing an integration that is already added: its current values, and
-    /// every saved secret marked as kept.
+    /// every saved secret marked as kept (`devices.1.password` for one inside a group).
     pub fn for_change(entry: &CatalogEntry, settings: &IntegrationSettings) -> Self {
         let mut form = Self::for_add(&entry.fields, &settings.values);
-        for field in &mut form.fields {
-            if field.spec.kind == FieldKind::Secret {
-                field.secret_saved = settings.secrets.get(&field.spec.key).is_some_and(|s| s.saved);
+        form.mark_saved_secrets("", &|path| settings.secrets.get(path).is_some_and(|s| s.saved));
+        form
+    }
+
+    fn mark_saved_secrets(&mut self, prefix: &str, saved: &dyn Fn(&str) -> bool) {
+        for field in &mut self.fields {
+            let path = format!("{prefix}{}", field.spec.key);
+            match field.spec.kind {
+                FieldKind::Secret => field.secret_saved = saved(&path),
+                FieldKind::Group => {
+                    for (i, item) in field.items.iter_mut().enumerate() {
+                        item.mark_saved_secrets(&format!("{path}.{i}."), saved);
+                    }
+                }
+                _ => {}
             }
         }
-        form
     }
 
     /// Checks every field and returns the values to send, or marks what is wrong.
@@ -153,7 +233,7 @@ impl Form {
                 }
                 Ok(None) => field.error = None,
                 Err(message) => {
-                    field.error = Some(message.to_owned());
+                    field.error = message.map(str::to_owned);
                     ok = false;
                 }
             }
@@ -161,9 +241,10 @@ impl Form {
         ok.then_some(out)
     }
 
-    /// Puts the hub's message under the field it names. `false` when no field has that key.
+    /// Puts the hub's message under the field it names (`host`, or `devices.1.host` inside a
+    /// group). `false` when no field has that key.
     pub fn set_error(&mut self, key: &str, message: &str) -> bool {
-        match self.fields.iter_mut().find(|f| f.spec.key == key) {
+        match self.field_mut(key) {
             Some(field) => {
                 field.error = Some(message.to_owned());
                 true
@@ -175,11 +256,105 @@ impl Form {
     pub fn clear_errors(&mut self) {
         for field in &mut self.fields {
             field.error = None;
+            for item in &mut field.items {
+                item.clear_errors();
+            }
         }
     }
 
+    /// One input by its key, or by its path inside a group (`devices.1.host`).
     pub fn field_mut(&mut self, key: &str) -> Option<&mut FormField> {
-        self.fields.iter_mut().find(|f| f.spec.key == key)
+        if let Some(i) = self.fields.iter().position(|f| f.spec.key == key) {
+            return self.fields.get_mut(i);
+        }
+        let (group, index, rest) = split_path(key)?;
+        self.fields
+            .iter_mut()
+            .find(|f| f.spec.key == group && f.spec.kind == FieldKind::Group)?
+            .items
+            .get_mut(index)?
+            .field_mut(rest)
+    }
+
+    /// Group fields: adds an empty copy at the end. `false` at the hub's limit.
+    pub fn add_item(&mut self, key: &str) -> bool {
+        match self.field_mut(key) {
+            Some(field) if field.spec.kind == FieldKind::Group && field.can_add() => {
+                field.items.push(Form::for_add(&field.spec.fields, &Map::new()));
+                field.error = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Group fields: removes one copy, keeping at least the fewest the hub accepts.
+    pub fn remove_item(&mut self, key: &str, index: usize) -> bool {
+        match self.field_mut(key) {
+            Some(field) if field.spec.kind == FieldKind::Group && field.can_remove() && index < field.items.len() => {
+                let mut gone = field.items.remove(index);
+                gone.forget_secrets();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Every select on the form (inside groups too) whose options the hub lists on request:
+    /// `(path, route)`, one per distinct route and key.
+    pub fn option_routes(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for field in &self.fields {
+            if let Some(route) = field.spec.options_route()
+                && !out.iter().any(|(k, r)| *k == field.spec.key && r == route)
+            {
+                out.push((field.spec.key.clone(), route.to_owned()));
+            }
+            for spec in &field.spec.fields {
+                if let Some(route) = spec.options_route()
+                    && !out.iter().any(|(k, r)| *k == spec.key && r == route)
+                {
+                    out.push((spec.key.clone(), route.to_owned()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Marks every select keyed `key` (inside groups too) as waiting for its options.
+    pub fn options_loading(&mut self, key: &str) {
+        self.each_select(key, &mut |field| field.options_loading = true);
+    }
+
+    /// Puts the hub's options on every select keyed `key`, and on the copies a group adds
+    /// later. A required select with nothing chosen takes the first option.
+    pub fn set_options(&mut self, key: &str, options: &[SelectOption]) {
+        self.each_select(key, &mut |field| {
+            field.options_loading = false;
+            field.spec.options = options.to_vec();
+            if field.choice.as_ref().is_some_and(|c| !options.iter().any(|o| o.value == *c)) {
+                field.choice = None;
+            }
+            if field.choice.is_none() && field.spec.required {
+                field.choice = options.first().map(|o| o.value.clone());
+            }
+        });
+        for field in &mut self.fields {
+            for spec in field.spec.fields.iter_mut().filter(|s| s.key == key) {
+                spec.options = options.to_vec();
+            }
+        }
+    }
+
+    fn each_select(&mut self, key: &str, apply: &mut dyn FnMut(&mut FormField)) {
+        for field in &mut self.fields {
+            if field.spec.key == key && field.spec.kind == FieldKind::Select {
+                apply(field);
+            }
+            for item in &mut field.items {
+                item.each_select(key, apply);
+            }
+        }
     }
 
     /// Secret inputs are wiped as soon as they are sent or abandoned.
@@ -187,6 +362,9 @@ impl Form {
         for field in &mut self.fields {
             if field.spec.kind == FieldKind::Secret {
                 field.text.clear();
+            }
+            for item in &mut field.items {
+                item.forget_secrets();
             }
         }
     }
@@ -248,8 +426,68 @@ pub fn matches(entry: &CatalogEntry, query: &str) -> bool {
 
 /// The catalog under category headings, filtered by `query`, names sorted within each group.
 pub fn grouped<'a>(entries: &'a [CatalogEntry], query: &str) -> Vec<(String, Vec<&'a CatalogEntry>)> {
+    let all: Vec<&CatalogEntry> = entries.iter().collect();
+    grouped_refs(&all, query)
+}
+
+/// The picker's contents: what the app can add (or has added), by category, then what only
+/// the hub's config file can set up.
+#[derive(Debug, Default)]
+pub struct PickerList<'a> {
+    pub groups: Vec<(String, Vec<&'a CatalogEntry>)>,
+    /// Not added, and set up only in the hub's config file, sorted by name.
+    pub file_only: Vec<&'a CatalogEntry>,
+    /// The hub's reason shared by most of `file_only`, said once above them.
+    pub file_only_reason: Option<String>,
+}
+
+impl PickerList<'_> {
+    pub fn is_empty(&self) -> bool {
+        self.groups.is_empty() && self.file_only.is_empty()
+    }
+
+    /// The line under a file-only entry: its own reason when it differs from the shared one.
+    pub fn own_reason(&self, entry: &CatalogEntry) -> Option<String> {
+        let reason = crate::manage::not_addable_reason(entry)?;
+        (Some(&reason) != self.file_only_reason.as_ref()).then_some(reason)
+    }
+}
+
+/// `true` for an entry only the hub's config file can set up, and that is not set up yet.
+pub fn file_only(entry: &CatalogEntry) -> bool {
+    use crate::manage::wire::AddKind;
+    !entry.is_added() && !matches!(entry.add, AddKind::Form | AddKind::Pairing)
+}
+
+/// Splits the catalog for the picker, filtered by `query`.
+pub fn picker_list<'a>(entries: &'a [CatalogEntry], query: &str) -> PickerList<'a> {
+    let in_app: Vec<&CatalogEntry> = entries.iter().filter(|e| !file_only(e)).collect();
+    let mut file: Vec<&CatalogEntry> = entries
+        .iter()
+        .filter(|e| file_only(e) && matches(e, query))
+        .collect();
+    file.sort_by_key(|e| e.name.to_lowercase());
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for reason in file.iter().filter_map(|e| crate::manage::not_addable_reason(e)) {
+        match counts.iter_mut().find(|(r, _)| *r == reason) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((reason, 1)),
+        }
+    }
+    let file_only_reason = counts
+        .into_iter()
+        .max_by_key(|(_, n)| *n)
+        .map(|(reason, _)| reason);
+    PickerList {
+        groups: grouped_refs(&in_app, query),
+        file_only: file,
+        file_only_reason,
+    }
+}
+
+fn grouped_refs<'a>(entries: &[&'a CatalogEntry], query: &str) -> Vec<(String, Vec<&'a CatalogEntry>)> {
     let mut groups: Vec<(&str, Vec<&CatalogEntry>)> = Vec::new();
-    for entry in entries.iter().filter(|e| matches(e, query)) {
+    for entry in entries.iter().copied().filter(|e| matches(e, query)) {
         match groups.iter_mut().find(|(c, _)| *c == entry.category) {
             Some((_, list)) => list.push(entry),
             None => groups.push((&entry.category, vec![entry])),
@@ -269,6 +507,30 @@ pub fn grouped<'a>(entries: &'a [CatalogEntry], query: &str) -> Vec<(String, Vec
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn file_only_entries_sit_apart_with_the_hubs_reason_said_once() {
+        let reason = "This integration is set up in the hub's config file. Its guide shows how.";
+        let catalog = vec![
+            entry(json!({ "id": "hue", "name": "Philips Hue", "category": "lights", "add": "pairing", "state": "not_added", "allowed": true })),
+            entry(json!({ "id": "shelly", "name": "Shelly", "category": "lights", "add": "config_file", "state": "not_added", "allowed": false, "blocked_reason": reason })),
+            entry(json!({ "id": "wled", "name": "WLED", "category": "lights", "add": "config_file", "state": "added_in_config_file", "allowed": false, "blocked_reason": reason })),
+            entry(json!({ "id": "govee", "name": "Govee", "category": "lights", "add": "config_file", "state": "not_added", "allowed": false, "blocked_reason": reason })),
+            entry(json!({ "id": "nest", "name": "Google Nest", "category": "climate", "add": "config_file", "connection": "cloud", "state": "not_added", "allowed": false, "blocked_reason": "Google Nest needs a sign-in with your Google account." })),
+        ];
+        let list = picker_list(&catalog, "");
+        let in_app: Vec<&str> = list.groups.iter().flat_map(|(_, l)| l.iter().map(|e| e.id.as_str())).collect();
+        assert_eq!(in_app, ["hue", "wled"], "one set up in the config file stays with its category");
+        let file: Vec<&str> = list.file_only.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(file, ["nest", "govee", "shelly"], "sorted by name: Google Nest, Govee, Shelly");
+        assert_eq!(list.file_only_reason.as_deref(), Some(reason));
+        assert_eq!(list.own_reason(list.file_only[2]), None, "the shared reason is said once");
+        assert!(list.own_reason(list.file_only[1]).is_none());
+        let nest = list.file_only.iter().find(|e| e.id == "nest").unwrap();
+        assert!(list.own_reason(nest).unwrap().starts_with("Google Nest needs"));
+        assert_eq!(picker_list(&catalog, "nest").file_only.len(), 1);
+        assert!(picker_list(&catalog, "zzz").is_empty());
+    }
 
     fn spec(v: Value) -> FieldSpec {
         serde_json::from_value(v).unwrap()
@@ -346,6 +608,57 @@ mod tests {
         assert_eq!(values["password"], json!("new secret"));
         form.forget_secrets();
         assert!(form.fields[1].text.text.is_empty());
+    }
+
+    #[test]
+    fn a_group_keeps_its_limits_and_reads_back_saved_copies() {
+        let devices_json = json!({ "key": "devices", "label": "Devices", "kind": "group", "min": 1, "max": 2,
+            "fields": [{ "key": "host", "label": "Address", "kind": "host", "required": true },
+                       { "key": "password", "label": "Password", "kind": "secret" }] });
+        let devices = spec(devices_json.clone());
+        let mut form = Form::for_add(std::slice::from_ref(&devices), &Map::new());
+        assert_eq!(form.fields[0].items.len(), 1, "starts with one copy");
+        assert!(!form.remove_item("devices", 0), "never fewer than the hub needs");
+        assert!(form.add_item("devices"));
+        assert!(!form.add_item("devices"), "never more than the hub takes");
+        assert!(form.values().is_none(), "empty required addresses");
+        assert_eq!(form.fields[0].items[1].fields[0].error.as_deref(), Some(REQUIRED));
+        assert_eq!(form.fields[0].error, None, "the copy says what is wrong, not the group");
+        assert!(form.set_error("devices[0].host", "x") && form.set_error("devices.1.host", "y"));
+        assert!(!form.set_error("devices.5.host", "z"));
+
+        let entry = entry(json!({ "id": "shelly", "name": "Shelly", "fields": [devices_json] }));
+        let settings: IntegrationSettings = serde_json::from_value(json!({
+            "id": "shelly", "values": { "devices": [{ "host": "192.0.2.40" }, { "host": "192.0.2.41" }] },
+            "secrets": { "devices.1.password": { "saved": true } }
+        })).unwrap();
+        let mut change = Form::for_change(&entry, &settings);
+        assert_eq!(change.fields[0].items.len(), 2);
+        assert!(!change.fields[0].items[0].fields[1].secret_saved);
+        assert!(change.fields[0].items[1].fields[1].secret_saved);
+        assert_eq!(
+            Value::Object(change.values().unwrap()),
+            json!({ "devices": [{ "host": "192.0.2.40" }, { "host": "192.0.2.41" }] })
+        );
+    }
+
+    #[test]
+    fn hub_listed_options_reach_every_copy_and_only_hub_routes_are_called() {
+        let port = json!({ "key": "port", "label": "Port", "kind": "select", "required": true,
+            "options_from": "/v1/integrations/x/options/port" });
+        let group = spec(json!({ "key": "radios", "label": "Radios", "kind": "group", "fields": [port] }));
+        let mut form = Form::for_add(&[group], &Map::new());
+        assert_eq!(form.option_routes(), [("port".to_owned(), "/v1/integrations/x/options/port".to_owned())]);
+        let options = vec![SelectOption { value: "/dev/ttyUSB0".into(), label: "USB".into() }];
+        form.set_options("port", &options);
+        assert_eq!(form.fields[0].items[0].fields[0].choice.as_deref(), Some("/dev/ttyUSB0"));
+        assert!(form.add_item("radios"));
+        assert_eq!(form.fields[0].items[1].fields[0].spec.options.len(), 1, "a new copy has them too");
+
+        for bad in ["https://example.org/ports", "/v1/integrations/../grants", "/v1/devices", "/v1/integrations/x?y=1"] {
+            let s = spec(json!({ "key": "p", "label": "P", "kind": "select", "options_from": bad }));
+            assert_eq!(s.options_route(), None, "{bad}");
+        }
     }
 
     #[test]

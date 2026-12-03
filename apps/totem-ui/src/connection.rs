@@ -142,6 +142,10 @@ pub struct Preferences {
     /// `"celsius"` or `"fahrenheit"`; absent means Celsius.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature_unit: Option<String>,
+    /// `"dark"` or `"light"`; absent means dark. The web page reads it too, so its loading
+    /// cover is drawn in the same colours before the app starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
 }
 
 impl Preferences {
@@ -155,6 +159,11 @@ impl Preferences {
     /// Parses the preferences file; a damaged file reads as the defaults.
     pub fn from_file_text(text: &str) -> Self {
         serde_json::from_str(text).unwrap_or_default()
+    }
+
+    /// `true` when the person chose the light appearance.
+    pub fn light(&self) -> bool {
+        self.theme.as_deref() == Some("light")
     }
 }
 
@@ -179,6 +188,16 @@ pub fn config_dir(os: &str, env: impl Fn(&str) -> Option<String>) -> Option<Path
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_theme_is_kept_with_the_preferences() {
+        let light = Preferences { temperature_unit: None, theme: Some("light".to_owned()) };
+        let text = light.to_file_text();
+        assert!(text.contains("\"theme\": \"light\""), "index.html reads this key: {text}");
+        assert!(Preferences::from_file_text(&text).light());
+        assert!(!Preferences::default().light(), "dark unless chosen");
+        assert!(!Preferences::from_file_text("{ not json").light());
+    }
 
     #[test]
     fn addresses_are_normalised_or_refused() {

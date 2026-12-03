@@ -2,23 +2,35 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
-<meta name="color-scheme" content="dark">
+<meta name="color-scheme" content="dark light">
 <meta name="theme-color" content="#161616">
 <title>Totem</title>
+<script>
+  // The app opens in the appearance saved in its preferences (dark unless light was chosen),
+  // so the page and its loading cover take the same colours before anything is drawn.
+  try {
+    if (JSON.parse(localStorage.getItem('totem.preferences') || '{}').theme === 'light') {
+      document.documentElement.dataset.theme = 'light';
+      document.querySelector('meta[name="theme-color"]').content = '#ffffff';
+    }
+  } catch (_) { /* no saved preferences: dark */ }
+</script>
 <link rel="icon" type="image/png" href="icon.png">
 <link rel="preload" href="app_bg.wasm" as="fetch" type="application/wasm" crossorigin>
 <style>
-  /* The app opens in its dark appearance, so the page it loads into is the same colour:
-     no white flash before the first frame, and nothing moves when the canvas appears. */
-  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; overscroll-behavior: none; touch-action: none; background: #161616; }
+  /* The page is the colour of the appearance the app opens in, so there is no flash before
+     the first frame, and nothing moves when the canvas appears. */
+  :root { --page: #161616; --muted: #a0a0a0; --edge: rgba(255, 255, 255, 0.08); color-scheme: dark; }
+  :root[data-theme="light"] { --page: #ffffff; --muted: #6f6f6f; --edge: rgba(0, 0, 0, 0.08); color-scheme: light; }
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; overscroll-behavior: none; touch-action: none; background: var(--page); }
   #loading {
     position: fixed; inset: 0; z-index: 1; pointer-events: none;
     display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
     padding: 24px; box-sizing: border-box;
     font: 500 13px/18px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
-    color: #a0a0a0; text-align: center; transition: opacity 160ms ease-out;
+    color: var(--muted); text-align: center; transition: opacity 160ms ease-out;
   }
-  #loading img { width: 32px; height: 32px; border-radius: 8px; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08); }
+  #loading img { width: 32px; height: 32px; border-radius: 8px; box-shadow: 0 0 0 1px var(--edge); }
   #loading.done { opacity: 0; }
   #loading.failed { pointer-events: auto; }
   #loading p { margin: 0; max-width: 340px; }
@@ -28,7 +40,7 @@
   <img src="icon.png" alt="">
   <p id="loading-text">Loading Totem…</p>
 </div>
-<noscript><p style="color:#a0a0a0;font:13px system-ui,sans-serif;text-align:center;padding-top:40vh">Totem needs JavaScript to run in a browser.</p></noscript>
+<noscript><p style="color:var(--muted);font:13px system-ui,sans-serif;text-align:center;padding-top:40vh">Totem needs JavaScript to run in a browser.</p></noscript>
 <script type="module">
 import init from './app.js';
 const loading = document.querySelector('#loading');

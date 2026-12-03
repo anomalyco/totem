@@ -48,7 +48,8 @@ cp "$binary" "$app/Contents/MacOS/Totem"
 # Icon: every size iconutil expects, drawn from the 512 px source.
 iconset="$(mktemp -d)/Totem.iconset"
 mkdir -p "$iconset"
-source_icon="$app_root/assets/totem-icon-512.png"
+# The macOS shape (an inset rounded square), as the Dock and Finder show app icons.
+source_icon="$app_root/assets/totem-icon-macos-512.png"
 for size in 16 32 128 256 512; do
   sips -z "$size" "$size" "$source_icon" --out "$iconset/icon_${size}x${size}.png" >/dev/null
   double=$((size * 2))

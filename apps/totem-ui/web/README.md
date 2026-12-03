@@ -28,3 +28,41 @@ local storage and removes it from the address bar. Without a token it shows the 
 where the token can be pasted, or where a demo home with sample devices can be explored.
 
 Browsers without WebGPU draw the app on the CPU instead; it still works, a little slower.
+
+## Checking against a real hub
+
+`real-hub-check.sh` builds the hub and this web app, starts `totemd` in a fresh temporary home
+on a free port with `ui_dir` pointing at the build, and drives the app in headless Chrome the
+way a person would: through the controls Rune mirrors into the page, with real mouse and key
+events.
+
+```sh
+apps/totem-ui/web/real-hub-check.sh                 # screenshots in apps/totem-ui/target/real-hub-check/
+apps/totem-ui/web/real-hub-check.sh /some/folder    # or anywhere else
+SKIP_BUILD=1 apps/totem-ui/web/real-hub-check.sh    # reuse the last builds
+CHROME=/path/to/chrome apps/totem-ui/web/real-hub-check.sh
+```
+
+It needs Node 22 or later and a Chrome, Chromium or `chrome-headless-shell` binary (found on its
+own in the Playwright cache or the usual install places when `CHROME` is unset). Each step saves
+a numbered screenshot and checks what the app says, and the hub's own answers beside it:
+
+1. The loading cover is dark; signing in with the `#token=` link works and leaves the address bar.
+2. Settings > Integrations lists what the hub runs, in words (Working, Turned off).
+3. The picker comes from the hub's catalog; entries only the hub's config file can set up sit
+   together under the hub's reason, with no file names as labels.
+4. Sunrise and sunset, then Weather, are added by form and show as Working.
+5. Turn off and Turn on change the hub's status; Change settings saves a new latitude that the
+   hub reads back; Remove takes two presses and the hub forgets it.
+6. Apple Home is added with no form and shows the hub's pairing code and QR.
+7. MQTT with an address outside the home network shows the hub's sentence under that field.
+8. A Hue pairing with no bridge shows the step, then the hub's failure sentence and Try again.
+9. Choosing the light appearance is kept: the next load's cover is light from its first paint.
+10. An approval known only from `GET /v1/approvals` (as after a reconnect) says what will change
+    on Home and on its card, and Allow sends the hub's correlation and fingerprint. A fresh hub
+    has no device a member's request would need approval for, so this step (`check/approvals.mjs`)
+    plays the hub with the documented answers, against the same build.
+
+The script exits non-zero at the first step that does not look right, with the app's text, the
+browser console and the end of the hub log. The pieces are `check/cdp.mjs` (a small DevTools
+Protocol driver), `check/real-hub.mjs` (steps 1 to 9) and `check/approvals.mjs` (step 10).

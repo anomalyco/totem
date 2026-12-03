@@ -125,6 +125,11 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
         body = body.child(inline_request_banner(k, dark, first, pending.len(), narrow));
     }
 
+    // One quiet line when an integration behind devices shown here is not working.
+    if let Some(line) = integration_notice(s, k, dark) {
+        body = body.child(line);
+    }
+
     if groups.is_empty() && s.home_things_count() == 0 {
         body = body.child(crate::view::empty::no_devices(s, k, dark));
     } else if groups.is_empty() {
@@ -208,6 +213,45 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
         .child(body)
 }
 
+fn integration_notice(s: &State, k: &Kit, dark: bool) -> Option<El> {
+    let statuses = crate::integrations::collect(&s.values);
+    let owners = s
+        .things
+        .iter()
+        .filter(|t| s.is_home_row(t))
+        .filter_map(|t| t.owner.as_deref());
+    let message = crate::integrations::home_notice(&statuses, owners)?;
+    Some(
+        row()
+            .key("home-integration-notice")
+            .role("button")
+            .label(format!("{message} Open integrations"))
+            .focusable(true)
+            .w_full()
+            .min_h(28.0)
+            .px(10.0)
+            .ml(-10.0)
+            .center_y()
+            .gap(8.0)
+            .radius(k.radius.md)
+            .hover(k.c.hover)
+            .press(k.c.pressed)
+            .on_press_tx(|s: &mut State, tx| {
+                dispatch(s, Msg::Manage(crate::manage::ManageMsg::ShowList), tx);
+            })
+            .child(icon(&icons::WARNING, 12.0).color(signal_warn(k, dark)).a11y_hidden())
+            .child(
+                text(message)
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .shrink()
+                    .a11y_hidden(),
+            )
+            .child(icon(&icons::CHEVRON_RIGHT, 10.0).color(k.c.icon_faint).a11y_hidden()),
+    )
+}
+
 fn inline_request_banner(
     k: &Kit,
     dark: bool,
@@ -269,7 +313,8 @@ fn inline_request_banner(
                         }),
                 )
                 .child({
-                    let t = text(&item.ask.reason)
+                    // What Allow changes, when the headline doesn't say it; else why it asks.
+                    let t = text(item.change_line().unwrap_or(&item.ask.reason))
                         .pl(22.0)
                         .font(k.ty.text_xsmall)
                         .color(k.c.text_muted);

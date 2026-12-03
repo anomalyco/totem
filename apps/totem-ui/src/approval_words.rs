@@ -1,0 +1,125 @@
+//! What a change waiting for approval will do, in words: `lock@1 {"locked": false}` reads
+//! "Unlock".
+//!
+//! The hub says this itself in `GET /v1/approvals` (`change`), for the approvals it received.
+//! An approval the app saw arrive live carries only the request, so the app words it here the
+//! same way. Pure: no state, no I/O. Raw JSON is never the answer; an unfamiliar request reads
+//! "Change settings".
+
+use serde_json::Value;
+
+/// The requested change in words, for the approval card.
+pub fn change_words(schema: &str, payload: &Value) -> String {
+    let family = schema.split_once('@').map_or(schema, |(family, _)| family);
+    let base = [".request", ".command", ".set", ".control"]
+        .iter()
+        .find_map(|suffix| family.strip_suffix(suffix))
+        .unwrap_or(family);
+    let field = |key: &str| payload.get(key);
+    let words = match base {
+        "lock" => field("locked").and_then(Value::as_bool).map(|locked| {
+            if locked { "Lock" } else { "Unlock" }.to_owned()
+        }),
+        "cover" | "garage_door" | "blind" | "window_covering" => {
+            match field("action").or_else(|| field("target_state")).and_then(Value::as_str) {
+                Some("open") => Some("Open".to_owned()),
+                Some("close" | "closed") => Some("Close".to_owned()),
+                Some("stop") => Some("Stop".to_owned()),
+                _ => field("position")
+                    .and_then(Value::as_f64)
+                    .map(|p| match percent(p) {
+                        100 => "Open".to_owned(),
+                        0 => "Close".to_owned(),
+                        n => format!("Move to {n}%"),
+                    }),
+            }
+        }
+        "brightness" => field("level")
+            .and_then(Value::as_f64)
+            .map(|level| format!("Set brightness to {}%", percent(level))),
+        "security_system" | "alarm" => field("target_state")
+            .or_else(|| field("mode"))
+            .or_else(|| field("action"))
+            .and_then(Value::as_str)
+            .map(arm_words),
+        "thermostat" | "climate" | "hvac" => {
+            let mut parts = Vec::new();
+            if let Some(mode) = field("mode").and_then(Value::as_str) {
+                parts.push(format!("Switch to {}", mode.replace('_', " ")));
+            }
+            if let Some(c) = field("target_celsius").or_else(|| field("target_temp")).and_then(Value::as_f64) {
+                let set = format!("set to {} °C", (c * 2.0).round() / 2.0);
+                parts.push(if parts.is_empty() { capitalised(&set) } else { set });
+            }
+            (!parts.is_empty()).then(|| parts.join(", "))
+        }
+        "media_player" | "tv" => field("volume")
+            .and_then(Value::as_f64)
+            .map(|v| format!("Set volume to {}%", percent(v))),
+        _ => None,
+    };
+    words
+        .or_else(|| {
+            field("on")
+                .or_else(|| field("active"))
+                .and_then(Value::as_bool)
+                .map(|on| if on { "Turn on" } else { "Turn off" }.to_owned())
+        })
+        .unwrap_or_else(|| "Change settings".to_owned())
+}
+
+/// A level on the wire is a fraction (0.4) or already a percentage (40).
+fn percent(level: f64) -> i64 {
+    let scaled = if level <= 1.0 { level * 100.0 } else { level };
+    scaled.round().clamp(0.0, 100.0) as i64
+}
+
+fn arm_words(word: &str) -> String {
+    match word {
+        "disarm" | "disarmed" | "off" => "Disarm".to_owned(),
+        "armed_home" | "stay_armed" | "home" | "stay" => "Arm home".to_owned(),
+        "armed_away" | "away_armed" | "away" | "arm" => "Arm away".to_owned(),
+        "armed_night" | "night_armed" | "night" => "Arm night".to_owned(),
+        _ => "Change the alarm".to_owned(),
+    }
+}
+
+fn capitalised(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn common_changes_read_as_words() {
+        assert_eq!(change_words("lock@1", &json!({ "locked": false })), "Unlock");
+        assert_eq!(change_words("lock.request@1", &json!({ "locked": true })), "Lock");
+        assert_eq!(change_words("cover@1", &json!({ "position": 1.0 })), "Open");
+        assert_eq!(change_words("cover@1", &json!({ "position": 0.0 })), "Close");
+        assert_eq!(change_words("blind@1", &json!({ "position": 0.4 })), "Move to 40%");
+        assert_eq!(change_words("garage_door.request@1", &json!({ "action": "open" })), "Open");
+        assert_eq!(change_words("brightness@1", &json!({ "level": 0.4 })), "Set brightness to 40%");
+        assert_eq!(change_words("brightness.request@1", &json!({ "level": 40 })), "Set brightness to 40%");
+        assert_eq!(change_words("switch.request@1", &json!({ "on": false })), "Turn off");
+        assert_eq!(change_words("security_system@1", &json!({ "target_state": "disarmed" })), "Disarm");
+        assert_eq!(
+            change_words("thermostat.request@1", &json!({ "mode": "heat", "target_celsius": 21.5 })),
+            "Switch to heat, set to 21.5 °C"
+        );
+        assert_eq!(change_words("thermostat@1", &json!({ "target_celsius": 20 })), "Set to 20 °C");
+    }
+
+    #[test]
+    fn anything_else_never_shows_raw_json() {
+        let words = change_words("odd.thing@1", &json!({ "x": { "y": 1 } }));
+        assert_eq!(words, "Change settings");
+        assert!(!change_words("lock@1", &json!({})).contains('{'));
+    }
+}
