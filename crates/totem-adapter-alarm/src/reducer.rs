@@ -610,6 +610,11 @@ impl AlarmReducer {
         if reduction.next.mode == active_mode && reduction.next.alarm_type.is_none() {
             return;
         }
+        // Re-arming the same target while already counting down its exit delay is a no-op so
+        // callers cannot indefinitely extend the exit deadline or expand the bypassed sensor set.
+        if reduction.next.mode == AlarmMode::Arming && reduction.next.target == Some(mode) {
+            return;
+        }
 
         let open_contacts = self.open_contacts(&reduction.next);
         if !open_contacts.is_empty() {

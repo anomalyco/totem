@@ -961,21 +961,32 @@ pub fn verify_reply(
         let timestamp = reply.timestamp.ok_or(MerossError::MissingField {
             field: "header.timestamp",
         })?;
-        if timestamp != request.timestamp {
-            return Err(MerossError::TimestampMismatch {
-                expected: request.timestamp,
-                actual: timestamp,
-            });
-        }
         let sign = reply.sign.as_deref().ok_or(MerossError::MissingField {
             field: "header.sign",
         })?;
+        // Real Meross LAN devices echo the request's `messageId` but stamp the reply with their
+        // own clock and compute `md5(messageId + key + reply.timestamp)`. Verify the signature
+        // over the reply's own timestamp in constant time; binding `messageId` stops off-path
+        // spoofing.
         let expected = md5::meross_sign(message_id, device_key, timestamp);
-        if sign != expected {
+        if !ct_eq_str(sign, &expected) {
             return Err(MerossError::WrongSignature);
         }
     }
     Ok(reply)
+}
+
+fn ct_eq_str(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn validate_device_key(device_key: &str) -> Result<(), MerossError> {
@@ -3242,13 +3253,25 @@ mod tests {
             Err(MerossError::MessageIdMismatch { .. })
         ));
 
+        // A device with clock skew signs with its own reply timestamp; that must succeed when the
+        // signature matches the reply's timestamp, and fail with WrongSignature if the old request
+        // signature is replayed with a mismatched timestamp.
+        let skewed_ts = request.timestamp + 7;
+        let skewed_sign = md5::meross_sign(&request.message_id, device_key, skewed_ts);
+        assert!(verify_reply(
+            &signed(&request.message_id, skewed_ts, &skewed_sign),
+            &request,
+            Some(device_key)
+        )
+        .is_ok());
+
         assert!(matches!(
             verify_reply(
                 &signed(&request.message_id, request.timestamp + 1, &sign),
                 &request,
                 Some(device_key)
             ),
-            Err(MerossError::TimestampMismatch { .. })
+            Err(MerossError::WrongSignature)
         ));
 
         let spoofed_sign = "0".repeat(32);
