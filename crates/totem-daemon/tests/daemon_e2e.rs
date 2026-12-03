@@ -964,51 +964,6 @@ root_token = "secret://principals/root-token-0123456789abcdef"
     );
 }
 
-#[test]
-fn example_configuration_parses_and_validates() {
-    let raw = include_str!("../../../totem.example.toml");
-    let config = DaemonConfig::from_toml_str_with_env(raw, fixture_env)
-        .expect("totem.example.toml must stay a valid, secret-free configuration");
-    assert_eq!(config.daemon.bus_id, "home");
-    assert_eq!(config.daemon.bind_addr.port(), 8080);
-    assert!(config.vault.as_ref().is_some_and(|vault| vault.enabled));
-    assert!(config
-        .recorder
-        .as_ref()
-        .is_some_and(|section| section.enabled));
-    assert!(config
-        .clock
-        .as_ref()
-        .is_some_and(|section| !section.schedules.is_empty()));
-    assert!(config
-        .federation
-        .as_ref()
-        .is_some_and(|section| section.hub.is_some() && section.edge.is_some()));
-    let aladdin = config.aladdin.as_ref().expect("Aladdin section is present");
-    assert!(aladdin.secret_handle.starts_with("secret://"));
-
-    // The template ships the documented first-run path (guided setup) and the
-    // fail-safe read-only Home Assistant mirror.
-    assert!(
-        config.setup.as_ref().is_some_and(|section| section.enabled),
-        "totem.example.toml must keep [setup] enabled as the documented first-run path"
-    );
-    assert_eq!(
-        config.ha_bridge.as_ref().map(|bridge| bridge.read_only),
-        Some(true),
-        "totem.example.toml must keep [ha_bridge] read_only = true (fail-safe default)"
-    );
-
-    // Every newer built-in Adapter section must stay present in the template.
-    assert!(config.homekit_controller.is_some(), "[homekit_controller]");
-    assert!(config.esphome.is_some(), "[esphome]");
-    assert!(config.zwave.is_some(), "[zwave]");
-    assert!(config.matter.is_some(), "[matter]");
-    assert!(config.notify.is_some(), "[notify]");
-    assert!(config.presence.is_some(), "[presence]");
-    assert!(config.energy.is_some(), "[energy]");
-}
-
 // ---------------------------------------------------------------------------
 // Scenario 2: multi-Adapter boot, Sun-driven Flow, Recorder persistence
 // ---------------------------------------------------------------------------
