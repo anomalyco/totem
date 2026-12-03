@@ -18,6 +18,7 @@ pub mod routine_edit;
 #[cfg(test)]
 mod routine_flow_tests;
 pub mod routine_model;
+pub mod routine_snaps;
 pub mod routine_wire;
 pub mod sse;
 pub mod state;
@@ -152,7 +153,12 @@ pub const SCENES: &[SceneEntry] = &[
         );
         let _ = update(
             s,
-            Msg::AddRoutineCondition(crate::state::RoutineCondition::AfterSunset),
+            Msg::AddRoutineCondition(crate::state::RoutineCondition::TimeWindow {
+                from_hour: 22,
+                from_minute: 0,
+                to_hour: 6,
+                to_minute: 0,
+            }),
         );
     }),
     ("scenes-dark", |s| {
@@ -418,6 +424,11 @@ pub fn snapshot_plan() -> Vec<Snapshot> {
                 .iter()
                 .map(|(name, dark, size, _)| (*name, *dark, *size)),
         )
+        .chain(
+            routine_snaps::SCENES
+                .iter()
+                .map(|(name, dark, size, _)| (*name, *dark, *size)),
+        )
         .collect()
 }
 
@@ -430,6 +441,11 @@ pub fn all_scenes() -> &'static [SceneEntry] {
             .copied()
             .chain(
                 devices::scenes::SCENES
+                    .iter()
+                    .map(|(name, _, _, setup)| (*name, *setup)),
+            )
+            .chain(
+                routine_snaps::SCENES
                     .iter()
                     .map(|(name, _, _, setup)| (*name, *setup)),
             )

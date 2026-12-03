@@ -222,6 +222,10 @@ fn report_view(k: &Kit, report: &DryRunReport) -> El {
         body = body.child(quiet_note(k, "dryrun-report-error", message));
     }
 
+    // With nothing to replay there is nothing to list either.
+    if report.events_considered == 0 {
+        return body;
+    }
     body.child(actions_card(k, &report.actions))
         .child(why_card(k, &report.traces))
         .child(skipped_card(k, &report.suppressed))
@@ -318,22 +322,37 @@ fn why_card(k: &Kit, traces: &[DryRunTrace]) -> El {
         return card.child(list_empty(
             k,
             "dryrun-why-empty",
-            "No conditions were evaluated.",
+            "No conditions were checked.",
         ));
     }
 
-    for (index, trace) in traces.iter().take(MAX_ROWS).enumerate() {
+    // Only checks that read in plain words are shown; the hub's bookkeeping lines are not.
+    let readable: Vec<(String, bool)> = traces
+        .iter()
+        .filter_map(|trace| {
+            crate::routine_model::plain_check(&trace.stage, &trace.detail)
+                .map(|words| (words, trace.outcome))
+        })
+        .collect();
+    if readable.is_empty() {
+        return card.child(list_empty(
+            k,
+            "dryrun-why-empty",
+            "No conditions were checked.",
+        ));
+    }
+    for (index, (words, outcome)) in readable.iter().take(MAX_ROWS).enumerate() {
         if index > 0 {
             card = card.child(hairline(k, &format!("dryrun-trace-sep-{index}")));
         }
-        card = card.child(trace_row(k, index, trace));
+        card = card.child(trace_row(k, index, words, *outcome));
     }
 
-    card.children(more_note(k, "dryrun-why-more", traces.len()))
+    card.children(more_note(k, "dryrun-why-more", readable.len()))
 }
 
-fn trace_row(k: &Kit, index: usize, trace: &DryRunTrace) -> El {
-    let (glyph, color, verdict) = if trace.outcome {
+fn trace_row(k: &Kit, index: usize, words: &str, outcome: bool) -> El {
+    let (glyph, color, verdict) = if outcome {
         (&icons::CHECK, signal_ok(k), "Passed")
     } else {
         (&icons::CLOSE, signal_danger(k), "Did not pass")
@@ -355,7 +374,7 @@ fn trace_row(k: &Kit, index: usize, trace: &DryRunTrace) -> El {
                 .child(icon(glyph, 12.0).color(color).a11y_hidden()),
         )
         .child(
-            text(&trace.detail)
+            text(words)
                 .key(format!("dryrun-trace-detail-{index}"))
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_base)

@@ -367,6 +367,22 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
             .truncate()
             .shrink(),
         );
+    let run_button = Button::new("Run now")
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut State, tx| {
+            dispatch(s, Msg::Routine(RoutineMsg::RunNow(run_id.clone())), tx);
+        })
+        .build(k)
+        .key(format!("routine-run-{}", flow.id));
+    // A phone-width row keeps its summary readable: Run now sits under it instead of beside it.
+    let narrow = super::is_narrow();
+    let (inline_run, stacked_run) = if narrow {
+        (None, Some(run_button))
+    } else {
+        (Some(run_button), None)
+    };
+    text_col = text_col.children(stacked_run.map(|button| row().pt(2.0).child(button)));
     if let Some(message) = ran {
         text_col = text_col.child(
             text(message)
@@ -400,16 +416,7 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
         .press(k.c.pressed)
         .on_press_tx(move |s: &mut State, tx| dispatch(s, Msg::EditRoutine(edit_id.clone()), tx))
         .child(text_col)
-        .child(
-            Button::new("Run now")
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut State, tx| {
-                    dispatch(s, Msg::Routine(RoutineMsg::RunNow(run_id.clone())), tx);
-                })
-                .build(k)
-                .key(format!("routine-run-{}", flow.id)),
-        )
+        .children(inline_run)
         .child(
             Switch::new(flow.active)
                 .label(format!("{} routine", flow.name))
@@ -1437,7 +1444,9 @@ fn device_controls(s: &State, k: &Kit, dark: bool, index: usize, action: &Routin
             key: format!("routine-action-{index}-target-{}", target.path),
             label: target.label.clone(),
             meta: Some(crate::routine_choices::kind_word(target.kind).to_owned()),
-            selected: action.target_path.as_deref() == Some(target.path.as_str()),
+            selected: action.target_path.as_deref() == Some(target.path.as_str())
+                || (action.target_path.is_none()
+                    && target.label.eq_ignore_ascii_case(action.target.trim())),
             msg: Msg::SetRoutineAction {
                 index,
                 action: crate::routine_choices::first_action(s, target),
@@ -1450,10 +1459,13 @@ fn device_controls(s: &State, k: &Kit, dark: bool, index: usize, action: &Routin
         .gap(10.0)
         .child(option_list(s, k, &key, "DEVICE", rows, total));
 
-    let chosen = action
-        .target_path
-        .as_deref()
-        .and_then(|path| targets.iter().find(|target| target.path == path));
+    // Bound by path; an action read from an older routine may only carry the device's name.
+    let chosen = match action.target_path.as_deref() {
+        Some(path) => targets.iter().find(|target| target.path == path),
+        None => targets
+            .iter()
+            .find(|target| target.label.eq_ignore_ascii_case(action.target.trim())),
+    };
     match chosen {
         Some(target) => {
             let mut chips = row()

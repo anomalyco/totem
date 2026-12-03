@@ -754,7 +754,16 @@ impl RoutineSpec {
             .actions()
             .iter()
             .take(MAX_DESCRIBED_ACTIONS)
-            .map(|action| action.summary_in(unit))
+            .enumerate()
+            .map(|(index, action)| {
+                let summary = action.summary_in(unit);
+                // "Turn on the porch light, then wait 5 min, then turn it off": one sentence.
+                if index == 0 {
+                    summary
+                } else {
+                    lowercase_first(&summary)
+                }
+            })
             .collect();
         let remaining = self.action_count().saturating_sub(MAX_DESCRIBED_ACTIONS);
         if remaining > 0 {
@@ -2289,11 +2298,20 @@ impl State {
                     .iter()
                     .any(|entry| entry.target_path == thing.primary_path && &entry.schema == schema);
                 if !already_kept {
-                    return Err(format!(
-                        "An update would also add {}. Delete this scene and save a new one \
-                         instead.",
-                        thing_label(thing)
-                    ));
+                    let in_scene = kept.iter().any(|entry| entry.target_path == thing.primary_path);
+                    return Err(if in_scene {
+                        format!(
+                            "An update would save more of {}'s settings than this scene has. \
+                             Delete this scene and save a new one instead.",
+                            thing_label(thing)
+                        )
+                    } else {
+                        format!(
+                            "An update would also add {}. Delete this scene and save a new one \
+                             instead.",
+                            thing_label(thing)
+                        )
+                    });
                 }
             }
         }
@@ -3247,6 +3265,16 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 request: None,
                 wait_seconds: 0,
             };
+            let mut spec = spec;
+            // Start from a real light, bound by its path, so the first action is saveable as is.
+            let targets = crate::routine_choices::action_targets(state);
+            if let Some(target) = targets
+                .iter()
+                .find(|t| t.kind == crate::devices::model::DeviceKind::Light)
+                .or_else(|| targets.first())
+            {
+                spec.set_primary(crate::routine_choices::first_action(state, target));
+            }
             state.routine_builder.open = true;
             state.routine_ui.delete_armed = false;
             state.routine_builder.editing_id = None;
@@ -7899,6 +7927,7 @@ mod tests {
         let mut s = connected_state();
         let _ = update(&mut s, Msg::OpenNewRoutine);
         s.routine_builder.spec.target = "Living Ceiling".to_owned();
+        s.routine_builder.spec.target_path = Some("/home/living/ceiling".to_owned());
         s.routine_builder.spec.turn_on = true;
         s.routine_builder.spec.brightness_pct = 80;
         let _ = update(
@@ -8408,6 +8437,7 @@ mod tests {
         let mut s = connected_state();
         let _ = update(&mut s, Msg::OpenNewRoutine);
         s.routine_builder.spec.target = "Living Ceiling".to_owned();
+        s.routine_builder.spec.target_path = Some("/home/living/ceiling".to_owned());
         s.routine_builder.spec.turn_on = true;
         s.routine_builder.spec.brightness_pct = 80;
 

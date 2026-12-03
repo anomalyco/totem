@@ -58,6 +58,11 @@ pub fn local_day(ts: &str, offset_min: i32) -> Option<Day> {
     Some(civil_from_days(minutes.div_euclid(1_440)))
 }
 
+/// The day `delta` days after `day` (before, when negative).
+pub fn add_days(day: Day, delta: i64) -> Day {
+    civil_from_days(days_from_civil(day) + delta)
+}
+
 /// Today, for a clock reading in milliseconds since 1970 and a local UTC offset.
 pub fn today(now_ms: u64, offset_min: i32) -> Day {
     let minutes = i64::try_from(now_ms / 60_000).unwrap_or(0) + i64::from(offset_min);

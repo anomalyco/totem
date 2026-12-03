@@ -7,10 +7,9 @@
 use std::collections::BTreeSet;
 
 use rune::TextEdit;
-use serde_json::json;
 
 use crate::nl_parser::{ParsedFix, ParsedQuestion};
-use crate::routine_model::{ActionRequest, DeviceChange, TriggerSubject, step_wait};
+use crate::routine_model::{ActionRequest, TriggerSubject, step_wait};
 use crate::state::{
     ActionKind, Effect, RoutineAction, RoutineProposal, RoutineSpec, State, TriggerKind,
     diff_routine, overlay_parsed_routine,
@@ -357,26 +356,6 @@ fn add_scene(state: &mut State, scene_id: &str) {
         "Added {added} {} from {name}. Changing the scene later won't change this routine.",
         if added == 1 { "device" } else { "devices" }
     ));
-}
-
-/// A default change for a freshly chosen trigger subject: the first change it can report.
-pub fn default_subject(path: &str, label: &str, changes: &[DeviceChange]) -> Option<TriggerSubject> {
-    changes.first().map(|change| TriggerSubject {
-        path: path.to_owned(),
-        label: label.to_owned(),
-        change: *change,
-    })
-}
-
-/// The payload a scene re-capture sends for the open inspector, scoped to the scene's devices.
-pub fn recapture_payload(state: &State) -> Result<serde_json::Value, String> {
-    let plan = state.scene_edit_plan()?;
-    Ok(json!({
-        "id": plan.id,
-        "name": plan.name,
-        "target": plan.target,
-        "schemas": plan.schemas,
-    }))
 }
 
 #[cfg(test)]

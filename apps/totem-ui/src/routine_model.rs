@@ -497,6 +497,111 @@ pub fn decompose_transform(transform: Option<&Value>) -> Option<(Option<Value>, 
     }
 }
 
+/// A check from a routine test, in plain words; `None` for bookkeeping people need not read.
+///
+/// The hub describes each check in its own shorthand (`field_equals detected == true`,
+/// `time_of_day 22:00 until Some(6):Some(0)`); this reads the shapes a routine made here uses.
+pub fn plain_check(stage: &str, detail: &str) -> Option<String> {
+    match stage {
+        "filter" | "script:condition" => plain_predicate(detail.trim()),
+        "script:delay" => {
+            let ms: u64 = detail
+                .strip_prefix("advanced virtual clock by ")?
+                .strip_suffix("ms")?
+                .parse()
+                .ok()?;
+            Some(format!("Waited {}", wait_label(u32::try_from(ms / 1_000).ok()?)))
+        }
+        _ => None,
+    }
+}
+
+fn split_top_level(inner: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0_i32;
+    let mut start = 0;
+    for (index, c) in inner.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(inner[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(inner[start..].trim());
+    parts
+}
+
+fn plain_predicate(detail: &str) -> Option<String> {
+    for (prefix, joiner) in [("all(", " and "), ("any(", " or ")] {
+        if let Some(inner) = detail.strip_prefix(prefix).and_then(|d| d.strip_suffix(')')) {
+            let parts: Option<Vec<String>> =
+                split_top_level(inner).into_iter().map(plain_predicate).collect();
+            let mut parts: Vec<String> = parts?
+                .into_iter()
+                .map(|part| crate::state::lowercase_first(&part))
+                .collect();
+            // Two spellings of one state (a contact sensor's `open` and `contact`) read once.
+            parts.dedup();
+            let mut out = parts.join(joiner);
+            if let Some(first) = out.get(..1) {
+                out = format!("{}{}", first.to_uppercase(), &out[1..]);
+            }
+            return Some(out);
+        }
+    }
+    if let Some(inner) = detail.strip_prefix("not(").and_then(|d| d.strip_suffix(')')) {
+        return (inner == "field_equals state == \"home\"").then(|| "They had left home".to_owned());
+    }
+    if let Some(rest) = detail.strip_prefix("time_of_day ") {
+        let (start, end) = rest.split_once(" until ")?;
+        let clock = |hm: &str| -> Option<String> {
+            let (h, m) = hm.split_once(':')?;
+            Some(crate::state::format_time_12h(h.parse().ok()?, m.parse().ok()?))
+        };
+        let from = clock(start)?;
+        if end == "None:None" {
+            return Some(format!("It was {from}"));
+        }
+        let (h, m) = end.split_once(':')?;
+        let unwrap = |raw: &str| raw.strip_prefix("Some(")?.strip_suffix(')').map(str::to_owned);
+        let until = clock(&format!("{}:{}", unwrap(h)?, unwrap(m)?))?;
+        return Some(format!("The time was between {from} and {until}"));
+    }
+    for (op, word) in [(" > ", "warmer"), (" < ", "cooler")] {
+        if let Some((left, threshold)) = detail.split_once(op)
+            && left.ends_with(" celsius")
+        {
+            let t: f64 = threshold.trim().parse().ok()?;
+            return Some(format!("It was {word} than {t:.0}°C"));
+        }
+    }
+    let rest = detail.strip_prefix("field_equals ")?;
+    let (pointer, value) = rest.split_once(" == ")?;
+    let words = match (pointer, value) {
+        ("transition", "\"sunset\"") => "The sun set",
+        ("transition", "\"sunrise\"") => "The sun rose",
+        ("above_horizon", "false") => "The sun was down",
+        ("above_horizon", "true") => "The sun was up",
+        ("detected", "true") => "It detected something",
+        ("detected", "false") => "It detected nothing",
+        ("open", "true") | ("contact", "false") => "It was open",
+        ("open", "false") | ("contact", "true") => "It was closed",
+        ("locked", "true") => "It was locked",
+        ("locked", "false") => "It was unlocked",
+        ("on", "true") => "It was on",
+        ("on", "false") => "It was off",
+        ("occupied", "true") => "Someone was there",
+        ("occupied", "false") => "Nobody was there",
+        ("state", "\"home\"") => "They were home",
+        _ => return None,
+    };
+    Some(words.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -602,6 +707,32 @@ mod tests {
             assert_eq!(decompose_transform(Some(&composed)), Some((h, s)));
         }
         assert_eq!(decompose_transform(Some(&json!({ "kind": "debounce" }))), None);
+    }
+
+    #[test]
+    fn test_checks_read_in_plain_words() {
+        assert_eq!(
+            plain_check("filter", "field_equals transition == \"sunset\"").as_deref(),
+            Some("The sun set")
+        );
+        assert_eq!(
+            plain_check("filter", "time_of_day 22:00 until Some(6):Some(0)").as_deref(),
+            Some("The time was between 10:00 PM and 6:00 AM")
+        );
+        assert_eq!(
+            plain_check(
+                "filter",
+                "all(any(field_equals open == true, field_equals contact == false), time_of_day 19:00 until Some(6):Some(0))"
+            )
+            .as_deref(),
+            Some("It was open and the time was between 7:00 PM and 6:00 AM")
+        );
+        assert_eq!(
+            plain_check("script:delay", "advanced virtual clock by 300000ms").as_deref(),
+            Some("Waited 5 min")
+        );
+        assert_eq!(plain_check("filter", "origin_is Human"), None);
+        assert_eq!(plain_check("mode", "restart cancelled in-flight run"), None);
     }
 
     #[test]
