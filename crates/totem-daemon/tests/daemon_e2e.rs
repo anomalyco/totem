@@ -2722,6 +2722,101 @@ enabled = true
 allowed_cidrs = ["192.168.0.0/16"]
 "#,
     ),
+    (
+        "nest",
+        r#"[vault]
+enabled = true
+path = "/var/lib/totem-e2e-readonly/vault.bin"
+passphrase = "${TOTEM_VAULT_KEY}"
+
+[nest]
+enabled = true
+name = "e2e-nest"
+owned_prefix = "/nest/e2e"
+project_id = "e2e-project"
+secret_handle = "secret://e2e-nest"
+"#,
+    ),
+    (
+        "sonoff",
+        r#"[vault]
+enabled = true
+path = "/var/lib/totem-e2e-readonly/vault.bin"
+passphrase = "${TOTEM_VAULT_KEY}"
+
+[sonoff]
+enabled = true
+
+[[sonoff.devices]]
+name = "e2e-sonoff"
+owned_prefix = "/sonoff/e2e"
+host = "192.168.0.95"
+device_id = "1000abc"
+sealed = true
+secret_handle = "secret://e2e-sonoff"
+allowed_cidrs = ["192.168.0.0/16"]
+"#,
+    ),
+    (
+        "meross",
+        r#"[vault]
+enabled = true
+path = "/var/lib/totem-e2e-readonly/vault.bin"
+passphrase = "${TOTEM_VAULT_KEY}"
+
+[meross]
+enabled = true
+
+[[meross.devices]]
+name = "e2e-meross"
+owned_prefix = "/meross/e2e"
+host = "192.168.0.96"
+garage_channels = 1
+secret_handle = "secret://e2e-meross"
+allowed_cidrs = ["192.168.0.0/16"]
+"#,
+    ),
+    (
+        "govee",
+        r#"[govee]
+enabled = true
+name = "e2e-govee"
+owned_prefix = "/govee/e2e"
+allowed_cidrs = ["192.168.0.0/16"]
+"#,
+    ),
+    (
+        "bambu",
+        r#"[vault]
+enabled = true
+path = "/var/lib/totem-e2e-readonly/vault.bin"
+passphrase = "${TOTEM_VAULT_KEY}"
+
+[bambu]
+enabled = true
+
+[[bambu.printers]]
+name = "e2e-bambu"
+owned_prefix = "/bambu/e2e"
+host = "192.168.0.97"
+serial = "01S00C123456789"
+access_code_handle = "secret://e2e-bambu"
+allowed_cidrs = ["192.168.0.0/16"]
+"#,
+    ),
+    (
+        "hvac",
+        r#"[hvac]
+enabled = true
+
+[[hvac.controllers]]
+name = "e2e-hvac"
+owned_prefix = "/hvac/e2e"
+kind = "midea"
+host = "192.168.0.98"
+allowed_cidrs = ["192.168.0.0/16"]
+"#,
+    ),
 ];
 
 /// Wraps one section document in a minimal `[daemon]` header carrying the given

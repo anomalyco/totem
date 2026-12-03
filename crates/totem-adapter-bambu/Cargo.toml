@@ -1,0 +1,30 @@
+[package]
+name = "totem-adapter-bambu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room Bambu Lab LAN-mode 3D printer adapter (X1C, P1S, P1P, A1, A1 Mini) over local MQTT device/{serial}/report and device/{serial}/request: a pure-functional JSON report and command codec (printer3d@1, temperature@1, switch@1) plus a thin async totem-core Adapter shell."
+
+[features]
+default = ["host"]
+host = [
+    "dep:async-trait",
+    "dep:tokio",
+    "dep:totem-adapter-vault",
+    "dep:tracing",
+    "totem-adapter-sdk/interpreter",
+]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }
+async-trait = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+totem-adapter-vault = { path = "../totem-adapter-vault", optional = true }
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio.workspace = true
+totem-adapter-vault = { path = "../totem-adapter-vault" }

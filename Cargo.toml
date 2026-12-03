@@ -71,6 +71,12 @@ members = [
     "crates/totem-adapter-health",
     "crates/totem-adapter-scheduler",
     "crates/totem-adapter-room-presence",
+    "crates/totem-adapter-nest",
+    "crates/totem-adapter-sonoff",
+    "crates/totem-adapter-meross",
+    "crates/totem-adapter-govee",
+    "crates/totem-adapter-bambu",
+    "crates/totem-adapter-hvac",
     "examples/simulated-home",
 ]
 

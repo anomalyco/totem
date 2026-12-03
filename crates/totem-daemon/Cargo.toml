@@ -97,6 +97,15 @@ totem-adapter-powercalc = { path = "../totem-adapter-powercalc" }
 totem-adapter-health = { path = "../totem-adapter-health" }
 totem-adapter-scheduler = { path = "../totem-adapter-scheduler" }
 totem-adapter-room-presence = { path = "../totem-adapter-room-presence" }
+totem-adapter-nest = { path = "../totem-adapter-nest" }
+totem-adapter-sonoff = { path = "../totem-adapter-sonoff" }
+totem-adapter-meross = { path = "../totem-adapter-meross" }
+totem-adapter-govee = { path = "../totem-adapter-govee" }
+totem-adapter-bambu = { path = "../totem-adapter-bambu" }
+totem-adapter-hvac = { path = "../totem-adapter-hvac" }
+rumqttc = { version = "0.25", default-features = false, features = ["use-rustls-no-provider"] }
+rustls.workspace = true
+webpki-roots.workspace = true
 url.workspace = true
 
 [dev-dependencies]

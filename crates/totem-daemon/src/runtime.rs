@@ -29,6 +29,10 @@ use totem_adapter_backup::{
     build_backup_app, BackupConfig, BackupError as AdapterBackupError,
     BackupResult as AdapterBackupResult, PassphraseSource,
 };
+use totem_adapter_bambu::{
+    build_bambu_adapter_with_vault, printer_slug, BambuConfig, BambuMessage, BambuTransport,
+    BambuTransportError,
+};
 use totem_adapter_ble::{BleAdapter, BleAdapterConfig, BleAdvertisementSource, RawAdvertisement};
 use totem_adapter_calendar::{build_calendar_adapter, CalendarConfig};
 use totem_adapter_camera::{
@@ -52,6 +56,7 @@ use totem_adapter_frigate::{
     CredentialKind, DeviceCredential, FrigateAdapter, FrigateAdapterConfig, VaultSecretResolver,
 };
 use totem_adapter_flow::{FlowEngineAdapter, FlowEngineConfig, FlowSpec};
+use totem_adapter_govee::{GoveeAdapter, GoveeAdapterConfig};
 use totem_adapter_ha_bridge::{BridgeStatus, HaBridgeAdapter, HaBridgeConfig, SecretToken};
 use totem_adapter_health::build_health_app;
 use totem_adapter_helpers::aggregate_sensor::{AggregateSensorConfig, AggregateSource};
@@ -75,6 +80,9 @@ use totem_adapter_http::{
     HttpAdapter, PayloadMapping, PollTargetConfig, UnifiedHttpConfig, WebhookEndpointConfig,
 };
 use totem_adapter_hue::{HueAdapter, HueAdapterConfig};
+use totem_adapter_hvac::{
+    build_hvac_adapter_with_vault, HvacConfig, HvacKind, MideaVersion, VenstarUnit,
+};
 use totem_adapter_insteon::{InsteonAdapter, InsteonConfig, SerialPortTransport};
 use totem_adapter_irrigation::{build_irrigation_adapter_with_vault, IrrigationConfig};
 use totem_adapter_lifx::{LifxAdapter, LifxAdapterConfig};
@@ -83,10 +91,12 @@ use totem_adapter_matter::{build_matter_adapter, MatterConfig};
 use totem_adapter_media::{
     build_media_http_adapter, HttpJsonMediaTransport, HttpMediaAuth, MediaConfig, MediaEgress,
 };
+use totem_adapter_meross::{build_meross_adapter_with_vault, MerossConfig, MerossFamily};
 use totem_adapter_mqtt::{
     MqttAdapter, MqttAdapterConfig, MqttMessage, MqttTransport, MqttTransportEvent, QoS,
     RumqttcConfig, RumqttcTransport,
 };
+use totem_adapter_nest::{build_nest_adapter_with_broker, NestConfig};
 use totem_adapter_notify::{
     build_notify_adapter, MockSink, NotifyAdapterConfig, NotifySink, NtfySink, PushoverSink,
     SignedWebhookSink, DEFAULT_PUSHOVER_API_URL,
@@ -102,6 +112,7 @@ use totem_adapter_sdk::{EgressPolicy, HttpClient, HttpClientConfig};
 use totem_adapter_setup::{SetupAdapter, SetupAdapterConfig};
 use totem_adapter_shelly::{build_shelly_adapter_with_broker, ShellyConfig, ShellyFamily};
 use totem_adapter_solar::{build_solar_adapter_with_vault, MeterRole, SolarConfig, SolarDialect};
+use totem_adapter_sonoff::{build_sonoff_adapter_with_vault, SonoffConfig};
 use totem_adapter_sonos::{build_sonos_adapter, SonosConfig, SpeakerEndpoint};
 use totem_adapter_state::{
     restore_state_into_bus, StartupRestoreReport, StateAdapter, StateConfig, StateStorage,
@@ -873,6 +884,38 @@ impl DaemonRuntime {
         {
             start_room_presence_adapter(&supervisor, grants.as_ref(), section).await?;
             enabled_adapters.push("room_presence");
+        }
+
+        if let Some(section) = config.nest.as_ref().filter(|section| section.enabled) {
+            start_nest_adapter(&supervisor, grants.as_ref(), section, vault_store.as_ref()).await?;
+            enabled_adapters.push("nest");
+        }
+
+        if let Some(section) = config.sonoff.as_ref().filter(|section| section.enabled) {
+            start_sonoff_adapters(&supervisor, grants.as_ref(), section, vault_store.as_ref())
+                .await?;
+            enabled_adapters.push("sonoff");
+        }
+
+        if let Some(section) = config.meross.as_ref().filter(|section| section.enabled) {
+            start_meross_adapters(&supervisor, grants, section, vault_store.as_ref()).await?;
+            enabled_adapters.push("meross");
+        }
+
+        if let Some(section) = config.govee.as_ref().filter(|section| section.enabled) {
+            start_govee_adapter(&supervisor, grants.as_ref(), section).await?;
+            enabled_adapters.push("govee");
+        }
+
+        if let Some(section) = config.bambu.as_ref().filter(|section| section.enabled) {
+            start_bambu_adapters(&supervisor, grants, section, vault_store.as_ref()).await?;
+            enabled_adapters.push("bambu");
+        }
+
+        if let Some(section) = config.hvac.as_ref().filter(|section| section.enabled) {
+            start_hvac_adapters(&supervisor, grants.as_ref(), section, vault_store.as_ref())
+                .await?;
+            enabled_adapters.push("hvac");
         }
 
         if let Some(federation) = config.federation.as_ref() {
@@ -4617,6 +4660,684 @@ async fn start_room_presence_adapter(
     )
     .await?;
     Ok(())
+}
+
+/// Starts the Google Nest SDM Adapter against the shared Vault and egress broker.
+async fn start_nest_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::NestSection,
+    vault_store: Option<&Arc<VaultStore>>,
+) -> Result<(), DaemonError> {
+    let mut config = NestConfig::new(section.project_id.trim())
+        .with_name(section.name.trim())
+        .with_owned_prefix(section.owned_prefix.trim())
+        .with_secret_handle(section.secret_handle.trim())
+        .with_api_base_url(section.api_base_url.trim())
+        .with_pubsub_base_url(section.pubsub_base_url.trim())
+        .with_poll_interval(Duration::from_secs(section.poll_interval_secs.max(1)))
+        .with_pubsub_poll_interval(Duration::from_secs(
+            section.pubsub_poll_interval_secs.max(1),
+        ))
+        .with_request_timeout(Duration::from_secs(section.request_timeout_secs.max(1)))
+        .with_max_messages(section.max_messages);
+    if let Some(subscription) = section
+        .pubsub_subscription
+        .as_deref()
+        .map(str::trim)
+        .filter(|subscription| !subscription.is_empty())
+    {
+        config = config.with_pubsub_subscription(subscription);
+    }
+    if !section.egress_hosts.is_empty() {
+        config = config.with_egress_hosts(
+            section
+                .egress_hosts
+                .iter()
+                .map(|host| host.trim().to_string()),
+        );
+    }
+
+    let app = build_nest_adapter_with_broker(config, egress_broker(vault_store))
+        .map_err(|err| adapter_failed("nest", err))?;
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+    wait_adapter_ready(
+        supervisor,
+        &principal,
+        async { app.wait_ready().await.map_err(CoreError::from) },
+        "nest",
+    )
+    .await?;
+    Ok(())
+}
+
+/// Starts one Sonoff LAN / eWeLink DIY Adapter per declared device.
+async fn start_sonoff_adapters(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::SonoffSection,
+    vault_store: Option<&Arc<VaultStore>>,
+) -> Result<(), DaemonError> {
+    let vault = vault_store
+        .cloned()
+        .unwrap_or_else(|| Arc::new(VaultStore::in_memory()));
+    for device in &section.devices {
+        let mut config = SonoffConfig::new(device.host.trim())
+            .map_err(|err| adapter_failed("sonoff", err))?
+            .with_name(device.name.trim())
+            .with_owned_prefix(device.owned_prefix.trim())
+            .with_egress_cidrs(
+                device
+                    .allowed_cidrs
+                    .iter()
+                    .map(|cidr| cidr.trim().to_string()),
+            )
+            .with_poll_interval(Duration::from_secs(device.poll_interval_secs.max(1)))
+            .with_request_timeout(Duration::from_secs(device.request_timeout_secs.max(1)))
+            .with_sealed(device.sealed)
+            .with_dimmer(device.dimmer);
+        // Port `0` in configuration means the protocol's default port, which
+        // `SonoffConfig::new` has already applied.
+        if device.port != 0 {
+            config = config.with_port(device.port);
+        }
+        if !device.device_id.trim().is_empty() {
+            config = config.with_device_id(device.device_id.trim());
+        }
+        if let Some(handle) = device
+            .secret_handle
+            .as_deref()
+            .map(str::trim)
+            .filter(|handle| !handle.is_empty())
+        {
+            config = config
+                .with_secret_handle(handle)
+                .map_err(|err| adapter_failed("sonoff", err))?;
+        }
+
+        let app = build_sonoff_adapter_with_vault(config, Arc::clone(&vault))
+            .map_err(|err| adapter_failed("sonoff", err))?;
+        let principal =
+            start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+        wait_adapter_ready(
+            supervisor,
+            &principal,
+            async { app.wait_ready().await.map_err(CoreError::from) },
+            "sonoff",
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Starts one Meross LAN Adapter per declared device.
+///
+/// A garage door is a `cover@1` barrier and therefore `SafetyClass::Critical`: every declared
+/// garage channel is resolved to its mounted `ThingId` and pinned for the Adapter and the root
+/// principal. The pin watcher also covers a device that was offline during start-up and mounts a
+/// cover only once it answers a later poll.
+async fn start_meross_adapters(
+    supervisor: &Arc<Supervisor>,
+    grants: &Arc<GrantTable>,
+    section: &crate::config::MerossSection,
+    vault_store: Option<&Arc<VaultStore>>,
+) -> Result<(), DaemonError> {
+    let vault = vault_store
+        .cloned()
+        .unwrap_or_else(|| Arc::new(VaultStore::in_memory()));
+    for device in &section.devices {
+        let mut config = MerossConfig::new(device.host.trim())
+            .map_err(|err| adapter_failed("meross", err))?
+            .with_name(device.name.trim())
+            .with_owned_prefix(device.owned_prefix.trim())
+            .with_egress_cidrs(
+                device
+                    .allowed_cidrs
+                    .iter()
+                    .map(|cidr| cidr.trim().to_string()),
+            )
+            .with_poll_interval(Duration::from_secs(device.poll_interval_secs.max(1)))
+            .with_request_timeout(Duration::from_secs(device.request_timeout_secs.max(1)))
+            .with_verification_timing(
+                Duration::from_millis(device.verification_interval_ms.max(1)),
+                Duration::from_millis(device.verification_timeout_ms.max(1)),
+            );
+        if device.port != 0 {
+            config = config.with_port(device.port);
+        }
+        match device.family.trim().to_ascii_lowercase().as_str() {
+            "plug" => config = config.with_family(MerossFamily::Plug),
+            "outlet" => config = config.with_family(MerossFamily::Outlet),
+            "bulb" => config = config.with_family(MerossFamily::Bulb),
+            "garage" => config = config.with_family(MerossFamily::Garage),
+            _ => {}
+        }
+        config = config.with_garage_channels(device.garage_channels);
+        let handle = device
+            .secret_handle
+            .as_deref()
+            .map(str::trim)
+            .filter(|handle| !handle.is_empty())
+            .ok_or_else(|| {
+                adapter_failed(
+                    "meross",
+                    "meross.devices[].secret_handle is required when the Adapter is enabled",
+                )
+            })?;
+        config = config
+            .with_secret_handle(handle)
+            .map_err(|err| adapter_failed("meross", err))?;
+
+        let prefix = config.owned_prefix.trim_end_matches('/').to_string();
+        let garage_channels = config.garage_channels;
+        let app = build_meross_adapter_with_vault(config, Arc::clone(&vault))
+            .map_err(|err| adapter_failed("meross", err))?;
+        let principal =
+            start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+        wait_adapter_ready(
+            supervisor,
+            &principal,
+            async { app.wait_ready().await.map_err(CoreError::from) },
+            "meross",
+        )
+        .await?;
+
+        let cover = SchemaName::parse("cover@1").expect("static schema is valid");
+        let targets: Vec<(String, SchemaName)> = (0..garage_channels)
+            .map(|channel| (format!("{prefix}/cover/{channel}"), cover.clone()))
+            .collect();
+        spawn_critical_thing_pinner(
+            supervisor,
+            grants,
+            principal,
+            targets,
+            Duration::from_secs(60),
+        );
+    }
+    Ok(())
+}
+
+/// Starts the Govee LAN (UDP multicast) light Adapter.
+async fn start_govee_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::GoveeSection,
+) -> Result<(), DaemonError> {
+    let config = GoveeAdapterConfig::new()
+        .with_name(section.name.trim())
+        .with_owned_prefix(section.owned_prefix.trim())
+        .with_bind_addr(section.bind_addr.trim())
+        .with_multicast_addr(section.multicast_addr.trim())
+        .with_command_port(section.command_port)
+        .with_static_targets(
+            section
+                .static_targets
+                .iter()
+                .map(|target| target.trim().to_string()),
+        )
+        .with_intervals(
+            Duration::from_secs(section.discovery_interval_secs.max(1)),
+            Duration::from_secs(section.poll_interval_secs.max(1)),
+        )
+        .with_request_budget(
+            Duration::from_millis(section.request_timeout_ms.max(1)),
+            section.max_retries,
+        )
+        .with_discovery_wait(Duration::from_secs(section.discovery_wait_secs.max(1)))
+        .with_allowed_cidrs(
+            section
+                .allowed_cidrs
+                .iter()
+                .map(|cidr| cidr.trim().to_string()),
+        );
+    let adapter = GoveeAdapter::build(config).map_err(|err| adapter_failed("govee", err))?;
+    let app = adapter.app();
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+    wait_adapter_ready(
+        supervisor,
+        &principal,
+        async { app.wait_ready().await.map_err(CoreError::from) },
+        "govee",
+    )
+    .await?;
+    Ok(())
+}
+
+/// Starts one Bambu Lab LAN-mode printer Adapter per declared printer.
+///
+/// The printer's broker speaks MQTT over TLS with the fixed user name `bblp` and the LAN access
+/// code as its password. The daemon owns that connection; the Adapter only sees the message seam.
+/// `printer3d@1` is `SafetyClass::Critical`, so the printer Thing is pinned as soon as it mounts.
+async fn start_bambu_adapters(
+    supervisor: &Arc<Supervisor>,
+    grants: &Arc<GrantTable>,
+    section: &crate::config::BambuSection,
+    vault_store: Option<&Arc<VaultStore>>,
+) -> Result<(), DaemonError> {
+    let vault = vault_store
+        .cloned()
+        .unwrap_or_else(|| Arc::new(VaultStore::in_memory()));
+    for printer in &section.printers {
+        let handle = printer
+            .access_code_handle
+            .as_deref()
+            .map(str::trim)
+            .filter(|handle| !handle.is_empty())
+            .ok_or_else(|| {
+                adapter_failed(
+                    "bambu",
+                    "bambu.printers[].access_code_handle is required when the Adapter is enabled",
+                )
+            })?;
+        let access_code = resolve_bambu_access_code(&vault, printer.name.trim(), handle)?;
+        let transport: Arc<dyn BambuTransport> =
+            Arc::new(BambuMqttTransport::connect(BambuMqttOptions {
+                host: printer.host.trim().to_string(),
+                port: printer.port,
+                serial: printer.serial.trim().to_string(),
+                access_code,
+                tls_insecure: printer.tls_insecure,
+            })?);
+
+        let config = BambuConfig::new(printer.serial.trim())
+            .map_err(|err| adapter_failed("bambu", err))?
+            .with_name(printer.name.trim())
+            .with_owned_prefix(printer.owned_prefix.trim())
+            .with_access_code_handle(handle)
+            .map_err(|err| adapter_failed("bambu", err))?
+            .with_egress_rule(EgressRule::LocalOnly {
+                cidrs: printer
+                    .allowed_cidrs
+                    .iter()
+                    .map(|cidr| cidr.trim().to_string())
+                    .collect(),
+            })
+            .with_publish_timeout(Duration::from_secs(printer.publish_timeout_secs.max(1)));
+
+        let adapter = Arc::new(
+            build_bambu_adapter_with_vault(config, transport, Arc::clone(&vault))
+                .map_err(|err| adapter_failed("bambu", err))?,
+        );
+        let principal = start_guarded_root_adapter(
+            supervisor,
+            grants,
+            Arc::clone(&adapter) as Arc<dyn Adapter>,
+        )?;
+        wait_adapter_ready(
+            supervisor,
+            &principal,
+            async { adapter.wait_ready().await.map_err(CoreError::from) },
+            "bambu",
+        )
+        .await?;
+
+        let prefix = printer.owned_prefix.trim_end_matches('/');
+        let slug = printer_slug(printer.serial.trim());
+        let printer_schema = SchemaName::parse("printer3d@1").expect("static schema is valid");
+        spawn_critical_thing_pinner(
+            supervisor,
+            grants,
+            principal,
+            vec![(format!("{prefix}/{slug}/printer"), printer_schema)],
+            Duration::from_secs(600),
+        );
+    }
+    Ok(())
+}
+
+/// Starts one local HVAC Adapter per declared controller.
+async fn start_hvac_adapters(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::HvacSection,
+    vault_store: Option<&Arc<VaultStore>>,
+) -> Result<(), DaemonError> {
+    let vault = vault_store
+        .cloned()
+        .unwrap_or_else(|| Arc::new(VaultStore::in_memory()));
+    for controller in &section.controllers {
+        let kind = match controller.kind.trim().to_ascii_lowercase().as_str() {
+            "midea" => HvacKind::MideaAc,
+            "venstar" => HvacKind::Venstar,
+            other => {
+                return Err(adapter_failed(
+                    "hvac",
+                    format!("unsupported hvac kind '{other}'"),
+                ))
+            }
+        };
+        let mut config = HvacConfig::new(kind, controller.host.trim())
+            .map_err(|err| adapter_failed("hvac", err))?
+            .with_name(controller.name.trim())
+            .with_owned_prefix(controller.owned_prefix.trim())
+            .with_egress_cidrs(
+                controller
+                    .allowed_cidrs
+                    .iter()
+                    .map(|cidr| cidr.trim().to_string()),
+            )
+            .with_poll_interval(Duration::from_secs(controller.poll_interval_secs.max(1)))
+            .with_request_timeout(Duration::from_secs(controller.request_timeout_secs.max(1)));
+        if controller.port != 0 {
+            config = config.with_port(controller.port);
+        }
+        if controller.midea_version.trim() == "2" {
+            config = config.with_midea_version(MideaVersion::V2);
+        }
+        if kind == HvacKind::Venstar {
+            let unit = if controller
+                .venstar_unit
+                .trim()
+                .eq_ignore_ascii_case("celsius")
+            {
+                VenstarUnit::Celsius
+            } else {
+                VenstarUnit::Fahrenheit
+            };
+            config = config.with_venstar_unit(unit);
+        }
+        if let Some(handle) = controller
+            .secret_handle
+            .as_deref()
+            .map(str::trim)
+            .filter(|handle| !handle.is_empty())
+        {
+            config = config
+                .with_secret_handle(handle)
+                .map_err(|err| adapter_failed("hvac", err))?;
+        }
+
+        let app = build_hvac_adapter_with_vault(config, Arc::clone(&vault))
+            .map_err(|err| adapter_failed("hvac", err))?;
+        let principal =
+            start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+        wait_adapter_ready(
+            supervisor,
+            &principal,
+            async { app.wait_ready().await.map_err(CoreError::from) },
+            "hvac",
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Pins a Critical schema to the `ThingId` at each path as soon as that Thing is mounted.
+///
+/// A `PathGlob` grant cannot authorize a `SafetyClass::Critical` schema: the kernel downgrades it
+/// to `Ask` for a newly mounted Thing. Resolving the live `ThingId` and granting against it is the
+/// only form the kernel accepts. Some Adapters mount a Thing only after their first successful
+/// poll or report, so the pin is retried for `budget` rather than raced once.
+fn spawn_critical_thing_pinner(
+    supervisor: &Arc<Supervisor>,
+    grants: &Arc<GrantTable>,
+    adapter_principal: PrincipalId,
+    mut targets: Vec<(String, SchemaName)>,
+    budget: Duration,
+) {
+    if targets.is_empty() {
+        return;
+    }
+    let supervisor = Arc::clone(supervisor);
+    let grants = Arc::clone(grants);
+    tokio::spawn(async move {
+        let root = PrincipalId::root();
+        let mut ticker = tokio::time::interval(Duration::from_millis(250));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let deadline = tokio::time::Instant::now() + budget;
+        while tokio::time::Instant::now() < deadline {
+            ticker.tick().await;
+            targets.retain(|(path, schema)| {
+                let Ok(path) = TotemPath::new(path.as_str()) else {
+                    return false;
+                };
+                let Some(thing_id) = supervisor.bus().paths().resolve(&path) else {
+                    return true;
+                };
+                let pairs = [
+                    (&adapter_principal, BusAction::Emit),
+                    (&adapter_principal, BusAction::Receive),
+                    (&root, BusAction::Request),
+                    (&root, BusAction::Receive),
+                ];
+                for (principal, action) in pairs {
+                    let _ = grants.add_grant(Grant::new(
+                        principal.clone(),
+                        action,
+                        GrantTarget::Thing(thing_id),
+                        SchemaPattern::Exact(schema.clone()),
+                        GrantEffect::Allow,
+                        root.clone(),
+                    ));
+                }
+                false
+            });
+            if targets.is_empty() {
+                return;
+            }
+        }
+        for (path, _) in targets {
+            tracing::debug!(
+                path = %path,
+                "a Critical thing did not mount; its ThingId was not pinned"
+            );
+        }
+    });
+}
+
+/// Reads the sealed Bambu LAN access code from the Vault under the Adapter's principal.
+fn resolve_bambu_access_code(
+    vault: &VaultStore,
+    adapter_name: &str,
+    handle: &str,
+) -> Result<String, DaemonError> {
+    let name = handle
+        .strip_prefix("secret://")
+        .filter(|name| totem_adapter_vault::is_valid_secret_name(name))
+        .ok_or_else(|| {
+            adapter_failed(
+                "bambu",
+                "access_code_handle must be a flat secret:// Vault reference",
+            )
+        })?;
+    let principal = PrincipalId::new(format!("/adapters/{adapter_name}"))
+        .map_err(|err| adapter_failed("bambu", err.to_string()))?;
+    let entry = vault
+        .get(&principal, name)
+        .map_err(|err| adapter_failed("bambu", err.to_string()))?
+        .ok_or_else(|| {
+            adapter_failed(
+                "bambu",
+                "the declared access_code_handle holds no sealed access code",
+            )
+        })?;
+    let raw = entry
+        .value
+        .as_str()
+        .map_err(|err| adapter_failed("bambu", err.to_string()))?;
+    Ok(raw.to_string())
+}
+
+/// Connection options for the daemon-owned Bambu MQTT client.
+struct BambuMqttOptions {
+    host: String,
+    port: u16,
+    serial: String,
+    access_code: String,
+    tls_insecure: bool,
+}
+
+/// A [`BambuTransport`] over a real MQTT-over-TLS connection to the printer.
+struct BambuMqttTransport {
+    client: rumqttc::AsyncClient,
+    events:
+        tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Result<BambuMessage, BambuTransportError>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl BambuMqttTransport {
+    /// Dials the printer's broker and starts its network event loop.
+    fn connect(options: BambuMqttOptions) -> Result<Self, DaemonError> {
+        let tls = bambu_tls_config(options.tls_insecure)
+            .map_err(|err| adapter_failed("bambu", format!("TLS setup failed: {err}")))?;
+        let mut mqtt = rumqttc::MqttOptions::new(
+            format!("totem-{}", options.serial),
+            options.host,
+            options.port,
+        );
+        mqtt.set_keep_alive(Duration::from_secs(30));
+        mqtt.set_clean_session(true);
+        mqtt.set_credentials(totem_adapter_bambu::MQTT_USERNAME, options.access_code);
+        mqtt.set_transport(rumqttc::Transport::Tls(rumqttc::TlsConfiguration::Rustls(
+            tls,
+        )));
+
+        let (client, mut eventloop) = rumqttc::AsyncClient::new(mqtt, 64);
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let task = tokio::spawn(async move {
+            loop {
+                match eventloop.poll().await {
+                    Ok(rumqttc::Event::Incoming(rumqttc::Packet::Publish(publish))) => {
+                        let message = BambuMessage {
+                            topic: publish.topic,
+                            payload: publish.payload.to_vec(),
+                            retained: publish.retain,
+                        };
+                        if tx.send(Ok(message)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        if tx
+                            .send(Err(BambuTransportError::Io(err.to_string())))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            client,
+            events: tokio::sync::Mutex::new(rx),
+            task,
+        })
+    }
+}
+
+impl Drop for BambuMqttTransport {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[async_trait]
+impl BambuTransport for BambuMqttTransport {
+    async fn subscribe(&self, topic_filter: &str) -> Result<(), BambuTransportError> {
+        self.client
+            .subscribe(topic_filter, rumqttc::QoS::AtLeastOnce)
+            .await
+            .map_err(|err| BambuTransportError::Rejected(err.to_string()))
+    }
+
+    async fn next_message(&self) -> Option<Result<BambuMessage, BambuTransportError>> {
+        self.events.lock().await.recv().await
+    }
+
+    async fn publish(
+        &self,
+        topic: &str,
+        payload: &[u8],
+        retain: bool,
+    ) -> Result<(), BambuTransportError> {
+        self.client
+            .publish(topic, rumqttc::QoS::AtLeastOnce, retain, payload.to_vec())
+            .await
+            .map_err(|err| BambuTransportError::Rejected(err.to_string()))
+    }
+}
+
+/// Builds the rustls client configuration for a Bambu printer.
+///
+/// Bambu firmware presents a self-signed certificate that names the printer serial rather than
+/// the address the client dials, so the default (`tls_insecure = true`) accepts the printer's
+/// certificate; the LAN access code remains the authentication. Setting `tls_insecure = false`
+/// verifies against the public WebPKI roots instead.
+fn bambu_tls_config(insecure: bool) -> Result<Arc<rustls::ClientConfig>, rustls::Error> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()?;
+    let config = if insecure {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCertificate { provider }))
+            .with_no_client_auth()
+    } else {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        builder.with_root_certificates(roots).with_no_client_auth()
+    };
+    Ok(Arc::new(config))
+}
+
+/// A certificate verifier that accepts the printer's self-signed certificate.
+#[derive(Debug)]
+struct AcceptAnyServerCertificate {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCertificate {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
 
 #[cfg(test)]

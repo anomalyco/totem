@@ -637,6 +637,71 @@ impl DiscoveryCatalog {
                         "valetudo".to_string(),
                     )]),
                 },
+                // Sonoff LAN / eWeLink DIY devices announce `_ewelink._tcp` locally. The
+                // service type is the whole fingerprint the adapter's discovery module reads;
+                // the adapter still confirms a candidate by polling it on HTTP 8081.
+                CatalogRule {
+                    adapter_id: "totem-adapter-sonoff".to_string(),
+                    rule_name: "mdns-ewelink".to_string(),
+                    display_name: "Sonoff LAN / eWeLink DIY".to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Mdns,
+                    service_type: Some("_ewelink._tcp".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
+                // Bambu Lab printers announce `_bambu._tcp` on newer firmware and answer an
+                // SSDP search for their own device type. Both are hints: the serial and LAN
+                // access code are not in either announcement, so the adapter must confirm a
+                // candidate on the printer's MQTT broker.
+                CatalogRule {
+                    adapter_id: "totem-adapter-bambu".to_string(),
+                    rule_name: "mdns-bambu".to_string(),
+                    display_name: "Bambu Lab 3D Printer".to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Mdns,
+                    service_type: Some("_bambu._tcp".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
+                CatalogRule {
+                    adapter_id: "totem-adapter-bambu".to_string(),
+                    rule_name: "ssdp-bambu-printer".to_string(),
+                    display_name: "Bambu Lab 3D Printer (SSDP)".to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Ssdp,
+                    service_type: Some("urn:bambulab-com:device:3dprinter:1".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
+                // Midea LAN air conditioners are discussed under `_midea._tcp`; Venstar
+                // controllers are marketed as ColorTouch/Explorer. Neither vendor publishes a
+                // confirmed TXT schema, so these are address hints, not proof.
+                CatalogRule {
+                    adapter_id: "totem-adapter-hvac".to_string(),
+                    rule_name: "mdns-midea-ac".to_string(),
+                    display_name: "Midea / MrCool / Carrier LAN Air Conditioner".to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Mdns,
+                    service_type: Some("_midea._tcp".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
+                CatalogRule {
+                    adapter_id: "totem-adapter-hvac".to_string(),
+                    rule_name: "mdns-venstar-thermostat".to_string(),
+                    display_name: "Venstar ColorTouch / Explorer Thermostat".to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Mdns,
+                    service_type: Some("_venstar._tcp".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
             ],
         }
     }
@@ -1122,6 +1187,66 @@ mod tests {
         );
         assert_eq!(valetudo_ssdp.len(), 1, "{valetudo_ssdp:?}");
         assert_eq!(valetudo_ssdp[0].rule_name, "ssdp-valetudo");
+    }
+
+    #[test]
+    fn builtin_rules_cover_the_wave_five_local_adapters() {
+        let catalog = DiscoveryCatalog::default_builtin();
+        let empty = BTreeMap::new();
+
+        for (transport, service_type, adapter_id, rule_name) in [
+            (
+                DiscoveryTransport::Mdns,
+                "_ewelink._tcp.local.",
+                "totem-adapter-sonoff",
+                "mdns-ewelink",
+            ),
+            (
+                DiscoveryTransport::Mdns,
+                "_bambu._tcp.local.",
+                "totem-adapter-bambu",
+                "mdns-bambu",
+            ),
+            (
+                DiscoveryTransport::Ssdp,
+                "urn:bambulab-com:device:3dprinter:1",
+                "totem-adapter-bambu",
+                "ssdp-bambu-printer",
+            ),
+            (
+                DiscoveryTransport::Mdns,
+                "_midea._tcp.local.",
+                "totem-adapter-hvac",
+                "mdns-midea-ac",
+            ),
+            (
+                DiscoveryTransport::Mdns,
+                "_venstar._tcp.local.",
+                "totem-adapter-hvac",
+                "mdns-venstar-thermostat",
+            ),
+        ] {
+            let matched = catalog.match_service(transport, service_type, service_type, &empty);
+            assert_eq!(matched.len(), 1, "{service_type}: {matched:?}");
+            assert_eq!(matched[0].adapter_id, adapter_id);
+            assert_eq!(matched[0].rule_name, rule_name);
+        }
+
+        // Nest, Meross and Govee declare no passive mDNS/SSDP fingerprint: the first is
+        // cloud-only, and the other two are found by their own protocol probe.
+        for adapter_id in [
+            "totem-adapter-nest",
+            "totem-adapter-meross",
+            "totem-adapter-govee",
+        ] {
+            assert!(
+                !catalog
+                    .rules
+                    .iter()
+                    .any(|rule| rule.adapter_id == adapter_id),
+                "{adapter_id} must declare no catalog rule"
+            );
+        }
     }
 
     #[test]

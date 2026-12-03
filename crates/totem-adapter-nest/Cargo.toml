@@ -1,0 +1,35 @@
+[package]
+name = "totem-adapter-nest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room Google Nest Smart Device Management (SDM) REST + Cloud Pub/Sub pull adapter: a pure-functional codec (thermostat@1, temperature@1, humidity@1, motion@1, detection@1, doorbell.ring@1, sound@1) plus a thin async totem-core Adapter shell that authenticates only through the vault OAuthBroker and EgressBroker."
+
+[features]
+default = ["host"]
+host = [
+    "dep:parking_lot",
+    "dep:tokio",
+    "dep:tracing",
+    "dep:totem-adapter-camera",
+    "dep:totem-adapter-vault",
+    "dep:url",
+]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }
+parking_lot = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+totem-adapter-camera = { path = "../totem-adapter-camera", optional = true }
+totem-adapter-vault = { path = "../totem-adapter-vault", optional = true }
+tracing = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+
+[dev-dependencies]
+axum.workspace = true
+chrono.workspace = true
+tokio.workspace = true
+totem-adapter-vault = { path = "../totem-adapter-vault" }

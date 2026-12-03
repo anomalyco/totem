@@ -1,0 +1,1126 @@
+//! Host-side shell for the pure Nest SDM codec.
+//!
+//! Everything in this module is host policy and I/O; every decision about *what* to send and
+//! *what a reply means* lives in [`crate::codec`], [`crate::sdm`] and [`crate::pubsub`]. This file:
+//!
+//! - validates the configured origin, project and subscription, and derives the host allowlist;
+//! - performs every HTTPS exchange through the host-owned [`EgressBroker`], which expands the
+//!   configured opaque `secret://` handle with a sealed OAuth 2.0 access token, refreshing it
+//!   through `HttpOAuthRefresher` when it is expiring;
+//! - folds each reply into the codec, then performs the effects the codec returns: mounts,
+//!   Facts, Pub/Sub acknowledgements, commands and diagnostics;
+//! - polls the device list on a bounded interval and the Pub/Sub subscription on its own
+//!   interval, with exponential backoff, and never fails readiness because Google happened to be
+//!   unreachable at start-up.
+//!
+//! # Credentials
+//!
+//! A configuration names a handle, never a token. The handle is put into an
+//! `Authorization: Bearer <handle>` header and the broker replaces the placeholder with the
+//! sealed access token after checking the manifest's egress rule, the secret's own host
+//! allowlist and its expiry. Neither this module nor the codec ever sees the token, the refresh
+//! token or a client secret, and the broker redacts the token from any response or error it
+//! returns.
+//!
+//! # Two origins, one allowlist
+//!
+//! The SDM REST origin and the Pub/Sub origin are separate host patterns in one manifest egress
+//! rule. A deployment that uses only the REST list can leave `pubsub_subscription` unset; the
+//! Pub/Sub origin is then unused, but it remains in the allowlist so enabling events later is a
+//! configuration change rather than a manifest change.
+
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use totem_adapter_sdk::pure::{SchemaTag, ThingKey};
+use totem_adapter_sdk::totem_core::{EgressRule, SafetyClass, Schema, SchemaName, SchemaPattern};
+use totem_adapter_sdk::{
+    schemas, AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult,
+};
+use totem_adapter_vault::{is_valid_secret_name, EgressBroker, EgressRequest};
+use url::Url;
+
+use crate::codec::{
+    self, is_critical_schema_tag, NestCodec, NestEffect, NestInput, NestState, RequestTarget,
+    WireRequest, CRITICAL_SCHEMA_TAGS, DETECTION_SCHEMA_TAG, DOORBELL_RING_SCHEMA_TAG,
+    HUMIDITY_SCHEMA_TAG, MOTION_SCHEMA_TAG, SOUND_SCHEMA_TAG, TEMPERATURE_SCHEMA_TAG,
+    THERMOSTAT_SCHEMA_TAG,
+};
+use crate::discovery::ADAPTER_ID;
+
+/// Default SDM REST origin, including the version prefix.
+pub const DEFAULT_API_BASE_URL: &str = "https://smartdevicemanagement.googleapis.com/v1";
+
+/// Default Cloud Pub/Sub REST origin, including the version prefix.
+pub const DEFAULT_PUBSUB_BASE_URL: &str = "https://pubsub.googleapis.com/v1";
+
+/// Default interval between full device-list polls.
+pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Smallest device-list poll interval this adapter will run.
+pub const MIN_POLL_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Largest device-list poll interval this adapter will run.
+pub const MAX_POLL_INTERVAL: Duration = Duration::from_secs(3_600);
+
+/// Default interval between Pub/Sub pulls.
+pub const DEFAULT_PUBSUB_POLL_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Smallest Pub/Sub poll interval this adapter will run.
+pub const MIN_PUBSUB_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Largest Pub/Sub poll interval this adapter will run.
+pub const MAX_PUBSUB_POLL_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Default per-request timeout handed to the egress broker.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Largest per-request timeout accepted.
+pub const MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+const SECRET_SCHEME: &str = "secret://";
+const MAX_HOST_PATTERN_LEN: usize = 253;
+
+/// The usual Google Nest deployment, expressed as one value.
+///
+/// Every field is public because other host code can read it, so [`NestConfig::validate`] runs
+/// again inside both builders. Mutating a field after construction therefore cannot smuggle a
+/// public plain-HTTP origin, an unsafe subscription or a raw token past validation.
+#[derive(Debug, Clone)]
+pub struct NestConfig {
+    /// Adapter name, also the last segment of its derived principal.
+    pub name: String,
+    /// Prefix the adapter owns on the bus.
+    pub owned_prefix: String,
+    /// Google Cloud project that owns the SDM enterprise.
+    pub project_id: String,
+    /// SDM REST origin, including the `/v1` prefix.
+    pub api_base_url: String,
+    /// Pub/Sub REST origin, including the `/v1` prefix.
+    pub pubsub_base_url: String,
+    /// Opaque vault handle of the sealed OAuth 2.0 credential.
+    pub secret_handle: String,
+    /// Full Pub/Sub subscription name (`projects/{project}/subscriptions/{id}`), when events are used.
+    pub pubsub_subscription: Option<String>,
+    /// Host patterns; empty means "derive from the two origins".
+    pub egress_hosts: Vec<String>,
+    /// Interval between full device-list polls.
+    pub poll_interval: Duration,
+    /// Interval between Pub/Sub pulls.
+    pub pubsub_poll_interval: Duration,
+    /// Per-request timeout handed to the egress broker.
+    pub request_timeout: Duration,
+    /// Messages requested per pull.
+    pub max_messages: usize,
+}
+
+impl NestConfig {
+    /// A configuration for one SDM project, with Google's production origins.
+    ///
+    /// The secret handle is empty until [`NestConfig::with_secret_handle`] is called, and
+    /// [`NestConfig::validate`] refuses a configuration without one.
+    #[must_use]
+    pub fn new(project_id: impl Into<String>) -> Self {
+        Self {
+            name: "nest".to_string(),
+            owned_prefix: "/nest".to_string(),
+            project_id: project_id.into(),
+            api_base_url: DEFAULT_API_BASE_URL.to_string(),
+            pubsub_base_url: DEFAULT_PUBSUB_BASE_URL.to_string(),
+            secret_handle: String::new(),
+            pubsub_subscription: None,
+            egress_hosts: Vec::new(),
+            poll_interval: DEFAULT_POLL_INTERVAL,
+            pubsub_poll_interval: DEFAULT_PUBSUB_POLL_INTERVAL,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            max_messages: codec::DEFAULT_MAX_MESSAGES,
+        }
+    }
+
+    /// Sets the adapter name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// Sets the prefix the adapter owns on the bus.
+    #[must_use]
+    pub fn with_owned_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.owned_prefix = prefix.into();
+        self
+    }
+
+    /// Sets the opaque vault handle holding the sealed OAuth 2.0 credential.
+    #[must_use]
+    pub fn with_secret_handle(mut self, handle: impl Into<String>) -> Self {
+        self.secret_handle = handle.into();
+        self
+    }
+
+    /// Enables Pub/Sub event delivery for a subscription.
+    #[must_use]
+    pub fn with_pubsub_subscription(mut self, subscription: impl Into<String>) -> Self {
+        self.pubsub_subscription = Some(subscription.into());
+        self
+    }
+
+    /// Overrides the SDM REST origin. Intended for tests and regional proxies.
+    #[must_use]
+    pub fn with_api_base_url(mut self, url: impl Into<String>) -> Self {
+        self.api_base_url = url.into();
+        self
+    }
+
+    /// Overrides the Pub/Sub REST origin. Intended for tests and regional proxies.
+    #[must_use]
+    pub fn with_pubsub_base_url(mut self, url: impl Into<String>) -> Self {
+        self.pubsub_base_url = url.into();
+        self
+    }
+
+    /// Replaces the derived egress host allowlist.
+    #[must_use]
+    pub fn with_egress_hosts<I, S>(mut self, hosts: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.egress_hosts = hosts.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets the device-list poll interval, clamped to this adapter's bounds.
+    #[must_use]
+    pub fn with_poll_interval(mut self, interval: Duration) -> Self {
+        self.poll_interval = interval.clamp(MIN_POLL_INTERVAL, MAX_POLL_INTERVAL);
+        self
+    }
+
+    /// Sets the Pub/Sub poll interval, clamped to this adapter's bounds.
+    #[must_use]
+    pub fn with_pubsub_poll_interval(mut self, interval: Duration) -> Self {
+        self.pubsub_poll_interval =
+            interval.clamp(MIN_PUBSUB_POLL_INTERVAL, MAX_PUBSUB_POLL_INTERVAL);
+        self
+    }
+
+    /// Sets the per-request timeout, clamped to this adapter's bounds.
+    #[must_use]
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout.clamp(Duration::from_millis(100), MAX_REQUEST_TIMEOUT);
+        self
+    }
+
+    /// Sets how many messages one pull asks for.
+    #[must_use]
+    pub fn with_max_messages(mut self, max_messages: usize) -> Self {
+        self.max_messages = max_messages.clamp(1, codec::MAX_MESSAGES);
+        self
+    }
+
+    /// Returns the codec this configuration describes.
+    ///
+    /// # Errors
+    ///
+    /// [`SdkError::Handler`] when the project id is not a safe segment.
+    pub fn codec(&self) -> SdkResult<NestCodec> {
+        NestCodec::new(self.project_id.clone())
+            .map_err(|err| SdkError::handler(err.code(), err.to_string()))
+    }
+
+    /// Validates the name, prefix, project, origins, secret handle, subscription and intervals.
+    ///
+    /// # Errors
+    ///
+    /// [`SdkError::Handler`] naming the first invalid field.
+    pub fn validate(&self) -> SdkResult<()> {
+        if !valid_segment(&self.name) {
+            return Err(config_error(
+                "invalid_name",
+                "adapter name must be a single path segment",
+            ));
+        }
+        if !valid_prefix(&self.owned_prefix) {
+            return Err(config_error(
+                "invalid_prefix",
+                "owned_prefix must begin with '/' and must not end with '/'",
+            ));
+        }
+        let codec = self.codec()?;
+        validate_base_url(&self.api_base_url, "api_base_url")?;
+        validate_base_url(&self.pubsub_base_url, "pubsub_base_url")?;
+        if !self.secret_handle.starts_with(SECRET_SCHEME) {
+            return Err(config_error(
+                "invalid_secret_handle",
+                "secret_handle must be an opaque secret:// reference",
+            ));
+        }
+        let name = self
+            .secret_handle
+            .strip_prefix(SECRET_SCHEME)
+            .unwrap_or_default();
+        if !is_valid_secret_name(name) {
+            return Err(config_error(
+                "invalid_secret_handle",
+                "secret_handle must name a vault secret, not carry a token",
+            ));
+        }
+        if let Some(subscription) = self.pubsub_subscription.as_deref() {
+            codec
+                .pubsub_pull_request(subscription, self.max_messages)
+                .map_err(|err| config_error(err.code(), &err.to_string()))?;
+        }
+        if !(1..=codec::MAX_MESSAGES).contains(&self.max_messages) {
+            return Err(config_error(
+                "invalid_max_messages",
+                "max_messages must be between 1 and 100",
+            ));
+        }
+        if self.poll_interval < MIN_POLL_INTERVAL || self.poll_interval > MAX_POLL_INTERVAL {
+            return Err(config_error(
+                "invalid_poll_interval",
+                "poll_interval is outside this adapter's bounds",
+            ));
+        }
+        if self.pubsub_poll_interval < MIN_PUBSUB_POLL_INTERVAL
+            || self.pubsub_poll_interval > MAX_PUBSUB_POLL_INTERVAL
+        {
+            return Err(config_error(
+                "invalid_pubsub_poll_interval",
+                "pubsub_poll_interval is outside this adapter's bounds",
+            ));
+        }
+        if self.request_timeout.is_zero() || self.request_timeout > MAX_REQUEST_TIMEOUT {
+            return Err(config_error(
+                "invalid_request_timeout",
+                "request_timeout is outside this adapter's bounds",
+            ));
+        }
+        for host in &self.egress_hosts {
+            if !valid_host_pattern(host) {
+                return Err(config_error(
+                    "invalid_egress_host",
+                    "egress_hosts entries must be host patterns",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The host patterns implied by the two origins, deduplicated and sorted.
+    ///
+    /// # Errors
+    ///
+    /// [`SdkError::Handler`] when an origin has no usable host.
+    pub fn derived_egress_hosts(&self) -> SdkResult<Vec<String>> {
+        let mut hosts = Vec::new();
+        for raw in [&self.api_base_url, &self.pubsub_base_url] {
+            let url = Url::parse(raw).map_err(|err| {
+                SdkError::handler("invalid_base_url", format!("base URL is invalid: {err}"))
+            })?;
+            let host = url
+                .host_str()
+                .ok_or_else(|| config_error("invalid_base_url", "base URL has no host"))?
+                .trim_matches(['[', ']'])
+                .to_ascii_lowercase();
+            if !hosts.contains(&host) {
+                hosts.push(host);
+            }
+        }
+        hosts.sort();
+        Ok(hosts)
+    }
+
+    /// Whether Pub/Sub event delivery is configured.
+    #[must_use]
+    pub fn has_pubsub(&self) -> bool {
+        self.pubsub_subscription.is_some()
+    }
+}
+
+/// Name accessors of the projected schemas, re-exported so a caller does not need a second
+/// dependency to name one.
+pub use totem_adapter_camera::schemas::{detection, doorbell_ring, motion};
+pub use totem_adapter_sdk::schemas::{humidity, temperature, thermostat};
+
+/// The `sound@1` schema name.
+#[must_use]
+pub fn sound() -> SchemaName {
+    SchemaName::parse(SOUND_SCHEMA_TAG).expect("static sound@1 schema is valid")
+}
+
+/// The `thermostat@1` descriptor.
+#[must_use]
+pub fn thermostat_schema() -> Schema {
+    schemas::thermostat_schema()
+}
+
+/// The `temperature@1` descriptor.
+#[must_use]
+pub fn temperature_schema() -> Schema {
+    schemas::temperature_schema()
+}
+
+/// The `humidity@1` descriptor.
+#[must_use]
+pub fn humidity_schema() -> Schema {
+    schemas::humidity_schema()
+}
+
+/// The `motion@1` descriptor owned by `totem-adapter-camera`.
+#[must_use]
+pub fn motion_schema() -> Schema {
+    totem_adapter_camera::schemas::motion_schema()
+}
+
+/// The `detection@1` descriptor owned by `totem-adapter-camera`.
+#[must_use]
+pub fn detection_schema() -> Schema {
+    totem_adapter_camera::schemas::detection_schema()
+}
+
+/// The `doorbell.ring@1` descriptor owned by `totem-adapter-camera`.
+#[must_use]
+pub fn doorbell_ring_schema() -> Schema {
+    totem_adapter_camera::schemas::doorbell_ring_schema()
+}
+
+/// The `sound@1` descriptor owned by this crate.
+///
+/// Non-retained and `SafetyClass::Standard`, because a sound is a fact about a moment.
+#[must_use]
+pub fn sound_schema() -> Schema {
+    Schema::new(
+        SchemaName::parse(SOUND_SCHEMA_TAG).expect("static sound@1 schema is valid"),
+        serde_json::json!({
+            "type": "object",
+            "required": ["detected", "observed_at"],
+            "properties": {
+                "detected": { "type": "boolean" },
+                "observed_at": { "type": "string", "format": "date-time" }
+            },
+            "additionalProperties": false
+        }),
+    )
+    .with_retained(false)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Sound detection reported by a camera or doorbell")
+}
+
+/// Every schema this adapter emits.
+#[must_use]
+pub fn nest_schemas() -> Vec<Schema> {
+    vec![
+        thermostat_schema(),
+        temperature_schema(),
+        humidity_schema(),
+        motion_schema(),
+        detection_schema(),
+        doorbell_ring_schema(),
+        sound_schema(),
+    ]
+}
+
+/// Refuses a schema set that downgrades a barrier schema or misclassifies one of ours.
+///
+/// # Errors
+///
+/// [`SdkError::Handler`] when a registered descriptor is critical or a projected schema is not
+/// `SafetyClass::Standard`.
+pub fn validate_schemas(registered: &[Schema]) -> SdkResult<()> {
+    for tag in [
+        THERMOSTAT_SCHEMA_TAG,
+        TEMPERATURE_SCHEMA_TAG,
+        HUMIDITY_SCHEMA_TAG,
+        MOTION_SCHEMA_TAG,
+        DETECTION_SCHEMA_TAG,
+        DOORBELL_RING_SCHEMA_TAG,
+        SOUND_SCHEMA_TAG,
+    ] {
+        if is_critical_schema_tag(tag) {
+            return Err(config_error(
+                "critical_schema",
+                "this adapter must not publish a critical schema",
+            ));
+        }
+        let name = schema_name(tag)?;
+        match registered.iter().find(|schema| schema.name == name) {
+            Some(schema) if schema.safety == SafetyClass::Standard => {}
+            Some(_) => {
+                return Err(config_error(
+                    "schema_safety",
+                    "every projected schema must stay SafetyClass::Standard",
+                ));
+            }
+            None => {
+                return Err(config_error(
+                    "schema_missing",
+                    "a projected schema descriptor is missing",
+                ));
+            }
+        }
+    }
+    for tag in CRITICAL_SCHEMA_TAGS {
+        if !is_critical_schema_tag(tag) {
+            return Err(config_error(
+                "critical_schema",
+                "the critical schema guard is inconsistent",
+            ));
+        }
+    }
+    Ok(())
+}
+
+const EMITTED_TAGS: &[&str] = &[
+    THERMOSTAT_SCHEMA_TAG,
+    TEMPERATURE_SCHEMA_TAG,
+    HUMIDITY_SCHEMA_TAG,
+    MOTION_SCHEMA_TAG,
+    DETECTION_SCHEMA_TAG,
+    DOORBELL_RING_SCHEMA_TAG,
+    SOUND_SCHEMA_TAG,
+];
+
+struct Shared {
+    codec: NestCodec,
+    config: NestConfig,
+    broker: Arc<EgressBroker>,
+    state: Mutex<NestState>,
+}
+
+impl Shared {
+    fn reduce(&self, input: NestInput) -> Vec<NestEffect> {
+        let mut guard = self.state.lock();
+        let (next, effects) = self.codec.reduce(&guard, input);
+        *guard = next;
+        effects
+    }
+
+    fn polled(&self) -> bool {
+        self.state.lock().polled
+    }
+
+    fn command_response(&self, key: &ThingKey) -> Option<serde_json::Value> {
+        let guard = self.state.lock();
+        self.codec.command_response(&guard, key)
+    }
+
+    fn bus_path(&self, key: &ThingKey) -> String {
+        format!("{}/{}", self.config.owned_prefix, key.as_str())
+    }
+
+    /// Performs one HTTPS request through the host-owned egress broker.
+    async fn request(&self, rt: &AdapterRuntime, request: &WireRequest) -> SdkResult<Vec<u8>> {
+        let base = match request.target {
+            RequestTarget::Sdm => &self.config.api_base_url,
+            RequestTarget::PubSub => &self.config.pubsub_base_url,
+        };
+        let url = format!("{}{}", base.trim_end_matches('/'), request.path);
+        let headers = vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            (
+                "Authorization".to_string(),
+                format!(
+                    "Bearer {}{}",
+                    SECRET_SCHEME,
+                    secret_name(&self.config.secret_handle)
+                ),
+            ),
+        ];
+        let egress = EgressRequest {
+            method: request.method.as_str().to_string(),
+            url,
+            headers,
+            body: request.body.clone(),
+            timeout_ms: Some(duration_millis(self.config.request_timeout)),
+        };
+        let response = self
+            .broker
+            .execute(rt.ctx().manifest(), egress)
+            .await
+            .map_err(|err| SdkError::HttpTransport(err.to_string()))?;
+        if !(200..300).contains(&response.status) {
+            let detail =
+                String::from_utf8_lossy(&response.body[..response.body.len().min(256)]).to_string();
+            return Err(SdkError::HttpStatus {
+                status: response.status,
+                detail,
+            });
+        }
+        Ok(response.body)
+    }
+
+    /// Performs every non-command effect and returns the Pub/Sub ids to acknowledge.
+    fn apply_effects(&self, rt: &AdapterRuntime, effects: Vec<NestEffect>) -> Vec<String> {
+        let mut ack_ids = Vec::new();
+        for effect in effects {
+            match effect {
+                NestEffect::MountThing {
+                    key,
+                    emitted,
+                    accepted,
+                } => {
+                    let path = self.bus_path(&key);
+                    if rt.thing(&path).is_some() {
+                        continue;
+                    }
+                    if let Err(err) = rt.mount_thing(&path, names(&emitted), names(&accepted)) {
+                        tracing::warn!(path = %path, error = %err, "failed to mount a Nest Thing");
+                    }
+                }
+                NestEffect::EmitFact {
+                    key,
+                    schema,
+                    payload,
+                } => {
+                    let path = self.bus_path(&key);
+                    match rt.thing(&path) {
+                        Some(handle) => {
+                            if let Ok(name) = schema_name(schema.as_str()) {
+                                if let Err(err) = handle.emit(name, payload) {
+                                    tracing::warn!(path = %path, error = %err, "failed to emit a Nest fact");
+                                }
+                            }
+                        }
+                        None => {
+                            tracing::debug!(path = %path, "no mounted Thing for a Nest fact")
+                        }
+                    }
+                }
+                NestEffect::RemoveThing { key } => {
+                    tracing::info!(
+                        path = %self.bus_path(&key),
+                        "a Nest device is no longer reported by the cloud"
+                    );
+                }
+                NestEffect::Acknowledge { ack_ids: ids } => ack_ids.extend(ids),
+                NestEffect::Diagnostic { code, message } => {
+                    tracing::warn!(code = %code, message = %message, "Nest adapter diagnostic");
+                }
+                NestEffect::Rejected { code, message } => {
+                    tracing::warn!(code = %code, message = %message, "unexpected Nest rejection during a poll");
+                }
+                NestEffect::SendCommand { .. } => {
+                    tracing::debug!("ignoring a command effect during a poll");
+                }
+            }
+        }
+        ack_ids
+    }
+
+    /// Performs one full device-list poll and reports whether it succeeded.
+    async fn poll_devices_once(&self, rt: &AdapterRuntime) -> bool {
+        let request = self.codec.devices_request();
+        match self.request(rt, &request).await {
+            Ok(body) => {
+                let effects = self.reduce(NestInput::Devices { body });
+                self.apply_effects(rt, effects);
+                true
+            }
+            Err(err) => {
+                let effects = self.reduce(NestInput::TransportFailed {
+                    purpose: codec::RequestPurpose::Devices,
+                    message: err.to_string(),
+                });
+                self.apply_effects(rt, effects);
+                false
+            }
+        }
+    }
+
+    /// Performs one Pub/Sub pull and acknowledges whatever it received.
+    async fn poll_pubsub_once(&self, rt: &AdapterRuntime) -> bool {
+        let Some(subscription) = self.config.pubsub_subscription.as_deref() else {
+            return true;
+        };
+        let request = match self
+            .codec
+            .pubsub_pull_request(subscription, self.config.max_messages)
+        {
+            Ok(request) => request,
+            Err(err) => {
+                let effects = self.reduce(NestInput::TransportFailed {
+                    purpose: codec::RequestPurpose::PubSubPull,
+                    message: err.to_string(),
+                });
+                self.apply_effects(rt, effects);
+                return false;
+            }
+        };
+        let body = match self.request(rt, &request).await {
+            Ok(body) => body,
+            Err(err) => {
+                let effects = self.reduce(NestInput::TransportFailed {
+                    purpose: codec::RequestPurpose::PubSubPull,
+                    message: err.to_string(),
+                });
+                self.apply_effects(rt, effects);
+                return false;
+            }
+        };
+        let effects = self.reduce(NestInput::PubSubPull { body });
+        let ack_ids = self.apply_effects(rt, effects);
+        if !ack_ids.is_empty() {
+            match self.codec.pubsub_ack_request(subscription, &ack_ids) {
+                Ok(request) => {
+                    if let Err(err) = self.request(rt, &request).await {
+                        tracing::warn!(error = %err, "failed to acknowledge Nest Pub/Sub messages");
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not build a Nest Pub/Sub acknowledgement");
+                }
+            }
+        }
+        true
+    }
+}
+
+fn names(tags: &[SchemaTag]) -> Vec<SchemaName> {
+    tags.iter()
+        .filter_map(|tag| SchemaName::parse(tag.as_str()).ok())
+        .collect()
+}
+
+fn schema_name(tag: &str) -> SdkResult<SchemaName> {
+    SchemaName::parse(tag).map_err(|err| SdkError::handler("invalid_schema", err.to_string()))
+}
+
+fn schema_tag(name: &SchemaName) -> SdkResult<SchemaTag> {
+    SchemaTag::new(name.as_str())
+        .map_err(|err| SdkError::handler("invalid_schema", err.to_string()))
+}
+
+fn relative_key(path: &str, prefix: &str) -> SdkResult<ThingKey> {
+    let stripped = path
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .ok_or_else(|| {
+            SdkError::handler("unknown_thing", format!("{path} is not under {prefix}"))
+        })?;
+    ThingKey::new(stripped).map_err(|err| SdkError::handler("unknown_thing", err.to_string()))
+}
+
+async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<HandlerResponse> {
+    let key = relative_key(req.path().as_str(), &shared.config.owned_prefix)?;
+    let schema = schema_tag(req.schema())?;
+    let effects = shared.reduce(NestInput::Command {
+        key: key.clone(),
+        schema,
+        payload: req.payload().clone(),
+    });
+
+    let mut plans = Vec::new();
+    for effect in effects {
+        match effect {
+            NestEffect::SendCommand { plan } => plans.push(plan),
+            NestEffect::Rejected { code, message } => {
+                return Err(SdkError::handler(code, message));
+            }
+            other => tracing::debug!(effect = ?other, "ignoring an unexpected command effect"),
+        }
+    }
+    if plans.is_empty() {
+        return Err(SdkError::handler(
+            "no_command",
+            "the codec produced no command for this request",
+        ));
+    }
+
+    for plan in plans {
+        let body = shared.request(&req.runtime, &plan.request).await?;
+        let effects = shared.reduce(NestInput::CommandReply { plan, body });
+        for effect in effects {
+            match effect {
+                NestEffect::EmitFact {
+                    key: fact_key,
+                    schema,
+                    payload,
+                } => {
+                    let name = schema_name(schema.as_str())?;
+                    if fact_key == key {
+                        req.emit_fact_caused_by(name, payload)?;
+                    } else if let Some(handle) = req.runtime.thing(shared.bus_path(&fact_key)) {
+                        handle.emit(name, payload)?;
+                    }
+                }
+                NestEffect::Rejected { code, message } => {
+                    return Err(SdkError::handler(code, message));
+                }
+                NestEffect::Diagnostic { code, message } => {
+                    tracing::warn!(code = %code, message = %message, "Nest command diagnostic");
+                }
+                other => tracing::debug!(effect = ?other, "ignoring an unexpected reply effect"),
+            }
+        }
+    }
+
+    let payload = shared.command_response(&key).ok_or_else(|| {
+        SdkError::handler(
+            "unknown_thing",
+            "the thermostat disappeared while the command was in flight",
+        )
+    })?;
+    Ok(HandlerResponse::with_schema(
+        schema_name(THERMOSTAT_SCHEMA_TAG)?,
+        payload,
+    ))
+}
+
+async fn sleep_or_shutdown(rt: &AdapterRuntime, duration: Duration) -> bool {
+    if rt.is_shutdown() {
+        return false;
+    }
+    let mut shutdown = rt.shutdown();
+    tokio::select! {
+        changed = shutdown.changed() => {
+            let _ = changed;
+            false
+        }
+        () = tokio::time::sleep(duration) => !rt.is_shutdown(),
+    }
+}
+
+async fn device_loop(rt: AdapterRuntime, shared: Arc<Shared>) {
+    let base = duration_millis(shared.config.poll_interval);
+    let cap = duration_millis(MAX_POLL_INTERVAL);
+    let mut failures = 0u32;
+    let mut first = !shared.polled();
+    loop {
+        if !first {
+            let delay = codec::backoff_delay_ms(base, failures, cap);
+            if !sleep_or_shutdown(&rt, Duration::from_millis(delay)).await {
+                break;
+            }
+        }
+        first = false;
+        if rt.is_shutdown() {
+            break;
+        }
+        if shared.poll_devices_once(&rt).await {
+            failures = 0;
+        } else {
+            failures = failures.saturating_add(1);
+        }
+    }
+}
+
+async fn pubsub_loop(rt: AdapterRuntime, shared: Arc<Shared>) {
+    if !shared.config.has_pubsub() {
+        return;
+    }
+    let base = duration_millis(shared.config.pubsub_poll_interval);
+    let cap = duration_millis(MAX_PUBSUB_POLL_INTERVAL);
+    let mut failures = 0u32;
+    loop {
+        if rt.is_shutdown() {
+            break;
+        }
+        if shared.poll_pubsub_once(&rt).await {
+            failures = 0;
+        } else {
+            failures = failures.saturating_add(1);
+        }
+        let delay = codec::backoff_delay_ms(base, failures, cap);
+        if !sleep_or_shutdown(&rt, Duration::from_millis(delay)).await {
+            break;
+        }
+    }
+}
+
+/// Mounts the codec against an empty, fail-closed in-memory vault.
+///
+/// Kept as a convenience entrypoint for hosts that have not yet wired their shared `VaultStore`.
+/// Because that vault holds no sealed credential, every request fails closed with
+/// `egress_denied` or `secret_not_found` rather than leaking a token. Real deployments must pass
+/// their host-owned broker to [`build_nest_adapter_with_broker`].
+///
+/// # Errors
+///
+/// [`SdkError`] from [`NestConfig::validate`], schema validation, or building the adapter app.
+pub fn build_nest_adapter(config: NestConfig) -> SdkResult<Arc<AdapterApp>> {
+    let broker = Arc::new(EgressBroker::new(Arc::new(
+        totem_adapter_vault::VaultStore::in_memory(),
+    )));
+    build_nest_adapter_with_broker(config, broker)
+}
+
+/// Mounts the codec against a vault egress broker the caller owns.
+///
+/// # Errors
+///
+/// [`SdkError`] from [`NestConfig::validate`], schema validation, or building the adapter app.
+pub fn build_nest_adapter_with_broker(
+    config: NestConfig,
+    broker: Arc<EgressBroker>,
+) -> SdkResult<Arc<AdapterApp>> {
+    config.validate()?;
+    let codec = config.codec()?;
+    let registered = nest_schemas();
+    validate_schemas(&registered)?;
+    let egress_hosts = if config.egress_hosts.is_empty() {
+        config.derived_egress_hosts()?
+    } else {
+        config.egress_hosts.clone()
+    };
+    if egress_hosts.is_empty() {
+        return Err(config_error(
+            "invalid_egress_host",
+            "at least one egress host is required",
+        ));
+    }
+
+    let prefix = config.owned_prefix.trim_end_matches('/').to_string();
+    let glob = format!("{prefix}/**");
+    let shared = Arc::new(Shared {
+        codec,
+        config,
+        broker,
+        state: Mutex::new(NestState::default()),
+    });
+
+    // A loopback origin is only reachable under `LocalOnly`: the broker blocks a restricted
+    // address even when a host pattern matches it, which is exactly the SSRF guarantee we want.
+    // Production origins stay on `HostPattern`.
+    let all_loopback = egress_hosts.iter().all(|host| is_loopback_host(host));
+    let egress = if all_loopback {
+        EgressRule::LocalOnly {
+            cidrs: vec!["127.0.0.0/8".to_string(), "::1/128".to_string()],
+        }
+    } else {
+        EgressRule::HostPattern {
+            hosts: egress_hosts,
+        }
+    };
+    let mut builder = AdapterApp::builder(&shared.config.name, &shared.config.owned_prefix)?
+        .version(env!("CARGO_PKG_VERSION"))
+        .register_schemas(registered)
+        .egress(egress)
+        .secret_opaque(shared.config.secret_handle.clone());
+
+    for tag in EMITTED_TAGS {
+        builder = builder.emit_schema(schema_name(tag)?);
+    }
+    builder = builder.accept_schema(schemas::thermostat());
+    let handler_shared = Arc::clone(&shared);
+    builder = builder.on_request_json(
+        &glob,
+        SchemaPattern::Exact(schemas::thermostat()),
+        move |req| {
+            let shared = Arc::clone(&handler_shared);
+            async move { handle_command(req, shared).await }
+        },
+    )?;
+
+    let init_shared = Arc::clone(&shared);
+    let run_shared = Arc::clone(&shared);
+    let app = builder
+        .on_init(move |rt| {
+            let shared = Arc::clone(&init_shared);
+            async move {
+                if !shared.poll_devices_once(&rt).await {
+                    tracing::warn!(
+                        "initial Nest device poll did not complete; retrying on the poll interval"
+                    );
+                }
+                Ok(())
+            }
+        })
+        .on_run(move |rt| {
+            let shared = Arc::clone(&run_shared);
+            async move {
+                let device = device_loop(rt.clone(), Arc::clone(&shared));
+                let events = pubsub_loop(rt.clone(), Arc::clone(&shared));
+                tokio::join!(device, events);
+                Ok(())
+            }
+        })
+        .build()?;
+
+    Ok(Arc::new(app))
+}
+
+/// Google's production API origin always speaks `https`. A plain `http` origin is accepted only
+/// when it is loopback, so a simulated SDM service in a test can be reached without weakening a
+/// deployment's transport guarantee.
+fn validate_base_url(raw: &str, label: &str) -> SdkResult<()> {
+    let url = Url::parse(raw)
+        .map_err(|err| config_error("invalid_base_url", &format!("{label} is invalid: {err}")))?;
+    match url.scheme() {
+        "https" => {}
+        "http" => {
+            let host = url
+                .host_str()
+                .ok_or_else(|| config_error("invalid_base_url", &format!("{label} has no host")))?;
+            if !is_loopback_host(host) {
+                return Err(config_error(
+                    "insecure_base_url",
+                    &format!("{label} must use https unless it is loopback"),
+                ));
+            }
+        }
+        _ => {
+            return Err(config_error(
+                "invalid_base_url",
+                &format!("{label} must use http or https"),
+            ));
+        }
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err(config_error(
+            "invalid_base_url",
+            &format!("{label} must include a host"),
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(config_error(
+            "invalid_base_url",
+            &format!("{label} must not embed credentials"),
+        ));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(config_error(
+            "invalid_base_url",
+            &format!("{label} must not include a query or fragment"),
+        ));
+    }
+    Ok(())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    // Only a loopback IP literal can satisfy both halves of the broker's check: the hostname
+    // allowlist and the restricted-address rule. `localhost` resolves to a restricted address
+    // that a `HostPattern` may not reach, so it is deliberately not accepted here.
+    let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn config_error(code: &str, message: &str) -> SdkError {
+    SdkError::handler(code, message)
+}
+
+fn secret_name(handle: &str) -> &str {
+    handle.strip_prefix(SECRET_SCHEME).unwrap_or(handle)
+}
+
+fn duration_millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn valid_segment(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw != "."
+        && raw != ".."
+        && raw.len() <= 128
+        && raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn valid_prefix(raw: &str) -> bool {
+    raw.len() > 1
+        && raw.starts_with('/')
+        && !raw.ends_with('/')
+        && raw[1..].split('/').all(|segment| {
+            !segment.is_empty()
+                && segment != "."
+                && segment != ".."
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        })
+}
+
+fn valid_host_pattern(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw != "*"
+        && raw.len() <= MAX_HOST_PATTERN_LEN
+        && raw.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'.' | b'-' | b'_' | b'*' | b':' | b'[' | b']')
+        })
+}
+
+/// The adapter identifier, re-exported so a host does not need a second import.
+pub const NEST_ADAPTER_ID: &str = ADAPTER_ID;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_config() -> NestConfig {
+        NestConfig::new("example-project").with_secret_handle("secret://nest-oauth")
+    }
+
+    #[test]
+    fn defaults_are_production_and_valid() {
+        let config = base_config();
+        assert_eq!(config.api_base_url, DEFAULT_API_BASE_URL);
+        assert_eq!(config.pubsub_base_url, DEFAULT_PUBSUB_BASE_URL);
+        config.validate().expect("defaults are valid");
+        assert_eq!(
+            config.derived_egress_hosts().expect("hosts"),
+            vec![
+                "pubsub.googleapis.com".to_string(),
+                "smartdevicemanagement.googleapis.com".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_raw_token_is_refused_as_a_secret_handle() {
+        let config =
+            NestConfig::new("example-project").with_secret_handle("raw-token-pasted-into-config");
+        assert!(config.validate().is_err());
+        let config = NestConfig::new("example-project").with_secret_handle("secret://a/b");
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn a_public_plain_http_origin_is_refused() {
+        let config =
+            base_config().with_api_base_url("http://smartdevicemanagement.googleapis.com/v1");
+        assert!(config.validate().is_err());
+        let config = base_config().with_api_base_url("http://127.0.0.1:1234/v1");
+        config
+            .validate()
+            .expect("loopback http is allowed for tests");
+    }
+
+    #[test]
+    fn a_traversal_subscription_is_refused() {
+        let config =
+            base_config().with_pubsub_subscription("projects/example-project/subscriptions/../x");
+        assert!(config.validate().is_err());
+        let config = base_config()
+            .with_pubsub_subscription("projects/example-project/subscriptions/nest-events");
+        config.validate().expect("valid subscription");
+        assert!(config.has_pubsub());
+    }
+
+    #[test]
+    fn intervals_are_clamped_and_a_mutated_field_is_refused() {
+        let config = base_config().with_poll_interval(Duration::from_millis(1));
+        assert_eq!(config.poll_interval, MIN_POLL_INTERVAL);
+        let mut config = base_config().with_pubsub_poll_interval(Duration::from_millis(1));
+        assert_eq!(config.pubsub_poll_interval, MIN_PUBSUB_POLL_INTERVAL);
+        config.poll_interval = Duration::ZERO;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn every_projected_schema_is_standard_and_present() {
+        let schemas = nest_schemas();
+        validate_schemas(&schemas).expect("the default schema set is valid");
+        assert_eq!(schemas.len(), EMITTED_TAGS.len());
+    }
+
+    #[test]
+    fn a_short_egress_allowlist_is_refused() {
+        let config = base_config().with_egress_hosts(["not a host"]);
+        assert!(config.validate().is_err());
+    }
+}

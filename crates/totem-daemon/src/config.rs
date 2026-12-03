@@ -21,8 +21,11 @@
 //!   `appletv.devices[].secret_handle`, `unifi.secret_handle`,
 //!   `tv.televisions[].secret_handle`, `tuya.devices[].secret_handle`,
 //!   `frigate.sources[].secret_handle`, `solar.devices[].secret_handle`,
-//!   `ev.chargers[].secret_handle` and
-//!   `irrigation.controllers[].secret_handle`
+//!   `ev.chargers[].secret_handle`,
+//!   `irrigation.controllers[].secret_handle`, `nest.secret_handle`,
+//!   `sonoff.devices[].secret_handle`, `meross.devices[].secret_handle`,
+//!   `bambu.printers[].access_code_handle` and
+//!   `hvac.controllers[].secret_handle`
 //!   must instead be opaque `secret://`
 //!   Vault references: the cleartext stays in the sealed Vault and only the
 //!   reference is written here.
@@ -137,7 +140,8 @@ const REDACTED: &str = "[REDACTED]";
 /// `federation.edge`, `config`, `backup`, `helpers`, `shelly`, `media`,
 /// `camera`, `voice`, `zigbee`, `sonos`, `tplink`, `wled`, `lifx`, `appletv`,
 /// `cast`, `tv`, `tuya`, `ev`, `irrigation`, `vacuum`, `alarm`,
-/// `adaptive_lighting` and `scheduler`.
+/// `adaptive_lighting`, `powercalc`, `health`, `scheduler`, `room_presence`,
+/// `nest`, `sonoff`, `meross`, `govee`, `bambu` and `hvac`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SafetyProfile {
@@ -593,6 +597,18 @@ pub struct DaemonConfig {
     pub scheduler: Option<SchedulerSection>,
     /// Optional passive room-presence Adapter section.
     pub room_presence: Option<RoomPresenceSection>,
+    /// Optional Google Nest SDM OAuth Adapter section.
+    pub nest: Option<NestSection>,
+    /// Optional Sonoff LAN / eWeLink DIY Adapter section.
+    pub sonoff: Option<SonoffSection>,
+    /// Optional Meross LAN Adapter section.
+    pub meross: Option<MerossSection>,
+    /// Optional Govee LAN light Adapter section.
+    pub govee: Option<GoveeSection>,
+    /// Optional Bambu Lab LAN-mode printer Adapter section.
+    pub bambu: Option<BambuSection>,
+    /// Optional local HVAC and thermal-comfort Adapter section.
+    pub hvac: Option<HvacSection>,
 }
 
 impl DaemonConfig {
@@ -1435,6 +1451,30 @@ max_discovered_candidates = 128
             validate_room_presence_section(section, &mut adapter_names)?;
         }
 
+        if let Some(section) = &self.nest {
+            validate_nest_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.sonoff {
+            validate_sonoff_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.meross {
+            validate_meross_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.govee {
+            validate_govee_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.bambu {
+            validate_bambu_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.hvac {
+            validate_hvac_section(section, &mut adapter_names)?;
+        }
+
         require_vault_for_secret_handles(self)?;
 
         Ok(())
@@ -1577,6 +1617,47 @@ fn require_vault_for_secret_handles(config: &DaemonConfig) -> Result<(), ConfigE
             .any(|controller| secret_handle_of(controller.secret_handle.as_deref()).is_some())
         {
             declared.push("irrigation.controllers[].secret_handle");
+        }
+    }
+    if let Some(section) = config.nest.as_ref().filter(|section| section.enabled) {
+        if secret_handle_of(Some(&section.secret_handle)).is_some() {
+            declared.push("nest.secret_handle");
+        }
+    }
+    if let Some(section) = config.sonoff.as_ref().filter(|section| section.enabled) {
+        if section
+            .devices
+            .iter()
+            .any(|device| secret_handle_of(device.secret_handle.as_deref()).is_some())
+        {
+            declared.push("sonoff.devices[].secret_handle");
+        }
+    }
+    if let Some(section) = config.meross.as_ref().filter(|section| section.enabled) {
+        if section
+            .devices
+            .iter()
+            .any(|device| secret_handle_of(device.secret_handle.as_deref()).is_some())
+        {
+            declared.push("meross.devices[].secret_handle");
+        }
+    }
+    if let Some(section) = config.bambu.as_ref().filter(|section| section.enabled) {
+        if section
+            .printers
+            .iter()
+            .any(|printer| secret_handle_of(printer.access_code_handle.as_deref()).is_some())
+        {
+            declared.push("bambu.printers[].access_code_handle");
+        }
+    }
+    if let Some(section) = config.hvac.as_ref().filter(|section| section.enabled) {
+        if section
+            .controllers
+            .iter()
+            .any(|controller| secret_handle_of(controller.secret_handle.as_deref()).is_some())
+        {
+            declared.push("hvac.controllers[].secret_handle");
         }
     }
     if declared.is_empty() {
@@ -3591,7 +3672,7 @@ fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'static str> {
         .and_then(|federation| federation.edge.as_ref())
         .is_some_and(|edge| edge.enabled);
 
-    let candidates: [(&'static str, bool); 35] = [
+    let candidates: [(&'static str, bool); 41] = [
         ("flows", config.flows.enabled),
         ("hue", config.hue.as_ref().is_some_and(|s| s.enabled)),
         ("lutron", config.lutron.as_ref().is_some_and(|s| s.enabled)),
@@ -3664,6 +3745,12 @@ fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'static str> {
             "scheduler",
             config.scheduler.as_ref().is_some_and(|s| s.enabled),
         ),
+        ("nest", config.nest.as_ref().is_some_and(|s| s.enabled)),
+        ("sonoff", config.sonoff.as_ref().is_some_and(|s| s.enabled)),
+        ("meross", config.meross.as_ref().is_some_and(|s| s.enabled)),
+        ("govee", config.govee.as_ref().is_some_and(|s| s.enabled)),
+        ("bambu", config.bambu.as_ref().is_some_and(|s| s.enabled)),
+        ("hvac", config.hvac.as_ref().is_some_and(|s| s.enabled)),
     ];
 
     candidates
@@ -8110,6 +8197,862 @@ fn validate_room_presence_section(
     }
 }
 
+/// Google Nest Smart Device Management (SDM) OAuth Adapter settings.
+///
+/// The Adapter polls Google's cloud API and accepts `thermostat@1` Requests, so it is refused
+/// under [`SafetyProfile::SideBySideReadonly`]. The OAuth credential is sealed in the Vault; only
+/// its opaque `secret://` handle appears here.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct NestSection {
+    /// Whether the Adapter is started.
+    pub enabled: bool,
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this Adapter owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Google Cloud project that owns the SDM enterprise.
+    pub project_id: String,
+    /// Opaque `secret://` handle of the sealed OAuth 2.0 credential.
+    pub secret_handle: String,
+    /// Full Pub/Sub subscription name (`projects/{project}/subscriptions/{id}`), when events are used.
+    pub pubsub_subscription: Option<String>,
+    /// SDM REST origin, including the `/v1` prefix.
+    pub api_base_url: String,
+    /// Pub/Sub REST origin, including the `/v1` prefix.
+    pub pubsub_base_url: String,
+    /// Hosts the Adapter may resolve; empty derives them from the two origins.
+    pub egress_hosts: Vec<String>,
+    /// Interval between full device-list polls in seconds.
+    pub poll_interval_secs: u64,
+    /// Interval between Pub/Sub pulls in seconds.
+    pub pubsub_poll_interval_secs: u64,
+    /// Per-request timeout in seconds.
+    pub request_timeout_secs: u64,
+    /// Messages requested per Pub/Sub pull.
+    pub max_messages: usize,
+}
+
+impl Default for NestSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: "nest".to_string(),
+            owned_prefix: "/nest".to_string(),
+            project_id: String::new(),
+            secret_handle: "secret://nest-oauth".to_string(),
+            pubsub_subscription: None,
+            api_base_url: totem_adapter_nest::DEFAULT_API_BASE_URL.to_string(),
+            pubsub_base_url: totem_adapter_nest::DEFAULT_PUBSUB_BASE_URL.to_string(),
+            egress_hosts: Vec::new(),
+            poll_interval_secs: totem_adapter_nest::DEFAULT_POLL_INTERVAL.as_secs(),
+            pubsub_poll_interval_secs: totem_adapter_nest::DEFAULT_PUBSUB_POLL_INTERVAL.as_secs(),
+            request_timeout_secs: totem_adapter_nest::DEFAULT_REQUEST_TIMEOUT.as_secs(),
+            max_messages: 10,
+        }
+    }
+}
+
+impl fmt::Debug for NestSection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NestSection")
+            .field("enabled", &self.enabled)
+            .field("name", &self.name)
+            .field("owned_prefix", &self.owned_prefix)
+            .field("project_id", &self.project_id)
+            .field("secret_handle", &REDACTED)
+            .field("pubsub_subscription", &self.pubsub_subscription)
+            .field("api_base_url", &self.api_base_url)
+            .field("pubsub_base_url", &self.pubsub_base_url)
+            .field("egress_hosts", &self.egress_hosts)
+            .field("poll_interval_secs", &self.poll_interval_secs)
+            .field("pubsub_poll_interval_secs", &self.pubsub_poll_interval_secs)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("max_messages", &self.max_messages)
+            .finish()
+    }
+}
+
+/// One Sonoff LAN / eWeLink DIY device.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct SonoffDevice {
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this device owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Device host: a private IPv4 literal or a hostname the shell resolves and re-checks.
+    pub host: String,
+    /// Device HTTP port; `0` means the eWeLink default (8081).
+    pub port: u16,
+    /// eWeLink device identifier sent in every request.
+    pub device_id: String,
+    /// Whether payloads are sealed with `MD5(devicekey)`.
+    pub sealed: bool,
+    /// Whether the device exposes a dimmer surface.
+    pub dimmer: bool,
+    /// Opaque `secret://` handle holding the eWeLink device key. Required when sealed.
+    pub secret_handle: Option<String>,
+    /// Interval between polls in seconds.
+    pub poll_interval_secs: u64,
+    /// Per-exchange timeout in seconds.
+    pub request_timeout_secs: u64,
+    /// Strictly local CIDRs the device may be reached on.
+    pub allowed_cidrs: Vec<String>,
+}
+
+impl Default for SonoffDevice {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            owned_prefix: String::new(),
+            host: String::new(),
+            port: totem_adapter_sonoff::net_policy::DEFAULT_SONOFF_PORT,
+            device_id: String::new(),
+            sealed: false,
+            dimmer: false,
+            secret_handle: None,
+            poll_interval_secs: totem_adapter_sonoff::DEFAULT_POLL_INTERVAL.as_secs(),
+            request_timeout_secs: totem_adapter_sonoff::DEFAULT_REQUEST_TIMEOUT.as_secs(),
+            allowed_cidrs: totem_adapter_sonoff::DEFAULT_DEVICE_CIDRS
+                .iter()
+                .map(|cidr| (*cidr).to_string())
+                .collect(),
+        }
+    }
+}
+
+impl fmt::Debug for SonoffDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SonoffDevice")
+            .field("name", &self.name)
+            .field("owned_prefix", &self.owned_prefix)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("device_id", &self.device_id)
+            .field("sealed", &self.sealed)
+            .field("dimmer", &self.dimmer)
+            .field(
+                "secret_handle",
+                &self.secret_handle.as_ref().map(|_| REDACTED),
+            )
+            .field("poll_interval_secs", &self.poll_interval_secs)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("allowed_cidrs", &self.allowed_cidrs)
+            .finish()
+    }
+}
+
+/// Sonoff LAN / eWeLink DIY Adapter settings: one Adapter per declared device.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct SonoffSection {
+    /// Whether the Adapters are started.
+    pub enabled: bool,
+    /// Declared devices.
+    pub devices: Vec<SonoffDevice>,
+}
+
+/// One Meross LAN device.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct MerossDevice {
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this device owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Device host: a private IPv4 literal or a hostname the shell resolves and re-checks.
+    pub host: String,
+    /// Device HTTP port; `0` means the Meross default (80).
+    pub port: u16,
+    /// Forces a device family: `"plug"`, `"outlet"`, `"bulb"`, `"garage"` or empty to detect.
+    pub family: String,
+    /// Number of leading channels the device exposes as `cover@1` garage doors. Defaults to the
+    /// Adapter's own one-channel default; a plug ignores it.
+    pub garage_channels: u32,
+    /// Opaque `secret://` handle holding the per-device key. Required when enabled.
+    pub secret_handle: Option<String>,
+    /// Interval between polls in seconds.
+    pub poll_interval_secs: u64,
+    /// Per-exchange timeout in seconds.
+    pub request_timeout_secs: u64,
+    /// Wait between garage end-state observations, in milliseconds.
+    pub verification_interval_ms: u64,
+    /// Total wait for a garage end state, in milliseconds.
+    pub verification_timeout_ms: u64,
+    /// Strictly local CIDRs the device may be reached on.
+    pub allowed_cidrs: Vec<String>,
+}
+
+impl Default for MerossDevice {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            owned_prefix: String::new(),
+            host: String::new(),
+            port: totem_adapter_meross::net_policy::DEFAULT_MEROSS_PORT,
+            family: String::new(),
+            garage_channels: 1,
+            secret_handle: None,
+            poll_interval_secs: totem_adapter_meross::DEFAULT_POLL_INTERVAL.as_secs(),
+            request_timeout_secs: totem_adapter_meross::DEFAULT_REQUEST_TIMEOUT.as_secs(),
+            verification_interval_ms: totem_adapter_meross::DEFAULT_VERIFICATION_INTERVAL_MS,
+            verification_timeout_ms: totem_adapter_meross::DEFAULT_VERIFICATION_TIMEOUT_MS,
+            allowed_cidrs: totem_adapter_meross::DEFAULT_DEVICE_CIDRS
+                .iter()
+                .map(|cidr| (*cidr).to_string())
+                .collect(),
+        }
+    }
+}
+
+impl fmt::Debug for MerossDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MerossDevice")
+            .field("name", &self.name)
+            .field("owned_prefix", &self.owned_prefix)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("family", &self.family)
+            .field("garage_channels", &self.garage_channels)
+            .field(
+                "secret_handle",
+                &self.secret_handle.as_ref().map(|_| REDACTED),
+            )
+            .field("poll_interval_secs", &self.poll_interval_secs)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("verification_interval_ms", &self.verification_interval_ms)
+            .field("verification_timeout_ms", &self.verification_timeout_ms)
+            .field("allowed_cidrs", &self.allowed_cidrs)
+            .finish()
+    }
+}
+
+/// Meross LAN Adapter settings: one Adapter per declared device.
+///
+/// A garage door is `cover@1` and therefore `SafetyClass::Critical`, so this section is refused
+/// under [`SafetyProfile::SideBySideReadonly`].
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct MerossSection {
+    /// Whether the Adapters are started.
+    pub enabled: bool,
+    /// Declared devices.
+    pub devices: Vec<MerossDevice>,
+}
+
+/// Govee LAN (UDP multicast) light Adapter settings.
+///
+/// The Adapter accepts Requests, so it is refused under
+/// [`SafetyProfile::SideBySideReadonly`]. The LAN protocol is unauthenticated, so no credential
+/// exists to configure.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct GoveeSection {
+    /// Whether the Adapter is started.
+    pub enabled: bool,
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this Adapter owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Address the UDP socket binds to.
+    pub bind_addr: String,
+    /// Destination of the multicast discovery scan.
+    pub multicast_addr: String,
+    /// UDP port a device accepts commands on.
+    pub command_port: u16,
+    /// Extra unicast scan destinations probed in addition to the multicast group.
+    pub static_targets: Vec<String>,
+    /// Interval between discovery scans in seconds.
+    pub discovery_interval_secs: u64,
+    /// Interval between state refreshes in seconds.
+    pub poll_interval_secs: u64,
+    /// How long a command waits for its status reply, in milliseconds.
+    pub request_timeout_ms: u64,
+    /// Extra status queries of a command before it is declared failed.
+    pub max_retries: u8,
+    /// How long startup waits for the first device, in seconds.
+    pub discovery_wait_secs: u64,
+    /// Strictly local CIDRs declared as the Adapter's only permitted egress.
+    pub allowed_cidrs: Vec<String>,
+}
+
+impl Default for GoveeSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: "govee".to_string(),
+            owned_prefix: "/govee".to_string(),
+            bind_addr: totem_adapter_govee::DEFAULT_BIND_ADDR.to_string(),
+            multicast_addr: totem_adapter_govee::DEFAULT_MULTICAST_ADDR.to_string(),
+            command_port: totem_adapter_govee::GOVEE_COMMAND_PORT,
+            static_targets: Vec::new(),
+            discovery_interval_secs: totem_adapter_govee::DEFAULT_DISCOVERY_INTERVAL.as_secs(),
+            poll_interval_secs: totem_adapter_govee::DEFAULT_POLL_INTERVAL.as_secs(),
+            request_timeout_ms: u64::try_from(
+                totem_adapter_govee::DEFAULT_REQUEST_TIMEOUT.as_millis(),
+            )
+            .unwrap_or(u64::MAX),
+            max_retries: totem_adapter_govee::DEFAULT_MAX_RETRIES,
+            discovery_wait_secs: totem_adapter_govee::DEFAULT_DISCOVERY_WAIT.as_secs(),
+            allowed_cidrs: totem_adapter_govee::DEFAULT_LOCAL_CIDRS
+                .iter()
+                .map(|cidr| (*cidr).to_string())
+                .collect(),
+        }
+    }
+}
+
+/// One Bambu Lab LAN-mode printer.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct BambuPrinter {
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this printer owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Printer host: a private IPv4 literal or a hostname.
+    pub host: String,
+    /// Printer MQTT-over-TLS port.
+    pub port: u16,
+    /// The printer's serial, exactly as it appears in its MQTT topics.
+    pub serial: String,
+    /// Opaque `secret://` handle holding the LAN access code. Required when enabled.
+    pub access_code_handle: Option<String>,
+    /// Whether to accept the printer's self-signed TLS certificate.
+    pub tls_insecure: bool,
+    /// Per-publish timeout in seconds.
+    pub publish_timeout_secs: u64,
+    /// Strictly local CIDRs the printer may be reached on.
+    pub allowed_cidrs: Vec<String>,
+}
+
+impl Default for BambuPrinter {
+    fn default() -> Self {
+        Self {
+            name: totem_adapter_bambu::DEFAULT_ADAPTER_NAME.to_string(),
+            owned_prefix: totem_adapter_bambu::DEFAULT_OWNED_PREFIX.to_string(),
+            host: String::new(),
+            port: totem_adapter_bambu::DEFAULT_MQTT_TLS_PORT,
+            serial: String::new(),
+            access_code_handle: None,
+            tls_insecure: true,
+            publish_timeout_secs: totem_adapter_bambu::DEFAULT_PUBLISH_TIMEOUT.as_secs(),
+            allowed_cidrs: totem_adapter_bambu::DEFAULT_LOCAL_CIDRS
+                .iter()
+                .map(|cidr| (*cidr).to_string())
+                .collect(),
+        }
+    }
+}
+
+impl fmt::Debug for BambuPrinter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BambuPrinter")
+            .field("name", &self.name)
+            .field("owned_prefix", &self.owned_prefix)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("serial", &self.serial)
+            .field(
+                "access_code_handle",
+                &self.access_code_handle.as_ref().map(|_| REDACTED),
+            )
+            .field("tls_insecure", &self.tls_insecure)
+            .field("publish_timeout_secs", &self.publish_timeout_secs)
+            .field("allowed_cidrs", &self.allowed_cidrs)
+            .finish()
+    }
+}
+
+/// Bambu Lab LAN-mode 3D printer Adapter settings: one Adapter per declared printer.
+///
+/// `printer3d@1` is `SafetyClass::Critical`, so this section is refused under
+/// [`SafetyProfile::SideBySideReadonly`].
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct BambuSection {
+    /// Whether the Adapters are started.
+    pub enabled: bool,
+    /// Declared printers.
+    pub printers: Vec<BambuPrinter>,
+}
+
+/// One local HVAC controller (Midea LAN or Venstar ColorTouch).
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct HvacController {
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this controller owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Protocol family: `"midea"` or `"venstar"`.
+    pub kind: String,
+    /// Device host: a private IPv4 literal or a hostname the shell resolves and re-checks.
+    pub host: String,
+    /// Device port; `0` means the protocol's default port.
+    pub port: u16,
+    /// Midea protocol revision: `"2"` or `"3"`.
+    pub midea_version: String,
+    /// Preferred Venstar unit: `"fahrenheit"` or `"celsius"`.
+    pub venstar_unit: String,
+    /// Opaque `secret://` handle holding a Midea v2 token/key pair. Required for v2.
+    pub secret_handle: Option<String>,
+    /// Interval between polls in seconds.
+    pub poll_interval_secs: u64,
+    /// Per-exchange timeout in seconds.
+    pub request_timeout_secs: u64,
+    /// Strictly local CIDRs the controller may be reached on.
+    pub allowed_cidrs: Vec<String>,
+}
+
+impl Default for HvacController {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            owned_prefix: String::new(),
+            kind: "midea".to_string(),
+            host: String::new(),
+            port: 0,
+            midea_version: "3".to_string(),
+            venstar_unit: "fahrenheit".to_string(),
+            secret_handle: None,
+            poll_interval_secs: totem_adapter_hvac::DEFAULT_POLL_INTERVAL.as_secs(),
+            request_timeout_secs: totem_adapter_hvac::DEFAULT_REQUEST_TIMEOUT.as_secs(),
+            allowed_cidrs: totem_adapter_hvac::DEFAULT_HVAC_CIDRS
+                .iter()
+                .map(|cidr| (*cidr).to_string())
+                .collect(),
+        }
+    }
+}
+
+impl fmt::Debug for HvacController {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HvacController")
+            .field("name", &self.name)
+            .field("owned_prefix", &self.owned_prefix)
+            .field("kind", &self.kind)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("midea_version", &self.midea_version)
+            .field("venstar_unit", &self.venstar_unit)
+            .field(
+                "secret_handle",
+                &self.secret_handle.as_ref().map(|_| REDACTED),
+            )
+            .field("poll_interval_secs", &self.poll_interval_secs)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("allowed_cidrs", &self.allowed_cidrs)
+            .finish()
+    }
+}
+
+/// Local HVAC and thermal-comfort Adapter settings: one Adapter per declared controller.
+///
+/// `thermostat@1` accepts Requests, so this section is refused under
+/// [`SafetyProfile::SideBySideReadonly`].
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct HvacSection {
+    /// Whether the Adapters are started.
+    pub enabled: bool,
+    /// Declared controllers.
+    pub controllers: Vec<HvacController>,
+}
+
+fn validate_nest_section(
+    section: &NestSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    require_flat_secret_handle(Some(&section.secret_handle), "nest.secret_handle")?;
+    if !section.enabled {
+        return Ok(());
+    }
+    require_adapter_name(&section.name, "nest.name", adapter_names)?;
+    require_owned_prefix_outside_reserved(&section.owned_prefix, "nest.owned_prefix")?;
+    require_totem_path(&section.owned_prefix, "nest.owned_prefix")?;
+    require_non_empty(&section.project_id, "nest.project_id")?;
+    if secret_handle_of(Some(&section.secret_handle)).is_none() {
+        return Err(ConfigError::Validation(
+            "nest.secret_handle must be set when the Nest Adapter is enabled".to_string(),
+        ));
+    }
+    require_endpoint_url(&section.api_base_url, "nest.api_base_url")?;
+    require_endpoint_url(&section.pubsub_base_url, "nest.pubsub_base_url")?;
+    if let Some(subscription) = section.pubsub_subscription.as_deref() {
+        require_non_empty(subscription, "nest.pubsub_subscription")?;
+    }
+    for (index, host) in section.egress_hosts.iter().enumerate() {
+        require_non_empty(host, &format!("nest.egress_hosts[{index}]"))?;
+    }
+    if section.poll_interval_secs == 0
+        || section.pubsub_poll_interval_secs == 0
+        || section.request_timeout_secs == 0
+    {
+        return Err(ConfigError::Validation(
+            "nest poll_interval_secs, pubsub_poll_interval_secs and request_timeout_secs must all be greater than zero"
+                .to_string(),
+        ));
+    }
+    if !(1..=totem_adapter_nest::MAX_MESSAGES).contains(&section.max_messages) {
+        return Err(ConfigError::Validation(format!(
+            "nest.max_messages must be in 1..={}",
+            totem_adapter_nest::MAX_MESSAGES
+        )));
+    }
+    Ok(())
+}
+
+fn validate_sonoff_section(
+    section: &SonoffSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    let mut prefixes: HashSet<String> = HashSet::new();
+    for (index, device) in section.devices.iter().enumerate() {
+        let field = format!("sonoff.devices[{index}]");
+        require_flat_secret_handle(
+            device.secret_handle.as_deref(),
+            &format!("{field}.secret_handle"),
+        )?;
+        if !section.enabled {
+            continue;
+        }
+        require_adapter_name(&device.name, &format!("{field}.name"), adapter_names)?;
+        require_owned_prefix_outside_reserved(
+            &device.owned_prefix,
+            &format!("{field}.owned_prefix"),
+        )?;
+        require_totem_path(&device.owned_prefix, &format!("{field}.owned_prefix"))?;
+        if !prefixes.insert(device.owned_prefix.trim().to_string()) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.owned_prefix duplicates another Sonoff device prefix"
+            )));
+        }
+        totem_adapter_sonoff::net_policy::validate_host(device.host.trim()).map_err(|err| {
+            ConfigError::Validation(format!("{field}.host must be a local device host: {err}"))
+        })?;
+        if device.port != 0 {
+            totem_adapter_sonoff::net_policy::validate_port(device.port).map_err(|err| {
+                ConfigError::Validation(format!("{field}.port is not usable: {err}"))
+            })?;
+        }
+        if device.device_id.len() > totem_adapter_sonoff::codec::MAX_TEXT_BYTES
+            || !device
+                .device_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            return Err(ConfigError::Validation(format!(
+                "{field}.device_id must be empty or a short device identifier"
+            )));
+        }
+        if device.sealed && secret_handle_of(device.secret_handle.as_deref()).is_none() {
+            return Err(ConfigError::Validation(format!(
+                "{field}.secret_handle is required for a sealed device"
+            )));
+        }
+        if device.poll_interval_secs == 0 || device.request_timeout_secs == 0 {
+            return Err(ConfigError::Validation(format!(
+                "{field} poll_interval_secs and request_timeout_secs must both be greater than zero"
+            )));
+        }
+        require_strictly_local_cidrs(&format!("{field}.allowed_cidrs"), &device.allowed_cidrs)?;
+    }
+    if section.enabled && section.devices.is_empty() {
+        return Err(ConfigError::Validation(
+            "sonoff.devices must not be empty when the Sonoff Adapter is enabled".to_string(),
+        ));
+    }
+    if section.devices.len() > MAX_DECLARED_DEVICES {
+        return Err(ConfigError::Validation(format!(
+            "sonoff.devices must declare at most {MAX_DECLARED_DEVICES} devices"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_meross_section(
+    section: &MerossSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    let mut prefixes: HashSet<String> = HashSet::new();
+    for (index, device) in section.devices.iter().enumerate() {
+        let field = format!("meross.devices[{index}]");
+        require_flat_secret_handle(
+            device.secret_handle.as_deref(),
+            &format!("{field}.secret_handle"),
+        )?;
+        if !section.enabled {
+            continue;
+        }
+        require_adapter_name(&device.name, &format!("{field}.name"), adapter_names)?;
+        require_owned_prefix_outside_reserved(
+            &device.owned_prefix,
+            &format!("{field}.owned_prefix"),
+        )?;
+        require_totem_path(&device.owned_prefix, &format!("{field}.owned_prefix"))?;
+        if !prefixes.insert(device.owned_prefix.trim().to_string()) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.owned_prefix duplicates another Meross device prefix"
+            )));
+        }
+        totem_adapter_meross::net_policy::validate_host(device.host.trim()).map_err(|err| {
+            ConfigError::Validation(format!("{field}.host must be a local device host: {err}"))
+        })?;
+        if device.port != 0 {
+            totem_adapter_meross::net_policy::validate_port(device.port).map_err(|err| {
+                ConfigError::Validation(format!("{field}.port is not usable: {err}"))
+            })?;
+        }
+        if !matches!(
+            device.family.trim().to_ascii_lowercase().as_str(),
+            "" | "plug" | "outlet" | "bulb" | "garage"
+        ) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.family must be plug, outlet, bulb, garage or empty"
+            )));
+        }
+        if !(1..=totem_adapter_meross::MAX_CHANNEL_INDEX + 1).contains(&device.garage_channels) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.garage_channels must be in 1..={}",
+                totem_adapter_meross::MAX_CHANNEL_INDEX + 1
+            )));
+        }
+        if secret_handle_of(device.secret_handle.as_deref()).is_none() {
+            return Err(ConfigError::Validation(format!(
+                "{field}.secret_handle must be set when the Meross Adapter is enabled"
+            )));
+        }
+        if device.poll_interval_secs == 0
+            || device.request_timeout_secs == 0
+            || device.verification_interval_ms == 0
+            || device.verification_timeout_ms == 0
+        {
+            return Err(ConfigError::Validation(format!(
+                "{field} poll_interval_secs, request_timeout_secs and both verification timeouts must be greater than zero"
+            )));
+        }
+        require_strictly_local_cidrs(&format!("{field}.allowed_cidrs"), &device.allowed_cidrs)?;
+    }
+    if section.enabled && section.devices.is_empty() {
+        return Err(ConfigError::Validation(
+            "meross.devices must not be empty when the Meross Adapter is enabled".to_string(),
+        ));
+    }
+    if section.devices.len() > MAX_DECLARED_DEVICES {
+        return Err(ConfigError::Validation(format!(
+            "meross.devices must declare at most {MAX_DECLARED_DEVICES} devices"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_govee_section(
+    section: &GoveeSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    if !section.enabled {
+        return Ok(());
+    }
+    require_adapter_name(&section.name, "govee.name", adapter_names)?;
+    require_owned_prefix_outside_reserved(&section.owned_prefix, "govee.owned_prefix")?;
+    require_totem_path(&section.owned_prefix, "govee.owned_prefix")?;
+    section
+        .bind_addr
+        .trim()
+        .parse::<SocketAddr>()
+        .map_err(|err| {
+            ConfigError::Validation(format!("govee.bind_addr is not a socket address: {err}"))
+        })?;
+    section
+        .multicast_addr
+        .trim()
+        .parse::<SocketAddr>()
+        .map_err(|err| {
+            ConfigError::Validation(format!(
+                "govee.multicast_addr is not a socket address: {err}"
+            ))
+        })?;
+    if section.command_port == 0 {
+        return Err(ConfigError::Validation(
+            "govee.command_port must be greater than zero".to_string(),
+        ));
+    }
+    if section.max_retries > totem_adapter_govee::MAX_RETRY_LIMIT {
+        return Err(ConfigError::Validation(format!(
+            "govee.max_retries must be at most {}",
+            totem_adapter_govee::MAX_RETRY_LIMIT
+        )));
+    }
+    for (index, target) in section.static_targets.iter().enumerate() {
+        target.trim().parse::<SocketAddr>().map_err(|err| {
+            ConfigError::Validation(format!(
+                "govee.static_targets[{index}] is not a socket address: {err}"
+            ))
+        })?;
+    }
+    if section.discovery_interval_secs == 0
+        || section.poll_interval_secs == 0
+        || section.request_timeout_ms == 0
+    {
+        return Err(ConfigError::Validation(
+            "govee discovery_interval_secs, poll_interval_secs and request_timeout_ms must all be greater than zero"
+                .to_string(),
+        ));
+    }
+    require_strictly_local_cidrs("govee.allowed_cidrs", &section.allowed_cidrs)?;
+    Ok(())
+}
+
+fn validate_bambu_section(
+    section: &BambuSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    let mut prefixes: HashSet<String> = HashSet::new();
+    for (index, printer) in section.printers.iter().enumerate() {
+        let field = format!("bambu.printers[{index}]");
+        require_flat_secret_handle(
+            printer.access_code_handle.as_deref(),
+            &format!("{field}.access_code_handle"),
+        )?;
+        if !section.enabled {
+            continue;
+        }
+        require_adapter_name(&printer.name, &format!("{field}.name"), adapter_names)?;
+        require_owned_prefix_outside_reserved(
+            &printer.owned_prefix,
+            &format!("{field}.owned_prefix"),
+        )?;
+        require_totem_path(&printer.owned_prefix, &format!("{field}.owned_prefix"))?;
+        if !prefixes.insert(printer.owned_prefix.trim().to_string()) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.owned_prefix duplicates another Bambu printer prefix"
+            )));
+        }
+        // The printer crate takes a host-owned transport and does not ship a host validator of
+        // its own; the HVAC policy is the same private-literal-or-name rule every LAN Adapter
+        // here uses.
+        totem_adapter_hvac::net_policy::validate_host(printer.host.trim()).map_err(|err| {
+            ConfigError::Validation(format!("{field}.host must be a local device host: {err}"))
+        })?;
+        if printer.port == 0 {
+            return Err(ConfigError::Validation(format!(
+                "{field}.port must be greater than zero"
+            )));
+        }
+        if !totem_adapter_bambu::is_safe_serial(printer.serial.trim()) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.serial is not a usable printer serial"
+            )));
+        }
+        if secret_handle_of(printer.access_code_handle.as_deref()).is_none() {
+            return Err(ConfigError::Validation(format!(
+                "{field}.access_code_handle must be set when the Bambu Adapter is enabled"
+            )));
+        }
+        if printer.publish_timeout_secs == 0 {
+            return Err(ConfigError::Validation(format!(
+                "{field}.publish_timeout_secs must be greater than zero"
+            )));
+        }
+        require_strictly_local_cidrs(&format!("{field}.allowed_cidrs"), &printer.allowed_cidrs)?;
+    }
+    if section.enabled && section.printers.is_empty() {
+        return Err(ConfigError::Validation(
+            "bambu.printers must not be empty when the Bambu Adapter is enabled".to_string(),
+        ));
+    }
+    if section.printers.len() > MAX_DECLARED_DEVICES {
+        return Err(ConfigError::Validation(format!(
+            "bambu.printers must declare at most {MAX_DECLARED_DEVICES} printers"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_hvac_section(
+    section: &HvacSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    let mut prefixes: HashSet<String> = HashSet::new();
+    for (index, controller) in section.controllers.iter().enumerate() {
+        let field = format!("hvac.controllers[{index}]");
+        require_flat_secret_handle(
+            controller.secret_handle.as_deref(),
+            &format!("{field}.secret_handle"),
+        )?;
+        if !section.enabled {
+            continue;
+        }
+        require_adapter_name(&controller.name, &format!("{field}.name"), adapter_names)?;
+        require_owned_prefix_outside_reserved(
+            &controller.owned_prefix,
+            &format!("{field}.owned_prefix"),
+        )?;
+        require_totem_path(&controller.owned_prefix, &format!("{field}.owned_prefix"))?;
+        if !prefixes.insert(controller.owned_prefix.trim().to_string()) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.owned_prefix duplicates another HVAC controller prefix"
+            )));
+        }
+        let kind = controller.kind.trim().to_ascii_lowercase();
+        if !matches!(kind.as_str(), "midea" | "venstar") {
+            return Err(ConfigError::Validation(format!(
+                "{field}.kind must be midea or venstar"
+            )));
+        }
+        totem_adapter_hvac::net_policy::validate_host(controller.host.trim()).map_err(|err| {
+            ConfigError::Validation(format!("{field}.host must be a local device host: {err}"))
+        })?;
+        if controller.port != 0 {
+            totem_adapter_hvac::net_policy::validate_port(controller.port).map_err(|err| {
+                ConfigError::Validation(format!("{field}.port is not usable: {err}"))
+            })?;
+        }
+        if !matches!(controller.midea_version.trim(), "" | "2" | "3") {
+            return Err(ConfigError::Validation(format!(
+                "{field}.midea_version must be 2 or 3"
+            )));
+        }
+        if !matches!(
+            controller.venstar_unit.trim().to_ascii_lowercase().as_str(),
+            "" | "fahrenheit" | "celsius"
+        ) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.venstar_unit must be fahrenheit or celsius"
+            )));
+        }
+        // A Midea v2 unit encrypts its payload with a per-device token/key pair, so the
+        // Adapter cannot be built without one.
+        if kind == "midea"
+            && controller.midea_version.trim() == "2"
+            && secret_handle_of(controller.secret_handle.as_deref()).is_none()
+        {
+            return Err(ConfigError::Validation(format!(
+                "{field}.secret_handle is required for a Midea v2 controller"
+            )));
+        }
+        if controller.poll_interval_secs == 0 || controller.request_timeout_secs == 0 {
+            return Err(ConfigError::Validation(format!(
+                "{field} poll_interval_secs and request_timeout_secs must both be greater than zero"
+            )));
+        }
+        require_strictly_local_cidrs(&format!("{field}.allowed_cidrs"), &controller.allowed_cidrs)?;
+    }
+    if section.enabled && section.controllers.is_empty() {
+        return Err(ConfigError::Validation(
+            "hvac.controllers must not be empty when the HVAC Adapter is enabled".to_string(),
+        ));
+    }
+    if section.controllers.len() > MAX_DECLARED_DEVICES {
+        return Err(ConfigError::Validation(format!(
+            "hvac.controllers must declare at most {MAX_DECLARED_DEVICES} controllers"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_tuya_section(
     section: &TuyaSection,
     adapter_names: &mut HashSet<String>,
@@ -8545,10 +9488,7 @@ fn validate_irrigation_section(
                 "{field} poll_interval_secs and request_timeout_secs must both be greater than zero"
             )));
         }
-        require_strictly_local_cidrs(
-            &format!("{field}.allowed_cidrs"),
-            &controller.allowed_cidrs,
-        )?;
+        require_strictly_local_cidrs(&format!("{field}.allowed_cidrs"), &controller.allowed_cidrs)?;
     }
     if section.enabled && section.controllers.is_empty() {
         return Err(ConfigError::Validation(
@@ -11191,6 +12131,164 @@ owned_prefix = "/homekit/three"
             assert!(
                 err.to_string().contains("allowed_cidrs"),
                 "[{section}] error must name allowed_cidrs: {err}"
+            );
+        }
+    }
+
+    /// A Vault-enabled base document every Wave 5 section is layered onto.
+    const WAVE_FIVE_BASE: &str = "[daemon]\nbus_id = \"home\"\nsafety_profile = \"standard\"\ndata_dir = \"/var/lib/totem-unit\"\nstate_db = \"/var/lib/totem-unit/state.db\"\n\n[vault]\nenabled = true\npath = \"/var/lib/totem-unit/vault.bin\"\npassphrase = \"${TOTEM_ROOT_TOKEN}\"\n";
+
+    /// One enabled Wave 5 section per case, each declaring its own Vault handle where the
+    /// Adapter has a credential at all.
+    const WAVE_FIVE_SECTIONS: &[(&str, &str)] = &[
+        (
+            "nest",
+            "[nest]\nenabled = true\nname = \"unit-nest\"\nowned_prefix = \"/nest/unit\"\nproject_id = \"unit-project\"\nsecret_handle = \"secret://nest-unit\"\n",
+        ),
+        (
+            "sonoff",
+            "[sonoff]\nenabled = true\n\n[[sonoff.devices]]\nname = \"unit-sonoff\"\nowned_prefix = \"/sonoff/unit\"\nhost = \"192.168.0.95\"\ndevice_id = \"1000abc\"\nsealed = true\nsecret_handle = \"secret://sonoff-unit\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+        ),
+        (
+            "meross",
+            "[meross]\nenabled = true\n\n[[meross.devices]]\nname = \"unit-meross\"\nowned_prefix = \"/meross/unit\"\nhost = \"192.168.0.96\"\ngarage_channels = 1\nsecret_handle = \"secret://meross-unit\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+        ),
+        (
+            "govee",
+            "[govee]\nenabled = true\nname = \"unit-govee\"\nowned_prefix = \"/govee/unit\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+        ),
+        (
+            "bambu",
+            "[bambu]\nenabled = true\n\n[[bambu.printers]]\nname = \"unit-bambu\"\nowned_prefix = \"/bambu/unit\"\nhost = \"192.168.0.97\"\nserial = \"01S00C123456789\"\naccess_code_handle = \"secret://bambu-unit\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+        ),
+        (
+            "hvac",
+            "[hvac]\nenabled = true\n\n[[hvac.controllers]]\nname = \"unit-hvac\"\nowned_prefix = \"/hvac/unit\"\nkind = \"midea\"\nhost = \"192.168.0.98\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+        ),
+    ];
+
+    #[test]
+    fn wave_five_sections_parse_and_validate() {
+        for (section, body) in WAVE_FIVE_SECTIONS {
+            let raw = format!("{WAVE_FIVE_BASE}\n{body}");
+            let config = DaemonConfig::from_toml_str_with_env(&raw, secret_env_lookup)
+                .unwrap_or_else(|err| panic!("[{section}] must validate: {err}"));
+            match *section {
+                "nest" => {
+                    let nest = config.nest.expect("nest section");
+                    assert!(nest.enabled);
+                    assert_eq!(nest.project_id, "unit-project");
+                    // The handle is a name; the redacting Debug never prints a value.
+                    assert!(!format!("{nest:?}").contains("secret://nest-unit"));
+                }
+                "sonoff" => {
+                    let sonoff = config.sonoff.expect("sonoff section");
+                    assert!(sonoff.enabled);
+                    assert_eq!(sonoff.devices.len(), 1);
+                    assert!(sonoff.devices[0].sealed);
+                    assert!(!format!("{sonoff:?}").contains("secret://sonoff-unit"));
+                }
+                "meross" => {
+                    let meross = config.meross.expect("meross section");
+                    assert!(meross.enabled);
+                    assert_eq!(meross.devices.len(), 1);
+                    assert_eq!(meross.devices[0].garage_channels, 1);
+                    assert!(!format!("{meross:?}").contains("secret://meross-unit"));
+                }
+                "govee" => {
+                    let govee = config.govee.expect("govee section");
+                    assert!(govee.enabled);
+                    assert_eq!(govee.command_port, totem_adapter_govee::GOVEE_COMMAND_PORT);
+                }
+                "bambu" => {
+                    let bambu = config.bambu.expect("bambu section");
+                    assert!(bambu.enabled);
+                    assert_eq!(bambu.printers.len(), 1);
+                    assert_eq!(bambu.printers[0].port, 8883);
+                    assert!(!format!("{bambu:?}").contains("secret://bambu-unit"));
+                }
+                "hvac" => {
+                    let hvac = config.hvac.expect("hvac section");
+                    assert!(hvac.enabled);
+                    assert_eq!(hvac.controllers.len(), 1);
+                    assert_eq!(hvac.controllers[0].kind, "midea");
+                }
+                other => panic!("unexpected section {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn wave_five_secret_handles_require_a_vault() {
+        for (section, body) in WAVE_FIVE_SECTIONS
+            .iter()
+            .filter(|(_, body)| body.contains("secret://"))
+        {
+            // The same section without a Vault must fail closed rather than start an Adapter
+            // whose credential can never be resolved.
+            let raw = format!(
+                "[daemon]\nbus_id = \"home\"\ndata_dir = \"/var/lib/totem-unit\"\nstate_db = \"/var/lib/totem-unit/state.db\"\n{body}"
+            );
+            let err = DaemonConfig::from_toml_str_with_env(&raw, secret_env_lookup)
+                .expect_err("a secret handle with no Vault must be refused");
+            assert!(
+                err.to_string().contains("requires [vault]"),
+                "[{section}] must name the Vault requirement: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave_five_sections_are_refused_under_side_by_side_readonly() {
+        for (section, body) in WAVE_FIVE_SECTIONS {
+            let raw = format!("{WAVE_FIVE_BASE}\n{body}").replace(
+                "safety_profile = \"standard\"",
+                "safety_profile = \"side_by_side_readonly\"",
+            );
+            let err = DaemonConfig::from_toml_str_with_env(&raw, secret_env_lookup)
+                .expect_err("a write-capable Adapter must be refused under side_by_side_readonly");
+            let message = err.to_string();
+            assert!(
+                message.contains("side_by_side_readonly"),
+                "[{section}] must name the profile: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave_five_sections_refuse_a_public_egress_cidr() {
+        for (section, body) in WAVE_FIVE_SECTIONS {
+            if !body.contains("allowed_cidrs") {
+                continue;
+            }
+            let raw = format!("{WAVE_FIVE_BASE}\n{body}").replace("192.168.0.0/16", "0.0.0.0/0");
+            let err = DaemonConfig::from_toml_str_with_env(&raw, secret_env_lookup)
+                .expect_err("a public egress CIDR must be refused");
+            assert!(
+                err.to_string().contains("allowed_cidrs"),
+                "[{section}] error must name allowed_cidrs: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave_five_local_sections_refuse_a_non_local_endpoint() {
+        for (section, body) in WAVE_FIVE_SECTIONS {
+            if !body.contains("host = \"192.168.0.") {
+                continue;
+            }
+            let mut raw = format!("{WAVE_FIVE_BASE}\n{body}");
+            for host in ["95", "96", "97", "98"] {
+                raw = raw.replace(
+                    &format!("host = \"192.168.0.{host}\""),
+                    "host = \"203.0.113.10\"",
+                );
+            }
+            let err = DaemonConfig::from_toml_str_with_env(&raw, secret_env_lookup)
+                .expect_err("a non-local endpoint must fail closed");
+            assert!(
+                err.to_string().contains(".host"),
+                "[{section}] error must name the host field: {err}"
             );
         }
     }
