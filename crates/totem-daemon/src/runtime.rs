@@ -247,6 +247,8 @@ pub struct RunningDaemon {
     revocation_stop_tx: watch::Sender<bool>,
     revocation_task: Option<tokio::task::JoinHandle<()>>,
     _hub_lock: std::fs::File,
+    /// Watches activity history, routines and the clock; ends with the hub.
+    _hub_parts_task: AbortOnDrop,
 }
 
 impl RunningDaemon {
@@ -1066,8 +1068,9 @@ const FIRST_ATTEMPT_WAIT: Duration = Duration::from_secs(35);
 impl DaemonRuntime {
     /// Validates `config`, starts the hub's own parts, then every configured integration.
     ///
-    /// Only the hub's own parts (data folder, state store, vault, recorder, routines,
-    /// clock, status publisher and HTTP listener) can make this fail. Integrations are
+    /// Only the hub's own core parts (data folder, state store, vault when enabled, status
+    /// publisher and HTTP listener) can make this fail. Activity history, routines and the
+    /// clock that cannot start are reported on the status board instead. Integrations are
     /// started afterwards, each under its own retry task: one that fails is reported on
     /// `/system/integrations/<id>` and retried, never returned as an error here.
     pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, DaemonError> {
@@ -1208,27 +1211,42 @@ impl DaemonRuntime {
             enabled_adapters.push("vault");
         }
 
+        // Activity history, routines and the clock are the hub's own parts, but none of them
+        // is needed to reach the app: when one cannot start, the hub stays up and says so on
+        // its status board (and the banner) instead of refusing to start.
+        let mut soft_parts: Vec<SoftPart> = Vec::new();
+
         if let Some(recorder) = config.recorder.as_ref().filter(|section| section.enabled) {
-            let handle = start_recorder_adapter(&supervisor, recorder, &config.daemon.data_dir)
-                .map_err(|err| {
-                    hub_failed(
-                        "activity history",
-                        "recorder.db_path",
-                        err,
-                        "check that the history database folder is writable",
-                    )
-                })?;
-            let rec_principal = handle.recorder_principal().clone();
-            // `start_recorder` starts both `/adapters/recorder` and `/adapters/recorder-query`
-            // through the recorder crate rather than the guarded wrapper, so install the
-            // `setup.flow.step@1` Receive Deny on both principals here (S1-21).
-            deny_setup_step_receive(grants.as_ref(), &rec_principal)?;
-            deny_setup_step_receive(grants.as_ref(), handle.query_principal())?;
-            wait_adapter_ready(&supervisor, &rec_principal, handle.wait_ready(), "recorder")
-                .await?;
-            critical_adapters.push(rec_principal);
-            recorder_handle = Some(handle);
-            enabled_adapters.push("recorder");
+            let started = async {
+                let handle = start_recorder_adapter(&supervisor, recorder, &config.daemon.data_dir)?;
+                let rec_principal = handle.recorder_principal().clone();
+                // `start_recorder` starts both `/adapters/recorder` and `/adapters/recorder-query`
+                // through the recorder crate rather than the guarded wrapper, so install the
+                // `setup.flow.step@1` Receive Deny on both principals here (S1-21).
+                deny_setup_step_receive(grants.as_ref(), &rec_principal)?;
+                deny_setup_step_receive(grants.as_ref(), handle.query_principal())?;
+                if let Err(err) =
+                    wait_adapter_ready(&supervisor, &rec_principal, handle.wait_ready(), "recorder")
+                        .await
+                {
+                    supervisor.stop_adapter(&rec_principal);
+                    supervisor.stop_adapter(handle.query_principal());
+                    return Err(err);
+                }
+                Ok::<_, DaemonError>(handle)
+            }
+            .await;
+            match started {
+                Ok(handle) => {
+                    soft_parts.push(SoftPart::running(
+                        "recorder",
+                        vec![handle.recorder_principal().clone(), handle.query_principal().clone()],
+                    ));
+                    recorder_handle = Some(handle);
+                    enabled_adapters.push("recorder");
+                }
+                Err(err) => soft_parts.push(SoftPart::failed("recorder", &err)),
+            }
         }
 
         if let Some(clock) = config.clock.as_ref().filter(|section| section.enabled) {
@@ -1241,24 +1259,41 @@ impl DaemonRuntime {
                     emit_on_start: schedule.emit_on_start,
                 })
                 .collect::<Vec<_>>();
-            let (adapter, driver) = build_clock_adapter(ClockConfig::new(schedules))
-                .map_err(|err| adapter_failed("clock", err))?;
-            let clock_principal = start_guarded_root_adapter(
-                &supervisor,
-                grants.as_ref(),
-                adapter as Arc<dyn Adapter>,
-            )?;
-            wait_adapter_ready(&supervisor, &clock_principal, driver.wait_ready(), "clock").await?;
-            clock_driver = Some(driver);
-            enabled_adapters.push("clock");
+            let started = async {
+                let (adapter, driver) = build_clock_adapter(ClockConfig::new(schedules))
+                    .map_err(|err| adapter_failed("clock", err))?;
+                let clock_principal = start_guarded_root_adapter(
+                    &supervisor,
+                    grants.as_ref(),
+                    adapter as Arc<dyn Adapter>,
+                )?;
+                if let Err(err) =
+                    wait_adapter_ready(&supervisor, &clock_principal, driver.wait_ready(), "clock").await
+                {
+                    supervisor.stop_adapter(&clock_principal);
+                    return Err(err);
+                }
+                Ok::<_, DaemonError>((clock_principal, driver))
+            }
+            .await;
+            match started {
+                Ok((clock_principal, driver)) => {
+                    soft_parts.push(SoftPart::running("clock", vec![clock_principal]));
+                    clock_driver = Some(driver);
+                    enabled_adapters.push("clock");
+                }
+                Err(err) => soft_parts.push(SoftPart::failed("clock", &err)),
+            }
         }
 
         if config.flows.enabled {
-            let flow_principal =
-                start_flow_adapter(&supervisor, grants.as_ref(), &config.flows, &restore_report)
-                    .await?;
-            critical_adapters.push(flow_principal);
-            enabled_adapters.push("flows");
+            match start_flow_adapter(&supervisor, grants.as_ref(), &config.flows, &restore_report).await {
+                Ok(flow_principal) => {
+                    soft_parts.push(SoftPart::running("flows", vec![flow_principal]));
+                    enabled_adapters.push("flows");
+                }
+                Err(err) => soft_parts.push(SoftPart::failed("flows", &err)),
+            }
         }
 
         // Integration status board, published as retained Facts by a hub-owned Adapter.
@@ -1287,7 +1322,17 @@ impl DaemonRuntime {
                 }
                 board.insert(id.to_string(), status);
             }
+            for part in &soft_parts {
+                if let Some(status) = part.startup_status(now) {
+                    board.insert(part.id.to_string(), status);
+                }
+            }
         });
+        let hub_parts_task = AbortOnDrop(tokio::spawn(watch_soft_parts(
+            Arc::clone(&supervisor),
+            board_tx.clone(),
+            soft_parts,
+        )));
         let status_adapter = IntegrationStatusAdapter::new(board_rx.clone())?;
         let mounted_rx = status_adapter.mounted_watcher();
         let status_principal = start_guarded_root_adapter(
@@ -1444,8 +1489,91 @@ impl DaemonRuntime {
             integration_runtime,
             revocation_stop_tx,
             revocation_task: Some(revocation_task),
+            _hub_parts_task: hub_parts_task,
             _hub_lock: hub_lock,
         })
+    }
+}
+
+/// Aborts a background task when dropped, so it never outlives the hub (or a failed start).
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// One of the hub's own parts that may fail without stopping the hub: activity history
+/// (`recorder`), routines (`flows`) and the clock.
+struct SoftPart {
+    id: &'static str,
+    /// Its Adapters, when it started.
+    principals: Vec<PrincipalId>,
+    /// Why it could not start, in plain words.
+    failure: Option<String>,
+}
+
+impl SoftPart {
+    fn running(id: &'static str, principals: Vec<PrincipalId>) -> Self {
+        Self {
+            id,
+            principals,
+            failure: None,
+        }
+    }
+
+    fn failed(id: &'static str, err: &DaemonError) -> Self {
+        let message = crate::integrations::hub_part_problem(id, &err.to_string());
+        tracing::warn!("{}", message);
+        Self {
+            id,
+            principals: Vec::new(),
+            failure: Some(message),
+        }
+    }
+
+    /// Its board entry at startup: only a part that could not start is listed.
+    fn startup_status(&self, now: i64) -> Option<IntegrationStatus> {
+        let message = self.failure.clone()?;
+        let mut status = IntegrationStatus::starting(self.id, now);
+        status.transition(IntegrationState::Failed, Some(message), None, now);
+        Some(status)
+    }
+}
+
+/// Marks a part that started but later stopped as failed on the status board. The hub
+/// keeps running without it; a restart of the hub starts it again.
+async fn watch_soft_parts(
+    supervisor: Arc<Supervisor>,
+    board: watch::Sender<StatusBoard>,
+    mut parts: Vec<SoftPart>,
+) {
+    parts.retain(|part| part.failure.is_none() && !part.principals.is_empty());
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    while !parts.is_empty() {
+        tick.tick().await;
+        parts.retain(|part| {
+            let failure = part.principals.iter().find_map(|principal| match supervisor.status(principal) {
+                Some(AdapterStatus::Failed { message }) => Some(message),
+                Some(AdapterStatus::Stopped) | None => Some("it stopped unexpectedly".to_string()),
+                Some(AdapterStatus::Starting | AdapterStatus::Running) => None,
+            });
+            let Some(raw) = failure else {
+                return true;
+            };
+            let message = crate::integrations::hub_part_problem(part.id, &raw);
+            tracing::warn!("{message}");
+            let now = crate::supervise::now_ms();
+            board.send_modify(|board| {
+                board
+                    .entry(part.id.to_string())
+                    .or_insert_with(|| IntegrationStatus::starting(part.id, now))
+                    .transition(IntegrationState::Failed, Some(message), None, now);
+            });
+            false
+        });
     }
 }
 

@@ -1,9 +1,11 @@
 //! Integration status: the pure half of how the hub keeps device integrations isolated.
 //!
 //! An *integration* is one configured section that talks to devices or services (Philips
-//! Hue, MQTT, a weather feed, ...). The hub's own parts (state store, vault, recorder,
-//! routines, clock, HTTP listener) are not integrations: they abort startup when they fail.
-//! An integration never does. It is marked failed, logged once in plain words and retried
+//! Hue, MQTT, a weather feed, ...). The hub's own core parts (state store, vault, HTTP
+//! listener) are not integrations: they abort startup when they fail. Activity history,
+//! routines and the clock do not: when one fails it is listed on the status board like a
+//! failed integration ([`SOFT_HUB_PARTS`]), and the hub keeps running. An integration
+//! never aborts startup either. It is marked failed, logged once in plain words and retried
 //! with a capped exponential backoff.
 //!
 //! This module holds only data and pure functions so every rule here is unit tested:
@@ -160,7 +162,7 @@ impl Backoff {
 /// Every integration id the hub knows, in startup order.
 ///
 /// The hub's own parts (`state`, `vault`, `recorder`, `clock`, `flows`, `http`) are not
-/// listed: they are never retried and abort startup instead.
+/// listed: they are never retried.
 pub const INTEGRATION_IDS: &[&str] = &[
     "sun",
     "discovery",
@@ -290,8 +292,32 @@ pub fn display_name(id: &str) -> &str {
         "bambu" => "Bambu Lab printers",
         "hvac" => "Heating and cooling",
         "federation" => "Linked hubs",
+        "recorder" => "Activity history",
+        "flows" => "Routines",
+        "clock" => "Clock",
         other => other,
     }
+}
+
+/// The hub's own parts that may fail without stopping the hub, as `(id, what stops
+/// working, the setting to check)`. They are listed on the status board only when they fail.
+pub const SOFT_HUB_PARTS: &[(&str, &str, &str)] = &[
+    ("recorder", "Activity is not being recorded", "[recorder] db_path"),
+    ("flows", "Routines are not running", "the [flows] section"),
+    ("clock", "Timed routines are not running", "the [clock] schedules"),
+];
+
+/// One sentence for a soft hub part that could not start or stopped: what no longer
+/// works, why, and what to check.
+pub fn hub_part_problem(id: &str, raw: &str) -> String {
+    let (effect, setting) = SOFT_HUB_PARTS
+        .iter()
+        .find(|(part, _, _)| *part == id)
+        .map_or(("It stopped working", "totem.toml"), |(_, effect, setting)| (*effect, *setting));
+    format!(
+        "{effect}: {}. Check {setting}, then restart the hub",
+        lowercase_first(&plain_failure(raw))
+    )
 }
 
 /// Turns an internal error chain into one sentence a person can act on.
@@ -515,6 +541,19 @@ mod tests {
             plain_failure("startup failed: cannot read /x/ca.pem (set in [lutron] ca_cert_path): it does not exist"),
             "Cannot read /x/ca.pem (set in [lutron] ca_cert_path): it does not exist"
         );
+    }
+
+    #[test]
+    fn a_soft_hub_part_problem_says_what_stopped_and_what_to_check() {
+        assert_eq!(
+            hub_part_problem("recorder", "adapter 'recorder' failed: I/O: Permission denied (os error 13)"),
+            "Activity is not being recorded: permission denied while opening a file or device. Check [recorder] db_path, then restart the hub"
+        );
+        assert!(hub_part_problem("flows", "x").starts_with("Routines are not running: "));
+        for (id, _, _) in SOFT_HUB_PARTS {
+            assert!(!INTEGRATION_IDS.contains(id), "{id} is a hub part, not an integration");
+            assert_ne!(display_name(id), *id);
+        }
     }
 
     #[test]

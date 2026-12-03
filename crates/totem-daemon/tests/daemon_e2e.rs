@@ -2431,6 +2431,62 @@ async fn failing_integration_is_isolated_and_published_as_retained_status() {
     daemon.shutdown().await.expect("clean shutdown");
 }
 
+#[tokio::test]
+async fn a_recorder_that_cannot_open_its_database_leaves_the_hub_up_and_says_so() {
+    let dir = TempDir::new();
+    // A plain file where the history database's folder should be: the recorder cannot start.
+    std::fs::write(dir.path().join("not-a-folder"), b"x").expect("write blocker file");
+    let raw = config_toml(dir.path()).replace(
+        &format!("db_path = \"{}/recorder.db\"", dir.path().display()),
+        &format!("db_path = \"{}/not-a-folder/recorder.db\"", dir.path().display()),
+    );
+    let config =
+        DaemonConfig::from_toml_str_with_env(&raw, fixture_env).expect("configuration is valid");
+    let daemon = DaemonRuntime::start(config)
+        .await
+        .expect("the hub starts even though activity history cannot");
+
+    let client = reqwest::Client::new();
+    wait_for_health(&client, daemon.http_addr()).await;
+    assert!(daemon.failed_critical_adapters().is_empty());
+    assert!(daemon.recorder_handle().is_none());
+    assert!(daemon.enabled_adapters().contains(&"flows"));
+    assert!(daemon.enabled_adapters().contains(&"clock"));
+
+    let recorder = daemon
+        .integrations()
+        .get("recorder")
+        .cloned()
+        .expect("the failed part is on the status board");
+    assert_eq!(recorder.name, "Activity history");
+    assert_eq!(recorder.state, IntegrationState::Failed);
+    let message = recorder.message.clone().unwrap_or_default();
+    assert!(message.starts_with("Activity is not being recorded: "), "{message}");
+    assert!(message.ends_with("Check [recorder] db_path, then restart the hub"), "{message}");
+    assert!(recorder.problem_line(recorder.since_ms).is_some());
+    // Healthy hub parts are not listed as integrations.
+    assert!(!daemon.integrations().contains_key("flows"));
+    assert!(!daemon.integrations().contains_key("clock"));
+
+    let statuses = daemon.bus().subscribe(Route::observer(
+        PrincipalId::root(),
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::ExactPath(path("/system/integrations/recorder")),
+            SchemaPattern::Exact(schema("integration.status@1")),
+        )
+        .with_retained(true),
+        DeliveryClass::Latest { capacity: 8 },
+    ));
+    let event = recv_event(&statuses, Duration::from_secs(10))
+        .await
+        .expect("the status Fact is published");
+    assert_eq!(event.payload["state"], "failed");
+    assert_eq!(event.payload["name"], "Activity history");
+
+    daemon.shutdown().await.expect("clean shutdown");
+}
+
 // ---------------------------------------------------------------------------
 // Scenario 10: the newer built-in Adapter sections boot together and restart
 // ---------------------------------------------------------------------------
