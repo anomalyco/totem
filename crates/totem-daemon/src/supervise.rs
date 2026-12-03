@@ -1,0 +1,401 @@
+//! Keeps device integrations isolated from the hub and from each other.
+//!
+//! Each configured integration gets its own task that starts it, watches the Adapters it
+//! started, and on failure stops them, publishes a plain-words status and tries again after
+//! a [`Backoff`] delay. Nothing an integration does can abort the hub.
+//!
+//! Status lives on a [`watch`] board (`id -> IntegrationStatus`). The
+//! [`IntegrationStatusAdapter`] republishes every change as a retained
+//! `integration.status@1` Fact at `/system/integrations/<id>`, through the same public
+//! Adapter API every other Adapter uses.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tokio::sync::watch;
+use totem_core::{
+    Adapter, AdapterContext, AdapterManifest, AdapterStatus, BusAction, CoreError, EgressRule,
+    Event, Grant, GrantEffect, GrantTarget, Origin, Path as TotemPath, PathGlob, PrincipalId,
+    PrincipalKind, SandboxCapability, Schema, SchemaName, SchemaPattern, SubscriberClass,
+    Supervisor, ThingId,
+};
+
+use crate::integrations::{
+    display_name, human_duration, plain_failure, Backoff, IntegrationState, IntegrationStatus,
+    BACKOFF_RESET_AFTER, INTEGRATION_STATUS_PREFIX, INTEGRATION_STATUS_SCHEMA,
+};
+
+/// Live status of every configured integration, keyed by id.
+pub type StatusBoard = BTreeMap<String, IntegrationStatus>;
+
+/// Outcome of one start attempt: the principals it managed to start, and whether it worked.
+pub struct StartAttempt {
+    /// Every Adapter principal the attempt started, even when it failed half way.
+    pub principals: Vec<PrincipalId>,
+    /// `Err` carries the raw error text; it is rephrased before anyone sees it.
+    pub result: Result<(), String>,
+}
+
+/// Boxed future returned by a [`StartFn`].
+pub type StartFuture = Pin<Box<dyn Future<Output = StartAttempt> + Send>>;
+
+/// Starts one integration by id.
+pub type StartFn = Arc<dyn Fn(&'static str) -> StartFuture + Send + Sync>;
+
+/// How often a running integration's Adapters are checked.
+const WATCH_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Upper bound for one start attempt, so a hung handshake becomes a retry.
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Current Unix time in milliseconds.
+pub fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn update_board(
+    board: &watch::Sender<StatusBoard>,
+    id: &str,
+    state: IntegrationState,
+    message: Option<String>,
+    retry_at_ms: Option<i64>,
+) {
+    let now = now_ms();
+    board.send_modify(|statuses| {
+        statuses
+            .entry(id.to_string())
+            .or_insert_with(|| IntegrationStatus::starting(id, now))
+            .transition(state, message, retry_at_ms, now);
+    });
+}
+
+/// Returns the first dead Adapter's failure text, if any principal stopped running.
+fn first_failure(supervisor: &Supervisor, principals: &[PrincipalId]) -> Option<String> {
+    principals
+        .iter()
+        .find_map(|principal| match supervisor.status(principal) {
+            Some(AdapterStatus::Failed { message }) => Some(message),
+            Some(AdapterStatus::Stopped) | None => Some("stopped unexpectedly".to_string()),
+            Some(AdapterStatus::Starting | AdapterStatus::Running) => None,
+        })
+}
+
+fn stop_all(supervisor: &Supervisor, principals: &[PrincipalId]) {
+    for principal in principals {
+        supervisor.stop_adapter(principal);
+    }
+}
+
+/// Runs one integration until `shutdown` fires, restarting it with backoff on failure.
+pub async fn supervise_integration(
+    id: &'static str,
+    start: StartFn,
+    supervisor: Arc<Supervisor>,
+    board: watch::Sender<StatusBoard>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let name = display_name(id);
+    let mut backoff = Backoff::default();
+    let mut last_logged: Option<String> = None;
+
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+
+        let attempt = tokio::select! {
+            attempt = tokio::time::timeout(ATTEMPT_TIMEOUT, start(id)) => match attempt {
+                Ok(attempt) => attempt,
+                Err(_) => StartAttempt {
+                    principals: Vec::new(),
+                    result: Err("did not become ready in time".to_string()),
+                },
+            },
+            _ = shutdown.changed() => break,
+        };
+
+        let raw_failure = match attempt.result {
+            Ok(()) => {
+                update_board(&board, id, IntegrationState::Running, None, None);
+                if last_logged.take().is_some() {
+                    tracing::info!("{name} is working again");
+                }
+                let started = tokio::time::Instant::now();
+                let mut tick = tokio::time::interval(WATCH_INTERVAL);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let failure = loop {
+                    tokio::select! {
+                        _ = tick.tick() => {
+                            if let Some(message) = first_failure(&supervisor, &attempt.principals) {
+                                break Some(message);
+                            }
+                        }
+                        _ = shutdown.changed() => break None,
+                    }
+                };
+                let Some(failure) = failure else {
+                    break;
+                };
+                if started.elapsed() >= BACKOFF_RESET_AFTER {
+                    backoff.reset();
+                }
+                failure
+            }
+            Err(message) => message,
+        };
+        stop_all(&supervisor, &attempt.principals);
+
+        let message = plain_failure(&raw_failure);
+        let delay = backoff.next_delay();
+        let retry_at = now_ms().saturating_add(i64::try_from(delay.as_millis()).unwrap_or(0));
+        update_board(
+            &board,
+            id,
+            IntegrationState::Retrying,
+            Some(message.clone()),
+            Some(retry_at),
+        );
+        if last_logged.as_deref() == Some(message.as_str()) {
+            tracing::debug!(integration = id, error = %raw_failure, "integration retry failed");
+        } else {
+            tracing::warn!(
+                "{name} stopped working: {message}. Trying again in {}, then less often until it recovers",
+                human_duration(delay)
+            );
+            tracing::debug!(integration = id, error = %raw_failure, "integration failure detail");
+            last_logged = Some(message);
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = shutdown.changed() => break,
+        }
+    }
+
+    update_board(&board, id, IntegrationState::Stopped, None, None);
+}
+
+/// Publishes the status board as retained `integration.status@1` Facts.
+pub struct IntegrationStatusAdapter {
+    manifest: AdapterManifest,
+    board: watch::Receiver<StatusBoard>,
+}
+
+impl IntegrationStatusAdapter {
+    /// Principal the status publisher runs as.
+    pub const PRINCIPAL: &'static str = "/adapters/integrations";
+
+    /// Builds the publisher over `board`.
+    pub fn new(board: watch::Receiver<StatusBoard>) -> Result<Self, CoreError> {
+        let principal = PrincipalId::new(Self::PRINCIPAL)?;
+        let owned_prefix = TotemPath::new(INTEGRATION_STATUS_PREFIX)?;
+        let schema = status_schema_name()?;
+        let bus_path = TotemPath::new("/system/bus")?;
+        let glob = PathGlob::new(format!("{INTEGRATION_STATUS_PREFIX}/**"))?;
+        let manifest = AdapterManifest {
+            name: "totem-integration-status".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            principal: principal.clone(),
+            principal_kind: PrincipalKind::Adapter,
+            subscriber_class: SubscriberClass::Standard,
+            owned_prefix,
+            is_policy_adapter: false,
+            schemas_emitted: vec![schema.clone()],
+            schemas_accepted: Vec::new(),
+            bus_grants: vec![
+                Grant::new(
+                    principal.clone(),
+                    BusAction::RegisterSchema,
+                    GrantTarget::ExactPath(bus_path),
+                    SchemaPattern::Exact(schema.clone()),
+                    GrantEffect::Allow,
+                    PrincipalId::root(),
+                ),
+                Grant::new(
+                    principal,
+                    BusAction::Emit,
+                    GrantTarget::PathGlob(glob),
+                    SchemaPattern::Exact(schema),
+                    GrantEffect::Allow,
+                    PrincipalId::root(),
+                ),
+            ],
+            sandbox: vec![SandboxCapability::Egress(EgressRule::None)],
+        };
+        Ok(Self { manifest, board })
+    }
+}
+
+fn status_schema_name() -> Result<SchemaName, CoreError> {
+    SchemaName::parse(INTEGRATION_STATUS_SCHEMA)
+}
+
+fn status_schema() -> Result<Schema, CoreError> {
+    let json_schema = serde_json::json!({
+        "type": "object",
+        "required": ["id", "name", "state", "since_ms"],
+        "properties": {
+            "id": {"type": "string"},
+            "name": {"type": "string"},
+            "state": {"enum": ["starting", "running", "failed", "retrying", "stopped"]},
+            "message": {"type": "string"},
+            "since_ms": {"type": "integer"},
+            "retry_at_ms": {"type": "integer"}
+        }
+    });
+    Ok(Schema::new(status_schema_name()?, json_schema)
+        .with_retained(true)
+        .with_description("Whether one configured integration is working, and why not."))
+}
+
+fn mount_status_thing(ctx: &AdapterContext, path: &TotemPath) -> Result<ThingId, CoreError> {
+    match ctx.register_thing(path.clone(), vec![status_schema_name()?], Vec::new()) {
+        Ok(id) => Ok(id),
+        Err(CoreError::PathAlreadyMounted(_)) => {
+            let token = ctx.mint_stream_token(
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Any,
+                30,
+            )?;
+            let session = ctx.open_session(&token)?;
+            session
+                .resolve_path(path)
+                .ok_or_else(|| CoreError::PathNotFound(path.to_string()))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[async_trait]
+impl Adapter for IntegrationStatusAdapter {
+    fn manifest(&self) -> &AdapterManifest {
+        &self.manifest
+    }
+
+    async fn run(
+        &self,
+        ctx: AdapterContext,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Result<(), CoreError> {
+        ctx.register_schema(status_schema()?)?;
+        let schema = status_schema_name()?;
+        let mut board = self.board.clone();
+        let mut things: BTreeMap<String, (ThingId, TotemPath)> = BTreeMap::new();
+        let mut published: BTreeMap<String, IntegrationStatus> = BTreeMap::new();
+
+        loop {
+            let snapshot = board.borrow_and_update().clone();
+            for (id, status) in snapshot {
+                if published.get(&id) == Some(&status) {
+                    continue;
+                }
+                let (thing_id, path) = match things.get(&id) {
+                    Some(entry) => entry.clone(),
+                    None => {
+                        let path = TotemPath::new(format!("{INTEGRATION_STATUS_PREFIX}/{id}"))?;
+                        let thing_id = mount_status_thing(&ctx, &path)?;
+                        things.insert(id.clone(), (thing_id, path.clone()));
+                        (thing_id, path)
+                    }
+                };
+                let payload = serde_json::to_value(&status)
+                    .map_err(|err| CoreError::Adapter(err.to_string()))?;
+                ctx.emit(Event::fact(
+                    thing_id,
+                    path,
+                    schema.clone(),
+                    payload,
+                    ctx.principal().clone(),
+                    Origin::Adapter,
+                ))?;
+                published.insert(id, status);
+            }
+
+            tokio::select! {
+                changed = board.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                }
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use totem_core::EventBus;
+
+    fn failing_start(attempts: Arc<AtomicUsize>) -> StartFn {
+        Arc::new(move |_id| {
+            let attempts = Arc::clone(&attempts);
+            Box::pin(async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                StartAttempt {
+                    principals: Vec::new(),
+                    result: Err("adapter 'hue' failed: I/O: Connection refused".to_string()),
+                }
+            })
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_integration_is_retried_with_backoff_and_never_escapes() {
+        let bus = EventBus::new("test");
+        let supervisor = Supervisor::new(bus);
+        let (board_tx, mut board_rx) = watch::channel(StatusBoard::new());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let attempts = Arc::new(AtomicUsize::new(0));
+
+        let task = tokio::spawn(supervise_integration(
+            "hue",
+            failing_start(Arc::clone(&attempts)),
+            Arc::clone(&supervisor),
+            board_tx,
+            stop_rx,
+        ));
+
+        let status = board_rx
+            .wait_for(|board| {
+                board
+                    .get("hue")
+                    .is_some_and(|s| s.state == IntegrationState::Retrying)
+            })
+            .await
+            .expect("board stays open")
+            .get("hue")
+            .cloned()
+            .expect("hue is on the board");
+        assert_eq!(status.name, "Philips Hue");
+        assert_eq!(
+            status.message.as_deref(),
+            Some("Could not connect: nothing is answering at that address")
+        );
+        let retry_in = status.retry_at_ms.expect("retry time") - status.since_ms;
+        assert!((4_900..=5_100).contains(&retry_in), "first retry after 5s, got {retry_in}ms");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        // Paused time auto-advances through the 5s and 10s waits.
+        tokio::time::sleep(Duration::from_secs(16)).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        stop_tx.send(true).expect("task listens");
+        task.await.expect("supervision task ends cleanly");
+        assert_eq!(
+            board_rx.borrow().get("hue").map(|s| s.state),
+            Some(IntegrationState::Stopped)
+        );
+    }
+}

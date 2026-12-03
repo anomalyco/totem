@@ -1,0 +1,132 @@
+//! Apple Home pairing code: generated when the configuration does not set one.
+//!
+//! The HomeKit pairing store keeps the bridge identity and its setup code together
+//! (mode `0600`). When `[homekit] setup_code` is empty, the hub generates a strong random
+//! code the first time the store is created and reuses it forever after, so the code
+//! printed by `totemd homekit` is always the one Apple Home must be given.
+
+use std::path::Path;
+
+use totem_adapter_homekit::setup_uri::{
+    format_setup_code, validate_setup_code_strength, SetupPayload,
+};
+use totem_adapter_homekit::{FilePairingStore, PairingStore};
+
+/// Setup ID the bridge advertises (see `HomeKitBridgeConfig::default`).
+pub const BRIDGE_SETUP_ID: &str = "TOTM";
+
+/// Largest eight-digit setup code.
+const SETUP_CODE_SPAN: u32 = 100_000_000;
+
+/// Codes Apple Home or the hub's configuration check refuses.
+const REFUSED_CODES: &[u32] = &[12_345_678, 87_654_321, 11_122_333, 3_145_154];
+
+/// Generates a random `XXX-XX-XXX` code that every validator accepts.
+pub fn generate_setup_code() -> Result<String, String> {
+    for _ in 0..64 {
+        let mut bytes = [0u8; 4];
+        getrandom::fill(&mut bytes)
+            .map_err(|err| format!("the system random number generator failed: {err}"))?;
+        // Rejection sampling keeps the distribution uniform over 0..10^8.
+        let raw = u32::from_le_bytes(bytes);
+        let limit = u32::MAX - (u32::MAX % SETUP_CODE_SPAN);
+        if raw >= limit {
+            continue;
+        }
+        let code = raw % SETUP_CODE_SPAN;
+        if REFUSED_CODES.contains(&code) || validate_setup_code_strength(code).is_err() {
+            continue;
+        }
+        return format_setup_code(code).map_err(|err| err.to_string());
+    }
+    Err("could not generate an Apple Home pairing code".to_string())
+}
+
+/// What a person needs to add the hub to Apple Home.
+pub struct PairingDetails {
+    /// `XXX-XX-XXX` code to type into Apple Home.
+    pub setup_code: String,
+    /// The bridge's HomeKit device id (`XX:XX:XX:XX:XX:XX`).
+    pub device_id: String,
+    /// Whether at least one Apple Home already paired with the hub.
+    pub paired: bool,
+    /// Scannable QR code drawn with text characters, when it could be rendered.
+    pub qr: Option<String>,
+    /// `X-HM://` setup link the QR code encodes.
+    pub setup_uri: Option<String>,
+}
+
+/// Opens (or creates) the pairing store at `path` and returns its pairing details.
+///
+/// `configured_code` is used only when the store does not exist yet; an empty one is
+/// replaced with a freshly generated code.
+pub fn load_pairing_details(path: &Path, configured_code: &str) -> Result<PairingDetails, String> {
+    let code = if configured_code.trim().is_empty() {
+        generate_setup_code()?
+    } else {
+        configured_code.trim().to_string()
+    };
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        crate::access::create_private_dir(parent)?;
+    }
+    let store = FilePairingStore::load_or_create(path, None, code).map_err(|err| {
+        format!(
+            "could not open the Apple Home pairing file {}: {err}",
+            path.display()
+        )
+    })?;
+    let setup_code = store.setup_code();
+    let device_id = store.bridge_identity().pairing_id;
+    let paired = store.is_paired();
+    let payload = totem_adapter_homekit::setup_uri::parse_setup_code(&setup_code)
+        .ok()
+        .and_then(|numeric| SetupPayload::bridge(numeric, BRIDGE_SETUP_ID).ok());
+    let qr = payload
+        .as_ref()
+        .and_then(|payload| payload.render_ascii_qr().ok());
+    let setup_uri = payload.and_then(|payload| payload.encode_uri().ok());
+    Ok(PairingDetails {
+        setup_code,
+        device_id,
+        paired,
+        qr,
+        setup_uri,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_codes_are_well_formed_and_not_trivial() {
+        for _ in 0..200 {
+            let code = generate_setup_code().expect("code");
+            assert_eq!(code.len(), 10);
+            assert_eq!(&code[3..4], "-");
+            assert_eq!(&code[6..7], "-");
+            let digits: String = code.chars().filter(char::is_ascii_digit).collect();
+            assert_eq!(digits.len(), 8);
+            let numeric: u32 = digits.parse().expect("digits");
+            assert!(validate_setup_code_strength(numeric).is_ok());
+            assert!(!REFUSED_CODES.contains(&numeric));
+        }
+    }
+
+    #[test]
+    fn pairing_details_are_created_once_and_reused() {
+        let dir = std::env::temp_dir().join(format!("totem-hk-{}", uuid::Uuid::now_v7()));
+        let path = dir.join("homekit-pairings.json");
+        let first = load_pairing_details(&path, "").expect("created");
+        let second = load_pairing_details(&path, "").expect("reused");
+        assert_eq!(first.setup_code, second.setup_code);
+        assert_eq!(first.device_id, second.device_id);
+        assert!(!first.paired);
+        assert!(first.qr.is_some());
+        assert!(first
+            .setup_uri
+            .as_deref()
+            .is_some_and(|uri| uri.starts_with("X-HM://") && uri.ends_with(BRIDGE_SETUP_ID)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

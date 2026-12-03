@@ -9,8 +9,11 @@
 //!   `federation.edge.bearer_token`, `homekit.setup_code`,
 //!   `homekit_controller.setup_code`, `esphome.encryption_key` and
 //!   `backup.passphrase` — must be an `${ENV_VAR}` placeholder expanded from the
-//!   process environment. A literal value, or a `secret://` handle, is rejected
-//!   before deserialization. `presence.webhook_secrets.*` and
+//!   process environment. The fields in [`VAULT_HANDLE_SECRET_FIELDS`] may instead
+//!   hold a `secret://` vault handle, which the hub resolves when it starts that
+//!   integration. A literal value is rejected before deserialization.
+//! - `${ENV_VAR}` placeholders inside a table whose `enabled = false` are left
+//!   alone, so a turned-off section never requires its variables to be set. `presence.webhook_secrets.*` and
 //!   `camera.cameras[].password` are tables/arrays, so they are checked by
 //!   dedicated passes with the same rule.
 //! - The dedicated handle fields `aladdin.secret_handle`,
@@ -80,7 +83,48 @@ const SECRET_FIELDS: &[&[&str]] = &[
     &["backup", "passphrase"],
 ];
 
+/// Secret fields that also accept a `secret://` vault handle instead of `${ENV_VAR}`.
+///
+/// `secret://<name>` is looked up in the integration's own vault scope (where guided
+/// setup seals it); `secret://adapters/<adapter>/<name>` names the scope explicitly.
+const VAULT_HANDLE_SECRET_FIELDS: &[&[&str]] = &[
+    &["ha_bridge", "token"],
+    &["hue", "application_key"],
+    &["mqtt", "password"],
+    &["zigbee", "password"],
+    &["homekit", "setup_code"],
+    &["homekit_controller", "setup_code"],
+    &["esphome", "encryption_key"],
+];
+
 const REDACTED: &str = "[REDACTED]";
+
+/// Returns `true` for a well-formed `secret://` vault handle.
+pub fn is_vault_handle(value: &str) -> bool {
+    let Some(rest) = value.trim().strip_prefix(SECRET_REFERENCE_PREFIX) else {
+        return false;
+    };
+    if rest.is_empty() || rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    match rest.strip_prefix("adapters/") {
+        Some(after) => after
+            .split_once('/')
+            .is_some_and(|(adapter, name)| !adapter.is_empty() && !name.is_empty() && !name.contains('/')),
+        None => !rest.contains('/'),
+    }
+}
+
+/// How the hub writes its log lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LogFormat {
+    /// `HH:MM:SS LEVEL message`, for people and the system journal.
+    #[default]
+    Human,
+    /// One JSON object per line, for log collectors.
+    Json,
+}
 
 /// House-safety profile that governs how much the daemon may write.
 ///
@@ -177,9 +221,18 @@ pub enum ConfigError {
     /// A required environment variable is unset or empty and has no default.
     #[error("required environment variable '{0}' is not set")]
     MissingEnvVar(String),
+    /// A field refers to an environment variable that is not set.
+    #[error("{} uses ${{{var}}}, but that environment variable is not set", field_label(field))]
+    MissingEnvVarInField {
+        /// Dotted path of the field, e.g. `hue.application_key`.
+        field: String,
+        /// The unset variable.
+        var: String,
+    },
     /// A secret-bearing field contained a literal value or unresolved reference.
     #[error(
-        "plaintext or unresolved secret in configuration field '{field}': use an ${{ENV_VAR}} placeholder"
+        "{} holds a secret written directly in the file; use an ${{ENV_VAR}} placeholder or a secret:// vault handle instead",
+        field_label(field)
     )]
     PlaintextSecretInConfig {
         /// Dotted path of the offending field (e.g. `daemon.root_token`).
@@ -290,6 +343,14 @@ fn is_strict_env_placeholder(value: &str) -> bool {
         .is_some_and(|name| !name.contains(ENV_DEFAULT_SEPARATOR) && is_valid_env_name(name))
 }
 
+/// Renders `hue.application_key` as `[hue] application_key`.
+pub fn field_label(dotted: &str) -> String {
+    match dotted.split_once('.') {
+        Some((section, field)) => format!("[{section}] {field}"),
+        None => format!("[{dotted}]"),
+    }
+}
+
 fn lookup_path<'a>(root: &'a toml::Value, path: &[&str]) -> Option<&'a toml::Value> {
     let mut current = root;
     for key in path {
@@ -314,7 +375,8 @@ fn reject_plaintext_secrets(root: &toml::Value) -> Result<(), ConfigError> {
         if trimmed.is_empty() {
             continue;
         }
-        if !is_strict_env_placeholder(trimmed) {
+        let vault_handle_ok = VAULT_HANDLE_SECRET_FIELDS.contains(path) && is_vault_handle(trimmed);
+        if !is_strict_env_placeholder(trimmed) && !vault_handle_ok {
             return Err(ConfigError::PlaintextSecretInConfig {
                 field: path.join("."),
             });
@@ -442,23 +504,64 @@ fn reject_plaintext_presence_webhook_secrets(root: &toml::Value) -> Result<(), C
     Ok(())
 }
 
+/// Returns `true` for a table that explicitly says `enabled = false`.
+fn is_disabled_table(table: &toml::map::Map<String, toml::Value>) -> bool {
+    matches!(table.get("enabled"), Some(toml::Value::Boolean(false)))
+}
+
 fn expand_value<F>(value: &mut toml::Value, lookup: &F) -> Result<(), ConfigError>
+where
+    F: Fn(&str) -> Option<String> + ?Sized,
+{
+    expand_value_at(value, lookup, &mut Vec::new())
+}
+
+fn expand_value_at<F>(
+    value: &mut toml::Value,
+    lookup: &F,
+    path: &mut Vec<String>,
+) -> Result<(), ConfigError>
 where
     F: Fn(&str) -> Option<String> + ?Sized,
 {
     match value {
         toml::Value::String(text) => {
-            let expanded = expand_inner(text, lookup)?;
+            let expanded = expand_inner(text, lookup).map_err(|err| match err {
+                ConfigError::MissingEnvVar(var) if !path.is_empty() => {
+                    ConfigError::MissingEnvVarInField {
+                        field: path.join("."),
+                        var,
+                    }
+                }
+                other => other,
+            })?;
             *text = expanded;
         }
         toml::Value::Array(items) => {
-            for item in items.iter_mut() {
-                expand_value(item, lookup)?;
+            for (index, item) in items.iter_mut().enumerate() {
+                let label = match path.pop() {
+                    Some(last) => format!("{last}[{index}]"),
+                    None => format!("[{index}]"),
+                };
+                path.push(label);
+                let result = expand_value_at(item, lookup, path);
+                if let Some(label) = path.pop() {
+                    let base = label.split('[').next().unwrap_or_default().to_string();
+                    path.push(base);
+                }
+                result?;
             }
         }
         toml::Value::Table(table) => {
-            for (_, item) in table.iter_mut() {
-                expand_value(item, lookup)?;
+            // A turned-off section never needs its environment variables.
+            if is_disabled_table(table) {
+                return Ok(());
+            }
+            for (key, item) in table.iter_mut() {
+                path.push(key.clone());
+                let result = expand_value_at(item, lookup, path);
+                path.pop();
+                result?;
             }
         }
         toml::Value::Integer(_)
@@ -665,51 +768,39 @@ impl DaemonConfig {
 
     /// Returns a commented starter document for `data_dir`.
     ///
-    /// The template references `${TOTEM_ROOT_TOKEN}` and
-    /// `${TOTEM_VAULT_PASSPHRASE}` so no secret is ever written to disk.
+    /// The document needs no environment variables: the hub keeps its access token in
+    /// `<data_dir>/access-token` and seals the vault with `<data_dir>/vault.key`, creating
+    /// both on first start. `totemd init` writes it, and plain `totemd` writes it when no
+    /// configuration exists yet.
     pub fn default_template(data_dir: &str) -> String {
         let data_dir = toml_basic_escape(data_dir);
         format!(
-            r#"# Totem daemon configuration.
+            r#"# Totem hub configuration.
 #
-# Secrets are NEVER written here. Set them in the service environment:
-#   TOTEM_ROOT_TOKEN          root bearer token for the local API
-#   TOTEM_VAULT_PASSPHRASE    passphrase that seals the Vault at rest
-#
-# Token/key fields (daemon.root_token, vault.passphrase, ha_bridge.token, ...)
-# require an ${{ENV_VAR}} placeholder; a literal is rejected at startup.
-# Vault handle fields (aladdin.secret_handle, notify.channels[].secret_handle,
-# notify.channels[].user_secret_handle) require a secret:// reference instead.
+# The hub keeps its access token in {data_dir}/access-token and
+# seals saved passwords with a key in {data_dir}/vault.key, so no
+# environment variables are needed. After editing, run `totemd check`.
+# Run `totemd token` for a one-click sign-in link.
 
 [daemon]
+# Name of this hub.
 bus_id = "home"
+# Where the app and web page connect. To allow other devices on your network,
+# use "0.0.0.0:{DEFAULT_BIND_PORT}".
 bind_addr = "127.0.0.1:{DEFAULT_BIND_PORT}"
 data_dir = "{data_dir}"
 state_db = "{data_dir}/state.db"
-root_token = "${{TOTEM_ROOT_TOKEN}}"
 log_level = "info"
-# House-safety profile.
-#   "standard"              Totem owns the Paths it mounts and may write to them.
-#   "side_by_side_readonly" Mirror an existing controller with zero writes to
-#                           the house. Only passive sections may be enabled:
-#                           vault, recorder, clock, sun, weather, discovery,
-#                           setup, presence, energy, notify, diagnostics,
-#                           calendar, plus ha_bridge with read_only = true.
-#                           Enabling a write Adapter (flows, hue, lutron,
-#                           insteon, homekit, homekit_controller, mqtt, esphome,
-#                           zwave, matter, aladdin, federation.hub,
-#                           federation.edge, config, backup, helpers, shelly,
-#                           media, camera, voice, zigbee, sonos, tplink, wled,
-#                           lifx, appletv, cast, tv) fails validation. The
-#                           read-only unifi and ble sections stay allowed.
-safety_profile = "standard"
+# "human" or "json".
+log_format = "human"
 
 [vault]
+# Saved passwords and sign-ins for your devices, encrypted on disk.
 enabled = true
 path = "{data_dir}/vault.bin"
-passphrase = "${{TOTEM_VAULT_PASSPHRASE}}"
 
 [recorder]
+# Activity history.
 enabled = true
 db_path = "{data_dir}/recorder.db"
 max_age_days = 30
@@ -724,38 +815,26 @@ name = "minute"
 interval_ms = 60000
 emit_on_start = false
 
-[sun]
-enabled = false
-latitude = 0.0
-longitude = 0.0
-clock_glob = "/adapters/clock/**"
-emit_on_start = false
-
 [flows]
+# Routines and scenes.
 enabled = true
 max_concurrent_requests = 64
 definitions = []
 
 [discovery]
+# Finds supported devices on your network so you can add them.
 enabled = true
 mdns = true
 ssdp = false
 max_active_candidates = 32
 
-[setup]
-# Guided multi-step onboarding: surfaces the unverified discovery candidates the
-# discovery Adapter found and walks an operator through the steps that configure
-# one of them, sealing the credentials those steps collect into the Vault. It
-# never invents Grants or Things, so a candidate only goes live through an
-# explicit operator action elsewhere. Disabled here so freshly generated
-# configuration is opt-in; enable it explicitly for first-run onboarding.
-# allowed_cidrs lists the strictly local targets the onboarding pairing/bridge
-# steps may contact - it is not a client access ACL.
-enabled = false
-owned_prefix = "/adapters/setup"
-allowed_cidrs = ["127.0.0.1/32", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
-max_active_flows = 32
-max_discovered_candidates = 128
+# Add the hub to Apple Home: uncomment, restart, then run `totemd homekit` for
+# the pairing code. Leave setup_code out and the hub picks one for you.
+# [homekit]
+# enabled = true
+# bind_addr = "0.0.0.0:{DEFAULT_HOMEKIT_PORT}"
+# bridge_name = "Totem"
+# pairing_store_path = "{data_dir}/homekit-pairings.json"
 "#
         )
     }
@@ -788,21 +867,12 @@ max_discovered_candidates = 128
         }
 
         if let Some(vault) = &self.vault {
-            if vault.enabled {
-                if vault.path.as_os_str().is_empty() {
-                    return Err(ConfigError::Validation(
-                        "vault.path must not be empty when the Vault is enabled".to_string(),
-                    ));
-                }
-                match vault.passphrase.as_deref() {
-                    Some(p) if !p.trim().is_empty() => {}
-                    _ => {
-                        return Err(ConfigError::Validation(
-                            "vault.passphrase must be set via ${ENV_VAR} when the Vault is enabled"
-                                .to_string(),
-                        ));
-                    }
-                }
+            // No passphrase is fine: the hub then seals the vault with its own
+            // random key in `<data_dir>/vault.key` (see `crate::access`).
+            if vault.enabled && vault.path.as_os_str().is_empty() {
+                return Err(ConfigError::Validation(
+                    "vault.path must not be empty when the Vault is enabled".to_string(),
+                ));
             }
         }
 
@@ -952,8 +1022,11 @@ max_discovered_candidates = 128
             if homekit.enabled {
                 require_non_empty(&homekit.bridge_name, "homekit.bridge_name")?;
                 require_non_empty(&homekit.host_name, "homekit.host_name")?;
-                require_non_empty(&homekit.setup_code, "homekit.setup_code")?;
-                validate_homekit_setup_code(&homekit.setup_code)?;
+                // An empty code is generated and kept in the pairing store on first start;
+                // a vault handle is checked when the hub resolves it.
+                if !homekit.setup_code.trim().is_empty() && !is_vault_handle(&homekit.setup_code) {
+                    validate_homekit_setup_code(&homekit.setup_code)?;
+                }
                 require_path_prefix(&homekit.scope, "homekit.scope")?;
                 if homekit.pairing_store_path.as_os_str().is_empty() {
                     return Err(ConfigError::Validation(
@@ -3654,7 +3727,7 @@ fn validate_homekit_controller_section(
     }
     require_path_prefix(&controller.owned_prefix, &format!("{field}.owned_prefix"))?;
     if let Some(code) = &controller.setup_code {
-        if !code.trim().is_empty() {
+        if !code.trim().is_empty() && !is_vault_handle(code) {
             validate_homekit_setup_code(code)?;
         }
     }
@@ -3971,6 +4044,8 @@ pub struct DaemonSection {
     pub root_token_file: Option<PathBuf>,
     /// Tracing filter, e.g. `info`.
     pub log_level: String,
+    /// Log line format: `human` (default) or `json`.
+    pub log_format: LogFormat,
     /// House-safety profile: `standard` or `side_by_side_readonly`.
     pub safety_profile: SafetyProfile,
 }
@@ -3985,6 +4060,7 @@ impl Default for DaemonSection {
             root_token: None,
             root_token_file: None,
             log_level: "info".to_string(),
+            log_format: LogFormat::Human,
             safety_profile: SafetyProfile::Standard,
         }
     }
@@ -4000,6 +4076,7 @@ impl fmt::Debug for DaemonSection {
             .field("root_token", &self.root_token.as_ref().map(|_| REDACTED))
             .field("root_token_file", &self.root_token_file)
             .field("log_level", &self.log_level)
+            .field("log_format", &self.log_format)
             .field("safety_profile", &self.safety_profile)
             .finish()
     }
@@ -10048,6 +10125,36 @@ mod tests {
     }
 
     #[test]
+    fn integration_secret_fields_accept_vault_handles() {
+        for raw in [
+            "[ha_bridge]\nenabled = true\nws_url = \"ws://127.0.0.1:8123\"\ntoken = \"secret://ha.home.access_token\"\n",
+            "[hue]\nenabled = true\nbase_url = \"https://192.0.2.11\"\napplication_key = \"secret://hue.home.application_key\"\n",
+            "[mqtt]\nenabled = true\nhost = \"127.0.0.1\"\nusername = \"totem\"\npassword = \"secret://adapters/mqtt/mqtt.home.password\"\n",
+            "[homekit]\nenabled = true\nsetup_code = \"secret://homekit.bridge.setup_code\"\n",
+        ] {
+            let config = DaemonConfig::from_toml_str_with_env(raw, |_| None)
+                .unwrap_or_else(|err| panic!("vault handle must be accepted: {err}\n{raw}"));
+            drop(config);
+        }
+        // The hub's own secrets stay environment-only.
+        for raw in [
+            "[daemon]\nroot_token = \"secret://root\"\n",
+            "[vault]\npassphrase = \"secret://vault\"\n",
+            "[hue]\napplication_key = \"secret://a b\"\n",
+        ] {
+            assert!(matches!(
+                DaemonConfig::from_toml_str_with_env(raw, |_| None),
+                Err(ConfigError::PlaintextSecretInConfig { .. })
+            ));
+        }
+        assert!(is_vault_handle("secret://name"));
+        assert!(is_vault_handle("secret://adapters/hue/hue.home.application_key"));
+        assert!(!is_vault_handle("secret://adapters/hue"));
+        assert!(!is_vault_handle("secret://a/b"));
+        assert!(!is_vault_handle("${ENV}"));
+    }
+
+    #[test]
     fn rejects_unresolved_secret_reference_in_secret_fields() {
         for raw in [
             "[vault]\nenabled = true\npassphrase = \"secret://vault/main\"\n",
@@ -10069,13 +10176,15 @@ mod tests {
         let typo = "[daemon]\nroot-token = \"literal-secret\"\n";
         assert!(DaemonConfig::from_toml_str_with_env(typo, |_| None).is_err());
 
-        // Enabled Vault without passphrase must fail closed (never silently degrade to in-memory).
+        // Enabled Vault without passphrase is valid: the hub seals it with its own key file
+        // (never an in-memory fallback).
         let no_vault_pass = "[vault]\nenabled = true\n";
-        assert!(DaemonConfig::from_toml_str_with_env(no_vault_pass, |_| None).is_err());
+        assert!(DaemonConfig::from_toml_str_with_env(no_vault_pass, |_| None).is_ok());
 
-        // Enabled HomeKit without explicit setup_code must fail closed (no well-known default).
+        // Enabled HomeKit without a setup_code is valid: the hub generates a strong code
+        // and keeps it in the pairing store (no well-known default).
         let no_hk_code = "[homekit]\nenabled = true\n";
-        assert!(DaemonConfig::from_toml_str_with_env(no_hk_code, |_| None).is_err());
+        assert!(DaemonConfig::from_toml_str_with_env(no_hk_code, |_| None).is_ok());
 
         // Well-known trivial HomeKit code via env var must also be rejected.
         let trivial_hk = "[homekit]\nenabled = true\nsetup_code = \"${HK_CODE}\"\n";
@@ -10111,7 +10220,11 @@ mod tests {
         let raw = "[daemon]\nroot_token = \"${UNSET_ROOT_TOKEN}\"\n";
         let err = DaemonConfig::from_toml_str_with_env(raw, |_| None)
             .expect_err("unset secret placeholder must fail");
-        assert!(matches!(err, ConfigError::MissingEnvVar(name) if name == "UNSET_ROOT_TOKEN"));
+        assert!(matches!(
+            err,
+            ConfigError::MissingEnvVarInField { var, field }
+                if var == "UNSET_ROOT_TOKEN" && field == "daemon.root_token"
+        ));
     }
 
     #[test]
@@ -10147,8 +10260,12 @@ bearer_token = "${TOTEM_ROOT_TOKEN}"
             .expect("template must parse and validate");
         assert_eq!(config.daemon.data_dir, PathBuf::from("var/totem"));
         assert_eq!(config.daemon.state_db, PathBuf::from("var/totem/state.db"));
-        assert_eq!(config.daemon.root_token.as_deref(), Some("test-root-token"));
-        assert!(config.vault.as_ref().is_some_and(|v| v.enabled));
+        assert_eq!(config.daemon.root_token, None);
+        assert!(config.vault.as_ref().is_some_and(|v| v.enabled && v.passphrase.is_none()));
+        // A default install needs zero environment variables.
+        DaemonConfig::from_toml_str_with_env(&template, |_| None)
+            .expect("template needs no environment");
+        assert!(!template.contains("${"));
     }
 
     #[test]
@@ -12083,7 +12200,7 @@ mapping = { schema = "weather.reading@1", fields = { temperature = "current.temp
             .expect_err("an unsafe http configuration must be refused");
             let message = err.to_string();
             assert!(
-                message.contains(expected),
+                message.contains(expected) || message.contains(&field_label(expected)),
                 "error must mention {expected}: {message}"
             );
         }
@@ -12157,7 +12274,7 @@ owned_prefix = "/homekit/three"
                 .expect_err("colliding or incomplete controller sections must be refused");
             let message = err.to_string();
             assert!(
-                message.contains(expected),
+                message.contains(expected) || message.contains(&field_label(expected)),
                 "error must mention {expected}: {message}"
             );
         }

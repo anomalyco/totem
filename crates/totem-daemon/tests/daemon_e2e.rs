@@ -81,6 +81,7 @@ use totem_daemon::backup::{
     BackupRestoreTargets, BACKUP_ARCHIVE_VERSION,
 };
 use totem_daemon::config::{ConfigError, DaemonConfig, SafetyProfile};
+use totem_daemon::integrations::IntegrationState;
 use totem_daemon::runtime::{DaemonRuntime, RunningDaemon};
 use uuid::Uuid;
 
@@ -2370,21 +2371,98 @@ async fn notify_local_webhook_resolves_hmac_key_from_vault_and_fails_closed_when
     );
     daemon.shutdown().await.expect("clean shutdown");
 
-    // A handle with no sealed secret must fail the whole Adapter closed.
+    // A handle with no sealed secret fails the Notify integration closed: it never runs,
+    // but it no longer takes the rest of the hub down with it.
     let missing_dir = TempDir::new();
     let missing = DaemonConfig::from_toml_str_with_env(
         &notify_vault_config_toml(missing_dir.path(), "secret://adapters/notify/absent.hmac"),
         fixture_env,
     )
     .expect("the missing-secret configuration still parses");
-    let error = match DaemonRuntime::start(missing).await {
-        Ok(_) => panic!("a Notify secret handle with no Vault entry must fail closed"),
-        Err(error) => error,
-    };
+    let daemon = DaemonRuntime::start(missing)
+        .await
+        .expect("a broken integration never aborts the hub");
     assert!(
-        error.to_string().contains("not found in Vault"),
-        "unexpected fail-closed message: {error}"
+        !daemon.enabled_adapters().contains(&"notify"),
+        "the Notify integration must not run without its secret"
     );
+    assert!(
+        daemon
+            .adapter_status(&principal("/adapters/notify"))
+            .is_none_or(|status| !matches!(status, AdapterStatus::Running)),
+        "no Notify Adapter may be left running"
+    );
+    let status = daemon
+        .integrations()
+        .get("notify")
+        .cloned()
+        .expect("notify is reported");
+    assert_eq!(status.state, IntegrationState::Retrying);
+    assert_eq!(
+        status.message.as_deref(),
+        Some("A saved sign-in it needs is missing from the vault")
+    );
+    daemon.shutdown().await.expect("clean shutdown");
+}
+
+/// An integration that cannot start is reported on `/system/integrations/<id>` as a
+/// retained `integration.status@1` Fact while the hub keeps serving.
+#[tokio::test]
+async fn failing_integration_is_isolated_and_published_as_retained_status() {
+    let dir = TempDir::new();
+    let raw = format!(
+        "{}\n[hue]\nenabled = true\nbase_url = \"https://192.0.2.11\"\napplication_key = \"${{TOTEM_HUE_APP_KEY}}\"\npinned_ca_pem_path = \"{}/missing-ca.pem\"\n",
+        config_toml(dir.path()),
+        dir.path().display()
+    );
+    let config =
+        DaemonConfig::from_toml_str_with_env(&raw, fixture_env).expect("configuration is valid");
+    let daemon = DaemonRuntime::start(config)
+        .await
+        .expect("the hub starts even though Hue cannot");
+
+    let client = reqwest::Client::new();
+    let health = wait_for_health(&client, daemon.http_addr()).await;
+    assert_eq!(health["status"], "ok");
+    assert!(daemon.failed_critical_adapters().is_empty());
+    assert!(!daemon.enabled_adapters().contains(&"hue"));
+    assert!(daemon.enabled_adapters().contains(&"sun"));
+
+    let hue = daemon.integrations().get("hue").cloned().expect("hue is reported");
+    assert_eq!(hue.name, "Philips Hue");
+    assert_eq!(hue.state, IntegrationState::Retrying);
+    assert!(hue.retry_at_ms.is_some_and(|at| at > hue.since_ms));
+
+    // Root subscribes with retained replay: the latest status of every integration
+    // arrives first, then live changes.
+    let statuses = daemon.bus().subscribe(Route::observer(
+        PrincipalId::root(),
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::PathGlob(glob("/system/integrations/**")),
+            SchemaPattern::Exact(schema("integration.status@1")),
+        )
+        .with_retained(true),
+        DeliveryClass::Latest { capacity: 64 },
+    ));
+    let mut latest: std::collections::BTreeMap<String, Value> = Default::default();
+    while !(latest.get("hue").is_some_and(|p| p["state"] == "retrying")
+        && latest.get("sun").is_some_and(|p| p["state"] == "running"))
+    {
+        let event = recv_event(&statuses, Duration::from_secs(10))
+            .await
+            .expect("integration status Facts are published");
+        let id = event.payload["id"].as_str().unwrap_or_default().to_string();
+        assert_eq!(event.path.as_str(), format!("/system/integrations/{id}"));
+        latest.insert(id, event.payload);
+    }
+    let retained = &latest["hue"];
+    assert_eq!(retained["name"], "Philips Hue");
+    assert!(retained["message"].is_string());
+    assert!(retained["retry_at_ms"].is_i64());
+    assert_eq!(latest["sun"]["name"], "Sunrise and sunset");
+
+    daemon.shutdown().await.expect("clean shutdown");
 }
 
 // ---------------------------------------------------------------------------

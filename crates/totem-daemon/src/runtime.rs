@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path as FsPath;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -151,13 +151,17 @@ use totem_core::{
     SafetyClass, SandboxCapability, SchemaName, SchemaPattern, SubscriberClass, Supervisor,
 };
 use totem_protocol::ApiErrorResponse;
-use totem_server::{build_router, generate_csprng_root_token, provision_root_token};
+use totem_server::build_router;
 use tower::limit::ConcurrencyLimitLayer;
 use url::Url;
 use zeroize::Zeroizing;
 
 use crate::config::{DaemonConfig, NotifyChannelKind, SafetyProfile};
 use crate::ha_readonly::ReadOnlyHaBridgeAdapter;
+use crate::integrations::{IntegrationState, IntegrationStatus};
+use crate::supervise::{
+    supervise_integration, IntegrationStatusAdapter, StartAttempt, StartFn, StatusBoard,
+};
 
 /// Errors raised while assembling or shutting down a Totem node.
 #[derive(Debug, thiserror::Error)]
@@ -182,6 +186,18 @@ pub enum DaemonError {
     /// The daemon could not reach a usable started state.
     #[error("startup failed: {0}")]
     Startup(String),
+    /// One of the hub's own parts could not start.
+    #[error("the {part} could not start: {problem}\n  Setting: {key}\n  Fix: {fix}")]
+    Hub {
+        /// The part, in plain words (e.g. `HTTP listener`).
+        part: &'static str,
+        /// The configuration key that controls it, e.g. `daemon.bind_addr`.
+        key: &'static str,
+        /// What went wrong, in plain words.
+        problem: String,
+        /// What to do about it.
+        fix: String,
+    },
 }
 
 fn adapter_failed(adapter: &'static str, error: impl std::fmt::Display) -> DaemonError {
@@ -214,6 +230,7 @@ pub struct RunningDaemon {
     state_store: Arc<StateStore>,
     http_addr: SocketAddr,
     root_token: Zeroizing<String>,
+    token_source: crate::access::TokenSource,
     restore_report: StartupRestoreReport,
     clock_driver: Option<ClockDriver>,
     recorder_handle: Option<RecorderHandle>,
@@ -221,11 +238,14 @@ pub struct RunningDaemon {
     critical_adapters: Vec<PrincipalId>,
     enabled_adapters: Vec<&'static str>,
     safety_profile: SafetyProfile,
-    ha_bridge_read_only: Option<bool>,
-    ha_bridge_blocked_writes: Option<Arc<AtomicU64>>,
-    ha_bridge_status: Option<watch::Receiver<BridgeStatus>>,
+    ha_bridge: Arc<StdMutex<Option<HaBridgeStartup>>>,
+    integrations: watch::Receiver<StatusBoard>,
+    _integration_board: watch::Sender<StatusBoard>,
+    integration_stop_tx: watch::Sender<bool>,
+    integration_tasks: Vec<tokio::task::JoinHandle<()>>,
     revocation_stop_tx: watch::Sender<bool>,
     revocation_task: Option<tokio::task::JoinHandle<()>>,
+    _hub_lock: std::fs::File,
 }
 
 impl RunningDaemon {
@@ -255,6 +275,21 @@ impl RunningDaemon {
     /// `totemd run --print-root-token` path and embedded tests.
     pub fn root_token(&self) -> &str {
         self.root_token.as_str()
+    }
+
+    /// Returns where the access token came from (configuration or a token file).
+    pub fn token_source(&self) -> &crate::access::TokenSource {
+        &self.token_source
+    }
+
+    /// Returns the current status of every configured integration, keyed by id.
+    pub fn integrations(&self) -> StatusBoard {
+        self.integrations.borrow().clone()
+    }
+
+    /// Returns a watcher that changes whenever any integration's status changes.
+    pub fn integration_watcher(&self) -> watch::Receiver<StatusBoard> {
+        self.integrations.clone()
     }
 
     /// Returns the report produced when durable state was replayed into the bus.
@@ -294,23 +329,33 @@ impl RunningDaemon {
     ///
     /// `None` means the bridge Adapter is not enabled.
     pub fn ha_bridge_read_only(&self) -> Option<bool> {
-        self.ha_bridge_read_only
+        self.ha_bridge
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|startup| startup.read_only))
     }
 
     /// Returns how many outbound Home Assistant commands the read-only wire
     /// firewall has blocked so far (`0` when the bridge is not read-only).
     pub fn ha_bridge_blocked_writes(&self) -> u64 {
-        self.ha_bridge_blocked_writes
-            .as_ref()
-            .map(|counter| counter.load(Ordering::Relaxed))
+        self.ha_bridge
+            .lock()
+            .ok()
+            .and_then(|slot| {
+                slot.as_ref()
+                    .and_then(|startup| startup.blocked_writes.as_ref())
+                    .map(|counter| counter.load(Ordering::Relaxed))
+            })
             .unwrap_or(0)
     }
 
     /// Returns the last observed Home Assistant bridge status, if it booted.
     pub fn ha_bridge_status(&self) -> Option<BridgeStatus> {
-        self.ha_bridge_status
-            .as_ref()
-            .map(|status| status.borrow().clone())
+        self.ha_bridge.lock().ok().and_then(|slot| {
+            slot.as_ref()
+                .and_then(|startup| startup.status.as_ref())
+                .map(|status| status.borrow().clone())
+        })
     }
 
     /// Starts a root Adapter dynamically and returns its principal.
@@ -373,6 +418,11 @@ impl RunningDaemon {
     ///
     /// Always tears down the supervisor and checkpoints even if an earlier step errors.
     pub async fn shutdown(mut self) -> Result<(), DaemonError> {
+        // Stop the integration retry loops first so nothing restarts while Adapters stop.
+        let _ = self.integration_stop_tx.send(true);
+        for task in std::mem::take(&mut self.integration_tasks) {
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        }
         let _ = self.revocation_stop_tx.send(true);
         if let Some(handle) = self.revocation_task.take() {
             let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
@@ -429,12 +479,439 @@ impl Drop for StartupRollbackGuard {
 /// Builder entry point for a Totem node.
 pub struct DaemonRuntime;
 
+/// File in the data directory a running hub holds an exclusive lock on.
+pub const HUB_LOCK_FILE: &str = "hub.lock";
+
+tokio::task_local! {
+    /// Collects every principal started while one integration attempt runs, so the
+    /// supervisor can watch (and on failure stop) exactly that integration's Adapters.
+    static STARTED_PRINCIPALS: Arc<StdMutex<Vec<PrincipalId>>>;
+}
+
+/// Everything an integration start needs, shared by its retry task.
+struct IntegrationContext {
+    supervisor: Arc<Supervisor>,
+    grants: Arc<GrantTable>,
+    config: Arc<DaemonConfig>,
+    vault_store: Option<Arc<VaultStore>>,
+    ha_bridge: Arc<StdMutex<Option<HaBridgeStartup>>>,
+}
+
+/// Builds a hub-part failure that names the part, the config key and the fix.
+fn hub_failed(
+    part: &'static str,
+    key: &'static str,
+    problem: impl std::fmt::Display,
+    fix: impl Into<String>,
+) -> DaemonError {
+    DaemonError::Hub {
+        part,
+        key,
+        problem: crate::integrations::plain_failure(&problem.to_string()),
+        fix: fix.into(),
+    }
+}
+
+/// Takes the exclusive hub lock in `data_dir`, refusing a second hub on the same data.
+pub fn acquire_hub_lock(data_dir: &FsPath) -> Result<std::fs::File, DaemonError> {
+    let path = data_dir.join(HUB_LOCK_FILE);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|err| {
+            hub_failed(
+                "data folder",
+                "daemon.data_dir",
+                format!("could not open {}: {}", path.display(), crate::access::plain_io(&err)),
+                "check that the hub's user can write to the data folder",
+            )
+        })?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(hub_failed(
+            "data folder",
+            "daemon.data_dir",
+            format!(
+                "another hub is already running with the data folder {}",
+                data_dir.display()
+            ),
+            "stop the other hub first, or give this one its own data_dir",
+        )),
+        Err(std::fs::TryLockError::Error(err)) => Err(hub_failed(
+            "data folder",
+            "daemon.data_dir",
+            format!("could not lock {}: {}", path.display(), crate::access::plain_io(&err)),
+            "check that the hub's user can write to the data folder",
+        )),
+    }
+}
+
+/// Returns `true` when a hub currently holds the lock in `data_dir`.
+pub fn hub_is_running(data_dir: &FsPath) -> bool {
+    let path = data_dir.join(HUB_LOCK_FILE);
+    let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) else {
+        return false;
+    };
+    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+}
+
+/// Ids of every integration `config` enables, in startup order.
+pub fn configured_integrations(config: &DaemonConfig) -> Vec<&'static str> {
+    crate::integrations::INTEGRATION_IDS
+        .iter()
+        .copied()
+        .filter(|id| integration_enabled(config, id))
+        .collect()
+}
+
+fn integration_enabled(config: &DaemonConfig, id: &str) -> bool {
+    macro_rules! on {
+        ($field:ident) => {
+            config.$field.as_ref().is_some_and(|section| section.enabled)
+        };
+    }
+    match id {
+        "sun" => on!(sun),
+        "discovery" => on!(discovery),
+        "setup" => on!(setup),
+        "ha_bridge" => on!(ha_bridge),
+        "hue" => on!(hue),
+        "lutron" => on!(lutron),
+        "insteon" => on!(insteon),
+        "homekit" => on!(homekit),
+        "homekit_controller" => config
+            .all_homekit_controllers()
+            .iter()
+            .any(|section| section.enabled),
+        "http" => on!(http),
+        "mqtt" => on!(mqtt),
+        "esphome" => on!(esphome),
+        "zwave" => on!(zwave),
+        "matter" => on!(matter),
+        "aladdin" => on!(aladdin),
+        "notify" => on!(notify),
+        "presence" => on!(presence),
+        "energy" => on!(energy),
+        "weather" => on!(weather),
+        "config" => on!(config),
+        "backup" => on!(backup),
+        "diagnostics" => on!(diagnostics),
+        "helpers" => on!(helpers),
+        "shelly" => on!(shelly),
+        "media" => on!(media),
+        "calendar" => on!(calendar),
+        "camera" => on!(camera),
+        "voice" => on!(voice),
+        "zigbee" => on!(zigbee),
+        "sonos" => on!(sonos),
+        "tplink" => on!(tplink),
+        "wled" => on!(wled),
+        "lifx" => on!(lifx),
+        "appletv" => on!(appletv),
+        "cast" => on!(cast),
+        "unifi" => on!(unifi),
+        "ble" => on!(ble),
+        "tv" => on!(tv),
+        "tuya" => on!(tuya),
+        "frigate" => on!(frigate),
+        "solar" => on!(solar),
+        "ev" => on!(ev),
+        "irrigation" => on!(irrigation),
+        "vacuum" => on!(vacuum),
+        "ups" => on!(ups),
+        "alarm" => on!(alarm),
+        "adaptive_lighting" => on!(adaptive_lighting),
+        "powercalc" => on!(powercalc),
+        "health" => on!(health),
+        "scheduler" => on!(scheduler),
+        "room_presence" => on!(room_presence),
+        "nest" => on!(nest),
+        "sonoff" => on!(sonoff),
+        "meross" => on!(meross),
+        "govee" => on!(govee),
+        "bambu" => on!(bambu),
+        "hvac" => on!(hvac),
+        "federation" => config.federation.as_ref().is_some_and(|federation| {
+            federation.hub.as_ref().is_some_and(|hub| hub.enabled)
+                || federation.edge.as_ref().is_some_and(|edge| edge.enabled)
+        }),
+        _ => false,
+    }
+}
+
+/// Resolves a secret-bearing config value: a `secret://` handle is read from the vault,
+/// anything else (already expanded from `${ENV}`) is used as is.
+///
+/// `secret://<name>` is looked up under `default_owner` (the integration's own vault
+/// scope, where guided setup seals it); `secret://adapters/<adapter>/<name>` names the
+/// owner explicitly.
+fn resolve_config_secret(
+    vault: Option<&Arc<VaultStore>>,
+    field: &'static str,
+    default_owner: &str,
+    value: &str,
+) -> Result<String, DaemonError> {
+    let trimmed = value.trim();
+    let Some(rest) = trimmed.strip_prefix("secret://") else {
+        return Ok(value.to_string());
+    };
+    let vault = vault.ok_or_else(|| {
+        DaemonError::Startup(format!(
+            "{field} uses a saved secret but the vault is turned off; turn on [vault]"
+        ))
+    })?;
+    let (owner, name) = match rest.strip_prefix("adapters/") {
+        Some(after) => match after.split_once('/') {
+            Some((adapter, name)) if !adapter.is_empty() && !name.is_empty() => {
+                (format!("/adapters/{adapter}"), name)
+            }
+            _ => {
+                return Err(DaemonError::Startup(format!(
+                    "{field} is not a valid secret:// handle"
+                )))
+            }
+        },
+        None => (default_owner.to_string(), rest),
+    };
+    let owner = PrincipalId::new(&owner)
+        .map_err(|_| DaemonError::Startup(format!("{field} is not a valid secret:// handle")))?;
+    let entry = vault
+        .get(&owner, name)
+        .map_err(|err| DaemonError::Startup(format!("{field}: {err}")))?
+        .ok_or_else(|| {
+            DaemonError::Startup(format!(
+                "{field} names a secret that is not found in vault; save it with `totemd vault seal-secret`"
+            ))
+        })?;
+    String::from_utf8(entry.value.as_bytes().to_vec())
+        .map_err(|_| DaemonError::Startup(format!("{field}: the saved secret is not text")))
+}
+
+/// Starts one integration by id. Every Adapter it starts is recorded through
+/// [`STARTED_PRINCIPALS`] by [`start_guarded_root_adapter`].
+async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result<(), DaemonError> {
+    let config = ctx.config.as_ref();
+    let supervisor = &ctx.supervisor;
+    let grants = ctx.grants.as_ref();
+    let vault = ctx.vault_store.as_ref();
+    let not_enabled = || DaemonError::Startup(format!("integration '{id}' is not enabled"));
+    macro_rules! section {
+        ($field:ident) => {
+            config
+                .$field
+                .as_ref()
+                .filter(|section| section.enabled)
+                .ok_or_else(not_enabled)?
+        };
+    }
+
+    match id {
+        "sun" => start_sun_adapter(supervisor, grants, section!(sun)),
+        "discovery" => start_discovery_adapter(supervisor, grants, section!(discovery)),
+        "setup" => start_setup_adapter(supervisor, grants, section!(setup), vault).await,
+        "ha_bridge" => {
+            let mut bridge = section!(ha_bridge).clone();
+            bridge.token =
+                resolve_config_secret(vault, "ha_bridge.token", "/adapters/ha-bridge", &bridge.token)?;
+            let startup =
+                start_ha_bridge_adapter(supervisor, grants, &bridge, config.daemon.safety_profile)?;
+            if let Ok(mut slot) = ctx.ha_bridge.lock() {
+                *slot = Some(startup);
+            }
+            Ok(())
+        }
+        "hue" => {
+            let mut hue = section!(hue).clone();
+            hue.application_key = resolve_config_secret(
+                vault,
+                "hue.application_key",
+                "/adapters/hue",
+                &hue.application_key,
+            )?;
+            start_hue_adapter(supervisor, grants, &hue).await
+        }
+        "lutron" => start_lutron_adapter(supervisor, grants, section!(lutron)).await,
+        "insteon" => start_insteon_adapter(supervisor, grants, section!(insteon)).await,
+        "homekit" => {
+            let mut homekit = section!(homekit).clone();
+            homekit.setup_code = resolve_config_secret(
+                vault,
+                "homekit.setup_code",
+                "/adapters/homekit",
+                &homekit.setup_code,
+            )?;
+            start_homekit_adapter(supervisor, grants, &homekit)
+        }
+        "homekit_controller" => {
+            for controller in config.all_homekit_controllers() {
+                if !controller.enabled {
+                    continue;
+                }
+                let mut controller = controller.clone();
+                if let Some(code) = controller.setup_code.as_deref() {
+                    controller.setup_code = Some(resolve_config_secret(
+                        vault,
+                        "homekit_controller.setup_code",
+                        "/adapters/homekit-controller",
+                        code,
+                    )?);
+                }
+                start_homekit_controller_adapter(supervisor, grants, &controller)?;
+            }
+            Ok(())
+        }
+        "http" => start_http_adapter(supervisor, grants, section!(http)).await,
+        "mqtt" => {
+            let mut mqtt = section!(mqtt).clone();
+            if let Some(password) = mqtt.password.as_deref() {
+                mqtt.password = Some(resolve_config_secret(
+                    vault,
+                    "mqtt.password",
+                    "/adapters/mqtt",
+                    password,
+                )?);
+            }
+            start_mqtt_adapter(supervisor, grants, &mqtt)
+        }
+        "esphome" => {
+            let mut esphome = section!(esphome).clone();
+            if let Some(key) = esphome.encryption_key.as_deref() {
+                esphome.encryption_key = Some(resolve_config_secret(
+                    vault,
+                    "esphome.encryption_key",
+                    "/adapters/esphome",
+                    key,
+                )?);
+            }
+            start_esphome_adapter(supervisor, grants, &esphome)
+        }
+        "zwave" => start_zwave_adapter(supervisor, grants, section!(zwave)),
+        "matter" => start_matter_adapter(supervisor, grants, section!(matter)),
+        "aladdin" => {
+            start_aladdin_adapter(
+                supervisor,
+                grants,
+                section!(aladdin),
+                vault,
+                config.homekit.as_ref().is_some_and(|hk| hk.enabled),
+            )
+            .await
+        }
+        "notify" => start_notify_adapter(supervisor, grants, section!(notify), vault),
+        "presence" => start_presence_adapter(supervisor, grants, section!(presence)),
+        "energy" => start_energy_adapter(supervisor, grants, section!(energy)),
+        "weather" => start_weather_adapter(supervisor, grants, section!(weather), vault),
+        "config" => {
+            start_config_adapter(supervisor, grants, section!(config), &config.daemon.data_dir)
+                .await
+        }
+        "backup" => {
+            start_backup_adapter(supervisor, grants, section!(backup), &config.daemon.data_dir)
+                .await
+        }
+        "diagnostics" => start_diagnostics_adapter(supervisor, grants, section!(diagnostics)).await,
+        "helpers" => start_helpers_adapter(supervisor, grants, section!(helpers)).await,
+        "shelly" => start_shelly_adapters(supervisor, grants, section!(shelly), vault).await,
+        "media" => start_media_adapter(supervisor, grants, section!(media), vault).await,
+        "calendar" => start_calendar_adapter(supervisor, grants, section!(calendar), vault).await,
+        "camera" => start_camera_adapters(supervisor, grants, section!(camera)),
+        "voice" => start_voice_adapters(supervisor, grants, section!(voice)).await,
+        "zigbee" => {
+            let mut zigbee = section!(zigbee).clone();
+            if let Some(password) = zigbee.password.as_deref() {
+                zigbee.password = Some(resolve_config_secret(
+                    vault,
+                    "zigbee.password",
+                    "/adapters/zigbee",
+                    password,
+                )?);
+            }
+            start_zigbee_adapter(supervisor, grants, &zigbee).await
+        }
+        "sonos" => start_sonos_adapter(supervisor, grants, section!(sonos)).await,
+        "tplink" => start_tplink_adapters(supervisor, grants, section!(tplink), vault).await,
+        "wled" => start_wled_adapters(supervisor, grants, section!(wled)).await,
+        "lifx" => start_lifx_adapter(supervisor, grants, section!(lifx)).await,
+        "appletv" => start_appletv_adapter(supervisor, grants, section!(appletv)).await,
+        "cast" => start_cast_adapter(supervisor, grants, section!(cast)).await,
+        "unifi" => start_unifi_adapter(supervisor, grants, section!(unifi), vault).await,
+        "ble" => start_ble_adapter(supervisor, grants, section!(ble)).await,
+        "tv" => start_tv_adapter(supervisor, grants, section!(tv), vault).await,
+        "tuya" => start_tuya_adapters(supervisor, grants, section!(tuya), vault).await,
+        "frigate" => start_frigate_adapters(supervisor, grants, section!(frigate), vault).await,
+        "solar" => start_solar_adapters(supervisor, grants, section!(solar), vault).await,
+        "ev" => start_ev_adapters(supervisor, grants, section!(ev), vault).await,
+        "irrigation" => {
+            start_irrigation_adapters(supervisor, grants, section!(irrigation), vault).await
+        }
+        "vacuum" => start_vacuum_adapters(supervisor, grants, section!(vacuum)).await,
+        "ups" => start_ups_adapter(supervisor, grants, section!(ups)).await,
+        "alarm" => start_alarm_adapter(supervisor, grants, section!(alarm), vault).await,
+        "adaptive_lighting" => {
+            start_adaptive_lighting_adapter(supervisor, grants, section!(adaptive_lighting)).await
+        }
+        "powercalc" => start_powercalc_adapter(supervisor, grants, section!(powercalc)).await,
+        "health" => start_health_adapter(supervisor, grants, section!(health)).await,
+        "scheduler" => start_scheduler_adapter(supervisor, grants, section!(scheduler)).await,
+        "room_presence" => {
+            start_room_presence_adapter(supervisor, grants, section!(room_presence)).await
+        }
+        "nest" => start_nest_adapter(supervisor, grants, section!(nest), vault).await,
+        "sonoff" => start_sonoff_adapters(supervisor, grants, section!(sonoff), vault).await,
+        "meross" => start_meross_adapters(supervisor, &ctx.grants, section!(meross), vault).await,
+        "govee" => start_govee_adapter(supervisor, grants, section!(govee)).await,
+        "bambu" => start_bambu_adapters(supervisor, &ctx.grants, section!(bambu), vault).await,
+        "hvac" => start_hvac_adapters(supervisor, grants, section!(hvac), vault).await,
+        "federation" => {
+            let federation = config.federation.as_ref().ok_or_else(not_enabled)?;
+            start_federation_adapters(supervisor, grants, federation).map(|_| ())
+        }
+        _ => Err(not_enabled()),
+    }
+}
+
+fn start_sun_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    sun: &crate::config::SunSection,
+) -> Result<(), DaemonError> {
+    let coordinates = SolarCoordinates::new(sun.latitude, sun.longitude)
+        .map_err(|err| adapter_failed("sun", err))?;
+    let sun_config = SunConfig::new(coordinates)
+        .with_clock_glob(sun.clock_glob.clone())
+        .with_emit_on_start(sun.emit_on_start);
+    let app = build_sun_adapter(sun_config).map_err(|err| adapter_failed("sun", err))?;
+    start_guarded_root_adapter(supervisor, grants, Arc::new(app) as Arc<dyn Adapter>)?;
+    Ok(())
+}
+
+/// How long startup waits for every integration's first attempt before going on.
+const FIRST_ATTEMPT_WAIT: Duration = Duration::from_secs(35);
+
 impl DaemonRuntime {
-    /// Validates `config` and starts every enabled Adapter.
+    /// Validates `config`, starts the hub's own parts, then every configured integration.
+    ///
+    /// Only the hub's own parts (data folder, state store, vault, recorder, routines,
+    /// clock, status publisher and HTTP listener) can make this fail. Integrations are
+    /// started afterwards, each under its own retry task: one that fails is reported on
+    /// `/system/integrations/<id>` and retried, never returned as an error here.
     pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, DaemonError> {
         config.validate()?;
 
-        ensure_private_dir(&config.daemon.data_dir)?;
+        ensure_private_dir(&config.daemon.data_dir).map_err(|err| {
+            hub_failed(
+                "data folder",
+                "daemon.data_dir",
+                err,
+                format!(
+                    "check that the hub's user can create {}",
+                    config.daemon.data_dir.display()
+                ),
+            )
+        })?;
+        let hub_lock = acquire_hub_lock(&config.daemon.data_dir)?;
         if let Some(parent) = config
             .daemon
             .state_db
@@ -444,11 +921,39 @@ impl DaemonRuntime {
             ensure_private_dir(parent)?;
         }
 
-        let root_token = provision_root_bearer(&config)?;
+        let access = crate::access::load_or_create_access_token(&config).map_err(|problem| {
+            hub_failed(
+                "access token",
+                "daemon.root_token_file",
+                problem,
+                "fix or delete the token file and start the hub again",
+            )
+        })?;
+        if access.token.starts_with("totem_cap_") {
+            return Err(hub_failed(
+                "access token",
+                "daemon.root_token",
+                "it must not begin with 'totem_cap_'",
+                "use a different token",
+            ));
+        }
+        let root_token = access.token;
 
-        let state_store = Arc::new(StateStore::open(&StateStorage::SqliteFile(
-            config.daemon.state_db.clone(),
-        ))?);
+        let state_store = Arc::new(
+            StateStore::open(&StateStorage::SqliteFile(config.daemon.state_db.clone())).map_err(
+                |err| {
+                    hub_failed(
+                        "state store",
+                        "daemon.state_db",
+                        err,
+                        format!(
+                            "check that {} is a writable database file, or restore it from a backup",
+                            config.daemon.state_db.display()
+                        ),
+                    )
+                },
+            )?,
+        );
 
         let bus = EventBus::new(config.daemon.bus_id.clone());
         let supervisor = Supervisor::new(Arc::clone(&bus));
@@ -461,7 +966,7 @@ impl DaemonRuntime {
 
         // S1-01: every principal restored from durable state must be unable to passively
         // observe ephemeral setup steps, exactly like root and freshly authenticated callers.
-        let grants = bus.grants();
+        let grants = Arc::clone(bus.grants());
         for record in state_store.list_principals()? {
             deny_setup_step_receive(grants.as_ref(), &record.principal)?;
         }
@@ -493,14 +998,38 @@ impl DaemonRuntime {
         let mut vault_store: Option<Arc<VaultStore>> = None;
 
         if let Some(vault) = config.vault.as_ref().filter(|section| section.enabled) {
-            let (p, store) = start_vault_adapter(&supervisor, grants.as_ref(), vault)?;
+            let passphrase = crate::access::vault_passphrase(&config).map_err(|problem| {
+                hub_failed(
+                    "vault",
+                    "vault.passphrase",
+                    problem,
+                    "set [vault] passphrase, or remove it to use the hub's own key file",
+                )
+            })?;
+            let (p, store) = start_vault_adapter(&supervisor, grants.as_ref(), vault, &passphrase)
+                .map_err(|err| {
+                    hub_failed(
+                        "vault",
+                        "vault.passphrase",
+                        err,
+                        "check that the passphrase or vault.key file is the one that sealed this vault",
+                    )
+                })?;
             critical_adapters.push(p);
             vault_store = Some(store);
             enabled_adapters.push("vault");
         }
 
         if let Some(recorder) = config.recorder.as_ref().filter(|section| section.enabled) {
-            let handle = start_recorder_adapter(&supervisor, recorder, &config.daemon.data_dir)?;
+            let handle = start_recorder_adapter(&supervisor, recorder, &config.daemon.data_dir)
+                .map_err(|err| {
+                    hub_failed(
+                        "activity history",
+                        "recorder.db_path",
+                        err,
+                        "check that the history database folder is writable",
+                    )
+                })?;
             let rec_principal = handle.recorder_principal().clone();
             // `start_recorder` starts both `/adapters/recorder` and `/adapters/recorder-query`
             // through the recorder crate rather than the guarded wrapper, so install the
@@ -536,21 +1065,6 @@ impl DaemonRuntime {
             enabled_adapters.push("clock");
         }
 
-        if let Some(sun) = config.sun.as_ref().filter(|section| section.enabled) {
-            let coordinates = SolarCoordinates::new(sun.latitude, sun.longitude)
-                .map_err(|err| adapter_failed("sun", err))?;
-            let sun_config = SunConfig::new(coordinates)
-                .with_clock_glob(sun.clock_glob.clone())
-                .with_emit_on_start(sun.emit_on_start);
-            let app = build_sun_adapter(sun_config).map_err(|err| adapter_failed("sun", err))?;
-            start_guarded_root_adapter(
-                &supervisor,
-                grants.as_ref(),
-                Arc::new(app) as Arc<dyn Adapter>,
-            )?;
-            enabled_adapters.push("sun");
-        }
-
         if config.flows.enabled {
             let flow_principal =
                 start_flow_adapter(&supervisor, grants.as_ref(), &config.flows, &restore_report)
@@ -559,392 +1073,107 @@ impl DaemonRuntime {
             enabled_adapters.push("flows");
         }
 
-        if let Some(discovery) = config.discovery.as_ref().filter(|section| section.enabled) {
-            start_discovery_adapter(&supervisor, grants.as_ref(), discovery)?;
-            enabled_adapters.push("discovery");
-        }
-
-        if let Some(setup) = config.setup.as_ref().filter(|section| section.enabled) {
-            start_setup_adapter(&supervisor, grants.as_ref(), setup, vault_store.as_ref()).await?;
-            enabled_adapters.push("setup");
-        }
-
-        let mut ha_bridge_read_only = None;
-        let mut ha_bridge_blocked_writes = None;
-        let mut ha_bridge_status = None;
-        if let Some(bridge) = config.ha_bridge.as_ref().filter(|section| section.enabled) {
-            let startup = start_ha_bridge_adapter(
-                &supervisor,
-                grants.as_ref(),
-                bridge,
-                config.daemon.safety_profile,
-            )?;
-            ha_bridge_read_only = Some(startup.read_only);
-            ha_bridge_blocked_writes = startup.blocked_writes;
-            ha_bridge_status = startup.status;
-            enabled_adapters.push("ha_bridge");
-        }
-
-        if let Some(hue) = config.hue.as_ref().filter(|section| section.enabled) {
-            start_hue_adapter(&supervisor, grants.as_ref(), hue).await?;
-            enabled_adapters.push("hue");
-        }
-
-        if let Some(lutron) = config.lutron.as_ref().filter(|section| section.enabled) {
-            start_lutron_adapter(&supervisor, grants.as_ref(), lutron).await?;
-            enabled_adapters.push("lutron");
-        }
-
-        if let Some(insteon) = config.insteon.as_ref().filter(|section| section.enabled) {
-            start_insteon_adapter(&supervisor, grants.as_ref(), insteon).await?;
-            enabled_adapters.push("insteon");
-        }
-
-        if let Some(homekit) = config.homekit.as_ref().filter(|section| section.enabled) {
-            start_homekit_adapter(&supervisor, grants.as_ref(), homekit)?;
-            enabled_adapters.push("homekit");
-        }
-
-        if let Some(controller) = config
-            .homekit_controller
-            .as_ref()
-            .filter(|section| section.enabled)
-        {
-            start_homekit_controller_adapter(&supervisor, grants.as_ref(), controller)?;
-            enabled_adapters.push("homekit_controller");
-        }
-
-        // `[[homekit_controllers]]` adds any number of further accessories; each entry
-        // is an independent Controller instance with its own pairing store and prefix.
-        let mut extra_controllers = 0usize;
-        for controller in config
-            .homekit_controllers
-            .iter()
-            .filter(|section| section.enabled)
-        {
-            start_homekit_controller_adapter(&supervisor, grants.as_ref(), controller)?;
-            extra_controllers += 1;
-        }
-        if extra_controllers > 0 {
-            enabled_adapters.push("homekit_controllers");
-        }
-
-        if let Some(section) = config.http.as_ref().filter(|section| section.enabled) {
-            start_http_adapter(&supervisor, grants.as_ref(), section).await?;
-            enabled_adapters.push("http");
-        }
-
-        if let Some(mqtt) = config.mqtt.as_ref().filter(|section| section.enabled) {
-            start_mqtt_adapter(&supervisor, grants.as_ref(), mqtt)?;
-            enabled_adapters.push("mqtt");
-        }
-
-        if let Some(esphome) = config.esphome.as_ref().filter(|section| section.enabled) {
-            start_esphome_adapter(&supervisor, grants.as_ref(), esphome)?;
-            enabled_adapters.push("esphome");
-        }
-
-        if let Some(zwave) = config.zwave.as_ref().filter(|section| section.enabled) {
-            start_zwave_adapter(&supervisor, grants.as_ref(), zwave)?;
-            enabled_adapters.push("zwave");
-        }
-
-        if let Some(matter) = config.matter.as_ref().filter(|section| section.enabled) {
-            start_matter_adapter(&supervisor, grants.as_ref(), matter)?;
-            enabled_adapters.push("matter");
-        }
-
-        if let Some(aladdin) = config.aladdin.as_ref().filter(|section| section.enabled) {
-            start_aladdin_adapter(
-                &supervisor,
-                grants.as_ref(),
-                aladdin,
-                vault_store.as_ref(),
-                config.homekit.as_ref().is_some_and(|hk| hk.enabled),
-            )
-            .await?;
-            enabled_adapters.push("aladdin");
-        }
-
-        if let Some(notify) = config.notify.as_ref().filter(|section| section.enabled) {
-            start_notify_adapter(&supervisor, grants.as_ref(), notify, vault_store.as_ref())?;
-            enabled_adapters.push("notify");
-        }
-
-        if let Some(presence) = config.presence.as_ref().filter(|section| section.enabled) {
-            start_presence_adapter(&supervisor, grants.as_ref(), presence)?;
-            enabled_adapters.push("presence");
-        }
-
-        if let Some(energy) = config.energy.as_ref().filter(|section| section.enabled) {
-            start_energy_adapter(&supervisor, grants.as_ref(), energy)?;
-            enabled_adapters.push("energy");
-        }
-
-        if let Some(weather) = config.weather.as_ref().filter(|section| section.enabled) {
-            start_weather_adapter(&supervisor, grants.as_ref(), weather, vault_store.as_ref())?;
-            enabled_adapters.push("weather");
-        }
-
-        if let Some(section) = config.config.as_ref().filter(|section| section.enabled) {
-            start_config_adapter(
-                &supervisor,
-                grants.as_ref(),
-                section,
-                &config.daemon.data_dir,
-            )
-            .await?;
-            enabled_adapters.push("config");
-        }
-
-        if let Some(section) = config.backup.as_ref().filter(|section| section.enabled) {
-            start_backup_adapter(
-                &supervisor,
-                grants.as_ref(),
-                section,
-                &config.daemon.data_dir,
-            )
-            .await?;
-            enabled_adapters.push("backup");
-        }
-
-        if let Some(section) = config
-            .diagnostics
-            .as_ref()
-            .filter(|section| section.enabled)
-        {
-            start_diagnostics_adapter(&supervisor, grants.as_ref(), section).await?;
-            enabled_adapters.push("diagnostics");
-        }
-
-        if let Some(section) = config.helpers.as_ref().filter(|section| section.enabled) {
-            start_helpers_adapter(&supervisor, grants.as_ref(), section).await?;
-            enabled_adapters.push("helpers");
-        }
-
-        if let Some(section) = config.shelly.as_ref().filter(|section| section.enabled) {
-            start_shelly_adapters(&supervisor, grants.as_ref(), section, vault_store.as_ref())
-                .await?;
-            enabled_adapters.push("shelly");
-        }
-
-        if let Some(section) = config.media.as_ref().filter(|section| section.enabled) {
-            start_media_adapter(&supervisor, grants.as_ref(), section, vault_store.as_ref())
-                .await?;
-            enabled_adapters.push("media");
-        }
-
-        if let Some(section) = config.calendar.as_ref().filter(|section| section.enabled) {
-            start_calendar_adapter(&supervisor, grants.as_ref(), section, vault_store.as_ref())
-                .await?;
-            enabled_adapters.push("calendar");
-        }
-
-        if let Some(section) = config.camera.as_ref().filter(|section| section.enabled) {
-            start_camera_adapters(&supervisor, grants.as_ref(), section)?;
-            enabled_adapters.push("camera");
-        }
-
-        if let Some(section) = config.voice.as_ref().filter(|section| section.enabled) {
-            start_voice_adapters(&supervisor, grants.as_ref(), section).await?;
-            enabled_adapters.push("voice");
-        }
-
-        if let Some(section) = config.zigbee.as_ref().filter(|section| section.enabled) {
-            start_zigbee_adapter(&supervisor, grants.as_ref(), section).await?;
-            enabled_adapters.push("zigbee");
-        }
-
-        if let Some(section) = config.sonos.as_ref().filter(|section| section.enabled) {
-            start_sonos_adapter(&supervisor, grants.as_ref(), section).await?;
-            enabled_adapters.push("sonos");
-        }
-
-        if let Some(section) = config.tplink.as_ref().filter(|section| section.enabled) {
-            start_tplink_adapters(&supervisor, grants.as_ref(), section, vault_store.as_ref())
-                .await?;
-            enabled_adapters.push("tplink");
-        }
-
-        if let Some(section) = config.wled.as_ref().filter(|section| section.enabled) {
-            start_wled_adapters(&supervisor, grants.as_ref(), section).await?;
-            enabled_adapters.push("wled");
-        }
-
-        if let Some(section) = config.lifx.as_ref().filter(|section| section.enabled) {
-            start_lifx_adapter(&supervisor, grants.as_ref(), section).await?;
-            enabled_adapters.push("lifx");
-        }
-
-        if let Some(section) = config.appletv.as_ref().filter(|section| section.enabled) {
-            start_appletv_adapter(&supervisor, grants.as_ref(), section).await?;
-            enabled_adapters.push("appletv");
-        }
-
-        if let Some(section) = config.cast.as_ref().filter(|section| section.enabled) {
-            start_cast_adapter(&supervisor, grants.as_ref(), section).await?;
-            enabled_adapters.push("cast");
-        }
-
-        if let Some(section) = config.unifi.as_ref().filter(|section| section.enabled) {
-            start_unifi_adapter(&supervisor, grants.as_ref(), section, vault_store.as_ref())
-                .await?;
-            enabled_adapters.push("unifi");
-        }
-
-        if let Some(section) = config.ble.as_ref().filter(|section| section.enabled) {
-            start_ble_adapter(&supervisor, grants.as_ref(), section).await?;
-            enabled_adapters.push("ble");
-        }
-
-        if let Some(section) = config.tv.as_ref().filter(|section| section.enabled) {
-            start_tv_adapter(&supervisor, grants.as_ref(), section, vault_store.as_ref()).await?;
-            enabled_adapters.push("tv");
-        }
-
-        if let Some(section) = config.tuya.as_ref().filter(|section| section.enabled) {
-            start_tuya_adapters(&supervisor, grants.as_ref(), section, vault_store.as_ref())
-                .await?;
-            enabled_adapters.push("tuya");
-        }
-
-        if let Some(section) = config.frigate.as_ref().filter(|section| section.enabled) {
-            start_frigate_adapters(&supervisor, grants.as_ref(), section, vault_store.as_ref())
-                .await?;
-            enabled_adapters.push("frigate");
-        }
-
-        if let Some(section) = config.solar.as_ref().filter(|section| section.enabled) {
-            start_solar_adapters(&supervisor, grants.as_ref(), section, vault_store.as_ref())
-                .await?;
-            enabled_adapters.push("solar");
-        }
-
-        if let Some(section) = config.ev.as_ref().filter(|section| section.enabled) {
-            start_ev_adapters(&supervisor, grants.as_ref(), section, vault_store.as_ref()).await?;
-            enabled_adapters.push("ev");
-        }
-
-        if let Some(section) = config
-            .irrigation
-            .as_ref()
-            .filter(|section| section.enabled)
-        {
-            start_irrigation_adapters(
-                &supervisor,
-                grants.as_ref(),
-                section,
-                vault_store.as_ref(),
-            )
-            .await?;
-            enabled_adapters.push("irrigation");
-        }
-
-        if let Some(section) = config.vacuum.as_ref().filter(|section| section.enabled) {
-            start_vacuum_adapters(&supervisor, grants.as_ref(), section).await?;
-            enabled_adapters.push("vacuum");
-        }
-
-        if let Some(section) = config.ups.as_ref().filter(|section| section.enabled) {
-            start_ups_adapter(&supervisor, grants.as_ref(), section).await?;
-            enabled_adapters.push("ups");
-        }
-
-        if let Some(section) = config.alarm.as_ref().filter(|section| section.enabled) {
-            start_alarm_adapter(&supervisor, grants.as_ref(), section, vault_store.as_ref())
-                .await?;
-            enabled_adapters.push("alarm");
-        }
-
-        if let Some(section) = config
-            .adaptive_lighting
-            .as_ref()
-            .filter(|section| section.enabled)
-        {
-            start_adaptive_lighting_adapter(&supervisor, grants.as_ref(), section).await?;
-            enabled_adapters.push("adaptive_lighting");
-        }
-
-        if let Some(section) = config.powercalc.as_ref().filter(|section| section.enabled) {
-            start_powercalc_adapter(&supervisor, grants.as_ref(), section).await?;
-            enabled_adapters.push("powercalc");
-        }
-
-        if let Some(section) = config.health.as_ref().filter(|section| section.enabled) {
-            start_health_adapter(&supervisor, grants.as_ref(), section).await?;
-            enabled_adapters.push("health");
-        }
-
-        if let Some(section) = config.scheduler.as_ref().filter(|section| section.enabled) {
-            start_scheduler_adapter(&supervisor, grants.as_ref(), section).await?;
-            enabled_adapters.push("scheduler");
-        }
-
-        if let Some(section) = config
-            .room_presence
-            .as_ref()
-            .filter(|section| section.enabled)
-        {
-            start_room_presence_adapter(&supervisor, grants.as_ref(), section).await?;
-            enabled_adapters.push("room_presence");
-        }
-
-        if let Some(section) = config.nest.as_ref().filter(|section| section.enabled) {
-            start_nest_adapter(&supervisor, grants.as_ref(), section, vault_store.as_ref()).await?;
-            enabled_adapters.push("nest");
-        }
-
-        if let Some(section) = config.sonoff.as_ref().filter(|section| section.enabled) {
-            start_sonoff_adapters(&supervisor, grants.as_ref(), section, vault_store.as_ref())
-                .await?;
-            enabled_adapters.push("sonoff");
-        }
-
-        if let Some(section) = config.meross.as_ref().filter(|section| section.enabled) {
-            start_meross_adapters(&supervisor, grants, section, vault_store.as_ref()).await?;
-            enabled_adapters.push("meross");
-        }
-
-        if let Some(section) = config.govee.as_ref().filter(|section| section.enabled) {
-            start_govee_adapter(&supervisor, grants.as_ref(), section).await?;
-            enabled_adapters.push("govee");
-        }
-
-        if let Some(section) = config.bambu.as_ref().filter(|section| section.enabled) {
-            start_bambu_adapters(&supervisor, grants, section, vault_store.as_ref()).await?;
-            enabled_adapters.push("bambu");
-        }
-
-        if let Some(section) = config.hvac.as_ref().filter(|section| section.enabled) {
-            start_hvac_adapters(&supervisor, grants.as_ref(), section, vault_store.as_ref())
-                .await?;
-            enabled_adapters.push("hvac");
-        }
-
-        if let Some(federation) = config.federation.as_ref() {
-            let federation_principals =
-                start_federation_adapters(&supervisor, grants.as_ref(), federation)?;
-            if !federation_principals.is_empty() {
-                enabled_adapters.push("federation");
+        // Integration status board, published as retained Facts by a hub-owned Adapter.
+        let integration_ids = configured_integrations(&config);
+        let (board_tx, board_rx) = watch::channel(StatusBoard::new());
+        let now = crate::supervise::now_ms();
+        board_tx.send_modify(|board| {
+            for id in &integration_ids {
+                board.insert((*id).to_string(), IntegrationStatus::starting(id, now));
             }
-        }
+        });
+        let status_adapter = IntegrationStatusAdapter::new(board_rx.clone())?;
+        let status_principal = start_guarded_root_adapter(
+            &supervisor,
+            grants.as_ref(),
+            Arc::new(status_adapter) as Arc<dyn Adapter>,
+        )?;
+        critical_adapters.push(status_principal);
 
-        let http_adapter = Arc::new(DaemonHttpAdapter::new(
-            config.daemon.bind_addr,
-            Arc::clone(&bus),
-            Arc::clone(&state_store),
-            root_token.as_str(),
-        )?);
+        // The HTTP listener comes up before any integration, so a slow or broken device
+        // never keeps the app from connecting.
+        let bind_addr = config.daemon.bind_addr;
+        let http_adapter = Arc::new(
+            DaemonHttpAdapter::new(
+                bind_addr,
+                Arc::clone(&bus),
+                Arc::clone(&state_store),
+                root_token.as_str(),
+            )
+            .map_err(|err| http_failed(bind_addr, err.into()))?,
+        );
         let mut bound_addr = http_adapter.bound_addr_watcher();
         let http_principal = start_guarded_root_adapter(
             &supervisor,
             grants.as_ref(),
             Arc::clone(&http_adapter) as Arc<dyn Adapter>,
         )?;
-        let http_addr =
-            wait_for_bound_addr(&supervisor, &http_principal, &mut bound_addr, "http").await?;
+        let http_addr = wait_for_bound_addr(&supervisor, &http_principal, &mut bound_addr, "http")
+            .await
+            .map_err(|err| http_failed(bind_addr, err))?;
         critical_adapters.push(http_principal);
-        enabled_adapters.push("http");
+
+        let ha_bridge: Arc<StdMutex<Option<HaBridgeStartup>>> = Arc::new(StdMutex::new(None));
+        let context = Arc::new(IntegrationContext {
+            supervisor: Arc::clone(&supervisor),
+            grants: Arc::clone(&grants),
+            config: Arc::new(config.clone()),
+            vault_store: vault_store.clone(),
+            ha_bridge: Arc::clone(&ha_bridge),
+        });
+        let start_fn: StartFn = Arc::new(move |id| {
+            let context = Arc::clone(&context);
+            Box::pin(async move {
+                let collected: Arc<StdMutex<Vec<PrincipalId>>> = Arc::default();
+                let result = STARTED_PRINCIPALS
+                    .scope(Arc::clone(&collected), start_integration(id, &context))
+                    .await;
+                let principals = collected
+                    .lock()
+                    .map(|list| list.clone())
+                    .unwrap_or_default();
+                StartAttempt {
+                    principals,
+                    result: result.map_err(|err| err.to_string()),
+                }
+            })
+        });
+        let (integration_stop_tx, integration_stop_rx) = watch::channel(false);
+        let integration_tasks = integration_ids
+            .iter()
+            .map(|id| {
+                tokio::spawn(supervise_integration(
+                    id,
+                    Arc::clone(&start_fn),
+                    Arc::clone(&supervisor),
+                    board_tx.clone(),
+                    integration_stop_rx.clone(),
+                ))
+            })
+            .collect::<Vec<_>>();
+
+        // Give every integration one attempt before reporting, so the banner says what
+        // actually happened instead of "starting" for everything.
+        let mut first_attempts = board_rx.clone();
+        let _ = tokio::time::timeout(
+            FIRST_ATTEMPT_WAIT,
+            first_attempts.wait_for(|board| {
+                board
+                    .values()
+                    .all(|status| status.state != IntegrationState::Starting)
+            }),
+        )
+        .await;
+        for (id, status) in board_rx.borrow().iter() {
+            if status.state == IntegrationState::Running {
+                if let Some(known) = integration_ids.iter().find(|known| **known == id.as_str()) {
+                    enabled_adapters.push(known);
+                }
+            }
+        }
+        if !enabled_adapters.contains(&"http") {
+            enabled_adapters.push("http");
+        }
 
         // Background watcher propagating CLI/DB principal revocations onto the live
         // GrantTable so GrantEpoch bumps immediately terminate active SSE streams (H1).
@@ -963,6 +1192,7 @@ impl DaemonRuntime {
             state_store,
             http_addr,
             root_token,
+            token_source: access.source,
             restore_report,
             clock_driver,
             recorder_handle,
@@ -970,12 +1200,38 @@ impl DaemonRuntime {
             critical_adapters,
             enabled_adapters,
             safety_profile: config.daemon.safety_profile,
-            ha_bridge_read_only,
-            ha_bridge_blocked_writes,
-            ha_bridge_status,
+            ha_bridge,
+            integrations: board_rx,
+            _integration_board: board_tx,
+            integration_stop_tx,
+            integration_tasks,
             revocation_stop_tx,
             revocation_task: Some(revocation_task),
+            _hub_lock: hub_lock,
         })
+    }
+}
+
+fn http_failed(bind_addr: SocketAddr, err: DaemonError) -> DaemonError {
+    let text = err.to_string();
+    if text.to_ascii_lowercase().contains("address already in use") {
+        hub_failed(
+            "HTTP listener",
+            "daemon.bind_addr",
+            format!("port {} is already in use by another program", bind_addr.port()),
+            format!(
+                "stop the other program (or another hub) using port {}, or set a different \
+                 port in [daemon] bind_addr",
+                bind_addr.port()
+            ),
+        )
+    } else {
+        hub_failed(
+            "HTTP listener",
+            "daemon.bind_addr",
+            text,
+            format!("check that this machine can listen on {bind_addr}"),
+        )
     }
 }
 
@@ -992,26 +1248,6 @@ fn ensure_private_dir(path: &FsPath) -> Result<(), DaemonError> {
     #[cfg(not(unix))]
     let _ = existed;
     Ok(())
-}
-
-fn provision_root_bearer(config: &DaemonConfig) -> Result<Zeroizing<String>, DaemonError> {
-    let token = if let Some(token) = config.daemon.root_token.as_deref() {
-        let provisioned =
-            provision_root_token(Some(token), None, false).map_err(DaemonError::Startup)?;
-        provisioned.token
-    } else if let Some(path) = config.daemon.root_token_file.as_deref() {
-        let provisioned =
-            provision_root_token(None, Some(path), false).map_err(DaemonError::Startup)?;
-        provisioned.token
-    } else {
-        generate_csprng_root_token().map_err(DaemonError::Startup)?
-    };
-    if token.starts_with("totem_cap_") {
-        return Err(DaemonError::Startup(
-            "root token must not begin with 'totem_cap_'".to_string(),
-        ));
-    }
-    Ok(Zeroizing::new(token))
 }
 
 fn bootstrap_root_grants(bus: &Arc<EventBus>) -> Result<(), DaemonError> {
@@ -1102,6 +1338,13 @@ fn start_guarded_root_adapter(
     // started non-setup adapter could subscribe without the Deny in place.
     deny_setup_step_receive(grants, &principal)?;
     supervisor.start_root_adapter(Arc::clone(&adapter))?;
+    // Inside an integration start attempt, remember the principal so its supervisor
+    // can watch it. Outside one (the hub's own parts) there is nothing to record.
+    let _ = STARTED_PRINCIPALS.try_with(|started| {
+        if let Ok(mut started) = started.lock() {
+            started.push(principal.clone());
+        }
+    });
     Ok(principal)
 }
 
@@ -1109,17 +1352,8 @@ fn start_vault_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     vault: &crate::config::VaultSection,
+    passphrase: &str,
 ) -> Result<(PrincipalId, Arc<VaultStore>), DaemonError> {
-    let passphrase = vault
-        .passphrase
-        .as_deref()
-        .filter(|p| !p.trim().is_empty())
-        .ok_or_else(|| {
-            adapter_failed(
-                "vault",
-                "vault.passphrase is required when Vault is enabled (refusing in-memory fallback)",
-            )
-        })?;
     let vault_store = VaultStore::encrypted_file(vault.path.clone(), passphrase.as_bytes())
         .map_err(|err| adapter_failed("vault", err))?;
     let vault_store = Arc::new(vault_store);
@@ -1340,12 +1574,17 @@ fn start_homekit_adapter(
     grants: &GrantTable,
     homekit: &crate::config::HomeKitSection,
 ) -> Result<(), DaemonError> {
-    let pairing_store = FilePairingStore::load_or_create(
-        &homekit.pairing_store_path,
-        None,
-        homekit.setup_code.clone(),
-    )
-    .map_err(|err| adapter_failed("homekit", err))?;
+    // The pairing store keeps the setup code. With none configured, a strong random code
+    // is generated the first time the store is created (`totemd homekit` prints it).
+    let setup_code = if homekit.setup_code.trim().is_empty() {
+        crate::homekit_setup::generate_setup_code()
+            .map_err(|err| adapter_failed("homekit", err))?
+    } else {
+        homekit.setup_code.clone()
+    };
+    let pairing_store =
+        FilePairingStore::load_or_create(&homekit.pairing_store_path, None, setup_code)
+            .map_err(|err| adapter_failed("homekit", err))?;
     let pairing_store: Arc<dyn PairingStore> = Arc::new(pairing_store);
 
     let advertiser: Arc<dyn Advertiser> = if homekit.advertise_mdns {

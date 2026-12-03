@@ -1,0 +1,508 @@
+//! Integration status: the pure half of how the hub keeps device integrations isolated.
+//!
+//! An *integration* is one configured section that talks to devices or services (Philips
+//! Hue, MQTT, a weather feed, ...). The hub's own parts (state store, vault, recorder,
+//! routines, clock, HTTP listener) are not integrations: they abort startup when they fail.
+//! An integration never does. It is marked failed, logged once in plain words and retried
+//! with a capped exponential backoff.
+//!
+//! This module holds only data and pure functions so every rule here is unit tested:
+//!
+//! - [`display_name`] maps every built-in integration id to the name people see.
+//! - [`IntegrationStatus`] is the `integration.status@1` payload published as a retained
+//!   Fact at `/system/integrations/<id>`.
+//! - [`Backoff`] is the retry schedule (5s doubling to 5min).
+//! - [`plain_failure`] turns an internal error chain into one readable sentence.
+
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+/// Schema name of the retained per-integration status Fact.
+pub const INTEGRATION_STATUS_SCHEMA: &str = "integration.status@1";
+
+/// Path prefix under which the hub publishes integration status Facts.
+pub const INTEGRATION_STATUS_PREFIX: &str = "/system/integrations";
+
+/// First retry delay after a failure.
+pub const BACKOFF_INITIAL: Duration = Duration::from_secs(5);
+
+/// Longest retry delay.
+pub const BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
+
+/// How long an integration must stay running before its backoff resets.
+pub const BACKOFF_RESET_AFTER: Duration = Duration::from_secs(60);
+
+/// Lifecycle state of one integration, exactly as it appears on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntegrationState {
+    /// The hub is connecting it for the first time.
+    Starting,
+    /// It is connected and working.
+    Running,
+    /// It stopped working; a retry is not scheduled yet.
+    Failed,
+    /// It stopped working and the hub will try again at `retry_at_ms`.
+    Retrying,
+    /// The hub is shutting down, or it was stopped on purpose.
+    Stopped,
+}
+
+impl IntegrationState {
+    /// Lower-case word used in logs and the startup banner.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Failed => "failed",
+            Self::Retrying => "retrying",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
+/// The `integration.status@1` payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntegrationStatus {
+    /// Configuration id, e.g. `hue`.
+    pub id: String,
+    /// Display name shown to people, e.g. `Philips Hue`.
+    pub name: String,
+    /// Current lifecycle state.
+    pub state: IntegrationState,
+    /// Plain-words explanation, present when something went wrong.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Unix milliseconds when `state` was entered.
+    pub since_ms: i64,
+    /// Unix milliseconds of the next retry, present while `state` is `retrying`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at_ms: Option<i64>,
+}
+
+impl IntegrationStatus {
+    /// A freshly configured integration that has not been started yet.
+    pub fn starting(id: &str, now_ms: i64) -> Self {
+        Self {
+            id: id.to_string(),
+            name: display_name(id).to_string(),
+            state: IntegrationState::Starting,
+            message: None,
+            since_ms: now_ms,
+            retry_at_ms: None,
+        }
+    }
+
+    /// Moves to `state`, stamping `since_ms` only when the state actually changes.
+    pub fn transition(
+        &mut self,
+        state: IntegrationState,
+        message: Option<String>,
+        retry_at_ms: Option<i64>,
+        now_ms: i64,
+    ) {
+        if self.state != state {
+            self.since_ms = now_ms;
+        }
+        self.state = state;
+        self.message = message;
+        self.retry_at_ms = retry_at_ms;
+    }
+
+    /// One banner/log line, e.g. `hue: could not reach the bridge (retrying in 30s)`.
+    pub fn problem_line(&self, now_ms: i64) -> Option<String> {
+        let message = match self.state {
+            IntegrationState::Failed | IntegrationState::Retrying => self
+                .message
+                .clone()
+                .unwrap_or_else(|| "stopped working".to_string()),
+            IntegrationState::Starting => "still connecting".to_string(),
+            IntegrationState::Running | IntegrationState::Stopped => return None,
+        };
+        let mut line = format!("{}: {}", self.id, lowercase_first(&message));
+        if let Some(retry_at) = self.retry_at_ms {
+            let wait = Duration::from_millis(u64::try_from(retry_at - now_ms).unwrap_or(0));
+            line.push_str(&format!(" (retrying in {})", human_duration(wait)));
+        }
+        Some(line)
+    }
+}
+
+/// Retry schedule: 5s, 10s, 20s, ... capped at 5 minutes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Backoff {
+    next: Duration,
+}
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Self {
+            next: BACKOFF_INITIAL,
+        }
+    }
+}
+
+impl Backoff {
+    /// Returns the delay before the next attempt and doubles the following one.
+    pub fn next_delay(&mut self) -> Duration {
+        let delay = self.next;
+        self.next = self.next.saturating_mul(2).min(BACKOFF_MAX);
+        delay
+    }
+
+    /// Starts over at the initial delay after a healthy run.
+    pub fn reset(&mut self) {
+        self.next = BACKOFF_INITIAL;
+    }
+}
+
+/// Every integration id the hub knows, in startup order.
+///
+/// The hub's own parts (`state`, `vault`, `recorder`, `clock`, `flows`, `http`) are not
+/// listed: they are never retried and abort startup instead.
+pub const INTEGRATION_IDS: &[&str] = &[
+    "sun",
+    "discovery",
+    "setup",
+    "ha_bridge",
+    "hue",
+    "lutron",
+    "insteon",
+    "homekit",
+    "homekit_controller",
+    "http",
+    "mqtt",
+    "esphome",
+    "zwave",
+    "matter",
+    "aladdin",
+    "notify",
+    "presence",
+    "energy",
+    "weather",
+    "config",
+    "backup",
+    "diagnostics",
+    "helpers",
+    "shelly",
+    "media",
+    "calendar",
+    "camera",
+    "voice",
+    "zigbee",
+    "sonos",
+    "tplink",
+    "wled",
+    "lifx",
+    "appletv",
+    "cast",
+    "unifi",
+    "ble",
+    "tv",
+    "tuya",
+    "frigate",
+    "solar",
+    "ev",
+    "irrigation",
+    "vacuum",
+    "ups",
+    "alarm",
+    "adaptive_lighting",
+    "powercalc",
+    "health",
+    "scheduler",
+    "room_presence",
+    "nest",
+    "sonoff",
+    "meross",
+    "govee",
+    "bambu",
+    "hvac",
+    "federation",
+];
+
+/// The name people see for a built-in integration id.
+///
+/// Unknown ids fall back to the id itself so a new section is never shown blank.
+pub fn display_name(id: &str) -> &str {
+    match id {
+        "sun" => "Sunrise and sunset",
+        "discovery" => "Device discovery",
+        "setup" => "Guided setup",
+        "ha_bridge" => "Home Assistant",
+        "hue" => "Philips Hue",
+        "lutron" => "Lutron Caseta",
+        "insteon" => "Insteon",
+        "homekit" => "Apple Home",
+        "homekit_controller" => "HomeKit accessories",
+        "http" => "Webhooks and web polling",
+        "mqtt" => "MQTT",
+        "esphome" => "ESPHome",
+        "zwave" => "Z-Wave",
+        "matter" => "Matter",
+        "aladdin" => "Genie Aladdin Connect",
+        "notify" => "Notifications",
+        "presence" => "Presence",
+        "energy" => "Energy",
+        "weather" => "Weather",
+        "config" => "Home layout",
+        "backup" => "Backups",
+        "diagnostics" => "Diagnostics",
+        "helpers" => "Helpers",
+        "shelly" => "Shelly",
+        "media" => "Media players",
+        "calendar" => "Calendar",
+        "camera" => "Cameras",
+        "voice" => "Voice control",
+        "zigbee" => "Zigbee",
+        "sonos" => "Sonos",
+        "tplink" => "TP-Link Kasa and Tapo",
+        "wled" => "WLED",
+        "lifx" => "LIFX",
+        "appletv" => "Apple TV",
+        "cast" => "Google Cast",
+        "unifi" => "UniFi",
+        "ble" => "Bluetooth sensors",
+        "tv" => "Smart TVs",
+        "tuya" => "Tuya",
+        "frigate" => "Frigate cameras",
+        "solar" => "Solar and smart meters",
+        "ev" => "EV chargers",
+        "irrigation" => "Irrigation",
+        "vacuum" => "Robot vacuums",
+        "ups" => "Battery backup (UPS)",
+        "alarm" => "Alarm panel",
+        "adaptive_lighting" => "Adaptive lighting",
+        "powercalc" => "Power estimates",
+        "health" => "Home health",
+        "scheduler" => "Schedules",
+        "room_presence" => "Room presence",
+        "nest" => "Google Nest",
+        "sonoff" => "Sonoff",
+        "meross" => "Meross",
+        "govee" => "Govee",
+        "bambu" => "Bambu Lab printers",
+        "hvac" => "Heating and cooling",
+        "federation" => "Linked hubs",
+        other => other,
+    }
+}
+
+/// Turns an internal error chain into one sentence a person can act on.
+///
+/// Error chains from the integration crates nest wrappers such as
+/// `adapter 'hue' failed: adapter error: failed to bind ...`. Those wrappers are
+/// developer vocabulary, so they are stripped; a known cause (connection refused,
+/// timeout, DNS, permissions, missing file) is rephrased, and anything else keeps the
+/// innermost message with a capital first letter.
+pub fn plain_failure(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let known = [
+        ("connection refused", "Could not connect: nothing is answering at that address"),
+        ("timed out", "Could not connect: the device did not answer in time"),
+        ("did not become ready", "Could not connect: the device did not answer in time"),
+        ("no route to host", "Could not connect: that address cannot be reached from this network"),
+        ("network is unreachable", "Could not connect: that address cannot be reached from this network"),
+        ("failed to lookup address", "Could not connect: the device name could not be found on the network"),
+        ("name or service not known", "Could not connect: the device name could not be found on the network"),
+        ("nodename nor servname", "Could not connect: the device name could not be found on the network"),
+        ("permission denied", "Permission denied while opening a file or device"),
+        ("no such file or directory", "A file or device it needs does not exist"),
+        ("not found in vault", "A saved sign-in it needs is missing from the vault"),
+        ("certificate", "The device's security certificate was not accepted"),
+        ("address already in use", "Its network port is already in use by another program"),
+        ("unauthorized", "The device refused the saved sign-in"),
+    ];
+    for (needle, sentence) in known {
+        if lower.contains(needle) {
+            return sentence.to_string();
+        }
+    }
+
+    let mut rest = raw.trim();
+    loop {
+        let before = rest;
+        for prefix in [
+            "startup failed: ",
+            "configuration error: ",
+            "core error: ",
+            "adapter error: ",
+            "i/o error: ",
+        ] {
+            if let Some(stripped) = rest.strip_prefix(prefix) {
+                rest = stripped;
+            }
+        }
+        if let Some(after) = rest.strip_prefix("adapter '") {
+            if let Some(idx) = after.find("' failed: ") {
+                rest = &after[idx + "' failed: ".len()..];
+            }
+        }
+        if rest == before {
+            break;
+        }
+    }
+    let rest = rest.trim().trim_end_matches('.');
+    if rest.is_empty() {
+        return "Stopped working for an unknown reason".to_string();
+    }
+    let mut out = String::with_capacity(rest.len());
+    let mut chars = rest.chars();
+    if let Some(first) = chars.next() {
+        out.extend(first.to_uppercase());
+    }
+    out.push_str(chars.as_str());
+    out
+}
+
+/// `30s`, `2m`, `5m`, `1m 30s`.
+pub fn human_duration(duration: Duration) -> String {
+    let secs = duration.as_secs().max(if duration.is_zero() { 0 } else { 1 });
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    let (minutes, seconds) = (secs / 60, secs % 60);
+    if seconds == 0 {
+        format!("{minutes}m")
+    } else {
+        format!("{minutes}m {seconds}s")
+    }
+}
+
+fn lowercase_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => {
+            let mut out: String = first.to_lowercase().collect();
+            out.push_str(chars.as_str());
+            out
+        }
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_doubles_from_five_seconds_and_caps_at_five_minutes() {
+        let mut backoff = Backoff::default();
+        let delays: Vec<u64> = (0..9).map(|_| backoff.next_delay().as_secs()).collect();
+        assert_eq!(delays, vec![5, 10, 20, 40, 80, 160, 300, 300, 300]);
+        backoff.reset();
+        assert_eq!(backoff.next_delay(), BACKOFF_INITIAL);
+    }
+
+    #[test]
+    fn every_builtin_integration_has_a_human_display_name() {
+        for id in INTEGRATION_IDS {
+            let name = display_name(id);
+            assert_ne!(name, *id, "integration '{id}' needs a display name");
+            assert!(
+                name.chars().next().is_some_and(char::is_uppercase),
+                "display name '{name}' must start with a capital"
+            );
+            assert!(!name.contains("adapter") && !name.contains("Adapter"));
+        }
+        assert_eq!(display_name("hue"), "Philips Hue");
+        assert_eq!(display_name("ha_bridge"), "Home Assistant");
+        assert_eq!(display_name("something-new"), "something-new");
+    }
+
+    #[test]
+    fn integration_ids_are_unique_valid_path_segments() {
+        let mut seen = std::collections::BTreeSet::new();
+        for id in INTEGRATION_IDS {
+            assert!(seen.insert(*id), "duplicate integration id '{id}'");
+            assert!(id
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c == '_' || c.is_ascii_digit()));
+        }
+    }
+
+    #[test]
+    fn status_payload_matches_the_wire_contract() {
+        let mut status = IntegrationStatus::starting("hue", 1_000);
+        let json = serde_json::to_value(&status).expect("serializes");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "id": "hue",
+                "name": "Philips Hue",
+                "state": "starting",
+                "since_ms": 1000
+            })
+        );
+
+        status.transition(
+            IntegrationState::Retrying,
+            Some("Could not reach the bridge at 192.0.2.5".to_string()),
+            Some(31_000),
+            1_000,
+        );
+        let json = serde_json::to_value(&status).expect("serializes");
+        assert_eq!(json["state"], "retrying");
+        assert_eq!(json["message"], "Could not reach the bridge at 192.0.2.5");
+        assert_eq!(json["retry_at_ms"], 31_000);
+        assert_eq!(json["since_ms"], 1_000);
+    }
+
+    #[test]
+    fn transition_keeps_since_when_the_state_does_not_change() {
+        let mut status = IntegrationStatus::starting("mqtt", 10);
+        status.transition(IntegrationState::Running, None, None, 20);
+        assert_eq!(status.since_ms, 20);
+        status.transition(IntegrationState::Running, None, None, 30);
+        assert_eq!(status.since_ms, 20);
+        status.transition(IntegrationState::Retrying, None, Some(99), 40);
+        assert_eq!(status.since_ms, 40);
+        status.transition(IntegrationState::Running, None, None, 50);
+        assert_eq!(status.retry_at_ms, None);
+        assert_eq!(status.message, None);
+    }
+
+    #[test]
+    fn problem_line_reads_like_the_banner() {
+        let mut status = IntegrationStatus::starting("hue", 0);
+        status.transition(
+            IntegrationState::Retrying,
+            Some("Could not reach the bridge at 192.0.2.5".to_string()),
+            Some(30_000),
+            0,
+        );
+        assert_eq!(
+            status.problem_line(0).as_deref(),
+            Some("hue: could not reach the bridge at 192.0.2.5 (retrying in 30s)")
+        );
+        status.transition(IntegrationState::Running, None, None, 1);
+        assert_eq!(status.problem_line(1), None);
+    }
+
+    #[test]
+    fn plain_failure_strips_developer_wrappers() {
+        assert_eq!(
+            plain_failure("adapter 'notify' failed: notify secret handle 'secret://x' not found in Vault"),
+            "A saved sign-in it needs is missing from the vault"
+        );
+        assert_eq!(
+            plain_failure("I/O: Connection refused (os error 61)"),
+            "Could not connect: nothing is answering at that address"
+        );
+        assert_eq!(
+            plain_failure("adapter 'shelly' failed: adapter error: unsupported shelly family 'x'"),
+            "Unsupported shelly family 'x'"
+        );
+        assert_eq!(plain_failure("   "), "Stopped working for an unknown reason");
+    }
+
+    #[test]
+    fn human_durations_are_short() {
+        assert_eq!(human_duration(Duration::from_secs(5)), "5s");
+        assert_eq!(human_duration(Duration::from_millis(400)), "1s");
+        assert_eq!(human_duration(Duration::ZERO), "0s");
+        assert_eq!(human_duration(Duration::from_secs(120)), "2m");
+        assert_eq!(human_duration(Duration::from_secs(90)), "1m 30s");
+    }
+}
