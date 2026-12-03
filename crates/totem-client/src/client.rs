@@ -1424,7 +1424,7 @@ mod tests {
                 "/v1/devices",
                 route(json!({"devices": [{"id": Uuid::now_v7(), "path": "/home/kitchen/pendants",
                     "name": "Pendants", "room": "Kitchen", "integration": "hue", "kind": "light",
-                    "available": true, "summary": "On · 55%",
+                    "available": true, "summary": "On, 55%",
                     "state": {"on": true, "brightness": 0.55},
                     "capabilities": ["brightness@1", "switch@1"]}]})),
             )
@@ -1463,7 +1463,7 @@ mod tests {
             "Philips Hue"
         );
         let devices = client.list_devices().await.unwrap().devices;
-        assert_eq!(devices[0].summary, "On · 55%");
+        assert_eq!(devices[0].summary, "On, 55%");
         assert_eq!(
             devices[0].kind,
             totem_protocol::DeviceKind::Light

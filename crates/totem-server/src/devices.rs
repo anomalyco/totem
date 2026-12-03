@@ -694,7 +694,7 @@ fn project_alarm(facts: &Facts<'_>, p: &mut Projection) {
         "disarmed" => "Disarmed".to_owned(),
         "triggered" => "Triggered".to_owned(),
         armed if armed.starts_with("armed_") => {
-            format!("Armed · {}", sentence_word(&armed["armed_".len()..]))
+            format!("Armed {}", armed["armed_".len()..].replace(['_', '-'], " "))
         }
         other => sentence_word(other),
     };
@@ -909,7 +909,7 @@ pub fn derive_device(record: &ThingRecord, retained: Option<&BTreeMap<String, Va
     } else if projection.parts.is_empty() {
         NO_DATA.to_owned()
     } else {
-        projection.parts.join(" · ")
+        projection.parts.join(", ")
     };
 
     let mut capabilities: Vec<SchemaName> = record
@@ -1115,7 +1115,7 @@ mod tests {
             ],
         );
         assert_eq!(d.kind, DeviceKind::Light);
-        assert_eq!(d.summary, "On · 55%");
+        assert_eq!(d.summary, "On, 55%");
         assert_eq!(d.state["on"], json!(true));
         assert_eq!(d.state["brightness"], json!(0.55));
         let percent_scale = device(
@@ -1149,7 +1149,7 @@ mod tests {
             ],
         );
         assert_eq!(clear.state["detected"], json!(false));
-        assert_eq!(clear.summary, "Clear · Battery 90%");
+        assert_eq!(clear.summary, "Clear, Battery 90%");
 
         let leak = record("/home/utility/leak", &["leak@1"], &[], None);
         assert_eq!(
@@ -1179,7 +1179,7 @@ mod tests {
         );
         assert_eq!(irrigation.kind, DeviceKind::Valve);
         assert_eq!(irrigation.state["active"], json!(true));
-        assert_eq!(irrigation.summary, "Running · 5 min left");
+        assert_eq!(irrigation.summary, "Running, 5 min left");
         let homekit = device(&rec, &[("valve", json!({"on": false, "in_use": false}))]);
         assert_eq!(homekit.state["active"], json!(false));
         assert_eq!(homekit.summary, "Off");
@@ -1193,7 +1193,7 @@ mod tests {
             &[("blind", json!({"position": 40, "state": "stopped"}))],
         );
         assert_eq!(d.kind, DeviceKind::Cover);
-        assert_eq!(d.summary, "Open · 40%");
+        assert_eq!(d.summary, "Open, 40%");
         assert_eq!(d.state["position"], json!(0.4));
 
         let garage = record(
@@ -1227,7 +1227,7 @@ mod tests {
                 json!({"mode": "heat", "target_celsius": 21.0, "current_celsius": 19.46}),
             )],
         );
-        assert_eq!(words.summary, "Heat · 21 °C");
+        assert_eq!(words.summary, "Heat, 21 °C");
         assert_eq!(words.state["current_celsius"], json!(19.46));
         let numbers = device(
             &rec,
@@ -1236,7 +1236,7 @@ mod tests {
                 json!({"target_mode": 2, "target_temp": 23.5, "current_temp": 25}),
             )],
         );
-        assert_eq!(numbers.summary, "Cool · 23.5 °C");
+        assert_eq!(numbers.summary, "Cool, 23.5 °C");
         assert_eq!(numbers.state["mode"], json!("cool"));
     }
 
@@ -1245,7 +1245,7 @@ mod tests {
         let fan = record("/home/bedroom/fan", &["fan@1"], &[], None);
         assert_eq!(
             device(&fan, &[("fan", json!({"on": true, "speed": 40}))]).summary,
-            "On · 40%"
+            "On, 40%"
         );
 
         let outlet = record("/home/office/desk", &["outlet@1", "power@1"], &[], None);
@@ -1257,7 +1257,7 @@ mod tests {
             ],
         );
         assert_eq!(o.kind, DeviceKind::Outlet);
-        assert_eq!(o.summary, "On · 12.4 W");
+        assert_eq!(o.summary, "On, 12.4 W");
 
         let media = record("/home/living/speaker", &["media_player@1"], &[], None);
         let m = device(
@@ -1268,7 +1268,7 @@ mod tests {
             )],
         );
         assert_eq!(m.kind, DeviceKind::MediaPlayer);
-        assert_eq!(m.summary, "Playing · Morning");
+        assert_eq!(m.summary, "Playing, Morning");
         assert_eq!(m.state["volume"], json!(0.35));
 
         let camera = record("/home/porch/camera", &["camera.status@1"], &[], None);
@@ -1291,7 +1291,7 @@ mod tests {
                 ("battery", json!({"level": 15, "low": true})),
             ],
         );
-        assert_eq!(v.summary, "Cleaning · Battery 15%");
+        assert_eq!(v.summary, "Cleaning, Battery 15%");
 
         let alarm = record("/home/hall/panel", &["security_system@1"], &[], None);
         assert_eq!(
@@ -1303,7 +1303,7 @@ mod tests {
                 )]
             )
             .summary,
-            "Armed · Away"
+            "Armed away"
         );
         assert_eq!(
             device(&alarm, &[("security_system", json!({"state": "alarm"}))]).summary,
@@ -1319,7 +1319,7 @@ mod tests {
             )],
         );
         assert_eq!(p.kind, DeviceKind::Printer);
-        assert_eq!(p.summary, "Printing · 42%");
+        assert_eq!(p.summary, "Printing, 42%");
 
         let climate = record(
             "/home/hall/climate",
@@ -1336,7 +1336,7 @@ mod tests {
                 ]
             )
             .summary,
-            "21.5 °C · 45%"
+            "21.5 °C, 45%"
         );
         let contact = record("/home/hall/window-sensor", &["contact@1"], &[], None);
         assert_eq!(

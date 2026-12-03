@@ -356,7 +356,7 @@ async fn devices_and_rooms_show_known_state_and_unknown_as_no_data() {
         [
             ("Front Door", "Hall", DeviceKind::Lock, false, "No data"),
             ("Smoke Alarm", "Hall", DeviceKind::Sensor, true, "Clear"),
-            ("Pendants", "Kitchen", DeviceKind::Light, true, "On · 55%"),
+            ("Pendants", "Kitchen", DeviceKind::Light, true, "On, 55%"),
         ]
     );
     let pendants = &devices.devices[2];
