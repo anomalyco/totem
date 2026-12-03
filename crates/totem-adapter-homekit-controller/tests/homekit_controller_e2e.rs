@@ -1967,7 +1967,25 @@ async fn projects_every_supported_service_from_a_paired_bridge() {
         .next_fact_matching("/homekit/fan", fan(), FACT_TIMEOUT)
         .await
         .expect("initial fan@1 Fact");
-    assert_eq!(fan_fact.payload, json!({ "on": false, "speed": 0.0 }));
+    // `Active` (B0) and `RotationSpeed` (29) are always present; `RotationDirection`
+    // (28), `SwingMode` (B6), `CurrentFanState` (AF) and `TargetFanState` (BF) are
+    // optional, so they only appear when the accessory advertises them.
+    assert_eq!(fan_fact.payload["on"], json!(false));
+    assert_eq!(fan_fact.payload["speed"], json!(0.0));
+    for optional in ["direction", "swing", "state", "mode"] {
+        if let Some(value) = fan_fact.payload.get(optional) {
+            assert!(
+                !value.is_null(),
+                "an advertised fan characteristic must never project a null {optional}"
+            );
+        }
+    }
+    if fan_fact.payload.get("direction").is_some() {
+        assert_eq!(fan_fact.payload["direction"], json!("clockwise"));
+    }
+    if fan_fact.payload.get("swing").is_some() {
+        assert_eq!(fan_fact.payload["swing"], json!(false));
+    }
 
     // --- Outlet (47) -> outlet@1 ---
     let outlet_fact = controller_harness
@@ -2018,10 +2036,33 @@ async fn projects_every_supported_service_from_a_paired_bridge() {
         .next_fact_matching("/homekit/blind", blind(), FACT_TIMEOUT)
         .await
         .expect("initial blind@1 Fact");
-    assert_eq!(
-        blind_fact.payload,
-        json!({ "position": 0, "target_position": 0, "state": "stopped" })
-    );
+    // Position, target position and travel state are always present; tilt and
+    // obstruction are optional HAP characteristics, so they only appear when the
+    // accessory advertises them.
+    assert_eq!(blind_fact.payload["position"], json!(0));
+    assert_eq!(blind_fact.payload["target_position"], json!(0));
+    assert_eq!(blind_fact.payload["state"], json!("stopped"));
+    for optional in [
+        "obstructed",
+        "tilt",
+        "target_tilt",
+        "vertical_tilt",
+        "target_vertical_tilt",
+    ] {
+        if let Some(value) = blind_fact.payload.get(optional) {
+            assert!(
+                !value.is_null(),
+                "an advertised covering characteristic must never project a null {optional}"
+            );
+        }
+    }
+    // A level tilt (0 arcdegrees) normalizes to the 50% midpoint.
+    if blind_fact.payload.get("tilt").is_some() {
+        assert_eq!(blind_fact.payload["tilt"], json!(50.0));
+    }
+    if blind_fact.payload.get("obstructed").is_some() {
+        assert_eq!(blind_fact.payload["obstructed"], json!(false));
+    }
 
     // --- Garage Door Opener (41) -> cover@1 with obstruction and target state ---
     // `cover@1` is Critical, so its retained Fact only becomes observable once the

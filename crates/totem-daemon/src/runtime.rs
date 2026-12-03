@@ -63,6 +63,9 @@ use totem_adapter_homekit::{
 use totem_adapter_homekit_controller::{
     FileControllerStore, HomeKitControllerAdapter, HomeKitControllerConfig,
 };
+use totem_adapter_http::{
+    HttpAdapter, PayloadMapping, PollTargetConfig, UnifiedHttpConfig, WebhookEndpointConfig,
+};
 use totem_adapter_hue::{HueAdapter, HueAdapterConfig};
 use totem_adapter_insteon::{InsteonAdapter, InsteonConfig, SerialPortTransport};
 use totem_adapter_lifx::{LifxAdapter, LifxAdapterConfig};
@@ -578,6 +581,26 @@ impl DaemonRuntime {
         {
             start_homekit_controller_adapter(&supervisor, grants.as_ref(), controller)?;
             enabled_adapters.push("homekit_controller");
+        }
+
+        // `[[homekit_controllers]]` adds any number of further accessories; each entry
+        // is an independent Controller instance with its own pairing store and prefix.
+        let mut extra_controllers = 0usize;
+        for controller in config
+            .homekit_controllers
+            .iter()
+            .filter(|section| section.enabled)
+        {
+            start_homekit_controller_adapter(&supervisor, grants.as_ref(), controller)?;
+            extra_controllers += 1;
+        }
+        if extra_controllers > 0 {
+            enabled_adapters.push("homekit_controllers");
+        }
+
+        if let Some(section) = config.http.as_ref().filter(|section| section.enabled) {
+            start_http_adapter(&supervisor, grants.as_ref(), section).await?;
+            enabled_adapters.push("http");
         }
 
         if let Some(mqtt) = config.mqtt.as_ref().filter(|section| section.enabled) {
@@ -1215,6 +1238,120 @@ fn start_homekit_controller_adapter(
     let adapter = HomeKitControllerAdapter::build(config, Arc::new(store))
         .map_err(|err| adapter_failed("homekit-controller", err))?;
     start_guarded_root_adapter(supervisor, grants, adapter.app() as Arc<dyn Adapter>)?;
+    Ok(())
+}
+
+/// Builds the unified HTTP Adapter (inbound HMAC webhooks + clock-driven polling).
+///
+/// The Adapter is `PrincipalKind::ExternalUntrusted` by construction, so every Event
+/// it produces carries tainted provenance and `totem-core`'s guard applies to any
+/// downstream physical action. Nothing here resolves a `secret://` handle: the
+/// webhook HMAC secrets arrive already expanded from the environment by
+/// [`crate::config::DaemonConfig::from_toml_str_with_env`], and the poll targets only
+/// *declare* their handles so the manifest advertises the capability.
+fn build_http_adapter(http: &crate::config::HttpSection) -> Result<Arc<dyn Adapter>, DaemonError> {
+    let owned_prefix = TotemPath::new(http.owned_prefix.as_str())?;
+    let principal = PrincipalId::new(format!("/adapters/{}", http.name.trim()))
+        .map_err(|err| adapter_failed("http", err))?;
+
+    let webhooks = http
+        .webhooks
+        .iter()
+        .map(|webhook| {
+            let mapping = build_payload_mapping(&webhook.mapping)?;
+            let mut endpoint = WebhookEndpointConfig::new(
+                webhook.route_id.clone(),
+                TotemPath::new(webhook.thing_path.as_str())?,
+                mapping,
+            )
+            .with_signature_header(webhook.signature_header.clone())
+            .with_timestamp_header(webhook.timestamp_header.clone())
+            .with_replay_window_secs(webhook.replay_window_secs);
+            if let Some(secret) = webhook
+                .secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|secret| !secret.is_empty())
+            {
+                endpoint = endpoint.with_hmac_secret(secret.as_bytes().to_vec());
+            }
+            if let Some(handle) = webhook.secret_handle.as_deref() {
+                endpoint = endpoint.with_secret_handle(handle.to_string());
+            }
+            Ok(endpoint)
+        })
+        .collect::<Result<Vec<_>, DaemonError>>()?;
+
+    let poll_targets = http
+        .poll_targets
+        .iter()
+        .map(|target| {
+            let mapping = build_payload_mapping(&target.mapping)?;
+            let mut poll = PollTargetConfig::new(
+                target.name.clone(),
+                target.url.clone(),
+                TotemPath::new(target.thing_path.as_str())?,
+                mapping,
+            )
+            .with_every_n_ticks(target.every_n_ticks)
+            .with_max_response_bytes(target.max_response_bytes)
+            .with_change_only(target.change_only);
+            for (key, value) in &target.headers {
+                poll = poll.with_header(key.clone(), value.clone());
+            }
+            if let Some(handle) = target.secret_handle.as_deref() {
+                poll = poll.with_secret_handle(handle.to_string());
+            }
+            Ok(poll)
+        })
+        .collect::<Result<Vec<_>, DaemonError>>()?;
+
+    let mut config = UnifiedHttpConfig::new(http.bind_addr, webhooks, poll_targets);
+    config.name = http.name.clone();
+    config.principal = principal;
+    config.owned_prefix = owned_prefix;
+    config.clock_path_glob = PathGlob::new(&http.clock_glob)?;
+    config.max_webhook_body_bytes = http.max_webhook_body_bytes;
+    if !http.allowed_cidrs.is_empty() {
+        config.egress = EgressRule::LocalOnly {
+            cidrs: http.allowed_cidrs.clone(),
+        };
+    }
+
+    Ok(Arc::new(HttpAdapter::new(config)))
+}
+
+/// Converts a declarative [`crate::config::HttpMappingSection`] into the Adapter's
+/// [`PayloadMapping`].
+fn build_payload_mapping(
+    mapping: &crate::config::HttpMappingSection,
+) -> Result<PayloadMapping, DaemonError> {
+    let schema =
+        SchemaName::parse(mapping.schema.as_str()).map_err(|err| adapter_failed("http", err))?;
+    let mut out = PayloadMapping::new(schema);
+    for (output, selector) in &mapping.fields {
+        if mapping.optional_fields.contains(output) {
+            out = out.with_optional_field(output.clone(), selector.clone());
+        } else {
+            out = out.with_field(output.clone(), selector.clone());
+        }
+    }
+    for (key, value) in &mapping.static_fields {
+        out = out.with_static_field(key.clone(), value.clone());
+    }
+    if let Some(selector) = &mapping.idempotency_field {
+        out = out.with_idempotency_field(selector.clone());
+    }
+    Ok(out)
+}
+
+async fn start_http_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    http: &crate::config::HttpSection,
+) -> Result<(), DaemonError> {
+    let adapter = build_http_adapter(http)?;
+    start_guarded_root_adapter(supervisor, grants, adapter)?;
     Ok(())
 }
 
@@ -3335,5 +3472,109 @@ mod tests {
 
         assert_eq!(setup_step_denies(grants, &setup_principal), 0);
         assert!(grants.list_for_principal(&setup_principal).is_empty());
+    }
+
+    /// Builds a daemon `[http]` section with one webhook and one poll target.
+    fn http_section() -> crate::config::HttpSection {
+        let mut section = crate::config::HttpSection {
+            enabled: true,
+            name: "http-unit".to_string(),
+            owned_prefix: "/adapters/http-unit".to_string(),
+            max_webhook_body_bytes: 4096,
+            ..crate::config::HttpSection::default()
+        };
+        section.webhooks.push(crate::config::HttpWebhookSection {
+            route_id: "doorbell".to_string(),
+            thing_path: "/adapters/http-unit/doorbell".to_string(),
+            secret: Some("unit-http-webhook-secret".to_string()),
+            secret_handle: Some("secret://http/doorbell".to_string()),
+            replay_window_secs: Some(300),
+            mapping: crate::config::HttpMappingSection {
+                schema: "doorbell.ring@1".to_string(),
+                fields: [("event".to_string(), "event".to_string())]
+                    .into_iter()
+                    .collect(),
+                ..crate::config::HttpMappingSection::default()
+            },
+            ..crate::config::HttpWebhookSection::default()
+        });
+        section
+            .poll_targets
+            .push(crate::config::HttpPollTargetSection {
+                name: "weather".to_string(),
+                url: "https://192.0.2.60/weather.json".to_string(),
+                thing_path: "/adapters/http-unit/weather".to_string(),
+                every_n_ticks: 5,
+                mapping: crate::config::HttpMappingSection {
+                    schema: "weather.reading@1".to_string(),
+                    fields: [("temperature".to_string(), "current.temp_c".to_string())]
+                        .into_iter()
+                        .collect(),
+                    optional_fields: vec!["temperature".to_string()],
+                    ..crate::config::HttpMappingSection::default()
+                },
+                ..crate::config::HttpPollTargetSection::default()
+            });
+        section
+    }
+
+    /// The unified HTTP Adapter is built from the daemon `[http]` section and started
+    /// under the same guarded root path as every other built-in Adapter.
+    #[tokio::test]
+    async fn http_adapter_is_built_and_started_from_the_daemon_section() {
+        let bus = EventBus::new("http-adapter-bus");
+        let supervisor = Supervisor::new(Arc::clone(&bus));
+
+        let adapter = build_http_adapter(&http_section()).expect("build http adapter");
+        let manifest = adapter.manifest().clone();
+        assert_eq!(manifest.name, "http-unit");
+        assert_eq!(
+            manifest.principal,
+            PrincipalId::new("/adapters/http-unit").expect("valid principal")
+        );
+        assert_eq!(manifest.owned_prefix.as_str(), "/adapters/http-unit");
+        // Every Event this Adapter produces is tainted, so the guard applies downstream.
+        assert_eq!(manifest.principal_kind, PrincipalKind::ExternalUntrusted);
+        assert!(manifest
+            .schemas_emitted
+            .iter()
+            .any(|schema| schema.as_str() == "doorbell.ring@1"));
+        assert!(manifest
+            .schemas_emitted
+            .iter()
+            .any(|schema| schema.as_str() == "weather.reading@1"));
+        // Poll targets make the Adapter accept `clock.tick@1`.
+        assert!(manifest
+            .schemas_accepted
+            .iter()
+            .any(|schema| schema.as_str() == "clock.tick@1"));
+
+        let principal = start_guarded_root_adapter(
+            &supervisor,
+            bus.grants().as_ref(),
+            Arc::clone(&adapter) as Arc<dyn Adapter>,
+        )
+        .expect("guarded start");
+        assert_eq!(principal, manifest.principal);
+        assert_eq!(setup_step_denies(bus.grants().as_ref(), &principal), 1);
+
+        supervisor.shutdown_all();
+    }
+
+    /// An unparsable schema name or path in the `[http]` section fails the build
+    /// instead of silently starting an Adapter that can never register its Things.
+    #[test]
+    fn http_adapter_build_fails_closed_on_invalid_sections() {
+        let mut bad_schema = http_section();
+        bad_schema.webhooks[0].mapping.schema = "unversioned".to_string();
+        assert!(build_http_adapter(&bad_schema).is_err());
+
+        let mut bad_path = http_section();
+        bad_path.poll_targets[0].thing_path = "relative".to_string();
+        assert!(build_http_adapter(&bad_path).is_err());
+
+        let mut bad_glob = http_section();
+        bad_glob.clock_glob = "not-a-glob/**".to_string();
+        assert!(build_http_adapter(&bad_glob).is_err());
     }
 }

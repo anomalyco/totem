@@ -61,6 +61,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use totem_core::{Path, SafetyClass, SchemaName, ThingId, ThingRecord};
 
+use crate::mdns::BridgeMode;
 use crate::store::PairingStore;
 
 /// Reserved AID for the root HomeKit Bridge accessory (HAP R2 Section 6.6).
@@ -145,6 +146,48 @@ pub mod hap_uuid {
     pub const SECURITY_SYSTEM: &str = "7E";
     /// `Battery` service (HAP R2 Section 8.3); always emitted last on an accessory.
     pub const BATTERY_SERVICE: &str = "96";
+    /// `Lock Management` service (HAP R2 Section 8.16), paired with `Lock Mechanism`.
+    pub const LOCK_MANAGEMENT: &str = "44";
+    /// `Door` service (motorized door, HAP R2 Section 8.7).
+    pub const DOOR: &str = "81";
+    /// `Window` service (motorized window, HAP R2 Section 8.45).
+    pub const WINDOW: &str = "8B";
+    /// `Valve` service (HAP R2 Section 8.43); a sprinkler valve is a `Valve` with
+    /// `ValveType = 1`.
+    pub const VALVE: &str = "D0";
+    /// `Irrigation System` service (HAP R2 Section 8.12), linked to its `Valve` services.
+    pub const IRRIGATION_SYSTEM: &str = "CF";
+    /// `Air Purifier` service (HAP R2 Section 8.1).
+    pub const AIR_PURIFIER: &str = "BB";
+    /// `Filter Maintenance` service (HAP R2 Section 8.8).
+    pub const FILTER_MAINTENANCE: &str = "BA";
+    /// `Humidifier Dehumidifier` service (HAP R2 Section 8.11).
+    pub const HUMIDIFIER_DEHUMIDIFIER: &str = "BD";
+    /// `Heater Cooler` service (HAP R2 Section 8.10).
+    pub const HEATER_COOLER: &str = "BC";
+    /// `Stateless Programmable Switch` service (HAP R2 Section 8.37).
+    pub const STATELESS_PROGRAMMABLE_SWITCH: &str = "89";
+    /// `Service Label` service (HAP R2 Section 8.34); carries the label index of the
+    /// labelled services on the same accessory.
+    pub const SERVICE_LABEL: &str = "CC";
+    /// `Doorbell` service (HAP R2 Section 8.6).
+    pub const DOORBELL: &str = "121";
+    /// `Camera RTP Stream Management` service (HAP R2 Section 8.4).
+    pub const CAMERA_RTP_STREAM_MANAGEMENT: &str = "110";
+    /// `Microphone` service (HAP R2 Section 8.15).
+    pub const MICROPHONE: &str = "112";
+    /// `Speaker` service (HAP R2 Section 8.36).
+    pub const SPEAKER: &str = "113";
+    /// `Light Sensor` service (HAP R2 Section 8.14).
+    pub const LIGHT_SENSOR: &str = "84";
+    /// `Carbon Dioxide Sensor` service (HAP R2 Section 8.5).
+    pub const CARBON_DIOXIDE_SENSOR: &str = "97";
+    /// `Air Quality Sensor` service (HAP R2 Section 8.2).
+    pub const AIR_QUALITY_SENSOR: &str = "8D";
+    /// `Television` service (HAP R2 Section 8.41).
+    pub const TELEVISION: &str = "D8";
+    /// `Input Source` service (HAP R2 Section 8.13), linked to the `Television` service.
+    pub const INPUT_SOURCE: &str = "D9";
 
     // Characteristics
     /// `Identify` characteristic (HAP R2 Section 9.14).
@@ -230,6 +273,161 @@ pub mod hap_uuid {
     /// `Status Low Battery` characteristic, 0 normal / 1 low (HAP R2 Section 9.31).
     pub const STATUS_LOW_BATTERY: &str = "79";
 
+    // --- Additional Apple-defined characteristics -------------------------------
+    // Short UUIDs below are the Apple-defined HAP types; every name was cross-checked
+    // against Apple's published `HAPCharacteristicTypes.c`
+    // (<https://github.com/apple/HomeKitADK/blob/master/HAP/HAPCharacteristicTypes.c>) and
+    // the HAP R2 specification (<https://developer.apple.com/homekit/specification/>).
+
+    /// `Administrator Only Access` characteristic.
+    ///
+    /// Apple defines this as `0x01`; `0x05` is `Audio Feedback`, which is **not** part of
+    /// `Lock Management`. The `Lock Management` projection therefore uses this type.
+    pub const ADMINISTRATOR_ONLY_ACCESS: &str = "1";
+    /// `Audio Feedback` characteristic.
+    pub const AUDIO_FEEDBACK: &str = "5";
+    /// `Lock Control Point` characteristic, TLV8 (write only).
+    pub const LOCK_CONTROL_POINT: &str = "19";
+    /// `Lock Management Auto Security Timeout` characteristic, seconds.
+    pub const LOCK_MGMT_AUTO_SECURITY_TIMEOUT: &str = "1A";
+    /// `Lock Last Known Action` characteristic, TLV8.
+    pub const LOCK_LAST_KNOWN_ACTION: &str = "1C";
+    /// `Cooling Threshold Temperature` characteristic.
+    pub const COOLING_THRESHOLD_TEMPERATURE: &str = "D";
+    /// `Heating Threshold Temperature` characteristic.
+    pub const HEATING_THRESHOLD_TEMPERATURE: &str = "12";
+    /// `Target Relative Humidity` characteristic.
+    pub const TARGET_RELATIVE_HUMIDITY: &str = "34";
+    /// `Hold Position` characteristic (write only).
+    pub const HOLD_POSITION: &str = "6F";
+    /// `Current Horizontal Tilt Angle` characteristic, arcdegrees -90..=90.
+    pub const CURRENT_HORIZONTAL_TILT_ANGLE: &str = "6C";
+    /// `Target Horizontal Tilt Angle` characteristic, arcdegrees -90..=90.
+    pub const TARGET_HORIZONTAL_TILT_ANGLE: &str = "7B";
+    /// `Current Vertical Tilt Angle` characteristic, arcdegrees -90..=90.
+    pub const CURRENT_VERTICAL_TILT_ANGLE: &str = "6E";
+    /// `Target Vertical Tilt Angle` characteristic, arcdegrees -90..=90.
+    pub const TARGET_VERTICAL_TILT_ANGLE: &str = "7D";
+    /// `Current Fan State` characteristic, 0 inactive / 1 idle / 2 blowing.
+    pub const CURRENT_FAN_STATE: &str = "AF";
+    /// `Target Fan State` characteristic, 0 manual / 1 auto.
+    pub const TARGET_FAN_STATE: &str = "BF";
+    /// `Rotation Direction` characteristic, 0 clockwise / 1 counter-clockwise.
+    pub const ROTATION_DIRECTION: &str = "28";
+    /// `Swing Mode` characteristic, 0 disabled / 1 enabled.
+    pub const SWING_MODE: &str = "B6";
+    /// `Lock Physical Controls` characteristic, 0 unlocked / 1 locked.
+    pub const LOCK_PHYSICAL_CONTROLS: &str = "A7";
+    /// `Security System Alarm Type` characteristic, 0..=1.
+    pub const SECURITY_SYSTEM_ALARM_TYPE: &str = "8E";
+    /// `Status Fault` characteristic, 0 no fault / 1 general fault.
+    pub const STATUS_FAULT: &str = "77";
+    /// `Status Tampered` characteristic, 0 not tampered / 1 tampered.
+    pub const STATUS_TAMPERED: &str = "7A";
+    /// `In Use` characteristic, 0 not in use / 1 in use.
+    pub const IN_USE: &str = "D2";
+    /// `Valve Type` characteristic, 0 generic / 1 irrigation / 2 shower / 3 faucet.
+    pub const VALVE_TYPE: &str = "D5";
+    /// `Set Duration` characteristic, seconds.
+    pub const SET_DURATION: &str = "D3";
+    /// `Remaining Duration` characteristic, seconds.
+    pub const REMAINING_DURATION: &str = "D4";
+    /// `Program Mode` characteristic, 0 no program / 1 program scheduled / 2 program active.
+    pub const PROGRAM_MODE: &str = "D1";
+    /// `Current Air Purifier State` characteristic, 0 inactive / 1 idle / 2 purifying.
+    pub const CURRENT_AIR_PURIFIER_STATE: &str = "A9";
+    /// `Target Air Purifier State` characteristic, 0 manual / 1 auto.
+    pub const TARGET_AIR_PURIFIER_STATE: &str = "A8";
+    /// `Filter Life Level` characteristic, percentage.
+    pub const FILTER_LIFE_LEVEL: &str = "AB";
+    /// `Filter Change Indication` characteristic, 0 no change / 1 change needed.
+    pub const FILTER_CHANGE_INDICATION: &str = "AC";
+    /// `Current Humidifier Dehumidifier State` characteristic, 0..=3.
+    pub const CURRENT_HUMIDIFIER_DEHUMIDIFIER_STATE: &str = "B3";
+    /// `Target Humidifier Dehumidifier State` characteristic, 0..=2.
+    pub const TARGET_HUMIDIFIER_DEHUMIDIFIER_STATE: &str = "B4";
+    /// `Relative Humidity Dehumidifier Threshold` characteristic.
+    pub const RELATIVE_HUMIDITY_DEHUMIDIFIER_THRESHOLD: &str = "C9";
+    /// `Relative Humidity Humidifier Threshold` characteristic.
+    pub const RELATIVE_HUMIDITY_HUMIDIFIER_THRESHOLD: &str = "CA";
+    /// `Water Level` characteristic, percentage.
+    pub const WATER_LEVEL: &str = "B5";
+    /// `Current Heater Cooler State` characteristic, 0 inactive / 1 idle / 2 heating / 3 cooling.
+    pub const CURRENT_HEATER_COOLER_STATE: &str = "B1";
+    /// `Target Heater Cooler State` characteristic, 0 auto / 1 heat / 2 cool.
+    pub const TARGET_HEATER_COOLER_STATE: &str = "B2";
+    /// `Programmable Switch Event` characteristic, event-only: 0 single / 1 double / 2 long.
+    pub const PROGRAMMABLE_SWITCH_EVENT: &str = "73";
+    /// `Service Label Index` characteristic.
+    pub const SERVICE_LABEL_INDEX: &str = "CB";
+    /// `Volume` characteristic, percentage 0..=100.
+    pub const VOLUME: &str = "119";
+    /// `Mute` characteristic, 0 not muted / 1 muted.
+    pub const MUTE: &str = "11A";
+    /// `Current Ambient Light Level` characteristic, lux 0.0001..=100000.
+    pub const CURRENT_AMBIENT_LIGHT_LEVEL: &str = "6B";
+    /// `Carbon Dioxide Detected` characteristic, 0 normal / 1 abnormal.
+    pub const CARBON_DIOXIDE_DETECTED: &str = "92";
+    /// `Carbon Dioxide Level` characteristic, ppm.
+    pub const CARBON_DIOXIDE_LEVEL: &str = "93";
+    /// `Carbon Dioxide Peak Level` characteristic, ppm.
+    pub const CARBON_DIOXIDE_PEAK_LEVEL: &str = "94";
+    /// `Air Quality` characteristic, 0 unknown .. 5 poor.
+    pub const AIR_QUALITY: &str = "95";
+    /// `Ozone Density` characteristic, µg/m³.
+    pub const OZONE_DENSITY: &str = "C3";
+    /// `Nitrogen Dioxide Density` characteristic, µg/m³.
+    pub const NITROGEN_DIOXIDE_DENSITY: &str = "C4";
+    /// `Sulphur Dioxide Density` characteristic, µg/m³.
+    pub const SULPHUR_DIOXIDE_DENSITY: &str = "C5";
+    /// `PM2.5 Density` characteristic, µg/m³.
+    pub const PM2_5_DENSITY: &str = "C6";
+    /// `PM10 Density` characteristic, µg/m³.
+    pub const PM10_DENSITY: &str = "C7";
+    /// `VOC Density` characteristic, µg/m³.
+    pub const VOC_DENSITY: &str = "C8";
+    /// `Active Identifier` characteristic (Television).
+    pub const ACTIVE_IDENTIFIER: &str = "E7";
+    /// `Configured Name` characteristic.
+    pub const CONFIGURED_NAME: &str = "E3";
+    /// `Sleep Discovery Mode` characteristic, 0 not discoverable / 1 always discoverable.
+    pub const SLEEP_DISCOVERY_MODE: &str = "E8";
+    /// `Remote Key` characteristic (write only).
+    pub const REMOTE_KEY: &str = "E1";
+    /// `Input Device Type` characteristic, 0..=6.
+    pub const INPUT_DEVICE_TYPE: &str = "DC";
+    /// `Picture Mode` characteristic, 0..=4.
+    pub const PICTURE_MODE: &str = "E2";
+    /// `Input Source Type` characteristic, 0..=10.
+    pub const INPUT_SOURCE_TYPE: &str = "DB";
+    /// `Is Configured` characteristic, 0 not configured / 1 configured.
+    pub const IS_CONFIGURED: &str = "D6";
+    /// `Identifier` characteristic (Input Source), uint32.
+    pub const IDENTIFIER: &str = "E6";
+    /// `Supported Video Stream Configuration` characteristic, TLV8.
+    pub const SUPPORTED_VIDEO_STREAM_CONFIGURATION: &str = "114";
+    /// `Supported Audio Stream Configuration` characteristic, TLV8.
+    pub const SUPPORTED_AUDIO_STREAM_CONFIGURATION: &str = "115";
+    /// `Supported RTP Configuration` characteristic, TLV8.
+    pub const SUPPORTED_RTP_CONFIGURATION: &str = "116";
+    /// `Selected RTP Stream Configuration` characteristic, TLV8.
+    pub const SELECTED_RTP_STREAM_CONFIGURATION: &str = "117";
+    /// `Setup Endpoints` characteristic, TLV8 (write).
+    pub const SETUP_ENDPOINTS: &str = "118";
+    /// `Streaming Status` characteristic, TLV8.
+    pub const STREAMING_STATUS: &str = "120";
+    /// `Characteristic Value Transition Control` characteristic, TLV8 (read/write).
+    ///
+    /// Adaptive Lighting. Apple defines the control characteristic as `0x143` and the
+    /// *supported configuration* as `0x144`
+    /// (<https://github.com/homebridge/HAP-NodeJS/blob/latest/src/lib/definitions/CharacteristicDefinitions.ts>
+    /// lists both with these UUIDs).
+    pub const CHARACTERISTIC_VALUE_TRANSITION_CONTROL: &str = "143";
+    /// `Supported Characteristic Value Transition Configuration` characteristic, TLV8.
+    pub const SUPPORTED_CHARACTERISTIC_VALUE_TRANSITION_CONFIGURATION: &str = "144";
+    /// `Characteristic Value Active Transition Count` characteristic, uint8.
+    pub const CHARACTERISTIC_VALUE_ACTIVE_TRANSITION_COUNT: &str = "24B";
+
     /// Builds the full canonical 128-bit HAP UUID for a short hex type.
     ///
     /// `"43"` becomes `"00000043-0000-1000-8000-0026BB765291"` and `"F"` becomes
@@ -306,6 +504,10 @@ pub enum HapFormat {
     Int,
     Float,
     String,
+    /// Opaque bytes, carried as a Base64 string in HAP JSON.
+    Data,
+    /// HAP TLV8 payload, carried as a Base64 string in HAP JSON.
+    Tlv8,
 }
 
 /// HAP characteristic value units (HAP R2 Table 6-6).
@@ -405,6 +607,17 @@ pub fn is_critical_rule(rule: &SchemaProjectionRule) -> bool {
 const CONFIRMED_CURRENT_STATE_TYPES: &[&str] = &[
     hap_uuid::LOCK_CURRENT_STATE,
     hap_uuid::CURRENT_DOOR_STATE,
+    hap_uuid::CURRENT_SECURITY_SYSTEM_STATE,
+    hap_uuid::SECURITY_SYSTEM_ALARM_TYPE,
+    hap_uuid::CURRENT_POSITION,
+    hap_uuid::POSITION_STATE,
+    hap_uuid::IN_USE,
+    hap_uuid::REMAINING_DURATION,
+    hap_uuid::VALVE_TYPE,
+    hap_uuid::LOCK_LAST_KNOWN_ACTION,
+    hap_uuid::LOCK_MGMT_AUTO_SECURITY_TIMEOUT,
+    hap_uuid::ADMINISTRATOR_ONLY_ACCESS,
+    hap_uuid::VERSION,
 ];
 
 /// HAP characteristics a correlated `Response` MAY still move on a
@@ -415,6 +628,15 @@ const CRITICAL_RESPONSE_UPDATABLE_TYPES: &[&str] = &[
     hap_uuid::LOCK_TARGET_STATE,
     hap_uuid::TARGET_DOOR_STATE,
     hap_uuid::OBSTRUCTION_DETECTED,
+    hap_uuid::TARGET_SECURITY_SYSTEM_STATE,
+    hap_uuid::STATUS_FAULT,
+    hap_uuid::STATUS_TAMPERED,
+    hap_uuid::TARGET_POSITION,
+    hap_uuid::HOLD_POSITION,
+    hap_uuid::ACTIVE,
+    hap_uuid::SET_DURATION,
+    hap_uuid::PROGRAM_MODE,
+    hap_uuid::LOCK_CONTROL_POINT,
 ];
 
 /// Decides whether a correlated Totem `Response` must leave `hap_type` untouched on a
@@ -1149,14 +1371,18 @@ impl ProjectionRegistry {
             characteristics: vec![detected_characteristic(hap_uuid::LEAK_DETECTED, leak_s)],
         });
 
-        // 20. security_system@1 -> SecuritySystem (7E)
+        // 20. security_system@1 -> SecuritySystem (7E), SafetyClass::Critical.
+        //     Arming or disarming a security system is a safety-critical command: it can
+        //     leave a home unprotected, so it goes through totem-core's Critical
+        //     `Ask`/pin machinery exactly like a lock or a garage door, and a HAP write
+        //     needs a Timed Write (`PUT /prepare`).
         reg.register_rule(SchemaProjectionRule {
             name: "security_system".to_string(),
             service_type: hap_uuid::SECURITY_SYSTEM.to_string(),
             required_schemas: vec![security_s.clone()],
             any_of_schemas: Vec::new(),
             excluded_if_present: Vec::new(),
-            safety: SafetyClass::Standard,
+            safety: SafetyClass::Critical,
             characteristics: vec![
                 CharacteristicRule {
                     hap_type: hap_uuid::CURRENT_SECURITY_SYSTEM_STATE.to_string(),
@@ -1245,6 +1471,11 @@ impl ProjectionRegistry {
             ],
         });
 
+        // Every remaining Apple-defined service and characteristic Totem can project.
+        // Registered last so a characteristic declared by both keeps the historical
+        // binding (the mapper de-duplicates by HAP characteristic type, first rule wins).
+        crate::parity::register_parity_rules(&mut reg);
+
         reg
     }
 
@@ -1287,16 +1518,183 @@ fn schema(raw: &str) -> SchemaName {
 
 /// Normalizes any HAP UUID spelling to the canonical short uppercase hex form,
 /// falling back to a trimmed uppercase copy for input that is not a HAP UUID.
-fn norm_hap_type(raw: &str) -> String {
+pub(crate) fn norm_hap_type(raw: &str) -> String {
     hap_uuid::normalize_uuid(raw).unwrap_or_else(|| raw.trim().to_ascii_uppercase())
 }
 
-fn perms_rw_ev() -> Vec<String> {
+pub(crate) fn perms_rw_ev() -> Vec<String> {
     vec!["pr".to_string(), "pw".to_string(), "ev".to_string()]
 }
 
-fn perms_r_ev() -> Vec<String> {
+pub(crate) fn perms_r_ev() -> Vec<String> {
     vec!["pr".to_string(), "ev".to_string()]
+}
+
+/// Optional HAP characteristic attributes that are a **pure function of the HAP
+/// characteristic type** (HAP R2 Table 6-9: `valid-values`, `valid-values-range`,
+/// `maxLen`, `maxDataLen`).
+///
+/// They are kept out of [`CharacteristicRule`] on purpose: a rule describes what a Totem
+/// Thing projects, while these describe what Apple Home expects of the characteristic
+/// itself, so two Things projecting the same characteristic must advertise the same
+/// attribute set.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CharacteristicMetadata {
+    /// Enumerated values a controller may write or read, when the type is an enum.
+    pub valid_values: Option<Vec<Value>>,
+    /// Inclusive `[min, max]` sub-range of the advertised `minValue`/`maxValue`.
+    pub valid_values_range: Option<[f64; 2]>,
+    /// Maximum length in characters of a `string` characteristic.
+    pub max_len: Option<u32>,
+    /// Maximum length in bytes of a `data` / `tlv8` characteristic.
+    pub max_data_len: Option<u32>,
+}
+
+/// Returns the HAP attribute metadata for a characteristic type, in any UUID spelling.
+pub fn characteristic_metadata(hap_type: &str) -> CharacteristicMetadata {
+    let norm = norm_hap_type(hap_type);
+    CharacteristicMetadata {
+        valid_values: valid_values_for(&norm),
+        valid_values_range: valid_values_range_for(&norm),
+        max_len: max_len_for(&norm),
+        max_data_len: max_data_len_for(&norm),
+    }
+}
+
+/// Enumerated HAP values per characteristic type.
+///
+/// Only types whose HAP definition is a closed enum are listed; anything continuous
+/// (temperatures, positions, densities) is left to `minValue` / `maxValue`.
+fn valid_values_for(norm: &str) -> Option<Vec<Value>> {
+    let values: &[u16] = match norm {
+        // Active / On-style two-state characteristics.
+        "B0" | "28" | "B6" | "A7" | "77" | "7A" | "79" | "92" | "8E" | "A8" | "AC" | "11A"
+        | "D2" | "D6" | "E8" | "1E" | "32" | "6A" | "71" | "36" => &[0, 1],
+        // Fan / purifier / humidifier / heater-cooler three-state characteristics.
+        "AF" | "A9" | "B4" | "B2" | "73" | "8F" | "72" | "F" => &[0, 1, 2],
+        // Four-state characteristics.
+        "B3" | "B1" | "1D" | "33" | "D5" => &[0, 1, 2, 3],
+        // Security system current state includes `AlarmTriggered`.
+        "66" => &[0, 1, 2, 3, 4],
+        // Garage door current state includes `Stopped`.
+        "E" => &[0, 1, 2, 3, 4],
+        // Air quality: unknown / excellent / good / fair / inferior / poor.
+        "95" => &[0, 1, 2, 3, 4, 5],
+        // Program mode: none / scheduled / active.
+        "D1" => &[0, 1, 2],
+        // Input device type: other / tv / recording / tuner / playback / audio system / none.
+        "DC" => &[0, 1, 2, 3, 4, 5, 6],
+        // Input source type: other / home screen / tuner / hdmi / composite / s-video /
+        // component / dvi / airplay / usb / application.
+        "DB" => &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        // Picture mode: standard / calibrated / calibrated-dark / vivid / game.
+        "E2" => &[0, 1, 2, 3, 4],
+        _ => return None,
+    };
+    Some(values.iter().map(|value| json!(*value)).collect())
+}
+
+/// Inclusive HAP-valid sub-range for continuous characteristics whose valid range is
+/// narrower than (or worth restating alongside) the advertised `minValue`/`maxValue`.
+fn valid_values_range_for(norm: &str) -> Option<[f64; 2]> {
+    match norm {
+        // ColorTemperature is defined in mireds 140..=500.
+        "CE" => Some([140.0, 500.0]),
+        // Percentages.
+        "8" | "29" | "119" | "6D" | "7C" | "68" | "AB" | "B5" => Some([0.0, 100.0]),
+        // Tilt angles are arcdegrees -90..=90.
+        "6C" | "7B" | "6E" | "7D" => Some([-90.0, 90.0]),
+        _ => None,
+    }
+}
+
+/// Maximum string length per characteristic type.
+fn max_len_for(norm: &str) -> Option<u32> {
+    match norm {
+        "20" | "21" | "23" | "30" | "37" | "52" | "E3" => Some(64),
+        _ => None,
+    }
+}
+
+/// Maximum encoded payload length, in bytes, for `data` / `tlv8` characteristics.
+fn max_data_len_for(norm: &str) -> Option<u32> {
+    match norm {
+        // Camera RTP stream management and Adaptive Lighting TLV8 payloads.
+        "114" | "115" | "116" | "117" | "118" | "120" | "143" | "144" => Some(1024),
+        // Lock Management TLV8 payloads.
+        "19" | "1C" => Some(256),
+        _ => None,
+    }
+}
+
+/// Services that must be **linked** to each other on the same accessory.
+///
+/// Apple Home resolves these groups by IID, not by service order: a `Television` is only
+/// usable when its `Input Source` services link back to it, an `Irrigation System` only
+/// when its `Valve` services link back to it, and a camera's `Doorbell` only when the
+/// camera stream service links to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceLinkGroup {
+    /// `Television` (`D8`) with every `Input Source` (`D9`).
+    TelevisionInputs,
+    /// `Irrigation System` (`CF`) with every `Valve` (`D0`).
+    IrrigationValves,
+    /// `Camera RTP Stream Management` (`110`) with `Doorbell` (`121`).
+    CameraDoorbell,
+}
+
+/// Service-level HAP attributes that are a pure function of the HAP service type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ServiceAttributes {
+    /// `hidden`: the service exists for the controller but is not user-visible.
+    pub hidden: Option<bool>,
+    /// The link group this service belongs to, when it must link to sibling services.
+    pub link_group: Option<ServiceLinkGroup>,
+}
+
+/// Returns the HAP service attributes for a service type, in any UUID spelling.
+pub fn service_attributes(service_type: &str) -> ServiceAttributes {
+    let norm = norm_hap_type(service_type);
+    match norm.as_str() {
+        hap_uuid::TELEVISION => ServiceAttributes {
+            hidden: None,
+            link_group: Some(ServiceLinkGroup::TelevisionInputs),
+        },
+        hap_uuid::INPUT_SOURCE => ServiceAttributes {
+            hidden: None,
+            link_group: Some(ServiceLinkGroup::TelevisionInputs),
+        },
+        hap_uuid::IRRIGATION_SYSTEM => ServiceAttributes {
+            hidden: None,
+            link_group: Some(ServiceLinkGroup::IrrigationValves),
+        },
+        hap_uuid::VALVE => ServiceAttributes {
+            hidden: None,
+            link_group: Some(ServiceLinkGroup::IrrigationValves),
+        },
+        hap_uuid::CAMERA_RTP_STREAM_MANAGEMENT => ServiceAttributes {
+            hidden: None,
+            link_group: Some(ServiceLinkGroup::CameraDoorbell),
+        },
+        hap_uuid::DOORBELL => ServiceAttributes {
+            hidden: None,
+            link_group: Some(ServiceLinkGroup::CameraDoorbell),
+        },
+        // `Service Label` is an auxiliary service: it only tells the controller which
+        // label index the accessory's services use, so it is never user-visible.
+        hap_uuid::SERVICE_LABEL => ServiceAttributes {
+            hidden: Some(true),
+            link_group: None,
+        },
+        _ => ServiceAttributes::default(),
+    }
+}
+
+/// Returns `true` for the two metadata-only services that must never become an
+/// accessory's primary service.
+fn is_metadata_service(norm_service_type: &str) -> bool {
+    norm_service_type == norm_hap_type(hap_uuid::ACCESSORY_INFORMATION)
+        || norm_service_type == norm_hap_type(hap_uuid::PROTOCOL_INFORMATION)
 }
 
 /// Builds a read-only `0 = NotDetected / 1 = Detected` sensor characteristic
@@ -1319,7 +1717,7 @@ fn detected_characteristic(hap_type: &str, state_schema: SchemaName) -> Characte
 }
 
 /// Reads a boolean-ish JSON value: a JSON boolean, or a number (non-zero = true).
-fn as_boolish(value: Option<&Value>) -> Option<bool> {
+pub(crate) fn as_boolish(value: Option<&Value>) -> Option<bool> {
     match value? {
         Value::Bool(b) => Some(*b),
         Value::Number(n) => n.as_f64().filter(|f| f.is_finite()).map(|f| f != 0.0),
@@ -1328,22 +1726,22 @@ fn as_boolish(value: Option<&Value>) -> Option<bool> {
 }
 
 /// Reads a finite JSON number (integer or float).
-fn as_number(value: Option<&Value>) -> Option<f64> {
+pub(crate) fn as_number(value: Option<&Value>) -> Option<f64> {
     value?.as_f64().filter(|f| f.is_finite())
 }
 
 /// Reads a JSON string.
-fn as_text(value: Option<&Value>) -> Option<&str> {
+pub(crate) fn as_text(value: Option<&Value>) -> Option<&str> {
     value?.as_str()
 }
 
 /// Rounds and clamps a finite number into an inclusive `u8` range.
-fn round_clamp_u8(value: f64, min: f64, max: f64) -> u8 {
+pub(crate) fn round_clamp_u8(value: f64, min: f64, max: f64) -> u8 {
     value.clamp(min, max).round() as u8
 }
 
 /// Rounds and clamps a finite number into an inclusive `u16` range.
-fn round_clamp_u16(value: f64, min: f64, max: f64) -> u16 {
+pub(crate) fn round_clamp_u16(value: f64, min: f64, max: f64) -> u16 {
     value.clamp(min, max).round() as u16
 }
 
@@ -1364,39 +1762,86 @@ fn encode_switch_on(v: &Value) -> Option<Value> {
     Some(json!({ "on": b }))
 }
 
-/// Extracts HAP `Brightness` (a PERCENT `0..=100`) from a `brightness@1` state payload.
+/// The two `brightness@1` level conventions this bridge has to accept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrightnessUnit {
+    /// `totem-adapter-sdk`'s canonical `{"level": 0.0..=1.0}` normalized fraction.
+    Normalized,
+    /// This crate's historical percentage `{"level": 0..=100}`.
+    Percent,
+}
+
+/// Reads an explicit brightness unit hint, when the payload carries one.
 ///
-/// # Two coexisting `level` conventions
+/// An explicit hint is the only way to remove the ambiguity of a level that is `1` or `0`:
+/// without it, `{"level": 1}` is 1% and `{"level": 1.0}` is 100%.
+fn brightness_unit_hint(payload: &Value) -> Option<BrightnessUnit> {
+    let hint = payload
+        .get("scale")
+        .or_else(|| payload.get("unit"))
+        .or_else(|| payload.get("level_unit"))
+        .and_then(Value::as_str)?
+        .trim()
+        .to_ascii_lowercase();
+    match hint.as_str() {
+        "normalized" | "normalised" | "fraction" | "0..1" | "0-1" => Some(BrightnessUnit::Normalized),
+        "percent" | "percentage" | "0..100" | "0-100" => Some(BrightnessUnit::Percent),
+        _ => None,
+    }
+}
+
+/// Reconciles a `brightness@1` state payload into a HAP `Brightness` percentage.
 ///
-/// This crate has always treated `brightness@1` `level` as a **percentage** `0..=100`, while
-/// `totem-adapter-sdk` declares `brightness@1` as `{"level": 0.0..=1.0}` (normalized) and the
-/// controller crate relies on that normalized form. The SDK cannot be edited from here, so both
-/// conventions have to be accepted on the read path:
+/// Resolution order, first match wins:
 ///
-/// * a JSON **integer** (`75`, `1`) or any number **greater than 1.0** (`75.0`, `1.5`) is a
-///   percentage and is used as-is;
-/// * a JSON **floating-point** number in `[0.0, 1.0]` (`0.75`, `1.0`) is a normalized fraction
-///   and is scaled by 100.
+/// 1. an explicit `level_normalized` field (`0.0..=1.0`) — the canonical SDK spelling;
+/// 2. an explicit `scale` / `unit` / `level_unit` hint of `normalized` or `percent`;
+/// 3. the token-type rule: a JSON **float** in `[0.0, 1.0]` is a normalized fraction and is
+///    scaled by 100, while a JSON **integer** or any number above `1.0` is already a
+///    percentage.
 ///
-/// So `75 -> 75`, `75.0 -> 75`, `0.75 -> 75`, `1 -> 1`, `1.0 -> 100`.
+/// Rule 3 is a compatibility shim, not a convention: it cannot express a fractional
+/// percentage below 1%, and it reads `{"level": 1}` as 1%. An owner that needs either
+/// should send `level_normalized` or an explicit `scale`.
 ///
-/// This is a **compatibility shim**, not the canonical Totem convention: the percentage form is
-/// what this adapter emits and what [`encode_brightness`] still writes, and the ambiguity can
-/// only be removed by making the SDK schema and this crate agree. Until then, a *fractional*
-/// percentage below 1% cannot be expressed on the state path.
-fn extract_brightness(v: &Value) -> Option<Value> {
-    let raw = v
+/// Total: a payload with no usable numeric level returns `None` and the characteristic
+/// keeps its previous value.
+pub fn reconcile_brightness_percent(payload: &Value) -> Option<f64> {
+    if let Some(normalized) = as_number(payload.get("level_normalized")) {
+        return Some((normalized * 100.0).clamp(0.0, 100.0));
+    }
+    let raw = payload
         .get("level")
-        .or_else(|| v.get("brightness"))
-        .or_else(|| v.get("value"))?;
+        .or_else(|| payload.get("brightness"))
+        .or_else(|| payload.get("value"))?;
     let level = as_number(Some(raw))?;
+    if !level.is_finite() {
+        return None;
+    }
+    match brightness_unit_hint(payload) {
+        Some(BrightnessUnit::Normalized) => return Some((level * 100.0).clamp(0.0, 100.0)),
+        Some(BrightnessUnit::Percent) => return Some(level.clamp(0.0, 100.0)),
+        None => {}
+    }
     // `serde_json` keeps the JSON token type: `1` is an integer, `1.0` is a float. Only a
     // float inside [0.0, 1.0] can be a normalized fraction; every integer stays a percentage.
     let percent = match raw {
         Value::Number(n) if n.is_f64() && (0.0..=1.0).contains(&level) => level * 100.0,
         _ => level,
     };
-    Some(json!(round_clamp_u8(percent, 0.0, 100.0)))
+    Some(percent)
+}
+
+/// Extracts HAP `Brightness` (a PERCENT `0..=100`) from a `brightness@1` state payload.
+///
+/// See [`reconcile_brightness_percent`] for how the two coexisting `level` conventions are
+/// reconciled. So `75 -> 75`, `75.0 -> 75`, `0.75 -> 75`, `1 -> 1`, `1.0 -> 100`.
+fn extract_brightness(v: &Value) -> Option<Value> {
+    Some(json!(round_clamp_u8(
+        reconcile_brightness_percent(v)?,
+        0.0,
+        100.0
+    )))
 }
 
 /// Clamps rather than rejects: a percentage level is a continuous quantity, so an
@@ -1853,6 +2298,26 @@ pub struct HapCharacteristicJson {
     pub max_value: Option<f64>,
     #[serde(rename = "minStep", skip_serializing_if = "Option::is_none")]
     pub min_step: Option<f64>,
+    /// Enumerated values a controller may use (HAP R2 Table 6-9 `valid-values`).
+    #[serde(
+        rename = "valid-values",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub valid_values: Option<Vec<Value>>,
+    /// Inclusive `[min, max]` valid range (HAP R2 Table 6-9 `valid-values-range`).
+    #[serde(
+        rename = "valid-values-range",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub valid_values_range: Option<[f64; 2]>,
+    /// Maximum string length (HAP R2 Table 6-9 `maxLen`).
+    #[serde(rename = "maxLen", default, skip_serializing_if = "Option::is_none")]
+    pub max_len: Option<u32>,
+    /// Maximum `data` / `tlv8` payload length in bytes (HAP R2 Table 6-9 `maxDataLen`).
+    #[serde(rename = "maxDataLen", default, skip_serializing_if = "Option::is_none")]
+    pub max_data_len: Option<u32>,
 }
 
 /// Serialized HAP Service object (`GET /accessories`).
@@ -1862,6 +2327,18 @@ pub struct HapServiceJson {
     #[serde(rename = "type")]
     pub hap_type: String,
     pub characteristics: Vec<HapCharacteristicJson>,
+    /// Marks this service as the accessory's primary service (HAP R2 Table 6-8).
+    ///
+    /// HAP treats the first non-`Accessory Information` service as primary; emitting it
+    /// explicitly keeps a controller from having to guess after a topology change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary: Option<bool>,
+    /// Marks a service that exists for the controller but is not user-visible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
+    /// IIDs of the sibling services this service must be linked to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked: Option<Vec<u64>>,
 }
 
 /// Serialized HAP Accessory object (`GET /accessories`).
@@ -1902,6 +2379,10 @@ struct LiveCharacteristic {
     min_step: Option<f64>,
     value: Option<Value>,
     binding: Option<TotemBinding>,
+    /// `true` when a HAP controller must open a Timed Write (`PUT /prepare`) before
+    /// writing this characteristic: it belongs to a [`SafetyClass::Critical`] projection
+    /// and is writable. See [`BridgeMapper::requires_timed_write`].
+    requires_timed_write: bool,
 }
 
 struct TotemBinding {
@@ -1980,6 +2461,9 @@ pub struct BridgeMapper {
     metadata: BridgeMetadata,
     registry: ProjectionRegistry,
     store: Option<Arc<dyn PairingStore>>,
+    /// How this accessory presents itself: a `ci=2` bridge with bridged accessories, or a
+    /// single standalone accessory (camera, doorbell, television).
+    mode: BridgeMode,
     thing_to_aid: HashMap<ThingId, u64>,
     next_aid: u64,
     accessories: BTreeMap<u64, LiveAccessory>,
@@ -2001,10 +2485,24 @@ pub struct BridgeMapper {
 
 impl BridgeMapper {
     pub fn new(metadata: BridgeMetadata, registry: ProjectionRegistry) -> Self {
+        Self::new_with_mode(metadata, registry, BridgeMode::Bridge)
+    }
+
+    /// Creates a `BridgeMapper` in an explicit [`BridgeMode`].
+    ///
+    /// [`BridgeMode::Standalone`] projects exactly one Totem Thing as the accessory itself
+    /// at `AID = 1` (no `ci=2` bridge root), which is what Apple Home requires for
+    /// cameras, doorbells and televisions.
+    pub fn new_with_mode(
+        metadata: BridgeMetadata,
+        registry: ProjectionRegistry,
+        mode: BridgeMode,
+    ) -> Self {
         let mut mapper = Self {
             metadata,
             registry,
             store: None,
+            mode,
             thing_to_aid: HashMap::new(),
             next_aid: MIN_BRIDGED_AID,
             accessories: BTreeMap::new(),
@@ -2012,7 +2510,7 @@ impl BridgeMapper {
             pending_aid_writes: Vec::new(),
             dropped_things: 0,
         };
-        mapper.accessories.insert(BRIDGE_ROOT_AID, mapper.build_root_accessory());
+        mapper.insert_root_for_mode();
         mapper
     }
 
@@ -2028,6 +2526,16 @@ impl BridgeMapper {
         registry: ProjectionRegistry,
         store: Arc<dyn PairingStore>,
     ) -> Self {
+        Self::with_store_and_mode(metadata, registry, store, BridgeMode::Bridge)
+    }
+
+    /// [`BridgeMapper::with_store`] in an explicit [`BridgeMode`].
+    pub fn with_store_and_mode(
+        metadata: BridgeMetadata,
+        registry: ProjectionRegistry,
+        store: Arc<dyn PairingStore>,
+        mode: BridgeMode,
+    ) -> Self {
         let persisted = store.load_aid_assignments();
         let next_aid = persisted
             .values()
@@ -2041,6 +2549,7 @@ impl BridgeMapper {
             metadata,
             registry,
             store: Some(store),
+            mode,
             thing_to_aid: persisted,
             next_aid,
             accessories: BTreeMap::new(),
@@ -2048,8 +2557,24 @@ impl BridgeMapper {
             pending_aid_writes: Vec::new(),
             dropped_things: 0,
         };
-        mapper.accessories.insert(BRIDGE_ROOT_AID, mapper.build_root_accessory());
+        mapper.insert_root_for_mode();
         mapper
+    }
+
+    /// Returns the mode this mapper was built with.
+    pub fn mode(&self) -> BridgeMode {
+        self.mode
+    }
+
+    /// Inserts the `ci=2` bridge root at `AID = 1` when this is a bridge.
+    ///
+    /// A standalone accessory has no bridge root: the projected Thing *is* the accessory
+    /// and takes `AID = 1` itself, so an empty accessory table is the correct initial state.
+    fn insert_root_for_mode(&mut self) {
+        if self.mode.is_bridge() {
+            self.accessories
+                .insert(BRIDGE_ROOT_AID, self.build_root_accessory());
+        }
     }
 
     /// Takes every [`PendingAidWrite`] recorded since the last call, leaving the queue empty.
@@ -2112,7 +2637,9 @@ impl BridgeMapper {
         let prev_signature = self.topology_signature();
 
         let mut new_accessories = BTreeMap::new();
-        new_accessories.insert(BRIDGE_ROOT_AID, self.build_root_accessory());
+        if self.mode.is_bridge() {
+            new_accessories.insert(BRIDGE_ROOT_AID, self.build_root_accessory());
+        }
 
         let mut eligible: Vec<(&ThingRecord, HashSet<SchemaName>)> = Vec::new();
         for rec in sorted {
@@ -2140,30 +2667,70 @@ impl BridgeMapper {
 
         let mut dropped_at_cap = 0usize;
 
-        for (index, (rec, all_schemas)) in eligible.iter().enumerate() {
-            let aid = match self.thing_to_aid.get(&rec.thing_id).copied() {
-                Some(existing) => existing,
-                None => {
-                    let Some(fresh) = self.allocate_aid(&active_thing_ids) else {
-                        // Reached the HAP 149-accessory cap: this Thing and every
-                        // remaining eligible Thing cannot be bridged.
-                        dropped_at_cap = eligible.len() - index;
-                        break;
-                    };
-                    self.thing_to_aid.insert(rec.thing_id, fresh);
-                    if self.store.is_some() {
-                        self.pending_aid_writes.push(PendingAidWrite::Assign {
-                            thing_id: rec.thing_id,
-                            aid: fresh,
-                        });
-                    }
-                    fresh
-                }
-            };
+        if self.mode.is_standalone() {
+            // A standalone accessory IS the Thing: exactly one projectable Thing becomes
+            // the accessory at `AID = 1`. Everything else is counted as dropped so an
+            // operator learns about it instead of losing it silently.
+            if let Some((rec, all_schemas)) = eligible.first() {
+                let matched_rules = self.registry.project(all_schemas);
+                let mut acc = self.build_bridged_accessory(BRIDGE_ROOT_AID, rec, &matched_rules);
+                // A standalone accessory is a complete HAP accessory, so it carries its own
+                // `Protocol Information` service in addition to `Accessory Information`.
+                let next_iid = acc
+                    .services
+                    .iter()
+                    .flat_map(|svc| svc.characteristics.iter().map(|ch| ch.iid))
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                acc.services.push(LiveService {
+                    iid: next_iid,
+                    hap_type: hap_uuid::PROTOCOL_INFORMATION.to_string(),
+                    characteristics: vec![static_read_only(
+                        next_iid + 1,
+                        hap_uuid::VERSION,
+                        json!("1.1.0"),
+                    )],
+                });
 
-            let matched_rules = self.registry.project(all_schemas);
-            let acc = self.build_bridged_accessory(aid, rec, &matched_rules);
-            new_accessories.insert(aid, acc);
+                let previous = self.thing_to_aid.get(&rec.thing_id).copied();
+                self.thing_to_aid.retain(|_, aid| *aid == BRIDGE_ROOT_AID);
+                self.thing_to_aid.insert(rec.thing_id, BRIDGE_ROOT_AID);
+                if self.store.is_some() && previous != Some(BRIDGE_ROOT_AID) {
+                    self.pending_aid_writes.push(PendingAidWrite::Assign {
+                        thing_id: rec.thing_id,
+                        aid: BRIDGE_ROOT_AID,
+                    });
+                }
+                new_accessories.insert(BRIDGE_ROOT_AID, acc);
+            }
+            dropped_at_cap = eligible.len().saturating_sub(1);
+        } else {
+            for (index, (rec, all_schemas)) in eligible.iter().enumerate() {
+                let aid = match self.thing_to_aid.get(&rec.thing_id).copied() {
+                    Some(existing) => existing,
+                    None => {
+                        let Some(fresh) = self.allocate_aid(&active_thing_ids) else {
+                            // Reached the HAP 149-accessory cap: this Thing and every
+                            // remaining eligible Thing cannot be bridged.
+                            dropped_at_cap = eligible.len() - index;
+                            break;
+                        };
+                        self.thing_to_aid.insert(rec.thing_id, fresh);
+                        if self.store.is_some() {
+                            self.pending_aid_writes.push(PendingAidWrite::Assign {
+                                thing_id: rec.thing_id,
+                                aid: fresh,
+                            });
+                        }
+                        fresh
+                    }
+                };
+
+                let matched_rules = self.registry.project(all_schemas);
+                let acc = self.build_bridged_accessory(aid, rec, &matched_rules);
+                new_accessories.insert(aid, acc);
+            }
         }
 
         self.dropped_things = dropped_at_cap;
@@ -2328,12 +2895,23 @@ impl BridgeMapper {
         let mut next_iid = 8u64;
         for (service_type, char_rules) in grouped {
             let service_iid = next_iid;
-            next_iid += 1;
+
+            // Assign every characteristic IID up front: the pure adaptive-lighting TLV8
+            // codecs name the ColorTemperature characteristic by IID, so all IIDs of a
+            // service must be known before any value is computed.
+            let char_iids: Vec<u64> = (1..=char_rules.len() as u64)
+                .map(|offset| service_iid + offset)
+                .collect();
+            next_iid = service_iid + 1 + char_rules.len() as u64;
+            let service_char_iids: Vec<(String, u64)> = char_rules
+                .iter()
+                .zip(char_iids.iter())
+                .map(|(ch, iid)| (norm_hap_type(&ch.hap_type), *iid))
+                .collect();
 
             let mut chars = Vec::with_capacity(char_rules.len());
-            for ch in char_rules {
-                let char_iid = next_iid;
-                next_iid += 1;
+            for (ch, char_iid) in char_rules.iter().zip(char_iids.iter()) {
+                let char_iid = *char_iid;
 
                 let char_type = norm_hap_type(&ch.hap_type);
                 let request_schema = resolve_request_schema(rec, ch);
@@ -2341,7 +2919,18 @@ impl BridgeMapper {
                     .cached_values
                     .get(&(rec.thing_id, service_type.clone(), char_type.clone()))
                     .cloned()
+                    .or_else(|| dynamic_characteristic_value(&char_type, &service_char_iids))
                     .unwrap_or_else(|| ch.default_value.clone());
+
+                // A writable characteristic of a Critical rule requires a HAP Timed Write.
+                let on_critical_rule = rules.iter().any(|rule| {
+                    is_critical_rule(rule)
+                        && norm_hap_type(&rule.service_type) == service_type
+                        && rule
+                            .characteristics
+                            .iter()
+                            .any(|c| norm_hap_type(&c.hap_type) == char_type)
+                });
 
                 chars.push(LiveCharacteristic {
                     iid: char_iid,
@@ -2361,6 +2950,8 @@ impl BridgeMapper {
                         suppress_response_updates: response_suppressed
                             .contains(&(service_type.clone(), char_type.clone())),
                     }),
+                    requires_timed_write: on_critical_rule
+                        && ch.perms.iter().any(|p| p == "pw"),
                 });
             }
 
@@ -2409,38 +3000,106 @@ impl BridgeMapper {
         let list: Vec<HapAccessoryJson> = self
             .accessories
             .values()
-            .map(|acc| HapAccessoryJson {
-                aid: acc.aid,
-                services: acc
+            .map(|acc| {
+                // The primary service is the first non-metadata service (HAP R2 Section
+                // 2.3.2.3); it is emitted explicitly so a controller never has to guess.
+                let primary_iid = acc
                     .services
                     .iter()
-                    .map(|svc| HapServiceJson {
-                        iid: svc.iid,
-                        hap_type: hap_uuid::full_uuid(&svc.hap_type),
-                        characteristics: svc
-                            .characteristics
-                            .iter()
-                            .map(|ch| HapCharacteristicJson {
-                                iid: ch.iid,
-                                hap_type: hap_uuid::full_uuid(&ch.hap_type),
-                                perms: ch.perms.clone(),
-                                format: ch.format,
-                                value: if ch.perms.iter().any(|p| p == "pr") {
-                                    ch.value.clone()
-                                } else {
-                                    None
-                                },
-                                unit: ch.unit,
-                                min_value: ch.min_value,
-                                max_value: ch.max_value,
-                                min_step: ch.min_step,
-                            })
-                            .collect(),
+                    .find(|svc| !is_metadata_service(&norm_hap_type(&svc.hap_type)))
+                    .map(|svc| svc.iid);
+
+                let services = acc
+                    .services
+                    .iter()
+                    .map(|svc| {
+                        let attrs = service_attributes(&svc.hap_type);
+                        let linked: Option<Vec<u64>> = attrs.link_group.and_then(|group| {
+                            let siblings: Vec<u64> = acc
+                                .services
+                                .iter()
+                                .filter(|other| other.iid != svc.iid)
+                                .filter(|other| {
+                                    service_attributes(&other.hap_type).link_group == Some(group)
+                                })
+                                .map(|other| other.iid)
+                                .collect();
+                            if siblings.is_empty() {
+                                None
+                            } else {
+                                Some(siblings)
+                            }
+                        });
+
+                        HapServiceJson {
+                            iid: svc.iid,
+                            hap_type: hap_uuid::full_uuid(&svc.hap_type),
+                            characteristics: svc
+                                .characteristics
+                                .iter()
+                                .map(|ch| {
+                                    let meta = characteristic_metadata(&ch.hap_type);
+                                    HapCharacteristicJson {
+                                        iid: ch.iid,
+                                        hap_type: hap_uuid::full_uuid(&ch.hap_type),
+                                        perms: ch.perms.clone(),
+                                        format: ch.format,
+                                        value: if ch.perms.iter().any(|p| p == "pr") {
+                                            ch.value.clone()
+                                        } else {
+                                            None
+                                        },
+                                        unit: ch.unit,
+                                        min_value: ch.min_value,
+                                        max_value: ch.max_value,
+                                        min_step: ch.min_step,
+                                        valid_values: meta.valid_values,
+                                        valid_values_range: meta.valid_values_range,
+                                        max_len: meta.max_len,
+                                        max_data_len: meta.max_data_len,
+                                    }
+                                })
+                                .collect(),
+                            primary: if primary_iid == Some(svc.iid) {
+                                Some(true)
+                            } else {
+                                None
+                            },
+                            hidden: attrs.hidden,
+                            linked,
+                        }
                     })
-                    .collect(),
+                    .collect();
+
+                HapAccessoryJson {
+                    aid: acc.aid,
+                    services,
+                }
             })
             .collect();
         json!({ "accessories": list })
+    }
+
+    /// Returns whether a HAP controller must open a Timed Write (`PUT /prepare`) before
+    /// writing `(aid, iid)`.
+    ///
+    /// HAP R2 Timed Writes exist so a controller can prove it is physically present before
+    /// a security-critical accessory acts. This bridge requires one for every **writable**
+    /// characteristic of a [`SafetyClass::Critical`] projection (locks, garage doors,
+    /// motorized doors, security systems, valves), which is exactly the set whose writes
+    /// are dispatched through totem-core's Critical `Ask`/pin machinery.
+    pub fn requires_timed_write(&self, aid: u64, iid: u64) -> Result<bool, HapStatus> {
+        let Some(acc) = self.accessories.get(&aid) else {
+            return Err(HapStatus::ResourceDoesNotExist);
+        };
+        for svc in &acc.services {
+            for ch in &svc.characteristics {
+                if ch.iid == iid {
+                    return Ok(ch.requires_timed_write);
+                }
+            }
+        }
+        Err(HapStatus::ResourceDoesNotExist)
     }
 
     /// Reads a single `(aid, iid)` characteristic value for `GET /characteristics`.
@@ -2668,6 +3327,40 @@ fn resolve_request_schema(rec: &ThingRecord, ch: &CharacteristicRule) -> Option<
     Some(default_req.clone())
 }
 
+/// Computes the value of a characteristic whose HAP payload depends on the IIDs of its
+/// sibling characteristics on the same service.
+///
+/// Today that is exactly the Adaptive Lighting trio on a `Lightbulb`: the supported
+/// transition configuration names the `ColorTemperature` characteristic **by IID**, so it
+/// cannot be a static rule default. The function is pure: the same `(type, IIDs)` always
+/// produce the same value.
+fn dynamic_characteristic_value(
+    norm_char_type: &str,
+    service_chars: &[(String, u64)],
+) -> Option<Value> {
+    let iid_of = |wanted: &str| -> Option<u64> {
+        service_chars
+            .iter()
+            .find(|(char_type, _)| char_type == wanted)
+            .map(|(_, iid)| *iid)
+    };
+    if norm_char_type
+        == norm_hap_type(hap_uuid::SUPPORTED_CHARACTERISTIC_VALUE_TRANSITION_CONFIGURATION)
+    {
+        let color_temp_iid = iid_of(&norm_hap_type(hap_uuid::COLOR_TEMPERATURE))?;
+        return Some(crate::adaptive_lighting::supported_configuration_value(
+            color_temp_iid,
+        ));
+    }
+    if norm_char_type == norm_hap_type(hap_uuid::CHARACTERISTIC_VALUE_TRANSITION_CONTROL) {
+        return Some(crate::adaptive_lighting::idle_control_value());
+    }
+    if norm_char_type == norm_hap_type(hap_uuid::CHARACTERISTIC_VALUE_ACTIVE_TRANSITION_COUNT) {
+        return Some(crate::adaptive_lighting::idle_active_transition_count());
+    }
+    None
+}
+
 fn static_read_only(iid: u64, hap_type: &str, value: Value) -> LiveCharacteristic {
     LiveCharacteristic {
         iid,
@@ -2680,6 +3373,7 @@ fn static_read_only(iid: u64, hap_type: &str, value: Value) -> LiveCharacteristi
         min_step: None,
         value: Some(value),
         binding: None,
+        requires_timed_write: false,
     }
 }
 
@@ -2695,6 +3389,7 @@ fn static_write_only(iid: u64, hap_type: &str, format: HapFormat) -> LiveCharact
         min_step: None,
         value: None,
         binding: None,
+        requires_timed_write: false,
     }
 }
 
@@ -3156,7 +3851,28 @@ mod tests {
             .filter(|rule| is_critical_rule(rule))
             .map(|rule| rule.name.as_str())
             .collect();
-        assert_eq!(critical, vec!["lock_mechanism", "garage_door_opener"]);
+        // Every projection that can leave a home unprotected or actuate a physical barrier
+        // is Critical: locks, lock management, garage doors, motorized doors, security
+        // systems and valves. A motorized *window* deliberately is not.
+        for expected in [
+            "lock_mechanism",
+            "garage_door_opener",
+            "security_system",
+            "security_system_extras",
+            "lock_management",
+            "motorized_door",
+            "valve",
+            "irrigation_system",
+        ] {
+            assert!(
+                critical.contains(&expected),
+                "{expected} must be SafetyClass::Critical, got {critical:?}"
+            );
+        }
+        assert!(
+            !critical.contains(&"motorized_window"),
+            "a motorized window is not a barrier a person can be locked out of: {critical:?}"
+        );
 
         let cover_rule = registry
             .rules()
@@ -3170,6 +3886,15 @@ mod tests {
         cover_schemas.insert(schema("cover@1"));
         assert!(registry
             .project(&cover_schemas)
+            .iter()
+            .any(|rule| is_critical_rule(rule)));
+
+        // A security system is Critical too, so an Apple Home arm/disarm write goes through
+        // totem-core's `Ask`/pin machinery instead of acting directly.
+        let mut security_schemas = HashSet::new();
+        security_schemas.insert(schema("security_system@1"));
+        assert!(registry
+            .project(&security_schemas)
             .iter()
             .any(|rule| is_critical_rule(rule)));
     }
@@ -3521,6 +4246,59 @@ mod tests {
         // The encoder still emits the percentage form, unchanged.
         assert_eq!(encode_brightness(&json!(75)), Some(json!({ "level": 75 })));
         assert_eq!(encode_brightness(&json!(0.75)), Some(json!({ "level": 1 })));
+    }
+
+    #[test]
+    fn brightness_reconciliation_honours_explicit_unit_hints() {
+        // 1. `level_normalized` is the canonical SDK spelling and wins outright.
+        assert_eq!(
+            extract_brightness(&json!({ "level_normalized": 0.25 })),
+            Some(json!(25))
+        );
+        assert_eq!(
+            extract_brightness(&json!({ "level": 75, "level_normalized": 0.5 })),
+            Some(json!(50)),
+            "an explicit normalized field beats the ambiguous level"
+        );
+
+        // 2. An explicit scale hint removes the ambiguity of `1` and `0`.
+        assert_eq!(
+            extract_brightness(&json!({ "level": 1, "scale": "normalized" })),
+            Some(json!(100))
+        );
+        assert_eq!(
+            extract_brightness(&json!({ "level": 1, "unit": "percent" })),
+            Some(json!(1))
+        );
+        assert_eq!(
+            extract_brightness(&json!({ "level": 1.0, "level_unit": "percent" })),
+            Some(json!(1)),
+            "an explicit percentage hint pins even a float to the percentage convention"
+        );
+        assert_eq!(
+            extract_brightness(&json!({ "level": 50, "scale": "normalized" })),
+            Some(json!(100)),
+            "out-of-range normalized values clamp"
+        );
+
+        // 3. An unknown hint falls back to the token-type rule.
+        assert_eq!(
+            extract_brightness(&json!({ "level": 1, "scale": "nonsense" })),
+            Some(json!(1))
+        );
+        assert_eq!(
+            extract_brightness(&json!({ "level": 0.5, "scale": 7 })),
+            Some(json!(50))
+        );
+
+        // Total: unusable payloads stay `None`.
+        assert_eq!(reconcile_brightness_percent(&json!({})), None);
+        assert_eq!(reconcile_brightness_percent(&json!(null)), None);
+        assert_eq!(
+            reconcile_brightness_percent(&json!({ "level": "nope", "scale": "percent" })),
+            None
+        );
+        assert_eq!(reconcile_brightness_percent(&json!({ "level": null })), None);
     }
 
     #[test]
@@ -4032,6 +4810,304 @@ mod tests {
                 );
             }
         }
+    }
+
+    // -- parity: service attributes, metadata, timed writes, standalone mode ----------
+
+    fn service_json(mapper: &BridgeMapper, aid: u64, short_service: &str) -> Value {
+        let services = accessory_services(mapper, aid);
+        service_of(&services, short_service)
+    }
+
+    #[test]
+    fn services_declare_primary_hidden_and_linked_iids() {
+        let tree = PathTree::new();
+        let tv_id = tree
+            .register(
+                Path::new("/rooms/living/tv").unwrap(),
+                vec![schema("media_player@1")],
+                vec![schema("media_player.request@1")],
+            )
+            .unwrap();
+
+        let mut mapper = BridgeMapper::new(BridgeMetadata::default(), ProjectionRegistry::with_builtins());
+        mapper.sync_things(&tree.list());
+        let aid = mapper.aid_for_thing(tv_id).unwrap();
+
+        let television = service_json(&mapper, aid, hap_uuid::TELEVISION);
+        let input = service_json(&mapper, aid, hap_uuid::INPUT_SOURCE);
+        assert_eq!(television["primary"], json!(true), "the first real service is primary");
+        assert_eq!(television["iid"], json!(television["iid"]));
+        assert!(television.get("hidden").is_none());
+
+        // Television and Input Source must link to each other by IID.
+        let tv_iid = television["iid"].as_u64().unwrap();
+        let input_iid = input["iid"].as_u64().unwrap();
+        assert_eq!(television["linked"], json!([input_iid]));
+        assert_eq!(input["linked"], json!([tv_iid]));
+
+        // A button Thing carries a hidden Service Label.
+        let button_id = tree
+            .register(
+                Path::new("/rooms/hall/button").unwrap(),
+                vec![schema("button@1")],
+                vec![],
+            )
+            .unwrap();
+        mapper.sync_things(&tree.list());
+        let button_aid = mapper.aid_for_thing(button_id).unwrap();
+        let label = service_json(&mapper, button_aid, hap_uuid::SERVICE_LABEL);
+        assert_eq!(label["hidden"], json!(true));
+
+        // The event-only Programmable Switch Event carries no value and no `pr` permission.
+        let switch = service_json(&mapper, button_aid, hap_uuid::STATELESS_PROGRAMMABLE_SWITCH);
+        let event = switch["characteristics"][0].clone();
+        assert_eq!(event["perms"], json!(["ev"]));
+        assert!(event.get("value").is_none());
+    }
+
+    #[test]
+    fn camera_and_doorbell_services_link_to_each_other() {
+        let tree = PathTree::new();
+        let camera_id = tree
+            .register(
+                Path::new("/rooms/entry/camera").unwrap(),
+                vec![schema("camera@1"), schema("doorbell.ring@1")],
+                vec![schema("camera.request@1")],
+            )
+            .unwrap();
+
+        let mut mapper = BridgeMapper::new(BridgeMetadata::default(), ProjectionRegistry::with_builtins());
+        mapper.sync_things(&tree.list());
+        let aid = mapper.aid_for_thing(camera_id).unwrap();
+
+        let camera = service_json(&mapper, aid, hap_uuid::CAMERA_RTP_STREAM_MANAGEMENT);
+        let doorbell = service_json(&mapper, aid, hap_uuid::DOORBELL);
+        assert_eq!(
+            camera["linked"],
+            json!([doorbell["iid"].as_u64().unwrap()])
+        );
+        assert_eq!(doorbell["linked"], json!([camera["iid"].as_u64().unwrap()]));
+
+        // A TLV8 characteristic is advertised with the `tlv8` format and a Base64 value.
+        let supported = camera["characteristics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|ch| {
+                ch["type"].as_str().map(short_type).as_deref()
+                    == Some(hap_uuid::SUPPORTED_VIDEO_STREAM_CONFIGURATION)
+            })
+            .expect("supported video stream configuration");
+        assert_eq!(supported["format"], json!("tlv8"));
+        assert!(supported["value"].as_str().is_some());
+        assert_eq!(supported["maxDataLen"], json!(1024));
+    }
+
+    #[test]
+    fn characteristic_metadata_emits_valid_values_ranges_and_lengths() {
+        // Enumerated characteristics advertise their closed value set.
+        let active = characteristic_metadata(hap_uuid::ACTIVE);
+        assert_eq!(active.valid_values, Some(vec![json!(0), json!(1)]));
+        let event = characteristic_metadata(hap_uuid::PROGRAMMABLE_SWITCH_EVENT);
+        assert_eq!(event.valid_values, Some(vec![json!(0), json!(1), json!(2)]));
+
+        // Continuous characteristics advertise a valid range.
+        let color_temp = characteristic_metadata(hap_uuid::COLOR_TEMPERATURE);
+        assert_eq!(color_temp.valid_values_range, Some([140.0, 500.0]));
+        let tilt = characteristic_metadata(hap_uuid::CURRENT_HORIZONTAL_TILT_ANGLE);
+        assert_eq!(tilt.valid_values_range, Some([-90.0, 90.0]));
+
+        // Strings and TLV8 payloads advertise their maximum lengths.
+        assert_eq!(characteristic_metadata(hap_uuid::NAME).max_len, Some(64));
+        assert_eq!(
+            characteristic_metadata(hap_uuid::SETUP_ENDPOINTS).max_data_len,
+            Some(1024)
+        );
+
+        // Unknown types advertise nothing rather than guessing.
+        let unknown = characteristic_metadata("1FF");
+        assert_eq!(unknown, CharacteristicMetadata::default());
+    }
+
+    #[test]
+    fn critical_writable_characteristics_require_a_timed_write() {
+        let tree = PathTree::new();
+        let lock_id = tree
+            .register(
+                Path::new("/rooms/entry/front-lock").unwrap(),
+                vec![schema("lock@1")],
+                vec![schema("lock.request@1")],
+            )
+            .unwrap();
+        let lamp_id = tree
+            .register(
+                Path::new("/rooms/living/lamp").unwrap(),
+                vec![schema("switch@1")],
+                vec![schema("switch.request@1")],
+            )
+            .unwrap();
+
+        let mut mapper = BridgeMapper::new(BridgeMetadata::default(), ProjectionRegistry::with_builtins());
+        mapper.sync_things(&tree.list());
+
+        let (lock_aid, lock_target) = mapper
+            .find_characteristic(lock_id, hap_uuid::LOCK_TARGET_STATE)
+            .unwrap();
+        let (_, lock_current) = mapper
+            .find_characteristic(lock_id, hap_uuid::LOCK_CURRENT_STATE)
+            .unwrap();
+        let (lamp_aid, lamp_on) = mapper.find_characteristic(lamp_id, hap_uuid::ON).unwrap();
+
+        assert!(
+            mapper.requires_timed_write(lock_aid, lock_target).unwrap(),
+            "a writable lock characteristic must require a HAP Timed Write"
+        );
+        assert!(
+            !mapper.requires_timed_write(lock_aid, lock_current).unwrap(),
+            "a read-only characteristic never requires one"
+        );
+        assert!(
+            !mapper.requires_timed_write(lamp_aid, lamp_on).unwrap(),
+            "a Standard projection never requires one"
+        );
+        assert_eq!(
+            mapper.requires_timed_write(9_999, 1),
+            Err(HapStatus::ResourceDoesNotExist)
+        );
+    }
+
+    #[test]
+    fn adaptive_lighting_characteristics_are_built_from_the_accessory_iids() {
+        let tree = PathTree::new();
+        let bulb_id = tree
+            .register(
+                Path::new("/rooms/living/circadian").unwrap(),
+                vec![schema("switch@1"), schema("color_temp@1"), schema("sun@1")],
+                vec![schema("color_temp.request@1")],
+            )
+            .unwrap();
+
+        let mut mapper = BridgeMapper::new(BridgeMetadata::default(), ProjectionRegistry::with_builtins());
+        mapper.sync_things(&tree.list());
+        let aid = mapper.aid_for_thing(bulb_id).unwrap();
+
+        let lightbulb = service_json(&mapper, aid, hap_uuid::LIGHTBULB);
+        let chars = lightbulb["characteristics"].as_array().unwrap();
+        let find = |wanted: &str| {
+            chars
+                .iter()
+                .find(|ch| ch["type"].as_str().map(short_type).as_deref() == Some(wanted))
+                .unwrap_or_else(|| panic!("{wanted} must be advertised"))
+        };
+
+        let color_temp = find(hap_uuid::COLOR_TEMPERATURE);
+        let color_temp_iid = color_temp["iid"].as_u64().unwrap();
+
+        // 144 names the ColorTemperature characteristic by IID, so it cannot be a static
+        // rule default.
+        let supported = find(hap_uuid::SUPPORTED_CHARACTERISTIC_VALUE_TRANSITION_CONFIGURATION);
+        assert_eq!(supported["format"], json!("tlv8"));
+        let encoded = supported["value"].as_str().expect("base64 value");
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .expect("valid base64");
+        let decoded = crate::adaptive_lighting::SupportedTransitionConfiguration::decode(&bytes)
+            .expect("valid TLV8");
+        assert_eq!(decoded.characteristic_iid, color_temp_iid);
+
+        // 143 is idle and 24B counts no active transition.
+        let control = find(hap_uuid::CHARACTERISTIC_VALUE_TRANSITION_CONTROL);
+        assert_eq!(control["value"], json!(""));
+        let count = find(hap_uuid::CHARACTERISTIC_VALUE_ACTIVE_TRANSITION_COUNT);
+        assert_eq!(count["value"], json!(0));
+    }
+
+    #[test]
+    fn standalone_mode_projects_one_thing_as_the_accessory_at_aid_1() {
+        let tree = PathTree::new();
+        let camera_id = tree
+            .register(
+                Path::new("/rooms/entry/camera").unwrap(),
+                vec![schema("camera@1")],
+                vec![schema("camera.request@1")],
+            )
+            .unwrap();
+        let lamp_id = tree
+            .register(
+                Path::new("/rooms/living/lamp").unwrap(),
+                vec![schema("switch@1")],
+                vec![schema("switch.request@1")],
+            )
+            .unwrap();
+
+        let mut mapper = BridgeMapper::new_with_mode(
+            BridgeMetadata::default(),
+            ProjectionRegistry::with_builtins(),
+            BridgeMode::Standalone {
+                category: crate::mdns::HAP_CATEGORY_CAMERA,
+            },
+        );
+        assert_eq!(
+            mapper.mode().category_id(),
+            crate::mdns::HAP_CATEGORY_CAMERA
+        );
+        assert!(mapper.sync_things(&tree.list()));
+
+        let payload = mapper.accessories_json();
+        let accessories = payload["accessories"].as_array().unwrap();
+        assert_eq!(accessories.len(), 1, "a standalone server exposes one accessory");
+        assert_eq!(accessories[0]["aid"], json!(BRIDGE_ROOT_AID));
+
+        let services = accessory_services(&mapper, BRIDGE_ROOT_AID);
+        let types = service_types(&services);
+        assert!(types.contains(&hap_uuid::ACCESSORY_INFORMATION.to_string()));
+        assert!(
+            types.contains(&hap_uuid::PROTOCOL_INFORMATION.to_string()),
+            "a standalone accessory carries its own Protocol Information: {types:?}"
+        );
+        assert!(types.contains(&hap_uuid::CAMERA_RTP_STREAM_MANAGEMENT.to_string()));
+
+        // Only the first projectable Thing (sorted by path) is exposed; the rest are counted.
+        assert_eq!(mapper.aid_for_thing(camera_id), Some(BRIDGE_ROOT_AID));
+        assert_eq!(mapper.aid_for_thing(lamp_id), None);
+        assert_eq!(mapper.dropped_thing_count(), 1);
+
+        // The accessory still resolves writes and reads at AID 1.
+        let (aid, active_iid) = mapper
+            .find_characteristic(camera_id, hap_uuid::ACTIVE)
+            .expect("camera Active characteristic");
+        assert_eq!(aid, BRIDGE_ROOT_AID);
+        assert!(mapper.read_characteristic(aid, active_iid).is_ok());
+    }
+
+    #[test]
+    fn standalone_mode_with_no_projectable_thing_exposes_nothing() {
+        let tree = PathTree::new();
+        tree.register(
+            Path::new("/rooms/living/unknown").unwrap(),
+            vec![schema("not.a.hap.schema@1")],
+            vec![],
+        )
+        .unwrap();
+
+        let mut mapper = BridgeMapper::new_with_mode(
+            BridgeMetadata::default(),
+            ProjectionRegistry::with_builtins(),
+            BridgeMode::Standalone {
+                category: crate::mdns::HAP_CATEGORY_DOORBELL,
+            },
+        );
+        mapper.sync_things(&tree.list());
+        assert_eq!(
+            mapper.accessories_json()["accessories"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(mapper.dropped_thing_count(), 0);
     }
 
     /// F-07b: exceeding the HAP accessory cap must report the overflow instead of silently

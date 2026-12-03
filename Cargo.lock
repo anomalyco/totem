@@ -3776,6 +3776,7 @@ dependencies = [
  "totem-adapter-helpers",
  "totem-adapter-homekit",
  "totem-adapter-homekit-controller",
+ "totem-adapter-http",
  "totem-adapter-hue",
  "totem-adapter-insteon",
  "totem-adapter-lifx",

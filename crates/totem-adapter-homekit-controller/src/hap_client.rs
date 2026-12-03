@@ -52,7 +52,9 @@ use totem_adapter_homekit::http::{
 };
 use totem_adapter_homekit::session::{HapFrameReader, HapFrameWriter, SessionError};
 use totem_adapter_homekit::store::validate_setup_code;
-use totem_adapter_homekit::tlv8::{PairingMethod, TlvError, TlvErrorCode, TlvList, TlvTag};
+use totem_adapter_homekit::tlv8::{
+    PairingMethod, PairingPermissions, TlvError, TlvErrorCode, TlvList, TlvTag,
+};
 use totem_adapter_sdk::http::{canonical_ip, is_cloud_metadata_ip, EgressPolicy};
 use totem_adapter_sdk::SdkError;
 
@@ -86,6 +88,31 @@ pub const MAX_SUBSCRIPTIONS_PER_REQUEST: usize = 64;
 
 /// Maximum `(aid, iid)` pairs asked for in a single `GET /characteristics`.
 pub const MAX_IDS_PER_REQUEST: usize = 64;
+
+/// Maximum pairing records accepted from one `POST /pairings` List Pairings response.
+pub const MAX_PAIRING_RECORDS: usize = 64;
+
+/// Maximum length of a `ControllerPairingID` this Controller will encode or accept in
+/// a `POST /pairings` exchange.
+pub const MAX_PAIRING_IDENTIFIER_LEN: usize = MAX_ACCESSORY_ID_LEN;
+
+/// Exact length of a HAP `PublicKey` (Ed25519 `ControllerLTPK`).
+pub const PAIRING_PUBLIC_KEY_LEN: usize = 32;
+
+/// One pairing record as advertised by an accessory's `List Pairings` response.
+///
+/// HAP R2 Section 6.9.4 returns one `{Identifier, PublicKey, Permissions}` record per
+/// paired controller, with consecutive records delimited by the TLV8 `0xFF`
+/// separator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingRecord {
+    /// `ControllerPairingID` of the paired controller.
+    pub identifier: Vec<u8>,
+    /// Ed25519 `ControllerLTPK` of the paired controller.
+    pub public_key: Vec<u8>,
+    /// Permission level granted to that controller.
+    pub permissions: PairingPermissions,
+}
 
 /// Default strictly-local CIDR allowlist (RFC 1918, loopback, link-local, ULA).
 pub const LOCAL_ONLY_CIDRS: &[&str] = &[
@@ -741,6 +768,61 @@ impl HapClient {
         Self::ensure_characteristics_ok(&message)
     }
 
+    /// `POST /pairings` with the `Remove Pairing` method (HAP R2 Section 6.9.3).
+    ///
+    /// Revokes `controller_id` on the accessory. The accessory only honours this from
+    /// an **Admin** pairing, and answers with an `Authentication` TLV error otherwise
+    /// (surfaced as [`ControllerError::Pairing`]).
+    ///
+    /// The identifier is validated before anything is encoded: an empty or over-long
+    /// `ControllerPairingID` is refused rather than sent, so a malformed request can
+    /// never accidentally revoke a different pairing.
+    pub async fn remove_pairing(&self, controller_id: &[u8]) -> Result<(), ControllerError> {
+        let body = encode_remove_pairing(controller_id)?;
+        let message = self
+            .request("POST", "/pairings", Some(CONTENT_TYPE_TLV8), &body)
+            .await?;
+        Self::ensure_pairings_ok(&message)?;
+        Ok(())
+    }
+
+    /// `POST /pairings` with the `List Pairings` method (HAP R2 Section 6.9.4).
+    ///
+    /// Returns every pairing the accessory currently knows, in the order the accessory
+    /// sent them. The response is bounded by [`MAX_PAIRING_RECORDS`] and every record
+    /// is validated (non-empty identifier of bounded length, 32-byte Ed25519 public
+    /// key, known permission level) before it is returned, so a hostile accessory
+    /// cannot grow the Controller's memory or smuggle a malformed record downstream.
+    pub async fn list_pairings(&self) -> Result<Vec<PairingRecord>, ControllerError> {
+        let body = encode_list_pairings();
+        let message = self
+            .request("POST", "/pairings", Some(CONTENT_TYPE_TLV8), &body)
+            .await?;
+        Self::ensure_pairings_ok(&message)?;
+        decode_pairing_list(&message.body)
+    }
+
+    /// Validates a `POST /pairings` response status and TLV8 error tag.
+    fn ensure_pairings_ok(message: &HapClientMessage) -> Result<(), ControllerError> {
+        if message.status != 200 {
+            return Err(ControllerError::HttpStatus {
+                status: message.status,
+            });
+        }
+        // An empty body is a valid success for `Remove Pairing` (HAP R2 Section 6.9.3).
+        if message.body.is_empty() {
+            return Ok(());
+        }
+        let decoded = TlvList::decode(&message.body)?;
+        if let Some(error) = decoded.get_u8(TlvTag::ERROR)? {
+            let code = TlvErrorCode::try_from(error).map_err(|_| {
+                ControllerError::Protocol("unknown HAP pairing error code".to_string())
+            })?;
+            return Err(ControllerError::Pairing(code));
+        }
+        Ok(())
+    }
+
     fn ensure_characteristics_ok(message: &HapClientMessage) -> Result<(), ControllerError> {
         match message.status {
             204 => Ok(()),
@@ -1016,6 +1098,81 @@ fn join_ids(ids: &[(u64, u64)]) -> String {
         out.push_str(&format!("{aid}.{iid}"));
     }
     out
+}
+
+/// Validates a `ControllerPairingID` before it is encoded into a pairing request.
+fn validate_pairing_identifier(controller_id: &[u8]) -> Result<(), ControllerError> {
+    if controller_id.is_empty() || controller_id.len() > MAX_PAIRING_IDENTIFIER_LEN {
+        return Err(ControllerError::Protocol(format!(
+            "controller pairing identifier must be 1..={MAX_PAIRING_IDENTIFIER_LEN} bytes, got {}",
+            controller_id.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Encodes a HAP `Remove Pairing` request body (HAP R2 Section 6.9.3).
+///
+/// `Method = RemovePairing (0x04)` plus the `Identifier` of the pairing to revoke.
+/// Pure and total: it never touches a socket, so it is directly unit-testable.
+pub fn encode_remove_pairing(controller_id: &[u8]) -> Result<Vec<u8>, ControllerError> {
+    validate_pairing_identifier(controller_id)?;
+    let mut tlv = TlvList::new();
+    tlv.push_u8(TlvTag::METHOD, PairingMethod::RemovePairing as u8)
+        .push(TlvTag::IDENTIFIER, controller_id.to_vec());
+    Ok(tlv.encode())
+}
+
+/// Encodes a HAP `List Pairings` request body (HAP R2 Section 6.9.4).
+///
+/// `List Pairings` carries only `Method = ListPairings (0x05)`.
+pub fn encode_list_pairings() -> Vec<u8> {
+    let mut tlv = TlvList::new();
+    tlv.push_u8(TlvTag::METHOD, PairingMethod::ListPairings as u8);
+    tlv.encode()
+}
+
+/// Decodes a HAP `List Pairings` response body (HAP R2 Section 6.9.4).
+///
+/// Records are delimited by the TLV8 `0xFF` separator. Every record must carry a
+/// bounded `Identifier`, a 32-byte Ed25519 `PublicKey` and a known `Permissions`
+/// byte; a malformed record fails the whole decode rather than being silently
+/// dropped, because a partially applied pairing list would let a caller believe a
+/// revoked controller is still paired.
+pub fn decode_pairing_list(body: &[u8]) -> Result<Vec<PairingRecord>, ControllerError> {
+    let decoded = TlvList::decode(body)?;
+    let groups = decoded.split_by_separator();
+    if groups.len() > MAX_PAIRING_RECORDS {
+        return Err(ControllerError::Protocol(format!(
+            "pairing list exceeded {MAX_PAIRING_RECORDS} records"
+        )));
+    }
+
+    let mut records = Vec::with_capacity(groups.len());
+    for group in groups {
+        let identifier = group.require(TlvTag::IDENTIFIER)?.to_vec();
+        validate_pairing_identifier(&identifier)?;
+
+        let public_key = group.require(TlvTag::PUBLIC_KEY)?.to_vec();
+        if public_key.len() != PAIRING_PUBLIC_KEY_LEN {
+            return Err(ControllerError::Protocol(format!(
+                "pairing public key must be {PAIRING_PUBLIC_KEY_LEN} bytes, got {}",
+                public_key.len()
+            )));
+        }
+
+        let raw_permissions = group.require_u8(TlvTag::PERMISSIONS)?;
+        let permissions = PairingPermissions::try_from(raw_permissions).map_err(|error| {
+            ControllerError::Protocol(format!("invalid pairing permissions: {error}"))
+        })?;
+
+        records.push(PairingRecord {
+            identifier,
+            public_key,
+            permissions,
+        });
+    }
+    Ok(records)
 }
 
 #[cfg(test)]
@@ -1297,5 +1454,162 @@ mod tests {
         assert_eq!(message.status, 200);
         assert_eq!(message.body, vec![0x06, 0x01, 0x02]);
         responder.await.expect("responder task");
+    }
+
+    // ---- POST /pairings (HAP R2 Section 6.9) --------------------------------
+
+    #[test]
+    fn remove_pairing_encodes_method_and_identifier() {
+        let wire = encode_remove_pairing(b"controller-a").expect("encode");
+        let decoded = TlvList::decode(&wire).expect("decode");
+        assert_eq!(
+            decoded.require_u8(TlvTag::METHOD).expect("method"),
+            PairingMethod::RemovePairing as u8
+        );
+        assert_eq!(
+            decoded.require(TlvTag::IDENTIFIER).expect("identifier"),
+            b"controller-a"
+        );
+        // An empty or over-long identifier must never reach the wire.
+        assert!(encode_remove_pairing(b"").is_err());
+        let too_long = vec![0u8; MAX_PAIRING_IDENTIFIER_LEN + 1];
+        assert!(encode_remove_pairing(&too_long).is_err());
+    }
+
+    #[test]
+    fn list_pairings_encodes_only_the_method() {
+        let wire = encode_list_pairings();
+        let decoded = TlvList::decode(&wire).expect("decode");
+        assert_eq!(
+            decoded.require_u8(TlvTag::METHOD).expect("method"),
+            PairingMethod::ListPairings as u8
+        );
+        assert!(decoded.get(TlvTag::IDENTIFIER).is_none());
+        assert_eq!(
+            wire,
+            vec![TlvTag::METHOD, 0x01, PairingMethod::ListPairings as u8]
+        );
+    }
+
+    #[test]
+    fn pairing_list_decodes_separator_delimited_records() {
+        let mut response = TlvList::new();
+        response
+            .push(TlvTag::IDENTIFIER, b"controller-a".to_vec())
+            .push(TlvTag::PUBLIC_KEY, vec![0x11; PAIRING_PUBLIC_KEY_LEN])
+            .push_u8(TlvTag::PERMISSIONS, PairingPermissions::Admin as u8)
+            .push_separator()
+            .push(TlvTag::IDENTIFIER, b"controller-b".to_vec())
+            .push(TlvTag::PUBLIC_KEY, vec![0x22; PAIRING_PUBLIC_KEY_LEN])
+            .push_u8(TlvTag::PERMISSIONS, PairingPermissions::RegularUser as u8);
+
+        let records = decode_pairing_list(&response.encode()).expect("decode pairing list");
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].identifier, b"controller-a".to_vec());
+        assert_eq!(records[0].public_key, vec![0x11; PAIRING_PUBLIC_KEY_LEN]);
+        assert!(records[0].permissions.is_admin());
+        assert_eq!(records[1].identifier, b"controller-b".to_vec());
+        assert!(!records[1].permissions.is_admin());
+    }
+
+    #[test]
+    fn pairing_list_rejects_malformed_records() {
+        // Missing public key.
+        let mut missing_key = TlvList::new();
+        missing_key
+            .push(TlvTag::IDENTIFIER, b"controller-a".to_vec())
+            .push_u8(TlvTag::PERMISSIONS, PairingPermissions::Admin as u8);
+        assert!(decode_pairing_list(&missing_key.encode()).is_err());
+
+        // Wrong public key length.
+        let mut short_key = TlvList::new();
+        short_key
+            .push(TlvTag::IDENTIFIER, b"controller-a".to_vec())
+            .push(TlvTag::PUBLIC_KEY, vec![0x11; 16])
+            .push_u8(TlvTag::PERMISSIONS, PairingPermissions::Admin as u8);
+        assert!(decode_pairing_list(&short_key.encode()).is_err());
+
+        // Unknown permissions byte.
+        let mut bad_perms = TlvList::new();
+        bad_perms
+            .push(TlvTag::IDENTIFIER, b"controller-a".to_vec())
+            .push(TlvTag::PUBLIC_KEY, vec![0x11; PAIRING_PUBLIC_KEY_LEN])
+            .push_u8(TlvTag::PERMISSIONS, 0x7F);
+        assert!(decode_pairing_list(&bad_perms.encode()).is_err());
+
+        // An empty identifier.
+        let mut empty_id = TlvList::new();
+        empty_id
+            .push(TlvTag::IDENTIFIER, Vec::new())
+            .push(TlvTag::PUBLIC_KEY, vec![0x11; PAIRING_PUBLIC_KEY_LEN])
+            .push_u8(TlvTag::PERMISSIONS, PairingPermissions::Admin as u8);
+        assert!(decode_pairing_list(&empty_id.encode()).is_err());
+
+        // A hostile accessory cannot grow the list without bound.
+        let mut unbounded = TlvList::new();
+        for index in 0..=MAX_PAIRING_RECORDS {
+            if index > 0 {
+                unbounded.push_separator();
+            }
+            unbounded
+                .push(
+                    TlvTag::IDENTIFIER,
+                    format!("controller-{index}").into_bytes(),
+                )
+                .push(TlvTag::PUBLIC_KEY, vec![0x33; PAIRING_PUBLIC_KEY_LEN])
+                .push_u8(TlvTag::PERMISSIONS, PairingPermissions::RegularUser as u8);
+        }
+        assert!(decode_pairing_list(&unbounded.encode()).is_err());
+    }
+
+    fn pairings_message(status: u16, body: Vec<u8>) -> HapClientMessage {
+        HapClientMessage {
+            protocol: "HTTP/1.1".to_string(),
+            status,
+            headers: std::collections::HashMap::new(),
+            body,
+        }
+    }
+
+    #[test]
+    fn pairings_response_validation_maps_tlv_errors_and_statuses() {
+        // An empty body is a valid `Remove Pairing` success.
+        let empty = pairings_message(200, Vec::new());
+        assert!(HapClient::ensure_pairings_ok(&empty).is_ok());
+
+        // A TLV error tag becomes a `Pairing` error.
+        let mut error_body = TlvList::new();
+        error_body.push_u8(TlvTag::ERROR, TlvErrorCode::Authentication as u8);
+        let denied = pairings_message(200, error_body.encode());
+        let error = HapClient::ensure_pairings_ok(&denied).expect_err("must refuse");
+        assert!(matches!(
+            error,
+            ControllerError::Pairing(TlvErrorCode::Authentication)
+        ));
+
+        // A non-200 status is refused before the body is looked at.
+        let forbidden = pairings_message(403, Vec::new());
+        assert!(matches!(
+            HapClient::ensure_pairings_ok(&forbidden),
+            Err(ControllerError::HttpStatus { status: 403 })
+        ));
+    }
+
+    #[tokio::test]
+    async fn pairing_management_refuses_an_unencrypted_session() {
+        // `POST /pairings` is an authenticated endpoint: without a completed
+        // Pair-Verify it must fail before a single byte reaches the socket.
+        let (client, _peer) = plaintext_client_with_peer(Duration::from_secs(5)).await;
+        assert!(!client.is_encrypted());
+        let error = client
+            .remove_pairing(b"controller-a")
+            .await
+            .expect_err("pairing management must require an encrypted session");
+        assert!(matches!(error, ControllerError::Protocol(_)), "got {error}");
+        let error = client
+            .list_pairings()
+            .await
+            .expect_err("pairing management must require an encrypted session");
+        assert!(matches!(error, ControllerError::Protocol(_)), "got {error}");
     }
 }

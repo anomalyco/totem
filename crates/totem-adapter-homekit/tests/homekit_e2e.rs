@@ -900,11 +900,17 @@ async fn grant_denial_returns_hap_insufficient_privileges_without_bypassing_core
         find_char_iid(&accessories, "front-lock", hap_uuid::LOCK_TARGET_STATE)
             .expect("front-lock LockTargetState characteristic");
 
+    // A lock is a Critical projection, so the write must arrive inside an open HAP Timed
+    // Write; otherwise the bridge answers -70410 before totem-core is ever consulted.
+    const LOCK_PID: u64 = 0x10C4;
+    let (prepare_status, prepare_body) = client.prepare_timed_write(5_000, LOCK_PID).await.unwrap();
+    assert_eq!(prepare_status, 200, "PUT /prepare failed: {prepare_body:?}");
+
     // Attempting PUT /characteristics to unlock MUST fail with HTTP 207 + HAP status -70401!
     let (put_status, put_body) = client
         .put_characteristics(&json!({
             "characteristics": [
-                { "aid": lock_aid, "iid": lock_target_iid, "value": 0 }
+                { "aid": lock_aid, "iid": lock_target_iid, "value": 0, "pid": LOCK_PID }
             ]
         }))
         .await
@@ -2606,16 +2612,21 @@ async fn writable_new_services_round_trip_write_read_over_an_encrypted_session()
         .unwrap();
         assert_eq!(chars["characteristics"][0]["value"], json!(true));
 
-        // Security System target state.
+        // Security System target state. A security system is Critical, so it needs a
+        // HAP Timed Write before the write is dispatched.
         let (alarm_aid, alarm_target_iid) = find_char_iid(
             &accessories,
             "alarm",
             hap_uuid::TARGET_SECURITY_SYSTEM_STATE,
         )
         .unwrap();
+        const ALARM_PID: u64 = 0xA1A2;
+        let (prepare_status, prepare_body) =
+            bounded(client.prepare_timed_write(5_000, ALARM_PID)).await.unwrap();
+        assert_eq!(prepare_status, 200, "PUT /prepare failed: {prepare_body:?}");
         let (put_status, put_body) = bounded(client.put_characteristics(&json!({
             "characteristics": [
-                { "aid": alarm_aid, "iid": alarm_target_iid, "value": 1 }
+                { "aid": alarm_aid, "iid": alarm_target_iid, "value": 1, "pid": ALARM_PID }
             ]
         })))
         .await
@@ -2688,9 +2699,17 @@ async fn critical_garage_door_write_is_refused_until_the_thing_is_pinned() {
         let (_, current_iid) =
             find_char_iid(&accessories, "door", hap_uuid::CURRENT_DOOR_STATE).unwrap();
 
+        // A garage door is Critical: open a HAP Timed Write before writing to it.
+        const DOOR_PID: u64 = 0xD00D;
+        let (prepare_status, prepare_body) =
+            bounded(client.prepare_timed_write(5_000, DOOR_PID)).await.unwrap();
+        assert_eq!(prepare_status, 200, "PUT /prepare failed: {prepare_body:?}");
+
         // 1. Unpinned: the Critical command is refused before it ever reaches the owner.
         let (put_status, put_body) = bounded(client.put_characteristics(&json!({
-            "characteristics": [{ "aid": aid, "iid": target_iid, "value": 0 }]
+            "characteristics": [
+                { "aid": aid, "iid": target_iid, "value": 0, "pid": DOOR_PID }
+            ]
         })))
         .await
         .unwrap();
@@ -2722,7 +2741,9 @@ async fn critical_garage_door_write_is_refused_until_the_thing_is_pinned() {
         );
 
         let (put_status, put_body) = bounded(client.put_characteristics(&json!({
-            "characteristics": [{ "aid": aid, "iid": target_iid, "value": 0 }]
+            "characteristics": [
+                { "aid": aid, "iid": target_iid, "value": 0, "pid": DOOR_PID }
+            ]
         })))
         .await
         .unwrap();

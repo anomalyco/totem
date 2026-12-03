@@ -82,7 +82,7 @@ pub mod store;
 pub use adapter::{ConfigAdapter, ConfigAdapterConfig, CONFIG_ADAPTER_PRINCIPAL};
 pub use model::{
     ConfigError, FlowConfig, FlowEmit, FlowFilter, FlowTrigger, HomeConfig, HomeEntry, Room,
-    RoomsConfig, TemperatureUnit,
+    RoomsConfig, TemperatureUnit, ZoneConfig, MAX_ROOMS_PER_ZONE, MAX_ZONES,
 };
 pub use schemas::{config_management_schemas, ConfigChanged};
 pub use store::{Actor, AppliedChange, ConfigChange, ConfigSnapshot, ConfigStore, RevisionMeta};

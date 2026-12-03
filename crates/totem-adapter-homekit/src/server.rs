@@ -93,7 +93,7 @@ use crate::http::{
 use crate::mapper::{
     BridgeMapper, BridgeMetadata, HapStatus, PendingAidWrite, ProjectionRegistry, WriteResolution,
 };
-use crate::mdns::{Advertiser, HapServiceAdvertisement, HAP_CATEGORY_BRIDGE};
+use crate::mdns::{Advertiser, BridgeMode, HapServiceAdvertisement};
 use crate::pairing::{
     handle_pairings, PairSetupState, PairVerifyState, SessionKeys, VerifiedController,
 };
@@ -275,6 +275,113 @@ pub const ORIGINATOR_SUPPRESSION_TTL: Duration = Duration::from_secs(30);
 /// Hard cap on retained `CorrelationId -> connection` suppression entries.
 pub const MAX_ORIGINATOR_SUPPRESSION_ENTRIES: usize = 1024;
 
+/// Longest `ttl` a controller may ask for in `PUT /prepare`, in milliseconds.
+///
+/// HAP Timed Writes exist to prove a controller is present right now; a long TTL would turn
+/// that proof into a standing permission, so the bridge caps it well below a minute.
+pub const MAX_TIMED_WRITE_TTL_MS: u64 = 30_000;
+
+/// Shortest `ttl` a controller may ask for in `PUT /prepare`, in milliseconds.
+pub const MIN_TIMED_WRITE_TTL_MS: u64 = 1;
+
+/// Hard cap on simultaneously open Timed Write sessions.
+///
+/// Each entry is a few bytes and expires on its own TTL; the cap only stops a controller
+/// from opening unbounded sessions instead of reusing one.
+pub const MAX_TIMED_WRITE_SESSIONS: usize = 64;
+
+/// Smallest snapshot dimension a controller may request from `POST /resource`, in pixels.
+pub const MIN_SNAPSHOT_DIMENSION: u32 = 16;
+
+/// Largest snapshot width a controller may request from `POST /resource`, in pixels.
+pub const MAX_SNAPSHOT_WIDTH: u32 = 3840;
+
+/// Largest snapshot height a controller may request from `POST /resource`, in pixels.
+pub const MAX_SNAPSHOT_HEIGHT: u32 = 2160;
+
+/// Largest snapshot body this bridge will serve, in bytes.
+///
+/// A snapshot travels inside one HAP session's frames; anything larger is a provider bug or
+/// an attack, never a real JPEG.
+pub const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Why a snapshot could not be produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapshotError {
+    /// No snapshot provider is registered for this accessory.
+    Unavailable,
+    /// The provider failed (camera offline, encoder error, ...).
+    Failed(String),
+    /// The provider returned something that is not a JPEG, or is too large.
+    InvalidPayload,
+}
+
+impl std::fmt::Display for SnapshotError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable => write!(f, "no snapshot provider is registered"),
+            Self::Failed(detail) => write!(f, "snapshot provider failed: {detail}"),
+            Self::InvalidPayload => write!(f, "snapshot provider returned an invalid payload"),
+        }
+    }
+}
+
+/// Pluggable camera snapshot source for `POST /resource`.
+///
+/// A provider is synchronous on purpose: it is called from the connection task, and a real
+/// camera bridge hook is expected to hand back an already-encoded JPEG (or to fail fast).
+/// The bridge validates the result — JPEG magic bytes and size — before it reaches the wire,
+/// so a provider can never make the bridge serve arbitrary bytes.
+pub trait SnapshotProvider: Send + Sync + std::fmt::Debug {
+    /// Returns a JPEG snapshot of accessory `aid` at `width` x `height` pixels.
+    fn snapshot(&self, aid: u64, width: u32, height: u32) -> Result<Vec<u8>, SnapshotError>;
+}
+
+/// Snapshot provider backed by a closure, for tests and simple integrations.
+#[derive(Clone)]
+pub struct FnSnapshotProvider {
+    #[allow(clippy::type_complexity)]
+    inner: Arc<dyn Fn(u64, u32, u32) -> Result<Vec<u8>, SnapshotError> + Send + Sync>,
+}
+
+impl std::fmt::Debug for FnSnapshotProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FnSnapshotProvider")
+    }
+}
+
+impl FnSnapshotProvider {
+    /// Wraps `f` as a [`SnapshotProvider`].
+    pub fn new(
+        f: impl Fn(u64, u32, u32) -> Result<Vec<u8>, SnapshotError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            inner: Arc::new(f),
+        }
+    }
+}
+
+impl SnapshotProvider for FnSnapshotProvider {
+    fn snapshot(&self, aid: u64, width: u32, height: u32) -> Result<Vec<u8>, SnapshotError> {
+        (self.inner)(aid, width, height)
+    }
+}
+
+/// One open HAP Timed Write session (`PUT /prepare`).
+#[derive(Debug, Clone, Copy)]
+struct TimedWriteSession {
+    /// Controller-supplied procedure identifier, echoed on every subsequent write.
+    ///
+    /// Kept on the record (not only as the map key) so a session is self-describing when
+    /// logged or inspected.
+    #[allow(dead_code)]
+    pid: u64,
+    /// Absolute expiry of the session.
+    expires_at: Instant,
+    /// Connection that opened the session: a `pid` is only valid for its own controller.
+    conn_id: Uuid,
+}
+
 /// Configuration for the HomeKit HAP-IP Bridge server.
 #[derive(Debug, Clone)]
 pub struct HomeKitBridgeConfig {
@@ -304,6 +411,27 @@ pub struct HomeKitBridgeConfig {
     pub pair_setup_lease_ttl: Duration,
     /// Minimum cooldown between unauthenticated `POST /identify` calls when unpaired.
     pub identify_cooldown: Duration,
+    /// Whether this server is a `ci=2` bridge or a standalone accessory (camera, doorbell,
+    /// television). See [`BridgeMode`].
+    pub mode: BridgeMode,
+    /// Require a HAP Timed Write (`PUT /prepare`) before writing any characteristic of a
+    /// [`SafetyClass::Critical`](totem_core::SafetyClass::Critical) projection.
+    ///
+    /// A `pid` that is present on a write item is **always** validated against an open,
+    /// unexpired session owned by the same connection, whatever this flag says — a
+    /// controller that sends a `pid` is explicitly claiming to be inside a timed write, and
+    /// that claim is checked. The flag only decides whether a write that carries *no* `pid`
+    /// at all is refused.
+    ///
+    /// Defaults to `false`: this repository's own controller adapter
+    /// (`totem-adapter-homekit-controller`) does not implement `PUT /prepare` yet, so
+    /// requiring a `pid` by default would refuse every lock, garage-door, security-system
+    /// and valve write it makes. Deployments whose controllers do support Timed Writes
+    /// should turn this on; the enforcement path itself is identical either way.
+    pub require_timed_writes: bool,
+    /// Camera snapshot source for `POST /resource`. `None` answers every snapshot request
+    /// with `-70409 ResourceDoesNotExist`.
+    pub snapshot_provider: Option<Arc<dyn SnapshotProvider>>,
 }
 
 impl Default for HomeKitBridgeConfig {
@@ -321,6 +449,9 @@ impl Default for HomeKitBridgeConfig {
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             pair_setup_lease_ttl: DEFAULT_PAIR_SETUP_LEASE_TTL,
             identify_cooldown: DEFAULT_IDENTIFY_COOLDOWN,
+            mode: BridgeMode::Bridge,
+            require_timed_writes: false,
+            snapshot_provider: None,
         }
     }
 }
@@ -436,6 +567,8 @@ pub(crate) struct BridgeState {
     /// `Advertiser::publish` await; it also serialises concurrent publishes so two
     /// topology changes can never land out of order.
     last_published: AsyncMutex<Option<HapServiceAdvertisement>>,
+    /// Open HAP Timed Write sessions, keyed by `pid`.
+    timed_writes: Mutex<HashMap<u64, TimedWriteSession>>,
 }
 
 impl BridgeState {
@@ -454,7 +587,12 @@ impl BridgeState {
             serial_number: identity.pairing_id,
             firmware_revision: env!("CARGO_PKG_VERSION").to_string(),
         };
-        let mapper = BridgeMapper::with_store(metadata, registry, Arc::clone(&store));
+        let mapper = BridgeMapper::with_store_and_mode(
+            metadata,
+            registry,
+            Arc::clone(&store),
+            config.mode,
+        );
         Arc::new(Self {
             ctx,
             config,
@@ -473,6 +611,7 @@ impl BridgeState {
             subscribers: RwLock::new(HashMap::new()),
             in_flight_originators: RwLock::new(HashMap::new()),
             last_published: AsyncMutex::new(None),
+            timed_writes: Mutex::new(HashMap::new()),
         })
     }
 
@@ -668,7 +807,7 @@ impl BridgeState {
             state_number: 1,
             feature_flags: 0,
             status_flags: if self.store.is_paired() { 0 } else { 1 },
-            category_id: HAP_CATEGORY_BRIDGE,
+            category_id: self.config.mode.category_id(),
             protocol_version: "1.1".to_string(),
             setup_id: self.config.setup_id.clone(),
         };
@@ -757,6 +896,66 @@ impl BridgeState {
             now.saturating_duration_since(entry.recorded_at) < ORIGINATOR_SUPPRESSION_TTL
         });
         guard.get(correlation_id).map(|entry| entry.conn_id)
+    }
+
+    /// Opens or refreshes a HAP Timed Write session (`PUT /prepare`).
+    ///
+    /// A `pid` already held by a *different* live connection is refused rather than
+    /// stolen: two controllers must never be able to share one procedure identifier, or a
+    /// write from one could ride the other's proof of presence.
+    fn open_timed_write(
+        &self,
+        conn_id: Uuid,
+        pid: u64,
+        ttl_ms: u64,
+        now: Instant,
+    ) -> Result<(), HapStatus> {
+        let mut guard = self.timed_writes.lock();
+        guard.retain(|_, session| session.expires_at > now);
+        if let Some(existing) = guard.get(&pid) {
+            if existing.conn_id != conn_id {
+                return Err(HapStatus::ResourceBusy);
+            }
+        } else if guard.len() >= MAX_TIMED_WRITE_SESSIONS {
+            return Err(HapStatus::OutOfResources);
+        }
+        guard.insert(
+            pid,
+            TimedWriteSession {
+                pid,
+                expires_at: now + Duration::from_millis(ttl_ms),
+                conn_id,
+            },
+        );
+        Ok(())
+    }
+
+    /// Returns `true` when a write item may proceed under the Timed Write rules.
+    ///
+    /// * An item that carries a `pid` is **always** validated: the session must exist, must
+    ///   not have expired, and must belong to this connection. A stale or foreign `pid` is
+    ///   refused even when [`HomeKitBridgeConfig::require_timed_writes`] is off, because a
+    ///   controller that sent a `pid` is explicitly claiming to be inside a timed write.
+    /// * An item with no `pid` is refused only for characteristics that require a timed
+    ///   write **and** only when `require_timed_writes` is enabled.
+    fn timed_write_allows(&self, conn_id: Uuid, pid: Option<u64>, now: Instant) -> bool {
+        match pid {
+            Some(pid) => {
+                let mut guard = self.timed_writes.lock();
+                guard.retain(|_, session| session.expires_at > now);
+                guard
+                    .get(&pid)
+                    .is_some_and(|session| session.conn_id == conn_id)
+            }
+            None => !self.config.require_timed_writes,
+        }
+    }
+
+    /// Drops every expired Timed Write session.
+    fn prune_timed_writes(&self, now: Instant) {
+        self.timed_writes
+            .lock()
+            .retain(|_, session| session.expires_at > now);
     }
 
     /// Handles an incoming Totem Event from the bus subscription: updates mapped
@@ -2037,7 +2236,7 @@ async fn handle_plaintext_request(
                 (HapHttpResponse::no_content(), None)
             }
         }
-        (_, "/accessories" | "/characteristics" | "/pairings") => {
+        (_, "/accessories" | "/characteristics" | "/pairings" | "/prepare" | "/resource") => {
             (HapHttpResponse::connection_auth_required(), None)
         }
         _ => (HapHttpResponse::not_found(), None),
@@ -2062,6 +2261,8 @@ async fn handle_verified_request(
             handle_put_characteristics(&req, conn_id, controller, state, conn_cancel).await,
             false,
         ),
+        ("PUT", "/prepare") => (handle_prepare(&req, conn_id, state), false),
+        ("POST", "/resource") => (handle_resource(&req, state), false),
         ("POST", "/pairings") => {
             let reply = handle_pairings(&req.body, controller, state.store.as_ref());
             let mut close_self = false;
@@ -2190,6 +2391,109 @@ struct PutCharacteristicItem {
     ev: Option<bool>,
     #[serde(default)]
     r: Option<bool>,
+    /// HAP Timed Write procedure identifier, when the controller opened one with
+    /// `PUT /prepare`.
+    #[serde(default)]
+    pid: Option<u64>,
+}
+
+/// Body of `PUT /prepare` (HAP R2 Timed Write).
+#[derive(Debug, Deserialize)]
+struct PrepareBody {
+    /// Requested lifetime of the timed write, in milliseconds.
+    ttl: u64,
+    /// Procedure identifier the controller will echo on every subsequent write.
+    pid: u64,
+}
+
+/// Handles one `PUT /prepare` request.
+///
+/// The response is `200 OK` with `{"status": 0}` on success. A `ttl` outside
+/// [`MIN_TIMED_WRITE_TTL_MS`]..=[`MAX_TIMED_WRITE_TTL_MS`], a malformed body, or a `pid`
+/// already held by another live connection is refused — a timed write is a proof of
+/// presence, so every way of weakening it fails closed.
+fn handle_prepare(req: &HapHttpRequest, conn_id: Uuid, state: &BridgeState) -> HapHttpResponse {
+    if req.body.len() > MAX_CHARACTERISTICS_BODY_BYTES {
+        return invalid_value_response();
+    }
+    let Ok(body) = serde_json::from_slice::<PrepareBody>(&req.body) else {
+        return invalid_value_response();
+    };
+    if !(MIN_TIMED_WRITE_TTL_MS..=MAX_TIMED_WRITE_TTL_MS).contains(&body.ttl) {
+        return invalid_value_response();
+    }
+    // Drop expired sessions first so a controller that only ever opens short sessions
+    // cannot fill the bounded table.
+    state.prune_timed_writes(Instant::now());
+    match state.open_timed_write(conn_id, body.pid, body.ttl, Instant::now()) {
+        Ok(()) => HapHttpResponse::ok_json(&json!({ "status": HapStatus::Success.as_i32() })),
+        Err(status) => HapHttpResponse::bad_request_json(&json!({ "status": status.as_i32() })),
+    }
+}
+
+/// Handles one `POST /resource` camera snapshot request.
+///
+/// Authentication is the encrypted session itself (this handler is only reachable from
+/// [`handle_verified_request`]); the plaintext path answers `470`. Beyond that the bridge
+/// enforces strict bounds: the requested dimensions must be inside
+/// [`MIN_SNAPSHOT_DIMENSION`]..=[`MAX_SNAPSHOT_WIDTH`] / [`MAX_SNAPSHOT_HEIGHT`], a
+/// provider must be registered, and the bytes it returns must really be a JPEG of at most
+/// [`MAX_SNAPSHOT_BYTES`] — a provider can never make the bridge serve arbitrary content.
+fn handle_resource(req: &HapHttpRequest, state: &BridgeState) -> HapHttpResponse {
+    let Some(aid) = req.query.get("aid").and_then(|raw| raw.parse::<u64>().ok()) else {
+        return invalid_value_response();
+    };
+    let Some(width) = req
+        .query
+        .get("image_width")
+        .and_then(|raw| raw.parse::<u32>().ok())
+    else {
+        return invalid_value_response();
+    };
+    let Some(height) = req
+        .query
+        .get("image_height")
+        .and_then(|raw| raw.parse::<u32>().ok())
+    else {
+        return invalid_value_response();
+    };
+    if !(MIN_SNAPSHOT_DIMENSION..=MAX_SNAPSHOT_WIDTH).contains(&width)
+        || !(MIN_SNAPSHOT_DIMENSION..=MAX_SNAPSHOT_HEIGHT).contains(&height)
+    {
+        return invalid_value_response();
+    }
+
+    let Some(provider) = state.config.snapshot_provider.as_ref() else {
+        return HapHttpResponse::not_found();
+    };
+    match provider.snapshot(aid, width, height) {
+        Ok(bytes) => {
+            if bytes.len() > MAX_SNAPSHOT_BYTES
+                || bytes.len() < 4
+                || bytes[0] != 0xFF
+                || bytes[1] != 0xD8
+            {
+                warn!(
+                    aid,
+                    width,
+                    height,
+                    bytes = bytes.len(),
+                    "snapshot provider returned something that is not a bounded JPEG"
+                );
+                return HapHttpResponse::bad_request_json(&json!({
+                    "status": HapStatus::ServiceCommunicationFailure.as_i32()
+                }));
+            }
+            HapHttpResponse::ok_jpeg(bytes)
+        }
+        Err(SnapshotError::Unavailable) => HapHttpResponse::not_found(),
+        Err(err) => {
+            warn!(aid, width, height, error = %err, "snapshot provider failed");
+            HapHttpResponse::bad_request_json(&json!({
+                "status": HapStatus::ServiceCommunicationFailure.as_i32()
+            }))
+        }
+    }
 }
 
 /// Handles one `PUT /characteristics` request.
@@ -2269,7 +2573,35 @@ async fn handle_put_characteristics(
             }
         }
 
-        // 2. Handle characteristic value write -> correlated Totem Request event!
+        // 2. HAP Timed Write gate, before anything is dispatched.
+        if item_status == HapStatus::Success && item.value.is_some() {
+            {
+                // A writable characteristic of a Critical projection may only be written
+                // inside an open, unexpired session whose `pid` matches and belongs to this
+                // connection.
+                match state.mapper.read().requires_timed_write(item.aid, item.iid) {
+                    Ok(true) => {
+                        if !state.timed_write_allows(conn_id, item.pid, Instant::now()) {
+                            item_status = HapStatus::InvalidValueInRequest;
+                        }
+                    }
+                    Ok(false) => {
+                        // A `pid` on a characteristic that does not require one is still
+                        // validated, so a stale identifier can never ride along unnoticed.
+                        if item.pid.is_some()
+                            && !state.timed_write_allows(conn_id, item.pid, Instant::now())
+                        {
+                            item_status = HapStatus::InvalidValueInRequest;
+                        }
+                    }
+                    Err(status) => {
+                        item_status = status;
+                    }
+                }
+            }
+        }
+
+        // 3. Handle characteristic value write -> correlated Totem Request event!
         if item_status == HapStatus::Success {
             if let Some(val) = item.value {
                 let resolution = state.mapper.read().resolve_write(item.aid, item.iid, &val);
@@ -2610,6 +2942,234 @@ mod tests {
             .and_then(|v| v.get("status").and_then(Value::as_i64))
             .map(|v| v as i32)
             .unwrap_or(i32::MIN)
+    }
+
+    // ---------------------------------------------------------------------------------
+    // HAP Timed Writes (`PUT /prepare`) and camera snapshots (`POST /resource`)
+    // ---------------------------------------------------------------------------------
+
+    fn prepare_request(body: &Value) -> HapHttpRequest {
+        HapHttpRequest {
+            method: "PUT".to_string(),
+            path: "/prepare".to_string(),
+            query: HashMap::new(),
+            headers: HashMap::new(),
+            body: serde_json::to_vec(body).expect("prepare body"),
+        }
+    }
+
+    fn resource_request(query: &[(&str, &str)]) -> HapHttpRequest {
+        HapHttpRequest {
+            method: "POST".to_string(),
+            path: "/resource".to_string(),
+            query: query
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        }
+    }
+
+    fn snapshot_state(
+        h: &Harness,
+        provider: Option<Arc<dyn SnapshotProvider>>,
+    ) -> Arc<BridgeState> {
+        let config = HomeKitBridgeConfig {
+            snapshot_provider: provider,
+            ..h.state.config.clone()
+        };
+        BridgeState::new(
+            h.state.ctx.clone(),
+            config,
+            Arc::clone(&h.store) as Arc<dyn PairingStore>,
+            Arc::clone(&h.advertiser) as Arc<dyn Advertiser>,
+            ProjectionRegistry::with_builtins(),
+        )
+    }
+
+    #[tokio::test]
+    async fn put_prepare_opens_a_bounded_timed_write_session() {
+        let h = harness().await;
+        let conn = Uuid::now_v7();
+
+        let ok = handle_prepare(&prepare_request(&json!({ "ttl": 5_000, "pid": 42 })), conn, &h.state);
+        assert_eq!(ok.status, 200);
+        assert_eq!(status_of(&ok), HapStatus::Success.as_i32());
+        assert!(h.state.timed_write_allows(conn, Some(42), Instant::now()));
+
+        // A malformed body, a zero TTL and an over-long TTL all fail closed.
+        for body in [
+            json!({ "ttl": 5_000 }),
+            json!({ "pid": 42 }),
+            json!({ "ttl": 0, "pid": 42 }),
+            json!({ "ttl": MAX_TIMED_WRITE_TTL_MS + 1, "pid": 42 }),
+            json!({ "ttl": "soon", "pid": 42 }),
+        ] {
+            let resp = handle_prepare(&prepare_request(&body), conn, &h.state);
+            assert_eq!(resp.status, 400, "{body} must be refused");
+            assert_eq!(status_of(&resp), HapStatus::InvalidValueInRequest.as_i32());
+        }
+    }
+
+    #[tokio::test]
+    async fn timed_write_enforces_pid_ownership_expiry_and_presence() {
+        let h = harness().await;
+        let conn = Uuid::now_v7();
+        let other = Uuid::now_v7();
+
+        // No session at all: a `pid` is refused, whatever the enforcement flag says.
+        assert!(!h.state.timed_write_allows(conn, Some(7), Instant::now()));
+
+        // A missing `pid` is refused only when enforcement is on.
+        let mut enforcing = h.state.config.clone();
+        enforcing.require_timed_writes = true;
+        let enforcing_state = BridgeState::new(
+            h.state.ctx.clone(),
+            enforcing,
+            Arc::clone(&h.store) as Arc<dyn PairingStore>,
+            Arc::clone(&h.advertiser) as Arc<dyn Advertiser>,
+            ProjectionRegistry::with_builtins(),
+        );
+        assert!(!enforcing_state.timed_write_allows(conn, None, Instant::now()));
+
+        assert_eq!(
+            handle_prepare(&prepare_request(&json!({ "ttl": 1_000, "pid": 7 })), conn, &h.state).status,
+            200
+        );
+        assert!(h.state.timed_write_allows(conn, Some(7), Instant::now()));
+        // A different connection may not ride this controller's proof of presence.
+        assert!(!h.state.timed_write_allows(other, Some(7), Instant::now()));
+        // A wrong pid is refused.
+        assert!(!h.state.timed_write_allows(conn, Some(8), Instant::now()));
+
+        // The same pid from another connection cannot steal the session.
+        let steal = handle_prepare(&prepare_request(&json!({ "ttl": 1_000, "pid": 7 })), other, &h.state);
+        assert_eq!(steal.status, 400);
+        assert_eq!(status_of(&steal), HapStatus::ResourceBusy.as_i32());
+
+        // An expired session stops allowing writes.
+        let later = Instant::now() + Duration::from_millis(1_500);
+        assert!(!h.state.timed_write_allows(conn, Some(7), later));
+        h.state.prune_timed_writes(later);
+        assert!(h.state.timed_writes.lock().is_empty());
+
+        // With enforcement off, a write without a pid is allowed again, but a stale pid is
+        // still validated.
+        let mut permissive = h.state.config.clone();
+        permissive.require_timed_writes = false;
+        let permissive_state = BridgeState::new(
+            h.state.ctx.clone(),
+            permissive,
+            Arc::clone(&h.store) as Arc<dyn PairingStore>,
+            Arc::clone(&h.advertiser) as Arc<dyn Advertiser>,
+            ProjectionRegistry::with_builtins(),
+        );
+        assert!(permissive_state.timed_write_allows(conn, None, Instant::now()));
+        assert!(!permissive_state.timed_write_allows(conn, Some(7), Instant::now()));
+    }
+
+    #[tokio::test]
+    async fn a_standalone_server_advertises_its_own_category() {
+        let h = harness().await;
+        let config = HomeKitBridgeConfig {
+            mode: BridgeMode::Standalone {
+                category: crate::mdns::HAP_CATEGORY_CAMERA,
+            },
+            ..h.state.config.clone()
+        };
+        let state = BridgeState::new(
+            h.state.ctx.clone(),
+            config,
+            Arc::clone(&h.store) as Arc<dyn PairingStore>,
+            Arc::clone(&h.advertiser) as Arc<dyn Advertiser>,
+            ProjectionRegistry::with_builtins(),
+        );
+        state.bound_port.store(51_826, Ordering::Relaxed);
+        state.publish_advertisement().await;
+
+        let ad = h.advertiser.latest().expect("advertisement published");
+        assert_eq!(ad.category_id, crate::mdns::HAP_CATEGORY_CAMERA);
+        assert_eq!(ad.txt_records().get("ci").map(String::as_str), Some("17"));
+    }
+
+    #[tokio::test]
+    async fn post_resource_serves_a_bounded_jpeg_and_refuses_bad_requests() {
+        let h = harness().await;
+        // A minimal but structurally valid JPEG: SOI marker plus a payload.
+        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46];
+        let provider: Arc<dyn SnapshotProvider> = Arc::new(FnSnapshotProvider::new({
+            let jpeg = jpeg.clone();
+            move |_aid, _w, _h| Ok(jpeg.clone())
+        }));
+        let state = snapshot_state(&h, Some(provider));
+
+        let ok = handle_resource(
+            &resource_request(&[("aid", "1"), ("image_width", "640"), ("image_height", "480")]),
+            &state,
+        );
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.content_type, Some(crate::http::CONTENT_TYPE_JPEG));
+        assert_eq!(ok.body, jpeg);
+
+        // Missing or unparsable parameters, and out-of-bounds dimensions, fail closed.
+        for query in [
+            vec![("aid", "1"), ("image_width", "640")],
+            vec![("aid", "x"), ("image_width", "640"), ("image_height", "480")],
+            vec![("aid", "1"), ("image_width", "0"), ("image_height", "480")],
+            vec![("aid", "1"), ("image_width", "640"), ("image_height", "99999")],
+            vec![("aid", "1"), ("image_width", "99999"), ("image_height", "480")],
+            vec![("aid", "1"), ("image_width", "1"), ("image_height", "480")],
+        ] {
+            let resp = handle_resource(&resource_request(&query), &state);
+            assert_eq!(resp.status, 400, "{query:?} must be refused");
+            assert_eq!(status_of(&resp), HapStatus::InvalidValueInRequest.as_i32());
+        }
+    }
+
+    #[tokio::test]
+    async fn post_resource_refuses_non_jpeg_and_missing_providers() {
+        let h = harness().await;
+
+        // No provider: the resource does not exist.
+        let bare = snapshot_state(&h, None);
+        let resp = handle_resource(
+            &resource_request(&[("aid", "1"), ("image_width", "640"), ("image_height", "480")]),
+            &bare,
+        );
+        assert_eq!(resp.status, 404);
+        assert_eq!(status_of(&resp), HapStatus::ResourceDoesNotExist.as_i32());
+
+        // A provider that returns something that is not a JPEG cannot make the bridge serve
+        // arbitrary bytes.
+        let lying: Arc<dyn SnapshotProvider> = Arc::new(FnSnapshotProvider::new(|_a, _w, _h| {
+            Ok(b"<html>not a camera</html>".to_vec())
+        }));
+        let lying_state = snapshot_state(&h, Some(lying));
+        let resp = handle_resource(
+            &resource_request(&[("aid", "1"), ("image_width", "640"), ("image_height", "480")]),
+            &lying_state,
+        );
+        assert_eq!(resp.status, 400);
+        assert_eq!(
+            status_of(&resp),
+            HapStatus::ServiceCommunicationFailure.as_i32()
+        );
+
+        // A provider that fails is reported as a communication failure, not as a snapshot.
+        let failing: Arc<dyn SnapshotProvider> = Arc::new(FnSnapshotProvider::new(|_a, _w, _h| {
+            Err(SnapshotError::Failed("camera offline".to_string()))
+        }));
+        let failing_state = snapshot_state(&h, Some(failing));
+        let resp = handle_resource(
+            &resource_request(&[("aid", "1"), ("image_width", "640"), ("image_height", "480")]),
+            &failing_state,
+        );
+        assert_eq!(resp.status, 400);
+        assert_eq!(
+            status_of(&resp),
+            HapStatus::ServiceCommunicationFailure.as_i32()
+        );
     }
 
     // ---------------------------------------------------------------------------------

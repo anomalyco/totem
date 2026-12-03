@@ -3,7 +3,8 @@
 //! Three kinds of document live under the configuration root:
 //!
 //! - [`HomeConfig`] — the home name, time zone, temperature unit and multi-home metadata
-//! - [`RoomsConfig`] — rooms, the Thing paths each room claims and friendly-name aliases
+//! - [`RoomsConfig`] — rooms, the Thing paths each room claims, friendly-name aliases and
+//!   the [`ZoneConfig`] groups that sit above rooms
 //! - [`FlowConfig`] — one wiring from a path-glob trigger to one or more emits
 //!
 //! Every model is plain data (`Serialize` + `Deserialize`) so the on-disk form is a
@@ -64,6 +65,10 @@ pub const MAX_NAME_LEN: usize = 128;
 pub const MAX_ROOMS: usize = 128;
 /// Maximum number of Thing paths a single room may claim.
 pub const MAX_THING_PATHS_PER_ROOM: usize = 256;
+/// Maximum number of zones in one configuration tree.
+pub const MAX_ZONES: usize = 64;
+/// Maximum number of rooms a single zone may group.
+pub const MAX_ROOMS_PER_ZONE: usize = MAX_ROOMS;
 /// Maximum number of Flows in one configuration tree.
 pub const MAX_FLOWS: usize = 512;
 /// Maximum number of filters on one Flow.
@@ -349,6 +354,90 @@ impl Room {
     }
 }
 
+/// One zone: a named group of rooms, for example `Upstairs` or `Downstairs`.
+///
+/// A zone is the HomeKit grouping above a room: it never claims Thing paths itself and
+/// only references room ids that must already exist in the same `rooms.toml` document.
+///
+/// Unknown keys are rejected: the document is machine-owned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZoneConfig {
+    /// Id slug of the zone, unique among zones.
+    pub id: String,
+    /// Human-readable name shown in Apple Home.
+    pub name: String,
+    /// Ids of the rooms this zone groups, in declaration order.
+    ///
+    /// At least one room is required: an empty zone cannot be projected anywhere. A room
+    /// may belong to at most one zone (see [`RoomsConfig::validate`]).
+    #[serde(default)]
+    pub room_ids: Vec<String>,
+}
+
+impl ZoneConfig {
+    /// Creates a zone with the given id and name and no rooms yet.
+    pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            room_ids: Vec::new(),
+        }
+    }
+
+    /// Creates a zone grouping `room_ids`.
+    pub fn with_rooms(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        room_ids: impl IntoIterator<Item = String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            room_ids: room_ids.into_iter().collect(),
+        }
+    }
+
+    /// Validates every field in isolation. Cross-document rules (room existence, one zone
+    /// per room, unique zone ids) live in [`RoomsConfig::validate`].
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        validate_id(&self.id)?;
+        validate_name(&self.name, &format!("zone '{}' name", safe_echo(&self.id)))?;
+        if self.name.chars().any(char::is_control) {
+            return Err(ConfigError::Validation(format!(
+                "zone '{}' name must not contain control characters",
+                safe_echo(&self.id)
+            )));
+        }
+        if self.room_ids.is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "zone '{}' must group at least one room",
+                safe_echo(&self.id)
+            )));
+        }
+        if self.room_ids.len() > MAX_ROOMS_PER_ZONE {
+            return Err(ConfigError::Validation(format!(
+                "zone '{}' groups {} rooms, the maximum is {MAX_ROOMS_PER_ZONE}",
+                safe_echo(&self.id),
+                self.room_ids.len()
+            )));
+        }
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for room_id in &self.room_ids {
+            validate_id(room_id)
+                .map_err(|err| prefix_error(err, &format!("zone '{}' room_ids", safe_echo(&self.id))))?;
+            if !seen.insert(room_id.as_str()) {
+                return Err(ConfigError::Validation(format!(
+                    "zone '{}' lists room '{}' twice",
+                    safe_echo(&self.id),
+                    safe_echo(room_id)
+                )));
+            }
+        }
+        scan_model(self, "zone")
+    }
+}
+
 /// The `rooms.toml` document.
 ///
 /// Unknown keys are rejected: the document is machine-owned.
@@ -357,10 +446,16 @@ impl Room {
 pub struct RoomsConfig {
     /// Every room in the tree.
     pub rooms: Vec<Room>,
+    /// Every zone in the tree: named groups of rooms (for example `Upstairs`).
+    ///
+    /// Serialised only when non-empty, so a tree written before zones existed reads and
+    /// writes back byte-identically.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zones: Vec<ZoneConfig>,
 }
 
 impl RoomsConfig {
-    /// Validates every room and the cross-room invariants.
+    /// Validates every room, every zone and the cross-document invariants.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.rooms.len() > MAX_ROOMS {
             return Err(ConfigError::Validation(format!(
@@ -389,7 +484,58 @@ impl RoomsConfig {
                 }
             }
         }
-        scan_model(&self.rooms, "rooms")
+        self.validate_zones(&ids)?;
+        scan_model(&self.rooms, "rooms")?;
+        scan_model(&self.zones, "zones")
+    }
+
+    /// Validates every zone against the room ids already known to be valid.
+    ///
+    /// Rules, all fail-closed:
+    ///
+    /// * at most [`MAX_ZONES`] zones, each validated by [`ZoneConfig::validate`]
+    /// * zone ids are unique among zones (room ids and zone ids live in separate
+    ///   namespaces, exactly as Apple Home treats them)
+    /// * every referenced room id exists in this document
+    /// * a room belongs to **at most one** zone: two zones claiming the same room would
+    ///   make "which zone is this room in?" ambiguous for every HomeKit projection, so
+    ///   the ambiguity is refused at write time instead of being resolved arbitrarily
+    fn validate_zones(&self, room_ids: &BTreeSet<&str>) -> Result<(), ConfigError> {
+        if self.zones.len() > MAX_ZONES {
+            return Err(ConfigError::Validation(format!(
+                "zones must hold at most {MAX_ZONES} zones, found {}",
+                self.zones.len()
+            )));
+        }
+        let mut zone_ids: BTreeSet<&str> = BTreeSet::new();
+        let mut grouped: BTreeMap<&str, &str> = BTreeMap::new();
+        for zone in &self.zones {
+            zone.validate()?;
+            if !zone_ids.insert(zone.id.as_str()) {
+                return Err(ConfigError::Validation(format!(
+                    "zone id '{}' is duplicated",
+                    safe_echo(&zone.id)
+                )));
+            }
+            for room_id in &zone.room_ids {
+                if !room_ids.contains(room_id.as_str()) {
+                    return Err(ConfigError::Validation(format!(
+                        "zone '{}' groups room '{}', which does not exist",
+                        safe_echo(&zone.id),
+                        safe_echo(room_id)
+                    )));
+                }
+                if let Some(other) = grouped.insert(room_id.as_str(), zone.id.as_str()) {
+                    return Err(ConfigError::Validation(format!(
+                        "room '{}' is grouped by both zone '{}' and zone '{}'",
+                        safe_echo(room_id),
+                        safe_echo(other),
+                        safe_echo(&zone.id)
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Returns the room with this id, if any.
@@ -404,6 +550,21 @@ impl RoomsConfig {
             .find(|room| room.thing_paths.iter().any(|p| p == thing_path))
     }
 
+    /// Returns the zone with this id, if any.
+    pub fn zone(&self, id: &str) -> Option<&ZoneConfig> {
+        self.zones.iter().find(|zone| zone.id == id)
+    }
+
+    /// Returns the zone grouping this room id, if any.
+    ///
+    /// At most one zone can group a room (see [`RoomsConfig::validate_zones`]), so this is
+    /// a total lookup rather than a list.
+    pub fn zone_for_room(&self, room_id: &str) -> Option<&ZoneConfig> {
+        self.zones
+            .iter()
+            .find(|zone| zone.room_ids.iter().any(|id| id == room_id))
+    }
+
     /// Inserts or replaces a room by id, keeping the list sorted by id.
     pub fn upsert(&mut self, room: Room) {
         match self
@@ -415,6 +576,22 @@ impl RoomsConfig {
             None => self.rooms.push(room),
         }
         self.rooms.sort_by(|a, b| a.id.cmp(&b.id));
+    }
+
+    /// Inserts or replaces a zone by id, keeping the list sorted by id.
+    ///
+    /// This performs no validation: callers must run [`RoomsConfig::validate`] before the
+    /// document is written, exactly as they do for [`RoomsConfig::upsert`].
+    pub fn upsert_zone(&mut self, zone: ZoneConfig) {
+        match self
+            .zones
+            .iter_mut()
+            .find(|existing| existing.id == zone.id)
+        {
+            Some(existing) => *existing = zone,
+            None => self.zones.push(zone),
+        }
+        self.zones.sort_by(|a, b| a.id.cmp(&b.id));
     }
 }
 
@@ -2691,7 +2868,8 @@ token = "${HOME_TOKEN}"
         assert!(sample_home().validate().is_ok());
         assert!(sample_room().validate().is_ok());
         assert!(RoomsConfig {
-            rooms: vec![sample_room()]
+            rooms: vec![sample_room()],
+            zones: Vec::new(),
         }
         .validate()
         .is_ok());
@@ -2786,6 +2964,7 @@ token = "${HOME_TOKEN}"
     fn rooms_config_rejects_duplicates_and_shared_paths() {
         let config = RoomsConfig {
             rooms: vec![sample_room(), sample_room()],
+            zones: Vec::new(),
         };
         assert!(config.validate().is_err());
 
@@ -2793,6 +2972,7 @@ token = "${HOME_TOKEN}"
         other.id = "kitchen".to_string();
         let config = RoomsConfig {
             rooms: vec![sample_room(), other],
+            zones: Vec::new(),
         };
         assert!(config.validate().is_err());
     }
@@ -2823,6 +3003,161 @@ token = "${HOME_TOKEN}"
         );
         assert!(config.room_for_path("/things/nope").is_none());
         assert!(config.room("nope").is_none());
+    }
+
+    // -- zones -------------------------------------------------------------
+
+    fn zone_rooms_config() -> RoomsConfig {
+        RoomsConfig {
+            rooms: vec![
+                sample_room(),
+                Room::new("kitchen", "Kitchen"),
+                Room::new("bedroom", "Bedroom"),
+            ],
+            zones: vec![
+                ZoneConfig::with_rooms(
+                    "downstairs",
+                    "Downstairs",
+                    ["living-room".to_string(), "kitchen".to_string()],
+                ),
+                ZoneConfig::with_rooms("upstairs", "Upstairs", ["bedroom".to_string()]),
+            ],
+        }
+    }
+
+    #[test]
+    fn zones_group_rooms_and_validate() {
+        let config = zone_rooms_config();
+        assert!(config.validate().is_ok(), "{:?}", config.validate());
+
+        assert_eq!(
+            config.zone("upstairs").map(|z| z.name.as_str()),
+            Some("Upstairs")
+        );
+        assert_eq!(
+            config
+                .zone_for_room("kitchen")
+                .map(|z| z.id.as_str()),
+            Some("downstairs")
+        );
+        assert!(config.zone_for_room("attic").is_none());
+        assert!(config.zone("nope").is_none());
+        assert_eq!(
+            config.zone("downstairs").map(|z| z.room_ids.len()),
+            Some(2),
+            "a zone groups several rooms"
+        );
+    }
+
+    #[test]
+    fn zones_round_trip_through_toml() {
+        let config = zone_rooms_config();
+        let text = toml::to_string(&config).expect("serialise");
+        assert!(text.contains("[[zones]]"), "{text}");
+        let back: RoomsConfig = toml::from_str(&text).expect("parse");
+        assert_eq!(back, config, "round trip changed the value:\n{text}");
+        assert!(back.validate().is_ok());
+    }
+
+    #[test]
+    fn an_empty_zone_list_is_not_serialised() {
+        let config = RoomsConfig {
+            rooms: vec![sample_room()],
+            zones: Vec::new(),
+        };
+        let text = toml::to_string(&config).expect("serialise");
+        assert!(
+            !text.contains("zones"),
+            "a tree written before zones existed must stay byte-identical:\n{text}"
+        );
+        let back: RoomsConfig = toml::from_str(&text).expect("parse");
+        assert_eq!(back, config);
+    }
+
+    #[test]
+    fn zones_reject_unknown_duplicate_and_empty_room_sets() {
+        // A room that does not exist.
+        let mut config = zone_rooms_config();
+        config.zones[0].room_ids.push("attic".to_string());
+        assert!(config.validate().is_err());
+
+        // The same room in two zones is ambiguous, so it is refused.
+        let mut config = zone_rooms_config();
+        config.zones[1].room_ids.push("kitchen".to_string());
+        assert!(config.validate().is_err());
+
+        // A room listed twice inside one zone.
+        let mut config = zone_rooms_config();
+        config.zones[0].room_ids.push("kitchen".to_string());
+        assert!(config.validate().is_err());
+
+        // An empty zone cannot be projected anywhere.
+        let mut config = zone_rooms_config();
+        config.zones[1].room_ids.clear();
+        assert!(config.validate().is_err());
+
+        // Duplicate zone ids.
+        let mut config = zone_rooms_config();
+        config.zones[1].id = "downstairs".to_string();
+        assert!(config.validate().is_err());
+
+        // An invalid zone id slug.
+        let mut config = zone_rooms_config();
+        config.zones[0].id = "../escape".to_string();
+        assert!(config.validate().is_err());
+
+        // An empty zone name.
+        let mut config = zone_rooms_config();
+        config.zones[0].name = String::new();
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn zone_lookup_and_upsert_keep_the_list_sorted() {
+        let mut config = RoomsConfig {
+            rooms: vec![sample_room(), Room::new("kitchen", "Kitchen")],
+            zones: Vec::new(),
+        };
+        config.upsert_zone(ZoneConfig::with_rooms(
+            "upstairs",
+            "Upstairs",
+            ["living-room".to_string()],
+        ));
+        config.upsert_zone(ZoneConfig::with_rooms(
+            "downstairs",
+            "Downstairs",
+            ["kitchen".to_string()],
+        ));
+        assert_eq!(config.zones[0].id, "downstairs");
+        assert_eq!(config.zones[1].id, "upstairs");
+        assert!(config.validate().is_ok());
+
+        // Replacing by id keeps the list at two entries.
+        config.upsert_zone(ZoneConfig::with_rooms(
+            "upstairs",
+            "Upstairs (renamed)",
+            ["living-room".to_string()],
+        ));
+        assert_eq!(config.zones.len(), 2);
+        assert_eq!(
+            config.zone("upstairs").map(|z| z.name.as_str()),
+            Some("Upstairs (renamed)")
+        );
+
+        // A zone id may reuse a room id: the namespaces are separate.
+        let mut shadowing = config.clone();
+        shadowing.zones[0].id = "kitchen".to_string();
+        assert!(shadowing.validate().is_ok());
+    }
+
+    #[test]
+    fn zone_room_references_must_be_valid_ids() {
+        let zone = ZoneConfig::with_rooms("z", "Z", ["../escape".to_string()]);
+        assert!(matches!(
+            zone.validate(),
+            Err(ConfigError::PathTraversal { .. })
+        ));
+        assert!(ZoneConfig::new("empty", "Empty").validate().is_err());
     }
 
     #[test]
@@ -2982,6 +3317,7 @@ token = "${HOME_TOKEN}"
         round_trip(&Room::new("kitchen", "Kitchen"));
         round_trip(&RoomsConfig {
             rooms: vec![sample_room(), Room::new("attic", "Attic")],
+            zones: Vec::new(),
         });
         round_trip(&RoomsConfig::default());
         round_trip(&sample_flow());

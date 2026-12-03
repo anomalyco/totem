@@ -14,12 +14,14 @@
 //! - Simulated Apple Home controller client for E2E verification ([`client`])
 
 pub mod adapter;
+pub mod adaptive_lighting;
 pub mod client;
 pub mod crypto;
 pub mod http;
 pub mod mapper;
 pub mod mdns;
 pub mod pairing;
+pub mod parity;
 pub mod server;
 pub mod session;
 pub mod setup_uri;
@@ -29,13 +31,16 @@ pub mod tlv8;
 pub use adapter::HomeKitBridgeAdapter;
 pub use client::{ClientError, ControllerIdentity, HapControllerClient};
 pub use mapper::{
-    hap_uuid, BridgeMapper, BridgeMetadata, CharacteristicRule, HapFormat, HapStatus, HapUnit,
-    PendingAidWrite, ProjectionRegistry, SchemaProjectionRule, BRIDGE_ROOT_AID, MAX_BRIDGED_AID,
-    MIN_BRIDGED_AID,
+    characteristic_metadata, hap_uuid, reconcile_brightness_percent, service_attributes,
+    BridgeMapper, BridgeMetadata, BrightnessUnit, CharacteristicMetadata, CharacteristicRule,
+    HapFormat, HapStatus, HapUnit, PendingAidWrite, ProjectionRegistry, SchemaProjectionRule,
+    ServiceAttributes, ServiceLinkGroup, BRIDGE_ROOT_AID, MAX_BRIDGED_AID, MIN_BRIDGED_AID,
 };
 pub use mdns::{
-    Advertiser, AdvertiserError, HapServiceAdvertisement, InMemoryAdvertiser, MdnsSdAdvertiser,
-    MockAdvertiser, UdpMdnsAdvertiser, HAP_CATEGORY_BRIDGE, HAP_MDNS_SERVICE_TYPE,
+    Advertiser, AdvertiserError, BridgeMode, HapServiceAdvertisement, InMemoryAdvertiser,
+    MdnsSdAdvertiser, MockAdvertiser, UdpMdnsAdvertiser, HAP_CATEGORY_BRIDGE,
+    HAP_CATEGORY_CAMERA, HAP_CATEGORY_DOORBELL, HAP_CATEGORY_OTHER, HAP_CATEGORY_TELEVISION,
+    HAP_MDNS_SERVICE_TYPE,
 };
 pub use server::{map_rejection_to_hap_status, HomeKitBridgeConfig};
 pub use setup_uri::{

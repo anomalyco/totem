@@ -6,8 +6,10 @@
 //! Totem [`Thing`](totem_core::Path)s, strictly through `totem-core`'s public API:
 //! - Adapter-owned pairing store with zero secrets in `totem-core` ([`store`])
 //! - Hardened async HAP-IP client: SRP-6a Pair-Setup, verified Pair-Verify,
-//!   encrypted framing, bounded `EVENT/1.0` streaming, egress-guarded dial ([`hap_client`])
+//!   encrypted framing, bounded `EVENT/1.0` streaming, egress-guarded dial and
+//!   `POST /pairings` pairing management ([`hap_client`])
 //! - Accessory database -> Totem Things projection with bidirectional tables ([`projection`])
+//! - Pure `_hap._tcp` TXT parsing and configuration-number bump detection ([`mdns_watcher`])
 //!
 //! Security posture: the Controller only ever dials strictly local addresses
 //! (`EgressRule::LocalOnly`), always requires a pinned `AccessoryLTPK` before
@@ -15,18 +17,20 @@
 //!
 //! # Critical capabilities
 //!
-//! `lock@1` and `cover@1` are [`totem_core::SafetyClass::Critical`], exactly like
-//! every other Totem adapter exposing physical barriers. A path-glob Grant on a
-//! newly mounted Critical Thing downgrades to `Ask`, and `Emit`/`Receive` can never
-//! suspend — so a deployment that wants unattended lock/cover control must pin the
+//! `lock@1`, `cover@1`, `door@1`, `valve@1` and `security_system@1` are
+//! [`totem_core::SafetyClass::Critical`], exactly like every other Totem adapter
+//! exposing physical barriers, water/gas release or a security system. A path-glob
+//! Grant on a newly mounted Critical Thing downgrades to `Ask`, and `Emit`/`Receive`
+//! can never suspend — so a deployment that wants unattended control must pin the
 //! Adapter's `Emit`/`Receive` Grants to the Thing (`totem-core`'s standard
 //! `pin_thing` / `GrantTarget::Thing` pattern). Everything else works with the
 //! Adapter's ordinary manifest Grants.
 //!
 //! Critical writes never publish an optimistic retained Fact: a `lock@1` /
-//! `cover@1` Request returns a correlated Response as soon as the accessory accepts
-//! the HAP write, and the authoritative state only becomes a Fact when the
-//! accessory pushes `LockCurrentState` / `CurrentDoorState` over `EVENT/1.0`.
+//! `cover@1` / `door@1` / `valve@1` / `security_system@1` Request returns a
+//! correlated Response as soon as the accessory accepts the HAP write, and the
+//! authoritative state only becomes a Fact when the accessory pushes the matching
+//! current-state characteristic over `EVENT/1.0`.
 //!
 //! Pair-Setup is attempted with the configured one-shot setup code. A terminal HAP
 //! error (`Authentication`, `MaxTries`, `Unavailable`) wipes the code and stops the
@@ -36,13 +40,34 @@
 //! # Projected HAP services
 //!
 //! `Lightbulb` (43, including `Hue`/`Saturation`/`ColorTemperature`), `Switch` (49),
-//! `Outlet` (47), `Fan` (B7), `TemperatureSensor` (8A), `HumiditySensor` (82),
+//! `Outlet` (47), `Fan` (B7, including `RotationDirection`/`SwingMode`/fan state) and
+//! the legacy `Fan` (40), `TemperatureSensor` (8A), `HumiditySensor` (82),
 //! `MotionSensor` (85), `OccupancySensor` (86), `ContactSensor` (80),
-//! `LockMechanism` (45), `GarageDoorOpener` (41), `WindowCovering` (8C),
-//! `Thermostat` (4A) and `BatteryService` (96). Every UUID comes from the single
-//! audited [`totem_adapter_homekit::mapper::hap_uuid`] table; read-only services
-//! (`OccupancySensor`, `BatteryService`, all sensors) are emitted but never accepted
-//! as a Request.
+//! `LockMechanism` (45), `GarageDoorOpener` (41), `WindowCovering` (8C, including
+//! horizontal/vertical tilt and obstruction), `Thermostat` (4A, including
+//! `TemperatureDisplayUnits`, cooling/heating thresholds and humidity),
+//! `BatteryService` (96), `SecuritySystem` (7E), `SmokeSensor` (87),
+//! `CarbonMonoxideSensor` (7F), `LeakSensor` (83), `LightSensor` (84),
+//! `CarbonDioxideSensor` (97), `AirQualitySensor` (8D), `Door` (81), `Window` (8B),
+//! `Valve` (D0), `AirPurifier` (BB), `HumidifierDehumidifier` (BD), `HeaterCooler`
+//! (BC), `StatelessProgrammableSwitch` (89), `Doorbell` (121) and `Television` (D8).
+//!
+//! UUIDs shared with the Bridge come from the single audited
+//! [`totem_adapter_homekit::mapper::hap_uuid`] table; the services and
+//! characteristics only the Controller direction needs live in
+//! [`projection::hap_uuid_ext`]. Read-only services (`OccupancySensor`,
+//! `BatteryService`, every sensor, `StatelessProgrammableSwitch` and `Doorbell`) are
+//! emitted but never accepted as a Request.
+//!
+//! # Pairing management and mDNS-driven refresh
+//!
+//! [`HomeKitControllerAdapter::list_pairings`] and
+//! [`HomeKitControllerAdapter::remove_pairing`] speak HAP `POST /pairings`
+//! (HAP R2 Section 6.9) over the encrypted session. [`mdns_watcher`] is a pure,
+//! bounded `_hap._tcp` TXT parser and configuration-number (`c#`) tracker;
+//! [`HomeKitControllerAdapter::observe_mdns_txt`] folds one advertisement into it and
+//! forces a [`HomeKitControllerAdapter::reverify`] whenever `c#` changes, so an
+//! accessory that adds or removes a service is re-projected without a restart.
 //!
 //! # Forced session re-verify
 //!
@@ -55,6 +80,7 @@
 //! because the loop itself performs the work.
 
 pub mod hap_client;
+pub mod mdns_watcher;
 pub mod projection;
 pub mod store;
 
@@ -76,17 +102,30 @@ use totem_adapter_sdk::{
 use totem_core::{Path, PrincipalKind, SchemaName, SchemaPattern};
 
 pub use hap_client::{
-    check_target, local_only_policy, ControllerError, HapClient, CONNECT_TIMEOUT,
-    EVENT_CHANNEL_CAPACITY, LOCAL_ONLY_CIDRS, MAX_IDS_PER_REQUEST, MAX_READ_BUF_BYTES,
-    MAX_SUBSCRIPTIONS_PER_REQUEST, PLAINTEXT_EXCHANGE_TIMEOUT, REQUEST_TIMEOUT,
+    check_target, decode_pairing_list, encode_list_pairings, encode_remove_pairing,
+    local_only_policy, ControllerError, HapClient, PairingRecord, CONNECT_TIMEOUT,
+    EVENT_CHANNEL_CAPACITY, LOCAL_ONLY_CIDRS, MAX_IDS_PER_REQUEST, MAX_PAIRING_IDENTIFIER_LEN,
+    MAX_PAIRING_RECORDS, MAX_READ_BUF_BYTES, MAX_SUBSCRIPTIONS_PER_REQUEST, PAIRING_PUBLIC_KEY_LEN,
+    PLAINTEXT_EXCHANGE_TIMEOUT, REQUEST_TIMEOUT,
+};
+pub use mdns_watcher::{
+    encode_txt_rdata, parse_txt_pairs, parse_txt_rdata, split_txt_rdata, ConfigChange,
+    ConfigNumberWatcher, HapTxtRecord, MdnsError, HAP_MDNS_SERVICE_TYPE, MAX_CONFIG_NUMBER,
+    MAX_DEVICE_ID_LEN, MAX_MODEL_LEN, MAX_PROTOCOL_VERSION_LEN, MAX_TRACKED_ACCESSORIES,
+    MAX_TXT_ENTRY_BYTES, MAX_TXT_KEYS, MAX_TXT_RDATA_BYTES,
 };
 pub use projection::{
-    battery, battery_schema, blind, blind_schema, color, color_schema, contact, contact_schema,
-    emitted_schemas, fan, fan_schema, lock, lock_schema, motion, motion_schema, normalize_hap_uuid,
-    outlet, outlet_schema, slugify, writable_schemas, FactUpdate, FieldRole, ProjectedThing,
-    Projection, ProjectionError, WriteEncoder, WriteOp, WritePlan, MAX_ACCESSORIES, MAX_BINDINGS,
-    MAX_CHARACTERISTICS_PER_SERVICE, MAX_COLOR_TEMPERATURE_MIREDS, MAX_SERVICES_PER_ACCESSORY,
-    MAX_UPDATES_PER_EVENT, MIN_COLOR_TEMPERATURE_MIREDS,
+    air_purifier, air_purifier_schema, air_quality, air_quality_schema, battery, battery_schema,
+    blind, blind_schema, button, button_schema, co, co2, co2_schema, co_schema, color,
+    color_schema, contact, contact_schema, door, door_schema, doorbell_ring, doorbell_ring_schema,
+    emitted_schemas, fan, fan_schema, hap_uuid_ext, heater_cooler, heater_cooler_schema,
+    humidifier, humidifier_schema, illuminance, illuminance_schema, leak, leak_schema, lock,
+    lock_schema, media_player, media_player_schema, motion, motion_schema, normalize_hap_uuid,
+    outlet, outlet_schema, security_system, security_system_schema, slugify, smoke, smoke_schema,
+    tv, tv_schema, valve, valve_schema, window, window_schema, writable_schemas, FactUpdate,
+    FieldRole, ProjectedThing, Projection, ProjectionError, WriteEncoder, WriteOp, WritePlan,
+    MAX_ACCESSORIES, MAX_BINDINGS, MAX_CHARACTERISTICS_PER_SERVICE, MAX_COLOR_TEMPERATURE_MIREDS,
+    MAX_SERVICES_PER_ACCESSORY, MAX_UPDATES_PER_EVENT, MIN_COLOR_TEMPERATURE_MIREDS,
 };
 pub use store::{
     ControllerIdentity, ControllerPairingStore, ControllerStoreError, FileControllerStore,
@@ -262,6 +301,8 @@ struct ControllerShared {
     setup_code: Mutex<Option<String>>,
     reverify: ReverifyChannel,
     mounted: Mutex<MountRegistry>,
+    /// Bounded, pure `c#` tracker fed by `_hap._tcp` advertisements.
+    mdns: Mutex<ConfigNumberWatcher>,
 }
 
 /// Every Thing path this Controller instance has ever mounted, plus the hard cap.
@@ -485,6 +526,7 @@ impl HomeKitControllerAdapter {
             setup_code: Mutex::new(setup_code),
             reverify: ReverifyChannel::new(),
             mounted: Mutex::new(MountRegistry::new(max_total_mounted_things)),
+            mdns: Mutex::new(ConfigNumberWatcher::new()),
         });
 
         let mut builder = AdapterApp::builder(ADAPTER_NAME, shared.config.owned_prefix.as_str())?
@@ -506,6 +548,23 @@ impl HomeKitControllerAdapter {
                 outlet_schema(),
                 battery_schema(),
                 blind_schema(),
+                security_system_schema(),
+                smoke_schema(),
+                co_schema(),
+                leak_schema(),
+                illuminance_schema(),
+                co2_schema(),
+                air_quality_schema(),
+                door_schema(),
+                window_schema(),
+                valve_schema(),
+                air_purifier_schema(),
+                humidifier_schema(),
+                heater_cooler_schema(),
+                button_schema(),
+                doorbell_ring_schema(),
+                tv_schema(),
+                media_player_schema(),
             ])
             .emit_schemas(emitted_schemas())
             .egress_local_only(LOCAL_ONLY_CIDRS.iter().copied())
@@ -603,6 +662,105 @@ impl HomeKitControllerAdapter {
     pub fn is_synced(&self) -> bool {
         self.shared.active.read().is_some()
     }
+
+    /// Folds one `_hap._tcp` mDNS TXT record into this Adapter's configuration-number
+    /// watcher and forces a session re-verify when the accessory says its database
+    /// changed.
+    ///
+    /// HAP R2 Section 6.4.1 requires an accessory to bump `c#` whenever its accessory
+    /// database changes. This method is the whole Controller-side reaction:
+    ///
+    /// - the record is parsed and folded into a bounded, pure
+    ///   [`ConfigNumberWatcher`], which reports a [`ConfigChange`];
+    /// - a [`ConfigChange::Unchanged`] advertisement is a no-op, so a chatty
+    ///   accessory re-announcing itself costs nothing;
+    /// - anything else (`FirstSeen`, `Bumped`, `Decreased`) bumps the re-verify
+    ///   generation through [`HomeKitControllerAdapter::request_reverify`], which
+    ///   makes the running loop drop its session, re-run Pair-Verify against the
+    ///   pinned `AccessoryLTPK`, re-read `GET /accessories`, re-mount the projected
+    ///   Things and re-send every `ev: true` subscription.
+    ///
+    /// The advertisement is **never** trusted: a `c#` bump only ever asks the runner to
+    /// re-verify, and the re-verify re-validates the target against the strictly local
+    /// egress policy and re-verifies the accessory signature. Pair-Setup is never
+    /// attempted, so a spoofed packet can neither consume the one-shot setup code nor
+    /// leak a credential. An unparsable record is refused with an [`MdnsError`] and
+    /// changes nothing.
+    ///
+    /// Returns the [`ConfigChange`] so a caller can log or surface it.
+    pub fn observe_mdns_txt(&self, rdata: &[u8]) -> Result<ConfigChange, MdnsError> {
+        let change = self.shared.mdns.lock().observe_rdata(rdata)?;
+        if change.requires_refresh() {
+            tracing::info!(
+                device_id = %self.shared.mdns.lock().len(),
+                change = ?change,
+                "HomeKit accessory advertised a configuration-number change; forcing a re-verify"
+            );
+            self.request_reverify();
+        }
+        Ok(change)
+    }
+
+    /// Same as [`HomeKitControllerAdapter::observe_mdns_txt`] for already-decoded
+    /// `key=value` TXT pairs.
+    pub fn observe_mdns_txt_pairs(
+        &self,
+        pairs: &[(String, String)],
+    ) -> Result<ConfigChange, MdnsError> {
+        let record = parse_txt_pairs(pairs)?;
+        let change = self.shared.mdns.lock().observe(&record);
+        if change.requires_refresh() {
+            tracing::info!(
+                device_id = %record.device_id,
+                change = ?change,
+                "HomeKit accessory advertised a configuration-number change; forcing a re-verify"
+            );
+            self.request_reverify();
+        }
+        Ok(change)
+    }
+
+    /// Last HAP configuration number (`c#`) observed for `device_id`, if any.
+    pub fn last_config_number(&self, device_id: &str) -> Option<u32> {
+        self.shared.mdns.lock().last_config_number(device_id)
+    }
+
+    /// Pairing-management convenience: lists every controller pairing the accessory
+    /// currently knows (HAP R2 Section 6.9.4).
+    ///
+    /// Requires an encrypted session; an unsynchronized Controller returns a
+    /// `not_synced` handler error rather than dialing.
+    pub async fn list_pairings(&self) -> SdkResult<Vec<PairingRecord>> {
+        let active = self.active_session()?;
+        active.client.list_pairings().await.map_err(|error| {
+            SdkError::handler(format!("homekit_{}", error.code()), error.to_string())
+        })
+    }
+
+    /// Pairing-management convenience: revokes `controller_id` on the accessory
+    /// (HAP R2 Section 6.9.3).
+    ///
+    /// The accessory only honours this from an **Admin** pairing and answers with a
+    /// HAP `Authentication` error otherwise, which surfaces as a `pairing_error`.
+    pub async fn remove_pairing(&self, controller_id: &[u8]) -> SdkResult<()> {
+        let active = self.active_session()?;
+        active
+            .client
+            .remove_pairing(controller_id)
+            .await
+            .map_err(|error| {
+                SdkError::handler(format!("homekit_{}", error.code()), error.to_string())
+            })
+    }
+
+    fn active_session(&self) -> SdkResult<Arc<ActiveSession>> {
+        self.shared.active.read().clone().ok_or_else(|| {
+            SdkError::handler(
+                "not_synced",
+                "HomeKit controller has not synchronized with the accessory yet",
+            )
+        })
+    }
 }
 
 async fn handle_request(
@@ -667,11 +825,16 @@ async fn handle_request(
 
 /// Returns `true` when a successful write may safely echo its payload as a Fact.
 ///
-/// `lock@1` / `cover@1` are Critical (only the accessory owns the confirmed state),
-/// `thermostat@1` writes may be partial, and any schema whose planned HAP write was
-/// incomplete (`complete == false`) must not publish a partial retained Fact.
+/// `lock@1`, `cover@1`, `door@1`, `valve@1` and `security_system@1` are Critical (only
+/// the accessory owns the confirmed state), `thermostat@1` writes may be partial, and
+/// any schema whose planned HAP write was incomplete (`complete == false`) must not
+/// publish a partial retained Fact.
 fn emits_write_fact(schema: &SchemaName, complete: bool) -> bool {
-    complete && !matches!(schema.family(), "lock" | "cover" | "thermostat")
+    complete
+        && !matches!(
+            schema.family(),
+            "lock" | "cover" | "door" | "valve" | "security_system" | "thermostat"
+        )
 }
 
 /// Why [`stream_events`] returned, so the runner knows whether to reconnect at once.
@@ -1112,6 +1275,7 @@ mod tests {
             setup_code: Mutex::new(setup_code),
             reverify: ReverifyChannel::new(),
             mounted: Mutex::new(MountRegistry::new(max_total_mounted_things)),
+            mdns: Mutex::new(ConfigNumberWatcher::new()),
         })
     }
 
@@ -1280,22 +1444,48 @@ mod tests {
         assert!(emits_write_fact(&switch_schema, true));
         assert!(emits_write_fact(&fan(), true));
         assert!(!emits_write_fact(&fan(), false));
+        // The newly projected Critical schemas must never publish an optimistic Fact
+        // either: only the accessory owns the confirmed door, valve or alarm state.
+        for critical in [door(), valve(), security_system()] {
+            assert!(!emits_write_fact(&critical, true));
+        }
     }
 
     #[test]
     fn new_schemas_are_registered_and_read_only_ones_stay_unwritable() {
         for emitted in emitted_schemas() {
             assert!(
-                !matches!(
-                    emitted.family(),
-                    "smoke" | "co" | "leak" | "security_system"
-                ),
+                !matches!(emitted.family(), "unimplemented" | "todo"),
                 "unimplemented schema {emitted} must not be advertised"
             );
         }
-        for read_only in [battery(), schemas::occupancy(), motion(), contact()] {
+        for read_only in [
+            battery(),
+            schemas::occupancy(),
+            motion(),
+            contact(),
+            smoke(),
+            co(),
+            leak(),
+            illuminance(),
+            co2(),
+            air_quality(),
+            button(),
+            doorbell_ring(),
+        ] {
             assert!(emitted_schemas().contains(&read_only));
-            assert!(!writable_schemas().contains(&read_only));
+            assert!(
+                !writable_schemas().contains(&read_only),
+                "{read_only} is read-only and must never be accepted as a Request"
+            );
+        }
+        // Every writable schema is also emitted, so a Thing never advertises a Request
+        // schema it can never report state under.
+        for writable in writable_schemas() {
+            assert!(
+                emitted_schemas().contains(&writable),
+                "{writable} must also be emitted"
+            );
         }
         // `cover@1` stays Critical; `blind@1` is deliberately not.
         assert_eq!(
@@ -1308,11 +1498,115 @@ mod tests {
         assert_eq!(fan_schema().safety, totem_core::SafetyClass::Standard);
         assert_eq!(color_schema().safety, totem_core::SafetyClass::Standard);
         assert_eq!(motion_schema().safety, totem_core::SafetyClass::Standard);
+        // The newly projected physical barriers and security system are Critical.
+        for critical in [security_system_schema(), door_schema(), valve_schema()] {
+            assert_eq!(
+                critical.safety,
+                totem_core::SafetyClass::Critical,
+                "{} must be SafetyClass::Critical",
+                critical.name
+            );
+        }
+        // A motorized window and a window covering are deliberately *not* barriers.
+        assert_eq!(window_schema().safety, totem_core::SafetyClass::Standard);
+        assert_eq!(blind_schema().safety, totem_core::SafetyClass::Standard);
+        // A stateless switch and a doorbell ring are edges, never retained levels.
+        assert!(!button_schema().retained);
+        assert!(!doorbell_ring_schema().retained);
         // A registration round-trip proves the descriptors are well-formed.
         let _ = json!({
             "battery": battery_schema().name,
             "blind": blind_schema().name,
+            "door": door_schema().name,
+            "valve": valve_schema().name,
+            "security_system": security_system_schema().name,
+            "tv": tv_schema().name,
+            "media_player": media_player_schema().name,
+            "doorbell": doorbell_ring_schema().name,
         });
+    }
+
+    #[tokio::test]
+    async fn a_configuration_number_bump_forces_a_reverify() {
+        let addr = dead_end_loopback().await;
+        let harness = TestHarness::new();
+        let adapter = HomeKitControllerAdapter::build(
+            HomeKitControllerConfig::new(addr)
+                .with_reconnect_backoff(Duration::from_millis(50), Duration::from_millis(100)),
+            store(),
+        )
+        .expect("controller adapter");
+        harness
+            .mount_app(adapter.app())
+            .await
+            .expect("mount controller adapter");
+
+        let announce = |config_number: u32| {
+            encode_txt_rdata(&[
+                ("id".to_string(), "02:AA:BB:CC:DD:EE".to_string()),
+                ("c#".to_string(), config_number.to_string()),
+                ("s#".to_string(), "1".to_string()),
+            ])
+            .expect("encode TXT rdata")
+        };
+
+        let first = adapter.observe_mdns_txt(&announce(1)).expect("first");
+        assert!(matches!(first, ConfigChange::FirstSeen { .. }));
+        assert!(first.requires_refresh());
+
+        // An unchanged `c#` must not bump the re-verify generation.
+        let before = *adapter.shared.reverify.requested.borrow();
+        let unchanged = adapter.observe_mdns_txt(&announce(1)).expect("unchanged");
+        assert!(matches!(unchanged, ConfigChange::Unchanged { .. }));
+        assert_eq!(*adapter.shared.reverify.requested.borrow(), before);
+
+        // A bump must force a re-verify (and therefore a fresh accessory database read).
+        let bumped = adapter.observe_mdns_txt(&announce(2)).expect("bumped");
+        assert!(matches!(
+            bumped,
+            ConfigChange::Bumped {
+                previous: 1,
+                current: 2
+            }
+        ));
+        assert!(*adapter.shared.reverify.requested.borrow() > before);
+        assert_eq!(adapter.last_config_number("02:AA:BB:CC:DD:EE"), Some(2));
+
+        // A malformed advertisement changes nothing.
+        let before = *adapter.shared.reverify.requested.borrow();
+        assert!(adapter.observe_mdns_txt(b"\xff\xff").is_err());
+        assert_eq!(*adapter.shared.reverify.requested.borrow(), before);
+
+        harness.shutdown();
+    }
+
+    #[tokio::test]
+    async fn pairing_management_requires_a_synchronized_session() {
+        let addr = dead_end_loopback().await;
+        let harness = TestHarness::new();
+        let adapter = HomeKitControllerAdapter::build(
+            HomeKitControllerConfig::new(addr)
+                .with_reconnect_backoff(Duration::from_millis(50), Duration::from_millis(100)),
+            store(),
+        )
+        .expect("controller adapter");
+        harness
+            .mount_app(adapter.app())
+            .await
+            .expect("mount controller adapter");
+
+        let error = adapter
+            .list_pairings()
+            .await
+            .expect_err("an unsynchronized controller must not manage pairings");
+        assert!(matches!(error, SdkError::Handler { .. }), "got {error}");
+        let error = adapter
+            .remove_pairing(b"controller-a")
+            .await
+            .expect_err("an unsynchronized controller must not manage pairings");
+        assert!(matches!(error, SdkError::Handler { .. }), "got {error}");
+
+        harness.shutdown();
     }
 
     #[test]

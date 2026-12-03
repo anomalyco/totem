@@ -48,6 +48,7 @@ totem-adapter-sun = { path = "../totem-adapter-sun" }
 totem-adapter-vault = { path = "../totem-adapter-vault" }
 totem-adapter-ha-bridge = { path = "../totem-adapter-ha-bridge" }
 totem-adapter-hue = { path = "../totem-adapter-hue" }
+totem-adapter-http = { path = "../totem-adapter-http" }
 totem-adapter-lutron = { path = "../totem-adapter-lutron" }
 totem-adapter-insteon = { path = "../totem-adapter-insteon" }
 totem-adapter-homekit = { path = "../totem-adapter-homekit" }

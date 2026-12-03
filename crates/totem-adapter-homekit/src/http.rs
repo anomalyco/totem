@@ -49,6 +49,9 @@ pub const CONTENT_TYPE_TLV8: &str = "application/pairing+tlv8";
 /// HAP MIME type for accessory/characteristic JSON payloads.
 pub const CONTENT_TYPE_HAP_JSON: &str = "application/hap+json";
 
+/// MIME type of a HAP camera snapshot (`POST /resource`).
+pub const CONTENT_TYPE_JPEG: &str = "image/jpeg";
+
 /// Errors returned while parsing HTTP/1.1 or `EVENT/1.0` messages.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum HttpError {
@@ -107,6 +110,21 @@ impl HapHttpResponse {
             content_type: Some(CONTENT_TYPE_HAP_JSON),
             body: serde_json::to_vec(value).unwrap_or_default(),
         }
+    }
+
+    /// `200 OK` carrying an opaque binary body, for example a camera snapshot.
+    pub fn ok_bytes(content_type: &'static str, body: Vec<u8>) -> Self {
+        Self {
+            status: 200,
+            reason: "OK",
+            content_type: Some(content_type),
+            body,
+        }
+    }
+
+    /// `200 OK` carrying a JPEG snapshot (`POST /resource`, HAP R2 Section 6.7).
+    pub fn ok_jpeg(body: Vec<u8>) -> Self {
+        Self::ok_bytes(CONTENT_TYPE_JPEG, body)
     }
 
     pub fn multi_status_json(value: &Value) -> Self {

@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use serde_json::Value;
+use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -410,6 +410,38 @@ impl HapControllerClient {
     pub async fn post_identify(&mut self) -> Result<u16, ClientError> {
         let resp = self.send_request("POST", "/identify", None, &[]).await?;
         Ok(resp.status)
+    }
+
+    /// Sends `PUT /prepare` (HAP Timed Write) and returns `(status, optional_json)`.
+    pub async fn prepare_timed_write(
+        &mut self,
+        ttl_ms: u64,
+        pid: u64,
+    ) -> Result<(u16, Option<Value>), ClientError> {
+        let body = serde_json::to_vec(&json!({ "ttl": ttl_ms, "pid": pid }))?;
+        let resp = self
+            .send_request("PUT", "/prepare", Some(CONTENT_TYPE_HAP_JSON), &body)
+            .await?;
+        let parsed = if resp.body.is_empty() {
+            None
+        } else {
+            Some(serde_json::from_slice(&resp.body)?)
+        };
+        Ok((resp.status, parsed))
+    }
+
+    /// Sends `POST /resource` for a camera snapshot and returns `(status, raw_body)`.
+    ///
+    /// The body is deliberately **not** parsed as JSON: a snapshot is `image/jpeg`.
+    pub async fn post_resource(
+        &mut self,
+        aid: u64,
+        image_width: u32,
+        image_height: u32,
+    ) -> Result<(u16, Vec<u8>), ClientError> {
+        let target = format!("/resource?aid={aid}&image_width={image_width}&image_height={image_height}");
+        let resp = self.send_request("POST", &target, None, &[]).await?;
+        Ok((resp.status, resp.body))
     }
 
     /// Sends `POST /pairings` (`ListPairings`) and returns `(id, ltpk, permissions)` tuples.

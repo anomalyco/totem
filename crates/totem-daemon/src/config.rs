@@ -86,8 +86,13 @@ const REDACTED: &str = "[REDACTED]";
 ///
 /// - passive / read-only / onboarding Adapters: `vault`, `recorder`, `clock`,
 ///   `sun`, `weather`, `discovery`, `setup`, `presence`, `energy`, `notify`,
-///   `diagnostics` and `calendar`;
+///   `diagnostics`, `calendar` and `http`;
 /// - `ha_bridge` with `read_only = true`.
+///
+/// `http` is passive with respect to the house: it only receives inbound webhooks and
+/// polls outbound JSON, and every Event it produces is tagged `ExternalUntrusted`, so
+/// it can never actuate anything by itself. It is refused under this profile only
+/// indirectly, through the sections that would consume its Events.
 ///
 /// `setup` is optional in this mode. Its steps only contact strictly local
 /// targets, but a Hue or Lutron link-button pairing still presses the local
@@ -283,6 +288,46 @@ fn reject_plaintext_secrets(root: &toml::Value) -> Result<(), ConfigError> {
 
     reject_plaintext_presence_webhook_secrets(root)?;
     reject_plaintext_camera_passwords(root)?;
+    reject_plaintext_http_webhook_secrets(root)?;
+
+    Ok(())
+}
+
+/// Rejects literal per-webhook HMAC secrets.
+///
+/// `http.webhooks` is an array of tables, so the generic typed-path check cannot
+/// enumerate it. Every non-empty `secret` MUST be a strict `${ENV_VAR}` placeholder:
+/// a raw shared secret in the file is unrecoverable from history, and the webhook
+/// receiver needs the cleartext in-process to verify the HMAC.
+fn reject_plaintext_http_webhook_secrets(root: &toml::Value) -> Result<(), ConfigError> {
+    let Some(value) = lookup_path(root, &["http", "webhooks"]) else {
+        return Ok(());
+    };
+    let Some(webhooks) = value.as_array() else {
+        // A non-array is rejected by typed deserialization.
+        return Ok(());
+    };
+
+    for (index, webhook) in webhooks.iter().enumerate() {
+        let Some(table) = webhook.as_table() else {
+            continue;
+        };
+        let Some(secret) = table.get("secret") else {
+            continue;
+        };
+        let field = format!("http.webhooks[{index}].secret");
+        let Some(text) = secret.as_str() else {
+            // A non-string value is never a valid `${ENV_VAR}` placeholder.
+            return Err(ConfigError::PlaintextSecretInConfig { field });
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !is_strict_env_placeholder(trimmed) {
+            return Err(ConfigError::PlaintextSecretInConfig { field });
+        }
+    }
 
     Ok(())
 }
@@ -428,7 +473,20 @@ pub struct DaemonConfig {
     /// Optional guided-setup Adapter section.
     pub setup: Option<SetupSection>,
     /// Optional HomeKit controller (accessory-mode) Adapter section.
+    ///
+    /// Kept for backwards compatibility with a single-accessory deployment; use
+    /// [`DaemonConfig::homekit_controllers`] for several accessories.
     pub homekit_controller: Option<HomeKitControllerSection>,
+    /// Additional HomeKit controller (accessory-mode) Adapter sections.
+    ///
+    /// Every entry is a fully independent Controller instance with its own pairing
+    /// store, owned prefix and target, so one daemon can mirror several HomeKit
+    /// accessories or bridges at once. [`DaemonConfig::all_homekit_controllers`]
+    /// returns this list followed by the legacy single section.
+    #[serde(default)]
+    pub homekit_controllers: Vec<HomeKitControllerSection>,
+    /// Optional unified HTTP (webhook + poller) Adapter section.
+    pub http: Option<HttpSection>,
     /// Optional ESPHome native-API Adapter section.
     pub esphome: Option<EsphomeSection>,
     /// Optional Z-Wave JS server Adapter section.
@@ -487,9 +545,23 @@ impl DaemonConfig {
         Self::from_toml_str_with_env(raw, |name| std::env::var(name).ok())
     }
 
+    /// Every configured HomeKit controller section, legacy single section first.
+    ///
+    /// The single `[homekit_controller]` table is kept for backwards compatibility;
+    /// `[[homekit_controllers]]` adds any number of further accessories. Callers must
+    /// treat the result as "all Controller instances to start", which is exactly what
+    /// [`crate::runtime`] does.
+    pub fn all_homekit_controllers(&self) -> Vec<&HomeKitControllerSection> {
+        let mut all: Vec<&HomeKitControllerSection> = Vec::new();
+        if let Some(controller) = &self.homekit_controller {
+            all.push(controller);
+        }
+        all.extend(self.homekit_controllers.iter());
+        all
+    }
+
     /// Parses and validates a configuration document using a caller-supplied
     /// environment lookup.
-    ///
     /// Order of operations is security-significant:
     /// 1. parse the document into a [`toml::Value`] syntax tree,
     /// 2. reject literal secrets on exact typed paths,
@@ -950,31 +1022,31 @@ max_discovered_candidates = 128
         }
 
         if let Some(controller) = &self.homekit_controller {
-            if controller.enabled {
-                if controller.target.is_none() {
-                    return Err(ConfigError::Validation(
-                        "homekit_controller.target must be set when the Adapter is enabled"
-                            .to_string(),
-                    ));
+            validate_homekit_controller_section(controller, "homekit_controller")?;
+        }
+        for (index, controller) in self.homekit_controllers.iter().enumerate() {
+            validate_homekit_controller_section(
+                controller,
+                &format!("homekit_controllers[{index}]"),
+            )?;
+        }
+        // Two Controller instances must never share a pairing store or an owned
+        // prefix: they would fight over the same Ed25519 identity and mount the same
+        // Totem Paths twice.
+        let all_controllers = self.all_homekit_controllers();
+        for (index, controller) in all_controllers.iter().enumerate() {
+            for other in all_controllers.iter().skip(index + 1) {
+                if controller.pairing_store_path == other.pairing_store_path {
+                    return Err(ConfigError::Validation(format!(
+                        "homekit_controller pairing_store_path '{}' is used by more than one Controller instance",
+                        controller.pairing_store_path.display()
+                    )));
                 }
-                require_non_empty(
-                    &controller.accessory_label,
-                    "homekit_controller.accessory_label",
-                )?;
-                require_non_empty(
-                    &controller.controller_id,
-                    "homekit_controller.controller_id",
-                )?;
-                if controller.pairing_store_path.as_os_str().is_empty() {
-                    return Err(ConfigError::Validation(
-                        "homekit_controller.pairing_store_path must not be empty".to_string(),
-                    ));
-                }
-                require_path_prefix(&controller.owned_prefix, "homekit_controller.owned_prefix")?;
-                if let Some(code) = &controller.setup_code {
-                    if !code.trim().is_empty() {
-                        validate_homekit_setup_code(code)?;
-                    }
+                if controller.owned_prefix == other.owned_prefix {
+                    return Err(ConfigError::Validation(format!(
+                        "homekit_controller owned_prefix '{}' is used by more than one Controller instance",
+                        controller.owned_prefix
+                    )));
                 }
             }
         }
@@ -1192,6 +1264,10 @@ max_discovered_candidates = 128
             validate_calendar_section(section, &mut adapter_names)?;
         }
 
+        if let Some(section) = &self.http {
+            validate_http_section(section, &mut adapter_names)?;
+        }
+
         if let Some(section) = &self.camera {
             validate_camera_section(section)?;
         }
@@ -1274,6 +1350,22 @@ fn require_vault_for_secret_handles(config: &DaemonConfig) -> Result<(), ConfigE
             .any(|device| secret_handle_of(device.secret_handle.as_deref()).is_some())
         {
             declared.push("tplink.devices[].secret_handle");
+        }
+    }
+    if let Some(section) = config.http.as_ref().filter(|section| section.enabled) {
+        if section
+            .webhooks
+            .iter()
+            .any(|webhook| secret_handle_of(webhook.secret_handle.as_deref()).is_some())
+        {
+            declared.push("http.webhooks[].secret_handle");
+        }
+        if section
+            .poll_targets
+            .iter()
+            .any(|target| secret_handle_of(target.secret_handle.as_deref()).is_some())
+        {
+            declared.push("http.poll_targets[].secret_handle");
         }
     }
     if declared.is_empty() {
@@ -2804,6 +2896,159 @@ fn validate_voice_section(section: &VoiceSection) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// Validates the unified HTTP Adapter section.
+///
+/// Secret handles and URL hygiene are checked even when the Adapter is disabled: a
+/// literal credential (or one smuggled into a URL) must never be able to sit in the
+/// file and reach a log line via `Debug`. When the Adapter is enabled every webhook
+/// must carry an HMAC secret, because an unauthenticated webhook would let any local
+/// process inject `ExternalUntrusted` Events onto the bus.
+fn validate_http_section(
+    http: &HttpSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    // Secret handles are checked even when the Adapter is disabled: a literal
+    // credential (or one smuggled into a URL) must never be able to sit in the
+    // file and reach a log line via `Debug`.
+    for (index, webhook) in http.webhooks.iter().enumerate() {
+        require_secret_handle(
+            webhook.secret_handle.as_deref(),
+            &format!("http.webhooks[{index}].secret_handle"),
+        )?;
+    }
+    for (index, target) in http.poll_targets.iter().enumerate() {
+        require_secret_handle(
+            target.secret_handle.as_deref(),
+            &format!("http.poll_targets[{index}].secret_handle"),
+        )?;
+        require_url_hygiene(
+            Some(target.url.as_str()),
+            &format!("http.poll_targets[{index}].url"),
+        )?;
+    }
+
+    if http.enabled {
+        require_adapter_name(&http.name, "http.name", adapter_names)?;
+        require_path_prefix(&http.owned_prefix, "http.owned_prefix")?;
+        if !http.clock_glob.starts_with('/') {
+            return Err(ConfigError::Validation(
+                "http.clock_glob must be an absolute Path glob starting with '/'".to_string(),
+            ));
+        }
+        if http.max_webhook_body_bytes == 0 {
+            return Err(ConfigError::Validation(
+                "http.max_webhook_body_bytes must be greater than zero".to_string(),
+            ));
+        }
+        if http.webhooks.is_empty() && http.poll_targets.is_empty() {
+            return Err(ConfigError::Validation(
+                "http must configure at least one webhook or poll target when enabled".to_string(),
+            ));
+        }
+        for cidr in &http.allowed_cidrs {
+            if !is_strictly_local_cidr(cidr) {
+                return Err(ConfigError::Validation(format!(
+                    "http.allowed_cidrs entry '{cidr}' is not a strictly local CIDR: only loopback, RFC 1918, link-local and IPv6 ULA ranges are allowed"
+                )));
+            }
+        }
+
+        let mut seen_routes: HashSet<&str> = HashSet::new();
+        for (index, webhook) in http.webhooks.iter().enumerate() {
+            let field = format!("http.webhooks[{index}]");
+            require_non_empty(&webhook.route_id, &format!("{field}.route_id"))?;
+            require_path_prefix(&webhook.thing_path, &format!("{field}.thing_path"))?;
+            require_mapping(&webhook.mapping, &format!("{field}.mapping"))?;
+            if webhook.secret.is_none() {
+                return Err(ConfigError::Validation(format!(
+                    "{field}.secret is required: an unauthenticated webhook would let any \
+                     local process inject ExternalUntrusted Events"
+                )));
+            }
+            if !seen_routes.insert(webhook.route_id.as_str()) {
+                return Err(ConfigError::Validation(format!(
+                    "{field}.route_id duplicates another webhook route"
+                )));
+            }
+        }
+
+        let mut seen_targets: HashSet<&str> = HashSet::new();
+        for (index, target) in http.poll_targets.iter().enumerate() {
+            let field = format!("http.poll_targets[{index}]");
+            require_non_empty(&target.name, &format!("{field}.name"))?;
+            require_endpoint_url(&target.url, &format!("{field}.url"))?;
+            require_path_prefix(&target.thing_path, &format!("{field}.thing_path"))?;
+            require_mapping(&target.mapping, &format!("{field}.mapping"))?;
+            if target.every_n_ticks == 0 {
+                return Err(ConfigError::Validation(format!(
+                    "{field}.every_n_ticks must be greater than zero"
+                )));
+            }
+            if target.timeout_ms == 0 {
+                return Err(ConfigError::Validation(format!(
+                    "{field}.timeout_ms must be greater than zero"
+                )));
+            }
+            if target.max_response_bytes == 0 {
+                return Err(ConfigError::Validation(format!(
+                    "{field}.max_response_bytes must be greater than zero"
+                )));
+            }
+            if !seen_targets.insert(target.name.as_str()) {
+                return Err(ConfigError::Validation(format!(
+                    "{field}.name duplicates another poll target"
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Requires a versioned schema name and at least one mapping rule.
+fn require_mapping(mapping: &HttpMappingSection, field: &str) -> Result<(), ConfigError> {
+    require_non_empty(&mapping.schema, &format!("{field}.schema"))?;
+    if !mapping.schema.contains('@') {
+        return Err(ConfigError::Validation(format!(
+            "{field}.schema must be a versioned 'name@major' schema"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates one HomeKit controller (accessory-mode) section, whether it came from
+/// the legacy single `[homekit_controller]` table or from `[[homekit_controllers]]`.
+fn validate_homekit_controller_section(
+    controller: &HomeKitControllerSection,
+    field: &str,
+) -> Result<(), ConfigError> {
+    if !controller.enabled {
+        return Ok(());
+    }
+    if controller.target.is_none() {
+        return Err(ConfigError::Validation(format!(
+            "{field}.target must be set when the Adapter is enabled"
+        )));
+    }
+    require_non_empty(
+        &controller.accessory_label,
+        &format!("{field}.accessory_label"),
+    )?;
+    require_non_empty(&controller.controller_id, &format!("{field}.controller_id"))?;
+    if controller.pairing_store_path.as_os_str().is_empty() {
+        return Err(ConfigError::Validation(format!(
+            "{field}.pairing_store_path must not be empty"
+        )));
+    }
+    require_path_prefix(&controller.owned_prefix, &format!("{field}.owned_prefix"))?;
+    if let Some(code) = &controller.setup_code {
+        if !code.trim().is_empty() {
+            validate_homekit_setup_code(code)?;
+        }
+    }
+    Ok(())
+}
+
 /// Name of the first enabled section that can write to, or actuate, the house.
 ///
 /// [`DaemonConfig::validate`] refuses any of these under
@@ -2840,7 +3085,11 @@ fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'static str> {
             config
                 .homekit_controller
                 .as_ref()
-                .is_some_and(|s| s.enabled),
+                .is_some_and(|s| s.enabled)
+                || config
+                    .homekit_controllers
+                    .iter()
+                    .any(|section| section.enabled),
         ),
         ("mqtt", config.mqtt.as_ref().is_some_and(|s| s.enabled)),
         (
@@ -3822,6 +4071,163 @@ impl fmt::Debug for HomeKitControllerSection {
             .field("pairing_store_path", &self.pairing_store_path)
             .field("owned_prefix", &self.owned_prefix)
             .finish()
+    }
+}
+
+/// Declarative JSON field mapping shared by HTTP webhooks and poll targets.
+///
+/// Mirrors [`totem_adapter_http::PayloadMapping`] one-for-one so the daemon can build
+/// the Adapter's mapping without inventing a second vocabulary: `fields` maps an
+/// output field name to a JSON selector (JSON Pointer `/a/b` or dot/bracket
+/// `a.b[0].c`), `optional_fields` names the outputs that may be absent, and
+/// `static_fields` are merged verbatim.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct HttpMappingSection {
+    /// Versioned Totem schema the normalized payload is emitted under.
+    pub schema: String,
+    /// `output_field_name -> json_selector`.
+    pub fields: std::collections::BTreeMap<String, String>,
+    /// Output names that may be absent from the source JSON.
+    pub optional_fields: Vec<String>,
+    /// Static key/value pairs merged into the normalized payload.
+    pub static_fields: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Optional selector whose value becomes the Event idempotency key.
+    pub idempotency_field: Option<String>,
+}
+
+/// One inbound HMAC-verified HTTP webhook route.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct HttpWebhookSection {
+    /// Route id: `POST /webhooks/{route_id}`.
+    pub route_id: String,
+    /// Totem path the normalized Event is emitted on.
+    pub thing_path: String,
+    /// Shared HMAC-SHA256 secret. Must be an `${ENV_VAR}` placeholder, never a literal.
+    pub secret: Option<String>,
+    /// Manifest secret handle declared when `secret` is configured.
+    pub secret_handle: Option<String>,
+    /// Header carrying the HMAC signature.
+    pub signature_header: String,
+    /// Header carrying the replay-window timestamp.
+    pub timestamp_header: String,
+    /// Replay window in seconds; `None` disables timestamp verification.
+    pub replay_window_secs: Option<i64>,
+    /// JSON field mapping.
+    pub mapping: HttpMappingSection,
+}
+
+impl Default for HttpWebhookSection {
+    fn default() -> Self {
+        Self {
+            route_id: String::new(),
+            thing_path: String::new(),
+            secret: None,
+            secret_handle: None,
+            signature_header: "X-Totem-Signature".to_string(),
+            timestamp_header: "X-Totem-Timestamp".to_string(),
+            replay_window_secs: None,
+            mapping: HttpMappingSection::default(),
+        }
+    }
+}
+
+impl fmt::Debug for HttpWebhookSection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpWebhookSection")
+            .field("route_id", &self.route_id)
+            .field("thing_path", &self.thing_path)
+            .field("secret", &self.secret.as_ref().map(|_| REDACTED))
+            .field("secret_handle", &self.secret_handle)
+            .field("signature_header", &self.signature_header)
+            .field("timestamp_header", &self.timestamp_header)
+            .field("replay_window_secs", &self.replay_window_secs)
+            .field("mapping", &self.mapping)
+            .finish()
+    }
+}
+
+/// One clock-driven outbound HTTP JSON poll target.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct HttpPollTargetSection {
+    /// Operator-chosen target name (also used for the implicit secret handle).
+    pub name: String,
+    /// Outbound URL. Must be `http`/`https` with no embedded credentials.
+    pub url: String,
+    /// Totem path the normalized Event is emitted on.
+    pub thing_path: String,
+    /// Extra request headers. Any credential-bearing header requires `secret_handle`.
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// Opaque `secret://` Vault reference declared in the manifest.
+    pub secret_handle: Option<String>,
+    /// Poll once every N `clock.tick@1` events.
+    pub every_n_ticks: u64,
+    /// Per-request timeout in milliseconds.
+    pub timeout_ms: u64,
+    /// Maximum response body size in bytes.
+    pub max_response_bytes: usize,
+    /// Suppress emitting identical consecutive normalized payloads.
+    pub change_only: bool,
+    /// JSON field mapping.
+    pub mapping: HttpMappingSection,
+}
+
+impl Default for HttpPollTargetSection {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            url: String::new(),
+            thing_path: String::new(),
+            headers: std::collections::BTreeMap::new(),
+            secret_handle: None,
+            every_n_ticks: 1,
+            timeout_ms: 5_000,
+            max_response_bytes: 2 * 1024 * 1024,
+            change_only: false,
+            mapping: HttpMappingSection::default(),
+        }
+    }
+}
+
+/// Unified HTTP Adapter settings: inbound HMAC webhooks and clock-driven polling.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct HttpSection {
+    /// Whether the Adapter is started.
+    pub enabled: bool,
+    /// Adapter name (becomes the `/adapters/<name>` principal).
+    pub name: String,
+    /// Path prefix this Adapter owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Local bind address for the webhook server. `None` binds `127.0.0.1:0`.
+    pub bind_addr: Option<SocketAddr>,
+    /// Clock glob that drives the poller.
+    pub clock_glob: String,
+    /// CIDR ranges the poller may reach. Empty keeps the Adapter's loopback-only default.
+    pub allowed_cidrs: Vec<String>,
+    /// Maximum inbound webhook body size in bytes.
+    pub max_webhook_body_bytes: usize,
+    /// Inbound webhook routes.
+    pub webhooks: Vec<HttpWebhookSection>,
+    /// Outbound poll targets.
+    pub poll_targets: Vec<HttpPollTargetSection>,
+}
+
+impl Default for HttpSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: "totem-adapter-http".to_string(),
+            owned_prefix: "/adapters/http".to_string(),
+            bind_addr: None,
+            clock_glob: "/adapters/clock/**".to_string(),
+            allowed_cidrs: Vec::new(),
+            max_webhook_body_bytes: 2 * 1024 * 1024,
+            webhooks: Vec::new(),
+            poll_targets: Vec::new(),
+        }
     }
 }
 
@@ -6968,5 +7374,200 @@ role = "grid_net"
         // Plain URLs (path only, no userinfo, no query) keep working.
         let raw = "[daemon]\nbus_id = \"home\"\n[zwave]\nenabled = true\nserver_url = \"ws://192.0.2.50:3000/ws\"\n";
         DaemonConfig::from_toml_str_with_env(raw, |_| None).expect("plain URL is accepted");
+    }
+
+    #[test]
+    fn http_section_parses_and_validates() {
+        let raw = minimal_toml(
+            r#"[vault]
+enabled = true
+path = "totem-data/vault.db"
+passphrase = "${TOTEM_VAULT_PASSPHRASE}"
+
+[http]
+enabled = true
+name = "http-unit"
+owned_prefix = "/adapters/http-unit"
+clock_glob = "/adapters/clock/**"
+max_webhook_body_bytes = 4096
+allowed_cidrs = ["127.0.0.1/32"]
+
+[[http.webhooks]]
+route_id = "doorbell"
+thing_path = "/adapters/http-unit/doorbell"
+secret = "${TOTEM_HTTP_WEBHOOK_SECRET}"
+secret_handle = "secret://http/doorbell"
+replay_window_secs = 300
+mapping = { schema = "doorbell.ring@1", fields = { event = "event" } }
+
+[[http.poll_targets]]
+name = "weather"
+url = "https://192.0.2.60/weather.json"
+thing_path = "/adapters/http-unit/weather"
+every_n_ticks = 5
+mapping = { schema = "weather.reading@1", fields = { temperature = "current.temp_c" }, optional_fields = ["temperature"] }
+"#,
+        );
+        let config = DaemonConfig::from_toml_str_with_env(&raw, |name| match name {
+            "TOTEM_HTTP_WEBHOOK_SECRET" => Some("unit-http-webhook-secret".to_string()),
+            "TOTEM_VAULT_PASSPHRASE" => Some("unit-vault-passphrase".to_string()),
+            _ => None,
+        })
+        .expect("valid http section");
+
+        let http = config.http.as_ref().expect("http section");
+        assert!(http.enabled);
+        assert_eq!(http.name, "http-unit");
+        assert_eq!(http.webhooks.len(), 1);
+        assert_eq!(http.webhooks[0].route_id, "doorbell");
+        assert_eq!(
+            http.webhooks[0].secret.as_deref(),
+            Some("unit-http-webhook-secret")
+        );
+        assert_eq!(http.poll_targets.len(), 1);
+        assert_eq!(http.poll_targets[0].every_n_ticks, 5);
+        assert_eq!(
+            http.poll_targets[0].mapping.optional_fields,
+            vec!["temperature".to_string()]
+        );
+
+        // A redacting Debug never reveals the expanded HMAC secret.
+        let rendered = format!("{config:?}");
+        assert!(!rendered.contains("unit-http-webhook-secret"), "{rendered}");
+        assert!(rendered.contains(REDACTED), "{rendered}");
+    }
+
+    #[test]
+    fn http_section_rejects_unsafe_configurations() {
+        for (body, expected) in [
+            // An unauthenticated webhook would let any local process inject
+            // ExternalUntrusted Events onto the bus.
+            (
+                "[http]\nenabled = true\nname = \"http-unit\"\n\n[[http.webhooks]]\nroute_id = \"a\"\nthing_path = \"/adapters/http-unit/a\"\nmapping = { schema = \"x@1\" }\n",
+                "http.webhooks[0].secret is required",
+            ),
+            // Nothing to do.
+            (
+                "[http]\nenabled = true\nname = \"http-unit\"\n",
+                "at least one webhook or poll target",
+            ),
+            // A literal HMAC secret in the file is unrecoverable from history.
+            (
+                "[http]\nenabled = true\nname = \"http-unit\"\n\n[[http.webhooks]]\nroute_id = \"a\"\nthing_path = \"/adapters/http-unit/a\"\nsecret = \"literal\"\nmapping = { schema = \"x@1\" }\n",
+                "http.webhooks[0].secret",
+            ),
+            // Duplicate routes would shadow each other.
+            (
+                "[http]\nenabled = true\nname = \"http-unit\"\n\n[[http.webhooks]]\nroute_id = \"a\"\nthing_path = \"/adapters/http-unit/a\"\nsecret = \"${S}\"\nmapping = { schema = \"x@1\" }\n\n[[http.webhooks]]\nroute_id = \"a\"\nthing_path = \"/adapters/http-unit/b\"\nsecret = \"${S}\"\nmapping = { schema = \"x@1\" }\n",
+                "duplicates another webhook route",
+            ),
+            // A poll target must be a real http(s) URL with no embedded credentials.
+            (
+                "[http]\nenabled = true\nname = \"http-unit\"\n\n[[http.poll_targets]]\nname = \"t\"\nurl = \"ftp://192.0.2.60/x\"\nthing_path = \"/adapters/http-unit/t\"\nmapping = { schema = \"x@1\" }\n",
+                "http.poll_targets[0].url",
+            ),
+            // An unversioned schema name cannot be registered.
+            (
+                "[http]\nenabled = true\nname = \"http-unit\"\n\n[[http.poll_targets]]\nname = \"t\"\nurl = \"https://192.0.2.60/x\"\nthing_path = \"/adapters/http-unit/t\"\nmapping = { schema = \"unversioned\" }\n",
+                "http.poll_targets[0].mapping.schema",
+            ),
+            // A public egress CIDR would let the poller reach the internet.
+            (
+                "[http]\nenabled = true\nname = \"http-unit\"\nallowed_cidrs = [\"8.8.8.0/24\"]\n\n[[http.poll_targets]]\nname = \"t\"\nurl = \"https://192.0.2.60/x\"\nthing_path = \"/adapters/http-unit/t\"\nmapping = { schema = \"x@1\" }\n",
+                "http.allowed_cidrs",
+            ),
+        ] {
+            let err = DaemonConfig::from_toml_str_with_env(&minimal_toml(body), |name| {
+                (name == "S").then(|| "expanded".to_string())
+            })
+            .expect_err("an unsafe http configuration must be refused");
+            let message = err.to_string();
+            assert!(
+                message.contains(expected),
+                "error must mention {expected}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_section_is_passive_under_side_by_side_readonly() {
+        // The HTTP Adapter only receives webhooks and polls JSON; every Event it
+        // produces is `ExternalUntrusted`, so it never actuates the house itself.
+        let raw = "[daemon]\nbus_id = \"home\"\nsafety_profile = \"side_by_side_readonly\"\ndata_dir = \"/var/lib/totem-unit\"\nstate_db = \"/var/lib/totem-unit/state.db\"\n[http]\nenabled = true\nname = \"http-unit\"\n\n[[http.poll_targets]]\nname = \"t\"\nurl = \"https://192.0.2.60/x\"\nthing_path = \"/adapters/http-unit/t\"\nmapping = { schema = \"x@1\" }\n";
+        let config = DaemonConfig::from_toml_str_with_env(raw, |_| None)
+            .expect("the http Adapter is passive under side_by_side_readonly");
+        assert_eq!(
+            config.daemon.safety_profile,
+            SafetyProfile::SideBySideReadonly
+        );
+        assert!(config.http.as_ref().expect("http section").enabled);
+    }
+
+    #[test]
+    fn multiple_homekit_controllers_parse_and_must_not_collide() {
+        let raw = minimal_toml(
+            r#"[homekit_controller]
+enabled = true
+target = "192.0.2.31:51827"
+pairing_store_path = "totem-data/one.json"
+owned_prefix = "/homekit/one"
+
+[[homekit_controllers]]
+enabled = true
+target = "192.0.2.32:51827"
+pairing_store_path = "totem-data/two.json"
+owned_prefix = "/homekit/two"
+
+[[homekit_controllers]]
+enabled = false
+target = "192.0.2.33:51827"
+pairing_store_path = "totem-data/three.json"
+owned_prefix = "/homekit/three"
+"#,
+        );
+        let config = DaemonConfig::from_toml_str_with_env(&raw, |_| None)
+            .expect("multi-accessory homekit_controller config");
+        assert_eq!(config.all_homekit_controllers().len(), 3);
+        assert_eq!(
+            config
+                .all_homekit_controllers()
+                .iter()
+                .filter(|section| section.enabled)
+                .count(),
+            2
+        );
+
+        // Two Controller instances must never share a pairing store or an owned
+        // prefix: they would fight over one Ed25519 identity and mount Paths twice.
+        for (body, expected) in [
+            (
+                "[homekit_controller]\nenabled = true\ntarget = \"192.0.2.31:51827\"\npairing_store_path = \"totem-data/same.json\"\nowned_prefix = \"/homekit/a\"\n\n[[homekit_controllers]]\nenabled = true\ntarget = \"192.0.2.32:51827\"\npairing_store_path = \"totem-data/same.json\"\nowned_prefix = \"/homekit/b\"\n",
+                "pairing_store_path",
+            ),
+            (
+                "[homekit_controller]\nenabled = true\ntarget = \"192.0.2.31:51827\"\npairing_store_path = \"totem-data/a.json\"\nowned_prefix = \"/homekit/same\"\n\n[[homekit_controllers]]\nenabled = true\ntarget = \"192.0.2.32:51827\"\npairing_store_path = \"totem-data/b.json\"\nowned_prefix = \"/homekit/same\"\n",
+                "owned_prefix",
+            ),
+            (
+                "[[homekit_controllers]]\nenabled = true\npairing_store_path = \"totem-data/a.json\"\n",
+                "homekit_controllers[0].target",
+            ),
+        ] {
+            let err = DaemonConfig::from_toml_str_with_env(&minimal_toml(body), |_| None)
+                .expect_err("colliding or incomplete controller sections must be refused");
+            let message = err.to_string();
+            assert!(
+                message.contains(expected),
+                "error must mention {expected}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn any_enabled_homekit_controller_is_refused_under_side_by_side_readonly() {
+        let raw = "[daemon]\nbus_id = \"home\"\nsafety_profile = \"side_by_side_readonly\"\ndata_dir = \"/var/lib/totem-unit\"\nstate_db = \"/var/lib/totem-unit/state.db\"\n\n[[homekit_controllers]]\nenabled = true\ntarget = \"192.0.2.32:51827\"\npairing_store_path = \"totem-data/two.json\"\nowned_prefix = \"/homekit/two\"\n";
+        let err = DaemonConfig::from_toml_str_with_env(raw, |_| None)
+            .expect_err("a write-capable controller must be refused under side_by_side_readonly");
+        assert!(err.to_string().contains("side_by_side_readonly"));
     }
 }

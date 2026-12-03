@@ -53,6 +53,183 @@ pub const MAX_SLUG_CHARS: usize = 48;
 // - `TargetPosition` is `7C` (HAP R2 Section 9.34). `6B` is not `TargetPosition`
 //   and must never be written.
 
+/// HAP service and characteristic short UUIDs this Controller projects but the
+/// audited [`hap_uuid`] table in `totem-adapter-homekit` does not carry.
+///
+/// The table in `totem-adapter-homekit` is shared with the *Bridge* direction and
+/// deliberately stops at the services the Bridge itself advertises. The Controller
+/// direction must additionally read the sensors, barriers and appliances a real
+/// third-party accessory exposes, so the remaining Apple-defined short UUIDs live
+/// here instead of widening the Bridge's table.
+///
+/// Every value is the short hex form used by [`normalize_hap_uuid`], taken from the
+/// Apple HomeKit Accessory Protocol Specification (Non-Commercial Version), Release
+/// R2, Chapters 8 (services) and 9 (characteristics) —
+/// <https://developer.apple.com/homekit/specification/>. Where a public listing was
+/// used to cross-check a value, the source is named on the constant.
+///
+/// Service and characteristic UUIDs are **separate namespaces**: `7E` is both the
+/// `Security System` service and the `Target Vertical Tilt Angle` characteristic,
+/// and `6B` is `Current Ambient Light Level` while *not* being `TargetPosition`
+/// (`7C`). Nothing in this module is ever matched without also matching the owning
+/// service type.
+pub mod hap_uuid_ext {
+    // ---- Services (HAP R2 Chapter 8) ----------------------------------------
+
+    /// `Fan` (legacy) service (HAP R2 Section 8.7). Superseded by [`super::hap_uuid::FAN`]
+    /// (`B7`, Fan v2). Never a garage door.
+    pub const FAN_LEGACY: &str = "40";
+    /// `Security System` service — also in [`super::hap_uuid::SECURITY_SYSTEM`].
+    pub const SECURITY_SYSTEM: &str = "7E";
+    /// `Smoke Sensor` service — also in [`super::hap_uuid::SMOKE_SENSOR`].
+    pub const SMOKE_SENSOR: &str = "87";
+    /// `Carbon Monoxide Sensor` — also in [`super::hap_uuid::CARBON_MONOXIDE_SENSOR`].
+    pub const CARBON_MONOXIDE_SENSOR: &str = "7F";
+    /// `Leak Sensor` service — also in [`super::hap_uuid::LEAK_SENSOR`].
+    pub const LEAK_SENSOR: &str = "83";
+    /// `Light Sensor` service (HAP R2 Section 8.14).
+    pub const LIGHT_SENSOR: &str = "84";
+    /// `Carbon Dioxide Sensor` service (HAP R2 Section 8.4).
+    pub const CARBON_DIOXIDE_SENSOR: &str = "97";
+    /// `Air Quality Sensor` service (HAP R2 Section 8.1).
+    pub const AIR_QUALITY_SENSOR: &str = "8D";
+    /// `Door` service (HAP R2 Section 8.7): a *motorized* door.
+    pub const DOOR: &str = "81";
+    /// `Window` service (HAP R2 Section 8.45): a motorized window.
+    pub const WINDOW: &str = "8B";
+    /// `Valve` service (HAP R2 Section 8.43); covers sprinklers and faucets.
+    pub const VALVE: &str = "D0";
+    /// `Air Purifier` service (HAP R2 Section 8.2).
+    pub const AIR_PURIFIER: &str = "BB";
+    /// `Humidifier Dehumidifier` service (HAP R2 Section 8.19).
+    pub const HUMIDIFIER_DEHUMIDIFIER: &str = "BD";
+    /// `Heater Cooler` service (HAP R2 Section 8.18).
+    pub const HEATER_COOLER: &str = "BC";
+    /// `Stateless Programmable Switch` service (HAP R2 Section 8.37).
+    pub const STATELESS_PROGRAMMABLE_SWITCH: &str = "89";
+    /// `Doorbell` service (HAP R2 Section 8.8).
+    pub const DOORBELL: &str = "121";
+    /// `Television` service (HAP R2 Section 8.41).
+    pub const TELEVISION: &str = "D8";
+
+    // ---- Characteristics (HAP R2 Chapter 9) --------------------------------
+
+    /// `Current Ambient Light Level`, lux (HAP R2 Section 9.10). **Not** `TargetPosition`.
+    pub const CURRENT_AMBIENT_LIGHT_LEVEL: &str = "6B";
+    /// `Carbon Monoxide Level` (HAP R2 Section 9.7).
+    pub const CARBON_MONOXIDE_LEVEL: &str = "90";
+    /// `Carbon Monoxide Peak Level` (HAP R2 Section 9.7).
+    pub const CARBON_MONOXIDE_PEAK_LEVEL: &str = "91";
+    /// `Carbon Dioxide Detected`, 0 normal / 1 abnormal (HAP R2 Section 9.8).
+    pub const CARBON_DIOXIDE_DETECTED: &str = "92";
+    /// `Carbon Dioxide Level` (HAP R2 Section 9.8).
+    pub const CARBON_DIOXIDE_LEVEL: &str = "93";
+    /// `Carbon Dioxide Peak Level` (HAP R2 Section 9.8).
+    pub const CARBON_DIOXIDE_PEAK_LEVEL: &str = "94";
+    /// `Air Quality`, 0 unknown .. 5 poor (HAP R2 Section 9.3).
+    pub const AIR_QUALITY: &str = "95";
+    /// `Security System Alarm Type` (HAP R2 Section 9.33).
+    pub const SECURITY_SYSTEM_ALARM_TYPE: &str = "8E";
+
+    /// `Temperature Display Units`, 0 Celsius / 1 Fahrenheit (HAP R2 Section 9.36).
+    pub const TEMPERATURE_DISPLAY_UNITS: &str = "36";
+    /// `Cooling Threshold Temperature` (HAP R2 Section 9.9).
+    pub const COOLING_THRESHOLD_TEMPERATURE: &str = "D";
+    /// `Heating Threshold Temperature` (HAP R2 Section 9.16).
+    pub const HEATING_THRESHOLD_TEMPERATURE: &str = "12";
+    /// `Target Relative Humidity` (HAP R2 Section 9.35).
+    pub const TARGET_RELATIVE_HUMIDITY: &str = "34";
+
+    /// `Current Horizontal Tilt Angle`, arcdegrees -90..=90 (HAP R2 Section 9.12).
+    pub const CURRENT_HORIZONTAL_TILT_ANGLE: &str = "6C";
+    /// `Target Horizontal Tilt Angle` (HAP R2 Section 9.33).
+    pub const TARGET_HORIZONTAL_TILT_ANGLE: &str = "7B";
+    /// `Current Vertical Tilt Angle` (HAP R2 Section 9.13).
+    pub const CURRENT_VERTICAL_TILT_ANGLE: &str = "6E";
+    /// `Target Vertical Tilt Angle` (HAP R2 Section 9.34).
+    pub const TARGET_VERTICAL_TILT_ANGLE: &str = "7D";
+
+    /// `Rotation Direction`, 0 clockwise / 1 counter-clockwise (HAP R2 Section 9.28).
+    pub const ROTATION_DIRECTION: &str = "28";
+    /// `Current Fan State`, 0 inactive / 1 idle / 2 blowing air (HAP R2 Section 9.11).
+    pub const CURRENT_FAN_STATE: &str = "AF";
+    /// `Target Fan State`, 0 manual / 1 auto (HAP R2 Section 9.33).
+    pub const TARGET_FAN_STATE: &str = "BF";
+    /// `Swing Mode`, 0 disabled / 1 enabled (HAP R2 Section 9.32).
+    pub const SWING_MODE: &str = "B6";
+    /// `Lock Physical Controls`, 0 unlocked / 1 locked (HAP R2 Section 9.20).
+    pub const LOCK_PHYSICAL_CONTROLS: &str = "A7";
+
+    /// `Current Air Purifier State`, 0 inactive / 1 idle / 2 purifying (HAP R2 Section 9.11).
+    pub const CURRENT_AIR_PURIFIER_STATE: &str = "A9";
+    /// `Target Air Purifier State`, 0 manual / 1 auto (HAP R2 Section 9.33).
+    pub const TARGET_AIR_PURIFIER_STATE: &str = "A8";
+
+    /// `Current Heater Cooler State`, 0 inactive / 1 idle / 2 heating / 3 cooling
+    /// (HAP R2 Section 9.11).
+    pub const CURRENT_HEATER_COOLER_STATE: &str = "B1";
+    /// `Target Heater Cooler State`, 0 auto / 1 heat / 2 cool (HAP R2 Section 9.33).
+    pub const TARGET_HEATER_COOLER_STATE: &str = "B2";
+
+    /// `Current Humidifier Dehumidifier State`, 0 inactive / 1 idle / 2 humidifying /
+    /// 3 dehumidifying (HAP R2 Section 9.11).
+    pub const CURRENT_HUMIDIFIER_DEHUMIDIFIER_STATE: &str = "B3";
+    /// `Target Humidifier Dehumidifier State`, 0 humidifier / 1 dehumidifier / 2 auto
+    /// (HAP R2 Section 9.33).
+    pub const TARGET_HUMIDIFIER_DEHUMIDIFIER_STATE: &str = "B4";
+    /// `Water Level`, percentage 0..=100 (HAP R2 Section 9.39).
+    pub const WATER_LEVEL: &str = "B5";
+    /// `Relative Humidity Dehumidifier Threshold` (HAP R2 Section 9.27).
+    pub const RELATIVE_HUMIDITY_DEHUMIDIFIER_THRESHOLD: &str = "C9";
+    /// `Relative Humidity Humidifier Threshold` (HAP R2 Section 9.27).
+    pub const RELATIVE_HUMIDITY_HUMIDIFIER_THRESHOLD: &str = "CA";
+
+    /// `In Use`, 0 not in use / 1 in use (HAP R2 Section 9.17).
+    pub const IN_USE: &str = "D2";
+    /// `Program Mode` (HAP R2 Section 9.25).
+    pub const PROGRAM_MODE: &str = "D1";
+    /// `Set Duration`, seconds (HAP R2 Section 9.30).
+    pub const SET_DURATION: &str = "D3";
+    /// `Remaining Duration`, seconds (HAP R2 Section 9.28).
+    pub const REMAINING_DURATION: &str = "D4";
+    /// `Valve Type`, 0 generic / 1 irrigation / 2 shower head / 3 water faucet
+    /// (HAP R2 Section 9.38).
+    pub const VALVE_TYPE: &str = "D5";
+
+    /// `Programmable Switch Event`, 0 single / 1 double / 2 long press
+    /// (HAP R2 Section 9.26).
+    pub const PROGRAMMABLE_SWITCH_EVENT: &str = "73";
+    /// `Service Label Index`, 1..=255 (HAP R2 Section 9.31).
+    pub const SERVICE_LABEL_INDEX: &str = "CB";
+
+    /// `Volume`, percentage 0..=100 (HAP R2 Section 9.38).
+    pub const VOLUME: &str = "119";
+    /// `Mute`, 0 not muted / 1 muted (HAP R2 Section 9.23).
+    pub const MUTE: &str = "11A";
+
+    /// `Active Identifier` (HAP R2 Section 9.2).
+    pub const ACTIVE_IDENTIFIER: &str = "E7";
+    /// `Configured Name` (HAP R2 Section 9.9).
+    pub const CONFIGURED_NAME: &str = "E3";
+    /// `Sleep Discovery Mode`, 0 not discoverable / 1 always discoverable
+    /// (HAP R2 Section 9.31).
+    pub const SLEEP_DISCOVERY_MODE: &str = "E8";
+    /// `Closed Captions`, 0 disabled / 1 enabled (HAP R2 Section 9.8).
+    pub const CLOSED_CAPTIONS: &str = "DD";
+    /// `Display Order` (HAP R2 Section 9.13).
+    pub const DISPLAY_ORDER: &str = "136";
+    /// `Current Media State`, 0 play / 1 pause / 2 stop / 3 unknown (HAP R2 Section 9.11).
+    pub const CURRENT_MEDIA_STATE: &str = "E0";
+    /// `Target Media State`, 0 play / 1 pause / 2 stop (HAP R2 Section 9.34).
+    pub const TARGET_MEDIA_STATE: &str = "137";
+    /// `Remote Key` (HAP R2 Section 9.28).
+    pub const REMOTE_KEY: &str = "E1";
+    /// `Power Mode Selection`, 0 show / 1 hide (HAP R2 Section 9.25).
+    pub const POWER_MODE_SELECTION: &str = "DF";
+    /// `Picture Mode` (HAP R2 Section 9.24).
+    pub const PICTURE_MODE: &str = "E2";
+}
+
 /// Lowest HAP `ColorTemperature` value this projector reads or writes (mireds).
 ///
 /// HAP R2 pins `ColorTemperature` to `minValue 140` / `maxValue 500`; values outside
@@ -125,6 +302,479 @@ pub fn battery() -> SchemaName {
 /// Canonical schema name for `blind@1`.
 pub fn blind() -> SchemaName {
     schema_name("blind@1")
+}
+
+/// Canonical schema name for `security_system@1` (**`SafetyClass::Critical`**).
+pub fn security_system() -> SchemaName {
+    schema_name("security_system@1")
+}
+
+/// Canonical schema name for `smoke@1`.
+pub fn smoke() -> SchemaName {
+    schema_name("smoke@1")
+}
+
+/// Canonical schema name for `co@1`.
+pub fn co() -> SchemaName {
+    schema_name("co@1")
+}
+
+/// Canonical schema name for `leak@1`.
+pub fn leak() -> SchemaName {
+    schema_name("leak@1")
+}
+
+/// Canonical schema name for `illuminance@1`.
+pub fn illuminance() -> SchemaName {
+    schema_name("illuminance@1")
+}
+
+/// Canonical schema name for `co2@1`.
+pub fn co2() -> SchemaName {
+    schema_name("co2@1")
+}
+
+/// Canonical schema name for `air_quality@1`.
+pub fn air_quality() -> SchemaName {
+    schema_name("air_quality@1")
+}
+
+/// Canonical schema name for `door@1` (**`SafetyClass::Critical`**).
+pub fn door() -> SchemaName {
+    schema_name("door@1")
+}
+
+/// Canonical schema name for `window@1`.
+pub fn window() -> SchemaName {
+    schema_name("window@1")
+}
+
+/// Canonical schema name for `valve@1` (**`SafetyClass::Critical`**).
+pub fn valve() -> SchemaName {
+    schema_name("valve@1")
+}
+
+/// Canonical schema name for `air_purifier@1`.
+pub fn air_purifier() -> SchemaName {
+    schema_name("air_purifier@1")
+}
+
+/// Canonical schema name for `humidifier@1`.
+pub fn humidifier() -> SchemaName {
+    schema_name("humidifier@1")
+}
+
+/// Canonical schema name for `heater_cooler@1`.
+pub fn heater_cooler() -> SchemaName {
+    schema_name("heater_cooler@1")
+}
+
+/// Canonical schema name for `button@1`.
+pub fn button() -> SchemaName {
+    schema_name("button@1")
+}
+
+/// Canonical schema name for `doorbell.ring@1`.
+pub fn doorbell_ring() -> SchemaName {
+    schema_name("doorbell.ring@1")
+}
+
+/// Canonical schema name for `tv@1`.
+pub fn tv() -> SchemaName {
+    schema_name("tv@1")
+}
+
+/// Canonical schema name for `media_player@1`.
+pub fn media_player() -> SchemaName {
+    schema_name("media_player@1")
+}
+
+/// Descriptor for `security_system@1` (retained, **`SafetyClass::Critical`**).
+///
+/// Projected from the HAP `Security System` service (`7E`):
+/// `CurrentSecuritySystemState` (`66`, 0 stay arm / 1 away arm / 2 night arm /
+/// 3 disarmed / 4 triggered) and `TargetSecuritySystemState` (`67`, 0..=3).
+///
+/// Classified [`SafetyClass::Critical`] because arming and disarming a security
+/// system is a physical security action: a path-glob Grant on a newly mounted Thing
+/// downgrades to `Ask`.
+pub fn security_system_schema() -> Schema {
+    Schema::new(
+        security_system(),
+        json!({
+            "type": "object",
+            "properties": {
+                "state": { "type": "string" },
+                "target_state": { "type": "string" },
+                "alarm_type": { "type": "string" }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Critical)
+    .with_description("Normalized security-system arm state and control (SafetyClass::Critical)")
+}
+
+/// Descriptor for `smoke@1` (retained, `SafetyClass::Standard`, **read-only**).
+///
+/// Projected from the HAP `Smoke Sensor` service (`87`) / `SmokeDetected` (`76`).
+pub fn smoke_schema() -> Schema {
+    Schema::new(
+        smoke(),
+        json!({
+            "type": "object",
+            "required": ["detected"],
+            "properties": { "detected": { "type": "boolean" } }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Normalized smoke detection reading")
+}
+
+/// Descriptor for `co@1` (retained, `SafetyClass::Standard`, **read-only**).
+///
+/// Projected from the HAP `Carbon Monoxide Sensor` service (`7F`):
+/// `CarbonMonoxideDetected` (`69`), `CarbonMonoxideLevel` (`90`) and
+/// `CarbonMonoxidePeakLevel` (`91`).
+pub fn co_schema() -> Schema {
+    Schema::new(
+        co(),
+        json!({
+            "type": "object",
+            "properties": {
+                "detected": { "type": "boolean" },
+                "level": { "type": "number", "minimum": 0.0 },
+                "peak_level": { "type": "number", "minimum": 0.0 }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Normalized carbon-monoxide detection and concentration reading")
+}
+
+/// Descriptor for `leak@1` (retained, `SafetyClass::Standard`, **read-only**).
+///
+/// Projected from the HAP `Leak Sensor` service (`83`) / `LeakDetected` (`70`).
+pub fn leak_schema() -> Schema {
+    Schema::new(
+        leak(),
+        json!({
+            "type": "object",
+            "required": ["detected"],
+            "properties": { "detected": { "type": "boolean" } }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Normalized water/gas leak detection reading")
+}
+
+/// Descriptor for `illuminance@1` (retained, `SafetyClass::Standard`, **read-only**).
+///
+/// Projected from the HAP `Light Sensor` service (`84`) /
+/// `CurrentAmbientLightLevel` (`6B`, lux).
+pub fn illuminance_schema() -> Schema {
+    Schema::new(
+        illuminance(),
+        json!({
+            "type": "object",
+            "required": ["lux"],
+            "properties": { "lux": { "type": "number", "minimum": 0.0 } }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Normalized ambient illuminance reading in lux")
+}
+
+/// Descriptor for `co2@1` (retained, `SafetyClass::Standard`, **read-only**).
+///
+/// Projected from the HAP `Carbon Dioxide Sensor` service (`97`):
+/// `CarbonDioxideDetected` (`92`), `CarbonDioxideLevel` (`93`) and
+/// `CarbonDioxidePeakLevel` (`94`).
+pub fn co2_schema() -> Schema {
+    Schema::new(
+        co2(),
+        json!({
+            "type": "object",
+            "properties": {
+                "detected": { "type": "boolean" },
+                "level": { "type": "number", "minimum": 0.0 },
+                "peak_level": { "type": "number", "minimum": 0.0 }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Normalized carbon-dioxide detection and concentration reading")
+}
+
+/// Descriptor for `air_quality@1` (retained, `SafetyClass::Standard`, **read-only**).
+///
+/// Projected from the HAP `Air Quality Sensor` service (`8D`) / `AirQuality` (`95`,
+/// 0 unknown / 1 excellent / 2 good / 3 fair / 4 inferior / 5 poor).
+pub fn air_quality_schema() -> Schema {
+    Schema::new(
+        air_quality(),
+        json!({
+            "type": "object",
+            "required": ["quality"],
+            "properties": {
+                "quality": { "type": "string" },
+                "level": { "type": "integer", "minimum": 0, "maximum": 5 }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Normalized air-quality index reading")
+}
+
+/// Descriptor for `door@1` (retained, **`SafetyClass::Critical`**).
+///
+/// Projected from the HAP `Door` service (`81`): `CurrentPosition` (`6D`),
+/// `TargetPosition` (`7C`) and `PositionState` (`72`). A motorized door is a
+/// physical barrier, so it is [`SafetyClass::Critical`] exactly like `cover@1`.
+pub fn door_schema() -> Schema {
+    Schema::new(
+        door(),
+        json!({
+            "type": "object",
+            "properties": {
+                "position": { "type": "integer", "minimum": 0, "maximum": 100 },
+                "target_position": { "type": "integer", "minimum": 0, "maximum": 100 },
+                "state": { "type": "string" }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Critical)
+    .with_description("Normalized motorized door position and control (SafetyClass::Critical)")
+}
+
+/// Descriptor for `window@1` (retained, `SafetyClass::Standard`).
+///
+/// Projected from the HAP `Window` service (`8B`) with the same position
+/// characteristics as [`door_schema`], but deliberately **not**
+/// [`SafetyClass::Critical`]: a motorized window is not a security barrier.
+pub fn window_schema() -> Schema {
+    Schema::new(
+        window(),
+        json!({
+            "type": "object",
+            "properties": {
+                "position": { "type": "integer", "minimum": 0, "maximum": 100 },
+                "target_position": { "type": "integer", "minimum": 0, "maximum": 100 },
+                "state": { "type": "string" }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Normalized motorized window position and control")
+}
+
+/// Descriptor for `valve@1` (retained, **`SafetyClass::Critical`**).
+///
+/// Projected from the HAP `Valve` service (`D0`) — sprinklers, irrigation zones and
+/// faucets: `Active` (`B0`), `InUse` (`D2`), `ValveType` (`D5`), `ProgramMode`
+/// (`D1`), `SetDuration` (`D3`) and `RemainingDuration` (`D4`).
+///
+/// Classified [`SafetyClass::Critical`] because opening a valve releases water (or
+/// gas) into a building: an unattended write is a physical actuation.
+pub fn valve_schema() -> Schema {
+    Schema::new(
+        valve(),
+        json!({
+            "type": "object",
+            "properties": {
+                "on": { "type": "boolean" },
+                "in_use": { "type": "boolean" },
+                "kind": { "type": "string" },
+                "program_mode": { "type": "string" },
+                "set_duration_secs": { "type": "integer", "minimum": 0 },
+                "remaining_duration_secs": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Critical)
+    .with_description("Normalized valve/sprinkler state and control (SafetyClass::Critical)")
+}
+
+/// Descriptor for `air_purifier@1` (retained, `SafetyClass::Standard`).
+///
+/// Projected from the HAP `Air Purifier` service (`BB`): `Active` (`B0`),
+/// `CurrentAirPurifierState` (`A9`), `TargetAirPurifierState` (`A8`), `SwingMode`
+/// (`B6`), `LockPhysicalControls` (`A7`) and `RotationSpeed` (`29`).
+pub fn air_purifier_schema() -> Schema {
+    Schema::new(
+        air_purifier(),
+        json!({
+            "type": "object",
+            "properties": {
+                "on": { "type": "boolean" },
+                "state": { "type": "string" },
+                "mode": { "type": "string" },
+                "swing": { "type": "boolean" },
+                "locked": { "type": "boolean" },
+                "speed": { "type": "number", "minimum": 0.0, "maximum": 100.0 }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Normalized air-purifier state and control")
+}
+
+/// Descriptor for `humidifier@1` (retained, `SafetyClass::Standard`).
+///
+/// Projected from the HAP `Humidifier Dehumidifier` service (`BD`).
+pub fn humidifier_schema() -> Schema {
+    Schema::new(
+        humidifier(),
+        json!({
+            "type": "object",
+            "properties": {
+                "on": { "type": "boolean" },
+                "state": { "type": "string" },
+                "mode": { "type": "string" },
+                "humidity_percent": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+                "humidifier_threshold_percent": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+                "dehumidifier_threshold_percent": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+                "water_level_percent": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+                "swing": { "type": "boolean" },
+                "speed": { "type": "number", "minimum": 0.0, "maximum": 100.0 }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Normalized humidifier/dehumidifier state and control")
+}
+
+/// Descriptor for `heater_cooler@1` (retained, `SafetyClass::Standard`).
+///
+/// Projected from the HAP `Heater Cooler` service (`BC`).
+pub fn heater_cooler_schema() -> Schema {
+    Schema::new(
+        heater_cooler(),
+        json!({
+            "type": "object",
+            "properties": {
+                "on": { "type": "boolean" },
+                "state": { "type": "string" },
+                "mode": { "type": "string" },
+                "current_celsius": { "type": "number" },
+                "target_celsius": { "type": "number" },
+                "cooling_threshold_celsius": { "type": "number" },
+                "heating_threshold_celsius": { "type": "number" },
+                "display_units": { "type": "string" },
+                "swing": { "type": "boolean" },
+                "speed": { "type": "number", "minimum": 0.0, "maximum": 100.0 }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Normalized heater/cooler state and control")
+}
+
+/// Descriptor for `button@1` (non-retained, `SafetyClass::Standard`, **read-only**).
+///
+/// Projected from the HAP `Stateless Programmable Switch` service (`89`) /
+/// `ProgrammableSwitchEvent` (`73`). A stateless switch has no state to retain, so
+/// every press is an edge, never a level.
+pub fn button_schema() -> Schema {
+    Schema::new(
+        button(),
+        json!({
+            "type": "object",
+            "required": ["event"],
+            "properties": {
+                "event": { "type": "string" },
+                "index": { "type": "integer", "minimum": 1, "maximum": 255 }
+            }
+        }),
+    )
+    .with_retained(false)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Stateless programmable-switch press event (single/double/long)")
+}
+
+/// Descriptor for `doorbell.ring@1` (non-retained, `SafetyClass::Standard`, **read-only**).
+///
+/// Projected from the HAP `Doorbell` service (`121`) /
+/// `ProgrammableSwitchEvent` (`73`), plus the optional `Volume` (`119`) and `Mute`
+/// (`11A`) characteristics. A ring is an edge, never a retained level.
+pub fn doorbell_ring_schema() -> Schema {
+    Schema::new(
+        doorbell_ring(),
+        json!({
+            "type": "object",
+            "properties": {
+                "event": { "type": "string" },
+                "volume": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+                "muted": { "type": "boolean" }
+            }
+        }),
+    )
+    .with_retained(false)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Doorbell ring event with optional chime volume and mute state")
+}
+
+/// Descriptor for `tv@1` (retained, `SafetyClass::Standard`).
+///
+/// Projected from the HAP `Television` service (`D8`): `Active` (`B0`),
+/// `ActiveIdentifier` (`E7`), `ConfiguredName` (`E3`), `SleepDiscoveryMode` (`E8`),
+/// `Brightness` (`8`), `ClosedCaptions` (`DD`), `PictureMode` (`E2`),
+/// `PowerModeSelection` (`DF`) and `RemoteKey` (`E1`).
+pub fn tv_schema() -> Schema {
+    Schema::new(
+        tv(),
+        json!({
+            "type": "object",
+            "properties": {
+                "on": { "type": "boolean" },
+                "active_identifier": { "type": "integer", "minimum": 0 },
+                "configured_name": { "type": "string" },
+                "sleep_discovery_mode": { "type": "string" },
+                "level": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                "closed_captions": { "type": "boolean" },
+                "picture_mode": { "type": "string" },
+                "power_mode_selection": { "type": "string" },
+                "remote_key": { "type": "string" }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Normalized television power, input and remote-key state and control")
+}
+
+/// Descriptor for `media_player@1` (retained, `SafetyClass::Standard`).
+///
+/// Projected from the HAP `Television` service (`D8`): `CurrentMediaState` (`E0`),
+/// `TargetMediaState` (`137`), `Volume` (`119`) and `Mute` (`11A`).
+pub fn media_player_schema() -> Schema {
+    Schema::new(
+        media_player(),
+        json!({
+            "type": "object",
+            "properties": {
+                "state": { "type": "string" },
+                "target_state": { "type": "string" },
+                "volume": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+                "muted": { "type": "boolean" }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Normalized media transport, volume and mute state and control")
 }
 
 /// Descriptor for `contact@1` (retained, `SafetyClass::Standard`).
@@ -295,8 +945,11 @@ pub fn blind_schema() -> Schema {
 
 /// Schemas this projector can accept as Totem Requests (writable HAP characteristics).
 ///
-/// `battery@1` and `occupancy@1` are deliberately absent: every characteristic of the
-/// HAP `BatteryService` and `OccupancySensor` services is read-only.
+/// `battery@1`, `occupancy@1` and every pure sensor schema (`smoke@1`, `co@1`,
+/// `leak@1`, `illuminance@1`, `co2@1`, `air_quality@1`, `motion@1`, `contact@1`,
+/// `button@1`, `doorbell.ring@1`) are deliberately absent: every characteristic of
+/// the matching HAP service is read-only, or — for the two stateless switch
+/// services — write-only-event, so there is nothing to actuate.
 pub fn writable_schemas() -> Vec<SchemaName> {
     vec![
         schemas::switch(),
@@ -309,6 +962,15 @@ pub fn writable_schemas() -> Vec<SchemaName> {
         fan(),
         outlet(),
         blind(),
+        security_system(),
+        door(),
+        window(),
+        valve(),
+        air_purifier(),
+        humidifier(),
+        heater_cooler(),
+        tv(),
+        media_player(),
     ]
 }
 
@@ -331,6 +993,23 @@ pub fn emitted_schemas() -> Vec<SchemaName> {
         outlet(),
         battery(),
         blind(),
+        security_system(),
+        smoke(),
+        co(),
+        leak(),
+        illuminance(),
+        co2(),
+        air_quality(),
+        door(),
+        window(),
+        valve(),
+        air_purifier(),
+        humidifier(),
+        heater_cooler(),
+        button(),
+        doorbell_ring(),
+        tv(),
+        media_player(),
     ]
 }
 
@@ -433,6 +1112,170 @@ pub enum FieldRole {
     ThermoTargetMode,
     /// HAP `TargetTemperature` (`35`) -> `thermostat@1` `target_celsius`.
     ThermoTargetTemp,
+    /// HAP `TemperatureDisplayUnits` (`36`) -> `thermostat@1` `display_units`.
+    ThermoDisplayUnits,
+    /// HAP `CoolingThresholdTemperature` (`D`) -> `thermostat@1` `cooling_threshold_celsius`.
+    ThermoCoolingThreshold,
+    /// HAP `HeatingThresholdTemperature` (`12`) -> `thermostat@1` `heating_threshold_celsius`.
+    ThermoHeatingThreshold,
+    /// HAP `CurrentRelativeHumidity` (`10`) on a `Thermostat` -> `thermostat@1` humidity.
+    ThermoHumidity,
+    /// HAP `TargetRelativeHumidity` (`34`) -> `thermostat@1` `target_humidity_percent`.
+    ThermoTargetHumidity,
+
+    /// HAP `RotationDirection` (`28`) -> `fan@1` `direction`.
+    FanDirection,
+    /// HAP `SwingMode` (`B6`) -> `fan@1` `swing`.
+    FanSwing,
+    /// HAP `CurrentFanState` (`AF`) -> `fan@1` `state`.
+    FanCurrentState,
+    /// HAP `TargetFanState` (`BF`) -> `fan@1` `mode`.
+    FanTargetState,
+    /// HAP `On` (`25`) on the *legacy* `Fan` service (`40`) -> `fan@1` `on`.
+    FanLegacyOn,
+
+    /// HAP `ObstructionDetected` (`24`) on a `WindowCovering` -> `blind@1` `obstructed`.
+    BlindObstruction,
+    /// HAP `CurrentHorizontalTiltAngle` (`6C`) -> `blind@1` `tilt`.
+    BlindTiltCurrent,
+    /// HAP `TargetHorizontalTiltAngle` (`7B`) -> `blind@1` `target_tilt`.
+    BlindTiltTarget,
+    /// HAP `CurrentVerticalTiltAngle` (`6E`) -> `blind@1` `vertical_tilt`.
+    BlindVerticalTiltCurrent,
+    /// HAP `TargetVerticalTiltAngle` (`7D`) -> `blind@1` `target_vertical_tilt`.
+    BlindVerticalTiltTarget,
+
+    /// HAP `CurrentSecuritySystemState` (`66`) -> `security_system@1` `state`.
+    SecurityCurrent,
+    /// HAP `TargetSecuritySystemState` (`67`) -> `security_system@1` `target_state`.
+    SecurityTarget,
+    /// HAP `SecuritySystemAlarmType` (`8E`) -> `security_system@1` `alarm_type`.
+    SecurityAlarmType,
+
+    /// HAP `SmokeDetected` (`76`) -> `smoke@1` `detected`.
+    SmokeDetected,
+    /// HAP `CarbonMonoxideDetected` (`69`) -> `co@1` `detected`.
+    CoDetected,
+    /// HAP `CarbonMonoxideLevel` (`90`) -> `co@1` `level`.
+    CoLevel,
+    /// HAP `CarbonMonoxidePeakLevel` (`91`) -> `co@1` `peak_level`.
+    CoPeakLevel,
+    /// HAP `LeakDetected` (`70`) -> `leak@1` `detected`.
+    LeakDetected,
+    /// HAP `CurrentAmbientLightLevel` (`6B`) -> `illuminance@1` `lux`.
+    Lux,
+    /// HAP `CarbonDioxideDetected` (`92`) -> `co2@1` `detected`.
+    Co2Detected,
+    /// HAP `CarbonDioxideLevel` (`93`) -> `co2@1` `level`.
+    Co2Level,
+    /// HAP `CarbonDioxidePeakLevel` (`94`) -> `co2@1` `peak_level`.
+    Co2PeakLevel,
+    /// HAP `AirQuality` (`95`) -> `air_quality@1` `quality` / `level`.
+    AirQuality,
+
+    /// HAP `Active` (`B0`) on a `Valve` -> `valve@1` `on`.
+    ValveActive,
+    /// HAP `InUse` (`D2`) -> `valve@1` `in_use`.
+    ValveInUse,
+    /// HAP `ValveType` (`D5`) -> `valve@1` `kind`.
+    ValveType,
+    /// HAP `ProgramMode` (`D1`) -> `valve@1` `program_mode`.
+    ValveProgramMode,
+    /// HAP `SetDuration` (`D3`) -> `valve@1` `set_duration_secs`.
+    ValveSetDuration,
+    /// HAP `RemainingDuration` (`D4`) -> `valve@1` `remaining_duration_secs`.
+    ValveRemainingDuration,
+
+    /// HAP `Active` (`B0`) on an `Air Purifier` -> `air_purifier@1` `on`.
+    PurifierActive,
+    /// HAP `CurrentAirPurifierState` (`A9`) -> `air_purifier@1` `state`.
+    PurifierCurrentState,
+    /// HAP `TargetAirPurifierState` (`A8`) -> `air_purifier@1` `mode`.
+    PurifierTargetState,
+    /// HAP `SwingMode` (`B6`) on an `Air Purifier` -> `air_purifier@1` `swing`.
+    PurifierSwing,
+    /// HAP `LockPhysicalControls` (`A7`) -> `air_purifier@1` `locked`.
+    PurifierLock,
+    /// HAP `RotationSpeed` (`29`) on an `Air Purifier` -> `air_purifier@1` `speed`.
+    PurifierSpeed,
+
+    /// HAP `Active` (`B0`) on a `Humidifier Dehumidifier` -> `humidifier@1` `on`.
+    HumidifierActive,
+    /// HAP `CurrentHumidifierDehumidifierState` (`B3`) -> `humidifier@1` `state`.
+    HumidifierCurrentState,
+    /// HAP `TargetHumidifierDehumidifierState` (`B4`) -> `humidifier@1` `mode`.
+    HumidifierTargetState,
+    /// HAP `CurrentRelativeHumidity` (`10`) on a humidifier -> `humidifier@1` humidity.
+    HumidifierHumidity,
+    /// HAP `RelativeHumidityHumidifierThreshold` (`CA`) -> `humidifier@1` threshold.
+    HumidifierHumidThreshold,
+    /// HAP `RelativeHumidityDehumidifierThreshold` (`C9`) -> `humidifier@1` threshold.
+    HumidifierDehumidThreshold,
+    /// HAP `WaterLevel` (`B5`) -> `humidifier@1` `water_level_percent`.
+    HumidifierWaterLevel,
+    /// HAP `SwingMode` (`B6`) on a humidifier -> `humidifier@1` `swing`.
+    HumidifierSwing,
+    /// HAP `RotationSpeed` (`29`) on a humidifier -> `humidifier@1` `speed`.
+    HumidifierSpeed,
+
+    /// HAP `Active` (`B0`) on a `Heater Cooler` -> `heater_cooler@1` `on`.
+    HeaterActive,
+    /// HAP `CurrentHeaterCoolerState` (`B1`) -> `heater_cooler@1` `state`.
+    HeaterCurrentState,
+    /// HAP `TargetHeaterCoolerState` (`B2`) -> `heater_cooler@1` `mode`.
+    HeaterTargetState,
+    /// HAP `CurrentTemperature` (`11`) on a `Heater Cooler` -> `current_celsius`.
+    HeaterCelsius,
+    /// HAP `TargetTemperature` (`35`) on a `Heater Cooler` -> `target_celsius`.
+    HeaterTargetTemp,
+    /// HAP `CoolingThresholdTemperature` (`D`) on a `Heater Cooler`.
+    HeaterCoolingThreshold,
+    /// HAP `HeatingThresholdTemperature` (`12`) on a `Heater Cooler`.
+    HeaterHeatingThreshold,
+    /// HAP `TemperatureDisplayUnits` (`36`) on a `Heater Cooler`.
+    HeaterDisplayUnits,
+    /// HAP `SwingMode` (`B6`) on a `Heater Cooler` -> `heater_cooler@1` `swing`.
+    HeaterSwing,
+    /// HAP `RotationSpeed` (`29`) on a `Heater Cooler` -> `heater_cooler@1` `speed`.
+    HeaterSpeed,
+
+    /// HAP `ProgrammableSwitchEvent` (`73`) on a `Stateless Programmable Switch`.
+    ButtonEvent,
+    /// HAP `ServiceLabelIndex` (`CB`) -> `button@1` `index`.
+    ButtonIndex,
+    /// HAP `ProgrammableSwitchEvent` (`73`) on a `Doorbell` -> `doorbell.ring@1` `event`.
+    DoorbellEvent,
+    /// HAP `Volume` (`119`) on a `Doorbell` -> `doorbell.ring@1` `volume`.
+    DoorbellVolume,
+    /// HAP `Mute` (`11A`) on a `Doorbell` -> `doorbell.ring@1` `muted`.
+    DoorbellMute,
+
+    /// HAP `Active` (`B0`) on a `Television` -> `tv@1` `on`.
+    TvActive,
+    /// HAP `ActiveIdentifier` (`E7`) -> `tv@1` `active_identifier`.
+    TvActiveIdentifier,
+    /// HAP `ConfiguredName` (`E3`) -> `tv@1` `configured_name`.
+    TvConfiguredName,
+    /// HAP `SleepDiscoveryMode` (`E8`) -> `tv@1` `sleep_discovery_mode`.
+    TvSleepDiscoveryMode,
+    /// HAP `Brightness` (`8`) on a `Television` -> `tv@1` `level`.
+    TvBrightness,
+    /// HAP `ClosedCaptions` (`DD`) -> `tv@1` `closed_captions`.
+    TvClosedCaptions,
+    /// HAP `PictureMode` (`E2`) -> `tv@1` `picture_mode`.
+    TvPictureMode,
+    /// HAP `PowerModeSelection` (`DF`) -> `tv@1` `power_mode_selection`.
+    TvPowerModeSelection,
+    /// HAP `RemoteKey` (`E1`) -> `tv@1` `remote_key`.
+    TvRemoteKey,
+    /// HAP `CurrentMediaState` (`E0`) -> `media_player@1` `state`.
+    MediaCurrentState,
+    /// HAP `TargetMediaState` (`137`) -> `media_player@1` `target_state`.
+    MediaTargetState,
+    /// HAP `Volume` (`119`) on a `Television` -> `media_player@1` `volume`.
+    MediaVolume,
+    /// HAP `Mute` (`11A`) on a `Television` -> `media_player@1` `muted`.
+    MediaMute,
 }
 
 /// Encoder turning a normalized Totem payload into a HAP characteristic value.
@@ -465,6 +1308,47 @@ pub enum WriteEncoder {
     ThermoMode,
     /// `thermostat@1` `{ target_celsius }` -> HAP `TargetTemperature`.
     ThermoTargetTemp,
+    /// `thermostat@1` `{ display_units }` -> HAP `TemperatureDisplayUnits` (`36`).
+    ThermoDisplayUnits,
+    /// `thermostat@1` `{ cooling_threshold_celsius }` -> HAP `CoolingThresholdTemperature`.
+    ThermoCoolingThreshold,
+    /// `thermostat@1` `{ heating_threshold_celsius }` -> HAP `HeatingThresholdTemperature`.
+    ThermoHeatingThreshold,
+    /// `thermostat@1` `{ target_humidity_percent }` -> HAP `TargetRelativeHumidity` (`34`).
+    ThermoTargetHumidity,
+    /// `fan@1` `{ swing }` -> HAP `SwingMode` (`B6`, 1 enabled / 0 disabled).
+    FanSwing,
+    /// `fan@1` `{ direction }` -> HAP `RotationDirection` (`28`).
+    FanDirection,
+    /// `blind@1` `{ tilt }` (0..=100) -> HAP `TargetHorizontalTiltAngle` arcdegrees.
+    BlindTilt,
+    /// `security_system@1` `{ state }` / `{ target_state }` -> HAP
+    /// `TargetSecuritySystemState` (`67`).
+    SecurityTarget,
+    /// `valve@1` `{ on }` -> HAP `Active` (`B0`).
+    ValveActive,
+    /// `valve@1` `{ set_duration_secs }` -> HAP `SetDuration` (`D3`).
+    ValveSetDuration,
+    /// `air_purifier@1` `{ on }` -> HAP `Active` (`B0`).
+    PurifierActive,
+    /// `air_purifier@1` `{ mode }` -> HAP `TargetAirPurifierState` (`A8`).
+    PurifierMode,
+    /// `humidifier@1` `{ on }` -> HAP `Active` (`B0`).
+    HumidifierActive,
+    /// `humidifier@1` `{ mode }` -> HAP `TargetHumidifierDehumidifierState` (`B4`).
+    HumidifierMode,
+    /// `heater_cooler@1` `{ on }` -> HAP `Active` (`B0`).
+    HeaterActive,
+    /// `heater_cooler@1` `{ mode }` -> HAP `TargetHeaterCoolerState` (`B2`).
+    HeaterMode,
+    /// `heater_cooler@1` `{ target_celsius }` -> HAP `TargetTemperature` (`35`).
+    HeaterTargetTemp,
+    /// `tv@1` `{ on }` -> HAP `Active` (`B0`).
+    TvActive,
+    /// `tv@1` `{ remote_key }` -> HAP `RemoteKey` (`E1`).
+    TvRemoteKey,
+    /// `media_player@1` `{ target_state }` -> HAP `TargetMediaState` (`137`).
+    MediaTargetState,
 }
 
 impl WriteEncoder {
@@ -520,6 +1404,99 @@ impl WriteEncoder {
             Self::ThermoTargetTemp => {
                 let target = payload.get("target_celsius").and_then(as_number)?;
                 Some(json!(target.clamp(10.0, 38.0)))
+            }
+            Self::ThermoDisplayUnits => {
+                let units = payload.get("display_units").and_then(Value::as_str)?;
+                Some(json!(temperature_display_units_code(units)?))
+            }
+            Self::ThermoCoolingThreshold => {
+                let target = payload
+                    .get("cooling_threshold_celsius")
+                    .and_then(as_number)?;
+                Some(json!(target.clamp(10.0, 35.0)))
+            }
+            Self::ThermoHeatingThreshold => {
+                let target = payload
+                    .get("heating_threshold_celsius")
+                    .and_then(as_number)?;
+                Some(json!(target.clamp(0.0, 25.0)))
+            }
+            Self::ThermoTargetHumidity => {
+                let percent = payload.get("target_humidity_percent").and_then(as_number)?;
+                Some(json!(percent.clamp(0.0, 100.0)))
+            }
+            Self::FanSwing => {
+                let swing = payload.get("swing").and_then(Value::as_bool)?;
+                Some(json!(u64::from(swing)))
+            }
+            Self::FanDirection => {
+                let direction = payload.get("direction").and_then(Value::as_str)?;
+                Some(json!(fan_direction_code(direction)?))
+            }
+            Self::BlindTilt => {
+                // HAP tilt angles are arcdegrees -90..=90; the normalized Totem
+                // payload is a 0..=100 percentage, so the two ends map onto the two
+                // HAP extremes rather than being silently clamped to one side.
+                let tilt = payload.get("tilt").and_then(as_number)?.clamp(0.0, 100.0);
+                Some(json!(((tilt - 50.0) * 1.8).round() as i64))
+            }
+            Self::SecurityTarget => {
+                let state = payload
+                    .get("target_state")
+                    .or_else(|| payload.get("state"))
+                    .and_then(Value::as_str)?;
+                Some(json!(security_state_code(state)?))
+            }
+            Self::ValveActive => {
+                let on = payload.get("on").and_then(Value::as_bool)?;
+                Some(json!(u64::from(on)))
+            }
+            Self::ValveSetDuration => {
+                let secs = payload.get("set_duration_secs").and_then(as_u64)?;
+                Some(json!(secs))
+            }
+            Self::PurifierActive => {
+                let on = payload.get("on").and_then(Value::as_bool)?;
+                Some(json!(u64::from(on)))
+            }
+            Self::PurifierMode => {
+                let mode = payload.get("mode").and_then(Value::as_str)?;
+                Some(json!(purifier_mode_code(mode)?))
+            }
+            Self::HumidifierActive => {
+                let on = payload.get("on").and_then(Value::as_bool)?;
+                Some(json!(u64::from(on)))
+            }
+            Self::HumidifierMode => {
+                let mode = payload.get("mode").and_then(Value::as_str)?;
+                Some(json!(humidifier_mode_code(mode)?))
+            }
+            Self::HeaterActive => {
+                let on = payload.get("on").and_then(Value::as_bool)?;
+                Some(json!(u64::from(on)))
+            }
+            Self::HeaterMode => {
+                let mode = payload.get("mode").and_then(Value::as_str)?;
+                Some(json!(heater_cooler_mode_code(mode)?))
+            }
+            Self::HeaterTargetTemp => {
+                let target = payload.get("target_celsius").and_then(as_number)?;
+                Some(json!(target.clamp(0.0, 100.0)))
+            }
+            Self::TvActive => {
+                let on = payload.get("on").and_then(Value::as_bool)?;
+                Some(json!(u64::from(on)))
+            }
+            Self::TvRemoteKey => {
+                let key = payload.get("remote_key").and_then(Value::as_str)?;
+                Some(json!(remote_key_code(key)?))
+            }
+            Self::MediaTargetState => {
+                let state = payload
+                    .get("target_state")
+                    .or_else(|| payload.get("state"))
+                    .and_then(Value::as_str)?;
+                Some(json!(media_state_code(state)?))
             }
         }
     }
@@ -587,6 +1564,100 @@ impl WriteEncoder {
             Self::ThermoTargetTemp => {
                 let target = payload.get("target_celsius").and_then(as_number)?;
                 Some(json!({ "target_celsius": target.clamp(10.0, 38.0) }))
+            }
+            Self::ThermoDisplayUnits => {
+                let units = payload.get("display_units").and_then(Value::as_str)?;
+                Some(json!({ "display_units": units }))
+            }
+            Self::ThermoCoolingThreshold => {
+                let target = payload
+                    .get("cooling_threshold_celsius")
+                    .and_then(as_number)?;
+                Some(json!({ "cooling_threshold_celsius": target.clamp(10.0, 35.0) }))
+            }
+            Self::ThermoHeatingThreshold => {
+                let target = payload
+                    .get("heating_threshold_celsius")
+                    .and_then(as_number)?;
+                Some(json!({ "heating_threshold_celsius": target.clamp(0.0, 25.0) }))
+            }
+            Self::ThermoTargetHumidity => {
+                let percent = payload.get("target_humidity_percent").and_then(as_number)?;
+                Some(json!({ "target_humidity_percent": percent.clamp(0.0, 100.0) }))
+            }
+            Self::FanSwing => {
+                let swing = payload.get("swing").and_then(Value::as_bool)?;
+                Some(json!({ "swing": swing }))
+            }
+            Self::FanDirection => {
+                let direction = payload.get("direction").and_then(Value::as_str)?;
+                Some(json!({ "direction": direction }))
+            }
+            Self::BlindTilt => {
+                let tilt = payload
+                    .get("tilt")
+                    .and_then(as_number)?
+                    .clamp(0.0, 100.0)
+                    .round() as u64;
+                Some(json!({ "tilt": tilt }))
+            }
+            Self::SecurityTarget => {
+                let state = payload
+                    .get("target_state")
+                    .or_else(|| payload.get("state"))
+                    .and_then(Value::as_str)?;
+                Some(json!({ "target_state": state }))
+            }
+            Self::ValveActive => {
+                let on = payload.get("on").and_then(Value::as_bool)?;
+                Some(json!({ "on": on }))
+            }
+            Self::ValveSetDuration => {
+                let secs = payload.get("set_duration_secs").and_then(as_u64)?;
+                Some(json!({ "set_duration_secs": secs }))
+            }
+            Self::PurifierActive => {
+                let on = payload.get("on").and_then(Value::as_bool)?;
+                Some(json!({ "on": on }))
+            }
+            Self::PurifierMode => {
+                let mode = payload.get("mode").and_then(Value::as_str)?;
+                Some(json!({ "mode": mode }))
+            }
+            Self::HumidifierActive => {
+                let on = payload.get("on").and_then(Value::as_bool)?;
+                Some(json!({ "on": on }))
+            }
+            Self::HumidifierMode => {
+                let mode = payload.get("mode").and_then(Value::as_str)?;
+                Some(json!({ "mode": mode }))
+            }
+            Self::HeaterActive => {
+                let on = payload.get("on").and_then(Value::as_bool)?;
+                Some(json!({ "on": on }))
+            }
+            Self::HeaterMode => {
+                let mode = payload.get("mode").and_then(Value::as_str)?;
+                Some(json!({ "mode": mode }))
+            }
+            Self::HeaterTargetTemp => {
+                let target = payload.get("target_celsius").and_then(as_number)?;
+                Some(json!({ "target_celsius": target.clamp(0.0, 100.0) }))
+            }
+            Self::TvActive => {
+                let on = payload.get("on").and_then(Value::as_bool)?;
+                Some(json!({ "on": on }))
+            }
+            Self::TvRemoteKey => {
+                let key = payload.get("remote_key").and_then(Value::as_str)?;
+                Some(json!({ "remote_key": key }))
+            }
+            Self::MediaTargetState => {
+                let state = payload
+                    .get("target_state")
+                    .or_else(|| payload.get("state"))
+                    .and_then(Value::as_str)?;
+                Some(json!({ "target_state": state }))
             }
         }
     }
@@ -895,6 +1966,27 @@ impl Projection {
                         get(FieldRole::BlindState).and_then(Value::as_u64)
                     )),
                 );
+                // Tilt and obstruction are optional on a real WindowCovering, so they
+                // are only reported when the accessory actually advertises them.
+                if let Some(tilt) = get(FieldRole::BlindTiltCurrent).and_then(as_number) {
+                    object.insert("tilt".to_string(), json!(tilt_to_percent(tilt)));
+                }
+                if let Some(tilt) = get(FieldRole::BlindTiltTarget).and_then(as_number) {
+                    object.insert("target_tilt".to_string(), json!(tilt_to_percent(tilt)));
+                }
+                if let Some(tilt) = get(FieldRole::BlindVerticalTiltCurrent).and_then(as_number) {
+                    object.insert("vertical_tilt".to_string(), json!(tilt_to_percent(tilt)));
+                }
+                if let Some(tilt) = get(FieldRole::BlindVerticalTiltTarget).and_then(as_number) {
+                    object.insert(
+                        "target_vertical_tilt".to_string(),
+                        json!(tilt_to_percent(tilt)),
+                    );
+                }
+                if let Some(obstructed) = get(FieldRole::BlindObstruction).and_then(Value::as_bool)
+                {
+                    object.insert("obstructed".to_string(), json!(obstructed));
+                }
                 Value::Object(object)
             }
             "fan" => {
@@ -902,9 +1994,27 @@ impl Projection {
                 if let Some(active) = get(FieldRole::FanActive).and_then(Value::as_u64) {
                     // HAP `Active`: 0 = inactive, 1 = active.
                     object.insert("on".to_string(), json!(active != 0));
+                } else if let Some(on) = get(FieldRole::FanLegacyOn).and_then(Value::as_bool) {
+                    // The legacy `Fan` service (`40`) carries `On` instead of `Active`.
+                    object.insert("on".to_string(), json!(on));
                 }
                 if let Some(speed) = get(FieldRole::FanSpeed).and_then(as_number) {
                     object.insert("speed".to_string(), json!(speed.clamp(0.0, 100.0)));
+                }
+                if let Some(direction) = get(FieldRole::FanDirection).and_then(Value::as_u64) {
+                    object.insert(
+                        "direction".to_string(),
+                        json!(fan_direction_label(direction)),
+                    );
+                }
+                if let Some(swing) = get(FieldRole::FanSwing).and_then(Value::as_u64) {
+                    object.insert("swing".to_string(), json!(swing != 0));
+                }
+                if let Some(state) = get(FieldRole::FanCurrentState).and_then(Value::as_u64) {
+                    object.insert("state".to_string(), json!(fan_state_label(state)));
+                }
+                if let Some(mode) = get(FieldRole::FanTargetState).and_then(Value::as_u64) {
+                    object.insert("mode".to_string(), json!(fan_mode_label(mode)));
                 }
                 if object.is_empty() {
                     return None;
@@ -952,6 +2062,339 @@ impl Projection {
                 }
                 if let Some(current) = get(FieldRole::Celsius).and_then(as_number) {
                     object.insert("current_celsius".to_string(), json!(current));
+                }
+                if let Some(units) = get(FieldRole::ThermoDisplayUnits).and_then(Value::as_u64) {
+                    object.insert(
+                        "display_units".to_string(),
+                        json!(temperature_display_units_label(units)),
+                    );
+                }
+                if let Some(value) = get(FieldRole::ThermoCoolingThreshold).and_then(as_number) {
+                    object.insert("cooling_threshold_celsius".to_string(), json!(value));
+                }
+                if let Some(value) = get(FieldRole::ThermoHeatingThreshold).and_then(as_number) {
+                    object.insert("heating_threshold_celsius".to_string(), json!(value));
+                }
+                if let Some(value) = get(FieldRole::ThermoHumidity).and_then(as_number) {
+                    object.insert(
+                        "humidity_percent".to_string(),
+                        json!(value.clamp(0.0, 100.0)),
+                    );
+                }
+                if let Some(value) = get(FieldRole::ThermoTargetHumidity).and_then(as_number) {
+                    object.insert(
+                        "target_humidity_percent".to_string(),
+                        json!(value.clamp(0.0, 100.0)),
+                    );
+                }
+                if object.is_empty() {
+                    return None;
+                }
+                Value::Object(object)
+            }
+            "security_system" => {
+                let mut object = Map::new();
+                if let Some(state) = get(FieldRole::SecurityCurrent).and_then(Value::as_u64) {
+                    object.insert("state".to_string(), json!(security_state_label(state)));
+                }
+                if let Some(target) = get(FieldRole::SecurityTarget).and_then(Value::as_u64) {
+                    object.insert(
+                        "target_state".to_string(),
+                        json!(security_target_label(target)),
+                    );
+                }
+                if let Some(alarm) = get(FieldRole::SecurityAlarmType).and_then(Value::as_u64) {
+                    object.insert("alarm_type".to_string(), json!(security_alarm_label(alarm)));
+                }
+                if object.is_empty() {
+                    return None;
+                }
+                Value::Object(object)
+            }
+            "smoke" => json!({ "detected": get(FieldRole::SmokeDetected)?.as_u64()? != 0 }),
+            "co" => {
+                let mut object = Map::new();
+                if let Some(detected) = get(FieldRole::CoDetected).and_then(Value::as_u64) {
+                    object.insert("detected".to_string(), json!(detected != 0));
+                }
+                if let Some(level) = get(FieldRole::CoLevel).and_then(as_number) {
+                    object.insert("level".to_string(), json!(level.max(0.0)));
+                }
+                if let Some(peak) = get(FieldRole::CoPeakLevel).and_then(as_number) {
+                    object.insert("peak_level".to_string(), json!(peak.max(0.0)));
+                }
+                if object.is_empty() {
+                    return None;
+                }
+                Value::Object(object)
+            }
+            "leak" => json!({ "detected": get(FieldRole::LeakDetected)?.as_u64()? != 0 }),
+            "illuminance" => {
+                let lux = as_number(get(FieldRole::Lux)?)?;
+                json!({ "lux": lux.max(0.0) })
+            }
+            "co2" => {
+                let mut object = Map::new();
+                if let Some(detected) = get(FieldRole::Co2Detected).and_then(Value::as_u64) {
+                    object.insert("detected".to_string(), json!(detected != 0));
+                }
+                if let Some(level) = get(FieldRole::Co2Level).and_then(as_number) {
+                    object.insert("level".to_string(), json!(level.max(0.0)));
+                }
+                if let Some(peak) = get(FieldRole::Co2PeakLevel).and_then(as_number) {
+                    object.insert("peak_level".to_string(), json!(peak.max(0.0)));
+                }
+                if object.is_empty() {
+                    return None;
+                }
+                Value::Object(object)
+            }
+            "air_quality" => {
+                let level = get(FieldRole::AirQuality)?.as_u64()?;
+                let mut object = Map::new();
+                object.insert("quality".to_string(), json!(air_quality_label(level)));
+                object.insert("level".to_string(), json!(level.min(5)));
+                Value::Object(object)
+            }
+            "door" | "window" => {
+                // `Door` (81) and `Window` (8B) use the same position characteristics
+                // as `WindowCovering` (8C); only the SafetyClass differs.
+                let position = get(FieldRole::BlindCurrent)?.as_u64()?.min(100);
+                let mut object = Map::new();
+                object.insert("position".to_string(), json!(position));
+                if let Some(target) = get(FieldRole::BlindTarget).and_then(Value::as_u64) {
+                    object.insert("target_position".to_string(), json!(target.min(100)));
+                }
+                object.insert(
+                    "state".to_string(),
+                    json!(blind_state_label(
+                        get(FieldRole::BlindState).and_then(Value::as_u64)
+                    )),
+                );
+                Value::Object(object)
+            }
+            "valve" => {
+                let mut object = Map::new();
+                if let Some(active) = get(FieldRole::ValveActive).and_then(Value::as_u64) {
+                    object.insert("on".to_string(), json!(active != 0));
+                }
+                if let Some(in_use) = get(FieldRole::ValveInUse).and_then(Value::as_bool) {
+                    object.insert("in_use".to_string(), json!(in_use));
+                }
+                if let Some(kind) = get(FieldRole::ValveType).and_then(Value::as_u64) {
+                    object.insert("kind".to_string(), json!(valve_type_label(kind)));
+                }
+                if let Some(mode) = get(FieldRole::ValveProgramMode).and_then(Value::as_u64) {
+                    object.insert("program_mode".to_string(), json!(program_mode_label(mode)));
+                }
+                if let Some(secs) = get(FieldRole::ValveSetDuration).and_then(as_number) {
+                    object.insert(
+                        "set_duration_secs".to_string(),
+                        json!(secs.max(0.0).round() as u64),
+                    );
+                }
+                if let Some(secs) = get(FieldRole::ValveRemainingDuration).and_then(as_number) {
+                    object.insert(
+                        "remaining_duration_secs".to_string(),
+                        json!(secs.max(0.0).round() as u64),
+                    );
+                }
+                if object.is_empty() {
+                    return None;
+                }
+                Value::Object(object)
+            }
+            "air_purifier" => {
+                let mut object = Map::new();
+                if let Some(active) = get(FieldRole::PurifierActive).and_then(Value::as_u64) {
+                    object.insert("on".to_string(), json!(active != 0));
+                }
+                if let Some(state) = get(FieldRole::PurifierCurrentState).and_then(Value::as_u64) {
+                    object.insert("state".to_string(), json!(purifier_state_label(state)));
+                }
+                if let Some(mode) = get(FieldRole::PurifierTargetState).and_then(Value::as_u64) {
+                    object.insert("mode".to_string(), json!(purifier_mode_label(mode)));
+                }
+                if let Some(swing) = get(FieldRole::PurifierSwing).and_then(Value::as_u64) {
+                    object.insert("swing".to_string(), json!(swing != 0));
+                }
+                if let Some(locked) = get(FieldRole::PurifierLock).and_then(Value::as_bool) {
+                    object.insert("locked".to_string(), json!(locked));
+                }
+                if let Some(speed) = get(FieldRole::PurifierSpeed).and_then(as_number) {
+                    object.insert("speed".to_string(), json!(speed.clamp(0.0, 100.0)));
+                }
+                if object.is_empty() {
+                    return None;
+                }
+                Value::Object(object)
+            }
+            "humidifier" => {
+                let mut object = Map::new();
+                if let Some(active) = get(FieldRole::HumidifierActive).and_then(Value::as_u64) {
+                    object.insert("on".to_string(), json!(active != 0));
+                }
+                if let Some(state) = get(FieldRole::HumidifierCurrentState).and_then(Value::as_u64)
+                {
+                    object.insert("state".to_string(), json!(humidifier_state_label(state)));
+                }
+                if let Some(mode) = get(FieldRole::HumidifierTargetState).and_then(Value::as_u64) {
+                    object.insert("mode".to_string(), json!(humidifier_mode_label(mode)));
+                }
+                if let Some(value) = get(FieldRole::HumidifierHumidity).and_then(as_number) {
+                    object.insert(
+                        "humidity_percent".to_string(),
+                        json!(value.clamp(0.0, 100.0)),
+                    );
+                }
+                if let Some(value) = get(FieldRole::HumidifierHumidThreshold).and_then(as_number) {
+                    object.insert(
+                        "humidifier_threshold_percent".to_string(),
+                        json!(value.clamp(0.0, 100.0)),
+                    );
+                }
+                if let Some(value) = get(FieldRole::HumidifierDehumidThreshold).and_then(as_number)
+                {
+                    object.insert(
+                        "dehumidifier_threshold_percent".to_string(),
+                        json!(value.clamp(0.0, 100.0)),
+                    );
+                }
+                if let Some(value) = get(FieldRole::HumidifierWaterLevel).and_then(as_number) {
+                    object.insert(
+                        "water_level_percent".to_string(),
+                        json!(value.clamp(0.0, 100.0)),
+                    );
+                }
+                if let Some(swing) = get(FieldRole::HumidifierSwing).and_then(Value::as_u64) {
+                    object.insert("swing".to_string(), json!(swing != 0));
+                }
+                if let Some(speed) = get(FieldRole::HumidifierSpeed).and_then(as_number) {
+                    object.insert("speed".to_string(), json!(speed.clamp(0.0, 100.0)));
+                }
+                if object.is_empty() {
+                    return None;
+                }
+                Value::Object(object)
+            }
+            "heater_cooler" => {
+                let mut object = Map::new();
+                if let Some(active) = get(FieldRole::HeaterActive).and_then(Value::as_u64) {
+                    object.insert("on".to_string(), json!(active != 0));
+                }
+                if let Some(state) = get(FieldRole::HeaterCurrentState).and_then(Value::as_u64) {
+                    object.insert("state".to_string(), json!(heater_cooler_state_label(state)));
+                }
+                if let Some(mode) = get(FieldRole::HeaterTargetState).and_then(Value::as_u64) {
+                    object.insert("mode".to_string(), json!(heater_cooler_mode_label(mode)));
+                }
+                if let Some(value) = get(FieldRole::HeaterCelsius).and_then(as_number) {
+                    object.insert("current_celsius".to_string(), json!(value));
+                }
+                if let Some(value) = get(FieldRole::HeaterTargetTemp).and_then(as_number) {
+                    object.insert("target_celsius".to_string(), json!(value));
+                }
+                if let Some(value) = get(FieldRole::HeaterCoolingThreshold).and_then(as_number) {
+                    object.insert("cooling_threshold_celsius".to_string(), json!(value));
+                }
+                if let Some(value) = get(FieldRole::HeaterHeatingThreshold).and_then(as_number) {
+                    object.insert("heating_threshold_celsius".to_string(), json!(value));
+                }
+                if let Some(units) = get(FieldRole::HeaterDisplayUnits).and_then(Value::as_u64) {
+                    object.insert(
+                        "display_units".to_string(),
+                        json!(temperature_display_units_label(units)),
+                    );
+                }
+                if let Some(swing) = get(FieldRole::HeaterSwing).and_then(Value::as_u64) {
+                    object.insert("swing".to_string(), json!(swing != 0));
+                }
+                if let Some(speed) = get(FieldRole::HeaterSpeed).and_then(as_number) {
+                    object.insert("speed".to_string(), json!(speed.clamp(0.0, 100.0)));
+                }
+                if object.is_empty() {
+                    return None;
+                }
+                Value::Object(object)
+            }
+            "button" => {
+                let event = get(FieldRole::ButtonEvent)?.as_u64()?;
+                let mut object = Map::new();
+                object.insert("event".to_string(), json!(switch_event_label(event)?));
+                if let Some(index) = get(FieldRole::ButtonIndex).and_then(Value::as_u64) {
+                    object.insert("index".to_string(), json!(index.clamp(1, 255)));
+                }
+                Value::Object(object)
+            }
+            "doorbell.ring" => {
+                let mut object = Map::new();
+                if let Some(event) = get(FieldRole::DoorbellEvent).and_then(Value::as_u64) {
+                    object.insert("event".to_string(), json!(switch_event_label(event)?));
+                }
+                if let Some(volume) = get(FieldRole::DoorbellVolume).and_then(as_number) {
+                    object.insert("volume".to_string(), json!(volume.clamp(0.0, 100.0)));
+                }
+                if let Some(muted) = get(FieldRole::DoorbellMute).and_then(Value::as_bool) {
+                    object.insert("muted".to_string(), json!(muted));
+                }
+                if object.is_empty() {
+                    return None;
+                }
+                Value::Object(object)
+            }
+            "tv" => {
+                let mut object = Map::new();
+                if let Some(active) = get(FieldRole::TvActive).and_then(Value::as_u64) {
+                    object.insert("on".to_string(), json!(active != 0));
+                }
+                if let Some(id) = get(FieldRole::TvActiveIdentifier).and_then(Value::as_u64) {
+                    object.insert("active_identifier".to_string(), json!(id));
+                }
+                if let Some(name) = get(FieldRole::TvConfiguredName).and_then(Value::as_str) {
+                    object.insert("configured_name".to_string(), json!(name));
+                }
+                if let Some(mode) = get(FieldRole::TvSleepDiscoveryMode).and_then(Value::as_u64) {
+                    object.insert(
+                        "sleep_discovery_mode".to_string(),
+                        json!(sleep_discovery_mode_label(mode)),
+                    );
+                }
+                if let Some(hap) = get(FieldRole::TvBrightness).and_then(as_number) {
+                    object.insert("level".to_string(), json!((hap / 100.0).clamp(0.0, 1.0)));
+                }
+                if let Some(captions) = get(FieldRole::TvClosedCaptions).and_then(Value::as_u64) {
+                    object.insert("closed_captions".to_string(), json!(captions != 0));
+                }
+                if let Some(mode) = get(FieldRole::TvPictureMode).and_then(Value::as_u64) {
+                    object.insert("picture_mode".to_string(), json!(picture_mode_label(mode)));
+                }
+                if let Some(mode) = get(FieldRole::TvPowerModeSelection).and_then(Value::as_u64) {
+                    object.insert(
+                        "power_mode_selection".to_string(),
+                        json!(power_mode_selection_label(mode)),
+                    );
+                }
+                if let Some(key) = get(FieldRole::TvRemoteKey).and_then(Value::as_u64) {
+                    object.insert("remote_key".to_string(), json!(remote_key_label(key)));
+                }
+                if object.is_empty() {
+                    return None;
+                }
+                Value::Object(object)
+            }
+            "media_player" => {
+                let mut object = Map::new();
+                if let Some(state) = get(FieldRole::MediaCurrentState).and_then(Value::as_u64) {
+                    object.insert("state".to_string(), json!(media_state_label(state)));
+                }
+                if let Some(state) = get(FieldRole::MediaTargetState).and_then(Value::as_u64) {
+                    object.insert("target_state".to_string(), json!(media_state_label(state)));
+                }
+                if let Some(volume) = get(FieldRole::MediaVolume).and_then(as_number) {
+                    object.insert("volume".to_string(), json!(volume.clamp(0.0, 100.0)));
+                }
+                if let Some(muted) = get(FieldRole::MediaMute).and_then(Value::as_bool) {
+                    object.insert("muted".to_string(), json!(muted));
                 }
                 if object.is_empty() {
                     return None;
@@ -1373,6 +2816,30 @@ fn plan_service(
                 FieldRole::FanSpeed,
                 chars.get(hap_uuid::ROTATION_SPEED),
             );
+            add_field(
+                &mut groups,
+                fan(),
+                FieldRole::FanDirection,
+                chars.get(hap_uuid_ext::ROTATION_DIRECTION),
+            );
+            add_field(
+                &mut groups,
+                fan(),
+                FieldRole::FanSwing,
+                chars.get(hap_uuid_ext::SWING_MODE),
+            );
+            add_field(
+                &mut groups,
+                fan(),
+                FieldRole::FanCurrentState,
+                chars.get(hap_uuid_ext::CURRENT_FAN_STATE),
+            );
+            add_field(
+                &mut groups,
+                fan(),
+                FieldRole::FanTargetState,
+                chars.get(hap_uuid_ext::TARGET_FAN_STATE),
+            );
             add_write(
                 &mut write_ops,
                 fan(),
@@ -1380,6 +2847,55 @@ fn plan_service(
                 service_iid,
                 chars.get(hap_uuid::ACTIVE),
                 WriteEncoder::FanActive,
+            );
+            add_write(
+                &mut write_ops,
+                fan(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid::ROTATION_SPEED),
+                WriteEncoder::FanSpeed,
+            );
+            add_write(
+                &mut write_ops,
+                fan(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid_ext::SWING_MODE),
+                WriteEncoder::FanSwing,
+            );
+            add_write(
+                &mut write_ops,
+                fan(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid_ext::ROTATION_DIRECTION),
+                WriteEncoder::FanDirection,
+            );
+        }
+        // The legacy `Fan` service (`40`) carries `On` (25) instead of `Active` (B0).
+        // It is projected as `fan@1` and **never** as the `41` `GarageDoorOpener`,
+        // so an accessory advertising `40` with door characteristics yields nothing.
+        hap_uuid_ext::FAN_LEGACY => {
+            add_field(
+                &mut groups,
+                fan(),
+                FieldRole::FanLegacyOn,
+                chars.get(hap_uuid::ON),
+            );
+            add_field(
+                &mut groups,
+                fan(),
+                FieldRole::FanSpeed,
+                chars.get(hap_uuid::ROTATION_SPEED),
+            );
+            add_write(
+                &mut write_ops,
+                fan(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid::ON),
+                WriteEncoder::SwitchOn,
             );
             add_write(
                 &mut write_ops,
@@ -1512,6 +3028,36 @@ fn plan_service(
                 FieldRole::BlindState,
                 chars.get(hap_uuid::POSITION_STATE),
             );
+            add_field(
+                &mut groups,
+                blind(),
+                FieldRole::BlindObstruction,
+                chars.get(hap_uuid::OBSTRUCTION_DETECTED),
+            );
+            add_field(
+                &mut groups,
+                blind(),
+                FieldRole::BlindTiltCurrent,
+                chars.get(hap_uuid_ext::CURRENT_HORIZONTAL_TILT_ANGLE),
+            );
+            add_field(
+                &mut groups,
+                blind(),
+                FieldRole::BlindTiltTarget,
+                chars.get(hap_uuid_ext::TARGET_HORIZONTAL_TILT_ANGLE),
+            );
+            add_field(
+                &mut groups,
+                blind(),
+                FieldRole::BlindVerticalTiltCurrent,
+                chars.get(hap_uuid_ext::CURRENT_VERTICAL_TILT_ANGLE),
+            );
+            add_field(
+                &mut groups,
+                blind(),
+                FieldRole::BlindVerticalTiltTarget,
+                chars.get(hap_uuid_ext::TARGET_VERTICAL_TILT_ANGLE),
+            );
             add_write(
                 &mut write_ops,
                 blind(),
@@ -1519,6 +3065,14 @@ fn plan_service(
                 service_iid,
                 chars.get(hap_uuid::TARGET_POSITION),
                 WriteEncoder::BlindPosition,
+            );
+            add_write(
+                &mut write_ops,
+                blind(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid_ext::TARGET_HORIZONTAL_TILT_ANGLE),
+                WriteEncoder::BlindTilt,
             );
         }
         hap_uuid::THERMOSTAT => {
@@ -1546,6 +3100,36 @@ fn plan_service(
                 FieldRole::ThermoTargetTemp,
                 chars.get(hap_uuid::TARGET_TEMPERATURE),
             );
+            add_field(
+                &mut groups,
+                schemas::thermostat(),
+                FieldRole::ThermoDisplayUnits,
+                chars.get(hap_uuid_ext::TEMPERATURE_DISPLAY_UNITS),
+            );
+            add_field(
+                &mut groups,
+                schemas::thermostat(),
+                FieldRole::ThermoCoolingThreshold,
+                chars.get(hap_uuid_ext::COOLING_THRESHOLD_TEMPERATURE),
+            );
+            add_field(
+                &mut groups,
+                schemas::thermostat(),
+                FieldRole::ThermoHeatingThreshold,
+                chars.get(hap_uuid_ext::HEATING_THRESHOLD_TEMPERATURE),
+            );
+            add_field(
+                &mut groups,
+                schemas::thermostat(),
+                FieldRole::ThermoHumidity,
+                chars.get(hap_uuid::CURRENT_RELATIVE_HUMIDITY),
+            );
+            add_field(
+                &mut groups,
+                schemas::thermostat(),
+                FieldRole::ThermoTargetHumidity,
+                chars.get(hap_uuid_ext::TARGET_RELATIVE_HUMIDITY),
+            );
             add_write(
                 &mut write_ops,
                 schemas::thermostat(),
@@ -1561,6 +3145,605 @@ fn plan_service(
                 service_iid,
                 chars.get(hap_uuid::TARGET_TEMPERATURE),
                 WriteEncoder::ThermoTargetTemp,
+            );
+            add_write(
+                &mut write_ops,
+                schemas::thermostat(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid_ext::TEMPERATURE_DISPLAY_UNITS),
+                WriteEncoder::ThermoDisplayUnits,
+            );
+            add_write(
+                &mut write_ops,
+                schemas::thermostat(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid_ext::COOLING_THRESHOLD_TEMPERATURE),
+                WriteEncoder::ThermoCoolingThreshold,
+            );
+            add_write(
+                &mut write_ops,
+                schemas::thermostat(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid_ext::HEATING_THRESHOLD_TEMPERATURE),
+                WriteEncoder::ThermoHeatingThreshold,
+            );
+            add_write(
+                &mut write_ops,
+                schemas::thermostat(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid_ext::TARGET_RELATIVE_HUMIDITY),
+                WriteEncoder::ThermoTargetHumidity,
+            );
+        }
+        // `Security System` (7E) is SafetyClass::Critical: arming and disarming a
+        // security system is a physical security action.
+        hap_uuid::SECURITY_SYSTEM => {
+            add_field(
+                &mut groups,
+                security_system(),
+                FieldRole::SecurityCurrent,
+                chars.get(hap_uuid::CURRENT_SECURITY_SYSTEM_STATE),
+            );
+            add_field(
+                &mut groups,
+                security_system(),
+                FieldRole::SecurityTarget,
+                chars.get(hap_uuid::TARGET_SECURITY_SYSTEM_STATE),
+            );
+            add_field(
+                &mut groups,
+                security_system(),
+                FieldRole::SecurityAlarmType,
+                chars.get(hap_uuid_ext::SECURITY_SYSTEM_ALARM_TYPE),
+            );
+            add_write(
+                &mut write_ops,
+                security_system(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid::TARGET_SECURITY_SYSTEM_STATE),
+                WriteEncoder::SecurityTarget,
+            );
+        }
+        // Every smoke / CO / leak / light / CO2 / air-quality sensor characteristic is
+        // read-only: the schemas are emitted and never accepted as a Request.
+        hap_uuid::SMOKE_SENSOR => add_field(
+            &mut groups,
+            smoke(),
+            FieldRole::SmokeDetected,
+            chars.get(hap_uuid::SMOKE_DETECTED),
+        ),
+        hap_uuid::CARBON_MONOXIDE_SENSOR => {
+            add_field(
+                &mut groups,
+                co(),
+                FieldRole::CoDetected,
+                chars.get(hap_uuid::CARBON_MONOXIDE_DETECTED),
+            );
+            add_field(
+                &mut groups,
+                co(),
+                FieldRole::CoLevel,
+                chars.get(hap_uuid_ext::CARBON_MONOXIDE_LEVEL),
+            );
+            add_field(
+                &mut groups,
+                co(),
+                FieldRole::CoPeakLevel,
+                chars.get(hap_uuid_ext::CARBON_MONOXIDE_PEAK_LEVEL),
+            );
+        }
+        hap_uuid::LEAK_SENSOR => add_field(
+            &mut groups,
+            leak(),
+            FieldRole::LeakDetected,
+            chars.get(hap_uuid::LEAK_DETECTED),
+        ),
+        hap_uuid_ext::LIGHT_SENSOR => add_field(
+            &mut groups,
+            illuminance(),
+            FieldRole::Lux,
+            chars.get(hap_uuid_ext::CURRENT_AMBIENT_LIGHT_LEVEL),
+        ),
+        hap_uuid_ext::CARBON_DIOXIDE_SENSOR => {
+            add_field(
+                &mut groups,
+                co2(),
+                FieldRole::Co2Detected,
+                chars.get(hap_uuid_ext::CARBON_DIOXIDE_DETECTED),
+            );
+            add_field(
+                &mut groups,
+                co2(),
+                FieldRole::Co2Level,
+                chars.get(hap_uuid_ext::CARBON_DIOXIDE_LEVEL),
+            );
+            add_field(
+                &mut groups,
+                co2(),
+                FieldRole::Co2PeakLevel,
+                chars.get(hap_uuid_ext::CARBON_DIOXIDE_PEAK_LEVEL),
+            );
+        }
+        hap_uuid_ext::AIR_QUALITY_SENSOR => add_field(
+            &mut groups,
+            air_quality(),
+            FieldRole::AirQuality,
+            chars.get(hap_uuid_ext::AIR_QUALITY),
+        ),
+        // `Door` (81) is SafetyClass::Critical: a motorized door is a physical barrier.
+        hap_uuid_ext::DOOR => {
+            add_field(
+                &mut groups,
+                door(),
+                FieldRole::BlindCurrent,
+                chars.get(hap_uuid::CURRENT_POSITION),
+            );
+            add_field(
+                &mut groups,
+                door(),
+                FieldRole::BlindTarget,
+                chars.get(hap_uuid::TARGET_POSITION),
+            );
+            add_field(
+                &mut groups,
+                door(),
+                FieldRole::BlindState,
+                chars.get(hap_uuid::POSITION_STATE),
+            );
+            add_write(
+                &mut write_ops,
+                door(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid::TARGET_POSITION),
+                WriteEncoder::BlindPosition,
+            );
+        }
+        // `Window` (8B) uses the same position characteristics but is deliberately not
+        // Critical: a motorized window is not a security barrier.
+        hap_uuid_ext::WINDOW => {
+            add_field(
+                &mut groups,
+                window(),
+                FieldRole::BlindCurrent,
+                chars.get(hap_uuid::CURRENT_POSITION),
+            );
+            add_field(
+                &mut groups,
+                window(),
+                FieldRole::BlindTarget,
+                chars.get(hap_uuid::TARGET_POSITION),
+            );
+            add_field(
+                &mut groups,
+                window(),
+                FieldRole::BlindState,
+                chars.get(hap_uuid::POSITION_STATE),
+            );
+            add_write(
+                &mut write_ops,
+                window(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid::TARGET_POSITION),
+                WriteEncoder::BlindPosition,
+            );
+        }
+        // `Valve` (D0) covers sprinklers, irrigation zones and faucets; opening one
+        // releases water or gas, so it is SafetyClass::Critical.
+        hap_uuid_ext::VALVE => {
+            add_field(
+                &mut groups,
+                valve(),
+                FieldRole::ValveActive,
+                chars.get(hap_uuid::ACTIVE),
+            );
+            add_field(
+                &mut groups,
+                valve(),
+                FieldRole::ValveInUse,
+                chars.get(hap_uuid_ext::IN_USE),
+            );
+            add_field(
+                &mut groups,
+                valve(),
+                FieldRole::ValveType,
+                chars.get(hap_uuid_ext::VALVE_TYPE),
+            );
+            add_field(
+                &mut groups,
+                valve(),
+                FieldRole::ValveProgramMode,
+                chars.get(hap_uuid_ext::PROGRAM_MODE),
+            );
+            add_field(
+                &mut groups,
+                valve(),
+                FieldRole::ValveSetDuration,
+                chars.get(hap_uuid_ext::SET_DURATION),
+            );
+            add_field(
+                &mut groups,
+                valve(),
+                FieldRole::ValveRemainingDuration,
+                chars.get(hap_uuid_ext::REMAINING_DURATION),
+            );
+            add_write(
+                &mut write_ops,
+                valve(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid::ACTIVE),
+                WriteEncoder::ValveActive,
+            );
+            add_write(
+                &mut write_ops,
+                valve(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid_ext::SET_DURATION),
+                WriteEncoder::ValveSetDuration,
+            );
+        }
+        hap_uuid_ext::AIR_PURIFIER => {
+            add_field(
+                &mut groups,
+                air_purifier(),
+                FieldRole::PurifierActive,
+                chars.get(hap_uuid::ACTIVE),
+            );
+            add_field(
+                &mut groups,
+                air_purifier(),
+                FieldRole::PurifierCurrentState,
+                chars.get(hap_uuid_ext::CURRENT_AIR_PURIFIER_STATE),
+            );
+            add_field(
+                &mut groups,
+                air_purifier(),
+                FieldRole::PurifierTargetState,
+                chars.get(hap_uuid_ext::TARGET_AIR_PURIFIER_STATE),
+            );
+            add_field(
+                &mut groups,
+                air_purifier(),
+                FieldRole::PurifierSwing,
+                chars.get(hap_uuid_ext::SWING_MODE),
+            );
+            add_field(
+                &mut groups,
+                air_purifier(),
+                FieldRole::PurifierLock,
+                chars.get(hap_uuid_ext::LOCK_PHYSICAL_CONTROLS),
+            );
+            add_field(
+                &mut groups,
+                air_purifier(),
+                FieldRole::PurifierSpeed,
+                chars.get(hap_uuid::ROTATION_SPEED),
+            );
+            add_write(
+                &mut write_ops,
+                air_purifier(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid::ACTIVE),
+                WriteEncoder::PurifierActive,
+            );
+            add_write(
+                &mut write_ops,
+                air_purifier(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid_ext::TARGET_AIR_PURIFIER_STATE),
+                WriteEncoder::PurifierMode,
+            );
+        }
+        hap_uuid_ext::HUMIDIFIER_DEHUMIDIFIER => {
+            add_field(
+                &mut groups,
+                humidifier(),
+                FieldRole::HumidifierActive,
+                chars.get(hap_uuid::ACTIVE),
+            );
+            add_field(
+                &mut groups,
+                humidifier(),
+                FieldRole::HumidifierCurrentState,
+                chars.get(hap_uuid_ext::CURRENT_HUMIDIFIER_DEHUMIDIFIER_STATE),
+            );
+            add_field(
+                &mut groups,
+                humidifier(),
+                FieldRole::HumidifierTargetState,
+                chars.get(hap_uuid_ext::TARGET_HUMIDIFIER_DEHUMIDIFIER_STATE),
+            );
+            add_field(
+                &mut groups,
+                humidifier(),
+                FieldRole::HumidifierHumidity,
+                chars.get(hap_uuid::CURRENT_RELATIVE_HUMIDITY),
+            );
+            add_field(
+                &mut groups,
+                humidifier(),
+                FieldRole::HumidifierHumidThreshold,
+                chars.get(hap_uuid_ext::RELATIVE_HUMIDITY_HUMIDIFIER_THRESHOLD),
+            );
+            add_field(
+                &mut groups,
+                humidifier(),
+                FieldRole::HumidifierDehumidThreshold,
+                chars.get(hap_uuid_ext::RELATIVE_HUMIDITY_DEHUMIDIFIER_THRESHOLD),
+            );
+            add_field(
+                &mut groups,
+                humidifier(),
+                FieldRole::HumidifierWaterLevel,
+                chars.get(hap_uuid_ext::WATER_LEVEL),
+            );
+            add_field(
+                &mut groups,
+                humidifier(),
+                FieldRole::HumidifierSwing,
+                chars.get(hap_uuid_ext::SWING_MODE),
+            );
+            add_field(
+                &mut groups,
+                humidifier(),
+                FieldRole::HumidifierSpeed,
+                chars.get(hap_uuid::ROTATION_SPEED),
+            );
+            add_write(
+                &mut write_ops,
+                humidifier(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid::ACTIVE),
+                WriteEncoder::HumidifierActive,
+            );
+            add_write(
+                &mut write_ops,
+                humidifier(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid_ext::TARGET_HUMIDIFIER_DEHUMIDIFIER_STATE),
+                WriteEncoder::HumidifierMode,
+            );
+        }
+        hap_uuid_ext::HEATER_COOLER => {
+            add_field(
+                &mut groups,
+                heater_cooler(),
+                FieldRole::HeaterActive,
+                chars.get(hap_uuid::ACTIVE),
+            );
+            add_field(
+                &mut groups,
+                heater_cooler(),
+                FieldRole::HeaterCurrentState,
+                chars.get(hap_uuid_ext::CURRENT_HEATER_COOLER_STATE),
+            );
+            add_field(
+                &mut groups,
+                heater_cooler(),
+                FieldRole::HeaterTargetState,
+                chars.get(hap_uuid_ext::TARGET_HEATER_COOLER_STATE),
+            );
+            add_field(
+                &mut groups,
+                heater_cooler(),
+                FieldRole::HeaterCelsius,
+                chars.get(hap_uuid::CURRENT_TEMPERATURE),
+            );
+            add_field(
+                &mut groups,
+                heater_cooler(),
+                FieldRole::HeaterTargetTemp,
+                chars.get(hap_uuid::TARGET_TEMPERATURE),
+            );
+            add_field(
+                &mut groups,
+                heater_cooler(),
+                FieldRole::HeaterCoolingThreshold,
+                chars.get(hap_uuid_ext::COOLING_THRESHOLD_TEMPERATURE),
+            );
+            add_field(
+                &mut groups,
+                heater_cooler(),
+                FieldRole::HeaterHeatingThreshold,
+                chars.get(hap_uuid_ext::HEATING_THRESHOLD_TEMPERATURE),
+            );
+            add_field(
+                &mut groups,
+                heater_cooler(),
+                FieldRole::HeaterDisplayUnits,
+                chars.get(hap_uuid_ext::TEMPERATURE_DISPLAY_UNITS),
+            );
+            add_field(
+                &mut groups,
+                heater_cooler(),
+                FieldRole::HeaterSwing,
+                chars.get(hap_uuid_ext::SWING_MODE),
+            );
+            add_field(
+                &mut groups,
+                heater_cooler(),
+                FieldRole::HeaterSpeed,
+                chars.get(hap_uuid::ROTATION_SPEED),
+            );
+            add_write(
+                &mut write_ops,
+                heater_cooler(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid::ACTIVE),
+                WriteEncoder::HeaterActive,
+            );
+            add_write(
+                &mut write_ops,
+                heater_cooler(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid_ext::TARGET_HEATER_COOLER_STATE),
+                WriteEncoder::HeaterMode,
+            );
+            add_write(
+                &mut write_ops,
+                heater_cooler(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid::TARGET_TEMPERATURE),
+                WriteEncoder::HeaterTargetTemp,
+            );
+        }
+        // A stateless programmable switch has no state to actuate: `button@1` is
+        // emitted and never accepted as a Request.
+        hap_uuid_ext::STATELESS_PROGRAMMABLE_SWITCH => {
+            add_field(
+                &mut groups,
+                button(),
+                FieldRole::ButtonEvent,
+                chars.get(hap_uuid_ext::PROGRAMMABLE_SWITCH_EVENT),
+            );
+            add_field(
+                &mut groups,
+                button(),
+                FieldRole::ButtonIndex,
+                chars.get(hap_uuid_ext::SERVICE_LABEL_INDEX),
+            );
+        }
+        // A doorbell ring is an edge, never a retained level.
+        hap_uuid_ext::DOORBELL => {
+            add_field(
+                &mut groups,
+                doorbell_ring(),
+                FieldRole::DoorbellEvent,
+                chars.get(hap_uuid_ext::PROGRAMMABLE_SWITCH_EVENT),
+            );
+            add_field(
+                &mut groups,
+                doorbell_ring(),
+                FieldRole::DoorbellVolume,
+                chars.get(hap_uuid_ext::VOLUME),
+            );
+            add_field(
+                &mut groups,
+                doorbell_ring(),
+                FieldRole::DoorbellMute,
+                chars.get(hap_uuid_ext::MUTE),
+            );
+        }
+        // One `Television` (D8) service projects two Totem schemas: `tv@1` for the
+        // device-level power/input/remote state and `media_player@1` for transport,
+        // volume and mute.
+        hap_uuid_ext::TELEVISION => {
+            add_field(
+                &mut groups,
+                tv(),
+                FieldRole::TvActive,
+                chars.get(hap_uuid::ACTIVE),
+            );
+            add_field(
+                &mut groups,
+                tv(),
+                FieldRole::TvActiveIdentifier,
+                chars.get(hap_uuid_ext::ACTIVE_IDENTIFIER),
+            );
+            add_field(
+                &mut groups,
+                tv(),
+                FieldRole::TvConfiguredName,
+                chars.get(hap_uuid_ext::CONFIGURED_NAME),
+            );
+            add_field(
+                &mut groups,
+                tv(),
+                FieldRole::TvSleepDiscoveryMode,
+                chars.get(hap_uuid_ext::SLEEP_DISCOVERY_MODE),
+            );
+            add_field(
+                &mut groups,
+                tv(),
+                FieldRole::TvBrightness,
+                chars.get(hap_uuid::BRIGHTNESS),
+            );
+            add_field(
+                &mut groups,
+                tv(),
+                FieldRole::TvClosedCaptions,
+                chars.get(hap_uuid_ext::CLOSED_CAPTIONS),
+            );
+            add_field(
+                &mut groups,
+                tv(),
+                FieldRole::TvPictureMode,
+                chars.get(hap_uuid_ext::PICTURE_MODE),
+            );
+            add_field(
+                &mut groups,
+                tv(),
+                FieldRole::TvPowerModeSelection,
+                chars.get(hap_uuid_ext::POWER_MODE_SELECTION),
+            );
+            add_field(
+                &mut groups,
+                tv(),
+                FieldRole::TvRemoteKey,
+                chars.get(hap_uuid_ext::REMOTE_KEY),
+            );
+            add_field(
+                &mut groups,
+                media_player(),
+                FieldRole::MediaCurrentState,
+                chars.get(hap_uuid_ext::CURRENT_MEDIA_STATE),
+            );
+            add_field(
+                &mut groups,
+                media_player(),
+                FieldRole::MediaTargetState,
+                chars.get(hap_uuid_ext::TARGET_MEDIA_STATE),
+            );
+            add_field(
+                &mut groups,
+                media_player(),
+                FieldRole::MediaVolume,
+                chars.get(hap_uuid_ext::VOLUME),
+            );
+            add_field(
+                &mut groups,
+                media_player(),
+                FieldRole::MediaMute,
+                chars.get(hap_uuid_ext::MUTE),
+            );
+            add_write(
+                &mut write_ops,
+                tv(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid::ACTIVE),
+                WriteEncoder::TvActive,
+            );
+            add_write(
+                &mut write_ops,
+                tv(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid_ext::REMOTE_KEY),
+                WriteEncoder::TvRemoteKey,
+            );
+            add_write(
+                &mut write_ops,
+                media_player(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid_ext::TARGET_MEDIA_STATE),
+                WriteEncoder::MediaTargetState,
             );
         }
         // Metadata-only services (`3E` Accessory Information, `A2` Protocol
@@ -1616,14 +3799,50 @@ fn normalize_value(role: FieldRole, raw: &Value) -> Option<Value> {
         | FieldRole::Motion
         | FieldRole::OutletOn
         | FieldRole::OutletInUse
-        | FieldRole::CoverObstruction => as_bool(raw).map(Value::Bool),
+        | FieldRole::CoverObstruction
+        | FieldRole::BlindObstruction
+        | FieldRole::FanLegacyOn
+        | FieldRole::ValveInUse
+        | FieldRole::PurifierLock
+        | FieldRole::DoorbellMute
+        | FieldRole::MediaMute => as_bool(raw).map(Value::Bool),
         FieldRole::Brightness
         | FieldRole::Hue
         | FieldRole::Saturation
         | FieldRole::Celsius
         | FieldRole::Percent
         | FieldRole::FanSpeed
-        | FieldRole::ThermoTargetTemp => as_number(raw).map(|n| json!(n)),
+        | FieldRole::ThermoTargetTemp
+        | FieldRole::ThermoCoolingThreshold
+        | FieldRole::ThermoHeatingThreshold
+        | FieldRole::ThermoHumidity
+        | FieldRole::ThermoTargetHumidity
+        | FieldRole::BlindTiltCurrent
+        | FieldRole::BlindTiltTarget
+        | FieldRole::BlindVerticalTiltCurrent
+        | FieldRole::BlindVerticalTiltTarget
+        | FieldRole::CoLevel
+        | FieldRole::CoPeakLevel
+        | FieldRole::Lux
+        | FieldRole::Co2Level
+        | FieldRole::Co2PeakLevel
+        | FieldRole::ValveSetDuration
+        | FieldRole::ValveRemainingDuration
+        | FieldRole::PurifierSpeed
+        | FieldRole::HumidifierHumidity
+        | FieldRole::HumidifierHumidThreshold
+        | FieldRole::HumidifierDehumidThreshold
+        | FieldRole::HumidifierWaterLevel
+        | FieldRole::HumidifierSpeed
+        | FieldRole::HeaterCelsius
+        | FieldRole::HeaterTargetTemp
+        | FieldRole::HeaterCoolingThreshold
+        | FieldRole::HeaterHeatingThreshold
+        | FieldRole::HeaterSpeed
+        | FieldRole::DoorbellVolume
+        | FieldRole::TvBrightness
+        | FieldRole::MediaVolume => as_number(raw).map(|n| json!(n)),
+        FieldRole::TvConfiguredName => raw.as_str().map(|text| json!(text)),
         FieldRole::ColorTemperature
         | FieldRole::Occupancy
         | FieldRole::ContactState
@@ -1635,11 +3854,52 @@ fn normalize_value(role: FieldRole, raw: &Value) -> Option<Value> {
         | FieldRole::BlindTarget
         | FieldRole::BlindState
         | FieldRole::FanActive
+        | FieldRole::FanDirection
+        | FieldRole::FanSwing
+        | FieldRole::FanCurrentState
+        | FieldRole::FanTargetState
         | FieldRole::BatteryLevel
         | FieldRole::BatteryCharging
         | FieldRole::BatteryLow
         | FieldRole::ThermoCurrentMode
-        | FieldRole::ThermoTargetMode => as_u64(raw).map(|n| json!(n)),
+        | FieldRole::ThermoTargetMode
+        | FieldRole::ThermoDisplayUnits
+        | FieldRole::SecurityCurrent
+        | FieldRole::SecurityTarget
+        | FieldRole::SecurityAlarmType
+        | FieldRole::SmokeDetected
+        | FieldRole::CoDetected
+        | FieldRole::LeakDetected
+        | FieldRole::Co2Detected
+        | FieldRole::AirQuality
+        | FieldRole::ValveActive
+        | FieldRole::ValveType
+        | FieldRole::ValveProgramMode
+        | FieldRole::PurifierActive
+        | FieldRole::PurifierCurrentState
+        | FieldRole::PurifierTargetState
+        | FieldRole::PurifierSwing
+        | FieldRole::HumidifierActive
+        | FieldRole::HumidifierCurrentState
+        | FieldRole::HumidifierTargetState
+        | FieldRole::HumidifierSwing
+        | FieldRole::HeaterActive
+        | FieldRole::HeaterCurrentState
+        | FieldRole::HeaterTargetState
+        | FieldRole::HeaterDisplayUnits
+        | FieldRole::HeaterSwing
+        | FieldRole::ButtonEvent
+        | FieldRole::ButtonIndex
+        | FieldRole::DoorbellEvent
+        | FieldRole::TvActive
+        | FieldRole::TvActiveIdentifier
+        | FieldRole::TvSleepDiscoveryMode
+        | FieldRole::TvClosedCaptions
+        | FieldRole::TvPictureMode
+        | FieldRole::TvPowerModeSelection
+        | FieldRole::TvRemoteKey
+        | FieldRole::MediaCurrentState
+        | FieldRole::MediaTargetState => as_u64(raw).map(|n| json!(n)),
     }
 }
 
@@ -1787,6 +4047,345 @@ fn blind_state_label(code: Option<u64>) -> &'static str {
         Some(0) => "closing",
         Some(1) => "opening",
         _ => "stopped",
+    }
+}
+
+/// Maps a HAP tilt angle (arcdegrees, `-90..=90`) onto a `0.0..=100.0` percentage.
+///
+/// HAP R2 Section 9.12 pins both horizontal tilt angles to `-90..=90` arcdegrees;
+/// the normalized Totem payload is a percentage so `0` is fully tilted one way,
+/// `50` is level and `100` is fully tilted the other way.
+fn tilt_to_percent(degrees: f64) -> f64 {
+    ((degrees.clamp(-90.0, 90.0) / 1.8) + 50.0).clamp(0.0, 100.0)
+}
+
+/// Maps HAP `TemperatureDisplayUnits` (`36`) to a label.
+fn temperature_display_units_label(code: u64) -> &'static str {
+    match code {
+        1 => "fahrenheit",
+        _ => "celsius",
+    }
+}
+
+/// Inverse of [`temperature_display_units_label`].
+fn temperature_display_units_code(label: &str) -> Option<u64> {
+    match label {
+        "celsius" => Some(0),
+        "fahrenheit" => Some(1),
+        _ => None,
+    }
+}
+
+/// Maps HAP `RotationDirection` (`28`) to a label.
+fn fan_direction_label(code: u64) -> &'static str {
+    match code {
+        1 => "counter_clockwise",
+        _ => "clockwise",
+    }
+}
+
+/// Inverse of [`fan_direction_label`].
+fn fan_direction_code(label: &str) -> Option<u64> {
+    match label {
+        "clockwise" => Some(0),
+        "counter_clockwise" => Some(1),
+        _ => None,
+    }
+}
+
+/// Maps HAP `CurrentFanState` (`AF`) to a label.
+fn fan_state_label(code: u64) -> &'static str {
+    match code {
+        0 => "inactive",
+        1 => "idle",
+        2 => "blowing",
+        _ => "unknown",
+    }
+}
+
+/// Maps HAP `TargetFanState` (`BF`) to a label.
+fn fan_mode_label(code: u64) -> &'static str {
+    match code {
+        1 => "auto",
+        _ => "manual",
+    }
+}
+
+/// Maps HAP `CurrentSecuritySystemState` (`66`) to a label.
+///
+/// `4` (`triggered`) is reported distinctly so an alarm never reads as "disarmed".
+fn security_state_label(code: u64) -> &'static str {
+    match code {
+        0 => "stay_armed",
+        1 => "away_armed",
+        2 => "night_armed",
+        3 => "disarmed",
+        4 => "triggered",
+        _ => "unknown",
+    }
+}
+
+/// Maps HAP `TargetSecuritySystemState` (`67`) to a label.
+///
+/// HAP R2 defines only `0..=3` for the target state; anything else is `"unknown"`
+/// rather than being coerced into a disarmed state.
+fn security_target_label(code: u64) -> &'static str {
+    match code {
+        0 => "stay_armed",
+        1 => "away_armed",
+        2 => "night_armed",
+        3 => "disarmed",
+        _ => "unknown",
+    }
+}
+
+/// Inverse of [`security_target_label`].
+///
+/// An unknown label is rejected rather than guessed: a wrong guess arms or disarms a
+/// physical security system.
+fn security_state_code(label: &str) -> Option<u64> {
+    match label {
+        "stay_armed" => Some(0),
+        "away_armed" => Some(1),
+        "night_armed" => Some(2),
+        "disarmed" => Some(3),
+        _ => None,
+    }
+}
+
+/// Maps HAP `SecuritySystemAlarmType` (`8E`) to a label.
+fn security_alarm_label(code: u64) -> &'static str {
+    match code {
+        0 => "none",
+        1 => "unknown",
+        _ => "unknown",
+    }
+}
+
+/// Maps HAP `AirQuality` (`95`) to a label.
+fn air_quality_label(code: u64) -> &'static str {
+    match code {
+        1 => "excellent",
+        2 => "good",
+        3 => "fair",
+        4 => "inferior",
+        5 => "poor",
+        _ => "unknown",
+    }
+}
+
+/// Maps HAP `ValveType` (`D5`) to a label.
+fn valve_type_label(code: u64) -> &'static str {
+    match code {
+        1 => "irrigation",
+        2 => "shower_head",
+        3 => "water_faucet",
+        _ => "generic",
+    }
+}
+
+/// Maps HAP `ProgramMode` (`D1`) to a label.
+fn program_mode_label(code: u64) -> &'static str {
+    match code {
+        1 => "scheduled",
+        _ => "no_program",
+    }
+}
+
+/// Maps HAP `CurrentAirPurifierState` (`A9`) to a label.
+fn purifier_state_label(code: u64) -> &'static str {
+    match code {
+        0 => "inactive",
+        1 => "idle",
+        2 => "purifying",
+        _ => "unknown",
+    }
+}
+
+/// Maps HAP `TargetAirPurifierState` (`A8`) to a label.
+fn purifier_mode_label(code: u64) -> &'static str {
+    match code {
+        1 => "auto",
+        _ => "manual",
+    }
+}
+
+/// Inverse of [`purifier_mode_label`].
+fn purifier_mode_code(label: &str) -> Option<u64> {
+    match label {
+        "manual" => Some(0),
+        "auto" => Some(1),
+        _ => None,
+    }
+}
+
+/// Maps HAP `CurrentHumidifierDehumidifierState` (`B3`) to a label.
+fn humidifier_state_label(code: u64) -> &'static str {
+    match code {
+        0 => "inactive",
+        1 => "idle",
+        2 => "humidifying",
+        3 => "dehumidifying",
+        _ => "unknown",
+    }
+}
+
+/// Maps HAP `TargetHumidifierDehumidifierState` (`B4`) to a label.
+fn humidifier_mode_label(code: u64) -> &'static str {
+    match code {
+        0 => "humidifier",
+        1 => "dehumidifier",
+        2 => "auto",
+        _ => "unknown",
+    }
+}
+
+/// Inverse of [`humidifier_mode_label`].
+fn humidifier_mode_code(label: &str) -> Option<u64> {
+    match label {
+        "humidifier" => Some(0),
+        "dehumidifier" => Some(1),
+        "auto" => Some(2),
+        _ => None,
+    }
+}
+
+/// Maps HAP `CurrentHeaterCoolerState` (`B1`) to a label.
+fn heater_cooler_state_label(code: u64) -> &'static str {
+    match code {
+        0 => "inactive",
+        1 => "idle",
+        2 => "heating",
+        3 => "cooling",
+        _ => "unknown",
+    }
+}
+
+/// Maps HAP `TargetHeaterCoolerState` (`B2`) to a label.
+fn heater_cooler_mode_label(code: u64) -> &'static str {
+    match code {
+        0 => "auto",
+        1 => "heat",
+        2 => "cool",
+        _ => "unknown",
+    }
+}
+
+/// Inverse of [`heater_cooler_mode_label`].
+fn heater_cooler_mode_code(label: &str) -> Option<u64> {
+    match label {
+        "auto" => Some(0),
+        "heat" => Some(1),
+        "cool" => Some(2),
+        _ => None,
+    }
+}
+
+/// Maps HAP `ProgrammableSwitchEvent` (`73`) to a label.
+///
+/// HAP R2 defines only `0..=2`; an unknown code returns `None` so a malformed push
+/// never becomes a fabricated "single press".
+fn switch_event_label(code: u64) -> Option<&'static str> {
+    match code {
+        0 => Some("single_press"),
+        1 => Some("double_press"),
+        2 => Some("long_press"),
+        _ => None,
+    }
+}
+
+/// Maps HAP `SleepDiscoveryMode` (`E8`) to a label.
+fn sleep_discovery_mode_label(code: u64) -> &'static str {
+    match code {
+        1 => "always_discoverable",
+        _ => "not_discoverable",
+    }
+}
+
+/// Maps HAP `PictureMode` (`E2`) to a label.
+fn picture_mode_label(code: u64) -> &'static str {
+    match code {
+        0 => "other",
+        1 => "standard",
+        2 => "calibrated",
+        3 => "calibrated_dark",
+        4 => "vivid",
+        5 => "game",
+        6 => "computer",
+        7 => "custom",
+        _ => "unknown",
+    }
+}
+
+/// Maps HAP `PowerModeSelection` (`DF`) to a label.
+fn power_mode_selection_label(code: u64) -> &'static str {
+    match code {
+        1 => "hide",
+        _ => "show",
+    }
+}
+
+/// Maps HAP `RemoteKey` (`E1`) to a label.
+fn remote_key_label(code: u64) -> &'static str {
+    match code {
+        0 => "rewind",
+        1 => "fast_forward",
+        2 => "next_track",
+        3 => "previous_track",
+        4 => "arrow_up",
+        5 => "arrow_down",
+        6 => "arrow_left",
+        7 => "arrow_right",
+        8 => "select",
+        9 => "back",
+        10 => "exit",
+        11 => "play_pause",
+        15 => "information",
+        _ => "unknown",
+    }
+}
+
+/// Inverse of [`remote_key_label`].
+fn remote_key_code(label: &str) -> Option<u64> {
+    match label {
+        "rewind" => Some(0),
+        "fast_forward" => Some(1),
+        "next_track" => Some(2),
+        "previous_track" => Some(3),
+        "arrow_up" => Some(4),
+        "arrow_down" => Some(5),
+        "arrow_left" => Some(6),
+        "arrow_right" => Some(7),
+        "select" => Some(8),
+        "back" => Some(9),
+        "exit" => Some(10),
+        "play_pause" => Some(11),
+        "information" => Some(15),
+        _ => None,
+    }
+}
+
+/// Maps HAP `CurrentMediaState` (`E0`) / `TargetMediaState` (`137`) to a label.
+fn media_state_label(code: u64) -> &'static str {
+    match code {
+        0 => "play",
+        1 => "pause",
+        2 => "stop",
+        3 => "unknown",
+        4 => "loading",
+        5 => "interrupted",
+        _ => "unknown",
+    }
+}
+
+/// Inverse of [`media_state_label`], restricted to the writable `TargetMediaState`
+/// values (`0..=2`) so a Request can never send a read-only state.
+fn media_state_code(label: &str) -> Option<u64> {
+    match label {
+        "play" => Some(0),
+        "pause" => Some(1),
+        "stop" => Some(2),
+        _ => None,
     }
 }
 
@@ -2984,5 +5583,748 @@ mod tests {
         );
         assert_eq!(color_temperature_mireds(&json!({ "kelvin": 0 })), None);
         assert_eq!(color_temperature_mireds(&json!({})), None);
+    }
+
+    // ---- HAP service parity: every remaining Apple-defined service -----------
+
+    /// Every extra UUID this projector relies on, checked against the HAP R2 table.
+    #[test]
+    fn extended_hap_type_constants_match_the_contract_table() {
+        for (actual, expected) in [
+            (hap_uuid_ext::FAN_LEGACY, "40"),
+            (hap_uuid_ext::SECURITY_SYSTEM, "7E"),
+            (hap_uuid_ext::SMOKE_SENSOR, "87"),
+            (hap_uuid_ext::CARBON_MONOXIDE_SENSOR, "7F"),
+            (hap_uuid_ext::LEAK_SENSOR, "83"),
+            (hap_uuid_ext::LIGHT_SENSOR, "84"),
+            (hap_uuid_ext::CARBON_DIOXIDE_SENSOR, "97"),
+            (hap_uuid_ext::AIR_QUALITY_SENSOR, "8D"),
+            (hap_uuid_ext::DOOR, "81"),
+            (hap_uuid_ext::WINDOW, "8B"),
+            (hap_uuid_ext::VALVE, "D0"),
+            (hap_uuid_ext::AIR_PURIFIER, "BB"),
+            (hap_uuid_ext::HUMIDIFIER_DEHUMIDIFIER, "BD"),
+            (hap_uuid_ext::HEATER_COOLER, "BC"),
+            (hap_uuid_ext::STATELESS_PROGRAMMABLE_SWITCH, "89"),
+            (hap_uuid_ext::DOORBELL, "121"),
+            (hap_uuid_ext::TELEVISION, "D8"),
+            (hap_uuid_ext::CURRENT_AMBIENT_LIGHT_LEVEL, "6B"),
+            (hap_uuid_ext::CARBON_MONOXIDE_LEVEL, "90"),
+            (hap_uuid_ext::CARBON_MONOXIDE_PEAK_LEVEL, "91"),
+            (hap_uuid_ext::CARBON_DIOXIDE_DETECTED, "92"),
+            (hap_uuid_ext::CARBON_DIOXIDE_LEVEL, "93"),
+            (hap_uuid_ext::CARBON_DIOXIDE_PEAK_LEVEL, "94"),
+            (hap_uuid_ext::AIR_QUALITY, "95"),
+            (hap_uuid_ext::SECURITY_SYSTEM_ALARM_TYPE, "8E"),
+            (hap_uuid_ext::TEMPERATURE_DISPLAY_UNITS, "36"),
+            (hap_uuid_ext::COOLING_THRESHOLD_TEMPERATURE, "D"),
+            (hap_uuid_ext::HEATING_THRESHOLD_TEMPERATURE, "12"),
+            (hap_uuid_ext::TARGET_RELATIVE_HUMIDITY, "34"),
+            (hap_uuid_ext::CURRENT_HORIZONTAL_TILT_ANGLE, "6C"),
+            (hap_uuid_ext::TARGET_HORIZONTAL_TILT_ANGLE, "7B"),
+            (hap_uuid_ext::CURRENT_VERTICAL_TILT_ANGLE, "6E"),
+            (hap_uuid_ext::TARGET_VERTICAL_TILT_ANGLE, "7D"),
+            (hap_uuid_ext::ROTATION_DIRECTION, "28"),
+            (hap_uuid_ext::CURRENT_FAN_STATE, "AF"),
+            (hap_uuid_ext::TARGET_FAN_STATE, "BF"),
+            (hap_uuid_ext::SWING_MODE, "B6"),
+            (hap_uuid_ext::LOCK_PHYSICAL_CONTROLS, "A7"),
+            (hap_uuid_ext::CURRENT_AIR_PURIFIER_STATE, "A9"),
+            (hap_uuid_ext::TARGET_AIR_PURIFIER_STATE, "A8"),
+            (hap_uuid_ext::CURRENT_HEATER_COOLER_STATE, "B1"),
+            (hap_uuid_ext::TARGET_HEATER_COOLER_STATE, "B2"),
+            (hap_uuid_ext::CURRENT_HUMIDIFIER_DEHUMIDIFIER_STATE, "B3"),
+            (hap_uuid_ext::TARGET_HUMIDIFIER_DEHUMIDIFIER_STATE, "B4"),
+            (hap_uuid_ext::WATER_LEVEL, "B5"),
+            (hap_uuid_ext::RELATIVE_HUMIDITY_DEHUMIDIFIER_THRESHOLD, "C9"),
+            (hap_uuid_ext::RELATIVE_HUMIDITY_HUMIDIFIER_THRESHOLD, "CA"),
+            (hap_uuid_ext::IN_USE, "D2"),
+            (hap_uuid_ext::PROGRAM_MODE, "D1"),
+            (hap_uuid_ext::SET_DURATION, "D3"),
+            (hap_uuid_ext::REMAINING_DURATION, "D4"),
+            (hap_uuid_ext::VALVE_TYPE, "D5"),
+            (hap_uuid_ext::PROGRAMMABLE_SWITCH_EVENT, "73"),
+            (hap_uuid_ext::SERVICE_LABEL_INDEX, "CB"),
+            (hap_uuid_ext::VOLUME, "119"),
+            (hap_uuid_ext::MUTE, "11A"),
+            (hap_uuid_ext::ACTIVE_IDENTIFIER, "E7"),
+            (hap_uuid_ext::CONFIGURED_NAME, "E3"),
+            (hap_uuid_ext::SLEEP_DISCOVERY_MODE, "E8"),
+            (hap_uuid_ext::CLOSED_CAPTIONS, "DD"),
+            (hap_uuid_ext::DISPLAY_ORDER, "136"),
+            (hap_uuid_ext::CURRENT_MEDIA_STATE, "E0"),
+            (hap_uuid_ext::TARGET_MEDIA_STATE, "137"),
+            (hap_uuid_ext::REMOTE_KEY, "E1"),
+            (hap_uuid_ext::POWER_MODE_SELECTION, "DF"),
+            (hap_uuid_ext::PICTURE_MODE, "E2"),
+        ] {
+            assert_eq!(actual, expected);
+            // Every constant must round-trip through the shared HAP UUID normalizer,
+            // so a full 128-bit Apple UUID in an accessory database resolves to it.
+            assert_eq!(normalize_hap_uuid(actual).as_deref(), Some(expected));
+        }
+        // `6B` is `CurrentAmbientLightLevel`, never `TargetPosition` (`7C`).
+        assert_ne!(hap_uuid_ext::CURRENT_AMBIENT_LIGHT_LEVEL, "7C");
+        // `40` is the legacy Fan, never `GarageDoorOpener` (`41`).
+        assert_ne!(hap_uuid_ext::FAN_LEGACY, hap_uuid::GARAGE_DOOR_OPENER);
+    }
+
+    #[test]
+    fn security_system_projects_a_critical_writable_thing() {
+        let projection = Projection::parse(
+            &accessory(
+                20,
+                "Alarm",
+                8,
+                hap_uuid::SECURITY_SYSTEM,
+                json!([
+                    { "iid": 9, "type": "66", "value": 3, "perms": ["pr", "ev"] },
+                    { "iid": 10, "type": "67", "value": 1, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 11, "type": "8E", "value": 0, "perms": ["pr", "ev"] }
+                ]),
+            ),
+            &prefix(),
+        )
+        .expect("projection");
+        let security_updates = projection.initial_updates();
+        let update = fact(&security_updates, &security_system());
+        assert_eq!(
+            update.payload,
+            json!({ "state": "disarmed", "target_state": "away_armed", "alarm_type": "none" })
+        );
+        assert_eq!(security_system_schema().safety, SafetyClass::Critical);
+
+        let path = Path::new("/homekit/alarm").expect("path");
+        let (body, normalized) = projection
+            .write_body(
+                &path,
+                &security_system(),
+                &json!({ "target_state": "night_armed" }),
+            )
+            .expect("arm write");
+        assert_eq!(normalized, json!({ "target_state": "night_armed" }));
+        assert_eq!(body["characteristics"][0]["iid"], json!(10));
+        assert_eq!(body["characteristics"][0]["value"], json!(2));
+
+        // An unknown arm state must never be guessed: it would arm or disarm a house.
+        for payload in [
+            json!({ "target_state": "triggered" }),
+            json!({ "target_state": 1 }),
+            json!({}),
+        ] {
+            assert!(
+                projection
+                    .write_body(&path, &security_system(), &payload)
+                    .is_none(),
+                "security_system@1 {payload} must never encode a HAP write"
+            );
+        }
+    }
+
+    #[test]
+    fn smoke_co_leak_light_co2_and_air_quality_sensors_are_read_only() {
+        let cases: Vec<(&str, Value, SchemaName, Value)> = vec![
+            (
+                hap_uuid::SMOKE_SENSOR,
+                json!([{ "iid": 9, "type": "76", "value": 1, "perms": ["pr", "ev"] }]),
+                smoke(),
+                json!({ "detected": true }),
+            ),
+            (
+                hap_uuid::CARBON_MONOXIDE_SENSOR,
+                json!([
+                    { "iid": 9, "type": "69", "value": 1, "perms": ["pr", "ev"] },
+                    { "iid": 10, "type": "90", "value": 42.0, "perms": ["pr", "ev"] },
+                    { "iid": 11, "type": "91", "value": 55.0, "perms": ["pr", "ev"] }
+                ]),
+                co(),
+                json!({ "detected": true, "level": 42.0, "peak_level": 55.0 }),
+            ),
+            (
+                hap_uuid::LEAK_SENSOR,
+                json!([{ "iid": 9, "type": "70", "value": 1, "perms": ["pr", "ev"] }]),
+                leak(),
+                json!({ "detected": true }),
+            ),
+            (
+                hap_uuid_ext::LIGHT_SENSOR,
+                json!([{ "iid": 9, "type": "6B", "value": 320.5, "perms": ["pr", "ev"] }]),
+                illuminance(),
+                json!({ "lux": 320.5 }),
+            ),
+            (
+                hap_uuid_ext::CARBON_DIOXIDE_SENSOR,
+                json!([
+                    { "iid": 9, "type": "92", "value": 0, "perms": ["pr", "ev"] },
+                    { "iid": 10, "type": "93", "value": 812.0, "perms": ["pr", "ev"] },
+                    { "iid": 11, "type": "94", "value": 900.0, "perms": ["pr", "ev"] }
+                ]),
+                co2(),
+                json!({ "detected": false, "level": 812.0, "peak_level": 900.0 }),
+            ),
+            (
+                hap_uuid_ext::AIR_QUALITY_SENSOR,
+                json!([{ "iid": 9, "type": "95", "value": 2, "perms": ["pr", "ev"] }]),
+                air_quality(),
+                json!({ "quality": "good", "level": 2 }),
+            ),
+        ];
+
+        for (index, (service_type, chars, schema, expected)) in cases.into_iter().enumerate() {
+            let projection = Projection::parse(
+                &accessory(
+                    30 + index as u64,
+                    &format!("Sensor {index}"),
+                    8,
+                    service_type,
+                    chars,
+                ),
+                &prefix(),
+            )
+            .expect("projection");
+            let sensor_updates = projection.initial_updates();
+            let update = fact(&sensor_updates, &schema);
+            assert_eq!(update.payload, expected, "service {service_type}");
+            assert!(
+                projection.things()[0].schemas_accepted.is_empty(),
+                "{service_type} is read-only and must never accept a Request"
+            );
+        }
+    }
+
+    #[test]
+    fn door_is_critical_and_window_is_not() {
+        let chars = json!([
+            { "iid": 9, "type": "6D", "value": 40, "perms": ["pr", "ev"] },
+            { "iid": 10, "type": "7C", "value": 100, "perms": ["pr", "pw", "ev"] },
+            { "iid": 11, "type": "72", "value": 1, "perms": ["pr", "ev"] }
+        ]);
+        let door_projection = Projection::parse(
+            &accessory(40, "Front Door", 8, hap_uuid_ext::DOOR, chars.clone()),
+            &prefix(),
+        )
+        .expect("door projection");
+        let door_updates = door_projection.initial_updates();
+        let door_update = fact(&door_updates, &door());
+        assert_eq!(
+            door_update.payload,
+            json!({ "position": 40, "target_position": 100, "state": "opening" })
+        );
+        assert_eq!(door_schema().safety, SafetyClass::Critical);
+
+        let window_projection = Projection::parse(
+            &accessory(41, "Kitchen Window", 8, hap_uuid_ext::WINDOW, chars),
+            &prefix(),
+        )
+        .expect("window projection");
+        let window_updates = window_projection.initial_updates();
+        let window_update = fact(&window_updates, &window());
+        assert_eq!(window_update.payload["position"], json!(40));
+        assert_eq!(window_schema().safety, SafetyClass::Standard);
+
+        // Both write `TargetPosition` (7C), never `6B`.
+        for (projection, schema, path) in [
+            (&door_projection, door(), "/homekit/front-door"),
+            (&window_projection, window(), "/homekit/kitchen-window"),
+        ] {
+            let (body, normalized) = projection
+                .write_body(
+                    &Path::new(path).expect("path"),
+                    &schema,
+                    &json!({ "position": 75 }),
+                )
+                .expect("position write");
+            assert_eq!(normalized, json!({ "position": 75 }));
+            assert_eq!(body["characteristics"][0]["iid"], json!(10));
+            assert_eq!(body["characteristics"][0]["value"], json!(75));
+        }
+    }
+
+    #[test]
+    fn valve_projects_a_critical_sprinkler_thing() {
+        let projection = Projection::parse(
+            &accessory(
+                50,
+                "Sprinkler",
+                8,
+                hap_uuid_ext::VALVE,
+                json!([
+                    { "iid": 9, "type": "B0", "value": 1, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 10, "type": "D2", "value": 1, "perms": ["pr", "ev"] },
+                    { "iid": 11, "type": "D5", "value": 1, "perms": ["pr"] },
+                    { "iid": 12, "type": "D1", "value": 1, "perms": ["pr", "ev"] },
+                    { "iid": 13, "type": "D3", "value": 600, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 14, "type": "D4", "value": 120, "perms": ["pr", "ev"] }
+                ]),
+            ),
+            &prefix(),
+        )
+        .expect("projection");
+        let valve_updates = projection.initial_updates();
+        assert_eq!(
+            fact(&valve_updates, &valve()).payload,
+            json!({
+                "on": true,
+                "in_use": true,
+                "kind": "irrigation",
+                "program_mode": "scheduled",
+                "set_duration_secs": 600,
+                "remaining_duration_secs": 120
+            })
+        );
+        assert_eq!(valve_schema().safety, SafetyClass::Critical);
+
+        let path = Path::new("/homekit/sprinkler").expect("path");
+        let (body, normalized) = projection
+            .write_body(&path, &valve(), &json!({ "on": false }))
+            .expect("valve off write");
+        assert_eq!(normalized, json!({ "on": false }));
+        assert_eq!(body["characteristics"][0]["iid"], json!(9));
+        assert_eq!(body["characteristics"][0]["value"], json!(0));
+    }
+
+    #[test]
+    fn air_purifier_humidifier_and_heater_cooler_project_and_write() {
+        let purifier = Projection::parse(
+            &accessory(
+                60,
+                "Purifier",
+                8,
+                hap_uuid_ext::AIR_PURIFIER,
+                json!([
+                    { "iid": 9, "type": "B0", "value": 1, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 10, "type": "A9", "value": 2, "perms": ["pr", "ev"] },
+                    { "iid": 11, "type": "A8", "value": 1, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 12, "type": "B6", "value": 1, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 13, "type": "A7", "value": 0, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 14, "type": "29", "value": 66.0, "perms": ["pr", "pw", "ev"] }
+                ]),
+            ),
+            &prefix(),
+        )
+        .expect("purifier projection");
+        let purifier_updates = purifier.initial_updates();
+        assert_eq!(
+            fact(&purifier_updates, &air_purifier()).payload,
+            json!({
+                "on": true,
+                "state": "purifying",
+                "mode": "auto",
+                "swing": true,
+                "locked": false,
+                "speed": 66.0
+            })
+        );
+        let (body, normalized) = purifier
+            .write_body(
+                &Path::new("/homekit/purifier").expect("path"),
+                &air_purifier(),
+                &json!({ "mode": "manual" }),
+            )
+            .expect("purifier mode write");
+        assert_eq!(normalized, json!({ "mode": "manual" }));
+        assert_eq!(body["characteristics"][0]["iid"], json!(11));
+        assert_eq!(body["characteristics"][0]["value"], json!(0));
+
+        let humidifier_projection = Projection::parse(
+            &accessory(
+                61,
+                "Humidifier",
+                8,
+                hap_uuid_ext::HUMIDIFIER_DEHUMIDIFIER,
+                json!([
+                    { "iid": 9, "type": "B0", "value": 1, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 10, "type": "B3", "value": 2, "perms": ["pr", "ev"] },
+                    { "iid": 11, "type": "B4", "value": 2, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 12, "type": "10", "value": 48.0, "perms": ["pr", "ev"] },
+                    { "iid": 13, "type": "CA", "value": 55.0, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 14, "type": "C9", "value": 45.0, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 15, "type": "B5", "value": 70.0, "perms": ["pr", "ev"] }
+                ]),
+            ),
+            &prefix(),
+        )
+        .expect("humidifier projection");
+        let humidifier_updates = humidifier_projection.initial_updates();
+        assert_eq!(
+            fact(&humidifier_updates, &humidifier()).payload,
+            json!({
+                "on": true,
+                "state": "humidifying",
+                "mode": "auto",
+                "humidity_percent": 48.0,
+                "humidifier_threshold_percent": 55.0,
+                "dehumidifier_threshold_percent": 45.0,
+                "water_level_percent": 70.0
+            })
+        );
+        assert!(humidifier_projection
+            .write_body(
+                &Path::new("/homekit/humidifier").expect("path"),
+                &humidifier(),
+                &json!({ "mode": "dehumidifier" }),
+            )
+            .is_some());
+
+        let heater = Projection::parse(
+            &accessory(
+                62,
+                "Heater",
+                8,
+                hap_uuid_ext::HEATER_COOLER,
+                json!([
+                    { "iid": 9, "type": "B0", "value": 1, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 10, "type": "B1", "value": 2, "perms": ["pr", "ev"] },
+                    { "iid": 11, "type": "B2", "value": 1, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 12, "type": "11", "value": 19.5, "perms": ["pr", "ev"] },
+                    { "iid": 13, "type": "35", "value": 22.0, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 14, "type": "D", "value": 26.0, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 15, "type": "12", "value": 18.0, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 16, "type": "36", "value": 0, "perms": ["pr", "pw", "ev"] }
+                ]),
+            ),
+            &prefix(),
+        )
+        .expect("heater projection");
+        let heater_updates = heater.initial_updates();
+        assert_eq!(
+            fact(&heater_updates, &heater_cooler()).payload,
+            json!({
+                "on": true,
+                "state": "heating",
+                "mode": "heat",
+                "current_celsius": 19.5,
+                "target_celsius": 22.0,
+                "cooling_threshold_celsius": 26.0,
+                "heating_threshold_celsius": 18.0,
+                "display_units": "celsius"
+            })
+        );
+        let (body, _) = heater
+            .write_body(
+                &Path::new("/homekit/heater").expect("path"),
+                &heater_cooler(),
+                &json!({ "mode": "cool" }),
+            )
+            .expect("heater mode write");
+        assert_eq!(body["characteristics"][0]["value"], json!(2));
+        // `TargetHeaterCoolerState` has no OFF value: an unknown mode must be refused.
+        assert!(heater
+            .write_body(
+                &Path::new("/homekit/heater").expect("path"),
+                &heater_cooler(),
+                &json!({ "mode": "off" }),
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn stateless_switch_and_doorbell_are_non_retained_edges() {
+        let button_projection = Projection::parse(
+            &accessory(
+                70,
+                "Wall Button",
+                8,
+                hap_uuid_ext::STATELESS_PROGRAMMABLE_SWITCH,
+                json!([
+                    { "iid": 9, "type": "73", "value": 1, "perms": ["pr", "ev"] },
+                    { "iid": 10, "type": "CB", "value": 3, "perms": ["pr"] }
+                ]),
+            ),
+            &prefix(),
+        )
+        .expect("button projection");
+        let button_updates = button_projection.initial_updates();
+        assert_eq!(
+            fact(&button_updates, &button()).payload,
+            json!({ "event": "double_press", "index": 3 })
+        );
+        assert!(button_projection.things()[0].schemas_accepted.is_empty());
+        assert!(!button_schema().retained);
+
+        // An unknown `ProgrammableSwitchEvent` must never become a fabricated press.
+        let unknown = Projection::parse(
+            &accessory(
+                71,
+                "Odd Button",
+                8,
+                hap_uuid_ext::STATELESS_PROGRAMMABLE_SWITCH,
+                json!([{ "iid": 9, "type": "73", "value": 9, "perms": ["pr", "ev"] }]),
+            ),
+            &prefix(),
+        )
+        .expect("odd button projection");
+        assert!(unknown.initial_updates().is_empty());
+
+        let doorbell = Projection::parse(
+            &accessory(
+                72,
+                "Doorbell",
+                8,
+                hap_uuid_ext::DOORBELL,
+                json!([
+                    { "iid": 9, "type": "73", "value": 0, "perms": ["pr", "ev"] },
+                    { "iid": 10, "type": "119", "value": 80.0, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 11, "type": "11A", "value": 0, "perms": ["pr", "pw", "ev"] }
+                ]),
+            ),
+            &prefix(),
+        )
+        .expect("doorbell projection");
+        let doorbell_updates = doorbell.initial_updates();
+        assert_eq!(
+            fact(&doorbell_updates, &doorbell_ring()).payload,
+            json!({ "event": "single_press", "volume": 80.0, "muted": false })
+        );
+        assert!(!doorbell_ring_schema().retained);
+    }
+
+    #[test]
+    fn one_television_service_projects_tv_and_media_player() {
+        let projection = Projection::parse(
+            &accessory(
+                80,
+                "Living TV",
+                8,
+                hap_uuid_ext::TELEVISION,
+                json!([
+                    { "iid": 9, "type": "B0", "value": 1, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 10, "type": "E7", "value": 2, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 11, "type": "E3", "value": "Apple TV", "perms": ["pr", "pw", "ev"] },
+                    { "iid": 12, "type": "E8", "value": 1, "perms": ["pr", "ev"] },
+                    { "iid": 13, "type": "8", "value": 50, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 14, "type": "DD", "value": 1, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 15, "type": "E2", "value": 4, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 16, "type": "DF", "value": 0, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 17, "type": "E1", "value": 11, "perms": ["pw"] },
+                    { "iid": 18, "type": "E0", "value": 1, "perms": ["pr", "ev"] },
+                    { "iid": 19, "type": "137", "value": 0, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 20, "type": "119", "value": 35.0, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 21, "type": "11A", "value": 1, "perms": ["pr", "pw", "ev"] }
+                ]),
+            ),
+            &prefix(),
+        )
+        .expect("tv projection");
+        let updates = projection.initial_updates();
+        assert_eq!(
+            fact(&updates, &tv()).payload,
+            json!({
+                "on": true,
+                "active_identifier": 2,
+                "configured_name": "Apple TV",
+                "sleep_discovery_mode": "always_discoverable",
+                "level": 0.5,
+                "closed_captions": true,
+                "picture_mode": "vivid",
+                "power_mode_selection": "show",
+                "remote_key": "play_pause"
+            })
+        );
+        assert_eq!(
+            fact(&updates, &media_player()).payload,
+            json!({
+                "state": "pause",
+                "target_state": "play",
+                "volume": 35.0,
+                "muted": true
+            })
+        );
+        // One HAP service, one Thing: the two schemas never straddle services.
+        assert_eq!(projection.things().len(), 1);
+
+        let path = Path::new("/homekit/living-tv").expect("path");
+        let (body, normalized) = projection
+            .write_body(&path, &tv(), &json!({ "remote_key": "select" }))
+            .expect("remote key write");
+        assert_eq!(normalized, json!({ "remote_key": "select" }));
+        assert_eq!(body["characteristics"][0]["iid"], json!(17));
+        assert_eq!(body["characteristics"][0]["value"], json!(8));
+
+        let (body, _) = projection
+            .write_body(&path, &media_player(), &json!({ "target_state": "stop" }))
+            .expect("media target write");
+        assert_eq!(body["characteristics"][0]["iid"], json!(19));
+        assert_eq!(body["characteristics"][0]["value"], json!(2));
+        // A read-only media state must never be written as a target.
+        assert!(projection
+            .write_body(
+                &path,
+                &media_player(),
+                &json!({ "target_state": "loading" })
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn fan_v2_projects_direction_swing_and_state_and_legacy_40_stays_a_fan() {
+        let fan_v2 = Projection::parse(
+            &accessory(
+                90,
+                "Ceiling Fan",
+                8,
+                hap_uuid::FAN,
+                json!([
+                    { "iid": 9, "type": "B0", "value": 1, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 10, "type": "29", "value": 40.0, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 11, "type": "28", "value": 1, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 12, "type": "B6", "value": 1, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 13, "type": "AF", "value": 2, "perms": ["pr", "ev"] },
+                    { "iid": 14, "type": "BF", "value": 1, "perms": ["pr", "pw", "ev"] }
+                ]),
+            ),
+            &prefix(),
+        )
+        .expect("fan v2 projection");
+        let fan_v2_updates = fan_v2.initial_updates();
+        assert_eq!(
+            fact(&fan_v2_updates, &fan()).payload,
+            json!({
+                "on": true,
+                "speed": 40.0,
+                "direction": "counter_clockwise",
+                "swing": true,
+                "state": "blowing",
+                "mode": "auto"
+            })
+        );
+        let path = Path::new("/homekit/ceiling-fan").expect("path");
+        let (body, normalized) = fan_v2
+            .write_body(&path, &fan(), &json!({ "swing": false }))
+            .expect("swing write");
+        assert_eq!(normalized, json!({ "swing": false }));
+        assert_eq!(body["characteristics"][0]["iid"], json!(12));
+        assert_eq!(body["characteristics"][0]["value"], json!(0));
+
+        // The legacy `Fan` service (`40`) carries `On` instead of `Active` and is
+        // projected as `fan@1` — never as the `41` `GarageDoorOpener`.
+        let legacy = Projection::parse(
+            &accessory(
+                91,
+                "Old Fan",
+                8,
+                hap_uuid_ext::FAN_LEGACY,
+                json!([
+                    { "iid": 9, "type": "25", "value": true, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 10, "type": "29", "value": 20.0, "perms": ["pr", "pw", "ev"] }
+                ]),
+            ),
+            &prefix(),
+        )
+        .expect("legacy fan projection");
+        let legacy_updates = legacy.initial_updates();
+        assert_eq!(
+            fact(&legacy_updates, &fan()).payload,
+            json!({ "on": true, "speed": 20.0 })
+        );
+        assert!(!legacy_updates
+            .iter()
+            .any(|update| update.schema == schemas::cover()));
+    }
+
+    #[test]
+    fn window_covering_projects_tilt_and_obstruction_and_writes_target_tilt() {
+        let projection = Projection::parse(
+            &accessory(
+                95,
+                "Patio Blind",
+                8,
+                hap_uuid::WINDOW_COVERING,
+                json!([
+                    { "iid": 9, "type": "6D", "value": 60, "perms": ["pr", "ev"] },
+                    { "iid": 10, "type": "7C", "value": 100, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 11, "type": "72", "value": 1, "perms": ["pr", "ev"] },
+                    { "iid": 12, "type": "24", "value": true, "perms": ["pr", "ev"] },
+                    { "iid": 13, "type": "6C", "value": 45, "perms": ["pr", "ev"] },
+                    { "iid": 14, "type": "7B", "value": -90, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 15, "type": "6E", "value": 0, "perms": ["pr", "ev"] },
+                    { "iid": 16, "type": "7D", "value": 90, "perms": ["pr", "pw", "ev"] },
+                    // `6B` is `CurrentAmbientLightLevel`, never a covering position.
+                    { "iid": 17, "type": "6B", "value": 12, "perms": ["pr", "pw", "ev"] }
+                ]),
+            ),
+            &prefix(),
+        )
+        .expect("projection");
+        let blind_updates = projection.initial_updates();
+        let payload = fact(&blind_updates, &blind()).payload.clone();
+        assert_eq!(payload["position"], json!(60));
+        assert_eq!(payload["target_position"], json!(100));
+        assert_eq!(payload["state"], json!("opening"));
+        assert_eq!(payload["obstructed"], json!(true));
+        assert_eq!(payload["tilt"], json!(75.0));
+        assert_eq!(payload["target_tilt"], json!(0.0));
+        assert_eq!(payload["vertical_tilt"], json!(50.0));
+        assert_eq!(payload["target_vertical_tilt"], json!(100.0));
+        assert!(
+            payload.get("target_position").is_some(),
+            "6B must never be read as a covering position"
+        );
+
+        let path = Path::new("/homekit/patio-blind").expect("path");
+        let (body, normalized) = projection
+            .write_body(&path, &blind(), &json!({ "tilt": 100 }))
+            .expect("tilt write");
+        assert_eq!(normalized, json!({ "tilt": 100 }));
+        assert_eq!(body["characteristics"][0]["iid"], json!(14));
+        assert_eq!(body["characteristics"][0]["value"], json!(90));
+    }
+
+    #[test]
+    fn thermostat_projects_and_writes_the_extended_characteristics() {
+        let projection = Projection::parse(
+            &accessory(
+                99,
+                "Hall Thermostat",
+                8,
+                hap_uuid::THERMOSTAT,
+                json!([
+                    { "iid": 9, "type": "F", "value": 1, "perms": ["pr", "ev"] },
+                    { "iid": 10, "type": "33", "value": 1, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 11, "type": "11", "value": 20.5, "perms": ["pr", "ev"] },
+                    { "iid": 12, "type": "35", "value": 21.0, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 13, "type": "36", "value": 1, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 14, "type": "D", "value": 27.0, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 15, "type": "12", "value": 17.0, "perms": ["pr", "pw", "ev"] },
+                    { "iid": 16, "type": "10", "value": 44.0, "perms": ["pr", "ev"] },
+                    { "iid": 17, "type": "34", "value": 50.0, "perms": ["pr", "pw", "ev"] }
+                ]),
+            ),
+            &prefix(),
+        )
+        .expect("projection");
+        let thermostat_updates = projection.initial_updates();
+        let payload = fact(&thermostat_updates, &schemas::thermostat())
+            .payload
+            .clone();
+        assert_eq!(payload["mode"], json!("heat"));
+        assert_eq!(payload["current_celsius"], json!(20.5));
+        assert_eq!(payload["target_celsius"], json!(21.0));
+        assert_eq!(payload["display_units"], json!("fahrenheit"));
+        assert_eq!(payload["cooling_threshold_celsius"], json!(27.0));
+        assert_eq!(payload["heating_threshold_celsius"], json!(17.0));
+        assert_eq!(payload["humidity_percent"], json!(44.0));
+        assert_eq!(payload["target_humidity_percent"], json!(50.0));
+
+        let path = Path::new("/homekit/hall-thermostat").expect("path");
+        let (body, normalized) = projection
+            .write_body(
+                &path,
+                &schemas::thermostat(),
+                &json!({ "display_units": "celsius" }),
+            )
+            .expect("display units write");
+        assert_eq!(normalized, json!({ "display_units": "celsius" }));
+        assert_eq!(body["characteristics"][0]["iid"], json!(13));
+        assert_eq!(body["characteristics"][0]["value"], json!(0));
+
+        // An unknown display unit must never be guessed.
+        assert!(projection
+            .write_body(
+                &path,
+                &schemas::thermostat(),
+                &json!({ "display_units": "kelvin" }),
+            )
+            .is_none());
     }
 }

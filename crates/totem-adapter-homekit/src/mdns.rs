@@ -22,6 +22,69 @@ pub const HAP_MDNS_SERVICE_TYPE: &str = "_hap._tcp.local.";
 /// HAP Accessory Category Identifier for a Bridge (HAP R2 Table 13-1).
 pub const HAP_CATEGORY_BRIDGE: u16 = 2;
 
+/// HAP Accessory Category Identifier for "Other" (HAP R2 Table 13-1).
+pub const HAP_CATEGORY_OTHER: u16 = 1;
+
+/// HAP Accessory Category Identifier for a Camera (HAP R2 Table 13-1).
+///
+/// A camera must be advertised in its own category rather than behind a `ci=2` bridge:
+/// Apple Home only offers HomeKit Secure Video, snapshots and streaming to an accessory
+/// that advertises itself as a camera.
+pub const HAP_CATEGORY_CAMERA: u16 = 17;
+
+/// HAP Accessory Category Identifier for a Doorbell (HAP R2 Table 13-1).
+pub const HAP_CATEGORY_DOORBELL: u16 = 18;
+
+/// HAP Accessory Category Identifier for a Television (HAP R2 Table 13-1).
+///
+/// Like cameras, televisions are expected to be a standalone accessory: the TV service
+/// and its linked `Input Source` services only work on an accessory that is itself the
+/// television.
+pub const HAP_CATEGORY_TELEVISION: u16 = 31;
+
+/// How this HAP-IP server presents itself on the LAN.
+///
+/// Apple Home treats a bridge and a standalone accessory differently: a `ci=2` bridge is
+/// a container whose bridged accessories live at `AID = 2..=149`, while a camera
+/// (`ci=17`), doorbell (`ci=18`) or television (`ci=31`) must be **the** accessory at
+/// `AID = 1` for its category-specific features to work at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BridgeMode {
+    /// Classic HAP bridge: a `ci=2` root accessory at `AID = 1` plus bridged Totem Things
+    /// at `AID = 2..=149`. This is the default and the only mode that can expose more than
+    /// one Thing.
+    #[default]
+    Bridge,
+    /// Standalone accessory: exactly one Totem Thing is projected as the accessory itself
+    /// at `AID = 1`, and the mDNS advertisement carries `ci = category` instead of `2`.
+    Standalone {
+        /// HAP Accessory Category Identifier advertised in the mDNS `ci` TXT key
+        /// (for example [`HAP_CATEGORY_CAMERA`], [`HAP_CATEGORY_DOORBELL`] or
+        /// [`HAP_CATEGORY_TELEVISION`]).
+        category: u16,
+    },
+}
+
+impl BridgeMode {
+    /// Returns the HAP Accessory Category Identifier (`ci`) this mode advertises.
+    pub fn category_id(self) -> u16 {
+        match self {
+            Self::Bridge => HAP_CATEGORY_BRIDGE,
+            Self::Standalone { category } => category,
+        }
+    }
+
+    /// Returns `true` when this mode exposes a single standalone accessory at `AID = 1`.
+    pub fn is_standalone(self) -> bool {
+        matches!(self, Self::Standalone { .. })
+    }
+
+    /// Returns `true` when this mode advertises the bridge category (`ci=2`).
+    pub fn is_bridge(self) -> bool {
+        matches!(self, Self::Bridge)
+    }
+}
+
 /// Standard mDNS multicast IPv4 address (`224.0.0.251:5353`).
 pub const MDNS_MULTICAST_V4: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(224, 0, 0, 251), 5353);
 
@@ -787,5 +850,36 @@ mod tests {
         ad.instance_name = too_long;
         assert!(ad.encode_mdns_announcement(4500).is_err());
         assert!(ad.encode_mdns_announcement(0).is_err());
+    }
+
+    #[test]
+    fn bridge_mode_maps_to_the_advertised_category() {
+        assert_eq!(BridgeMode::default(), BridgeMode::Bridge);
+        assert_eq!(BridgeMode::Bridge.category_id(), HAP_CATEGORY_BRIDGE);
+        assert!(BridgeMode::Bridge.is_bridge());
+        assert!(!BridgeMode::Bridge.is_standalone());
+
+        for (category, expected) in [
+            (HAP_CATEGORY_CAMERA, 17u16),
+            (HAP_CATEGORY_DOORBELL, 18),
+            (HAP_CATEGORY_TELEVISION, 31),
+        ] {
+            let mode = BridgeMode::Standalone { category };
+            assert_eq!(mode.category_id(), expected);
+            assert!(mode.is_standalone());
+            assert!(!mode.is_bridge());
+        }
+    }
+
+    #[test]
+    fn a_standalone_advertisement_carries_its_own_category() {
+        let mut ad = dotted_instance_ad();
+        ad.category_id = BridgeMode::Standalone {
+            category: HAP_CATEGORY_CAMERA,
+        }
+        .category_id();
+        let txt = ad.txt_records();
+        assert_eq!(txt.get("ci").map(String::as_str), Some("17"));
+        assert!(ad.encode_txt_rdata().is_ok());
     }
 }
