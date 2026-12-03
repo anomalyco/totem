@@ -1212,7 +1212,7 @@ mod tests {
     fn ordinary_non_ascii_text_is_preserved_verbatim() {
         for text in [
             "Réunion d'équipe à Genève",
-            "Møte om budsjett — 10:00",
+            "Møte om budsjett kl. 10:00",
             "会議 🚀 予定",
             "Straße / Ærø",
             // Variation selectors and a skin-tone modifier are visible text.

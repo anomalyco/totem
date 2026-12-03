@@ -141,7 +141,7 @@ pub fn all_setup_schemas() -> Vec<Schema> {
         )
         .with_description(
             "Non-secret guided setup flow state: prompts, field descriptors, vault handles and \
-             config summary only — never secret values",
+             config summary only, never secret values",
         ),
         Schema::new(
             schema_flow_candidate(),

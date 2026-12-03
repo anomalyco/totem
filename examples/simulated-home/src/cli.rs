@@ -9,7 +9,7 @@ use crate::SimulatedHomeConfig;
 
 /// Usage text printed for `--help`.
 pub const USAGE: &str = "\
-simulated-home — local simulated Totem house with a live HomeKit bridge
+simulated-home: local simulated Totem house with a live HomeKit bridge
 
 USAGE:
     cargo run -p simulated-home -- [OPTIONS]

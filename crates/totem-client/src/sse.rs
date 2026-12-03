@@ -375,7 +375,7 @@ mod tests {
 
     #[test]
     fn parses_split_multibyte_utf8_across_chunks() {
-        let ctrl = revoked("revoked — 権限変更 €🔥");
+        let ctrl = revoked("revoked: 権限変更 €🔥");
         let payload = control_payload(&ctrl);
         let full = format!(": keep-alive\n\nevent: control\ndata: {payload}\n\n");
         let raw = full.as_bytes();
