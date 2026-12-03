@@ -1892,23 +1892,17 @@ async fn start_aladdin_adapter(
             .map_err(|err| adapter_failed("aladdin", err))?;
     }
 
-    // Ensure every operator-configured door (both initial_doors and friendly_paths targets)
+    // Ensure every operator-configured door (both initial_doors and friendly_paths keys)
     // is pre-mounted at startup so it can be ThingId-pinned for SafetyClass::Critical cover@1.
-    let prefix_trimmed = aladdin.owned_prefix.trim_end_matches('/');
-    let mut configured_doors: Vec<String> = aladdin.initial_doors.clone();
-    for raw in aladdin.friendly_paths.values() {
-        let abs = if raw.starts_with('/') {
-            raw.clone()
-        } else {
-            format!("{prefix_trimmed}/{}", raw.trim_start_matches('/'))
-        };
-        if !configured_doors.contains(&abs) {
-            configured_doors.push(abs);
+    let mut configured_door_ids: Vec<String> = aladdin.initial_doors.clone();
+    for door_id in aladdin.friendly_paths.keys() {
+        if !configured_door_ids.contains(door_id) {
+            configured_door_ids.push(door_id.clone());
         }
     }
 
     let config = config
-        .with_initial_doors(configured_doors.clone())
+        .with_initial_doors(configured_door_ids.clone())
         .map_err(|err| adapter_failed("aladdin", err))?;
 
     let broker = egress_broker(vault_store);
@@ -1923,15 +1917,20 @@ async fn start_aladdin_adapter(
         .map_err(|err| adapter_failed("aladdin", err))?;
 
     // Pin SafetyClass::Critical cover@1 on every operator-declared door ThingId.
+    let prefix_trimmed = aladdin.owned_prefix.trim_end_matches('/');
     let cover_schema = SchemaName::parse("cover@1").expect("static schema is valid");
     let root = PrincipalId::root();
     let homekit_principal =
         PrincipalId::new("/adapters/homekit").expect("static principal is valid");
-    for raw_path in &configured_doors {
-        let abs = if raw_path.starts_with('/') {
-            raw_path.clone()
+    for door_id in &configured_door_ids {
+        let abs = if let Some(friendly) = aladdin.friendly_paths.get(door_id) {
+            if friendly.starts_with('/') {
+                friendly.clone()
+            } else {
+                format!("{prefix_trimmed}/{}", friendly.trim_start_matches('/'))
+            }
         } else {
-            format!("{prefix_trimmed}/{}", raw_path.trim_start_matches('/'))
+            format!("{prefix_trimmed}/doors/{door_id}")
         };
         if let Ok(path) = totem_core::Path::new(&abs) {
             if let Some(tid) = supervisor.bus().paths().resolve(&path) {
