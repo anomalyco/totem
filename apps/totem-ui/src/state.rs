@@ -2050,8 +2050,8 @@ impl State {
             }
             if covers(&entry.target_path) {
                 return Err(format!(
-                    "{} sits under the same path as the devices you are keeping, so it cannot be \
-                     left out by re-capturing. Delete this scene and capture a new one instead.",
+                    "{} is grouped with the devices you are keeping, so saving again can't leave \
+                     it out. Delete this scene and save a new one instead.",
                     entry.label()
                 ));
             }
@@ -2081,8 +2081,8 @@ impl State {
                     .any(|entry| entry.target_path == thing.primary_path && &entry.schema == schema);
                 if !already_kept {
                     return Err(format!(
-                        "{} also matches this scene's path and schema, so re-capturing would add \
-                         it. Delete this scene and capture a new one instead.",
+                        "Saving again would also add {}. Delete this scene and save a new one \
+                         instead.",
                         thing_label(thing)
                     ));
                 }
@@ -6005,7 +6005,8 @@ pub fn human_actor_name(principal: &str) -> String {
         "/principals/root" => "You".to_owned(),
         "/principals/home-agent" => "Assistant".to_owned(),
         "/adapters/flow-engine" => "Routine".to_owned(),
-        "/adapters/http-webhook" => "External message".to_owned(),
+        "/adapters/http-webhook" => "Outside message".to_owned(),
+        "/adapters/homekit-controller" => "HomeKit".to_owned(),
         "/adapters/presence" => "Presence sensor".to_owned(),
         "/system/bus" => "Totem".to_owned(),
         other => human_thing_name(other),

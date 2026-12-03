@@ -128,36 +128,40 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
         .pt(18.0)
         .pb(16.0)
         .gap(8.0)
-        .child(
-            row()
-                .w_full()
+        .child({
+            // A phone-width card puts where and until when under the headline, so neither is cut.
+            let narrow = super::is_narrow();
+            let headline = text(&item.headline).font(ty_device_title()).color(k.c.text_base);
+            let head = row()
                 .center_y()
-                .justify_between()
-                .gap(12.0)
-                .child(
-                    row()
-                        .center_y()
-                        .gap(8.0)
-                        .shrink()
-                        .child(
-                            icon(&icons::SHIELD, 14.0)
-                                .color(dot_color)
-                                .a11y_hidden(),
-                        )
-                        .child(
-                            text(&item.headline)
-                                .font(ty_device_title())
-                                .color(k.c.text_base)
-                                .truncate()
-                                .shrink(),
-                        ),
-                )
-                .child(
-                    text(format!("{room}, {expires}"))
-                        .font(k.ty.text_xsmall)
-                        .color(k.c.text_muted),
-                ),
-        )
+                .gap(8.0)
+                .shrink()
+                .min_w(0.0)
+                .child(icon(&icons::SHIELD, 14.0).color(dot_color).a11y_hidden())
+                .child(if narrow {
+                    headline.grow(1.0).min_w(0.0).wrap()
+                } else {
+                    headline.truncate().shrink()
+                });
+            let meta = text(format!("{room}, {expires}"))
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted);
+            if narrow {
+                col()
+                    .w_full()
+                    .gap(4.0)
+                    .child(head.w_full())
+                    .child(meta.pl(22.0))
+            } else {
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(12.0)
+                    .child(head)
+                    .child(meta)
+            }
+        })
         .child(
             text(&item.ask.reason)
                 .pl(15.0)

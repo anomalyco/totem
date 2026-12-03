@@ -600,7 +600,7 @@ fn proposal_card(k: &Kit, dark: bool, proposal: &RoutineProposal) -> El {
     }
 
     card = card.child(
-        text("This proposal does not change what this routine is allowed to do.")
+        text("Applying it doesn't change what this routine is allowed to do.")
             .key("routine-proposal-scope")
             .font(k.ty.text_xsmall)
             .color(k.c.text_muted)

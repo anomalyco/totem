@@ -12,7 +12,7 @@ use rune_theme_opencode::icons;
 use crate::protocol::human_time_12h;
 use crate::state::{Msg, SceneEntryView, SceneInspector, SceneSummary, State, dispatch};
 use crate::view::controls::pill_action_button_compact;
-use crate::view::{ty_device_title, ty_mono_sm, ty_mono_strong, ty_overline, ty_section_title};
+use crate::view::{ty_device_title, ty_mono_strong, ty_overline, ty_section_title};
 
 /// Scenes body: a short explainer with the capture action, the open inspector, and the list.
 pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
@@ -71,7 +71,7 @@ fn scenes_header(k: &Kit, dark: bool) -> El {
                 )),
         )
         .child(
-            text("Capture how things are right now, then restore it in one tap.")
+            text("Save how your devices are set right now, then bring it back in one tap.")
                 .key("scenes-explainer")
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_muted)
@@ -380,20 +380,14 @@ fn scene_entry_row(k: &Kit, index: usize, entry: &SceneEntryView, included: bool
                         .shrink(),
                 )
                 .child(
-                    text(entry.target_path.as_str())
-                        .key(format!("scene-entry-path-{index}"))
-                        .font(ty_mono_sm())
-                        .color(detail_color)
-                        .truncate()
-                        .shrink(),
-                )
-                .child(
-                    text(entry.schema.as_str())
-                        .key(format!("scene-entry-schema-{index}"))
-                        .font(ty_mono_sm())
-                        .color(detail_color)
-                        .truncate()
-                        .shrink(),
+                    text(crate::state::human_room_name(&crate::state::parent_prefix(
+                        &entry.target_path,
+                    )))
+                    .key(format!("scene-entry-room-{index}"))
+                    .font(k.ty.text_xsmall)
+                    .color(detail_color)
+                    .truncate()
+                    .shrink(),
                 ),
         )
         .child(
@@ -561,7 +555,7 @@ fn save_block(k: &Kit, dark: bool, save_reason: Option<String>) -> El {
                 .wrap()
         }))
         .child(
-            text("Re-captures this scene from how your home is right now, keeping only the devices you left checked, and applies the new name.")
+            text("Saves this scene again from how your home is set right now, with only the devices you left checked and the new name.")
                 .key("scene-save-note")
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_muted)
