@@ -21,9 +21,9 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use totem_adapter_aladdin::{
-    build_aladdin_adapter_with_broker, AladdinApiMode, AladdinConfig,
-};
+use totem_adapter_adaptive_lighting::build_adapter as build_adaptive_lighting_adapter;
+use totem_adapter_aladdin::{build_aladdin_adapter_with_broker, AladdinApiMode, AladdinConfig};
+use totem_adapter_alarm::build_alarm_adapter;
 use totem_adapter_appletv::{build_appletv_adapter, AppleTvConfig, AppleTvEndpoint, PairingHandle};
 use totem_adapter_backup::{
     build_backup_app, BackupConfig, BackupError as AdapterBackupError,
@@ -53,6 +53,7 @@ use totem_adapter_frigate::{
 };
 use totem_adapter_flow::{FlowEngineAdapter, FlowEngineConfig, FlowSpec};
 use totem_adapter_ha_bridge::{BridgeStatus, HaBridgeAdapter, HaBridgeConfig, SecretToken};
+use totem_adapter_health::build_health_app;
 use totem_adapter_helpers::aggregate_sensor::{AggregateSensorConfig, AggregateSource};
 use totem_adapter_helpers::counter::CounterConfig;
 use totem_adapter_helpers::groups::{GroupConfig, GroupKind, GroupMember};
@@ -90,10 +91,13 @@ use totem_adapter_notify::{
     build_notify_adapter, MockSink, NotifyAdapterConfig, NotifySink, NtfySink, PushoverSink,
     SignedWebhookSink, DEFAULT_PUSHOVER_API_URL,
 };
+use totem_adapter_powercalc::build_adapter as build_powercalc_adapter;
 use totem_adapter_presence::{FusionConfig, PresenceAdapter, PresenceAdapterConfig, ZoneConfig};
 use totem_adapter_recorder::{
     start_recorder, RecorderConfig, RecorderHandle, RecorderStorage, RetentionPolicy,
 };
+use totem_adapter_room_presence::RoomPresenceAdapter;
+use totem_adapter_scheduler::build_scheduler_adapter;
 use totem_adapter_sdk::{EgressPolicy, HttpClient, HttpClientConfig};
 use totem_adapter_setup::{SetupAdapter, SetupAdapterConfig};
 use totem_adapter_shelly::{build_shelly_adapter_with_broker, ShellyConfig, ShellyFamily};
@@ -831,6 +835,44 @@ impl DaemonRuntime {
         if let Some(section) = config.ups.as_ref().filter(|section| section.enabled) {
             start_ups_adapter(&supervisor, grants.as_ref(), section).await?;
             enabled_adapters.push("ups");
+        }
+
+        if let Some(section) = config.alarm.as_ref().filter(|section| section.enabled) {
+            start_alarm_adapter(&supervisor, grants.as_ref(), section).await?;
+            enabled_adapters.push("alarm");
+        }
+
+        if let Some(section) = config
+            .adaptive_lighting
+            .as_ref()
+            .filter(|section| section.enabled)
+        {
+            start_adaptive_lighting_adapter(&supervisor, grants.as_ref(), section).await?;
+            enabled_adapters.push("adaptive_lighting");
+        }
+
+        if let Some(section) = config.powercalc.as_ref().filter(|section| section.enabled) {
+            start_powercalc_adapter(&supervisor, grants.as_ref(), section).await?;
+            enabled_adapters.push("powercalc");
+        }
+
+        if let Some(section) = config.health.as_ref().filter(|section| section.enabled) {
+            start_health_adapter(&supervisor, grants.as_ref(), section).await?;
+            enabled_adapters.push("health");
+        }
+
+        if let Some(section) = config.scheduler.as_ref().filter(|section| section.enabled) {
+            start_scheduler_adapter(&supervisor, grants.as_ref(), section).await?;
+            enabled_adapters.push("scheduler");
+        }
+
+        if let Some(section) = config
+            .room_presence
+            .as_ref()
+            .filter(|section| section.enabled)
+        {
+            start_room_presence_adapter(&supervisor, grants.as_ref(), section).await?;
+            enabled_adapters.push("room_presence");
         }
 
         if let Some(federation) = config.federation.as_ref() {
@@ -4449,6 +4491,129 @@ async fn start_ups_adapter(
         &principal,
         async { app.wait_ready().await.map_err(CoreError::from) },
         "ups",
+    )
+    .await?;
+    Ok(())
+}
+
+/// Starts the security and alarm panel Adapter.
+async fn start_alarm_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::AlarmSection,
+) -> Result<(), DaemonError> {
+    let config = section.to_adapter_config();
+    let app = build_alarm_adapter(config).map_err(|err| adapter_failed("alarm", err))?;
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+    wait_adapter_ready(
+        supervisor,
+        &principal,
+        async { app.wait_ready().await.map_err(CoreError::from) },
+        "alarm",
+    )
+    .await?;
+    Ok(())
+}
+
+/// Starts the Circadian Adaptive Lighting Adapter.
+async fn start_adaptive_lighting_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::AdaptiveLightingSection,
+) -> Result<(), DaemonError> {
+    let config = section.to_adapter_config();
+    let app = build_adaptive_lighting_adapter(config)
+        .map_err(|err| adapter_failed("adaptive_lighting", err))?;
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+    wait_adapter_ready(
+        supervisor,
+        &principal,
+        async { app.wait_ready().await.map_err(CoreError::from) },
+        "adaptive_lighting",
+    )
+    .await?;
+    Ok(())
+}
+
+/// Starts the virtual power and energy estimator.
+async fn start_powercalc_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::PowerCalcSection,
+) -> Result<(), DaemonError> {
+    let config = section.to_adapter_config();
+    let app = build_powercalc_adapter(config).map_err(|err| adapter_failed("powercalc", err))?;
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+    wait_adapter_ready(
+        supervisor,
+        &principal,
+        async { app.wait_ready().await.map_err(CoreError::from) },
+        "powercalc",
+    )
+    .await?;
+    Ok(())
+}
+
+/// Starts the passive home health and diagnostics Adapter.
+async fn start_health_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::HealthSection,
+) -> Result<(), DaemonError> {
+    let config = section.to_adapter_config();
+    let app = build_health_app(config).map_err(|err| adapter_failed("health", err))?;
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+    wait_adapter_ready(
+        supervisor,
+        &principal,
+        async { app.wait_ready().await.map_err(CoreError::from) },
+        "health",
+    )
+    .await?;
+    Ok(())
+}
+
+/// Starts the weekly schedule and waste collection Adapter.
+async fn start_scheduler_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::SchedulerSection,
+) -> Result<(), DaemonError> {
+    let config = section.to_adapter_config();
+    let app = build_scheduler_adapter(config).map_err(|err| adapter_failed("scheduler", err))?;
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+    wait_adapter_ready(
+        supervisor,
+        &principal,
+        async { app.wait_ready().await.map_err(CoreError::from) },
+        "scheduler",
+    )
+    .await?;
+    Ok(())
+}
+
+/// Starts the room-level BLE room-presence Adapter.
+async fn start_room_presence_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::RoomPresenceSection,
+) -> Result<(), DaemonError> {
+    let config = section.to_adapter_config();
+    let adapter =
+        RoomPresenceAdapter::build(config).map_err(|err| adapter_failed("room_presence", err))?;
+    let app = adapter.app();
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+    wait_adapter_ready(
+        supervisor,
+        &principal,
+        async { app.wait_ready().await.map_err(CoreError::from) },
+        "room_presence",
     )
     .await?;
     Ok(())

@@ -65,6 +65,12 @@ members = [
     "crates/totem-adapter-irrigation",
     "crates/totem-adapter-vacuum",
     "crates/totem-adapter-ups",
+    "crates/totem-adapter-alarm",
+    "crates/totem-adapter-adaptive-lighting",
+    "crates/totem-adapter-powercalc",
+    "crates/totem-adapter-health",
+    "crates/totem-adapter-scheduler",
+    "crates/totem-adapter-room-presence",
     "examples/simulated-home",
 ]
 

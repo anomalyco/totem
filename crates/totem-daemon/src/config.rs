@@ -91,8 +91,8 @@ const REDACTED: &str = "[REDACTED]";
 ///
 /// - passive / read-only / onboarding Adapters: `vault`, `recorder`, `clock`,
 ///   `sun`, `weather`, `discovery`, `setup`, `presence`, `energy`, `notify`,
-///   `diagnostics`, `calendar`, `http`, `unifi`, `ble`, `frigate`, `solar` and
-///   `ups`;
+///   `diagnostics`, `calendar`, `http`, `unifi`, `ble`, `frigate`, `solar`,
+///   `ups`, `powercalc`, `health` and `room_presence`;
 /// - `ha_bridge` with `read_only = true`.
 ///
 /// `http` is passive with respect to the house: it only receives inbound webhooks and
@@ -112,6 +112,16 @@ const REDACTED: &str = "[REDACTED]";
 /// inverter readings; UPS publishes unit status, battery and power. A mirror that reads
 /// them writes nothing to the house.
 ///
+/// `powercalc`, `health` and `room_presence` are observers too. PowerCalc only derives
+/// `power@1` and `energy@1` estimates from facts it is granted, Health only summarises
+/// battery and liveness facts, and Room Presence only maps existing BLE advertisements to
+/// room occupancy. None of them accepts a Request that actuates another Thing, so a
+/// mirror that reads them writes nothing to the house.
+///
+/// `alarm`, `adaptive_lighting` and `scheduler` can actuate — an alarm sounds sirens and
+/// sends notifications, adaptive lighting requests brightness and colour temperature, and
+/// a schedule dispatches arbitrary Requests — so all three are refused under this profile.
+///
 /// `setup` is optional in this mode. Its steps only contact strictly local
 /// targets, but a Hue or Lutron link-button pairing still presses the local
 /// bridge's pairing button and stores the local bridge key it hands back, so
@@ -126,7 +136,8 @@ const REDACTED: &str = "[REDACTED]";
 /// `esphome`, `zwave`, `matter`, `aladdin`, `federation.hub`,
 /// `federation.edge`, `config`, `backup`, `helpers`, `shelly`, `media`,
 /// `camera`, `voice`, `zigbee`, `sonos`, `tplink`, `wled`, `lifx`, `appletv`,
-/// `cast`, `tv`, `tuya`, `ev`, `irrigation` and `vacuum`.
+/// `cast`, `tv`, `tuya`, `ev`, `irrigation`, `vacuum`, `alarm`,
+/// `adaptive_lighting` and `scheduler`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SafetyProfile {
@@ -570,6 +581,18 @@ pub struct DaemonConfig {
     pub vacuum: Option<VacuumSection>,
     /// Optional read-only Network UPS Tools Adapter section.
     pub ups: Option<UpsSection>,
+    /// Optional security and alarm panel Adapter section.
+    pub alarm: Option<AlarmSection>,
+    /// Optional Circadian Adaptive Lighting Adapter section.
+    pub adaptive_lighting: Option<AdaptiveLightingSection>,
+    /// Optional virtual power and energy estimator Adapter section.
+    pub powercalc: Option<PowerCalcSection>,
+    /// Optional passive home health and diagnostics Adapter section.
+    pub health: Option<HealthSection>,
+    /// Optional weekly schedule and waste collection Adapter section.
+    pub scheduler: Option<SchedulerSection>,
+    /// Optional passive room-presence Adapter section.
+    pub room_presence: Option<RoomPresenceSection>,
 }
 
 impl DaemonConfig {
@@ -860,7 +883,7 @@ max_discovered_candidates = 128
             }
             if let Some(section) = first_write_adapter_section(self) {
                 return Err(ConfigError::Validation(format!(
-                    "[{section}] writes to or actuates the house and must not be enabled when daemon.safety_profile is 'side_by_side_readonly'; allowed sections are vault, recorder, clock, sun, weather, discovery, setup, presence, energy, notify, diagnostics, calendar, frigate, solar, ups, and [ha_bridge] with read_only = true"
+                    "[{section}] writes to or actuates the house and must not be enabled when daemon.safety_profile is 'side_by_side_readonly'; allowed sections are vault, recorder, clock, sun, weather, discovery, setup, presence, energy, notify, diagnostics, calendar, frigate, solar, ups, powercalc, health, room_presence, and [ha_bridge] with read_only = true"
                 )));
             }
         }
@@ -1386,6 +1409,30 @@ max_discovered_candidates = 128
 
         if let Some(section) = &self.ups {
             validate_ups_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.alarm {
+            validate_alarm_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.adaptive_lighting {
+            validate_adaptive_lighting_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.powercalc {
+            validate_powercalc_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.health {
+            validate_health_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.scheduler {
+            validate_scheduler_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.room_presence {
+            validate_room_presence_section(section, &mut adapter_names)?;
         }
 
         require_vault_for_secret_handles(self)?;
@@ -3529,8 +3576,9 @@ fn validate_homekit_controller_section(
 /// [`SafetyProfile::SideBySideReadonly`]. Passive / read-only / onboarding
 /// sections (`vault`, `recorder`, `clock`, `sun`, `weather`, `discovery`,
 /// `setup`, `presence`, `energy`, `notify`, `diagnostics`, `calendar`, `http`,
-/// `unifi`, `ble`, `frigate`, `solar`, `ups`, and `ha_bridge` with
-/// `read_only = true`) are deliberately absent from this list.
+/// `unifi`, `ble`, `frigate`, `solar`, `ups`, `powercalc`, `health`,
+/// `room_presence`, and `ha_bridge` with `read_only = true`) are deliberately absent from
+/// this list.
 fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'static str> {
     let hub_enabled = config
         .federation
@@ -3543,7 +3591,7 @@ fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'static str> {
         .and_then(|federation| federation.edge.as_ref())
         .is_some_and(|edge| edge.enabled);
 
-    let candidates: [(&'static str, bool); 32] = [
+    let candidates: [(&'static str, bool); 35] = [
         ("flows", config.flows.enabled),
         ("hue", config.hue.as_ref().is_some_and(|s| s.enabled)),
         ("lutron", config.lutron.as_ref().is_some_and(|s| s.enabled)),
@@ -3607,6 +3655,15 @@ fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'static str> {
             config.irrigation.as_ref().is_some_and(|s| s.enabled),
         ),
         ("vacuum", config.vacuum.as_ref().is_some_and(|s| s.enabled)),
+        ("alarm", config.alarm.as_ref().is_some_and(|s| s.enabled)),
+        (
+            "adaptive_lighting",
+            config.adaptive_lighting.as_ref().is_some_and(|s| s.enabled),
+        ),
+        (
+            "scheduler",
+            config.scheduler.as_ref().is_some_and(|s| s.enabled),
+        ),
     ];
 
     candidates
@@ -7182,6 +7239,877 @@ impl Default for UpsSection {
     }
 }
 
+/// Security and alarm panel Adapter settings.
+///
+/// The Adapter can arm, disarm, trigger panic, switch siren targets and send notifications, so
+/// this section is refused under [`SafetyProfile::SideBySideReadonly`]. PIN code slots are not
+/// configured here: the daemon section carries no credential, and a deployment that needs PINs
+/// builds its [`totem_adapter_alarm::AlarmConfig`] with pre-derived verifiers.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct AlarmSection {
+    /// Whether the Adapter is started.
+    pub enabled: bool,
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this Adapter owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Path of the panel Thing; defaults to `<owned_prefix>/panel`.
+    pub panel_path: Option<String>,
+    /// Watched contact, motion, occupancy and hazard sensors.
+    pub sensors: Vec<AlarmSensorSection>,
+    /// Exit and entry delays in whole seconds.
+    pub delays: AlarmDelaySection,
+    /// Failed-PIN throttle shared by every code slot.
+    pub lockout: AlarmLockoutSection,
+    /// `switch@1` targets switched on when triggered and off when disarmed.
+    pub siren_targets: Vec<String>,
+    /// `notify.send.request@1` targets notified on a trigger.
+    pub notify_targets: Vec<String>,
+    /// Allows an explicit `force_arm` request to arm past an open contact.
+    pub allow_force_arm: bool,
+    /// Allows an explicit `bypass_open_sensors` request to arm past an open contact.
+    pub allow_bypass_open_sensors: bool,
+    /// Requires a valid PIN to arm.
+    pub require_pin_to_arm: bool,
+    /// Requires a valid PIN to disarm, bypass or silence.
+    pub require_pin_to_disarm: bool,
+    /// Requires a valid PIN to trigger panic.
+    pub require_pin_to_panic: bool,
+    /// Tolerated difference between a tick and wall-clock time, in seconds.
+    pub max_clock_skew_secs: i64,
+}
+
+impl Default for AlarmSection {
+    fn default() -> Self {
+        let base = totem_adapter_alarm::AlarmConfig::default();
+        Self {
+            enabled: false,
+            name: base.adapter_name,
+            owned_prefix: base.owned_prefix,
+            panel_path: None,
+            sensors: Vec::new(),
+            delays: AlarmDelaySection::default(),
+            lockout: AlarmLockoutSection::default(),
+            siren_targets: Vec::new(),
+            notify_targets: Vec::new(),
+            allow_force_arm: base.allow_force_arm,
+            allow_bypass_open_sensors: base.allow_bypass_open_sensors,
+            require_pin_to_arm: base.require_pin_to_arm,
+            require_pin_to_disarm: base.require_pin_to_disarm,
+            require_pin_to_panic: base.require_pin_to_panic,
+            max_clock_skew_secs: base.max_clock_skew_secs,
+        }
+    }
+}
+
+impl AlarmSection {
+    /// Builds the adapter configuration this section describes.
+    pub(crate) fn to_adapter_config(&self) -> totem_adapter_alarm::AlarmConfig {
+        let mut config = totem_adapter_alarm::AlarmConfig::new(self.owned_prefix.trim());
+        config.adapter_name = self.name.trim().to_owned();
+        if let Some(path) = self.panel_path.as_deref() {
+            config.panel_path = path.trim().to_owned();
+        }
+        config.sensors = self
+            .sensors
+            .iter()
+            .map(|sensor| {
+                let entry = totem_adapter_alarm::AlarmSensorConfig::new(
+                    sensor.path.trim(),
+                    sensor.name.trim(),
+                    sensor.kind,
+                    sensor.zone,
+                );
+                if sensor.invert {
+                    entry.inverted()
+                } else {
+                    entry
+                }
+            })
+            .collect();
+        config.delays =
+            totem_adapter_alarm::DelayConfig::new(self.delays.exit_secs, self.delays.entry_secs);
+        config.lockout = totem_adapter_alarm::LockoutPolicy::new(
+            self.lockout.max_failures,
+            self.lockout.lockout_secs,
+        );
+        config.siren_targets = self
+            .siren_targets
+            .iter()
+            .map(|path| path.trim().to_owned())
+            .collect();
+        config.notify_targets = self
+            .notify_targets
+            .iter()
+            .map(|path| path.trim().to_owned())
+            .collect();
+        config.allow_force_arm = self.allow_force_arm;
+        config.allow_bypass_open_sensors = self.allow_bypass_open_sensors;
+        config.require_pin_to_arm = self.require_pin_to_arm;
+        config.require_pin_to_disarm = self.require_pin_to_disarm;
+        config.require_pin_to_panic = self.require_pin_to_panic;
+        config.max_clock_skew_secs = self.max_clock_skew_secs;
+        config
+    }
+}
+
+/// One watched alarm sensor.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct AlarmSensorSection {
+    /// Absolute Thing path the sensor publishes on.
+    pub path: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// What the sensor reports.
+    pub kind: totem_adapter_alarm::SensorKind,
+    /// Which protected zone the sensor belongs to.
+    pub zone: totem_adapter_alarm::ZoneKind,
+    /// Flip a normally-closed contact's raw `open` flag.
+    pub invert: bool,
+}
+
+impl Default for AlarmSensorSection {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            name: String::new(),
+            kind: totem_adapter_alarm::SensorKind::Contact,
+            zone: totem_adapter_alarm::ZoneKind::Perimeter,
+            invert: false,
+        }
+    }
+}
+
+/// Exit and entry delays, in whole seconds.
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AlarmDelaySection {
+    /// Time between an arm request and the armed mode.
+    pub exit_secs: u32,
+    /// Time between a perimeter zone opening and the triggered mode.
+    pub entry_secs: u32,
+}
+
+/// Failed-attempt throttle shared by every code slot.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AlarmLockoutSection {
+    /// Consecutive failures allowed before a slot and the global throttle lock out.
+    pub max_failures: u8,
+    /// Lockout duration, in seconds.
+    pub lockout_secs: u32,
+}
+
+impl Default for AlarmLockoutSection {
+    fn default() -> Self {
+        let base = totem_adapter_alarm::LockoutPolicy::default();
+        Self {
+            max_failures: base.max_failures,
+            lockout_secs: base.lockout_secs,
+        }
+    }
+}
+
+/// Circadian Adaptive Lighting Adapter settings.
+///
+/// The Adapter requests `brightness@1` and `color_temp@1` on the lights it manages, so this
+/// section is refused under [`SafetyProfile::SideBySideReadonly`].
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct AdaptiveLightingSection {
+    /// Whether the Adapter is started.
+    pub enabled: bool,
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this Adapter owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Independently switchable zones.
+    pub zones: Vec<totem_adapter_adaptive_lighting::ZoneConfig>,
+    /// Smooth night-to-day curve.
+    pub curve: totem_adapter_adaptive_lighting::CircadianCurve,
+    /// Sleep-mode target.
+    pub sleep: totem_adapter_adaptive_lighting::SleepConfig,
+    /// Manual-override tolerances.
+    pub tolerance: totem_adapter_adaptive_lighting::OverrideTolerance,
+    /// Brightness difference ignored when deciding whether to send a Request.
+    pub brightness_deadband: f64,
+    /// Kelvin difference ignored when deciding whether to send a Request.
+    pub kelvin_deadband: u32,
+    /// Deadline for each light Request, in milliseconds.
+    pub command_deadline_ms: u64,
+    /// Route glob observed for `clock.tick@1`.
+    pub clock_glob: String,
+    /// Route glob observed for `sun@1`.
+    pub sun_glob: String,
+    /// Route glob observed for light state facts.
+    pub light_glob: String,
+}
+
+impl Default for AdaptiveLightingSection {
+    fn default() -> Self {
+        let base = totem_adapter_adaptive_lighting::AdaptiveLightingConfig::default();
+        Self {
+            enabled: false,
+            name: base.adapter_name,
+            owned_prefix: base.owned_prefix,
+            zones: base.zones,
+            curve: base.curve,
+            sleep: base.sleep,
+            tolerance: base.tolerance,
+            brightness_deadband: base.brightness_deadband,
+            kelvin_deadband: base.kelvin_deadband,
+            command_deadline_ms: base.command_deadline_ms,
+            clock_glob: base.clock_glob,
+            sun_glob: base.sun_glob,
+            light_glob: base.light_glob,
+        }
+    }
+}
+
+impl AdaptiveLightingSection {
+    /// Builds the adapter configuration this section describes.
+    pub(crate) fn to_adapter_config(
+        &self,
+    ) -> totem_adapter_adaptive_lighting::AdaptiveLightingConfig {
+        let mut config =
+            totem_adapter_adaptive_lighting::AdaptiveLightingConfig::new(self.owned_prefix.trim());
+        config.adapter_name = self.name.trim().to_owned();
+        config.zones = self.zones.clone();
+        config.curve = self.curve.clone();
+        config.sleep = self.sleep.clone();
+        config.tolerance = self.tolerance.clone();
+        config.brightness_deadband = self.brightness_deadband;
+        config.kelvin_deadband = self.kelvin_deadband;
+        config.command_deadline_ms = self.command_deadline_ms;
+        config.clock_glob = self.clock_glob.trim().to_owned();
+        config.sun_glob = self.sun_glob.trim().to_owned();
+        config.light_glob = self.light_glob.trim().to_owned();
+        config
+    }
+}
+
+/// Virtual power and energy estimator Adapter settings.
+///
+/// The estimator only derives `power@1` and `energy@1` facts from state it observes, so this
+/// section is safe under [`SafetyProfile::SideBySideReadonly`].
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct PowerCalcSection {
+    /// Whether the Adapter is started.
+    pub enabled: bool,
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this Adapter owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Longest interval, in seconds, integrated across a sample gap.
+    pub max_gap_secs: i64,
+    /// Ceiling on the magnitude of one estimated wattage.
+    pub max_abs_watts: f64,
+    /// Ceiling on a cumulative energy counter.
+    pub max_cumulative_kwh: f64,
+    /// Integration rule used between samples.
+    pub integration: totem_adapter_powercalc::IntegrationMethod,
+    /// Virtual devices to estimate.
+    pub devices: Vec<totem_adapter_powercalc::DeviceConfig>,
+}
+
+impl Default for PowerCalcSection {
+    fn default() -> Self {
+        let base = totem_adapter_powercalc::PowerCalcConfig::default();
+        Self {
+            enabled: false,
+            name: base.adapter_name,
+            // `/adapters` is reserved for daemon-managed Adapter principals, so the daemon
+            // section defaults to a house path that the shared prefix policy accepts.
+            owned_prefix: "/powercalc".to_owned(),
+            max_gap_secs: base.max_gap_secs,
+            max_abs_watts: base.max_abs_watts,
+            max_cumulative_kwh: base.max_cumulative_kwh,
+            integration: base.integration,
+            devices: base.devices,
+        }
+    }
+}
+
+impl PowerCalcSection {
+    /// Builds the adapter configuration this section describes.
+    pub(crate) fn to_adapter_config(&self) -> totem_adapter_powercalc::PowerCalcConfig {
+        let mut config = totem_adapter_powercalc::PowerCalcConfig::new(self.owned_prefix.trim());
+        config.adapter_name = self.name.trim().to_owned();
+        config.max_gap_secs = self.max_gap_secs;
+        config.max_abs_watts = self.max_abs_watts;
+        config.max_cumulative_kwh = self.max_cumulative_kwh;
+        config.integration = self.integration;
+        config.devices = self.devices.clone();
+        config
+    }
+}
+
+/// Passive home health and diagnostics Adapter settings.
+///
+/// The Adapter only summarises battery and liveness facts it observes, so this section is safe
+/// under [`SafetyProfile::SideBySideReadonly`].
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct HealthSection {
+    /// Whether the Adapter is started.
+    pub enabled: bool,
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this Adapter owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Global low-battery threshold in percent.
+    pub low_battery_percent: f64,
+    /// Global silence threshold in seconds.
+    pub stale_after_secs: u64,
+    /// Period of the evaluation loop, in milliseconds.
+    pub evaluate_interval_ms: u64,
+    /// Milestones at which `health.time_in_state@1` is republished.
+    pub time_in_state_milestones_secs: Vec<u64>,
+    /// Configured batteries, with metadata for the shopping list.
+    pub batteries: Vec<HealthBatterySection>,
+    /// Explicitly watched Things.
+    pub watches: Vec<HealthWatchSection>,
+    /// Flows whose targets are audited.
+    pub audit_flows: Vec<HealthAuditFlowSection>,
+    /// Rooms whose device lists are audited.
+    pub audit_rooms: Vec<HealthAuditRoomSection>,
+    /// Things whose current state is timed.
+    pub state_trackers: Vec<HealthStateTrackerSection>,
+    /// Path prefixes excluded from the unroomed-Thing report.
+    pub audit_ignore_prefixes: Vec<String>,
+}
+
+impl Default for HealthSection {
+    fn default() -> Self {
+        let base = totem_adapter_health::HealthConfig::default();
+        Self {
+            enabled: false,
+            name: base.adapter_name,
+            // `/adapters` is reserved for daemon-managed Adapter principals, so the daemon
+            // section defaults to a house path that the shared prefix policy accepts.
+            owned_prefix: "/health".to_owned(),
+            low_battery_percent: base.low_battery_percent,
+            stale_after_secs: base.stale_after_secs,
+            evaluate_interval_ms: base.evaluate_interval_ms,
+            time_in_state_milestones_secs: base.time_in_state_milestones_secs,
+            batteries: Vec::new(),
+            watches: Vec::new(),
+            audit_flows: Vec::new(),
+            audit_rooms: Vec::new(),
+            state_trackers: Vec::new(),
+            audit_ignore_prefixes: base.audit_ignore_prefixes,
+        }
+    }
+}
+
+impl HealthSection {
+    /// Builds the adapter configuration this section describes.
+    pub(crate) fn to_adapter_config(&self) -> totem_adapter_health::HealthConfig {
+        let mut config = totem_adapter_health::HealthConfig::new(self.owned_prefix.trim());
+        config.adapter_name = self.name.trim().to_owned();
+        config.low_battery_percent = self.low_battery_percent;
+        config.stale_after_secs = self.stale_after_secs;
+        config.evaluate_interval_ms = self.evaluate_interval_ms;
+        config.time_in_state_milestones_secs = self.time_in_state_milestones_secs.clone();
+        config.batteries = self
+            .batteries
+            .iter()
+            .map(|battery| {
+                let mut entry = totem_adapter_health::BatteryConfig::new(
+                    battery.path.trim(),
+                    battery.name.trim(),
+                    battery.battery_type.trim(),
+                    battery.quantity,
+                );
+                if let Some(iso) = battery.last_replaced_iso.as_deref() {
+                    entry = entry.with_last_replaced_iso(iso.trim());
+                }
+                if let Some(percent) = battery.low_threshold_percent {
+                    entry = entry.with_low_threshold_percent(percent);
+                }
+                if let Some(secs) = battery.stale_after_secs {
+                    entry = entry.with_stale_after_secs(secs);
+                }
+                entry
+            })
+            .collect();
+        config.watches = self
+            .watches
+            .iter()
+            .map(|watch| {
+                let mut entry =
+                    totem_adapter_health::WatchConfig::new(watch.path.trim(), watch.name.trim());
+                if let Some(secs) = watch.stale_after_secs {
+                    entry = entry.with_stale_after_secs(secs);
+                }
+                entry
+            })
+            .collect();
+        config.audit_flows = self
+            .audit_flows
+            .iter()
+            .map(|flow| {
+                totem_adapter_health::AuditFlowConfig::new(flow.id.trim(), flow.name.trim())
+                    .with_target_paths(flow.target_paths.iter().map(|path| path.trim()))
+            })
+            .collect();
+        config.audit_rooms = self
+            .audit_rooms
+            .iter()
+            .map(|room| {
+                totem_adapter_health::AuditRoomConfig::new(room.id.trim(), room.name.trim())
+                    .with_device_paths(room.device_paths.iter().map(|path| path.trim()))
+            })
+            .collect();
+        config.state_trackers = self
+            .state_trackers
+            .iter()
+            .map(|tracker| {
+                totem_adapter_health::StateTrackerConfig::new(
+                    tracker.path.trim(),
+                    tracker.name.trim(),
+                )
+            })
+            .collect();
+        config.audit_ignore_prefixes = self
+            .audit_ignore_prefixes
+            .iter()
+            .map(|prefix| prefix.trim().to_owned())
+            .collect();
+        config
+    }
+}
+
+/// One battery-powered Thing in the health inventory.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct HealthBatterySection {
+    /// Thing path that publishes `battery@1`.
+    pub path: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Battery chemistry or cell label, for example `CR2032`, `AA` or `AAA`.
+    pub battery_type: String,
+    /// Number of cells the device needs.
+    pub quantity: u32,
+    /// RFC 3339 timestamp of the last replacement, if known.
+    pub last_replaced_iso: Option<String>,
+    /// Per-device low-battery threshold in percent.
+    pub low_threshold_percent: Option<f64>,
+    /// Per-device silence threshold in seconds.
+    pub stale_after_secs: Option<u64>,
+}
+
+impl Default for HealthBatterySection {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            name: String::new(),
+            battery_type: String::new(),
+            quantity: 1,
+            last_replaced_iso: None,
+            low_threshold_percent: None,
+            stale_after_secs: None,
+        }
+    }
+}
+
+/// One explicitly watched Thing in the health inventory.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct HealthWatchSection {
+    /// Thing path whose activity resets the silence timer.
+    pub path: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Silence threshold in seconds; `None` uses the adapter default.
+    pub stale_after_secs: Option<u64>,
+}
+
+/// One Flow audited by the health Adapter.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct HealthAuditFlowSection {
+    /// Stable Flow identifier.
+    pub id: String,
+    /// Human-readable Flow name.
+    pub name: String,
+    /// Thing paths the Flow is expected to target.
+    pub target_paths: Vec<String>,
+}
+
+/// One Room audited by the health Adapter.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct HealthAuditRoomSection {
+    /// Stable Room identifier.
+    pub id: String,
+    /// Human-readable Room name.
+    pub name: String,
+    /// Thing paths the Room claims.
+    pub device_paths: Vec<String>,
+}
+
+/// One Thing whose current state the health Adapter times.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct HealthStateTrackerSection {
+    /// Thing path to track.
+    pub path: String,
+    /// Human-readable display name.
+    pub name: String,
+}
+
+/// Weekly time-block and waste collection Adapter settings.
+///
+/// A schedule dispatches arbitrary Requests when a slot or reminder fires, so this section is
+/// refused under [`SafetyProfile::SideBySideReadonly`].
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct SchedulerSection {
+    /// Whether the Adapter is started.
+    pub enabled: bool,
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this Adapter owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Weekly time-block schedules.
+    pub schedules: Vec<totem_adapter_scheduler::ScheduleConfig>,
+    /// Waste collection schedules.
+    pub waste_schedules: Vec<totem_adapter_scheduler::WasteScheduleConfig>,
+}
+
+impl Default for SchedulerSection {
+    fn default() -> Self {
+        let base = totem_adapter_scheduler::SchedulerConfig::default();
+        Self {
+            enabled: false,
+            name: base.adapter_name,
+            owned_prefix: base.owned_prefix,
+            schedules: base.schedules,
+            waste_schedules: base.waste_schedules,
+        }
+    }
+}
+
+impl SchedulerSection {
+    /// Builds the adapter configuration this section describes.
+    pub(crate) fn to_adapter_config(&self) -> totem_adapter_scheduler::SchedulerConfig {
+        let mut config = totem_adapter_scheduler::SchedulerConfig::new()
+            .with_adapter_name(self.name.trim())
+            .with_owned_prefix(self.owned_prefix.trim());
+        config.schedules = self.schedules.clone();
+        config.waste_schedules = self.waste_schedules.clone();
+        config
+    }
+}
+
+/// Room-level BLE room-presence Adapter settings.
+///
+/// The Adapter maps advertisements an existing BLE source already publishes to room occupancy,
+/// so this section is safe under [`SafetyProfile::SideBySideReadonly`].
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoomPresenceSection {
+    /// Whether the Adapter is started.
+    pub enabled: bool,
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this Adapter owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Glob a BLE source publishes `ble.advertisement@1` under; `None` reads no bus feed.
+    pub bus_source_glob: Option<String>,
+    /// Selected RSSI smoothing strategy.
+    pub smoothing: RoomPresenceSmoothingSection,
+    /// A scanner reading older than this many seconds stops counting toward a fix.
+    pub stale_after_secs: u64,
+    /// How long a challenger room must stay ahead before it becomes the assigned room.
+    pub dwell_secs: u64,
+    /// How much closer a challenger must be, in metres, to start a room change.
+    pub distance_margin_m: f64,
+    /// Distances are clamped to this many metres.
+    pub max_distance_m: f64,
+    /// Interval between expiry and dwell evaluations, in whole seconds.
+    pub tick_every_secs: u64,
+    /// Configured BLE scanners and the room each covers.
+    pub scanners: Vec<RoomPresenceScannerSection>,
+    /// Devices this Adapter tracks.
+    pub devices: Vec<RoomPresenceDeviceSection>,
+}
+
+impl Default for RoomPresenceSection {
+    fn default() -> Self {
+        let base = totem_adapter_room_presence::RoomPresenceAdapterConfig::default();
+        Self {
+            enabled: false,
+            name: base.adapter_name,
+            owned_prefix: base.owned_prefix,
+            bus_source_glob: base.bus_source_glob,
+            smoothing: RoomPresenceSmoothingSection::Kalman {
+                process_noise: 0.25,
+                measurement_noise: 6.0,
+                initial_variance: 16.0,
+            },
+            stale_after_secs: base.core.stale_after_secs,
+            dwell_secs: base.core.dwell_secs,
+            distance_margin_m: base.core.distance_margin_m,
+            max_distance_m: base.core.max_distance_m,
+            tick_every_secs: base.tick_every_secs,
+            scanners: Vec::new(),
+            devices: Vec::new(),
+        }
+    }
+}
+
+impl RoomPresenceSection {
+    /// Builds the adapter configuration this section describes.
+    pub(crate) fn to_adapter_config(
+        &self,
+    ) -> totem_adapter_room_presence::RoomPresenceAdapterConfig {
+        let core = totem_adapter_room_presence::RoomPresenceConfig {
+            scanners: self
+                .scanners
+                .iter()
+                .map(|scanner| {
+                    let mut entry = totem_adapter_room_presence::ScannerConfig::new(
+                        scanner.id.trim(),
+                        scanner.room.trim(),
+                    )
+                    .with_tx_power_dbm(scanner.tx_power_dbm)
+                    .with_path_loss_exponent(scanner.path_loss_exponent)
+                    .with_calibration_offset_db(scanner.calibration_offset_db);
+                    if let (Some(x_m), Some(y_m)) = (scanner.position_x_m, scanner.position_y_m) {
+                        entry = entry.with_position_m(x_m, y_m);
+                    }
+                    entry
+                })
+                .collect(),
+            devices: self
+                .devices
+                .iter()
+                .map(|device| {
+                    let mut entry =
+                        totem_adapter_room_presence::TrackedDevice::new(device.id.trim());
+                    if let Some(address) = device.address.as_deref() {
+                        entry = entry.with_address(address.trim());
+                    }
+                    if let Some(tag) = device.irk_tag.as_deref() {
+                        entry = entry.with_irk_tag(tag.trim());
+                    }
+                    entry
+                })
+                .collect(),
+            smoothing: self.smoothing.to_core(),
+            stale_after_secs: self.stale_after_secs,
+            dwell_secs: self.dwell_secs,
+            distance_margin_m: self.distance_margin_m,
+            max_distance_m: self.max_distance_m,
+        };
+        let mut config = totem_adapter_room_presence::RoomPresenceAdapterConfig::new()
+            .with_name(self.name.trim())
+            .with_owned_prefix(self.owned_prefix.trim())
+            .with_core(core)
+            .with_tick_every_secs(self.tick_every_secs);
+        match self.bus_source_glob.as_deref() {
+            Some(glob) => config = config.with_bus_source(glob.trim()),
+            None => config = config.without_bus_source(),
+        }
+        config
+    }
+}
+
+/// One configured BLE scanner in the room-presence section.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoomPresenceScannerSection {
+    /// Stable source identifier carried by `ble.advertisement@1`.
+    pub id: String,
+    /// Room slug this scanner covers, `[a-z0-9_-]{1,32}`.
+    pub room: String,
+    /// Reference RSSI in dBm at one metre.
+    pub tx_power_dbm: f64,
+    /// Path-loss exponent for this scanner's environment.
+    pub path_loss_exponent: f64,
+    /// Offset in dB added to the reference power to correct a scanner-specific bias.
+    pub calibration_offset_db: f64,
+    /// Optional x position on the deployment's local indoor plane.
+    pub position_x_m: Option<f64>,
+    /// Optional y position on the deployment's local indoor plane.
+    pub position_y_m: Option<f64>,
+}
+
+impl Default for RoomPresenceScannerSection {
+    fn default() -> Self {
+        let base = totem_adapter_room_presence::ScannerConfig::new("", "");
+        Self {
+            id: base.id,
+            room: base.room,
+            tx_power_dbm: base.tx_power_dbm,
+            path_loss_exponent: base.path_loss_exponent,
+            calibration_offset_db: base.calibration_offset_db,
+            position_x_m: None,
+            position_y_m: None,
+        }
+    }
+}
+
+/// One tracked device in the room-presence section.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoomPresenceDeviceSection {
+    /// Slug used in this Adapter's paths and payloads.
+    pub id: String,
+    /// Public Bluetooth address, in any accepted spelling.
+    pub address: Option<String>,
+    /// Opaque tag an upstream source attaches to a rotating address.
+    pub irk_tag: Option<String>,
+}
+
+/// RSSI smoothing selection for the room-presence section.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RoomPresenceSmoothingSection {
+    /// Exponentially weighted moving average with a weight in `(0, 1]`.
+    Ewma {
+        /// Weight of the newest measurement.
+        alpha: f64,
+    },
+    /// Scalar Kalman filter over RSSI.
+    Kalman {
+        /// Process noise added to the variance on every step.
+        process_noise: f64,
+        /// Measurement noise of one RSSI sample.
+        measurement_noise: f64,
+        /// Variance assigned before the first measurement.
+        initial_variance: f64,
+    },
+}
+
+impl RoomPresenceSmoothingSection {
+    /// Converts this section value to the adapter's smoothing value.
+    pub(crate) fn to_core(&self) -> totem_adapter_room_presence::RssiSmoothing {
+        match *self {
+            Self::Ewma { alpha } => totem_adapter_room_presence::RssiSmoothing::Ewma { alpha },
+            Self::Kalman {
+                process_noise,
+                measurement_noise,
+                initial_variance,
+            } => totem_adapter_room_presence::RssiSmoothing::Kalman {
+                process_noise,
+                measurement_noise,
+                initial_variance,
+            },
+        }
+    }
+}
+
+fn validate_alarm_section(
+    section: &AlarmSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    if !section.enabled {
+        return Ok(());
+    }
+    require_adapter_name(&section.name, "alarm.name", adapter_names)?;
+    require_totem_path(&section.owned_prefix, "alarm.owned_prefix")?;
+    require_owned_prefix_outside_reserved(&section.owned_prefix, "alarm.owned_prefix")?;
+    section
+        .to_adapter_config()
+        .validate()
+        .map_err(|err| ConfigError::Validation(format!("[alarm] {err}")))
+}
+
+fn validate_adaptive_lighting_section(
+    section: &AdaptiveLightingSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    if !section.enabled {
+        return Ok(());
+    }
+    require_adapter_name(&section.name, "adaptive_lighting.name", adapter_names)?;
+    require_totem_path(&section.owned_prefix, "adaptive_lighting.owned_prefix")?;
+    require_owned_prefix_outside_reserved(&section.owned_prefix, "adaptive_lighting.owned_prefix")?;
+    section
+        .to_adapter_config()
+        .validate()
+        .map_err(|err| ConfigError::Validation(format!("[adaptive_lighting] {err}")))
+}
+
+fn validate_powercalc_section(
+    section: &PowerCalcSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    if !section.enabled {
+        return Ok(());
+    }
+    require_adapter_name(&section.name, "powercalc.name", adapter_names)?;
+    require_totem_path(&section.owned_prefix, "powercalc.owned_prefix")?;
+    require_owned_prefix_outside_reserved(&section.owned_prefix, "powercalc.owned_prefix")?;
+    section
+        .to_adapter_config()
+        .validate()
+        .map_err(|err| ConfigError::Validation(format!("[powercalc] {err}")))
+}
+
+fn validate_health_section(
+    section: &HealthSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    if !section.enabled {
+        return Ok(());
+    }
+    require_adapter_name(&section.name, "health.name", adapter_names)?;
+    require_totem_path(&section.owned_prefix, "health.owned_prefix")?;
+    require_owned_prefix_outside_reserved(&section.owned_prefix, "health.owned_prefix")?;
+    section
+        .to_adapter_config()
+        .validate()
+        .map_err(|err| ConfigError::Validation(format!("[health] {err}")))
+}
+
+fn validate_scheduler_section(
+    section: &SchedulerSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    if !section.enabled {
+        return Ok(());
+    }
+    require_adapter_name(&section.name, "scheduler.name", adapter_names)?;
+    require_totem_path(&section.owned_prefix, "scheduler.owned_prefix")?;
+    require_owned_prefix_outside_reserved(&section.owned_prefix, "scheduler.owned_prefix")?;
+    section
+        .to_adapter_config()
+        .validate()
+        .map_err(|err| ConfigError::Validation(format!("[scheduler] {err}")))
+}
+
+fn validate_room_presence_section(
+    section: &RoomPresenceSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    if !section.enabled {
+        return Ok(());
+    }
+    require_adapter_name(&section.name, "room_presence.name", adapter_names)?;
+    require_totem_path(&section.owned_prefix, "room_presence.owned_prefix")?;
+    require_owned_prefix_outside_reserved(&section.owned_prefix, "room_presence.owned_prefix")?;
+    for (index, scanner) in section.scanners.iter().enumerate() {
+        if scanner.position_x_m.is_some() != scanner.position_y_m.is_some() {
+            return Err(ConfigError::Validation(format!(
+                "room_presence.scanners[{index}] must set both position_x_m and position_y_m, or neither"
+            )));
+        }
+    }
+    let config = section.to_adapter_config();
+    match config.validate() {
+        Ok(()) => Ok(()),
+        Err(err) => Err(ConfigError::Validation(format!("[room_presence] {err}"))),
+    }
+}
+
 fn validate_tuya_section(
     section: &TuyaSection,
     adapter_names: &mut HashSet<String>,
@@ -8482,6 +9410,18 @@ owned_prefix = "/adapters/ha-bridge"
             "vacuum",
             "[vacuum]\nenabled = true\n\n[[vacuum.robots]]\nname = \"unit-vacuum\"\nowned_prefix = \"/vacuum/unit\"\ndevice_base_url = \"http://192.168.0.88\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
         ),
+        (
+            "alarm",
+            "[alarm]\nenabled = true\nname = \"unit-alarm\"\nowned_prefix = \"/security\"\n",
+        ),
+        (
+            "adaptive_lighting",
+            "[adaptive_lighting]\nenabled = true\nname = \"unit-adaptive\"\nowned_prefix = \"/adaptive\"\n\n[[adaptive_lighting.zones]]\nname = \"living\"\n\n[[adaptive_lighting.zones.lights]]\npath = \"/lights/lamp\"\n",
+        ),
+        (
+            "scheduler",
+            "[scheduler]\nenabled = true\nname = \"unit-scheduler\"\nowned_prefix = \"/automation\"\n",
+        ),
     ];
 
     /// A Vault-enabled base document every Wave 2 section is layered onto.
@@ -8807,6 +9747,29 @@ name = "unit-ups"
 owned_prefix = "/ups/unit"
 targets = ["192.168.0.93"]
 allowed_cidrs = ["192.168.0.0/16"]
+
+[powercalc]
+enabled = true
+name = "unit-powercalc"
+owned_prefix = "/powercalc"
+
+[health]
+enabled = true
+name = "unit-health"
+owned_prefix = "/health"
+
+[room_presence]
+enabled = true
+name = "unit-room-presence"
+owned_prefix = "/room-presence"
+
+[[room_presence.scanners]]
+id = "scanner-kitchen"
+room = "kitchen"
+
+[[room_presence.devices]]
+id = "phone"
+address = "AA:BB:CC:DD:EE:01"
 "#;
         let config = DaemonConfig::from_toml_str_with_env(raw, secret_env_lookup)
             .expect("passive sections are allowed under side_by_side_readonly");
@@ -8821,6 +9784,9 @@ allowed_cidrs = ["192.168.0.0/16"]
         assert!(config.frigate.as_ref().is_some_and(|s| s.enabled));
         assert!(config.solar.as_ref().is_some_and(|s| s.enabled));
         assert!(config.ups.as_ref().is_some_and(|s| s.enabled));
+        assert!(config.powercalc.as_ref().is_some_and(|s| s.enabled));
+        assert!(config.health.as_ref().is_some_and(|s| s.enabled));
+        assert!(config.room_presence.as_ref().is_some_and(|s| s.enabled));
 
         // The same passive set must still be refused when a single write Adapter
         // sneaks in next to it.

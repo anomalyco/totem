@@ -1,0 +1,20 @@
+[package]
+name = "totem-adapter-powercalc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room virtual power and energy estimator: a pure-FP power model library and trapezoidal/left-Riemann integrator (fixed, linear, colour-temperature LUT, multi-state and group-sum models) that estimates watts and cumulative kWh for devices without a smart plug, plus a thin async totem-core Adapter shell emitting byte-compatible power@1 and energy@1 Facts."
+
+[dependencies]
+chrono.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }
+
+[dev-dependencies]
+totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }

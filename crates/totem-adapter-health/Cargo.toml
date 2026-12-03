@@ -1,0 +1,23 @@
+[package]
+name = "totem-adapter-health"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room smart-home hygiene and diagnostics adapter for Totem: battery inventory, low-battery alerts and shopping lists, stale-Thing watchdog, orphan/dangling-reference auditor and time-in-state tracking, built around a pure-functional HealthAuditorReducer and a thin async totem-core Adapter shell."
+
+[dependencies]
+chrono.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }
+totem-core = { path = "../totem-core" }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }
+totem-core = { path = "../totem-core" }

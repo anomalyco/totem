@@ -3388,6 +3388,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
+name = "totem-adapter-adaptive-lighting"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
+ "totem-adapter-sdk",
+ "tracing",
+]
+
+[[package]]
 name = "totem-adapter-aladdin"
 version = "0.1.0"
 dependencies = [
@@ -3400,6 +3412,23 @@ dependencies = [
  "tokio",
  "totem-adapter-sdk",
  "totem-adapter-vault",
+]
+
+[[package]]
+name = "totem-adapter-alarm"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "totem-adapter-sdk",
+ "totem-core",
+ "tracing",
 ]
 
 [[package]]
@@ -3699,6 +3728,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-adapter-health"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "totem-adapter-sdk",
+ "totem-core",
+ "tracing",
+]
+
+[[package]]
 name = "totem-adapter-helpers"
 version = "0.1.0"
 dependencies = [
@@ -3937,6 +3981,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-adapter-powercalc"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "totem-adapter-sdk",
+ "tracing",
+]
+
+[[package]]
 name = "totem-adapter-presence"
 version = "0.1.0"
 dependencies = [
@@ -3971,6 +4029,34 @@ dependencies = [
  "totem-core",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "totem-adapter-room-presence"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "totem-adapter-ble",
+ "totem-adapter-sdk",
+ "totem-core",
+ "tracing",
+]
+
+[[package]]
+name = "totem-adapter-scheduler"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
+ "totem-adapter-sdk",
+ "tracing",
 ]
 
 [[package]]
@@ -4408,7 +4494,9 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "toml",
+ "totem-adapter-adaptive-lighting",
  "totem-adapter-aladdin",
+ "totem-adapter-alarm",
  "totem-adapter-appletv",
  "totem-adapter-backup",
  "totem-adapter-ble",
@@ -4426,6 +4514,7 @@ dependencies = [
  "totem-adapter-flow",
  "totem-adapter-frigate",
  "totem-adapter-ha-bridge",
+ "totem-adapter-health",
  "totem-adapter-helpers",
  "totem-adapter-homekit",
  "totem-adapter-homekit-controller",
@@ -4439,8 +4528,11 @@ dependencies = [
  "totem-adapter-media",
  "totem-adapter-mqtt",
  "totem-adapter-notify",
+ "totem-adapter-powercalc",
  "totem-adapter-presence",
  "totem-adapter-recorder",
+ "totem-adapter-room-presence",
+ "totem-adapter-scheduler",
  "totem-adapter-sdk",
  "totem-adapter-setup",
  "totem-adapter-shelly",

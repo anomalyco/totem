@@ -91,6 +91,12 @@ totem-adapter-ev = { path = "../totem-adapter-ev" }
 totem-adapter-irrigation = { path = "../totem-adapter-irrigation" }
 totem-adapter-vacuum = { path = "../totem-adapter-vacuum" }
 totem-adapter-ups = { path = "../totem-adapter-ups" }
+totem-adapter-alarm = { path = "../totem-adapter-alarm" }
+totem-adapter-adaptive-lighting = { path = "../totem-adapter-adaptive-lighting" }
+totem-adapter-powercalc = { path = "../totem-adapter-powercalc" }
+totem-adapter-health = { path = "../totem-adapter-health" }
+totem-adapter-scheduler = { path = "../totem-adapter-scheduler" }
+totem-adapter-room-presence = { path = "../totem-adapter-room-presence" }
 url.workspace = true
 
 [dev-dependencies]

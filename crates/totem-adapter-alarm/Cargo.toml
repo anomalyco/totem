@@ -1,0 +1,32 @@
+[package]
+name = "totem-adapter-alarm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room Alarmo-parity security and alarm panel adapter for Totem: a pure-functional alarm reducer (disarmed/armed_home/armed_away/armed_night/armed_vacation/arming/pending/triggered/panic, configurable perimeter/interior/24h zones, salted-SHA-256 PIN slots with constant-time verification and lockout, explicit-tick exit and entry delays) plus a thin async totem-core Adapter shell that emits HomeKit Security System 7E compatible security_system@1 state and alarm.event@1 facts."
+
+[features]
+default = ["host"]
+host = [
+    "dep:chrono",
+    "dep:parking_lot",
+    "dep:tokio",
+    "dep:tracing",
+]
+
+[dependencies]
+chrono = { workspace = true, optional = true }
+parking_lot = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, optional = true }
+totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }
+totem-core = { path = "../totem-core" }
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio.workspace = true
