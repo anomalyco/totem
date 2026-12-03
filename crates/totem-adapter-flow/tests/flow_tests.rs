@@ -126,6 +126,7 @@ fn flow_spec_serde_and_pure_transforms_work() {
                 },
             ],
         },
+        conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitFact {
             target_path: p("/alerts/high"),
             schema: schema("alert@1"),
@@ -312,6 +313,7 @@ fn flow_spec_validates_window_and_deadline_bounds() {
             key_pointer: None,
             mode: DebounceMode::Leading,
         },
+        conditions: Vec::new(),
         emit_actions: vec![base_action.clone()],
     };
     assert!(bad_zero_window.validate().is_err());
@@ -335,6 +337,7 @@ fn flow_spec_validates_window_and_deadline_bounds() {
         )),
         filter_predicates: vec![],
         transform: TransformSpec::Identity,
+        conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitRequest {
             target_path: p("/actuators/a1"),
             schema: schema("cmd@1"),
@@ -346,6 +349,7 @@ fn flow_spec_validates_window_and_deadline_bounds() {
     assert!(bad_zero_deadline.validate().is_err());
 
     let bad_huge_deadline = FlowSpec {
+        conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitRequest {
             target_path: p("/actuators/a1"),
             schema: schema("cmd@1"),
@@ -572,6 +576,7 @@ async fn e2e_a_trigger_transform_request_confirmation_preserves_causality_and_pr
                 },
             ],
         },
+        conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitRequest {
             target_path: p("/actuators/valve-1"),
             schema: schema("actuator.set.request@1"),
@@ -894,6 +899,7 @@ async fn e2e_b_clock_tick_to_poller_to_flow_is_indistinguishable_from_push() {
                 "value": "{{payload.value}}"
             }),
         },
+        conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitFact {
             target_path: p("/alerts/reading-high"),
             schema: schema("alert@1"),
@@ -989,6 +995,7 @@ async fn e2e_c_flow_cycle_a_to_b_to_a_is_cleanly_terminated_by_core_hop_count() 
         )),
         filter_predicates: vec![],
         transform: TransformSpec::Identity,
+        conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitFact {
             target_path: p("/cycle/b"),
             schema: schema("pong@1"),
@@ -1007,6 +1014,7 @@ async fn e2e_c_flow_cycle_a_to_b_to_a_is_cleanly_terminated_by_core_hop_count() 
         )),
         filter_predicates: vec![],
         transform: TransformSpec::Identity,
+        conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitFact {
             target_path: p("/cycle/a"),
             schema: schema("ping@1"),
@@ -1025,6 +1033,7 @@ async fn e2e_c_flow_cycle_a_to_b_to_a_is_cleanly_terminated_by_core_hop_count() 
         )),
         filter_predicates: vec![],
         transform: TransformSpec::Identity,
+        conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitFact {
             target_path: p("/healthy/out"),
             schema: schema("ok@1"),
@@ -1152,6 +1161,7 @@ async fn trailing_debounce_collapses_burst_and_preserves_latest_causality() {
             key_pointer: None,
             mode: DebounceMode::Trailing,
         },
+        conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitFact {
             target_path: p("/debounced/out"),
             schema: schema("reading@1"),
@@ -1292,6 +1302,7 @@ async fn security_fable_1_rejects_unauthorized_and_llm_upsert_and_propagates_ins
         )),
         filter_predicates: vec![],
         transform: TransformSpec::Identity,
+        conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitFact {
             target_path: p("/sandbox/out"),
             schema: schema("alert@1"),
@@ -1342,6 +1353,7 @@ async fn security_fable_1_rejects_unauthorized_and_llm_upsert_and_propagates_ins
 
     // 3. Scoped LLM principal attempting to target `/critical/out` outside its scope is rejected.
     let out_of_scope_spec = FlowSpec {
+        conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitFact {
             target_path: p("/critical/out"),
             schema: schema("alert@1"),
@@ -1464,6 +1476,7 @@ async fn security_fable_2_coalesce_preserves_accumulated_taint_across_later_clea
             fields: vec!["external_note".to_string(), "local_temp".to_string()],
             emit_on_change_only: false,
         },
+        conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitFact {
             target_path: p("/state/merged"),
             schema: schema("merged@1"),
@@ -1555,6 +1568,7 @@ async fn security_fable_5_unresolved_target_path_is_skipped_without_fallback() {
         )),
         filter_predicates: vec![],
         transform: TransformSpec::Identity,
+        conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitFact {
             target_path: p("/unmounted/ghost"),
             schema: schema("alert@1"),
@@ -1661,6 +1675,7 @@ fn time_of_day_predicate_supports_exact_utc_fixed_offset_and_overnight_windows()
         )),
         filter_predicates: vec![pred],
         transform: TransformSpec::Identity,
+        conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitFact {
             target_path: p("/alerts/out"),
             schema: schema("alert@1"),
@@ -1729,6 +1744,7 @@ async fn hold_transform_fires_after_5m_and_cancels_cleanly_using_virtual_clock()
                 },
             ],
         },
+        conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitFact {
             target_path: p("/areas/garage/lights/overhead"),
             schema: schema("switch@1"),

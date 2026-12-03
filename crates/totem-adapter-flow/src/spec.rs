@@ -8,6 +8,7 @@ use totem_core::{
     SchemaName, MAX_REQUEST_DEADLINE_MS,
 };
 
+pub use crate::conditions::StateCondition;
 use crate::script::{validate_script, ExecutionMode, ScriptStep};
 
 /// Management request/response schema names owned by the Flow Engine Adapter.
@@ -19,6 +20,9 @@ pub const FLOW_LIST_REQUEST_SCHEMA: &str = "flow.list.request@1";
 pub const FLOW_LIST_RESPONSE_SCHEMA: &str = "flow.list.response@1";
 /// Fact emitted on the adapter's own path whenever a multi-step Script run finishes.
 pub const FLOW_SCRIPT_RUN_SCHEMA: &str = "flow.script.run@1";
+/// Request to run a flow's actions now, without waiting for its trigger.
+pub const FLOW_RUN_REQUEST_SCHEMA: &str = "flow.run.request@1";
+pub const FLOW_RUN_RESPONSE_SCHEMA: &str = "flow.run.response@1";
 
 /// Minimum allowed debounce window in milliseconds.
 pub const MIN_DEBOUNCE_WINDOW_MS: u64 = 1;
@@ -50,6 +54,12 @@ pub const MAX_EMIT_ACTIONS: usize = 64;
 /// Maximum number of filter predicates permitted in a single `FlowSpec`.
 pub const MAX_FILTER_PREDICATES: usize = 64;
 
+/// Maximum number of state conditions permitted in a single `FlowSpec`.
+pub const MAX_FLOW_CONDITIONS: usize = 16;
+
+/// Largest window, either side of the event, a `timestamp_ahead` predicate may look (2 days).
+pub const MAX_TIMESTAMP_AHEAD_MS: u64 = 172_800_000;
+
 pub fn flow_upsert_request_schema_name() -> SchemaName {
     SchemaName::parse(FLOW_UPSERT_REQUEST_SCHEMA).expect("static schema valid")
 }
@@ -76,6 +86,14 @@ pub fn flow_list_response_schema_name() -> SchemaName {
 
 pub fn flow_script_run_schema_name() -> SchemaName {
     SchemaName::parse(FLOW_SCRIPT_RUN_SCHEMA).expect("static schema valid")
+}
+
+pub fn flow_run_request_schema_name() -> SchemaName {
+    SchemaName::parse(FLOW_RUN_REQUEST_SCHEMA).expect("static schema valid")
+}
+
+pub fn flow_run_response_schema_name() -> SchemaName {
+    SchemaName::parse(FLOW_RUN_RESPONSE_SCHEMA).expect("static schema valid")
 }
 
 /// Returns all schema descriptors registered by the Flow Engine Adapter.
@@ -116,6 +134,19 @@ pub fn flow_management_schemas() -> Vec<Schema> {
             json!({ "type": "object", "required": ["flows"] }),
         )
         .with_description("Response containing active declarative FlowSpecs"),
+        Schema::new(
+            flow_run_request_schema_name(),
+            json!({ "type": "object", "required": ["id"] }),
+        )
+        .with_safety(SafetyClass::Standard)
+        .with_description(
+            "Request to run an installed flow's actions now, optionally only when its conditions hold",
+        ),
+        Schema::new(
+            flow_run_response_schema_name(),
+            json!({ "type": "object", "required": ["ok", "id", "ran"] }),
+        )
+        .with_description("Confirmation response for flow.run.request@1"),
     ];
     schemas.push(
         Schema::new(
@@ -192,6 +223,45 @@ pub enum TimeZoneSpec {
     FixedOffset { offset_minutes: i32 },
 }
 
+/// A day of the week for [`FilterPredicate::DayOfWeek`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DayOfWeek {
+    Mon,
+    Tue,
+    Wed,
+    Thu,
+    Fri,
+    Sat,
+    Sun,
+}
+
+impl DayOfWeek {
+    /// Every day, Monday first.
+    pub const ALL: [DayOfWeek; 7] = [
+        Self::Mon,
+        Self::Tue,
+        Self::Wed,
+        Self::Thu,
+        Self::Fri,
+        Self::Sat,
+        Self::Sun,
+    ];
+
+    /// The day for a `chrono` weekday.
+    pub fn from_chrono(day: chrono::Weekday) -> Self {
+        match day {
+            chrono::Weekday::Mon => Self::Mon,
+            chrono::Weekday::Tue => Self::Tue,
+            chrono::Weekday::Wed => Self::Wed,
+            chrono::Weekday::Thu => Self::Thu,
+            chrono::Weekday::Fri => Self::Fri,
+            chrono::Weekday::Sat => Self::Sat,
+            chrono::Weekday::Sun => Self::Sun,
+        }
+    }
+}
+
 /// Data-driven predicate evaluated purely over an incoming `Event`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -243,6 +313,24 @@ pub enum FilterPredicate {
         #[serde(default)]
         timezone: TimeZoneSpec,
         /// Optional JSON pointer or dot-path in `event.payload` holding an RFC 3339 timestamp.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timestamp_pointer: Option<String>,
+    },
+    /// Event timestamp falls on one of `days` (read the same way as [`Self::TimeOfDay`]).
+    DayOfWeek {
+        days: Vec<DayOfWeek>,
+        #[serde(default)]
+        timezone: TimeZoneSpec,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timestamp_pointer: Option<String>,
+    },
+    /// The RFC 3339 timestamp at `pointer` lies between `from_ms` (inclusive) and `to_ms`
+    /// (exclusive) after the event's own time, e.g. a forecast crossing that is about to
+    /// happen. The event's time is read the same way as [`Self::TimeOfDay`].
+    TimestampAhead {
+        pointer: String,
+        from_ms: i64,
+        to_ms: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timestamp_pointer: Option<String>,
     },
@@ -461,6 +549,12 @@ pub struct FlowSpec {
     pub filter_predicates: Vec<FilterPredicate>,
     #[serde(default)]
     pub transform: TransformSpec,
+    /// Checks on the home's current state (the sun, other devices, the time) made when the
+    /// flow is about to run its actions, after the trigger and any hold have fired. All must
+    /// hold; a state that has not been observed yet never holds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<StateCondition>,
+    #[serde(default)]
     pub emit_actions: Vec<EmitAction>,
 }
 
@@ -470,11 +564,22 @@ impl FlowSpec {
         if self.id.trim().is_empty() {
             return Err("flow id must be non-empty".to_string());
         }
-        if self.emit_actions.is_empty() {
+        if self.emit_actions.is_empty() && !transform_script_acts(&self.transform) {
             return Err(format!(
-                "flow '{}' must declare at least one emit action",
+                "flow '{}' must declare at least one emit action or a script that acts",
                 self.id
             ));
+        }
+        if self.conditions.len() > MAX_FLOW_CONDITIONS {
+            return Err(format!(
+                "flow '{}' exceeds max conditions ({MAX_FLOW_CONDITIONS})",
+                self.id
+            ));
+        }
+        for condition in &self.conditions {
+            condition
+                .validate()
+                .map_err(|msg| format!("flow '{}': {msg}", self.id))?;
         }
         if self.emit_actions.len() > MAX_EMIT_ACTIONS {
             return Err(format!(
@@ -592,6 +697,28 @@ fn collect_transform_script_paths(spec: &TransformSpec, out: &mut Vec<Path>) {
     }
 }
 
+/// `true` when the transform's Script contains a step that does something (a request, a
+/// fact or a scene), so the flow acts even without `emit_actions`.
+fn transform_script_acts(spec: &TransformSpec) -> bool {
+    match spec {
+        TransformSpec::Script { steps } => crate::script::steps_act(steps),
+        TransformSpec::Pipeline { steps } => steps.iter().any(transform_script_acts),
+        _ => false,
+    }
+}
+
+/// The steps of the flow's Script, if it has one (it is always the last transform step).
+pub fn flow_script_steps(spec: &FlowSpec) -> Option<&[ScriptStep]> {
+    fn find(spec: &TransformSpec) -> Option<&[ScriptStep]> {
+        match spec {
+            TransformSpec::Script { steps } => Some(steps),
+            TransformSpec::Pipeline { steps } => steps.iter().find_map(find),
+            _ => None,
+        }
+    }
+    find(&spec.transform)
+}
+
 fn transform_has_script(spec: &TransformSpec) -> bool {
     match spec {
         TransformSpec::Script { .. } => true,
@@ -636,12 +763,26 @@ fn validate_predicate(pred: &FilterPredicate, depth: usize) -> Result<(), String
                     );
                 }
             }
-            if let TimeZoneSpec::FixedOffset { offset_minutes } = timezone {
-                if !(-MAX_TZ_OFFSET_MINUTES..=MAX_TZ_OFFSET_MINUTES).contains(offset_minutes) {
-                    return Err(format!(
-                        "time_of_day timezone offset_minutes ({offset_minutes}) must be within [-{MAX_TZ_OFFSET_MINUTES}, {MAX_TZ_OFFSET_MINUTES}]"
-                    ));
-                }
+            validate_timezone(timezone, "time_of_day")
+        }
+        FilterPredicate::DayOfWeek { days, timezone, .. } => {
+            if days.is_empty() || days.len() > 7 {
+                return Err("day_of_week days must list between 1 and 7 days".to_string());
+            }
+            validate_timezone(timezone, "day_of_week")
+        }
+        FilterPredicate::TimestampAhead { from_ms, to_ms, .. } => {
+            if from_ms >= to_ms {
+                return Err(format!(
+                    "timestamp_ahead from_ms ({from_ms}) must be less than to_ms ({to_ms})"
+                ));
+            }
+            if from_ms.unsigned_abs() > MAX_TIMESTAMP_AHEAD_MS
+                || to_ms.unsigned_abs() > MAX_TIMESTAMP_AHEAD_MS
+            {
+                return Err(format!(
+                    "timestamp_ahead bounds must be within {MAX_TIMESTAMP_AHEAD_MS} ms"
+                ));
             }
             Ok(())
         }
@@ -654,6 +795,17 @@ fn validate_predicate(pred: &FilterPredicate, depth: usize) -> Result<(), String
         }
         _ => Ok(()),
     }
+}
+
+fn validate_timezone(timezone: &TimeZoneSpec, op: &str) -> Result<(), String> {
+    if let TimeZoneSpec::FixedOffset { offset_minutes } = timezone {
+        if !(-MAX_TZ_OFFSET_MINUTES..=MAX_TZ_OFFSET_MINUTES).contains(offset_minutes) {
+            return Err(format!(
+                "{op} timezone offset_minutes ({offset_minutes}) must be within [-{MAX_TZ_OFFSET_MINUTES}, {MAX_TZ_OFFSET_MINUTES}]"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_transform(spec: &TransformSpec, depth: usize) -> Result<(), String> {
@@ -784,6 +936,42 @@ pub struct FlowListRequest {}
 pub struct FlowListResponse {
     pub ok: bool,
     pub flows: Vec<FlowSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Request payload for `flow.run.request@1`: run the flow's actions now.
+///
+/// The trigger and any hold are skipped. The flow's `conditions` are checked only when
+/// `check_conditions` is set. The actions run exactly as a triggered run would: as the
+/// engine's own principal, with the installer's provenance and the provenance of this
+/// request merged into every request they send.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowRunRequest {
+    pub id: String,
+    #[serde(default)]
+    pub check_conditions: bool,
+}
+
+/// Why a `flow.run.request@1` did not run the flow's actions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum FlowNotRun {
+    /// Condition number `condition` (0-based) did not hold.
+    ConditionNotMet { condition: usize },
+    /// An earlier run of this flow is still going and its execution mode drops new runs.
+    AlreadyRunning,
+}
+
+/// Response payload for `flow.run.response@1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowRunResponse {
+    pub ok: bool,
+    pub id: String,
+    /// `true` when the actions were started.
+    pub ran: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_run: Option<FlowNotRun>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

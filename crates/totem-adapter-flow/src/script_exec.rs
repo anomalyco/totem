@@ -36,6 +36,7 @@ use totem_core::{
 };
 
 use crate::clock::FlowClock;
+use crate::scene::{build_scene_activation_events, SceneSpec};
 use crate::eval::{evaluate_predicate_on_payload, render_string_template, render_template};
 use crate::script::{
     ScriptStep, MAX_SCRIPT_BACKOFF_MS, MAX_SCRIPT_BRANCHES, MAX_SCRIPT_DELAY_MS,
@@ -77,6 +78,12 @@ pub trait ScriptHost: Send + Sync + 'static {
         timeout_ms: u64,
         cancel: &mut watch::Receiver<bool>,
     ) -> Option<Event>;
+
+    /// The stored Scene `id` as it is right now, for `ActivateScene`. Hosts without a
+    /// Scene store answer `None`, so the step fails without sending anything.
+    fn scene(&self, _id: &str) -> Option<SceneSpec> {
+        None
+    }
 }
 
 /// One bounded observability record for a step that ran.
@@ -709,6 +716,81 @@ fn run_step<'a, 'c: 'a>(
                 }
             }
 
+            ScriptStep::ActivateScene {
+                scene_id,
+                deadline_ms,
+            } => {
+                let Some(scene) = ctx.host.scene(scene_id) else {
+                    let detail = format!("unknown scene {scene_id}");
+                    ctx.trace(index, step.label(), detail.clone(), false);
+                    ctx.error(format!("script activate_scene skipped: {detail}"));
+                    return StepResult::new(StepStatus::Failed, prov);
+                };
+                let bounded_deadline_ms = (*deadline_ms)
+                    .clamp(MIN_FLOW_REQUEST_DEADLINE_MS, MAX_FLOW_REQUEST_DEADLINE_MS)
+                    .min(ctx.remaining_ms().max(MIN_FLOW_REQUEST_DEADLINE_MS));
+                // The run's accumulated provenance and the installer's travel into every
+                // entry's request, on top of the Scene's own capture provenance.
+                let mut extras: Vec<Provenance> = Vec::with_capacity(ctx.extra.len() + 1);
+                extras.push(prov);
+                extras.extend_from_slice(ctx.extra);
+                let resolve = |path: &Path| ctx.host.resolve_path(path);
+                let plan = build_scene_activation_events(
+                    &scene,
+                    ctx.trigger,
+                    ctx.emitter,
+                    &resolve,
+                    &extras,
+                    bounded_deadline_ms,
+                );
+                let total = plan.events.len().saturating_add(plan.unresolved);
+                let mut confirmed = 0usize;
+                let mut cancel = cancel;
+                for event in plan.events {
+                    let submitted = tokio::select! {
+                        changed = cancel.changed() => {
+                            let _ = changed;
+                            ctx.mark_cancelled();
+                            ctx.trace(
+                                index,
+                                step.label(),
+                                format!("cancelled while activating scene {scene_id}"),
+                                false,
+                            );
+                            return StepResult::unknown(StepStatus::Stop, prov);
+                        }
+                        response = ctx.host.submit_request(event) => response,
+                    };
+                    match submitted {
+                        Ok(response) if matches!(response.kind, EventKind::Response { .. }) => {
+                            confirmed = confirmed.saturating_add(1);
+                        }
+                        Ok(response) => {
+                            if let EventKind::Rejection { reason, .. } = &response.kind {
+                                ctx.error(format!(
+                                    "scene {scene_id} request rejected for {}: {reason:?}",
+                                    response.path.as_str()
+                                ));
+                            }
+                        }
+                        Err(err) => ctx.error(format!("scene {scene_id} request failed: {err}")),
+                    }
+                }
+                let ok = confirmed == total && total > 0;
+                ctx.trace(
+                    index,
+                    step.label(),
+                    format!("activated scene {scene_id}: {confirmed} of {total} confirmed"),
+                    ok,
+                );
+                // A partly applied scene must not be resent by a Retry.
+                if ok {
+                    StepResult::new(StepStatus::Ok, prov)
+                } else {
+                    StepResult::unknown(StepStatus::Failed, prov)
+                }
+            }
+
             ScriptStep::Retry {
                 max_attempts,
                 backoff_ms,
@@ -875,6 +957,7 @@ mod tests {
         fact_failures: AtomicUsize,
         request_outcomes: Mutex<VecDeque<RequestOutcome>>,
         awaited: Mutex<VecDeque<Event>>,
+        scenes: Mutex<Vec<SceneSpec>>,
     }
 
     impl FakeHost {
@@ -888,6 +971,7 @@ mod tests {
                 fact_failures: AtomicUsize::new(0),
                 request_outcomes: Mutex::new(VecDeque::new()),
                 awaited: Mutex::new(VecDeque::new()),
+                scenes: Mutex::new(Vec::new()),
             }
         }
 
@@ -976,6 +1060,10 @@ mod tests {
                     Origin::Adapter,
                 )),
             }
+        }
+
+        fn scene(&self, id: &str) -> Option<SceneSpec> {
+            self.scenes.lock().iter().find(|scene| scene.id == id).cloned()
         }
 
         async fn wait_for_event(
@@ -1429,5 +1517,86 @@ mod tests {
             .traces
             .iter()
             .any(|t| !t.ok && t.detail.contains("Denied")));
+    }
+
+    fn movie_scene(capture_origin: Origin) -> SceneSpec {
+        SceneSpec {
+            id: "scene-movie".to_string(),
+            name: "Movie night".to_string(),
+            entries: vec![
+                crate::scene::SceneEntry {
+                    target_path: path("/den/lamp"),
+                    schema: schema("brightness@1"),
+                    payload: json!({ "brightness": 0.2 }),
+                    provenance: Provenance::from_origin(Origin::Adapter),
+                },
+                crate::scene::SceneEntry {
+                    target_path: path("/den/blind"),
+                    schema: schema("cover@1"),
+                    payload: json!({ "position": 0.0 }),
+                    provenance: Provenance::from_origin(Origin::Adapter),
+                },
+            ],
+            captured_at: None,
+            captured_by: Some(PrincipalId::root()),
+            capture_provenance: Provenance::from_origin(capture_origin),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scene_step_sends_the_scenes_current_entries_with_merged_provenance() {
+        let clock = Arc::new(VirtualFlowClock::new());
+        let host = FakeHost::new(clock.clone());
+        host.mount("/den/lamp");
+        host.mount("/den/blind");
+        host.scenes.lock().push(movie_scene(Origin::ExternalUntrusted));
+        let step = ScriptStep::ActivateScene {
+            scene_id: "scene-movie".into(),
+            deadline_ms: 2_000,
+        };
+        let trigger = trigger_event();
+        let installer = Provenance::from_origin(Origin::Human);
+        let outcome = run(&host, &[step], &trigger, json!({}), &[installer]).await;
+
+        let requests = host.requests();
+        assert_eq!(requests.len(), 2, "one request per scene entry");
+        assert_eq!(requests[0].path, path("/den/lamp"));
+        assert_eq!(requests[0].payload, json!({ "brightness": 0.2 }));
+        assert_eq!(requests[1].path, path("/den/blind"));
+        for request in &requests {
+            assert_eq!(request.emitter, emitter(), "sent by the engine itself");
+            assert_eq!(request.causality.trace_id, trigger.causality.trace_id);
+            assert!(
+                request.provenance.tainted_by_external,
+                "the scene's capture taint travels with the routine's requests"
+            );
+        }
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert!(outcome.traces.iter().any(|t| t.kind == "activate_scene" && t.ok));
+    }
+
+    #[tokio::test]
+    async fn a_scene_step_reads_the_scene_when_it_runs_and_fails_closed_when_it_is_gone() {
+        let clock = Arc::new(VirtualFlowClock::new());
+        let host = FakeHost::new(clock.clone());
+        host.mount("/den/lamp");
+        host.mount("/den/blind");
+        let step = ScriptStep::ActivateScene {
+            scene_id: "scene-movie".into(),
+            deadline_ms: 2_000,
+        };
+        let outcome = run(&host, std::slice::from_ref(&step), &trigger_event(), json!({}), &[]).await;
+        assert!(host.requests().is_empty(), "an unknown scene sends nothing");
+        assert!(outcome.errors.iter().any(|e| e.contains("unknown scene")));
+
+        // A scene changed after the routine was saved is used as it is now.
+        let mut scene = movie_scene(Origin::Human);
+        scene.entries.truncate(1);
+        scene.entries[0].payload = json!({ "brightness": 0.9 });
+        host.scenes.lock().push(scene);
+        let _ = run(&host, &[step], &trigger_event(), json!({}), &[]).await;
+        let requests = host.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].payload, json!({ "brightness": 0.9 }));
     }
 }
