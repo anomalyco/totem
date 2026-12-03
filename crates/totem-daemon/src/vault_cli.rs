@@ -152,16 +152,17 @@ pub fn list(config_path: &Path) -> VaultCliResult {
 
 fn open_vault(config_path: &Path) -> Result<VaultStore, Box<dyn std::error::Error>> {
     let config = DaemonConfig::load(config_path)?;
+    open_vault_for(&config)
+}
+
+/// Opens the vault a configuration describes, using its passphrase or the hub's key file.
+pub fn open_vault_for(config: &DaemonConfig) -> Result<VaultStore, Box<dyn std::error::Error>> {
     let section = config
         .vault
         .as_ref()
         .filter(|section| section.enabled)
-        .ok_or("the configuration has no enabled [vault] section")?;
-    let passphrase = section
-        .passphrase
-        .as_deref()
-        .filter(|passphrase| !passphrase.trim().is_empty())
-        .ok_or("vault.passphrase is not set (use an ${ENV_VAR} placeholder)")?;
+        .ok_or("the vault is turned off. Fix: set enabled = true under [vault]")?;
+    let passphrase = crate::access::vault_passphrase(config)?;
     VaultStore::encrypted_file(section.path.clone(), passphrase.as_bytes()).map_err(Into::into)
 }
 

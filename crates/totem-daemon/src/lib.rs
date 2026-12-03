@@ -1,7 +1,8 @@
-//! `totem-daemon`: process entry points for a Totem node.
+//! `totem-daemon`: the Totem hub process (`totemd`).
 //!
-//! The daemon builds one [`totem_core::EventBus`], one [`totem_core::Supervisor`],
-//! and starts every enabled built-in Adapter declared in [`config::DaemonConfig`].
+//! The hub builds one [`totem_core::EventBus`], one [`totem_core::Supervisor`],
+//! starts its own parts, then every configured integration declared in
+//! [`config::DaemonConfig`], each isolated under [`supervise`].
 //! It intentionally owns no bus logic of its own: all coordination goes through the
 //! public `totem-core` API, and every network surface is a normal `Adapter`.
 //!
@@ -13,17 +14,21 @@
 
 pub mod access;
 pub mod backup;
+pub mod banner;
 pub mod config;
 pub mod config_report;
 pub mod ha_readonly;
 pub mod homekit_setup;
 pub mod integrations;
+pub mod locate;
+pub mod logging;
 pub mod runtime;
 pub mod supervise;
 pub mod vault_cli;
 
 pub use backup::{
-    create_encrypted_backup, restore_encrypted_backup, BackupCreateRequest, BackupError,
+    create_encrypted_backup, restore_encrypted_backup, verify_encrypted_backup,
+    BackupCreateRequest, BackupError,
     BackupKdfParams, BackupManifest, BackupRestoreReport, BackupRestoreTargets,
 };
 pub use config::{ConfigError, DaemonConfig, SafetyProfile};

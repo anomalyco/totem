@@ -725,6 +725,30 @@ impl DaemonConfig {
         Self::from_toml_str(&raw)
     }
 
+    /// Loads and validates a configuration file using a caller-supplied environment lookup.
+    pub fn load_with_env<F>(path: &Path, lookup: F) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_toml_str_with_env(&raw, lookup)
+    }
+
+    /// The Apple Home pairing file: `[homekit] pairing_store_path` when it was set,
+    /// otherwise `<data_dir>/homekit-pairings.json`.
+    pub fn homekit_pairing_store(&self) -> PathBuf {
+        let default = HomeKitSection::default().pairing_store_path;
+        match &self.homekit {
+            Some(section) if section.pairing_store_path != default => {
+                section.pairing_store_path.clone()
+            }
+            _ => self.daemon.data_dir.join("homekit-pairings.json"),
+        }
+    }
+
     /// Parses and validates a configuration document, expanding placeholders
     /// from the process environment.
     pub fn from_toml_str(raw: &str) -> Result<Self, ConfigError> {

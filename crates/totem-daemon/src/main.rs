@@ -1,10 +1,14 @@
-//! `totemd`: the operating entry point for a Totem node.
+//! `totemd`: the Totem home hub.
 //!
-//! Every command is deliberately explicit. Secrets never appear on the command
-//! line: the root bearer token is only printed when explicitly requested, and
-//! backup passphrases are read from an environment variable or stdin.
+//! `totemd` with no command starts the hub. When no configuration exists it writes a
+//! starter one, creates its own access token and vault key, says where, and keeps going.
+//! Secrets never appear on the command line: tokens are printed only by `totemd token`,
+//! and passphrases come from an environment variable or stdin.
+//!
+//! Exit codes: 0 ok, 1 the hub (or a command) failed while running, 2 bad command line or
+//! configuration.
 
-use std::io::{BufRead as _, Error as IoError, ErrorKind};
+use std::io::{BufRead as _, IsTerminal as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -13,61 +17,90 @@ use serde_json::json;
 use totem_adapter_flow::FlowSpec;
 use totem_adapter_state::{PrincipalRole, StateStorage, StateStore};
 use totem_core::PrincipalId;
+use totem_daemon::access::{self, TokenSource};
 use totem_daemon::backup::{
-    create_encrypted_backup, restore_encrypted_backup, BackupCreateRequest, BackupKdfParams,
-    BackupManifest, BackupRestoreReport, BackupRestoreTargets,
+    create_encrypted_backup, restore_encrypted_backup, verify_encrypted_backup,
+    BackupCreateRequest, BackupKdfParams, BackupManifest, BackupRestoreReport,
+    BackupRestoreTargets,
 };
+use totem_daemon::banner::{self, BannerInput, FirstRun};
 use totem_daemon::config::DaemonConfig;
-use totem_daemon::runtime::DaemonRuntime;
-use tracing_subscriber::EnvFilter;
+use totem_daemon::integrations::display_name;
+use totem_daemon::locate::{self, Located};
+use totem_daemon::runtime::{configured_integrations, hub_is_running, DaemonError, DaemonRuntime};
+use totem_daemon::{config_report, homekit_setup, logging, supervise};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const DEFAULT_BACKUP_PASSPHRASE_ENV: &str = "TOTEM_BACKUP_PASSPHRASE";
 
-type CliResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+/// A command failure, carrying the exit code it maps to.
+enum CliError {
+    /// Bad command line or configuration: exit code 2.
+    Usage(String),
+    /// Something failed while running: exit code 1.
+    Runtime(String),
+}
+
+impl<E: std::fmt::Display> From<E> for CliError {
+    fn from(err: E) -> Self {
+        CliError::Runtime(err.to_string())
+    }
+}
+
+type CliResult<T = ()> = Result<T, CliError>;
 
 #[derive(Parser)]
 #[command(
     name = "totemd",
     version,
-    about = "Totem daemon: one EventBus, one Supervisor, every enabled Adapter"
+    about = "Totem home hub. Run it with no command to start the hub.",
+    after_help = "Configuration is read from --config, $TOTEM_CONFIG, ./totem.toml, \
+                  /etc/totem/totem.toml or ~/.config/totem/totem.toml, in that order.\n\
+                  Exit codes: 0 ok, 1 failed while running, 2 bad command line or configuration."
 )]
 struct Cli {
+    /// Configuration file to use instead of the default locations.
+    #[arg(long, global = true, value_name = "PATH")]
+    config: Option<PathBuf>,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Start the daemon and run until SIGINT or SIGTERM.
+    /// Start the hub (what plain `totemd` does).
     Run(RunArgs),
-    /// Write a starter configuration file.
+    /// Write a starter configuration without starting the hub.
     Init(InitArgs),
-    /// Create or restore an encrypted backup archive.
+    /// Check the configuration and list the integrations that would start.
+    Check,
+    /// Print the access token and a one-click sign-in link.
+    Token(TokenArgs),
+    /// Print the Apple Home pairing code and a QR code to scan.
+    Homekit,
+    /// Create, list, check or restore encrypted backups.
     Backup {
         #[command(subcommand)]
         action: BackupAction,
     },
-    /// Mint, list, or revoke durable principals.
-    Principal {
-        #[command(subcommand)]
-        action: PrincipalAction,
-    },
-    /// Seal secrets and OAuth credentials into the encrypted vault.
+    /// Store passwords and sign-ins for your devices in the encrypted vault.
     Vault {
         #[command(subcommand)]
         action: VaultAction,
     },
+    /// Access tokens for other apps and people.
+    #[command(alias = "principal")]
+    Access {
+        #[command(subcommand)]
+        action: AccessAction,
+    },
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 struct RunArgs {
-    /// Path to totem.toml.
-    #[arg(long, value_name = "PATH")]
-    config: PathBuf,
-    /// Print the root bearer token to stderr once at startup.
-    #[arg(long)]
+    /// Also print the access token when the hub starts (prefer `totemd token`).
+    #[arg(long, hide = true)]
     print_root_token: bool,
 }
 
@@ -76,249 +109,300 @@ struct InitArgs {
     /// Configuration file to create.
     #[arg(long, value_name = "PATH", default_value = "totem.toml")]
     output: PathBuf,
-    /// Data directory referenced by the generated configuration.
-    #[arg(long, value_name = "DIR", default_value = "./totem-data")]
-    data_dir: PathBuf,
-    /// Overwrite an existing configuration file.
+    /// Folder for the hub's data (default: ~/.local/share/totem).
+    #[arg(long, value_name = "DIR")]
+    data_dir: Option<PathBuf>,
+    /// Replace an existing configuration file.
     #[arg(long)]
     force: bool,
 }
 
+#[derive(Args)]
+struct TokenArgs {
+    /// Print only the token, for scripts.
+    #[arg(long)]
+    raw: bool,
+}
+
 #[derive(Subcommand)]
 enum BackupAction {
-    /// Encrypt configuration, state, and active Flows into one archive.
+    /// Save the configuration, devices, routines and vault into one encrypted file.
     Create(BackupCreateArgs),
-    /// Decrypt an archive into a target directory.
+    /// List the backups in a folder.
+    List(BackupListArgs),
+    /// Check that a backup opens with its passphrase and is not damaged.
+    Verify(BackupVerifyArgs),
+    /// Restore a backup into a folder. Refuses while the hub is running.
     Restore(BackupRestoreArgs),
 }
 
 #[derive(Args)]
-struct BackupCreateArgs {
-    /// Path to totem.toml.
-    #[arg(long, value_name = "PATH")]
-    config: PathBuf,
-    /// Archive to create.
-    #[arg(long, value_name = "PATH")]
-    output: PathBuf,
-    /// Environment variable holding the passphrase.
+struct PassphraseArgs {
+    /// Environment variable holding the backup passphrase (default: TOTEM_BACKUP_PASSPHRASE).
     #[arg(long, value_name = "NAME")]
     passphrase_env: Option<String>,
-    /// Read the passphrase from stdin instead of the environment.
+    /// Read the passphrase from stdin instead.
     #[arg(long)]
     passphrase_stdin: bool,
-    /// Additional key files to include as NAME=PATH (repeatable).
+}
+
+#[derive(Args)]
+struct BackupCreateArgs {
+    /// Backup file to create.
+    #[arg(long, value_name = "PATH")]
+    output: PathBuf,
+    #[command(flatten)]
+    passphrase: PassphraseArgs,
+    /// Extra key files to include, as NAME=PATH (repeatable).
     #[arg(long = "extra-key", value_name = "NAME=PATH")]
     extra_keys: Vec<String>,
+    /// Print the result as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct BackupListArgs {
+    /// Folder to look in (default: the [backup] archive folder, or <data_dir>/backups).
+    #[arg(long, value_name = "DIR")]
+    dir: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct BackupVerifyArgs {
+    /// Backup file to check.
+    #[arg(long, value_name = "PATH")]
+    archive: PathBuf,
+    #[command(flatten)]
+    passphrase: PassphraseArgs,
+    /// Print the result as JSON.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
 struct BackupRestoreArgs {
-    /// Archive to restore.
+    /// Backup file to restore.
     #[arg(long, value_name = "PATH")]
     archive: PathBuf,
-    /// Directory receiving the restored files.
+    /// Folder that receives the restored files.
     #[arg(long, value_name = "DIR")]
     target_dir: PathBuf,
-    /// Optional path for the restored configuration file.
+    /// Where to write the restored configuration file (default: <target-dir>/totem.toml).
     #[arg(long, value_name = "PATH")]
     config_out: Option<PathBuf>,
-    /// Environment variable holding the passphrase.
-    #[arg(long, value_name = "NAME")]
-    passphrase_env: Option<String>,
-    /// Read the passphrase from stdin instead of the environment.
+    #[command(flatten)]
+    passphrase: PassphraseArgs,
+    /// Print the result as JSON.
     #[arg(long)]
-    passphrase_stdin: bool,
+    json: bool,
 }
 
 #[derive(Subcommand)]
-enum PrincipalAction {
-    /// Mint a durable principal and print its bearer token once.
-    Mint(PrincipalMintArgs),
-    /// List principal metadata (never tokens).
-    List(PrincipalListArgs),
-    /// Revoke a principal and every token issued to it.
-    Revoke(PrincipalRevokeArgs),
+enum AccessAction {
+    /// Create an access token for an app or a person. It is shown once.
+    Mint(AccessMintArgs),
+    /// List who has access (never shows tokens).
+    List(JsonArgs),
+    /// Take access away, including every token already given out.
+    Revoke(AccessRevokeArgs),
+}
+
+#[derive(Args)]
+struct JsonArgs {
+    /// Print the result as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct AccessMintArgs {
+    /// Id for this person or app, for example /principals/alex.
+    #[arg(long, value_name = "ID")]
+    id: String,
+    /// What they may do: admin, family, guest or agent.
+    #[arg(long, value_name = "ROLE", value_parser = ["admin", "family", "guest", "agent"])]
+    role: String,
+    /// Name shown in the app, for example "Alex".
+    #[arg(long, value_name = "NAME")]
+    name: Option<String>,
+    /// Print the result as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct AccessRevokeArgs {
+    /// Id given when the access was created, for example /principals/alex.
+    #[arg(long, value_name = "ID")]
+    id: String,
 }
 
 #[derive(Subcommand)]
 enum VaultAction {
-    /// Seal a static API key, bearer token, or password.
+    /// Save an API key, token or password for an integration.
     SealSecret(SealSecretArgs),
-    /// Seal an OAuth 2.0 refresh credential.
+    /// Save an OAuth sign-in (refresh token) for an integration.
     SealOauth(SealOauthArgs),
-    /// List sealed secret metadata (never values).
-    List(VaultListArgs),
+    /// List what is saved (never shows the values).
+    List,
 }
 
 #[derive(Args)]
 struct SealSecretArgs {
-    /// Path to totem.toml.
-    #[arg(long, value_name = "PATH")]
-    config: PathBuf,
-    /// Adapter principal that owns the secret, for example /adapters/aladdin.
-    #[arg(long, value_name = "PRINCIPAL")]
+    /// Integration that may use it, for example /adapters/hue.
+    #[arg(long, value_name = "ID")]
     adapter: String,
-    /// Bare secret name behind the secret:// handle, for example aladdin_oauth.
+    /// Name to save it under; the configuration refers to it as secret://<name>.
     #[arg(long, value_name = "NAME")]
     name: String,
-    /// Secret kind: api-key, bearer-token, or password.
+    /// What it is: api-key, bearer-token or password.
     #[arg(long, value_name = "KIND", value_parser = ["api-key", "bearer-token", "password"])]
     kind: String,
-    /// Host the secret may be injected into (repeatable).
+    /// Host it may be sent to (repeatable).
     #[arg(long = "allowed-host", value_name = "HOST", required = true)]
     allowed_hosts: Vec<String>,
-    /// Environment variable holding the secret; stdin is read when omitted.
+    /// Environment variable holding the value; read from stdin when omitted.
     #[arg(long, value_name = "ENV")]
     value_env: Option<String>,
 }
 
 #[derive(Args)]
 struct SealOauthArgs {
-    /// Path to totem.toml.
-    #[arg(long, value_name = "PATH")]
-    config: PathBuf,
-    /// Adapter principal that owns the credential, for example /adapters/aladdin.
-    #[arg(long, value_name = "PRINCIPAL")]
+    /// Integration that may use it, for example /adapters/nest.
+    #[arg(long, value_name = "ID")]
     adapter: String,
-    /// Bare secret name behind the secret:// handle, for example aladdin_oauth.
+    /// Name to save it under; the configuration refers to it as secret://<name>.
     #[arg(long, value_name = "NAME")]
     name: String,
-    /// OAuth 2.0 token endpoint.
+    /// OAuth 2.0 token address.
     #[arg(long, value_name = "URL")]
     token_url: String,
-    /// Host the access token may be injected into (repeatable).
+    /// Host the sign-in may be sent to (repeatable).
     #[arg(long = "allowed-host", value_name = "HOST", required = true)]
     allowed_hosts: Vec<String>,
-    /// OAuth 2.0 client id, when the token endpoint uses the RFC 6749 form grant.
+    /// OAuth 2.0 client id, when the service needs one.
     #[arg(long, value_name = "ID")]
     client_id: Option<String>,
     /// Environment variable holding the OAuth client secret.
     #[arg(long, value_name = "ENV")]
     client_secret_env: Option<String>,
-    /// Environment variable holding the refresh token; stdin is read when omitted.
+    /// Environment variable holding the refresh token; read from stdin when omitted.
     #[arg(long, value_name = "ENV")]
     refresh_token_env: Option<String>,
 }
 
-#[derive(Args)]
-struct VaultListArgs {
-    /// Path to totem.toml.
-    #[arg(long, value_name = "PATH")]
-    config: PathBuf,
-}
-
-#[derive(Args)]
-struct PrincipalMintArgs {
-    /// Path to totem.toml.
-    #[arg(long, value_name = "PATH")]
-    config: PathBuf,
-    /// Principal path, for example /principals/alex.
-    #[arg(long, value_name = "PATH")]
-    id: String,
-    /// admin, family, guest, or agent.
-    #[arg(long, value_name = "ROLE", value_parser = ["admin", "family", "guest", "agent"])]
-    role: String,
-    /// Optional human-readable display name.
-    #[arg(long, value_name = "NAME")]
-    name: Option<String>,
-}
-
-#[derive(Args)]
-struct PrincipalListArgs {
-    /// Path to totem.toml.
-    #[arg(long, value_name = "PATH")]
-    config: PathBuf,
-}
-
-#[derive(Args)]
-struct PrincipalRevokeArgs {
-    /// Path to totem.toml.
-    #[arg(long, value_name = "PATH")]
-    config: PathBuf,
-    /// Principal path, for example /principals/alex.
-    #[arg(long, value_name = "PATH")]
-    id: String,
-}
-
 #[tokio::main]
 async fn main() -> ExitCode {
-    match run(Cli::parse()).await {
+    let cli = Cli::parse();
+    match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("totemd: {err}");
+        Err(CliError::Usage(message)) => {
+            print_error(&message);
+            ExitCode::from(2)
+        }
+        Err(CliError::Runtime(message)) => {
+            print_error(&message);
             ExitCode::FAILURE
         }
     }
 }
 
-async fn run(cli: Cli) -> CliResult {
-    match cli.command {
-        Command::Run(args) => run_daemon(args).await,
-        Command::Init(args) => run_init(args),
-        Command::Backup { action } => match action {
-            BackupAction::Create(args) => run_backup_create(args).await,
-            BackupAction::Restore(args) => run_backup_restore(args).await,
-        },
-        Command::Principal { action } => match action {
-            PrincipalAction::Mint(args) => run_principal_mint(args),
-            PrincipalAction::List(args) => run_principal_list(args),
-            PrincipalAction::Revoke(args) => run_principal_revoke(args),
-        },
-        Command::Vault { action } => run_vault(action),
+fn print_error(message: &str) {
+    if message.starts_with("Problem in ") || message.starts_with("Totem ") {
+        eprintln!("{message}");
+    } else {
+        eprintln!("totemd: {message}");
     }
 }
 
-fn run_vault(action: VaultAction) -> CliResult {
-    init_tracing("warn");
-    let report = match action {
-        VaultAction::SealSecret(args) => totem_daemon::vault_cli::seal_secret(
-            &args.config,
-            &args.adapter,
-            &args.name,
-            &args.kind,
-            &args.allowed_hosts,
-            args.value_env.as_deref(),
-        )?,
-        VaultAction::SealOauth(args) => totem_daemon::vault_cli::seal_oauth(
-            &args.config,
-            &args.adapter,
-            &args.name,
-            &args.token_url,
-            &args.allowed_hosts,
-            args.client_id.as_deref(),
-            args.client_secret_env.as_deref(),
-            args.refresh_token_env.as_deref(),
-        )?,
-        VaultAction::List(args) => totem_daemon::vault_cli::list(&args.config)?,
-    };
-    println!("{}", serde_json::to_string_pretty(&report)?);
-    Ok(())
+async fn run(cli: Cli) -> CliResult {
+    let flag = cli.config.as_deref();
+    match cli.command.unwrap_or(Command::Run(RunArgs::default())) {
+        Command::Run(args) => run_hub(flag, args).await,
+        Command::Init(args) => run_init(args),
+        Command::Check => run_check(flag),
+        Command::Token(args) => run_token(flag, args),
+        Command::Homekit => run_homekit(flag),
+        Command::Backup { action } => match action {
+            BackupAction::Create(args) => run_backup_create(flag, args).await,
+            BackupAction::List(args) => run_backup_list(flag, args),
+            BackupAction::Verify(args) => run_backup_verify(args).await,
+            BackupAction::Restore(args) => run_backup_restore(flag, args).await,
+        },
+        Command::Access { action } => match action {
+            AccessAction::Mint(args) => run_access_mint(flag, args),
+            AccessAction::List(args) => run_access_list(flag, args),
+            AccessAction::Revoke(args) => run_access_revoke(flag, args),
+        },
+        Command::Vault { action } => run_vault(flag, action),
+    }
 }
 
-async fn run_daemon(args: RunArgs) -> CliResult {
-    let config = DaemonConfig::load(&args.config)?;
-    init_tracing(&config.daemon.log_level);
+/// Finds an existing configuration file, or explains where it looked.
+fn existing_config(flag: Option<&Path>) -> CliResult<PathBuf> {
+    match locate::locate_from_env(flag).map_err(CliError::Usage)? {
+        Located::Found(path, _) => Ok(path),
+        Located::Missing { searched } => Err(CliError::Usage(locate::missing_message(&searched))),
+    }
+}
+
+/// Loads and validates `path`, turning problems into the file/field/fix message.
+fn load_config(path: &Path) -> CliResult<DaemonConfig> {
+    DaemonConfig::load(path).map_err(|err| CliError::Usage(config_report::render(path, &err)))
+}
+
+fn quiet_logs() {
+    logging::init("warn", totem_daemon::config::LogFormat::Human);
+}
+
+async fn run_hub(flag: Option<&Path>, args: RunArgs) -> CliResult {
+    let mut first_run = FirstRun::default();
+    let config_path = match locate::locate_from_env(flag).map_err(CliError::Usage)? {
+        Located::Found(path, _) => path,
+        Located::Missing { searched } => {
+            let home = locate::home_dir()
+                .ok_or_else(|| CliError::Usage(locate::missing_message(&searched)))?;
+            let (config_path, data_dir) = locate::first_run_paths(&home);
+            locate::write_starter_config(&config_path, &data_dir).map_err(CliError::Runtime)?;
+            first_run.config = Some(config_path.clone());
+            first_run.data_dir = Some(data_dir);
+            config_path
+        }
+    };
+    let config = load_config(&config_path)?;
+    logging::init(&config.daemon.log_level, config.daemon.log_format);
+
+    let uses_vault_key = config.vault.as_ref().is_some_and(|vault| {
+        vault.enabled
+            && vault
+                .passphrase
+                .as_deref()
+                .is_none_or(|passphrase| passphrase.trim().is_empty())
+    });
+    let vault_key = access::vault_key_file(&config);
+    let vault_key_existed = vault_key.exists();
+    let homekit_on = config.homekit.as_ref().is_some_and(|hk| hk.enabled);
 
     // Install shutdown signal listeners BEFORE startup so PID 1 catches SIGTERM
-    // cleanly even while Adapters are still booting (H4).
+    // cleanly even while integrations are still connecting (H4).
     #[cfg(unix)]
-    let mut sigterm =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
-    let start_fut = DaemonRuntime::start(config);
+    let start_fut = DaemonRuntime::start(config.clone());
     tokio::pin!(start_fut);
 
-    let daemon = {
+    let started = {
         #[cfg(unix)]
         {
             tokio::select! {
-                res = &mut start_fut => res?,
+                res = &mut start_fut => res,
                 _ = tokio::signal::ctrl_c() => {
-                    tracing::info!("SIGINT received during startup; aborting boot");
+                    eprintln!("Totem stopped before it finished starting");
                     return Ok(());
                 }
                 _ = sigterm.recv() => {
-                    tracing::info!("SIGTERM received during startup; aborting boot");
+                    eprintln!("Totem stopped before it finished starting");
                     return Ok(());
                 }
             }
@@ -326,118 +410,139 @@ async fn run_daemon(args: RunArgs) -> CliResult {
         #[cfg(not(unix))]
         {
             tokio::select! {
-                res = &mut start_fut => res?,
+                res = &mut start_fut => res,
                 _ = tokio::signal::ctrl_c() => {
-                    tracing::info!("SIGINT received during startup; aborting boot");
+                    eprintln!("Totem stopped before it finished starting");
                     return Ok(());
                 }
             }
         }
     };
+    let daemon = started.map_err(|err| match err {
+        DaemonError::Config(config_err) => {
+            CliError::Usage(config_report::render(&config_path, &config_err))
+        }
+        other => CliError::Runtime(other.to_string()),
+    })?;
 
-    if args.print_root_token {
-        // stderr only: the token must never travel through tracing or stdout.
-        eprintln!(
-            "root bearer token (shown once; store it securely): {}",
-            daemon.root_token()
-        );
+    if let TokenSource::File {
+        path,
+        created: true,
+    } = daemon.token_source()
+    {
+        first_run.token_file = Some(path.clone());
     }
-    tracing::info!(http_addr = %daemon.http_addr(), "totem daemon started");
+    if uses_vault_key && !vault_key_existed && vault_key.exists() {
+        first_run.vault_key = Some(vault_key);
+    }
+    if !first_run.is_empty() {
+        first_run
+            .data_dir
+            .get_or_insert_with(|| config.daemon.data_dir.clone());
+        eprint!("{}", first_run.render());
+    }
+    let statuses = daemon.integrations();
+    eprint!(
+        "{}",
+        banner::render(&BannerInput {
+            version: env!("CARGO_PKG_VERSION"),
+            http_addr: daemon.http_addr(),
+            integrations: statuses.values().collect(),
+            homekit: homekit_on,
+            now_ms: supervise::now_ms(),
+        })
+    );
+    if args.print_root_token {
+        // stderr only: the token never travels through the log or stdout.
+        eprintln!("  Token     {}", daemon.root_token());
+    }
+    tracing::info!(address = %daemon.http_addr(), "hub started");
 
-    // Supervise critical Adapters alongside shutdown signals so a fatal Adapter
-    // crash exits non-zero and lets systemd Restart=on-failure recover (H4).
+    // Watch the hub's own parts alongside shutdown signals: if one of them dies the hub
+    // exits non-zero so a service manager restarts it (H4).
     let mut health_tick = tokio::time::interval(std::time::Duration::from_millis(500));
     health_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let failure_reason: Option<String> = loop {
+    let failure: Option<String> = loop {
         #[cfg(unix)]
-        {
-            tokio::select! {
-                res = tokio::signal::ctrl_c() => {
-                    res?;
-                    tracing::info!("SIGINT received; shutting down");
-                    break None;
-                }
-                _ = sigterm.recv() => {
-                    tracing::info!("SIGTERM received; shutting down");
-                    break None;
-                }
-                _ = health_tick.tick() => {
-                    let failed = daemon.failed_critical_adapters();
-                    if !failed.is_empty() {
-                        let summary = failed
-                            .into_iter()
-                            .map(|(p, msg)| format!("{p}: {msg}"))
-                            .collect::<Vec<_>>()
-                            .join("; ");
-                        tracing::error!(reason = %summary, "critical Adapter failed; exiting");
-                        break Some(summary);
-                    }
-                }
-            }
-        }
+        let stop = tokio::select! {
+            res = tokio::signal::ctrl_c() => { res?; None }
+            _ = sigterm.recv() => None,
+            _ = health_tick.tick() => Some(daemon.failed_critical_adapters()),
+        };
         #[cfg(not(unix))]
-        {
-            tokio::select! {
-                res = tokio::signal::ctrl_c() => {
-                    res?;
-                    tracing::info!("SIGINT received; shutting down");
-                    break None;
-                }
-                _ = health_tick.tick() => {
-                    let failed = daemon.failed_critical_adapters();
-                    if !failed.is_empty() {
-                        let summary = failed
-                            .into_iter()
-                            .map(|(p, msg)| format!("{p}: {msg}"))
-                            .collect::<Vec<_>>()
-                            .join("; ");
-                        tracing::error!(reason = %summary, "critical Adapter failed; exiting");
-                        break Some(summary);
-                    }
-                }
+        let stop = tokio::select! {
+            res = tokio::signal::ctrl_c() => { res?; None }
+            _ = health_tick.tick() => Some(daemon.failed_critical_adapters()),
+        };
+        match stop {
+            None => break None,
+            Some(failed) if failed.is_empty() => continue,
+            Some(failed) => {
+                let summary = failed
+                    .iter()
+                    .map(|(principal, message)| {
+                        format!("the {} failed: {message}", hub_part_name(principal))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                tracing::error!("stopping the hub because {summary}");
+                break Some(summary);
             }
         }
     };
 
+    eprintln!("Stopping Totem...");
     daemon.shutdown().await?;
-    if let Some(reason) = failure_reason {
-        return Err(IoError::other(format!("critical Adapter failure: {reason}")).into());
+    eprintln!("Totem stopped");
+    match failure {
+        Some(reason) => Err(CliError::Runtime(format!("the hub stopped because {reason}"))),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// Plain name for one of the hub's own parts.
+fn hub_part_name(principal: &PrincipalId) -> &'static str {
+    match principal.as_str() {
+        "/adapters/state" => "state store",
+        "/adapters/vault" => "vault",
+        "/adapters/recorder" | "/adapters/recorder-query" => "activity history",
+        "/adapters/flow" | "/adapters/flows" => "routines engine",
+        "/adapters/integrations" => "integration status",
+        "/adapters/http" => "HTTP listener",
+        _ => "hub component",
+    }
+}
+
+fn default_data_dir() -> PathBuf {
+    match locate::home_dir() {
+        Some(home) => locate::first_run_paths(&home).1,
+        None => std::env::current_dir()
+            .map(|cwd| cwd.join("totem-data"))
+            .unwrap_or_else(|_| PathBuf::from("totem-data")),
+    }
 }
 
 fn run_init(args: InitArgs) -> CliResult {
-    init_tracing("warn");
-    let data_dir_existed = args.data_dir.exists();
-    std::fs::create_dir_all(&args.data_dir)?;
-    #[cfg(unix)]
-    if !data_dir_existed {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&args.data_dir, std::fs::Permissions::from_mode(0o700))?;
-    }
-    #[cfg(not(unix))]
-    let _ = data_dir_existed;
-
     if args.output.exists() && !args.force {
-        return Err(IoError::new(
-            ErrorKind::AlreadyExists,
-            format!(
-                "'{}' already exists; pass --force to overwrite it",
-                args.output.display()
-            ),
-        )
-        .into());
+        return Err(CliError::Usage(format!(
+            "{} already exists. Fix: pass --force to replace it, or choose another --output",
+            args.output.display()
+        )));
     }
-
-    let template = DaemonConfig::default_template(&args.data_dir.to_string_lossy());
+    let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    let data_dir = if data_dir.is_absolute() {
+        data_dir
+    } else {
+        std::env::current_dir()?.join(data_dir)
+    };
+    let template = DaemonConfig::default_template(&data_dir.to_string_lossy());
     let parent = args
         .output
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent)?;
-
     let file_name = args
         .output
         .file_name()
@@ -449,30 +554,168 @@ fn run_init(args: InitArgs) -> CliResult {
         let _ = std::fs::remove_file(&temporary);
         return Err(err.into());
     }
-
-    println!("wrote {}", args.output.display());
+    println!("Wrote {}", args.output.display());
+    println!("  Data folder: {}", data_dir.display());
+    println!(
+        "  Next: run `totemd --config {}` to start the hub",
+        args.output.display()
+    );
     Ok(())
 }
 
-async fn run_backup_create(args: BackupCreateArgs) -> CliResult {
-    init_tracing("warn");
-    let config = DaemonConfig::load(&args.config)?;
-    let passphrase = read_passphrase(args.passphrase_env.as_deref(), args.passphrase_stdin).await?;
+fn run_check(flag: Option<&Path>) -> CliResult {
+    let path = existing_config(flag)?;
+    let config = load_config(&path)?;
+    let integrations = configured_integrations(&config);
+    println!("Configuration OK: {}", path.display());
+    println!(
+        "  {:<11}{}",
+        "Hub",
+        banner::open_url(config.daemon.bind_addr)
+    );
+    println!("  {:<11}{}", "Data", config.daemon.data_dir.display());
+    match access::access_token_file(&config) {
+        Some(file) => println!("  {:<11}{}", "Token", file.display()),
+        None => println!("  {:<11}set in the configuration", "Token"),
+    }
+    if hub_is_running(&config.daemon.data_dir) {
+        println!("  {:<11}a hub is running with this data folder", "Status");
+    }
+    if integrations.is_empty() {
+        println!("No integrations are turned on yet.");
+    } else {
+        println!("Integrations that will start ({}):", integrations.len());
+        for id in integrations {
+            println!("  {}", display_name(id));
+        }
+    }
+    Ok(())
+}
+
+fn run_token(flag: Option<&Path>, args: TokenArgs) -> CliResult {
+    let path = existing_config(flag)?;
+    let config = load_config(&path)?;
+    let token = access::load_or_create_access_token(&config).map_err(CliError::Runtime)?;
+    if args.raw {
+        println!("{}", token.token.as_str());
+        return Ok(());
+    }
+    println!("Access token   {}", token.token.as_str());
+    println!(
+        "Sign-in link   {}",
+        banner::sign_in_link(config.daemon.bind_addr, &token.token)
+    );
+    eprintln!("Anyone with this token can control your home. Keep it private.");
+    Ok(())
+}
+
+fn run_homekit(flag: Option<&Path>) -> CliResult {
+    let path = existing_config(flag)?;
+    let config = load_config(&path)?;
+    let section = config.homekit.as_ref();
+    let enabled = section.is_some_and(|hk| hk.enabled);
+    let configured = section
+        .map(|hk| hk.setup_code.trim().to_string())
+        .unwrap_or_default();
+    let configured = if totem_daemon::config::is_vault_handle(&configured) {
+        let vault = totem_daemon::vault_cli::open_vault_for(&config)?;
+        totem_daemon::runtime::resolve_config_secret(
+            Some(&std::sync::Arc::new(vault)),
+            "homekit.setup_code",
+            "/adapters/homekit",
+            &configured,
+        )?
+    } else {
+        configured
+    };
+    let details =
+        homekit_setup::load_pairing_details(&config.homekit_pairing_store(), &configured)
+            .map_err(CliError::Runtime)?;
+
+    println!("Apple Home pairing code: {}", details.setup_code);
+    if let Some(qr) = &details.qr {
+        println!();
+        println!("{qr}");
+    }
+    println!();
+    println!("In the Home app, tap Add Accessory, then scan the code or type the numbers.");
+    if details.paired {
+        println!("This hub is already added to Apple Home.");
+    }
+    if !enabled {
+        println!();
+        println!(
+            "Apple Home is turned off. To turn it on, add this to {} and restart the hub:",
+            path.display()
+        );
+        println!();
+        println!("[homekit]");
+        println!("enabled = true");
+        println!(
+            "bind_addr = \"0.0.0.0:{}\"",
+            totem_daemon::config::DEFAULT_HOMEKIT_PORT
+        );
+    }
+    Ok(())
+}
+
+fn run_vault(flag: Option<&Path>, action: VaultAction) -> CliResult {
+    quiet_logs();
+    let path = existing_config(flag)?;
+    load_config(&path)?;
+    let report = match action {
+        VaultAction::SealSecret(args) => totem_daemon::vault_cli::seal_secret(
+            &path,
+            &args.adapter,
+            &args.name,
+            &args.kind,
+            &args.allowed_hosts,
+            args.value_env.as_deref(),
+        )?,
+        VaultAction::SealOauth(args) => totem_daemon::vault_cli::seal_oauth(
+            &path,
+            &args.adapter,
+            &args.name,
+            &args.token_url,
+            &args.allowed_hosts,
+            args.client_id.as_deref(),
+            args.client_secret_env.as_deref(),
+            args.refresh_token_env.as_deref(),
+        )?,
+        VaultAction::List => totem_daemon::vault_cli::list(&path)?,
+    };
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+async fn run_backup_create(flag: Option<&Path>, args: BackupCreateArgs) -> CliResult {
+    quiet_logs();
+    let config_path = existing_config(flag)?;
+    let config = load_config(&config_path)?;
+    let passphrase = read_passphrase(&args.passphrase).await?;
 
     let mut extra_key_files = Vec::new();
     for spec in &args.extra_keys {
         let Some((name, path)) = spec.split_once('=') else {
-            return Err(IoError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid --extra-key '{spec}': expected NAME=PATH"),
-            )
-            .into());
+            return Err(CliError::Usage(format!(
+                "--extra-key {spec} is not NAME=PATH. Fix: write it like --extra-key lutron=/path/to/key.pem"
+            )));
         };
         extra_key_files.push((name.to_string(), PathBuf::from(path)));
     }
+    // The hub's own key files travel with the backup, so a restore can open the vault.
+    for (name, file) in [
+        ("vault.key", access::vault_key_file(&config)),
+        ("access-token", config.daemon.data_dir.join(access::ACCESS_TOKEN_FILE)),
+    ] {
+        if file.exists() && !extra_key_files.iter().any(|(existing, _)| existing == name) {
+            extra_key_files.push((name.to_string(), file));
+        }
+    }
 
+    let pairing_store = config.homekit_pairing_store();
     let request = BackupCreateRequest {
-        config_path: Some(args.config.clone()),
+        config_path: Some(config_path.clone()),
         state_db_path: config
             .daemon
             .state_db
@@ -484,27 +727,159 @@ async fn run_backup_create(args: BackupCreateArgs) -> CliResult {
             .as_ref()
             .filter(|section| section.enabled && section.path.exists())
             .map(|section| section.path.clone()),
-        homekit_pairing_path: config
-            .homekit
-            .as_ref()
-            .filter(|section| section.enabled && section.pairing_store_path.exists())
-            .map(|section| section.pairing_store_path.clone()),
+        homekit_pairing_path: pairing_store.exists().then_some(pairing_store),
         extra_key_files,
         kdf_params: BackupKdfParams::default(),
     };
 
     let manifest = create_encrypted_backup(&request, passphrase.as_bytes(), &args.output)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&manifest_json(&manifest))?
-    );
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&manifest_json(&manifest))?);
+    } else {
+        println!("Backup saved to {}", args.output.display());
+        println!("  Contains: {}", describe_contents(&manifest));
+    }
     Ok(())
 }
 
-async fn run_backup_restore(args: BackupRestoreArgs) -> CliResult {
-    init_tracing("warn");
-    let passphrase = read_passphrase(args.passphrase_env.as_deref(), args.passphrase_stdin).await?;
+fn describe_contents(manifest: &BackupManifest) -> String {
+    let mut parts = Vec::new();
+    if manifest.has_config {
+        parts.push("configuration".to_string());
+    }
+    if manifest.has_state_db {
+        parts.push("devices and rooms".to_string());
+    }
+    parts.push(match manifest.flow_count {
+        1 => "1 routine".to_string(),
+        n => format!("{n} routines"),
+    });
+    if manifest.has_vault {
+        parts.push("vault".to_string());
+    }
+    if manifest.has_homekit_pairings {
+        parts.push("Apple Home pairing".to_string());
+    }
+    if !manifest.extra_key_files.is_empty() {
+        parts.push(format!("{} key files", manifest.extra_key_files.len()));
+    }
+    parts.join(", ")
+}
 
+fn run_backup_list(flag: Option<&Path>, args: BackupListArgs) -> CliResult {
+    let dir = match args.dir {
+        Some(dir) => dir,
+        None => {
+            let config = load_config(&existing_config(flag)?)?;
+            config
+                .backup
+                .as_ref()
+                .and_then(|section| section.archive_dir.clone())
+                .unwrap_or_else(|| config.daemon.data_dir.join("backups"))
+        }
+    };
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            println!("No backups yet in {}", dir.display());
+            return Ok(());
+        }
+        Err(err) => {
+            return Err(CliError::Runtime(format!(
+                "could not read {}: {}",
+                dir.display(),
+                access::plain_io(&err)
+            )))
+        }
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_backup = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext == "totembak");
+        if !is_backup {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let modified = meta
+            .modified()
+            .ok()
+            .map(chrono::DateTime::<chrono::Local>::from);
+        found.push((modified, meta.len(), path));
+    }
+    if found.is_empty() {
+        println!("No backups yet in {}", dir.display());
+        return Ok(());
+    }
+    found.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    println!("Backups in {} (newest first):", dir.display());
+    for (modified, size, path) in found {
+        let when = modified
+            .map(|time| time.format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_else(|| "unknown date".to_string());
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        println!("  {when}  {:>8}  {name}", human_size(size));
+    }
+    Ok(())
+}
+
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+async fn run_backup_verify(args: BackupVerifyArgs) -> CliResult {
+    quiet_logs();
+    let passphrase = read_passphrase(&args.passphrase).await?;
+    let manifest = verify_encrypted_backup(&args.archive, passphrase.as_bytes())?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&manifest_json(&manifest))?);
+    } else {
+        println!("Backup is intact: {}", args.archive.display());
+        println!(
+            "  Created:  {}",
+            manifest.created_at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")
+        );
+        println!("  Contains: {}", describe_contents(&manifest));
+    }
+    Ok(())
+}
+
+async fn run_backup_restore(flag: Option<&Path>, args: BackupRestoreArgs) -> CliResult {
+    quiet_logs();
+    let mut live_dirs = vec![args.target_dir.clone()];
+    if let Ok(path) = existing_config(flag) {
+        if let Ok(config) = DaemonConfig::load(&path) {
+            live_dirs.push(config.daemon.data_dir);
+        }
+    }
+    for dir in &live_dirs {
+        if hub_is_running(dir) {
+            return Err(CliError::Runtime(format!(
+                "the hub is running with data in {}. Stop the hub first, then restore",
+                dir.display()
+            )));
+        }
+    }
+
+    let passphrase = read_passphrase(&args.passphrase).await?;
     std::fs::create_dir_all(&args.target_dir)?;
     let targets = BackupRestoreTargets {
         config_path: Some(
@@ -519,79 +894,116 @@ async fn run_backup_restore(args: BackupRestoreArgs) -> CliResult {
     };
 
     let report = restore_encrypted_backup(&args.archive, passphrase.as_bytes(), &targets)?;
-    println!("{}", serde_json::to_string_pretty(&restore_json(&report))?);
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&restore_json(&report))?);
+    } else {
+        println!("Restored {} into {}", args.archive.display(), args.target_dir.display());
+        println!("  Contains: {}", describe_contents(&report.manifest));
+        println!("  Files written: {}", report.restored_files.len());
+    }
     Ok(())
 }
 
-fn run_principal_mint(args: PrincipalMintArgs) -> CliResult {
-    init_tracing("warn");
-    let config = DaemonConfig::load(&args.config)?;
+fn run_access_mint(flag: Option<&Path>, args: AccessMintArgs) -> CliResult {
+    quiet_logs();
+    let config = load_config(&existing_config(flag)?)?;
     let store = open_state_store(&config)?;
 
-    let principal = PrincipalId::new(&args.id)?;
+    let principal = PrincipalId::new(&args.id)
+        .map_err(|_| CliError::Usage(format!("--id {} is not a valid id. Fix: use a form like /principals/alex", args.id)))?;
     let role = PrincipalRole::parse(&args.role)?;
-    let display_name = args.name.unwrap_or_else(|| args.id.clone());
+    let display_name = args.name.clone().unwrap_or_else(|| {
+        args.id
+            .rsplit('/')
+            .next()
+            .filter(|tail| !tail.is_empty())
+            .unwrap_or(&args.id)
+            .to_string()
+    });
     let minted = store.mint_principal(principal, role, display_name)?;
 
-    let payload = json!({
-        "principal": minted.record.principal.to_string(),
-        "role": minted.record.role.as_str(),
-        "display_name": &minted.record.display_name,
-        "kind": &minted.record.kind,
-        "subscriber_class": &minted.record.subscriber_class,
-        "revoked": minted.record.revoked,
-        "created_at": &minted.record.created_at,
-        "updated_at": &minted.record.updated_at,
-        "grant_count": minted.grants.len(),
-        "bearer_token": &minted.bearer_token,
-    });
-    println!("{}", serde_json::to_string_pretty(&payload)?);
-    eprintln!("Store this bearer token now: it is shown once and cannot be recovered.");
+    if args.json {
+        let payload = json!({
+            "principal": minted.record.principal.to_string(),
+            "role": minted.record.role.as_str(),
+            "display_name": &minted.record.display_name,
+            "kind": &minted.record.kind,
+            "subscriber_class": &minted.record.subscriber_class,
+            "revoked": minted.record.revoked,
+            "created_at": &minted.record.created_at,
+            "updated_at": &minted.record.updated_at,
+            "grant_count": minted.grants.len(),
+            "bearer_token": &minted.bearer_token,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!(
+            "Access for {} ({})",
+            minted.record.display_name,
+            minted.record.role.as_str()
+        );
+        println!("  Token  {}", minted.bearer_token.as_str());
+    }
+    eprintln!("Save this token now: it is shown once and cannot be shown again.");
     Ok(())
 }
 
-fn run_principal_list(args: PrincipalListArgs) -> CliResult {
-    init_tracing("warn");
-    let config = DaemonConfig::load(&args.config)?;
+fn run_access_list(flag: Option<&Path>, args: JsonArgs) -> CliResult {
+    quiet_logs();
+    let config = load_config(&existing_config(flag)?)?;
     let store = open_state_store(&config)?;
+    let records = store.list_principals()?;
 
-    let principals = store
-        .list_principals()?
-        .into_iter()
-        .map(|record| {
-            json!({
-                "principal": record.principal.to_string(),
-                "role": record.role.as_str(),
-                "display_name": record.display_name,
-                "kind": record.kind,
-                "subscriber_class": record.subscriber_class,
-                "revoked": record.revoked,
-                "created_at": record.created_at,
-                "updated_at": record.updated_at,
+    if args.json {
+        let principals = records
+            .into_iter()
+            .map(|record| {
+                json!({
+                    "principal": record.principal.to_string(),
+                    "role": record.role.as_str(),
+                    "display_name": record.display_name,
+                    "kind": record.kind,
+                    "subscriber_class": record.subscriber_class,
+                    "revoked": record.revoked,
+                    "created_at": record.created_at,
+                    "updated_at": record.updated_at,
+                })
             })
-        })
-        .collect::<Vec<_>>();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({ "principals": principals }))?
-    );
+            .collect::<Vec<_>>();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "principals": principals }))?
+        );
+        return Ok(());
+    }
+    if records.is_empty() {
+        println!("Only the hub's own access token exists. Add more with `totemd access mint`.");
+        return Ok(());
+    }
+    for record in records {
+        let status = if record.revoked { "revoked" } else { "active" };
+        println!(
+            "  {:<20} {:<8} {:<8} {}",
+            record.display_name,
+            record.role.as_str(),
+            status,
+            record.principal
+        );
+    }
     Ok(())
 }
 
-fn run_principal_revoke(args: PrincipalRevokeArgs) -> CliResult {
-    init_tracing("warn");
-    let config = DaemonConfig::load(&args.config)?;
+fn run_access_revoke(flag: Option<&Path>, args: AccessRevokeArgs) -> CliResult {
+    quiet_logs();
+    let config = load_config(&existing_config(flag)?)?;
     let store = open_state_store(&config)?;
-
-    let principal = PrincipalId::new(&args.id)?;
-    let revoked = store.revoke_principal(&principal)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "principal": principal.to_string(),
-            "revoked": revoked,
-        }))?
-    );
+    let principal = PrincipalId::new(&args.id)
+        .map_err(|_| CliError::Usage(format!("--id {} is not a valid id", args.id)))?;
+    if store.revoke_principal(&principal)? {
+        println!("Access removed for {}", args.id);
+    } else {
+        println!("Nothing to remove: no access exists for {}", args.id);
+    }
     Ok(())
 }
 
@@ -617,33 +1029,35 @@ fn load_persisted_flows(config: &DaemonConfig) -> CliResult<Vec<FlowSpec>> {
     Ok(store.list_flows()?)
 }
 
-async fn read_passphrase(env_name: Option<&str>, from_stdin: bool) -> CliResult<Zeroizing<String>> {
-    if from_stdin {
+async fn read_passphrase(args: &PassphraseArgs) -> CliResult<Zeroizing<String>> {
+    if args.passphrase_stdin {
+        if std::io::stdin().is_terminal() {
+            eprint!("Backup passphrase: ");
+        }
         let mut line = tokio::task::spawn_blocking(read_line_from_stdin).await??;
         while line.ends_with(['\r', '\n']) {
             line.pop();
         }
         if line.is_empty() {
-            return Err(
-                IoError::new(ErrorKind::InvalidInput, "passphrase from stdin was empty").into(),
-            );
+            return Err(CliError::Usage("the passphrase from stdin was empty".to_string()));
         }
         return Ok(line);
     }
 
-    let name = env_name.unwrap_or(DEFAULT_BACKUP_PASSPHRASE_ENV);
+    let name = args
+        .passphrase_env
+        .as_deref()
+        .unwrap_or(DEFAULT_BACKUP_PASSPHRASE_ENV);
     let value = Zeroizing::new(std::env::var(name).map_err(|_| {
-        IoError::new(
-            ErrorKind::NotFound,
-            format!("environment variable {name} is not set; set it or pass --passphrase-stdin"),
-        )
+        CliError::Usage(format!(
+            "the environment variable {name} is not set. Fix: set it to the backup passphrase, \
+             or pass --passphrase-stdin"
+        ))
     })?);
     if value.is_empty() {
-        return Err(IoError::new(
-            ErrorKind::InvalidInput,
-            format!("environment variable {name} is empty"),
-        )
-        .into());
+        return Err(CliError::Usage(format!(
+            "the environment variable {name} is empty"
+        )));
     }
     Ok(value)
 }
@@ -652,14 +1066,6 @@ fn read_line_from_stdin() -> std::io::Result<Zeroizing<String>> {
     let mut line = Zeroizing::new(String::new());
     std::io::stdin().lock().read_line(&mut line)?;
     Ok(line)
-}
-
-fn init_tracing(level: &str) {
-    let filter = match EnvFilter::try_from_default_env() {
-        Ok(filter) => filter,
-        Err(_) => EnvFilter::try_new(level).unwrap_or_else(|_| EnvFilter::new("info")),
-    };
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 }
 
 fn manifest_json(manifest: &BackupManifest) -> serde_json::Value {

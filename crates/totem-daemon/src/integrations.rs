@@ -297,6 +297,12 @@ pub fn display_name(id: &str) -> &str {
 /// timeout, DNS, permissions, missing file) is rephrased, and anything else keeps the
 /// innermost message with a capital first letter.
 pub fn plain_failure(raw: &str) -> String {
+    let inner = strip_wrappers(raw);
+    // Messages the hub wrote itself already name the setting; keep them whole.
+    if inner.contains("(set in [") {
+        return capitalise(inner);
+    }
+
     let lower = raw.to_ascii_lowercase();
     let known = [
         ("connection refused", "Could not connect: nothing is answering at that address"),
@@ -319,7 +325,13 @@ pub fn plain_failure(raw: &str) -> String {
             return sentence.to_string();
         }
     }
+    if inner.is_empty() {
+        return "Stopped working for an unknown reason".to_string();
+    }
+    capitalise(inner)
+}
 
+fn strip_wrappers(raw: &str) -> &str {
     let mut rest = raw.trim();
     loop {
         let before = rest;
@@ -343,22 +355,21 @@ pub fn plain_failure(raw: &str) -> String {
             break;
         }
     }
-    let rest = rest.trim().trim_end_matches('.');
-    if rest.is_empty() {
-        return "Stopped working for an unknown reason".to_string();
+    rest.trim().trim_end_matches('.')
+}
+
+fn capitalise(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
     }
-    let mut out = String::with_capacity(rest.len());
-    let mut chars = rest.chars();
-    if let Some(first) = chars.next() {
-        out.extend(first.to_uppercase());
-    }
-    out.push_str(chars.as_str());
-    out
 }
 
 /// `30s`, `2m`, `5m`, `1m 30s`.
 pub fn human_duration(duration: Duration) -> String {
-    let secs = duration.as_secs().max(if duration.is_zero() { 0 } else { 1 });
+    // Round up so a retry 4.9s away reads "5s", never "4s" or "0s".
+    let secs = duration.as_secs() + u64::from(duration.subsec_nanos() > 0);
     if secs < 60 {
         return format!("{secs}s");
     }
@@ -495,12 +506,17 @@ mod tests {
             "Unsupported shelly family 'x'"
         );
         assert_eq!(plain_failure("   "), "Stopped working for an unknown reason");
+        assert_eq!(
+            plain_failure("startup failed: cannot read /x/ca.pem (set in [lutron] ca_cert_path): it does not exist"),
+            "Cannot read /x/ca.pem (set in [lutron] ca_cert_path): it does not exist"
+        );
     }
 
     #[test]
     fn human_durations_are_short() {
         assert_eq!(human_duration(Duration::from_secs(5)), "5s");
         assert_eq!(human_duration(Duration::from_millis(400)), "1s");
+        assert_eq!(human_duration(Duration::from_millis(4_900)), "5s");
         assert_eq!(human_duration(Duration::ZERO), "0s");
         assert_eq!(human_duration(Duration::from_secs(120)), "2m");
         assert_eq!(human_duration(Duration::from_secs(90)), "1m 30s");

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Totem daemon: starts the EventBus, Supervisor, built-in Adapters, HTTP/SSE API, and the totemd CLI."
+description = "The Totem home hub (totemd): runs your integrations, routines and the local app connection."
 
 [lib]
 name = "totem_daemon"
@@ -33,7 +33,7 @@ tokio.workspace = true
 toml = "1"
 tower = { version = "0.5", features = ["limit", "util"] }
 tracing.workspace = true
-tracing-subscriber.workspace = true
+tracing-subscriber = { workspace = true, features = ["json"] }
 uuid.workspace = true
 zeroize = { version = "1", features = ["derive"] }
 totem-core = { path = "../totem-core" }

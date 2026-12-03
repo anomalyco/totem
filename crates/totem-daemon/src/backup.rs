@@ -470,16 +470,27 @@ pub fn create_encrypted_backup(
     Ok(manifest)
 }
 
-/// Restores an encrypted backup archive into `targets`.
+/// A decrypted archive whose every entry matched its authenticated checksum.
+struct OpenedArchive {
+    bundle: BackupBundle,
+    state_db_bytes: Option<Zeroizing<Vec<u8>>>,
+    vault_bytes: Option<Zeroizing<Vec<u8>>>,
+    homekit_bytes: Option<Zeroizing<Vec<u8>>>,
+    extra_key_files: Vec<(String, Zeroizing<Vec<u8>>)>,
+}
+
+/// Decrypts and fully checks an archive without writing anything.
 ///
-/// The AEAD tag is verified first, then every bundled blob's SHA-256 is checked
-/// against the authenticated manifest, and only then are files written (each
-/// atomically, with mode `0600` on Unix).
-pub fn restore_encrypted_backup(
+/// Verifies the AEAD tag, the manifest against the bundled entries, every SHA-256 and
+/// every bundled Flow, exactly as a restore would before touching the filesystem.
+pub fn verify_encrypted_backup(
     archive_path: &Path,
     passphrase: &[u8],
-    targets: &BackupRestoreTargets,
-) -> Result<BackupRestoreReport, BackupError> {
+) -> Result<BackupManifest, BackupError> {
+    open_archive(archive_path, passphrase).map(|opened| opened.bundle.manifest)
+}
+
+fn open_archive(archive_path: &Path, passphrase: &[u8]) -> Result<OpenedArchive, BackupError> {
     check_passphrase(passphrase)?;
 
     let archive = read_bounded(archive_path, MAX_ARCHIVE_BYTES)?;
@@ -626,6 +637,33 @@ pub fn restore_encrypted_backup(
             BackupError::InvalidArchive(format!("bundled flow '{}' is invalid: {reason}", flow.id))
         })?;
     }
+
+    Ok(OpenedArchive {
+        bundle,
+        state_db_bytes,
+        vault_bytes,
+        homekit_bytes,
+        extra_key_files,
+    })
+}
+
+/// Restores an encrypted backup archive into `targets`.
+///
+/// The AEAD tag is verified first, then every bundled blob's SHA-256 is checked
+/// against the authenticated manifest, and only then are files written (each
+/// atomically, with mode `0600` on Unix).
+pub fn restore_encrypted_backup(
+    archive_path: &Path,
+    passphrase: &[u8],
+    targets: &BackupRestoreTargets,
+) -> Result<BackupRestoreReport, BackupError> {
+    let OpenedArchive {
+        bundle,
+        state_db_bytes,
+        vault_bytes,
+        homekit_bytes,
+        extra_key_files,
+    } = open_archive(archive_path, passphrase)?;
 
     // Preflight: resolve and validate EVERY target path (existence + non-symlink)
     // BEFORE modifying a single file on disk so restore fails cleanly without partial writes.

@@ -187,7 +187,10 @@ pub enum DaemonError {
     #[error("startup failed: {0}")]
     Startup(String),
     /// One of the hub's own parts could not start.
-    #[error("the {part} could not start: {problem}\n  Setting: {key}\n  Fix: {fix}")]
+    #[error(
+        "Totem could not start its {part}: {problem}\n  Setting: {}\n  Fix: {fix}",
+        crate::config::field_label(key)
+    )]
     Hub {
         /// The part, in plain words (e.g. `HTTP listener`).
         part: &'static str,
@@ -515,10 +518,14 @@ fn hub_failed(
 /// Takes the exclusive hub lock in `data_dir`, refusing a second hub on the same data.
 pub fn acquire_hub_lock(data_dir: &FsPath) -> Result<std::fs::File, DaemonError> {
     let path = data_dir.join(HUB_LOCK_FILE);
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options
         .open(&path)
         .map_err(|err| {
             hub_failed(
@@ -647,7 +654,7 @@ fn integration_enabled(config: &DaemonConfig, id: &str) -> bool {
 /// `secret://<name>` is looked up under `default_owner` (the integration's own vault
 /// scope, where guided setup seals it); `secret://adapters/<adapter>/<name>` names the
 /// owner explicitly.
-fn resolve_config_secret(
+pub fn resolve_config_secret(
     vault: Option<&Arc<VaultStore>>,
     field: &'static str,
     default_owner: &str,
@@ -736,6 +743,7 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
         "insteon" => start_insteon_adapter(supervisor, grants, section!(insteon)).await,
         "homekit" => {
             let mut homekit = section!(homekit).clone();
+            homekit.pairing_store_path = config.homekit_pairing_store();
             homekit.setup_code = resolve_config_secret(
                 vault,
                 "homekit.setup_code",
@@ -1515,7 +1523,7 @@ async fn start_hue_adapter(
         config = config.with_allowed_cidrs(hue.allowed_cidrs.clone());
     }
     if let Some(path) = hue.pinned_ca_pem_path.as_ref() {
-        let pem = tokio::fs::read(path).await?;
+        let pem = read_configured_file("hue.pinned_ca_pem_path", path).await?;
         config = config.with_pinned_ca_pem(pem);
     }
     let adapter = HueAdapter::build(config).map_err(|err| adapter_failed("hue", err))?;
@@ -1523,14 +1531,30 @@ async fn start_hue_adapter(
     Ok(())
 }
 
+/// Reads a file named by a configuration field, saying which field and file on failure.
+async fn read_configured_file(field: &'static str, path: &FsPath) -> Result<Vec<u8>, DaemonError> {
+    tokio::fs::read(path).await.map_err(|err| {
+        let why = if err.kind() == std::io::ErrorKind::NotFound {
+            "it does not exist".to_string()
+        } else {
+            crate::access::plain_io(&err)
+        };
+        DaemonError::Startup(format!(
+            "cannot read {} (set in {}): {why}",
+            path.display(),
+            crate::config::field_label(field)
+        ))
+    })
+}
+
 async fn start_lutron_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     lutron: &crate::config::LutronSection,
 ) -> Result<(), DaemonError> {
-    let ca = tokio::fs::read(&lutron.ca_cert_path).await?;
-    let cert = tokio::fs::read(&lutron.client_cert_path).await?;
-    let key = tokio::fs::read(&lutron.client_key_path).await?;
+    let ca = read_configured_file("lutron.ca_cert_path", &lutron.ca_cert_path).await?;
+    let cert = read_configured_file("lutron.client_cert_path", &lutron.client_cert_path).await?;
+    let key = read_configured_file("lutron.client_key_path", &lutron.client_key_path).await?;
     let tls = leap_tls_config(
         lutron.host.as_str(),
         lutron.server_name.clone(),
@@ -1554,8 +1578,13 @@ async fn start_insteon_adapter(
     grants: &GrantTable,
     insteon: &crate::config::InsteonSection,
 ) -> Result<(), DaemonError> {
-    let transport = SerialPortTransport::open_plm(&insteon.serial_port)
-        .map_err(|err| adapter_failed("insteon", err))?;
+    let transport = SerialPortTransport::open_plm(&insteon.serial_port).map_err(|err| {
+        DaemonError::Startup(format!(
+            "cannot open the serial port {} (set in [insteon] serial_port): {}",
+            insteon.serial_port,
+            crate::integrations::plain_failure(&err.to_string()).to_lowercase()
+        ))
+    })?;
     let config = InsteonConfig {
         owned_prefix: insteon.owned_prefix.clone(),
         hardware_spec: format!("serial:{}", insteon.serial_port),
