@@ -5498,6 +5498,10 @@ fn cover_request_payload(state: &State, path: &str, clamped: f64) -> (&'static s
             "blind@1",
             json!({ "target_position": (clamped * 100.0).round() as u8 }),
         )
+    } else if clamped <= 0.01 {
+        ("cover@1", json!({ "action": "close", "position": 0.0 }))
+    } else if clamped >= 0.99 {
+        ("cover@1", json!({ "action": "open", "position": 1.0 }))
     } else {
         ("cover@1", json!({ "position": clamped }))
     }

@@ -320,14 +320,47 @@ pub fn cover_position_pill(
                 }
                 Phase::Up => {
                     // Escape, or anything else that took the gesture away, puts the door back
-                    // where it was instead of committing where the pointer happened to be.
-                    let final_pos = if d.cancelled() { d.data } else { snapped };
+                    // where it was instead of arming a move.
+                    if d.cancelled() {
+                        dispatch(
+                            s,
+                            Msg::CancelCoverDrag {
+                                path: path_drag.clone(),
+                            },
+                            tx,
+                        );
+                        return;
+                    }
+                    let target = if snapped >= 0.95 {
+                        1.0
+                    } else if snapped <= 0.05 {
+                        0.0
+                    } else {
+                        snapped
+                    };
+                    // A simple click on the current end of the pill toggles open <-> closed so a
+                    // garage door can be opened or closed with Click -> Confirm.
+                    let final_pos = if (target - d.data).abs() < 0.05 {
+                        if d.data > 0.01 { 0.0 } else { 1.0 }
+                    } else {
+                        target
+                    };
+                    // Safety-critical covers (`cover@1` / `blind@1`) always arm the inline confirm
+                    // strip on pointer release instead of sending immediately.
                     dispatch(
                         s,
                         Msg::SetCoverPosition {
                             path: path_drag.clone(),
                             position: final_pos,
-                            commit: true,
+                            commit: false,
+                        },
+                        tx,
+                    );
+                    dispatch(
+                        s,
+                        Msg::ArmCoverConfirm {
+                            path: path_drag.clone(),
+                            position: final_pos,
                         },
                         tx,
                     );

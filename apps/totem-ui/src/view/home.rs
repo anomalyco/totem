@@ -897,12 +897,12 @@ fn lock_confirm_strip(k: &Kit, dark: bool, path: &str, name: &str, target_locked
 /// lock does rather than opening on one stray click.
 fn cover_confirm_strip(k: &Kit, dark: bool, path: &str, name: &str, position: f32) -> El {
     let pct = (position.clamp(0.0, 1.0) * 100.0).round() as u32;
-    let question = if pct == 0 {
-        format!("Close {name}?")
+    let (question, confirm_label) = if pct == 0 {
+        (format!("Close {name}?"), "Confirm Close")
     } else if pct >= 100 {
-        format!("Open {name}?")
+        (format!("Open {name}?"), "Confirm Open")
     } else {
-        format!("Move {name} to {pct}%?")
+        (format!("Move {name} to {pct}%?"), "Confirm Move")
     };
     let confirm_path = path.to_owned();
 
@@ -949,7 +949,7 @@ fn cover_confirm_strip(k: &Kit, dark: bool, path: &str, name: &str, position: f3
                     k,
                     dark,
                     format!("cover-confirm-yes-{path}"),
-                    "Confirm move",
+                    confirm_label,
                     Some(&icons::CHEVRON_RIGHT),
                     true,
                     false,
