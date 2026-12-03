@@ -1326,12 +1326,15 @@ fn sensor_readings(f: &DeviceFacts<'_>) -> (Vec<String>, Option<Alert>) {
     (parts, alert)
 }
 
+/// Power and energy, from `power@1` / `energy@1`. A whole-home meter reports both inside one
+/// `energy@1` fact (`power_watts`, `energy_kwh`), so both spellings are read.
 fn energy_parts(f: &DeviceFacts<'_>) -> Vec<String> {
     let mut parts = Vec::new();
-    if let Some(w) = f64_at(f.get("power@1"), "watts") {
+    let energy = f.get("energy@1");
+    if let Some(w) = f64_at(f.get("power@1"), "watts").or_else(|| f64_at(energy, "power_watts")) {
         parts.push(format::power(w));
     }
-    if let Some(k) = f64_at(f.get("energy@1"), "kwh") {
+    if let Some(k) = f64_at(energy, "kwh").or_else(|| f64_at(energy, "energy_kwh")) {
         parts.push(format::energy(k));
     }
     parts
@@ -1486,6 +1489,12 @@ mod tests {
             .view("Washer");
         assert_eq!(v.kind, DeviceKind::Outlet);
         assert_eq!(v.subtitle.as_deref(), Some("On, 118 W, 3.4 kWh"));
+
+        let meter = Fixture::new(&["energy@1"], &[])
+            .with("energy@1", json!({ "energy_kwh": 12.52, "power_watts": 605.86, "voltage_v": 230.0 }))
+            .view("Whole Home");
+        let line = meter.readout.or(meter.subtitle).expect("a meter shows its reading");
+        assert!(line.contains("606 W") && line.contains("12.5 kWh"), "{line}");
     }
 
     #[test]

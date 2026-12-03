@@ -72,7 +72,10 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                 .child(
                     text("When a person, app or routine needs your approval to control a device, it shows up here.")
                         .font(k.ty.text_xsmall)
-                        .color(k.c.text_muted),
+                        .color(k.c.text_muted)
+                        .align(rune::Align::Center)
+                        .w_full()
+                        .wrap(),
                 ),
         );
     } else {

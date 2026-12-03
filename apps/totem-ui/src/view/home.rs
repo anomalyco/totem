@@ -143,7 +143,10 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
                 .child(
                     text("Try another room or clear the search field.")
                         .font(k.ty.text_xsmall)
-                        .color(k.c.text_muted),
+                        .color(k.c.text_muted)
+                        .align(rune::Align::Center)
+                        .w_full()
+                        .wrap(),
                 ),
         );
     } else if use_grid {

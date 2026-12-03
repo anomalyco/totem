@@ -146,8 +146,16 @@ fn integrations_section(s: &State, k: &Kit) -> El {
                 .py(40.0)
                 .center()
                 .gap(4.0)
+                .px(18.0)
                 .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
-                .child(text(detail).font(k.ty.text_xsmall).color(k.c.text_muted)),
+                .child(
+                    text(detail)
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted)
+                        .align(Align::Center)
+                        .w_full()
+                        .wrap(),
+                ),
         );
     } else {
         for (idx, status) in list.iter().enumerate() {

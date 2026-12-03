@@ -1,7 +1,7 @@
 //! What Home shows before there is anything to control: still connecting, cut off from the
 //! hub, or a new hub with no devices yet. Each state names the next step.
 
-use rune::{El, col, text};
+use rune::{Align, El, col, text};
 use rune_kit::Kit;
 
 use crate::state::{ConnectionStatus, Msg, Section, State, SystemTab, dispatch};
@@ -43,7 +43,10 @@ pub(super) fn no_devices(s: &State, k: &Kit, dark: bool) -> El {
             text(detail)
                 .key("home-empty-detail")
                 .font(k.ty.text_xsmall)
-                .color(k.c.text_muted),
+                .color(k.c.text_muted)
+                .align(Align::Center)
+                .w_full()
+                .wrap(),
         );
     if action {
         block = block.child(col().pt(12.0).child(pill_action_button_compact(
