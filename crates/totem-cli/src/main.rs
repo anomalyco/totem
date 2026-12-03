@@ -50,6 +50,7 @@ fn usage_message(err: &clap::Error) -> String {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    totem_cli::closed_pipe::install();
     let args: Vec<OsString> = std::env::args_os().collect();
     let json = args.iter().any(|a| a == "--json");
     let cli = match Cli::try_parse_from(&args) {
@@ -73,8 +74,8 @@ async fn main() -> ExitCode {
 
     let stdin = io::stdin();
     let mut input = stdin.lock();
-    let mut stdout = io::stdout();
-    let mut stderr = io::stderr();
+    let mut stdout = totem_cli::closed_pipe::ExitOnClosedPipe(io::stdout());
+    let mut stderr = totem_cli::closed_pipe::ExitOnClosedPipe(io::stderr());
 
     match totem_cli::run(cli, &mut input, &mut stdout, &mut stderr).await {
         Ok(()) => ExitCode::SUCCESS,

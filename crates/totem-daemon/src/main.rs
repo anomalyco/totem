@@ -294,6 +294,7 @@ struct SealOauthArgs {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    totem_daemon::closed_pipe::install();
     let cli = Cli::parse();
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,

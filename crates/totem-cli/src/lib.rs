@@ -6,6 +6,7 @@
 
 pub mod adapter;
 pub mod cli;
+pub mod closed_pipe;
 pub mod connect;
 pub mod dev;
 pub mod everyday;
