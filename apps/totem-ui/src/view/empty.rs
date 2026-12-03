@@ -4,7 +4,7 @@
 use rune::{Align, El, col, text};
 use rune_kit::Kit;
 
-use crate::state::{ConnectionStatus, Msg, Section, State, SystemTab, dispatch};
+use crate::state::{ConnectionStatus, Msg, State, dispatch};
 use crate::view::controls::pill_action_button_compact;
 
 /// Home's body when the hub has reported no devices.
@@ -22,7 +22,7 @@ pub(super) fn no_devices(s: &State, k: &Kit, dark: bool) -> El {
         ),
         _ => (
             "No devices yet",
-            "Add an integration to bring in lights, locks and sensors.",
+            "Integrations bring in your lights, locks and sensors.",
             true,
         ),
     };
@@ -53,13 +53,12 @@ pub(super) fn no_devices(s: &State, k: &Kit, dark: bool) -> El {
             k,
             dark,
             "home-empty-integrations".to_owned(),
-            "Go to Integrations",
-            None,
+            "Add an integration",
+            Some(&rune_theme_opencode::icons::PLUS),
             false,
             false,
             |s: &mut State, tx| {
-                dispatch(s, Msg::SelectSection(Section::System), tx);
-                dispatch(s, Msg::SelectSystemTab(SystemTab::Integrations), tx);
+                dispatch(s, Msg::Manage(crate::manage::ManageMsg::OpenPicker), tx);
             },
         )));
     }

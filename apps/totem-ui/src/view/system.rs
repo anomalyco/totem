@@ -1,23 +1,19 @@
-//! Settings: integrations and their health, the hub's identity, and a Developer area that
-//! holds the raw paths, message types and permissions behind closed disclosures.
+//! Settings: integrations (see `integrations`), display choices, the hub's identity, and a
+//! Developer area that holds the raw paths, message types and permissions behind closed
+//! disclosures.
 
 use rune::{Align, Color, El, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use rune_theme_opencode::icons;
 
 use crate::devices::format::TempUnit;
-use crate::integrations::{IntegrationState, IntegrationStatus};
 use crate::state::{AdapterSummary, ConnectionStatus, DevPanel, Msg, State, SystemTab, dispatch};
 use crate::view::{
-    GUTTER, error_banner, signal_danger, ty_mono, ty_mono_sm, ty_mono_strong, ty_overline,
+    GUTTER, error_banner, ty_mono, ty_mono_sm, ty_mono_strong, ty_overline,
     ty_section_title, workspace_header,
 };
 
-/// How to add an integration until the hub can do it from the app.
-const ADD_INTEGRATION_HOWTO: &str =
-    "To add an integration, turn it on in the hub's totem.toml file, then restart the hub.";
-
-pub(super) fn system_view(s: &State, k: &Kit, _dark: bool, _overlays: &mut Vec<El>) -> El {
+pub(super) fn system_view(s: &State, k: &Kit, dark: bool, _overlays: &mut Vec<El>) -> El {
     let tabs = SystemTab::ALL.into_iter().fold(
         row()
             .key("settings-tabs")
@@ -62,7 +58,7 @@ pub(super) fn system_view(s: &State, k: &Kit, _dark: bool, _overlays: &mut Vec<E
     );
 
     let content = match s.system_tab {
-        SystemTab::Integrations => integrations_section(s, k),
+        SystemTab::Integrations => super::integrations::section(s, k, dark),
         SystemTab::General => general_section(s, k),
         SystemTab::About => about_section(s, k),
         SystemTab::Developer => developer_section(s, k),
@@ -87,11 +83,11 @@ pub(super) fn system_view(s: &State, k: &Kit, _dark: bool, _overlays: &mut Vec<E
         )
 }
 
-fn section_heading(k: &Kit, title: &str) -> El {
+pub(super) fn section_heading(k: &Kit, title: &str) -> El {
     text(title).font(ty_section_title()).color(k.c.text_base)
 }
 
-fn card(k: &Kit, key: &str) -> El {
+pub(super) fn card(k: &Kit, key: &str) -> El {
     col()
         .key(key)
         .w_full()
@@ -99,142 +95,6 @@ fn card(k: &Kit, key: &str) -> El {
         .radius(14.0)
         .border(1.0, k.c.border_muted)
         .clip_rounded(14.0)
-}
-
-/// Integrations as the hub reports them: problems first, each with its reason in words.
-fn integrations_section(s: &State, k: &Kit) -> El {
-    let list = crate::integrations::collect(&s.values);
-    let problems = list.iter().filter(|i| i.state.is_problem()).count();
-    let now = crate::store::now_ms();
-
-    let summary = match (list.len(), problems) {
-        (0, _) => String::new(),
-        (n, 0) => format!("{n} {}", if n == 1 { "integration" } else { "integrations" }),
-        (n, p) => format!("{n} {}, {p} not working", if n == 1 { "integration" } else { "integrations" }),
-    };
-
-    let header = row()
-        .w_full()
-        .center_y()
-        .justify_between()
-        .gap(12.0)
-        .child(section_heading(k, "Integrations"))
-        .child(
-            text(summary)
-                .key("integrations-summary")
-                .font(k.ty.text_xsmall)
-                .color(k.c.text_muted),
-        );
-
-    let mut body = card(k, "integrations-card");
-    if list.is_empty() {
-        let (title, detail) = match &s.connection {
-            ConnectionStatus::Connected { .. } => (
-                "No integrations yet",
-                "The hub hasn't reported any integrations. Add one to bring in your devices.",
-            ),
-            ConnectionStatus::Offline { preview: false, .. } => (
-                "Can't load integrations",
-                "They show here once the hub is reachable again.",
-            ),
-            _ => ("Loading integrations", "Waiting for the hub to answer."),
-        };
-        body = body.child(
-            col()
-                .key("integrations-empty")
-                .w_full()
-                .py(40.0)
-                .center()
-                .gap(4.0)
-                .px(18.0)
-                .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
-                .child(
-                    text(detail)
-                        .font(k.ty.text_xsmall)
-                        .color(k.c.text_muted)
-                        .align(Align::Center)
-                        .w_full()
-                        .wrap(),
-                ),
-        );
-    } else {
-        for (idx, status) in list.iter().enumerate() {
-            if idx > 0 {
-                body = body.child(hairline(k, &format!("integration-sep-{}", status.id)));
-            }
-            body = body.child(integration_row(k, status, now));
-        }
-    }
-
-    let howto = col()
-        .key("integrations-add")
-        .w_full()
-        .gap(4.0)
-        .child(text("Add an integration").font(k.ty.ui_medium).color(k.c.text_base))
-        .child(
-            text(ADD_INTEGRATION_HOWTO)
-                .key("integrations-add-howto")
-                .font(k.ty.text_xsmall)
-                .color(k.c.text_muted)
-                .w_full()
-                .wrap(),
-        );
-
-    col()
-        .key("integrations-section")
-        .w_full()
-        .gap(12.0)
-        .child(header)
-        .child(body)
-        .child(col().w_full().pt(12.0).child(howto))
-}
-
-fn integration_row(k: &Kit, status: &IntegrationStatus, now_ms: u64) -> El {
-    let state_color = match status.state {
-        IntegrationState::Failed | IntegrationState::Retrying => signal_danger(k),
-        IntegrationState::Running => k.c.text_base,
-        IntegrationState::Starting | IntegrationState::Stopped | IntegrationState::Unknown => {
-            k.c.text_muted
-        }
-    };
-    let detail = status.detail(now_ms);
-
-    row()
-        .key(format!("integration-{}", status.id))
-        .w_full()
-        .min_h(52.0)
-        .px(18.0)
-        .py(10.0)
-        .center_y()
-        .justify_between()
-        .gap(16.0)
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    text(&status.name)
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base)
-                        .truncate()
-                        .shrink(),
-                )
-                .children(detail.map(|d| {
-                    text(d)
-                        .key(format!("integration-detail-{}", status.id))
-                        .font(k.ty.text_xsmall)
-                        .color(k.c.text_muted)
-                        .w_full()
-                        .wrap()
-                })),
-        )
-        .child(
-            text(status.state.label())
-                .key(format!("integration-state-{}", status.id))
-                .font(k.ty.text_xsmall_medium)
-                .color(state_color),
-        )
 }
 
 /// Choices about how this app shows things. Saved on this device, not on the hub.
@@ -709,7 +569,7 @@ fn adapter_paths_panel(s: &State, k: &Kit, principal: &str) -> El {
         .child(body)
 }
 
-fn hairline(k: &Kit, key: &str) -> El {
+pub(super) fn hairline(k: &Kit, key: &str) -> El {
     el().key(key)
         .w_full()
         .h(1.0)

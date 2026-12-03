@@ -16,6 +16,8 @@ use serde_json::Value;
 use crate::connection::{DEFAULT_HUB_URL, display_host};
 use crate::hub_error::{HubError, classify_status, describe};
 use crate::integrations::HubInfo;
+use crate::manage::wire::AdminFailure;
+use crate::manage::{AdminCall, AdminOp, ManageMsg};
 use crate::protocol::{
     ApprovalDecisionRequest, ApprovalDecisionResponse, GrantsResponse, HealthResponse,
     PathsResponse, RequestResponse, SchemasResponse, SubmitRequestBody, is_safe_path_segment,
@@ -110,8 +112,29 @@ pub fn run_effects(
                 // A failed save only means the next launch starts in the default unit.
                 let _ = crate::store::save_preferences(&prefs);
             }
+            Effect::Admin(call) => spawn_admin(handle.clone(), config.clone(), call),
         }
     }
+}
+
+/// A refused integration call, with the hub's own sentence when it sent a readable one.
+fn admin_failure(config: &ConnectionConfig, status: u16, body: &str) -> AdminFailure {
+    crate::manage::wire::failure_from(status, body, || {
+        config.sentence(&classify_status(status, body))
+    })
+}
+
+/// Reads a successful integration answer: empty is fine (`204`), anything else must be JSON.
+fn admin_body(config: &ConnectionConfig, text: &str) -> Result<Value, AdminFailure> {
+    if text.trim().is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_str(text)
+        .map_err(|_| AdminFailure::unreachable(config.sentence(&HubError::UnexpectedReply)))
+}
+
+fn deliver_admin(handle: &AppHandle<State>, op: AdminOp, result: Result<Value, AdminFailure>) {
+    deliver_msg(handle, Msg::Manage(ManageMsg::Answer { op, result }), false);
 }
 
 fn deliver_msg(handle: &AppHandle<State>, msg: Msg, instant: bool) {
@@ -415,6 +438,41 @@ mod native {
         });
     }
 
+    /// One call to the integration routes; a pairing poll waits out its delay first.
+    pub fn spawn_admin(handle: AppHandle<State>, config: ConnectionConfig, call: AdminCall) {
+        let _ = rune::task::spawn("totem-admin", move || {
+            if call.delay_ms > 0 {
+                // Only paces the next pairing poll; the state machine drops a stale answer.
+                std::thread::sleep(Duration::from_millis(call.delay_ms));
+            }
+            let http = agent(Duration::from_secs(30));
+            let url = format!("{}{}", config.base_url.trim_end_matches('/'), call.path);
+            let mut req = http
+                .request(call.method.as_str(), &url)
+                .set("Accept", "application/json");
+            if let Some(tok) = config.token.as_deref() {
+                req = req.set("Authorization", &format!("Bearer {tok}"));
+            }
+            let sent = match &call.body {
+                Some(body) => req
+                    .set("Content-Type", "application/json")
+                    .send_string(&body.to_string()),
+                None => req.call(),
+            };
+            let result = match sent {
+                Ok(resp) => admin_body(&config, &resp.into_string().unwrap_or_default()),
+                Err(ureq::Error::Status(code, resp)) => {
+                    let body = resp.into_string().unwrap_or_default();
+                    Err(admin_failure(&config, code, &body))
+                }
+                Err(ureq::Error::Transport(t)) => {
+                    Err(AdminFailure::unreachable(config.sentence(&transport_error(&t))))
+                }
+            };
+            deliver_admin(&handle, call.op, result);
+        });
+    }
+
     pub fn spawn_approval(
         handle: AppHandle<State>,
         config: ConnectionConfig,
@@ -531,6 +589,72 @@ mod web {
             return Err(classify_status(status, &text));
         }
         serde_json::from_str(&text).map_err(|_| HubError::UnexpectedReply)
+    }
+
+    /// Status and body text of one request, whatever the status.
+    async fn fetch_text(
+        method: &str,
+        url: &str,
+        token: Option<&str>,
+        body: Option<String>,
+    ) -> Result<(u16, String), HubError> {
+        let window = web_sys::window().ok_or(HubError::Unreachable)?;
+        let headers = web_sys::Headers::new().map_err(js_error)?;
+        headers.set("Accept", "application/json").map_err(js_error)?;
+        if body.is_some() {
+            headers
+                .set("Content-Type", "application/json")
+                .map_err(js_error)?;
+        }
+        if let Some(tok) = token {
+            headers
+                .set("Authorization", &format!("Bearer {tok}"))
+                .map_err(js_error)?;
+        }
+        let init = web_sys::RequestInit::new();
+        init.set_method(method);
+        init.set_headers(&headers);
+        if let Some(payload) = body {
+            init.set_body(&wasm_bindgen::JsValue::from_str(&payload));
+        }
+        let resp: web_sys::Response = JsFuture::from(window.fetch_with_str_and_init(url, &init))
+            .await
+            .map_err(js_error)?
+            .dyn_into()
+            .map_err(|_| HubError::UnexpectedReply)?;
+        let status = resp.status();
+        let text = JsFuture::from(resp.text().map_err(js_error)?)
+            .await
+            .map_err(js_error)?
+            .as_string()
+            .unwrap_or_default();
+        Ok((status, text))
+    }
+
+    /// One call to the integration routes; a pairing poll waits out its delay first.
+    pub fn spawn_admin(handle: AppHandle<State>, config: ConnectionConfig, call: AdminCall) {
+        let delay = call.delay_ms;
+        let run = move || {
+            wasm_bindgen_futures::spawn_local(async move {
+                let url = format!("{}{}", config.base_url.trim_end_matches('/'), call.path);
+                let body = call.body.as_ref().map(Value::to_string);
+                let result = match fetch_text(call.method.as_str(), &url, config.token.as_deref(), body).await {
+                    Ok((status, text)) if (200..300).contains(&status) => admin_body(&config, &text),
+                    Ok((status, text)) => Err(admin_failure(&config, status, &text)),
+                    Err(err) => Err(AdminFailure::unreachable(config.sentence(&err))),
+                };
+                deliver_admin(&handle, call.op, result);
+            });
+        };
+        if delay == 0 {
+            run();
+            return;
+        }
+        let Some(window) = web_sys::window() else { return };
+        let fire = Closure::once_into_js(run);
+        let delay = i32::try_from(delay).unwrap_or(i32::MAX);
+        let _ = window
+            .set_timeout_with_callback_and_timeout_and_arguments_0(fire.unchecked_ref(), delay);
     }
 
     pub fn spawn_bootstrap(handle: AppHandle<State>, config: ConnectionConfig) {
@@ -768,13 +892,13 @@ mod web {
 
 #[cfg(not(target_arch = "wasm32"))]
 use native::{
-    schedule_reconnect, spawn_approval, spawn_bootstrap, spawn_management_request, spawn_request,
-    spawn_sse,
+    schedule_reconnect, spawn_admin, spawn_approval, spawn_bootstrap, spawn_management_request,
+    spawn_request, spawn_sse,
 };
 #[cfg(target_arch = "wasm32")]
 use web::{
-    schedule_reconnect, spawn_approval, spawn_bootstrap, spawn_management_request, spawn_request,
-    spawn_sse,
+    schedule_reconnect, spawn_admin, spawn_approval, spawn_bootstrap, spawn_management_request,
+    spawn_request, spawn_sse,
 };
 
 #[cfg(test)]
@@ -801,6 +925,26 @@ mod tests {
         let list = integrations_from(json!({ "integrations": [{ "id": "hue" }] }));
         assert_eq!(list.len(), 1);
         assert!(integrations_from(json!([1, 2])).is_empty());
+    }
+
+    #[test]
+    fn integration_answers_read_json_or_nothing_and_errors_keep_their_field() {
+        let config = ConnectionConfig::default();
+        assert_eq!(admin_body(&config, ""), Ok(Value::Null), "204 No Content");
+        assert_eq!(admin_body(&config, r#"{"found":[]}"#), Ok(json!({ "found": [] })));
+        let garbage = admin_body(&config, "<html>").unwrap_err();
+        assert_eq!(garbage.status, 0);
+        assert!(garbage.message.contains("isn't a Totem hub"), "{}", garbage.message);
+
+        let field = admin_failure(
+            &config,
+            422,
+            r#"{"error":{"code":"invalid_field","message":"Enter a number between 1 and 65535.","field":"port"}}"#,
+        );
+        assert_eq!(field.field.as_deref(), Some("port"));
+        assert_eq!(field.message, "Enter a number between 1 and 65535.");
+        let bare = admin_failure(&config, 503, "");
+        assert_eq!(bare.message, "The hub ran into a problem. Try again in a moment. If it keeps happening, check the hub's log.");
     }
 
     #[test]

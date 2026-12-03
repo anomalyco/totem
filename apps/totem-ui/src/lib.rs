@@ -10,6 +10,7 @@ pub mod devices;
 pub mod fixtures;
 pub mod hub_error;
 pub mod integrations;
+pub mod manage;
 pub mod nl_parser;
 pub mod protocol;
 pub mod sse;
@@ -411,10 +412,16 @@ pub fn snapshot_plan() -> Vec<Snapshot> {
                 .iter()
                 .map(|(name, dark, size, _)| (*name, *dark, *size)),
         )
+        .chain(
+            manage::scenes::SCENES
+                .iter()
+                .map(|(name, dark, size, _)| (*name, *dark, *size)),
+        )
         .collect()
 }
 
-/// [`SCENES`] plus one scene per device control (`devices::scenes::SCENES`).
+/// [`SCENES`] plus one scene per device control (`devices::scenes::SCENES`) and per
+/// Settings > Integrations state (`manage::scenes::SCENES`).
 pub fn all_scenes() -> &'static [SceneEntry] {
     static ALL: std::sync::OnceLock<Vec<SceneEntry>> = std::sync::OnceLock::new();
     ALL.get_or_init(|| {
@@ -423,6 +430,11 @@ pub fn all_scenes() -> &'static [SceneEntry] {
             .copied()
             .chain(
                 devices::scenes::SCENES
+                    .iter()
+                    .map(|(name, _, _, setup)| (*name, *setup)),
+            )
+            .chain(
+                manage::scenes::SCENES
                     .iter()
                     .map(|(name, _, _, setup)| (*name, *setup)),
             )
@@ -820,8 +832,27 @@ mod tests {
         click(&mut rt, "home-empty-integrations");
         assert_eq!(rt.state.section, Section::System);
         assert_eq!(rt.state.system_tab, SystemTab::Integrations);
+        assert_eq!(rt.state.manage.page, crate::manage::Page::Picker, "straight into the picker");
+        assert!(rt.find("integrations-picker").is_some());
+        assert!(rt.find("integrations-search").is_some());
+    }
+
+    #[test]
+    fn an_empty_settings_list_offers_add_without_mentioning_the_config_file() {
+        let mut s = State::new(None, None);
+        s.connect.token = rune::TextEdit::new("secret");
+        let _ = update(&mut s, Msg::SubmitConnect);
+        let _ = update(&mut s, Msg::SnapshotLoaded(Box::new(empty_snapshot())));
+        let effects = update(&mut s, Msg::SelectSection(Section::System));
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::Admin(c) if c.path == "/v1/integrations/catalog")),
+            "opening Integrations asks the hub what can be added"
+        );
+        let mut rt = Runtime::new(s, view::view, (1280.0, 800.0), Env::new(true, 2.0));
+        rt.frame(0.0);
         assert!(rt.find("integrations-empty").is_some(), "an honest empty list");
-        assert!(rt.find("integrations-add-howto").is_some());
+        assert!(rt.find("integrations-add-btn").is_some());
+        assert!(rt.find("integrations-add-howto").is_none());
     }
 
     #[test]

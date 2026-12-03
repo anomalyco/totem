@@ -1168,6 +1168,8 @@ pub enum Effect {
     ForgetConnection,
     /// Keeps the display preferences (temperature unit) for the next launch.
     SavePreferences(crate::connection::Preferences),
+    /// One call to the hub's integration routes (Settings > Integrations).
+    Admin(crate::manage::AdminCall),
 }
 
 /// Messages driving every state transition in `totem-ui`.
@@ -1369,6 +1371,8 @@ pub enum Msg {
     Device(crate::devices::ui::DeviceMsg),
     /// Settings > General: the unit every temperature is shown in. Saved for the next launch.
     SetTempUnit(crate::devices::format::TempUnit),
+    /// Settings > Integrations: adding, changing and removing integrations.
+    Manage(crate::manage::ManageMsg),
     /// A sign-in link (`#token=`) was opened in a tab that already runs the app.
     SignInLink(ConnectionConfig),
 }
@@ -1475,6 +1479,8 @@ pub struct State {
     pub persist_connection: bool,
     /// Device control state: in-flight commands, failures, confirms, keypad, display unit.
     pub devices: crate::devices::ui::DeviceUi,
+    /// Settings > Integrations: catalog, found devices, the add flow and details.
+    pub manage: crate::manage::ManageUi,
 }
 
 impl Default for State {
@@ -1597,6 +1603,7 @@ impl State {
             hub_info: None,
             persist_connection: true,
             devices: crate::devices::ui::DeviceUi::default(),
+            manage: crate::manage::ManageUi::default(),
         }
     }
 
@@ -2116,10 +2123,14 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
     crate::devices::ui::tick(state);
     match msg {
         Msg::Device(msg) => crate::devices::ui::update(state, msg),
+        Msg::Manage(msg) => crate::manage::update(state, msg),
         Msg::SelectSection(sec) => {
             state.section = sec;
             if sec != Section::Timeline {
                 state.selected_event_id = None;
+            }
+            if crate::manage::is_shown(state) {
+                return crate::manage::on_shown(state);
             }
             Vec::new()
         }
@@ -2147,6 +2158,9 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
         }
         Msg::SelectSystemTab(tab) => {
             state.system_tab = tab;
+            if crate::manage::is_shown(state) {
+                return crate::manage::on_shown(state);
+            }
             Vec::new()
         }
         Msg::ToggleColorScheme => {
@@ -3642,6 +3656,9 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.adapters = derive_adapters_from_snapshot(&state.things, &state.grants);
             let mut effects = vec![Effect::StartSse];
             effects.extend(routines_list_effects());
+            if crate::manage::is_shown(state) {
+                effects.extend(crate::manage::on_shown(state));
+            }
             if state.persist_connection {
                 effects.push(Effect::SaveConnection(SavedConnection {
                     url: state.config.base_url.clone(),
@@ -4047,6 +4064,7 @@ fn clear_hub_derived_state(state: &mut State) {
     state.drag_origin.clear();
     state.cover_drag.clear();
     state.devices.clear_hub_state();
+    state.manage.clear_hub_state();
     state.expanded_adapters.clear();
     state.scene_activate_armed = None;
     state.expanded_request_traces.clear();

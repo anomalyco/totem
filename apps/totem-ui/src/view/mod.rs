@@ -9,6 +9,8 @@ mod controls;
 mod controls_devices;
 mod empty;
 mod home;
+mod integrations;
+mod integrations_add;
 mod requests;
 mod routines;
 mod routines_dryrun;
