@@ -151,7 +151,7 @@ use totem_core::{
     SafetyClass, SandboxCapability, SchemaName, SchemaPattern, SubscriberClass, Supervisor,
 };
 use totem_protocol::ApiErrorResponse;
-use totem_server::build_router;
+use totem_server::{build_router_with_ui, hub_view_grants, UiAssets};
 use tower::limit::ConcurrencyLimitLayer;
 use url::Url;
 use zeroize::Zeroizing;
@@ -1101,6 +1101,13 @@ impl DaemonRuntime {
         // The HTTP listener comes up before any integration, so a slow or broken device
         // never keeps the app from connecting.
         let bind_addr = config.daemon.bind_addr;
+        let web_app = crate::web_app::locate(config.daemon.ui_dir.as_deref());
+        if let Some(dir) = web_app.dir.as_ref().filter(|_| !web_app.has_index) {
+            tracing::warn!(
+                "The web app folder set in [daemon] ui_dir has no index.html, so the page will not load: {}",
+                dir.display()
+            );
+        }
         let http_adapter = Arc::new(
             DaemonHttpAdapter::new(
                 bind_addr,
@@ -1108,7 +1115,8 @@ impl DaemonRuntime {
                 Arc::clone(&state_store),
                 root_token.as_str(),
             )
-            .map_err(|err| http_failed(bind_addr, err.into()))?,
+            .map_err(|err| http_failed(bind_addr, err.into()))?
+            .with_ui(web_app.assets()),
         );
         let mut bound_addr = http_adapter.bound_addr_watcher();
         let http_principal = start_guarded_root_adapter(
@@ -4129,6 +4137,7 @@ pub struct DaemonHttpAdapter {
     grants: Arc<GrantTable>,
     store: Arc<StateStore>,
     root_token_sha256: [u8; 32],
+    ui: UiAssets,
     bound_addr_tx: watch::Sender<Option<SocketAddr>>,
     bound_addr_rx: watch::Receiver<Option<SocketAddr>>,
 }
@@ -4152,7 +4161,9 @@ impl DaemonHttpAdapter {
             is_policy_adapter: false,
             schemas_emitted: vec![SchemaName::adapter_health()],
             schemas_accepted: Vec::new(),
-            bus_grants: Vec::new(),
+            // Integration status for `/v1/health` and approval announcements for
+            // `/v1/approvals`; the supervisor re-issues them to this adapter's principal.
+            bus_grants: hub_view_grants(),
             sandbox: vec![SandboxCapability::Egress(EgressRule::LocalOnly {
                 cidrs: vec!["127.0.0.1/32".to_string()],
             })],
@@ -4169,9 +4180,16 @@ impl DaemonHttpAdapter {
             grants: Arc::clone(bus.grants()),
             store,
             root_token_sha256,
+            ui: UiAssets::None,
             bound_addr_tx,
             bound_addr_rx,
         })
+    }
+
+    /// Serves the web app from `ui` on every non-`/v1` GET.
+    pub fn with_ui(mut self, ui: UiAssets) -> Self {
+        self.ui = ui;
+        self
     }
 
     /// Watches the actual bound address, so `127.0.0.1:0` works in tests.
@@ -4203,7 +4221,7 @@ impl Adapter for DaemonHttpAdapter {
             store: Arc::clone(&self.store),
             root_token_sha256: self.root_token_sha256,
         };
-        let router = build_router(ctx)
+        let router = build_router_with_ui(ctx, self.ui.clone())
             .layer(from_fn_with_state(auth_state, authorize_request))
             .layer(ConcurrencyLimitLayer::new(256));
 
@@ -4276,8 +4294,8 @@ fn unauthorized_response() -> Response {
     (
         StatusCode::UNAUTHORIZED,
         Json(ApiErrorResponse {
-            code: "unauthorized".to_string(),
-            message: "invalid or revoked bearer token".to_string(),
+            code: "invalid_token".to_string(),
+            message: "That access token is not valid. Check it, or sign in again.".to_string(),
         }),
     )
         .into_response()

@@ -25,6 +25,7 @@ pub mod logging;
 pub mod runtime;
 pub mod supervise;
 pub mod vault_cli;
+pub mod web_app;
 
 pub use backup::{
     create_encrypted_backup, restore_encrypted_backup, verify_encrypted_backup,

@@ -42,7 +42,8 @@ code { font: 14px ui-monospace, monospace; }
 <h1>Totem is running</h1>
 <p>The web app is not installed on this hub.</p>
 <p>To add it, copy the web app's built files to a folder on this machine, set
-<code>ui_dir</code> to that folder in <code>totem.toml</code>, and restart the hub.</p>
+<code>ui_dir</code> to that folder under <code>[daemon]</code> in <code>totem.toml</code>,
+and restart the hub. Run <code>totemd check</code> to see which folder the hub will use.</p>
 <p>The hub's API is available under <code>/v1</code>.</p>
 </body>
 </html>

@@ -817,6 +817,8 @@ state_db = "{data_dir}/state.db"
 log_level = "info"
 # "human" or "json".
 log_format = "human"
+# Folder with the web app's files. Leave it out to use the copy installed with the hub.
+# ui_dir = "/usr/share/totem/ui"
 
 [vault]
 # Saved passwords and sign-ins for your devices, encrypted on disk.
@@ -886,6 +888,13 @@ max_active_candidates = 32
             if path.as_os_str().is_empty() {
                 return Err(ConfigError::Validation(
                     "daemon.root_token_file must not be empty".to_string(),
+                ));
+            }
+        }
+        if let Some(path) = &self.daemon.ui_dir {
+            if path.as_os_str().is_empty() {
+                return Err(ConfigError::Validation(
+                    "daemon.ui_dir must not be empty".to_string(),
                 ));
             }
         }
@@ -4072,6 +4081,9 @@ pub struct DaemonSection {
     pub log_format: LogFormat,
     /// House-safety profile: `standard` or `side_by_side_readonly`.
     pub safety_profile: SafetyProfile,
+    /// Folder holding the web app's built files (`index.html` and its assets). When unset
+    /// the hub looks next to its own binary, then in `/usr/share/totem/ui`.
+    pub ui_dir: Option<PathBuf>,
 }
 
 impl Default for DaemonSection {
@@ -4086,6 +4098,7 @@ impl Default for DaemonSection {
             log_level: "info".to_string(),
             log_format: LogFormat::Human,
             safety_profile: SafetyProfile::Standard,
+            ui_dir: None,
         }
     }
 }
@@ -4102,6 +4115,7 @@ impl fmt::Debug for DaemonSection {
             .field("log_level", &self.log_level)
             .field("log_format", &self.log_format)
             .field("safety_profile", &self.safety_profile)
+            .field("ui_dir", &self.ui_dir)
             .finish()
     }
 }

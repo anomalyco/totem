@@ -2422,8 +2422,7 @@ async fn failing_integration_is_isolated_and_published_as_retained_status() {
         .expect("the hub starts even though Hue cannot");
 
     let client = reqwest::Client::new();
-    let health = wait_for_health(&client, daemon.http_addr()).await;
-    assert_eq!(health["status"], "ok");
+    wait_for_health(&client, daemon.http_addr()).await;
     assert!(daemon.failed_critical_adapters().is_empty());
     assert!(!daemon.enabled_adapters().contains(&"hue"));
     assert!(daemon.enabled_adapters().contains(&"sun"));
@@ -2461,6 +2460,18 @@ async fn failing_integration_is_isolated_and_published_as_retained_status() {
     assert!(retained["message"].is_string());
     assert!(retained["retry_at_ms"].is_i64());
     assert_eq!(latest["sun"]["name"], "Sunrise and sunset");
+
+    // The hub keeps serving, and its health says one integration is not working.
+    let health: Value = client
+        .get(http_url(daemon.http_addr(), "/v1/health"))
+        .send()
+        .await
+        .expect("GET /v1/health")
+        .json()
+        .await
+        .expect("health JSON");
+    assert_eq!(health["status"], "degraded");
+    assert!(health["integrations"]["failed"].as_u64() >= Some(1));
 
     daemon.shutdown().await.expect("clean shutdown");
 }
@@ -3452,4 +3463,159 @@ passphrase = "${TOTEM_VAULT_KEY}"
         misplaced_message.contains("vault"),
         "the refusal must name the Vault path as the reason, got: {misplaced_message}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The hub serves the web app and its product routes from one listener
+// ---------------------------------------------------------------------------
+
+/// With `[daemon] ui_dir` pointing at a built web app, the hub serves its `index.html` at
+/// `/` and for app routes, lists its own `integration.status@1` Facts on
+/// `/v1/integrations`, and counts them on `/v1/health`.
+#[tokio::test]
+async fn hub_serves_the_web_app_and_reports_its_integrations() {
+    let dir = TempDir::new();
+    let ui_dir = dir.path().join("ui");
+    std::fs::create_dir_all(&ui_dir).expect("web app folder");
+    let index = "<!doctype html><title>Totem web app fixture</title>";
+    std::fs::write(ui_dir.join("index.html"), index).expect("index.html");
+    std::fs::write(ui_dir.join("app.js"), "console.log('fixture');").expect("app.js");
+
+    let base = config_toml(dir.path()).replacen(
+        "log_level = \"warn\"\n",
+        &format!("log_level = \"warn\"\nui_dir = \"{}\"\n", ui_dir.display()),
+        1,
+    );
+    let raw = format!(
+        "{base}\n[hue]\nenabled = true\nbase_url = \"https://192.0.2.11\"\napplication_key = \"${{TOTEM_HUE_APP_KEY}}\"\npinned_ca_pem_path = \"{}/missing-ca.pem\"\n",
+        dir.path().display()
+    );
+    let config =
+        DaemonConfig::from_toml_str_with_env(&raw, fixture_env).expect("configuration is valid");
+    assert_eq!(config.daemon.ui_dir.as_deref(), Some(ui_dir.as_path()));
+    let daemon = DaemonRuntime::start(config).await.expect("hub starts");
+    let addr = daemon.http_addr();
+    let client = reqwest::Client::new();
+    wait_for_health(&client, addr).await;
+
+    // The web app, with no access token: `/`, an app route and a static asset.
+    for route in ["/", "/settings/integrations"] {
+        let response = client
+            .get(http_url(addr, route))
+            .send()
+            .await
+            .expect("GET web app");
+        assert_eq!(response.status(), 200, "{route}");
+        assert_eq!(response.text().await.expect("body"), index, "{route}");
+    }
+    let script = client
+        .get(http_url(addr, "/app.js"))
+        .send()
+        .await
+        .expect("GET asset");
+    assert_eq!(script.status(), 200);
+    assert_eq!(
+        script.text().await.expect("body"),
+        "console.log('fixture');"
+    );
+
+    // Wait until every integration has settled: Hue keeps retrying (its certificate is
+    // missing) and every other one is running.
+    let ids: Vec<String> = daemon.integrations().keys().cloned().collect();
+    assert!(ids.iter().any(|id| id == "hue"));
+    assert!(ids.len() > 1, "more than Hue is configured: {ids:?}");
+    let statuses = daemon.bus().subscribe(Route::observer(
+        PrincipalId::root(),
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::PathGlob(glob("/system/integrations/**")),
+            SchemaPattern::Exact(schema("integration.status@1")),
+        )
+        .with_retained(true),
+        DeliveryClass::Latest { capacity: 64 },
+    ));
+    let mut latest: std::collections::BTreeMap<String, Value> = Default::default();
+    let settled = |latest: &std::collections::BTreeMap<String, Value>| {
+        ids.iter().all(|id| {
+            let want = if id == "hue" { "retrying" } else { "running" };
+            latest.get(id).is_some_and(|p| p["state"] == want)
+        })
+    };
+    while !settled(&latest) {
+        let event = recv_event(&statuses, Duration::from_secs(10))
+            .await
+            .expect("integration status Facts are published");
+        let id = event.payload["id"].as_str().unwrap_or_default().to_string();
+        latest.insert(id, event.payload);
+    }
+
+    // `/v1/integrations` lists exactly the hub's own status Facts.
+    let listed: Value = client
+        .get(http_url(addr, "/v1/integrations"))
+        .bearer_auth(ROOT_TOKEN)
+        .send()
+        .await
+        .expect("GET /v1/integrations")
+        .json()
+        .await
+        .expect("integrations JSON");
+    let listed = listed["integrations"]
+        .as_array()
+        .expect("integrations array");
+    let mut listed_ids: Vec<String> = listed
+        .iter()
+        .map(|i| i["id"].as_str().expect("id").to_string())
+        .collect();
+    listed_ids.sort();
+    let mut expected_ids = ids.clone();
+    expected_ids.sort();
+    assert_eq!(listed_ids, expected_ids);
+    for item in listed {
+        let id = item["id"].as_str().expect("id");
+        assert_eq!(item["name"], latest[id]["name"], "{id}");
+        assert_eq!(item["state"], latest[id]["state"], "{id}");
+    }
+    let hue = listed
+        .iter()
+        .find(|i| i["id"] == "hue")
+        .expect("hue listed");
+    assert_eq!(hue["name"], "Philips Hue");
+    assert!(hue["message"].is_string());
+
+    // `/v1/health` counts them (it needs no token).
+    let health: Value = client
+        .get(http_url(addr, "/v1/health"))
+        .send()
+        .await
+        .expect("GET /v1/health")
+        .json()
+        .await
+        .expect("health JSON");
+    assert_eq!(health["status"], "degraded");
+    assert_eq!(health["integrations"]["running"], json!(ids.len() - 1));
+    assert_eq!(health["integrations"]["failed"], json!(1));
+
+    // Approvals are readable through the hub (none are pending).
+    let approvals = client
+        .get(http_url(addr, "/v1/approvals"))
+        .bearer_auth(ROOT_TOKEN)
+        .send()
+        .await
+        .expect("GET /v1/approvals");
+    assert_eq!(approvals.status(), 200);
+    let approvals: Value = approvals.json().await.expect("approvals JSON");
+    assert_eq!(approvals["approvals"], json!([]));
+
+    // A wrong access token gets the plain error envelope.
+    let refused = client
+        .get(http_url(addr, "/v1/devices"))
+        .bearer_auth("totem_p_not-a-real-token")
+        .send()
+        .await
+        .expect("GET /v1/devices");
+    assert_eq!(refused.status(), 401);
+    let refused: Value = refused.json().await.expect("error JSON");
+    assert_eq!(refused["error"]["code"], "invalid_token");
+
+    daemon.shutdown().await.expect("clean shutdown");
 }

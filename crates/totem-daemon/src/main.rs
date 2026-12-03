@@ -578,6 +578,8 @@ fn run_check(flag: Option<&Path>) -> CliResult {
         Some(file) => println!("  {:<11}{}", "Token", file.display()),
         None => println!("  {:<11}set in the configuration", "Token"),
     }
+    let web_app = totem_daemon::web_app::locate(config.daemon.ui_dir.as_deref());
+    println!("  {:<11}{}", "Web app", web_app.describe());
     if hub_is_running(&config.daemon.data_dir) {
         println!("  {:<11}a hub is running with this data folder", "Status");
     }
