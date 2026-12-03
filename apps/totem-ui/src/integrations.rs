@@ -23,6 +23,10 @@ pub enum IntegrationState {
     Failed,
     Retrying,
     Stopped,
+    /// Running, but not doing all of its job (some devices unreachable, say).
+    Degraded,
+    /// Lost its connection to the bridge or service and is trying to get it back.
+    Disconnected,
     #[serde(other)]
     Unknown,
 }
@@ -33,8 +37,8 @@ impl IntegrationState {
         match self {
             Self::Starting => "Starting",
             Self::Running => "Working",
-            Self::Failed => "Not working",
-            Self::Retrying => "Reconnecting",
+            Self::Failed | Self::Degraded => "Not working",
+            Self::Retrying | Self::Disconnected => "Reconnecting",
             Self::Stopped => "Turned off",
             Self::Unknown => "No data",
         }
@@ -42,7 +46,21 @@ impl IntegrationState {
 
     /// `true` when the integration needs the person's attention.
     pub fn is_problem(self) -> bool {
-        matches!(self, Self::Failed | Self::Retrying)
+        matches!(self, Self::Failed | Self::Retrying | Self::Degraded | Self::Disconnected)
+    }
+
+    /// `true` while the hub is trying to get the connection back by itself.
+    pub fn is_reconnecting(self) -> bool {
+        matches!(self, Self::Retrying | Self::Disconnected)
+    }
+
+    /// A reason code the hub may send beside a `running` state.
+    fn from_reason(reason: &str) -> Option<Self> {
+        match reason {
+            "degraded" => Some(Self::Degraded),
+            "disconnected" => Some(Self::Disconnected),
+            _ => None,
+        }
     }
 }
 
@@ -58,6 +76,10 @@ pub struct IntegrationStatus {
     pub since_ms: Option<u64>,
     #[serde(default)]
     pub retry_at_ms: Option<u64>,
+    /// Why a running integration is not fully working (`degraded`, `disconnected`), when the
+    /// hub says so beside the state rather than in it.
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 impl IntegrationStatus {
@@ -80,7 +102,19 @@ impl IntegrationStatus {
         status.message = status
             .message
             .and_then(|m| crate::hub_error::plain_server_message(&m));
+        if status.state == IntegrationState::Running
+            && let Some(state) = status.reason.as_deref().and_then(IntegrationState::from_reason)
+        {
+            status.state = state;
+        }
         Some(status)
+    }
+
+    /// `true` when a device whose owner is `owner` (`/adapters/hue`) comes from this one.
+    pub fn owns(&self, owner: &str) -> bool {
+        owner
+            .strip_prefix("/adapters/")
+            .is_some_and(|rest| rest == self.id || rest.starts_with(&format!("{}/", self.id)))
     }
 
     /// The one line under the name: the problem when there is one, else nothing.
@@ -127,6 +161,30 @@ pub fn collect(values: &BTreeMap<(String, String), Value>) -> Vec<IntegrationSta
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     list
+}
+
+/// The one quiet line Home shows when an integration behind its devices is not working.
+///
+/// `owners` lists the owner of every device Home shows; an integration with no device there
+/// (or one that is working, starting or turned off) says nothing.
+pub fn home_notice<'a>(statuses: &[IntegrationStatus], owners: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let owners: Vec<&str> = owners.into_iter().collect();
+    let hit: Vec<&IntegrationStatus> = statuses
+        .iter()
+        .filter(|s| s.state.is_problem() && owners.iter().any(|o| s.owns(o)))
+        .collect();
+    match hit.as_slice() {
+        [] => None,
+        [one] if one.state.is_reconnecting() => Some(format!(
+            "{} is reconnecting. Its devices may not update until it is back.",
+            one.name
+        )),
+        [one] => Some(format!("{} is not working. Its devices may not update.", one.name)),
+        many => Some(format!(
+            "{} integrations are not working. Some devices may not update.",
+            many.len()
+        )),
+    }
 }
 
 /// `GET /v1/hub`: the hub's name and version, readable without signing in.
@@ -252,6 +310,49 @@ mod tests {
             None,
             "a working integration has nothing to add"
         );
+    }
+
+    #[test]
+    fn degraded_and_disconnected_read_as_problems_in_words() {
+        let read = |payload: Value| IntegrationStatus::from_fact("/system/integrations/hue", &payload).unwrap();
+        let degraded = read(json!({ "name": "Philips Hue", "state": "degraded", "message": "2 lights are not answering." }));
+        assert_eq!(degraded.state.label(), "Not working");
+        assert!(degraded.state.is_problem());
+        assert_eq!(degraded.detail(0).as_deref(), Some("2 lights are not answering."));
+        let lost = read(json!({ "name": "Philips Hue", "state": "disconnected", "retry_at_ms": 30_000 }));
+        assert_eq!(lost.state.label(), "Reconnecting");
+        assert_eq!(lost.detail(0).as_deref(), Some("Trying again in 30 seconds."));
+        let by_reason = read(json!({ "name": "Philips Hue", "state": "running", "reason": "disconnected" }));
+        assert_eq!(by_reason.state, IntegrationState::Disconnected);
+        let fine = read(json!({ "name": "Philips Hue", "state": "running", "reason": "something_new" }));
+        assert_eq!(fine.state.label(), "Working");
+        for (state, word) in [("starting", "Starting"), ("running", "Working"), ("failed", "Not working"),
+            ("retrying", "Reconnecting"), ("stopped", "Turned off")] {
+            assert_eq!(read(json!({ "state": state })).state.label(), word);
+        }
+    }
+
+    #[test]
+    fn home_says_so_only_for_an_integration_behind_its_devices() {
+        let status = |id: &str, name: &str, state: &str| {
+            IntegrationStatus::from_fact(&format!("{INTEGRATION_PATH_PREFIX}{id}"), &json!({ "name": name, "state": state })).unwrap()
+        };
+        let list = [status("hue", "Philips Hue", "failed"), status("zigbee", "Zigbee", "retrying"), status("sun", "Sun", "stopped")];
+        assert_eq!(home_notice(&list, ["/adapters/weather"]), None, "no device of a broken one on Home");
+        assert_eq!(
+            home_notice(&list, ["/adapters/hue", "/adapters/weather"]).as_deref(),
+            Some("Philips Hue is not working. Its devices may not update.")
+        );
+        assert_eq!(
+            home_notice(&list, ["/adapters/zigbee/bridge"]).as_deref(),
+            Some("Zigbee is reconnecting. Its devices may not update until it is back.")
+        );
+        assert_eq!(
+            home_notice(&list, ["/adapters/hue", "/adapters/zigbee"]).as_deref(),
+            Some("2 integrations are not working. Some devices may not update.")
+        );
+        assert_eq!(home_notice(&list, ["/adapters/sun"]), None, "turned off is the person's choice");
+        assert!(!list[0].owns("/adapters/hue-extra"));
     }
 
     #[test]

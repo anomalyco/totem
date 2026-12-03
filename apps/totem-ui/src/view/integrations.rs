@@ -58,7 +58,10 @@ pub(super) fn back_link(k: &Kit, key: &str, label: &str, msg: ManageMsg) -> El {
 /// Colour of a status word: red only for a problem.
 pub(super) fn state_color(k: &Kit, state: IntegrationState) -> Color {
     match state {
-        IntegrationState::Failed | IntegrationState::Retrying => signal_danger(k),
+        IntegrationState::Failed
+        | IntegrationState::Retrying
+        | IntegrationState::Degraded
+        | IntegrationState::Disconnected => signal_danger(k),
         IntegrationState::Running => k.c.text_base,
         IntegrationState::Starting | IntegrationState::Stopped | IntegrationState::Unknown => {
             k.c.text_muted
