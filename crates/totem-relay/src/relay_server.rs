@@ -1,5 +1,23 @@
 //! WebSocket rendezvous relay for the Totem end-to-end encrypted tunnel.
 //!
+//! # Off by default
+//!
+//! **A Totem hub is LAN/localhost-only and is never internet-exposed out of the box.** No public
+//! listener is opened, no UPnP or port forwarding is attempted, and no relay is started or
+//! dialled. This relay is therefore **opt-in**: [`RelayConfig::enabled`] is `false` in
+//! [`RelayConfig::default`], and [`RelayConfig::validate`], [`RelayServer::new`],
+//! [`RelayServer::serve`] and [`start_relay`] all fail closed with [`crate::RelayError::Config`]
+//! — before a socket is bound or a connection accepted — while it is `false`. The documented way
+//! to turn it on is [`RelayConfig::self_hosted`], which enables it *and* pins an
+//! [`RelayConfig::allowed_hub_ids`] allow-list.
+//!
+//! Everything below — proof of possession, admission tickets, per-IP admission, idle/keepalive
+//! handling, frame bounds — is the hardening that applies **once the owner has opted in**. It is
+//! not a substitute for the default posture, and it never widens it.
+//!
+//! LAN-only does not mean unauthenticated: a request that arrives over the LAN still carries a
+//! capability token and is still checked against the `totem-core` grant table by `totem-server`.
+//!
 //! The relay is a *transport*, not a policy point. It holds no grants, makes no authorization
 //! decision, stores nothing on disk and keeps no per-session state beyond the routing table it
 //! needs to hand a frame to the right socket. Because it has no policy of its own there is no
@@ -393,6 +411,20 @@ fn peer_is_loopback(ip: IpAddr) -> bool {
 /// cannot accidentally ship a relay in which one household locks out every other.
 #[derive(Debug, Clone)]
 pub struct RelayConfig {
+    /// Whether this relay may listen at all.
+    ///
+    /// **`false` by default.** While it is `false`, [`RelayConfig::validate`],
+    /// [`RelayServer::new`], [`RelayServer::serve`] and [`start_relay`] all fail closed with
+    /// [`RelayError::Config`] *before* a socket is bound or accepted, so a relay that nobody
+    /// deliberately enabled never opens a listener.
+    ///
+    /// A Totem hub is LAN/localhost-only and never internet-exposed by default; a remote relay
+    /// is something an owner opts into. Reach for [`RelayConfig::self_hosted`], which sets this
+    /// to `true` together with an [`RelayConfig::allowed_hub_ids`] allow-list, or set it
+    /// explicitly. Every bound below — the per-IP, admission and keepalive hardening included —
+    /// then applies to that opt-in relay.
+    pub enabled: bool,
+
     /// Largest number of sockets the relay will hold open at once.
     pub max_connections: usize,
 
@@ -501,9 +533,13 @@ pub struct RelayConfig {
 pub type RelayServerConfig = RelayConfig;
 
 impl Default for RelayConfig {
-    /// Bounded defaults suitable for a small self-hosted relay.
+    /// Bounded defaults suitable for a small self-hosted relay — and **disabled**.
+    ///
+    /// [`RelayConfig::enabled`] is `false`, so a relay built from these defaults binds nothing
+    /// until an operator opts in (see [`RelayConfig::self_hosted`]).
     fn default() -> Self {
         Self {
+            enabled: false,
             max_connections: 256,
             max_connections_per_ip: 16,
             max_handshakes_per_ip_per_minute: 60,
@@ -528,6 +564,7 @@ impl RelayConfig {
     ///
     /// This is the constructor an operator running their own relay should reach for, in
     /// preference to [`RelayConfig::default`]. It is [`RelayConfig::default`] with
+    /// [`RelayConfig::enabled`] set to `true` — the explicit opt-in — and
     /// [`RelayConfig::allowed_hub_ids`] set to `allowed_hub_ids`, which is what keeps a
     /// stranger's hub — however many identity keys that stranger is willing to generate and
     /// prove — from taking a routing slot, a `max_clients_per_hub` budget or a per-IP hub
@@ -546,10 +583,12 @@ impl RelayConfig {
     ///     ..RelayConfig::self_hosted(["hub-id-one".to_string(), "hub-id-two".to_string()])
     /// };
     /// assert!(config.allowed_hub_ids.is_some());
+    /// assert!(config.enabled);
     /// ```
     #[must_use]
     pub fn self_hosted(allowed_hub_ids: impl IntoIterator<Item = String>) -> Self {
         Self {
+            enabled: true,
             allowed_hub_ids: Some(allowed_hub_ids.into_iter().collect()),
             ..Self::default()
         }
@@ -570,12 +609,24 @@ impl RelayConfig {
 
     /// Checks every bound before any I/O happens.
     ///
+    /// The opt-in gate comes first: while [`RelayConfig::enabled`] is `false` nothing else is
+    /// inspected, and no listener can be bound.
+    ///
     /// # Errors
     ///
-    /// Returns [`RelayError::InvalidConfig`] naming the offending field and the ceiling.
+    /// Returns [`RelayError::Config`] when the relay has not been enabled, and
+    /// [`RelayError::InvalidConfig`] naming the offending field and the ceiling.
     pub fn validate(&self) -> Result<(), RelayError> {
         fn reject(reason: &'static str) -> RelayError {
             RelayError::InvalidConfig(reason.to_string())
+        }
+
+        if !self.enabled {
+            return Err(RelayError::Config(
+                "remote relay server is disabled by default; set enabled = true or use \
+                 RelayConfig::self_hosted(...) to opt in"
+                    .into(),
+            ));
         }
 
         for (name, value) in [
@@ -1136,8 +1187,17 @@ impl RelayServer {
     ///
     /// # Errors
     ///
-    /// Returns [`RelayError::InvalidConfig`] if any bound in `config` is unusable.
+    /// Returns [`RelayError::Config`] if `config` has not opted in, and
+    /// [`RelayError::InvalidConfig`] if any bound in `config` is unusable.
     pub fn new(config: RelayConfig) -> Result<Arc<Self>, RelayError> {
+        // Fail closed before anything is allocated: a relay nobody enabled binds nothing.
+        if !config.enabled {
+            return Err(RelayError::Config(
+                "remote relay server is disabled by default; set enabled = true or use \
+                 RelayConfig::self_hosted(...) to opt in"
+                    .into(),
+            ));
+        }
         config.validate()?;
         let (shutdown_tx, _initial_receiver) = watch::channel(false);
         Ok(Arc::new(Self {
@@ -1251,8 +1311,18 @@ impl RelayServer {
     ///
     /// # Errors
     ///
-    /// Returns [`RelayError::Io`] if the listener fails repeatedly.
+    /// Returns [`RelayError::Config`] if this server was not explicitly enabled, and
+    /// [`RelayError::Io`] if the listener fails repeatedly.
     pub async fn serve(self: Arc<Self>, listener: TcpListener) -> Result<(), RelayError> {
+        // Defence in depth: a server built some other way still refuses to accept a single
+        // connection while remote relaying is off.
+        if !self.config.enabled {
+            return Err(RelayError::Config(
+                "remote relay server is disabled by default; set enabled = true or use \
+                 RelayConfig::self_hosted(...) to opt in"
+                    .into(),
+            ));
+        }
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         let mut tasks: JoinSet<()> = JoinSet::new();
         let mut consecutive_accept_errors: u32 = 0;
@@ -2528,11 +2598,23 @@ impl RunningRelay {
 /// same process. A reachable deployment must be started by its operator with
 /// [`RelayServer::serve`] on a listener they control.
 ///
+/// **Opt-in only:** a [`RelayConfig`] whose [`RelayConfig::enabled`] is `false` — the default —
+/// is refused before the socket is bound.
+///
 /// # Errors
 ///
-/// Returns [`RelayError::InvalidConfig`] for an unusable config, or [`RelayError::Io`] if the
-/// loopback bind fails.
+/// Returns [`RelayError::Config`] when the relay has not been enabled,
+/// [`RelayError::InvalidConfig`] for an unusable config, or [`RelayError::Io`] if the loopback
+/// bind fails.
 pub async fn start_relay(config: RelayConfig) -> Result<RunningRelay, RelayError> {
+    // Fail closed before the bind, so a disabled relay never opens a listener at all.
+    if !config.enabled {
+        return Err(RelayError::Config(
+            "remote relay server is disabled by default; set enabled = true or use \
+             RelayConfig::self_hosted(...) to opt in"
+                .into(),
+        ));
+    }
     let server = RelayServer::new(config)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let addr = listener.local_addr()?;
@@ -2568,11 +2650,20 @@ mod tests {
 
     type TestSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+    /// The default bounds **with the opt-in taken**: a test that deliberately exercises an
+    /// enabled relay has to say so, exactly as an operator does.
+    fn enabled_default() -> RelayConfig {
+        RelayConfig {
+            enabled: true,
+            ..RelayConfig::default()
+        }
+    }
+
     fn fast_config() -> RelayConfig {
         RelayConfig {
             registration_timeout: Duration::from_millis(600),
             idle_timeout: Duration::from_secs(30),
-            ..RelayConfig::default()
+            ..enabled_default()
         }
     }
 
@@ -2677,9 +2768,83 @@ mod tests {
 
     // -- configuration -------------------------------------------------------------------
 
+    /// The default posture: a relay nobody opted into binds nothing at all.
+    #[test]
+    fn the_default_relay_config_is_disabled_and_refuses_to_bind() {
+        assert!(
+            !RelayConfig::default().enabled,
+            "the remote relay server must be off by default"
+        );
+
+        let refused = RelayConfig::default().validate();
+        assert!(
+            matches!(
+                &refused,
+                Err(RelayError::Config(message))
+                    if message == "remote relay server is disabled by default; set enabled = true \
+                        or use RelayConfig::self_hosted(...) to opt in"
+            ),
+            "a disabled relay must fail closed, got: {refused:?}"
+        );
+
+        // `RelayServer::new` refuses too, so a server object can never exist for a relay that
+        // was not enabled.
+        assert!(matches!(
+            RelayServer::new(RelayConfig::default()),
+            Err(RelayError::Config(_))
+        ));
+
+        // And `start_relay` refuses before it binds: no listener is ever opened.
+        assert!(matches!(
+            RelayServer::new(RelayConfig::default()),
+            Err(RelayError::Config(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn start_relay_refuses_to_bind_a_disabled_relay() {
+        let result = start_relay(RelayConfig::default()).await;
+        let refused = result.err();
+        assert!(
+            matches!(
+                &refused,
+                Some(RelayError::Config(message))
+                    if message == "remote relay server is disabled by default; set enabled = true \
+                        or use RelayConfig::self_hosted(...) to opt in"
+            ),
+            "start_relay must refuse to bind a disabled relay, got: {refused:?}"
+        );
+    }
+
+    /// Even a server object built some other way refuses to accept while remote relaying is off.
+    #[tokio::test]
+    async fn serve_refuses_to_accept_on_a_disabled_relay() {
+        // Built through the public constructor over an enabled config, then switched off: the
+        // accept path still fails closed.
+        let mut config = enabled_default();
+        config.enabled = false;
+        let server = RelayServer {
+            config,
+            counters: Arc::new(Counters::default()),
+            state: Mutex::new(RelayState::default()),
+            admission: Arc::new(Mutex::new(IpAdmission::default())),
+            permits: Arc::new(Semaphore::new(1)),
+            shutdown_tx: watch::channel(false).0,
+            next_session_id: AtomicU64::new(FIRST_SESSION_ID),
+        };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind a listener to hand to serve");
+        let result = Arc::new(server).serve(listener).await;
+        assert!(
+            matches!(result, Err(RelayError::Config(_))),
+            "serve must refuse to accept on a disabled relay, got: {result:?}"
+        );
+    }
+
     #[test]
     fn config_validate_rejects_every_invalid_field() {
-        let base = RelayConfig::default();
+        let base = enabled_default();
         assert!(base.validate().is_ok());
 
         let cases: Vec<(&str, RelayConfig)> = vec![
@@ -2786,7 +2951,7 @@ mod tests {
 
     #[test]
     fn config_validate_rejects_every_ceiling() {
-        let base = RelayConfig::default();
+        let base = enabled_default();
 
         assert!(RelayConfig {
             max_connections: MAX_CONFIG_COUNT,
@@ -2884,7 +3049,7 @@ mod tests {
     fn relay_server_new_rejects_an_invalid_config() {
         let bad = RelayConfig {
             max_hubs: 0,
-            ..RelayConfig::default()
+            ..enabled_default()
         };
         assert!(matches!(
             RelayServer::new(bad),
@@ -2900,13 +3065,17 @@ mod tests {
 
     #[test]
     fn self_hosted_sets_the_allow_list_and_keeps_every_other_default() {
-        let base = RelayConfig::default();
+        let base = enabled_default();
         assert!(
             base.allowed_hub_ids.is_none(),
             "the plain default is the public-relay shape"
         );
 
         let config = RelayConfig::self_hosted(["hub-one".to_string(), "hub-two".to_string()]);
+        assert!(
+            config.enabled,
+            "self_hosted is the documented opt-in constructor, so it must enable the relay"
+        );
         let allowed = config
             .allowed_hub_ids
             .as_ref()
@@ -3114,7 +3283,7 @@ mod tests {
         let cleartext = RelayConfig {
             per_ip_limits: PerIpLimitsPolicy::Auto,
             tls: None,
-            ..RelayConfig::default()
+            ..enabled_default()
         };
         assert!(!cleartext.enforces_per_ip_limits(external_peer()));
         assert!(!cleartext.enforces_per_ip_limits(mapped_external_peer()));
@@ -3129,7 +3298,7 @@ mod tests {
         let terminated = RelayConfig {
             per_ip_limits: PerIpLimitsPolicy::Auto,
             tls: Some(throwaway_tls_config()),
-            ..RelayConfig::default()
+            ..enabled_default()
         };
         assert!(terminated.enforces_per_ip_limits(external_peer()));
         assert!(terminated.enforces_per_ip_limits(mapped_external_peer()));
@@ -3138,7 +3307,7 @@ mod tests {
         let always = RelayConfig {
             per_ip_limits: PerIpLimitsPolicy::Always,
             tls: None,
-            ..RelayConfig::default()
+            ..enabled_default()
         };
         assert!(always.enforces_per_ip_limits(external_peer()));
         assert!(always.enforces_per_ip_limits(mapped_external_peer()));
@@ -3148,7 +3317,7 @@ mod tests {
         let disabled = RelayConfig {
             per_ip_limits: PerIpLimitsPolicy::Disabled,
             tls: Some(throwaway_tls_config()),
-            ..RelayConfig::default()
+            ..enabled_default()
         };
         assert!(!disabled.enforces_per_ip_limits(external_peer()));
         assert!(!disabled.enforces_per_ip_limits(loopback));
@@ -3164,7 +3333,7 @@ mod tests {
             max_hubs_per_ip: 1,
             per_ip_limits: PerIpLimitsPolicy::Auto,
             tls: None,
-            ..RelayConfig::default()
+            ..enabled_default()
         })
         .expect("a valid config");
 
@@ -3214,12 +3383,12 @@ mod tests {
             RelayConfig {
                 per_ip_limits: PerIpLimitsPolicy::Auto,
                 tls: Some(throwaway_tls_config()),
-                ..RelayConfig::default()
+                ..enabled_default()
             },
             RelayConfig {
                 per_ip_limits: PerIpLimitsPolicy::Always,
                 tls: None,
-                ..RelayConfig::default()
+                ..enabled_default()
             },
         ];
 
@@ -3269,7 +3438,7 @@ mod tests {
             max_handshakes_per_ip_per_minute: 1,
             max_hubs_per_ip: 1,
             per_ip_limits: PerIpLimitsPolicy::Disabled,
-            ..RelayConfig::default()
+            ..enabled_default()
         })
         .expect("a valid config");
 

@@ -82,6 +82,9 @@ fn guest_role() -> HouseholdRole {
 /// A generous relay configuration: nothing but the bound under test is tight.
 fn roomy_relay_config() -> RelayConfig {
     RelayConfig {
+        // The deliberate opt-in: a relay is off by default, and these tests exercise an
+        // explicitly enabled one.
+        enabled: true,
         max_connections: 256,
         max_connections_per_ip: 64,
         max_handshakes_per_ip_per_minute: 10_000,
@@ -243,7 +246,7 @@ async fn h1a_an_invite_photograph_cannot_obtain_a_ticket_or_occupy_a_hub_session
     // The household is still reachable: the legitimate client gets the one slot.
     let member = principal("/people/member-1");
     let device = DeviceKeypair::generate().expect("member device key");
-    home.enrol_ok(&member, HouseholdRole::Member, &device);
+    home.enrol_remote_ok(&member, HouseholdRole::Member, &device);
     let token = home.mint_token(&member, GrantTarget::PathGlob(PathGlob::any()));
     let ticket = home.ticket_for(&device).expect("ticket");
     let (tunnel, proxy) = start_client(&home, &relay_url, device, ticket).await;
@@ -277,7 +280,7 @@ async fn h1b_a_silent_enrolled_device_is_evicted_and_frees_its_relay_slot() {
     let home = start_home().await;
     let member = principal("/people/member-1");
     let device = DeviceKeypair::generate().expect("member device key");
-    home.enrol_ok(&member, HouseholdRole::Member, &device);
+    home.enrol_remote_ok(&member, HouseholdRole::Member, &device);
     let token = home.mint_token(&member, GrantTarget::PathGlob(PathGlob::any()));
 
     let relay = start_relay(RelayConfig {
@@ -481,7 +484,7 @@ async fn h2a_an_unauthenticated_hub_claiming_a_victims_id_never_evicts_or_blocks
 
     let member = principal("/people/member-1");
     let device = DeviceKeypair::generate().expect("member device key");
-    home.enrol_ok(&member, HouseholdRole::Member, &device);
+    home.enrol_remote_ok(&member, HouseholdRole::Member, &device);
     let ticket = home.ticket_for(&device).expect("ticket");
     let mut client = raw_connect(&relay_url, totem_relay::wire::RelayRole::Client, true, None)
         .await
@@ -550,7 +553,7 @@ async fn h2b_a_full_hub_table_refuses_new_hubs_and_one_address_cannot_walk_it() 
     // The victim still admits clients: it was neither evicted nor blocked.
     let member = principal("/people/member-1");
     let device = DeviceKeypair::generate().expect("member device key");
-    home.enrol_ok(&member, HouseholdRole::Member, &device);
+    home.enrol_remote_ok(&member, HouseholdRole::Member, &device);
     let ticket = home.ticket_for(&device).expect("ticket");
     let mut client = raw_connect(&relay_url, totem_relay::wire::RelayRole::Client, true, None)
         .await
@@ -809,7 +812,7 @@ async fn m1_noise_xk_hides_the_device_key_and_a_wrong_pin_fails_immediately() {
     let home = start_home().await;
     let member = principal("/people/member-1");
     let device = DeviceKeypair::generate().expect("member device key");
-    home.enrol_ok(&member, HouseholdRole::Member, &device);
+    home.enrol_remote_ok(&member, HouseholdRole::Member, &device);
     let token = home.mint_token(&member, GrantTarget::PathGlob(PathGlob::any()));
 
     let relay = start_hostile_relay(HostileMode::Tap).await;
@@ -912,7 +915,7 @@ async fn m2_a_real_wss_relay_carries_the_tunnel_and_the_relay_sees_only_padded_b
     let home = start_home().await;
     let member = principal("/people/member-1");
     let device = DeviceKeypair::generate().expect("member device key");
-    home.enrol_ok(&member, HouseholdRole::Member, &device);
+    home.enrol_remote_ok(&member, HouseholdRole::Member, &device);
     let token = home.mint_token(&member, GrantTarget::PathGlob(PathGlob::any()));
 
     // --- A real `wss://` relay with a pinned self-signed certificate. ---
@@ -1705,7 +1708,7 @@ async fn m6_spoofed_provenance_headers_are_stripped_and_a_guest_is_local_only_by
     let local = start_recording_local_server(4).await;
     let member = principal("/people/member-1");
     let device = DeviceKeypair::generate().expect("member device key");
-    home.enrol_ok(&member, HouseholdRole::Member, &device);
+    home.enrol_remote_ok(&member, HouseholdRole::Member, &device);
     let token = home.mint_token(&member, GrantTarget::PathGlob(PathGlob::any()));
     let ticket = home.ticket_for(&device).expect("ticket");
 
@@ -1872,7 +1875,7 @@ async fn l1_noise_key_rotation_has_a_grace_window_and_no_secret_bytes_accessor()
     let home = start_home().await;
     let member = principal("/people/member-1");
     let device = DeviceKeypair::generate().expect("member device key");
-    home.enrol_ok(&member, HouseholdRole::Member, &device);
+    home.enrol_remote_ok(&member, HouseholdRole::Member, &device);
 
     // --- The API that was deliberately removed is still gone. ---
     assert!(
@@ -2834,7 +2837,7 @@ async fn l1b_a_session_the_hub_refuses_is_evicted_at_the_relay() {
     let home = start_home().await;
     let member = principal("/people/member-1");
     let device = DeviceKeypair::generate().expect("member device key");
-    home.enrol_ok(&member, HouseholdRole::Member, &device);
+    home.enrol_remote_ok(&member, HouseholdRole::Member, &device);
 
     let relay = start_relay(roomy_relay_config())
         .await

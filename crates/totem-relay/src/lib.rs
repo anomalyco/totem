@@ -1,6 +1,33 @@
 //! `totem-relay`: household multi-user access plus an end-to-end encrypted remote relay for
 //! Totem.
 //!
+//! # Default posture: LAN-only, authenticated, never internet-exposed
+//!
+//! **A Totem hub is never internet-exposed by default.** Out of the box it binds localhost/LAN
+//! only, opens no public listener, performs no UPnP or port forwarding, and makes **no** relay
+//! connection. Everything in this crate that could put a household on the public internet is
+//! therefore **opt-in and off by default**:
+//!
+//! * [`HubTunnelConfig::enabled`] is `false` in [`HubTunnelConfig::default`]; while it is
+//!   `false`, [`hub_tunnel::connect`] refuses to dial *before* any socket is opened
+//!   ([`RelayError::Config`]).
+//! * [`RelayConfig::enabled`] is `false` in [`RelayConfig::default`]; while it is `false`,
+//!   [`start_relay`], [`RelayServer::new`] and [`RelayServer::serve`] refuse to bind or accept
+//!   ([`RelayError::Config`]). The documented way to turn a relay on is
+//!   [`RelayConfig::self_hosted`], which enables it *and* pins an allow-list of hub ids.
+//! * [`HouseholdRole::default_remote_allowed`] is `false` for **every** role — Admin, Member,
+//!   Kid and Guest alike — so no member may reach the hub over the relay until an Admin opts
+//!   that member in with [`HouseholdDirectory::set_remote_allowed`].
+//!
+//! **LAN-only does not mean unauthenticated.** A request that arrives over the LAN still carries
+//! a capability token and is still checked by `totem-server` against the `totem-core` grant
+//! table; household roles, grants and revocation apply exactly as they do for a relayed request.
+//! Turning remote access off never turns authentication off.
+//!
+//! The per-IP, admission and keepalive hardening described below applies to a relay and a tunnel
+//! the owner has explicitly enabled. It is the defence for the opt-in mode, not a substitute for
+//! the default posture.
+//!
 //! This crate is the clean-room, self-hostable replacement for a hosted "cloud relay"
 //! service. It is built from two independent halves that share nothing but the wire format
 //! in [`wire`]:

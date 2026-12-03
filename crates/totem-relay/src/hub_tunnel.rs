@@ -1,5 +1,19 @@
 //! The home hub side of the end-to-end encrypted relay tunnel.
 //!
+//! # Off by default
+//!
+//! **A Totem hub does not reach the internet unless its owner says so.** The relay tunnel is
+//! opt-in: [`HubTunnelConfig::enabled`] is `false` in [`HubTunnelConfig::default`], and both
+//! [`HubTunnelConfig::validate`] and [`connect`] fail closed with [`RelayError::Config`] — before
+//! any socket is opened — while it is `false`. Out of the box a hub opens no public listener,
+//! performs no UPnP or port forwarding, and dials **no** relay. Everything in this module —
+//! proof of possession, admission tickets, Noise XK, per-IP/admission/keepalive hardening on the
+//! relay — applies to a tunnel the owner explicitly enabled.
+//!
+//! LAN-only does not mean unauthenticated: a request that arrives over the LAN still carries a
+//! capability token and is still checked against the `totem-core` grant table by `totem-server`.
+//! Turning remote access off never turns authentication off.
+//!
 //! The hub dials **out** to the relay rendezvous server, so a household never has to open a
 //! router port, forward a port or punch a hole in its firewall. Once the outbound WebSocket is
 //! up the hub:
@@ -579,8 +593,30 @@ impl DeviceAuthenticator for HouseholdDeviceAuthenticator {
 // ---------------------------------------------------------------------------------------
 
 /// Configuration for one outbound hub tunnel.
+///
+/// # Off by default
+///
+/// [`HubTunnelConfig::enabled`] is **`false`** in [`HubTunnelConfig::default`], and
+/// [`connect`] refuses to dial anything while it is `false`. A Totem hub is LAN/localhost-only
+/// and never internet-exposed out of the box: no public listener, no UPnP or port forwarding,
+/// and **no outbound relay connection**. Remote relay access is strictly opt-in, and the owner
+/// has to say so explicitly by setting `enabled = true`.
+///
+/// Being LAN-only does not mean unauthenticated: a local request still carries a capability
+/// token and is still checked against the `totem-core` grant table by `totem-server`.
 #[derive(Debug, Clone)]
 pub struct HubTunnelConfig {
+    /// Whether this hub may dial **out** to a remote relay at all.
+    ///
+    /// **`false` by default.** While it is `false`, [`HubTunnelConfig::validate`] and
+    /// [`connect`] fail closed with [`RelayError::Config`] *before* any socket is opened, so a
+    /// build or a deployment that forgets to opt in never opens an outbound relay connection.
+    ///
+    /// Set it to `true` only when the household owner has deliberately chosen remote access.
+    /// Every other bound in this struct — and every per-IP, admission and keepalive hardening
+    /// the relay applies — then applies to that opt-in tunnel.
+    pub enabled: bool,
+
     /// Base relay URL, for example `"wss://relay.example"` (no path, no query).
     ///
     /// Validated by [`wire::validate_relay_url`] with [`Self::allow_loopback_ws`], so plaintext
@@ -651,9 +687,13 @@ pub struct HubTunnelConfig {
 }
 
 impl Default for HubTunnelConfig {
-    /// Bounded defaults. `allow_loopback_ws` is **false**: a caller must opt in to plaintext.
+    /// Bounded defaults, and **disabled**.
+    ///
+    /// `enabled` is `false`: a hub does not reach the internet until its owner says so.
+    /// `allow_loopback_ws` is `false` too, so a caller must opt in to plaintext as well.
     fn default() -> Self {
         Self {
+            enabled: false,
             relay_url: String::new(),
             allow_loopback_ws: false,
             tls_root_certs: None,
@@ -674,7 +714,21 @@ impl HubTunnelConfig {
     /// Rejects a configuration that would weaken the tunnel's guarantees.
     ///
     /// Called before any I/O happens, so a bad configuration never opens a socket.
+    ///
+    /// # Errors
+    ///
+    /// [`RelayError::Config`] when [`HubTunnelConfig::enabled`] is `false` — the default — and
+    /// [`RelayError::InvalidConfig`] / [`RelayError::RelayUrl`] for a bound or URL that cannot
+    /// be served safely.
     pub fn validate(&self) -> Result<(), RelayError> {
+        // Opt-in gate, checked first and before anything else: while the tunnel is disabled no
+        // other field is even looked at, and no socket can be opened.
+        if !self.enabled {
+            return Err(RelayError::Config(
+                "remote relay tunnel is disabled by default; set enabled = true to opt in".into(),
+            ));
+        }
+
         // SSRF pivot prevention: the tunnel forwards client-controlled requests, so the target
         // must be loopback. `0.0.0.0` is rejected for the same reason.
         let addr: SocketAddr = self
@@ -1390,6 +1444,7 @@ fn error_kind(err: &RelayError) -> &'static str {
         RelayError::Household(_) => "household",
         RelayError::Invite(_) => "invite",
         RelayError::InvalidConfig(_) => "invalid_config",
+        RelayError::Config(_) => "disabled_by_default",
         RelayError::Timeout(_) => "timeout",
         RelayError::Io(_) => "io",
         RelayError::Serialization(_) => "serialization",
@@ -1496,16 +1551,32 @@ impl RunningHubTunnel {
 ///
 /// The hub dials out, so no inbound port is ever opened on the home network.
 ///
+/// **Opt-in only.** [`HubTunnelConfig::enabled`] is `false` in
+/// [`HubTunnelConfig::default`], and while it is `false` this function returns
+/// [`RelayError::Config`] immediately — before a DNS lookup, before a TCP connect, before a
+/// TLS handshake. A hub that never opted in never opens an outbound relay connection at all.
+///
 /// `authenticator` is **required**: it is the only thing that decides whether a device key may
 /// hold a session at all and whether a session's credential is still live, so there is no "no
 /// authenticator" overload to reach for by accident. A caller that genuinely performs
 /// authorisation elsewhere must say so out loud by passing an
 /// [`EnrolledDeviceAuthenticator`] over a [`PermissiveSessionGate`].
+///
+/// # Errors
+///
+/// [`RelayError::Config`] when the tunnel is not enabled, plus everything
+/// [`HubTunnelConfig::validate`] and the relay handshake can return.
 pub async fn connect(
     config: HubTunnelConfig,
     keyring: HubKeyring,
     authenticator: Arc<dyn DeviceAuthenticator>,
 ) -> Result<RunningHubTunnel, RelayError> {
+    // Fail closed before any socket work: a disabled tunnel must not dial.
+    if !config.enabled {
+        return Err(RelayError::Config(
+            "remote relay tunnel is disabled by default; set enabled = true to opt in".into(),
+        ));
+    }
     config.validate()?;
     let url = wire::build_relay_url(&config.relay_url, wire::RelayRole::Hub, config.allow_loopback_ws)?;
     let connector = config.connector()?;
@@ -2812,6 +2883,16 @@ mod tests {
             .enroll_device(&admin, &member, &member_device, Utc::now())
             .expect("enrol the member device");
 
+        // Every role is local-only by default, so this fixture takes the Admin's explicit
+        // opt-in — for themselves and for the member — because these tests exercise the remote
+        // authenticator.
+        directory
+            .set_remote_allowed(&admin, &admin, true)
+            .expect("an admin may opt themselves in to remote access");
+        directory
+            .set_remote_allowed(&admin, &member, true)
+            .expect("an admin may opt a member in to remote access");
+
         (directory, table, admin, admin_device, member, member_device)
     }
 
@@ -3056,6 +3137,7 @@ mod tests {
 
     fn valid_config() -> HubTunnelConfig {
         HubTunnelConfig {
+            enabled: true,
             relay_url: "wss://relay.example".to_string(),
             allow_loopback_ws: false,
             tls_root_certs: Some(Arc::new(rustls::RootCertStore::empty())),
@@ -3079,6 +3161,7 @@ mod tests {
     #[test]
     fn the_default_config_requires_wss_and_refuses_plaintext() {
         let config = HubTunnelConfig {
+            enabled: true,
             relay_url: "ws://relay.example".to_string(),
             ..HubTunnelConfig::default()
         };
@@ -3086,6 +3169,83 @@ mod tests {
             config.validate(),
             Err(RelayError::RelayUrl(_))
         ));
+    }
+
+    /// The default posture: a hub is LAN-only and dials no relay until its owner opts in.
+    #[test]
+    fn the_default_config_is_disabled_and_connect_refuses_to_dial() {
+        assert!(
+            !HubTunnelConfig::default().enabled,
+            "the outbound relay tunnel must be off by default"
+        );
+
+        // Even a configuration that is otherwise perfect — a valid `wss://` URL, pinned roots, a
+        // loopback local address and bounded limits — is refused while `enabled` is false.
+        let mut config = valid_config();
+        config.enabled = false;
+        let refused = config.validate();
+        assert!(
+            matches!(
+                &refused,
+                Err(RelayError::Config(message))
+                    if message == "remote relay tunnel is disabled by default; \
+                        set enabled = true to opt in"
+            ),
+            "a disabled tunnel must fail closed, got: {refused:?}"
+        );
+
+        // The same config with the opt-in is valid.
+        config.enabled = true;
+        assert!(config.validate().is_ok());
+    }
+
+    /// The opt-in gate runs **before** any socket work: a disabled tunnel must not even resolve
+    /// or connect, so a relay that is not there can never be dialled by accident.
+    #[tokio::test]
+    async fn connect_refuses_to_dial_a_relay_while_the_tunnel_is_disabled() {
+        // A relay that *would* answer if it were ever dialled.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let relay = tokio::spawn(async move {
+            // If the hub dials, this accepts. It must never be reached.
+            let accepted = tokio::time::timeout(Duration::from_millis(500), listener.accept()).await;
+            assert!(
+                accepted.is_err(),
+                "a disabled hub tunnel must never dial the relay"
+            );
+        });
+
+        let mut config = valid_config();
+        config.relay_url = format!("ws://{addr}");
+        config.allow_loopback_ws = true;
+        config.tls_root_certs = None;
+        config.enabled = false;
+
+        let result = connect(config, keyring(), permissive_authenticator()).await;
+        let refused = result.err();
+        assert!(
+            matches!(
+                &refused,
+                Some(RelayError::Config(message))
+                    if message == "remote relay tunnel is disabled by default; \
+                        set enabled = true to opt in"
+            ),
+            "connect must fail closed without dialling, got: {refused:?}"
+        );
+        relay.await.unwrap();
+    }
+
+    /// `HubTunnelConfig::default()` with nothing else changed must be refused too, so a caller
+    /// that spreads the default into a struct literal cannot silently enable remote access.
+    #[test]
+    fn a_default_config_cannot_be_turned_on_by_a_struct_update_alone() {
+        let config = HubTunnelConfig {
+            relay_url: "wss://relay.example".to_string(),
+            tls_root_certs: Some(Arc::new(rustls::RootCertStore::empty())),
+            ..HubTunnelConfig::default()
+        };
+        assert!(!config.enabled);
+        assert!(matches!(config.validate(), Err(RelayError::Config(_))));
     }
 
     #[test]

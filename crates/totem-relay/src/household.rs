@@ -5,6 +5,23 @@
 //! into `totem-core` [`Grant`]s and installs them through the hub's own root authority, so a
 //! family phone or tablet never needs the hub's root token.
 //!
+//! # The default posture: LAN-only, authenticated, never internet-exposed
+//!
+//! **Every role starts local-only.** [`HouseholdRole::default_remote_allowed`] returns `false`
+//! for `Admin`, `Member`, `Kid` and `Guest` alike, so out of the box nobody in the household can
+//! reach the hub over the remote relay — there is no public listener, no UPnP or port
+//! forwarding, and the hub dials no relay at all.
+//!
+//! Remote access is a deliberate, per-member decision: an Admin calls
+//! [`HouseholdDirectory::set_remote_allowed`] with `true` for one member (including themselves).
+//! Only then may that member's enrolled device be issued an admission ticket
+//! ([`HouseholdDirectory::issue_relay_ticket`]) or pass [`HouseholdDirectory::check_remote_access`].
+//! An older state file that predates the field reads as local-only, never as remote-allowed.
+//!
+//! LAN-only does **not** mean unauthenticated. A request that arrives over the LAN still carries
+//! a capability token and is still checked against the `totem-core` grant table by
+//! `totem-server`; roles and grants apply exactly as they do for a relayed request.
+//!
 //! | Role | What it may do |
 //! | --- | --- |
 //! | [`HouseholdRole::Admin`] | every bus action **except `Emit`** on device paths; `Emit` only on `/people/**` and `/household/**` |
@@ -170,13 +187,16 @@ impl HouseholdRole {
     /// Whether a principal holding this role may reach the home hub **over the relay** by
     /// default.
     ///
-    /// A Guest is a visitor: their membership is temporary and they are local-only unless an
-    /// Admin explicitly opts in with [`HouseholdDirectory::set_remote_allowed`]. Every other
-    /// role defaults to remote access, because a household's own members expect their phones
-    /// to work away from home.
+    /// **Every role is `false`.** A Totem hub is LAN/localhost-only and never internet-exposed
+    /// by default, so no household member — not an Admin, not a Member, not a Kid, not a Guest —
+    /// starts with remote relay access. Remote access is granted per member, deliberately, by an
+    /// Admin calling [`HouseholdDirectory::set_remote_allowed`].
+    ///
+    /// LAN-only does not mean unauthenticated: a local request still carries a capability token
+    /// and is still checked against the `totem-core` grant table.
     #[must_use]
     pub fn default_remote_allowed(&self) -> bool {
-        !matches!(self, Self::Guest { .. })
+        false
     }
 
     /// The path segment an invite-minted principal id is built from.
@@ -1013,15 +1033,17 @@ pub struct MemberRecord {
     pub grant_ids: Vec<Uuid>,
     /// Whether this member may reach the hub over the remote relay.
     ///
-    /// Defaults to [`HouseholdRole::default_remote_allowed`]; an Admin may flip it per member
-    /// with [`HouseholdDirectory::set_remote_allowed`].
-    #[serde(default = "default_true")]
+    /// **Defaults to `false` for every role** (see [`HouseholdRole::default_remote_allowed`]):
+    /// the hub is LAN-only until an Admin opts a member in with
+    /// [`HouseholdDirectory::set_remote_allowed`]. A state file written before this field
+    /// existed therefore reads as *local-only*, never as remote-allowed.
+    #[serde(default = "default_false")]
     pub remote_allowed: bool,
 }
 
-/// `serde` default for a boolean that must read as `true` when absent from an older file.
-fn default_true() -> bool {
-    true
+/// `serde` default for a boolean that must read as `false` when absent from an older file.
+fn default_false() -> bool {
+    false
 }
 
 /// The outcome of delegating a role: what was installed and what was refused.
@@ -2829,7 +2851,9 @@ impl HouseholdDirectory {
     /// 2. the device has not been revoked;
     /// 3. the device belongs to `principal` — a ticket or a session for one member is never
     ///    good for another;
-    /// 4. the member's `remote_allowed` policy is `true`. A Guest is local-only by default.
+    /// 4. the member's `remote_allowed` policy is `true`. **Every role is local-only by
+    ///    default**, so this is `false` until an Admin opts the member in with
+    ///    [`HouseholdDirectory::set_remote_allowed`].
     ///
     /// # Errors
     ///
@@ -2911,6 +2935,11 @@ impl HouseholdDirectory {
     }
 
     /// Turns remote relay access on or off for one member.
+    ///
+    /// **This is the opt-in.** Every role starts local-only
+    /// ([`HouseholdRole::default_remote_allowed`] is `false` for all of them), so an Admin has
+    /// to call this with `true` — for another member, or for themselves — before that member's
+    /// enrolled device can be issued an admission ticket or hold a relayed session.
     ///
     /// The member's policy is authoritative and is refreshed onto every device already enrolled
     /// for them, so an existing session's next ticket request sees the new answer immediately.
@@ -4954,6 +4983,121 @@ mod tests {
             .is_some_and(|device| device.remote_allowed));
     }
 
+    /// The default posture, proven for **every** role: nothing in a household may reach the hub
+    /// over the relay until an Admin opts that member in — while the LAN path stays fully
+    /// authenticated with capability tokens and grants.
+    #[test]
+    fn every_role_is_local_only_by_default_until_an_admin_opts_in() {
+        // The role-level default is the same for everybody, Admin included.
+        for role in [
+            HouseholdRole::Admin,
+            HouseholdRole::Member,
+            kid_role(&["/zones/alpha"]),
+            guest_role(&["/zones/alpha"], Utc::now() + Duration::days(1)),
+        ] {
+            assert!(
+                !role.default_remote_allowed(),
+                "{role:?} must default to local-only"
+            );
+        }
+
+        let (table, _tree, directory, hub, admin) = booted();
+        let guest_expiry = Utc::now() + Duration::days(1);
+
+        let mut members: Vec<(PrincipalId, DeviceKeypair)> = Vec::new();
+        for (who, role) in [
+            (principal("/people/member-1"), HouseholdRole::Member),
+            (principal("/people/kid-1"), kid_role(&["/zones/alpha"])),
+            (
+                principal("/people/guest-1"),
+                guest_role(&["/zones/alpha"], guest_expiry),
+            ),
+        ] {
+            directory
+                .grant_role(&admin, &who, role, &[])
+                .expect("the admin delegates the role");
+            let phone = device();
+            directory
+                .enroll_device(&admin, &who, &phone.public_key(), Utc::now())
+                .expect("an admin may enrol a device");
+            members.push((who, phone));
+        }
+        // The bootstrapped Admin gets a device of their own.
+        let admin_phone = device();
+        directory
+            .enroll_device(&admin, &admin, &admin_phone.public_key(), Utc::now())
+            .expect("an admin may enrol their own device");
+        members.push((admin.clone(), admin_phone));
+
+        for (who, phone) in &members {
+            // --- Local-only by default. ---
+            assert_eq!(
+                directory.remote_allowed(who),
+                Some(false),
+                "{who} must start local-only"
+            );
+            let record = directory
+                .is_device_enrolled(&phone.public_key())
+                .expect("the device is enrolled");
+            assert!(
+                !record.remote_allowed,
+                "{who}'s device must start local-only"
+            );
+
+            // --- Refused over the relay: no remote access, so no admission ticket exists. ---
+            assert!(
+                matches!(
+                    directory.check_remote_access(who, &phone.public_key()),
+                    Err(RelayError::Unauthorized(_))
+                ),
+                "{who} must be refused over the relay by default"
+            );
+            assert!(
+                matches!(
+                    directory.issue_relay_ticket(&hub, &phone.public_key(), Utc::now()),
+                    Err(RelayError::Unauthorized(_))
+                ),
+                "{who} must never be issued a ticket by default"
+            );
+
+            // --- The LAN path is untouched: grants are live and a capability token still
+            // authenticates. LAN-only never means unauthenticated. ---
+            directory
+                .verify_member_live(who)
+                .expect("the member's grants are still live on the LAN");
+            assert!(
+                table
+                    .list_for_principal(who)
+                    .iter()
+                    .any(|grant| grant.effect != GrantEffect::Deny),
+                "{who} must still hold live grants"
+            );
+            let token = table
+                .mint_stream_token(
+                    who,
+                    GrantTarget::PathGlob(PathGlob::any()),
+                    SchemaPattern::Any,
+                    3_600,
+                )
+                .expect("mint a capability token");
+            table
+                .verify_stream_token_live(&token)
+                .expect("a LAN capability token still authenticates");
+
+            // --- The Admin's explicit, per-member opt-in is what opens the relay path. ---
+            directory
+                .set_remote_allowed(&admin, who, true)
+                .expect("an admin may opt a member in to remote access");
+            assert_eq!(directory.remote_allowed(who), Some(true));
+            assert!(directory
+                .check_remote_access(who, &phone.public_key())
+                .is_ok());
+            assert!(directory
+                .issue_relay_ticket(&hub, &phone.public_key(), Utc::now())
+                .is_ok());
+        }
+    }
+
     #[test]
     fn an_admin_and_a_member_device_works_over_the_relay() {
         let (_table, _tree, directory, hub, admin) = booted();
@@ -4961,6 +5105,16 @@ mod tests {
         directory
             .enroll_device(&admin, &admin, &admin_phone.public_key(), Utc::now())
             .expect("an admin may enrol their own device");
+
+        // Every role is local-only by default, so nothing reaches the relay until an Admin opts
+        // in — and an Admin may opt **themselves** in.
+        assert!(matches!(
+            directory.issue_relay_ticket(&hub, &admin_phone.public_key(), Utc::now()),
+            Err(RelayError::Unauthorized(_))
+        ));
+        directory
+            .set_remote_allowed(&admin, &admin, true)
+            .expect("an admin may opt themselves in to remote access");
         assert!(directory
             .issue_relay_ticket(&hub, &admin_phone.public_key(), Utc::now())
             .is_ok());
@@ -4973,6 +5127,13 @@ mod tests {
         directory
             .enroll_device(&admin, &member, &member_phone.public_key(), Utc::now())
             .expect("an admin may enrol a member device");
+        assert!(matches!(
+            directory.issue_relay_ticket(&hub, &member_phone.public_key(), Utc::now()),
+            Err(RelayError::Unauthorized(_))
+        ));
+        directory
+            .set_remote_allowed(&admin, &member, true)
+            .expect("an admin may opt a member in to remote access");
         assert!(directory
             .issue_relay_ticket(&hub, &member_phone.public_key(), Utc::now())
             .is_ok());
@@ -5015,6 +5176,10 @@ mod tests {
         directory
             .enroll_device(&admin, &member, &tablet.public_key(), Utc::now())
             .expect("enrols");
+        // The explicit opt-in this test needs: remote access is off for every role by default.
+        directory
+            .set_remote_allowed(&admin, &member, true)
+            .expect("an admin may opt a member in to remote access");
         assert!(directory
             .issue_relay_ticket(&hub, &phone.public_key(), Utc::now())
             .is_ok());
@@ -5066,6 +5231,10 @@ mod tests {
             enrolled.enrolled_by, deputy,
             "the admitting admin must be recorded, not the principal the device speaks for"
         );
+        // The explicit opt-in: every role is local-only by default.
+        directory
+            .set_remote_allowed(&admin, &member, true)
+            .expect("an admin may opt a member in to remote access");
         assert!(directory
             .issue_relay_ticket(&hub, &phone.public_key(), Utc::now())
             .is_ok());
@@ -5149,6 +5318,15 @@ mod tests {
             .bootstrap_admin_with_device(&admin, &phone.public_key(), Utc::now())
             .expect("bootstraps with a device");
         assert_eq!(enrolled.principal_id, admin);
+        // An Admin starts local-only like everybody else, and may opt themselves in.
+        assert!(!enrolled.remote_allowed);
+        assert!(matches!(
+            directory.issue_relay_ticket(&hub, &phone.public_key(), Utc::now()),
+            Err(RelayError::Unauthorized(_))
+        ));
+        directory
+            .set_remote_allowed(&admin, &admin, true)
+            .expect("an admin may opt themselves in to remote access");
         assert!(directory
             .issue_relay_ticket(&hub, &phone.public_key(), Utc::now())
             .is_ok());

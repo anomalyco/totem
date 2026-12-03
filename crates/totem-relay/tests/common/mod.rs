@@ -201,6 +201,10 @@ impl TestHome {
     }
 
     /// Grants `role` to `who` and enrols `device`, panicking on failure.
+    ///
+    /// This deliberately does **not** opt `who` into remote relay access: every household role
+    /// is local-only by default, so a test that wants the relay path has to say so with
+    /// [`Self::enrol_remote_ok`].
     pub fn enrol_ok(&self, who: &PrincipalId, role: HouseholdRole, device: &DeviceKeypair) {
         self.directory
             .grant_role(&self.admin, who, role, &[])
@@ -208,6 +212,18 @@ impl TestHome {
         self.directory
             .enroll_device(&self.admin, who, &device.public_key(), Utc::now())
             .expect("enrol the device");
+    }
+
+    /// [`Self::enrol_ok`] **plus** the Admin's explicit opt-in to remote relay access.
+    ///
+    /// Remote access is off for every role by default — a hub is LAN-only until its owner says
+    /// otherwise — so a test that deliberately exercises the opt-in tunnel has to take that
+    /// opt-in explicitly, exactly as a real household admin would.
+    pub fn enrol_remote_ok(&self, who: &PrincipalId, role: HouseholdRole, device: &DeviceKeypair) {
+        self.enrol_ok(who, role, device);
+        self.directory
+            .set_remote_allowed(&self.admin, who, true)
+            .expect("the admin opts the member in to remote access");
     }
 
     /// Evaluates one grant decision against the live table, exactly as the bus would.
@@ -238,8 +254,13 @@ impl TestHome {
     }
 
     /// The hub tunnel configuration for `relay_url`, before any per-test tuning.
+    ///
+    /// `enabled` is `true` because every test in this harness deliberately exercises the
+    /// **opt-in** tunnel; the production default is `false`, and a hub that never opted in
+    /// dials nothing.
     pub fn hub_config(&self, relay_url: &str) -> HubTunnelConfig {
         HubTunnelConfig {
+            enabled: true,
             relay_url: relay_url.to_string(),
             allow_loopback_ws: true,
             tls_root_certs: None,

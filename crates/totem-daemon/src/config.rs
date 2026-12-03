@@ -7767,6 +7767,60 @@ mod tests {
         format!("[daemon]\nbus_id = \"home\"\n{extra}")
     }
 
+    /// The default posture: a hub binds localhost/LAN only, is never internet-exposed, and
+    /// makes no relay connection out of the box.
+    ///
+    /// LAN-only is still authenticated — every request carries a capability token and is checked
+    /// against the `totem-core` grant table — so the daemon never needs a public listener.
+    #[test]
+    fn the_default_config_binds_loopback_only_and_has_no_relay() {
+        let config = DaemonConfig::default();
+
+        // The hub's own API binds loopback, never a routable address.
+        let bind = config.daemon.bind_addr;
+        assert!(
+            bind.ip().is_loopback(),
+            "the daemon must bind loopback by default, got {bind}"
+        );
+        assert_eq!(
+            bind,
+            SocketAddr::from(([127, 0, 0, 1], DEFAULT_BIND_PORT)),
+            "the default bind address must be 127.0.0.1"
+        );
+        assert!(
+            !bind.ip().is_unspecified(),
+            "the daemon must never bind 0.0.0.0 by default"
+        );
+
+        // Every other listener that has a default is loopback too.
+        if let Some(homekit) = &config.homekit {
+            assert!(
+                homekit.bind_addr.ip().is_loopback(),
+                "the HomeKit bridge must bind loopback by default, got {}",
+                homekit.bind_addr
+            );
+        }
+
+        // There is no relay section at all, so there is nothing to enable and no outbound relay
+        // connection is ever made: the document is `deny_unknown_fields`, so a `[relay]` table
+        // is rejected rather than silently ignored or quietly honoured.
+        let with_relay = minimal_toml("[relay]\nenabled = true\nrelay_url = \"wss://relay.example\"\n");
+        assert!(
+            DaemonConfig::from_toml_str_with_env(&with_relay, |_| None).is_err(),
+            "a relay section must not exist in the daemon config: remote access is opt-in in \
+             totem-relay, not a daemon setting"
+        );
+
+        // And there is no UPnP / port-forwarding knob to turn on either.
+        for forbidden in ["[upnp]", "[port_forward]", "[port_forwarding]"] {
+            let raw = minimal_toml(&format!("{forbidden}\nenabled = true\n"));
+            assert!(
+                DaemonConfig::from_toml_str_with_env(&raw, |_| None).is_err(),
+                "{forbidden} must not be a configuration surface"
+            );
+        }
+    }
+
     #[test]
     fn expands_placeholders_and_defaults() {
         let expanded =

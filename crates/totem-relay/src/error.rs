@@ -155,6 +155,17 @@ pub enum RelayError {
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
 
+    /// A capability that is **off by default** was reached without the owner having opted in.
+    ///
+    /// Distinct from [`RelayError::InvalidConfig`] on purpose: nothing about the supplied
+    /// configuration is malformed, the capability is simply disabled by this crate's default
+    /// security posture — a Totem hub is LAN/localhost-only and never internet-exposed unless
+    /// somebody says so out loud — and the caller has to enable it explicitly. It is returned
+    /// **before any socket is opened, bound or dialled**, so a forgotten opt-in can never leak a
+    /// packet, a listener or a relay connection.
+    #[error("disabled by default: {0}")]
+    Config(String),
+
     /// An operation exceeded its deadline.
     #[error("timed out: {0}")]
     Timeout(String),

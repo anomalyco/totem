@@ -55,7 +55,7 @@ struct MemberSession {
 async fn connect_member(home: &TestHome, relay_url: &str) -> MemberSession {
     let member = principal("/people/member-1");
     let device = DeviceKeypair::generate().expect("member device key");
-    home.enrol_ok(&member, HouseholdRole::Member, &device);
+    home.enrol_remote_ok(&member, HouseholdRole::Member, &device);
     let token = home.mint_token(&member, GrantTarget::PathGlob(PathGlob::any()));
     let ticket = home
         .ticket_for(&device)
@@ -381,7 +381,7 @@ async fn relay_cannot_substitute_the_hub_noise_key() {
 
     let member = principal("/people/member-1");
     let device = DeviceKeypair::generate().expect("member device key");
-    home.enrol_ok(&member, HouseholdRole::Member, &device);
+    home.enrol_remote_ok(&member, HouseholdRole::Member, &device);
     let ticket = home.ticket_for(&device).expect("ticket");
 
     let config = home.client_config(&relay.relay_url(), device, ticket);
@@ -430,7 +430,7 @@ async fn relay_cannot_route_a_client_to_a_genuine_but_wrong_hub() {
     // The client pins the REAL hub and holds a genuine ticket for it.
     let member = principal("/people/member-1");
     let device = DeviceKeypair::generate().expect("member device key");
-    home.enrol_ok(&member, HouseholdRole::Member, &device);
+    home.enrol_remote_ok(&member, HouseholdRole::Member, &device);
     let ticket = home.ticket_for(&device).expect("ticket");
 
     let config = home.client_config(&relay.relay_url(), device, ticket);
@@ -755,13 +755,15 @@ async fn the_real_relay_server_carries_a_tunnelled_request_and_keeps_an_idle_tun
     let home = start_home().await;
     let member = principal("/people/member-1");
     let device = DeviceKeypair::generate().expect("member device key");
-    home.enrol_ok(&member, HouseholdRole::Member, &device);
+    home.enrol_remote_ok(&member, HouseholdRole::Member, &device);
     let token = home.mint_token(&member, GrantTarget::PathGlob(PathGlob::any()));
     let ticket = home.ticket_for(&device).expect("ticket");
 
     // A short idle deadline so the keepalive path is actually exercised: without a keepalive
     // the relay would reap both connections well inside this test.
     let relay = start_relay(RelayConfig {
+        // The deliberate opt-in: a relay is off by default.
+        enabled: true,
         idle_timeout: Duration::from_secs(3),
         ..RelayConfig::default()
     })
