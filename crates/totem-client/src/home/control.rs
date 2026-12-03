@@ -236,7 +236,7 @@ fn cannot(device: &Device, accepted: &[String], what: &str) -> CannotDo {
     let name = &device.name;
     if can.is_empty() {
         CannotDo(format!(
-            "{name} can't {what}. It only reports its state; run `totem devices` to see it."
+            "{name} can't {what}. It only reports its state."
         ))
     } else {
         CannotDo(format!("{name} can't {what}. It can: {}.", can.join(", ")))
@@ -263,8 +263,8 @@ pub fn plan(device: &Device, accepted: &[String], action: Action) -> Result<Plan
             match on {
                 Some(on) => plan(device, accepted, if on { Action::Off } else { Action::On }),
                 None if abilities(device, accepted).contains(&"toggle") => Err(CannotDo(format!(
-                    "{name} isn't reporting whether it is on, so it can't be toggled. Use \
-                     `totem on` or `totem off` instead."
+                    "{name} isn't reporting whether it is on, so it can't be toggled. Turn it \
+                     on or off instead."
                 ))),
                 None => Err(cannot(device, accepted, "be toggled")),
             }

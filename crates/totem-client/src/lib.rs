@@ -20,6 +20,7 @@
 
 pub mod client;
 pub mod error;
+pub mod home;
 pub mod sse;
 
 /// The public Totem API contract, re-exported for convenience.
