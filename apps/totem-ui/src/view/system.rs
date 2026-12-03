@@ -313,9 +313,14 @@ fn about_section(s: &State, k: &Kit) -> El {
     let version = info
         .and_then(|i| i.version.clone())
         .unwrap_or_else(|| "Not reported".to_owned());
-    let name = info
+    // The hub's own identity from `GET /v1/hub`. The product name ("Totem") says nothing
+    // about which hub this is, so only a name the owner gave it is shown, then its id.
+    let hub_name = info
         .and_then(|i| i.name.clone())
-        .unwrap_or_else(|| "Totem".to_owned());
+        .filter(|n| !n.trim().is_empty() && !n.trim().eq_ignore_ascii_case("totem"));
+    let hub_id = info
+        .and_then(|i| i.hub_id.clone())
+        .filter(|id| !id.trim().is_empty());
     let address = if s.preview_mode {
         "None (demo home)".to_owned()
     } else {
@@ -326,13 +331,21 @@ fn about_section(s: &State, k: &Kit) -> El {
         other => other.label(),
     };
 
-    let rows: [(&str, String, bool); 5] = [
-        ("Hub", name, false),
+    let mut rows: Vec<(&str, String, bool)> = Vec::new();
+    if !s.preview_mode {
+        if let Some(name) = hub_name {
+            rows.push(("Hub name", name, false));
+        }
+        if let Some(id) = hub_id {
+            rows.push(("Hub ID", id, true));
+        }
+    }
+    rows.extend([
         ("Hub version", if s.preview_mode { "Demo".to_owned() } else { version }, true),
         ("Address", address, true),
         ("Connection", status.to_owned(), false),
         ("App version", env!("CARGO_PKG_VERSION").to_owned(), true),
-    ];
+    ]);
     let mut facts = card(k, "about-card");
     for (idx, (label, value, mono)) in rows.into_iter().enumerate() {
         if idx > 0 {
