@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod activity;
+pub mod approval_words;
 pub mod client;
 pub mod connection;
 pub mod devices;
@@ -381,7 +382,9 @@ fn sample_hub_approvals() -> Vec<crate::integrations::HubApproval> {
             "principal": "/principals/home-agent",
             "correlation_id": "0196a1c2-0000-7000-8000-0000000000c1",
             "payload_hash": "5f0c1d2e",
-            "expires_at": "2026-12-03T18:05:00Z"
+            "expires_at": "2026-12-03T18:05:00Z",
+            "change": "Unlock",
+            "payload": { "locked": false }
         },
         {
             "id": "0196a1c2-0000-7000-8000-0000000000a2",
@@ -1989,7 +1992,42 @@ mod tests {
             correlation_id: format!("corr-{id}"),
             payload_hash: "abc123".to_owned(),
             expires_at: "2026-12-03T10:05:00Z".to_owned(),
+            change: None,
+            payload: None,
         }
+    }
+
+    #[test]
+    fn an_approval_reloaded_from_the_hub_can_be_allowed_and_says_what_it_changes() {
+        let mut s = connected();
+        s.approvals.clear();
+        let mut known = hub_approval("a1");
+        known.change = Some("Unlock".to_owned());
+        known.payload = Some(serde_json::json!({ "locked": false }));
+        let _ = update(&mut s, Msg::ApprovalsLoaded(vec![known, hub_approval("a2")]));
+        assert_eq!(s.approvals[0].change.as_deref(), Some("Unlock"));
+        assert_eq!(s.approvals[0].headline, "Assistant wants to unlock Front Lock");
+        assert_eq!(s.approvals[1].change, None, "no words without the exact request");
+
+        let effects = update(&mut s, Msg::DecideApproval { approval_id: "a1".to_owned(), approved: true });
+        let [crate::state::Effect::SubmitApproval { body, .. }] = effects.as_slice() else {
+            panic!("allowed: {effects:?}")
+        };
+        assert!(body.approved);
+        assert_eq!(body.correlation_id, "corr-a1");
+        assert_eq!(body.payload_hash, "abc123");
+
+        // One without the exact request still can't be allowed, only denied.
+        let effects = update(&mut s, Msg::DecideApproval { approval_id: "a2".to_owned(), approved: true });
+        assert!(effects.is_empty());
+        assert!(s.last_error.is_some());
+
+        // A payload with no words for it is not trusted on its own.
+        s.approvals.clear();
+        let mut odd = hub_approval("a3");
+        odd.payload = Some(serde_json::json!({ "locked": false }));
+        let _ = update(&mut s, Msg::ApprovalsLoaded(vec![odd]));
+        assert!(s.approvals[0].payload.is_none());
     }
 
     #[test]

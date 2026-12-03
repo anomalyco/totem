@@ -162,6 +162,16 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
                     .child(meta)
             }
         })
+        // What Allow would do, in words, before the reason it needs approval.
+        .children(item.change.as_deref().filter(|_| !missing_payload).map(|change| {
+            text(change)
+                .key(format!("req-change-{id}"))
+                .pl(22.0)
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .w_full()
+                .wrap()
+        }))
         .child(
             text(&item.ask.reason)
                 .pl(15.0)

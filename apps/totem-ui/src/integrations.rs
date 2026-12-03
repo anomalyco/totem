@@ -170,6 +170,14 @@ pub struct HubApproval {
     pub payload_hash: String,
     #[serde(default)]
     pub expires_at: String,
+    /// The change in words ("Unlock", "Set brightness to 40%"), when the hub received the
+    /// request itself.
+    #[serde(default)]
+    pub change: Option<String>,
+    /// The exact request waiting for approval, checked by the hub against `payload_hash`.
+    /// Present only beside `change`; without it the app can only deny.
+    #[serde(default)]
+    pub payload: Option<Value>,
 }
 
 /// Pulls the approvals out of `GET /v1/approvals`; entries the app could not answer are dropped.

@@ -264,8 +264,10 @@ pub struct OptimisticRollback {
 pub struct PendingApproval {
     pub ask: GrantAskPayload,
     pub provenance: Provenance,
-    /// `None` when the originating request event was not observed; Allow stays disabled.
+    /// `None` when neither this app nor the hub saw the exact request; Allow stays disabled.
     pub payload: Option<Value>,
+    /// What the change does, in words ("Unlock"), shown on the card before Allow.
+    pub change: Option<String>,
     pub headline: String,
     pub submitting: bool,
 }
@@ -4167,9 +4169,13 @@ fn apply_incoming_event(state: &mut State, event: Event) -> Vec<Effect> {
                 .iter()
                 .any(|a| a.ask.approval_id == ask.approval_id)
             {
+                let change = req_payload
+                    .as_ref()
+                    .map(|p| crate::approval_words::change_words(&ask.schema, p));
                 state.approvals.push(PendingApproval {
                     provenance: event.provenance,
                     payload: req_payload,
+                    change,
                     headline,
                     submitting: false,
                     ask,
@@ -4234,7 +4240,16 @@ fn apply_hub_approvals(state: &mut State, list: Vec<crate::integrations::HubAppr
     let mut next = Vec::with_capacity(list.len());
     for item in list {
         if let Some(known) = state.approvals.iter().find(|a| a.ask.approval_id == item.id) {
-            next.push(known.clone());
+            let mut known = known.clone();
+            // The hub kept the exact request: an approval this app only half saw can now be
+            // allowed, and the hub's words for the change win.
+            if known.payload.is_none() && item.change.is_some() {
+                known.payload = item.payload.clone();
+            }
+            if let Some(change) = item.change.clone().filter(|c| !c.trim().is_empty()) {
+                known.change = Some(change);
+            }
+            next.push(known);
             continue;
         }
         let thing_id = state
@@ -4256,7 +4271,15 @@ fn apply_hub_approvals(state: &mut State, list: Vec<crate::integrations::HubAppr
         } else {
             item.requested_by.clone()
         };
-        let headline = describe_approval_headline(&item.principal, &item.device_path, &item.schema, None)
+        // The hub sends the exact request only beside its words for it, after checking it
+        // against the fingerprint the decision is bound to.
+        let payload = item.payload.clone().filter(|_| item.change.is_some());
+        let change = item
+            .change
+            .clone()
+            .filter(|c| !c.trim().is_empty())
+            .or_else(|| payload.as_ref().map(|p| crate::approval_words::change_words(&item.schema, p)));
+        let headline = describe_approval_headline(&item.principal, &item.device_path, &item.schema, payload.as_ref())
             .replacen(&human_actor_name(&item.principal), &actor, 1)
             .replace(&human_thing_name(&item.device_path), &name);
         next.push(PendingApproval {
@@ -4273,7 +4296,8 @@ fn apply_hub_approvals(state: &mut State, list: Vec<crate::integrations::HubAppr
                 reason: item.reason,
             },
             provenance: Provenance::default(),
-            payload: None,
+            payload,
+            change,
             headline,
             submitting: false,
         });
