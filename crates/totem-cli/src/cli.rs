@@ -95,10 +95,10 @@ pub enum Command {
     /// Disarm the alarm
     Disarm(OptionalDeviceArgs),
 
-    /// List routines
-    Routines,
+    /// List routines, or run one now
+    Routines(RoutinesArgs),
 
-    /// List scenes, or activate one
+    /// List scenes, activate one, or rename one
     Scenes(ScenesArgs),
 
     /// List changes waiting for your approval, or allow or deny one
@@ -192,6 +192,28 @@ pub struct ArmArgs {
     pub wait: WaitArgs,
 }
 
+/// Arguments for `totem routines`.
+#[derive(Debug, Args)]
+pub struct RoutinesArgs {
+    #[command(subcommand)]
+    pub command: Option<RoutinesCommand>,
+}
+
+/// `totem routines` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum RoutinesCommand {
+    /// Run a routine's actions now, without waiting for what starts it
+    Run {
+        /// The routine's name
+        #[arg(required = true, num_args = 1.., value_name = "ROUTINE")]
+        routine: Vec<String>,
+
+        /// Only run it if its conditions are met right now
+        #[arg(long)]
+        check_conditions: bool,
+    },
+}
+
 /// Arguments for `totem scenes`.
 #[derive(Debug, Args)]
 pub struct ScenesArgs {
@@ -207,6 +229,16 @@ pub enum ScenesCommand {
         /// The scene's name
         #[arg(required = true, num_args = 1.., value_name = "SCENE")]
         scene: Vec<String>,
+    },
+    /// Give a scene a new name, keeping its settings
+    Rename {
+        /// The scene's current name
+        #[arg(required = true, num_args = 1.., value_name = "SCENE")]
+        scene: Vec<String>,
+
+        /// The new name
+        #[arg(long, value_name = "NAME")]
+        to: String,
     },
 }
 

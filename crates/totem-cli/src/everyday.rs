@@ -20,7 +20,7 @@ use totem_protocol::{
 
 use crate::cli::{
     ApprovalsCommand, ArmArgs, CliArmMode, DeviceArgs, DevicesArgs, HomeWatchArgs,
-    OptionalDeviceArgs, ScenesCommand, SetArgs,
+    OptionalDeviceArgs, RoutinesCommand, ScenesCommand, SetArgs,
 };
 use crate::connect::Connection;
 use crate::format::{sanitize_terminal, write_json, write_ndjson};
@@ -34,6 +34,8 @@ const ROUTINES_PATH: &str = "/adapters/flow";
 const ROUTINE_LIST: &str = "flow.list.request@1";
 const SCENE_LIST: &str = "scene.list.request@1";
 const SCENE_ACTIVATE: &str = "scene.activate.request@1";
+const SCENE_RENAME: &str = "scene.rename.request@1";
+const ROUTINE_RUN: &str = "flow.run.request@1";
 
 /// A command's connection to the hub.
 pub struct Hub {
@@ -674,9 +676,111 @@ fn display_name(item: &Value) -> String {
         .unwrap_or_else(|| title_from_id(id))
 }
 
-pub async fn routines<W: Write>(hub: &Hub, out: &mut W) -> Done {
+/// The one item of `items` called `query` (by name, by id, or by name without the number the
+/// app adds to tell two routines apart), or the problem that says why there isn't one.
+fn pick_named<'a>(items: &'a [Value], query: &str, what: &str) -> Result<&'a Value, Problem> {
+    let wanted = find::normalize(query);
+    let without_number = |name: &str| {
+        let trimmed = name.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end();
+        find::normalize(if trimmed.is_empty() { name } else { trimmed })
+    };
+    let exact: Vec<&Value> = items
+        .iter()
+        .filter(|item| {
+            find::normalize(&display_name(item)) == wanted
+                || item.get("id").and_then(Value::as_str).is_some_and(|id| find::normalize(id) == wanted)
+        })
+        .collect();
+    let matches = if exact.is_empty() {
+        items
+            .iter()
+            .filter(|item| without_number(&display_name(item)) == wanted)
+            .collect()
+    } else {
+        exact
+    };
+    match matches.as_slice() {
+        [one] => Ok(*one),
+        [] => {
+            let names: Vec<String> = items.iter().map(display_name).collect();
+            let hint = if names.is_empty() {
+                format!(" This hub has no {what}s yet.")
+            } else {
+                format!(" The {what}s are: {}.", names.join(", "))
+            };
+            Err(Problem::not_found(
+                &format!("unknown_{what}"),
+                format!("No {what} is called \"{query}\".{hint}"),
+            ))
+        }
+        _ => Err(Problem::usage(
+            &format!("ambiguous_{what}"),
+            format!("More than one {what} is called \"{query}\". Rename one in the app."),
+        )),
+    }
+}
+
+/// A routine's condition in a few words, for "it only runs when ...".
+fn condition_words(condition: &Value, devices: &[Device]) -> String {
+    let device_name = |path: &str| {
+        devices
+            .iter()
+            .find(|d| d.path.as_str() == path)
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| title_from_id(path.rsplit('/').next().unwrap_or(path)))
+    };
+    match condition.get("kind").and_then(Value::as_str) {
+        Some("sun") => match condition.get("daytime").and_then(Value::as_bool) {
+            Some(true) => "it's daytime".to_owned(),
+            _ => "it's dark".to_owned(),
+        },
+        Some("time") => {
+            let predicate = condition.get("predicate").cloned().unwrap_or(Value::Null);
+            if predicate.get("op").and_then(Value::as_str) == Some("day_of_week") {
+                "it's one of its days".to_owned()
+            } else {
+                "it's within its hours".to_owned()
+            }
+        }
+        Some("state") => {
+            let name = device_name(condition.get("path").and_then(Value::as_str).unwrap_or_default());
+            let predicate = condition.get("predicate").cloned().unwrap_or(Value::Null);
+            let pointer = predicate.get("pointer").and_then(Value::as_str).unwrap_or_default();
+            let value = predicate.get("value");
+            let threshold = predicate.get("threshold").and_then(Value::as_f64);
+            match (predicate.get("op").and_then(Value::as_str), pointer, value) {
+                (Some("field_equals"), "locked", Some(Value::Bool(true))) => format!("{name} is locked"),
+                (Some("field_equals"), "locked", Some(Value::Bool(false))) => format!("{name} is unlocked"),
+                (Some("field_equals"), "on", Some(Value::Bool(true))) => format!("{name} is on"),
+                (Some("field_equals"), "on", Some(Value::Bool(false))) => format!("{name} is off"),
+                (Some("field_equals"), "occupied", Some(Value::Bool(true))) => "someone is home".to_owned(),
+                (Some("field_equals"), "occupied", Some(Value::Bool(false))) => "nobody is home".to_owned(),
+                (Some("field_equals"), "state", Some(Value::String(s))) if s == "home" => {
+                    format!("{name} is home")
+                }
+                (Some("greater_than"), "celsius", _) => {
+                    format!("{name} is above {:.0}°C", threshold.unwrap_or_default())
+                }
+                (Some("less_than"), "celsius", _) => {
+                    format!("{name} is below {:.0}°C", threshold.unwrap_or_default())
+                }
+                _ => format!("{name} is in its chosen state"),
+            }
+        }
+        _ => "its conditions are met".to_owned(),
+    }
+}
+
+pub async fn routines<W: Write>(hub: &Hub, command: Option<&RoutinesCommand>, out: &mut W) -> Done {
     let payload = manage(hub, ROUTINE_LIST, json!({}), "Routines").await?;
     let flows = payload.get("flows").and_then(Value::as_array).cloned().unwrap_or_default();
+    if let Some(RoutinesCommand::Run {
+        routine,
+        check_conditions,
+    }) = command
+    {
+        return run_routine(hub, &flows, &routine.join(" "), *check_conditions, out).await;
+    }
     let list: Vec<Value> = flows
         .iter()
         .map(|f| {
@@ -706,9 +810,70 @@ pub async fn routines<W: Write>(hub: &Hub, out: &mut W) -> Done {
     print(out, &text::table(&["Routine", "State"], &rows))
 }
 
+async fn run_routine<W: Write>(
+    hub: &Hub,
+    flows: &[Value],
+    query: &str,
+    check_conditions: bool,
+    out: &mut W,
+) -> Done {
+    let chosen = pick_named(flows, query, "routine")?;
+    let id = chosen.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let name = display_name(chosen);
+    let result = manage(
+        hub,
+        ROUTINE_RUN,
+        json!({ "id": id, "check_conditions": check_conditions }),
+        "Routines",
+    )
+    .await?;
+    let ran = result.get("ran").and_then(Value::as_bool).unwrap_or(false);
+    let not_run = result.get("not_run").cloned().unwrap_or(Value::Null);
+    if hub.json {
+        return json_out(
+            out,
+            &json!({
+                "ok": true,
+                "routine": { "id": id, "name": name },
+                "ran": ran,
+                "not_run": not_run,
+            }),
+        );
+    }
+    if ran {
+        return print(out, &format!("Ran {name}.\n"));
+    }
+    match not_run.get("reason").and_then(Value::as_str) {
+        Some("condition_not_met") => {
+            let index = not_run.get("condition").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let condition = chosen
+                .get("conditions")
+                .and_then(Value::as_array)
+                .and_then(|all| all.get(index))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let devices = hub.devices().await.unwrap_or_default();
+            print(
+                out,
+                &format!(
+                    "{name} didn't run: it only runs when {}, and right now that isn't so.\n",
+                    condition_words(&condition, &devices)
+                ),
+            )
+        }
+        _ => Err(Problem::failed(
+            "routine_busy",
+            format!("{name} is already running. Try again when it has finished."),
+        )),
+    }
+}
+
 pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &mut W) -> Done {
     let payload = manage(hub, SCENE_LIST, json!({}), "Scenes").await?;
     let scenes = payload.get("scenes").and_then(Value::as_array).cloned().unwrap_or_default();
+    if let Some(ScenesCommand::Rename { scene, to }) = command {
+        return rename_scene(hub, &scenes, &scene.join(" "), to, out).await;
+    }
     let Some(ScenesCommand::Activate { scene }) = command else {
         let list: Vec<Value> = scenes
             .iter()
@@ -1041,6 +1206,34 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
     Ok(())
 }
 
+async fn rename_scene<W: Write>(hub: &Hub, scenes: &[Value], query: &str, to: &str, out: &mut W) -> Done {
+    let chosen = pick_named(scenes, query, "scene")?;
+    let id = chosen.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let old = display_name(chosen);
+    let new = to.trim();
+    if new.is_empty() {
+        return Err(Problem::usage("empty_name", "Give the scene a name, for example: --to \"Film night\"."));
+    }
+    if new.chars().count() > 96 {
+        return Err(Problem::usage("name_too_long", "That name is too long. Use 96 characters or fewer."));
+    }
+    let taken = scenes.iter().any(|s| {
+        s.get("id").and_then(Value::as_str) != Some(id.as_str())
+            && find::normalize(&display_name(s)) == find::normalize(new)
+    });
+    if taken {
+        return Err(Problem::usage(
+            "name_taken",
+            format!("Another scene is already called \"{new}\". Choose a different name."),
+        ));
+    }
+    manage(hub, SCENE_RENAME, json!({ "id": id, "name": new }), "Scenes").await?;
+    if hub.json {
+        return json_out(out, &json!({ "ok": true, "scene": { "id": id, "name": new, "previous_name": old } }));
+    }
+    print(out, &format!("Renamed {old} to {new}. Its settings are unchanged.\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1051,5 +1244,34 @@ mod tests {
         assert_eq!(title_from_id("movie_night"), "Movie Night");
         assert_eq!(display_name(&json!({"id": "x", "name": " Good night "})), "Good night");
         assert_eq!(display_name(&json!({"id": "scene-wake-up"})), "Wake Up");
+    }
+
+    #[test]
+    fn routines_are_found_by_name_with_or_without_the_apps_number() {
+        let flows = vec![
+            json!({"id": "flow-evening-lamp-1"}),
+            json!({"id": "flow-porch-2"}),
+            json!({"id": "flow-porch-3"}),
+        ];
+        assert_eq!(pick_named(&flows, "evening lamp", "routine").unwrap()["id"], "flow-evening-lamp-1");
+        assert_eq!(pick_named(&flows, "Evening Lamp 1", "routine").unwrap()["id"], "flow-evening-lamp-1");
+        assert_eq!(pick_named(&flows, "porch 3", "routine").unwrap()["id"], "flow-porch-3");
+        let two = pick_named(&flows, "porch", "routine").unwrap_err();
+        assert_eq!(two.exit, Exit::Usage);
+        let none = pick_named(&flows, "garage", "routine").unwrap_err();
+        assert_eq!(none.exit, Exit::NotFound);
+    }
+
+    #[test]
+    fn conditions_read_as_a_few_plain_words() {
+        let none: Vec<Device> = Vec::new();
+        assert_eq!(condition_words(&json!({"kind": "sun", "daytime": false}), &none), "it's dark");
+        assert_eq!(condition_words(&json!({"kind": "sun", "daytime": true}), &none), "it's daytime");
+        let locked = json!({"kind": "state", "path": "/home/hall/front-door", "schema": "lock@1",
+            "predicate": {"op": "field_equals", "pointer": "locked", "value": true}});
+        assert_eq!(condition_words(&locked, &none), "Front Door is locked");
+        let warm = json!({"kind": "state", "path": "/home/hall/thermo", "schema": "temperature@1",
+            "predicate": {"op": "greater_than", "pointer": "celsius", "threshold": 25.0}});
+        assert_eq!(condition_words(&warm, &none), "Thermo is above 25°C");
     }
 }

@@ -28,4 +28,5 @@ uuid.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+totem-adapter-flow = { path = "../totem-adapter-flow" }
 totem-server = { path = "../totem-server" }

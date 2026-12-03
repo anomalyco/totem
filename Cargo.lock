@@ -4621,6 +4621,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "totem-adapter-flow",
  "totem-client",
  "totem-core",
  "totem-daemon",
