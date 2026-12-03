@@ -1,3 +1,5 @@
+[![ci](https://github.com/anomalyco/totem/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/anomalyco/totem/actions/workflows/ci.yml)
+
 # Totem
 
 Totem is a home hub you run on your own computer. It connects the lights, locks, sensors and
