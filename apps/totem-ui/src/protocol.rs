@@ -478,7 +478,7 @@ pub fn short_timestamp(ts: &str) -> String {
 
 /// Cached local UTC offset in minutes (positive east of UTC, negative west of UTC).
 /// Uses UTC (`0`) in unit tests so snapshot assertions remain deterministic across machines.
-fn local_utc_offset_minutes() -> i32 {
+pub(crate) fn local_utc_offset_minutes() -> i32 {
     #[cfg(test)]
     {
         0

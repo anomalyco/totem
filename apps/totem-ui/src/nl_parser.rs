@@ -45,7 +45,12 @@ pub const MAX_PARSED_CONDITIONS: usize = 4;
 pub enum ParsedTrigger {
     /// Sun goes below the horizon, optionally offset in minutes (negative = before).
     Sunset {
-        /// Minutes relative to sunset; negative means before sunset.
+        /// Minutes after sunset (`0..=MAX_SUN_OFFSET_MIN`).
+        offset_min: i16,
+    },
+    /// Sun comes above the horizon, optionally some minutes later.
+    Sunrise {
+        /// Minutes after sunrise (`0..=MAX_SUN_OFFSET_MIN`).
         offset_min: i16,
     },
     /// A daily wall-clock instant in 24-hour time.
@@ -185,8 +190,65 @@ pub struct ParseOutcome {
     pub clauses: Vec<ParsedClause>,
     /// Phrases the parser could not resolve, phrased as questions. Never guessed.
     pub unresolved: Vec<String>,
+    /// The same questions as [`Self::unresolved`], in order, with the answers a person can tap.
+    pub questions: Vec<ParsedQuestion>,
     /// `true` when the input was rejected outright (empty or over `MAX_SENTENCE_CHARS`).
     pub rejected: bool,
+}
+
+/// Longest wait after sunrise or sunset the hub can run, in minutes.
+pub const MAX_SUN_OFFSET_MIN: i16 = 60;
+
+/// One open question with the answers that settle it.
+///
+/// A choice is a clause the parser could have produced if the sentence had been clearer. Every
+/// question can also be answered by leaving the unclear phrase out; that answer is not listed
+/// here because it changes nothing in the candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedQuestion {
+    pub text: String,
+    pub choices: Vec<ParsedChoice>,
+}
+
+/// One tappable answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedChoice {
+    pub label: String,
+    pub fix: ParsedFix,
+}
+
+/// What an answer adds to the candidate routine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedFix {
+    /// Use this trigger.
+    Trigger(ParsedTrigger),
+    /// Add this condition.
+    Condition(ParsedCondition),
+    /// Add this action.
+    Action(ParsedAction),
+}
+
+impl ParsedChoice {
+    fn trigger(label: impl Into<String>, trigger: ParsedTrigger) -> Self {
+        Self {
+            label: label.into(),
+            fix: ParsedFix::Trigger(trigger),
+        }
+    }
+
+    fn condition(label: impl Into<String>, condition: ParsedCondition) -> Self {
+        Self {
+            label: label.into(),
+            fix: ParsedFix::Condition(condition),
+        }
+    }
+
+    fn action(label: impl Into<String>, action: ParsedAction) -> Self {
+        Self {
+            label: label.into(),
+            fix: ParsedFix::Action(action),
+        }
+    }
 }
 
 /// Parses `sentence` against the real discovered `things`.
@@ -199,15 +261,20 @@ pub struct ParseOutcome {
 pub fn parse(sentence: &str, things: &[ThingRecord]) -> ParseOutcome {
     let count = sentence.chars().count();
     if count > MAX_SENTENCE_CHARS {
+        let text = clip(
+            &format!(
+                "That sentence is {count} characters long. Keep it under {MAX_SENTENCE_CHARS} characters."
+            ),
+            MAX_PHRASE_CHARS,
+        );
         return ParseOutcome {
             routine: ParsedRoutine::default(),
             clauses: Vec::new(),
-            unresolved: vec![clip(
-                &format!(
-                    "That sentence is {count} characters long. Keep it under {MAX_SENTENCE_CHARS} characters."
-                ),
-                MAX_PHRASE_CHARS,
-            )],
+            unresolved: vec![text.clone()],
+            questions: vec![ParsedQuestion {
+                text,
+                choices: Vec::new(),
+            }],
             rejected: true,
         };
     }
@@ -215,10 +282,15 @@ pub fn parse(sentence: &str, things: &[ThingRecord]) -> ParseOutcome {
     let raw: Vec<char> = sentence.chars().collect();
     let cleaned = clean_chars(&raw);
     if cleaned.is_empty() {
+        let text = "What should this routine do, and when should it run?".to_owned();
         return ParseOutcome {
             routine: ParsedRoutine::default(),
             clauses: Vec::new(),
-            unresolved: vec!["What should this routine do, and when should it run?".to_owned()],
+            unresolved: vec![text.clone()],
+            questions: vec![ParsedQuestion {
+                text,
+                choices: Vec::new(),
+            }],
             rejected: true,
         };
     }
@@ -237,6 +309,7 @@ pub fn parse(sentence: &str, things: &[ThingRecord]) -> ParseOutcome {
         actions: Vec::new(),
         act_details: Vec::new(),
         questions: Vec::new(),
+        choices: Vec::new(),
         last_verb: None,
     };
 
@@ -251,12 +324,20 @@ pub fn parse(sentence: &str, things: &[ThingRecord]) -> ParseOutcome {
         name_hint: parser.name_hint(&cleaned_text),
     };
     let clauses = parser.clauses();
+    let questions = parser
+        .questions
+        .iter()
+        .cloned()
+        .zip(parser.choices.iter().cloned())
+        .map(|(text, choices)| ParsedQuestion { text, choices })
+        .collect();
     let unresolved = parser.questions;
 
     ParseOutcome {
         routine,
         clauses,
         unresolved,
+        questions,
         rejected: false,
     }
 }
@@ -264,14 +345,19 @@ pub fn parse(sentence: &str, things: &[ThingRecord]) -> ParseOutcome {
 /// Plain-English label for one trigger, matching the wording `parse` emits.
 pub fn describe_trigger(trigger: &ParsedTrigger) -> String {
     match trigger {
-        ParsedTrigger::Sunset { offset_min } => {
+        ParsedTrigger::Sunset { offset_min } | ParsedTrigger::Sunrise { offset_min } => {
+            let event = if matches!(trigger, ParsedTrigger::Sunset { .. }) {
+                "sunset"
+            } else {
+                "sunrise"
+            };
             let minutes = i32::from(*offset_min).abs();
             if minutes == 0 {
-                "At sunset".to_owned()
+                format!("At {event}")
             } else if *offset_min > 0 {
-                format!("{minutes} {} after sunset", plural_minutes(minutes))
+                format!("{minutes} {} after {event}", plural_minutes(minutes))
             } else {
-                format!("{minutes} {} before sunset", plural_minutes(minutes))
+                format!("{minutes} {} before {event}", plural_minutes(minutes))
             }
         }
         ParsedTrigger::TimeOfDay { hour, minute } => {
@@ -512,11 +598,7 @@ const VAGUE_TIMES: &[&[&str]] = &[
     &["at", "night"],
     &["at", "dawn"],
     &["at", "dusk"],
-    &["at", "sunrise"],
     &["at", "midday"],
-    &["at", "sunup"],
-    &["after", "sunrise"],
-    &["before", "sunrise"],
     &["in", "the", "morning"],
     &["in", "the", "evening"],
     &["in", "the", "afternoon"],
@@ -1300,17 +1382,7 @@ impl Index {
         (0..self.things.len()).find(|i| self.things[*i].accepted.iter().any(|s| s == NOTIFY_SCHEMA))
     }
 
-    fn count_dimmable(&self) -> usize {
-        (0..self.things.len())
-            .filter(|i| self.things[*i].accepts_any(LEVEL_SCHEMAS).is_some())
-            .count()
-    }
 
-    fn count_switchable(&self) -> usize {
-        (0..self.things.len())
-            .filter(|i| self.things[*i].accepts_any(ON_OFF_SCHEMAS).is_some())
-            .count()
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1407,6 +1479,8 @@ struct ChunkOut {
     action: Option<ParsedAction>,
     detail: Option<String>,
     questions: Vec<String>,
+    /// Answers for the first entry of `questions`.
+    choices: Vec<ParsedChoice>,
     bare: Option<usize>,
     verb: Option<ParsedVerb>,
     level: Option<u8>,
@@ -1429,6 +1503,8 @@ struct Parser<'a> {
     actions: Vec<ParsedAction>,
     act_details: Vec<Option<String>>,
     questions: Vec<String>,
+    /// The answers for each entry of `questions`, index for index.
+    choices: Vec<Vec<ParsedChoice>>,
     last_verb: Option<ParsedVerb>,
 }
 
@@ -1436,9 +1512,15 @@ impl Parser<'_> {
     // -- recording -------------------------------------------------------
 
     fn ask(&mut self, question: String) {
+        self.ask_with(question, Vec::new());
+    }
+
+    /// Records a question together with the answers that settle it.
+    fn ask_with(&mut self, question: String, choices: Vec<ParsedChoice>) {
         let clipped = clip(&question, MAX_PHRASE_CHARS);
         if !self.questions.contains(&clipped) {
             self.questions.push(clipped);
+            self.choices.push(choices);
         }
     }
 
@@ -1449,7 +1531,11 @@ impl Parser<'_> {
                 describe_trigger(existing),
                 describe_trigger(&trigger)
             );
-            self.ask(question);
+            let choices = vec![
+                ParsedChoice::trigger(describe_trigger(existing), existing.clone()),
+                ParsedChoice::trigger(describe_trigger(&trigger), trigger),
+            ];
+            self.ask_with(question, choices);
             return;
         }
         self.trigger = Some(trigger);
@@ -1457,6 +1543,40 @@ impl Parser<'_> {
     }
 
     fn push_condition(&mut self, condition: ParsedCondition, detail: Option<String>, source: &str) {
+        // The hub checks a condition against the event that started the routine, so it can read
+        // the time but not the sun or another device. Those are refused here, in words, rather
+        // than turned into a routine that cannot be saved.
+        let window = |from_hour: u8, to_hour: u8| ParsedCondition::TimeWindow {
+            from_hour,
+            from_minute: 0,
+            to_hour,
+            to_minute: 0,
+        };
+        match &condition {
+            ParsedCondition::TimeWindow { .. } => {}
+            ParsedCondition::AfterSunset => {
+                self.ask_with(
+                    "Totem can't check whether it's dark yet. Use a time window instead?".to_owned(),
+                    vec![ParsedChoice::condition("Between 7 PM and 7 AM", window(19, 7))],
+                );
+                return;
+            }
+            ParsedCondition::Daytime => {
+                self.ask_with(
+                    "Totem can't check whether it's daytime yet. Use a time window instead?"
+                        .to_owned(),
+                    vec![ParsedChoice::condition("Between 7 AM and 7 PM", window(7, 19))],
+                );
+                return;
+            }
+            ParsedCondition::DeviceState { .. } => {
+                let label = describe_condition(&condition, self.things);
+                self.ask(format!(
+                    "Totem can't check another device yet, so \"{label}\" can't be a condition."
+                ));
+                return;
+            }
+        }
         if self.conditions.len() >= MAX_PARSED_CONDITIONS {
             let question = format!(
                 "I can only combine {MAX_PARSED_CONDITIONS} conditions. What should I do with \"{}\"?",
@@ -2038,7 +2158,8 @@ impl Parser<'_> {
         }
         let end = self.phrase_end(t, k, 4);
         if !has_in && end == k {
-            self.ask("In which room should I watch for motion?".to_owned());
+            let choices = self.motion_room_choices();
+            self.ask_with("In which room should I watch for motion?".to_owned(), choices);
             return Some(k.max(j + 1));
         }
         let source = self.text_range(t, j, end);
@@ -2068,12 +2189,66 @@ impl Parser<'_> {
         };
         match room {
             Ok(room) => {
-                let detail = Some(format!("matched room {room}"));
-                self.record_trigger(ParsedTrigger::Motion { room }, detail, &source);
+                self.record_trigger(ParsedTrigger::Motion { room }, None, &source);
             }
-            Err(question) => self.ask(question),
+            Err(question) => {
+                let choices = self.motion_room_choices();
+                self.ask_with(question, choices);
+            }
         }
         Some(end.max(j + 1))
+    }
+
+    /// Rooms whose things report `schema`, in name order.
+    fn rooms_reporting(&self, schema: &str) -> Vec<String> {
+        let mut rooms: Vec<String> = self
+            .things
+            .iter()
+            .filter(|thing| thing.schemas_emitted.iter().any(|s| s == schema))
+            .map(|thing| human_room_name(&parent_prefix(&thing.primary_path)))
+            .filter(|room| !room.is_empty() && !is_noise_room(room))
+            .collect();
+        rooms.sort();
+        rooms.dedup();
+        rooms
+    }
+
+    /// One answer per room that has a motion sensor.
+    fn motion_room_choices(&self) -> Vec<ParsedChoice> {
+        self.rooms_reporting("motion@1")
+            .into_iter()
+            .take(6)
+            .map(|room| {
+                ParsedChoice::trigger(room.clone(), ParsedTrigger::Motion { room })
+            })
+            .collect()
+    }
+
+    /// One answer per room that has an occupancy sensor, keeping `minutes`.
+    fn vacancy_room_choices(&self, minutes: u16) -> Vec<ParsedChoice> {
+        self.rooms_reporting("occupancy@1")
+            .into_iter()
+            .take(6)
+            .map(|room| {
+                ParsedChoice::trigger(room.clone(), ParsedTrigger::VacantFor { room, minutes })
+            })
+            .collect()
+    }
+
+    /// Common vacancy lengths for `room`.
+    fn vacancy_minute_choices(room: &str) -> Vec<ParsedChoice> {
+        [5_u16, 10, 15, 30]
+            .into_iter()
+            .map(|minutes| {
+                ParsedChoice::trigger(
+                    format!("{minutes} min"),
+                    ParsedTrigger::VacantFor {
+                        room: room.to_owned(),
+                        minutes,
+                    },
+                )
+            })
+            .collect()
     }
 
     fn try_vacancy(&mut self, t: &[usize], j: usize) -> Option<(usize, usize)> {
@@ -2145,19 +2320,26 @@ impl Parser<'_> {
         let room = match room {
             Ok(room) => room,
             Err(question) => {
-                self.ask(question);
+                let keep = minutes
+                    .and_then(|m| u16::try_from(m).ok())
+                    .filter(|m| *m >= 1)
+                    .unwrap_or(10);
+                let choices = self.vacancy_room_choices(keep);
+                self.ask_with(question, choices);
                 return Some((start, end.max(j + 1)));
             }
         };
         let minutes = match minutes.and_then(|m| u16::try_from(m).ok()) {
             Some(m) if m >= 1 => m,
             _ => {
-                self.ask(format!("For how many minutes should {room} be vacant?"));
+                self.ask_with(
+                    format!("For how many minutes should {room} be vacant?"),
+                    Self::vacancy_minute_choices(&room),
+                );
                 return Some((start, end.max(j + 1)));
             }
         };
-        let detail = Some(format!("matched room {room}"));
-        self.record_trigger(ParsedTrigger::VacantFor { room, minutes }, detail, &source);
+        self.record_trigger(ParsedTrigger::VacantFor { room, minutes }, None, &source);
         Some((start, end.max(j + 1)))
     }
 
@@ -2196,9 +2378,15 @@ impl Parser<'_> {
         let room = match &self.index.root_room {
             Some(room) => room.clone(),
             None => {
-                self.ask(
-                    "Which room should I watch for vacancy? I couldn't find a \"Home\" zone in your things."
+                let keep = minutes
+                    .and_then(|m| u16::try_from(m).ok())
+                    .filter(|m| *m >= 1)
+                    .unwrap_or(10);
+                let choices = self.vacancy_room_choices(keep);
+                self.ask_with(
+                    "Which room should I watch for vacancy? I couldn't find a sensor for the whole home."
                         .to_owned(),
+                    choices,
                 );
                 return Some(end.max(j + 1));
             }
@@ -2206,12 +2394,14 @@ impl Parser<'_> {
         let minutes = match minutes.and_then(|m| u16::try_from(m).ok()) {
             Some(m) if m >= 1 => m,
             _ => {
-                self.ask(format!("For how many minutes should {room} be vacant?"));
+                self.ask_with(
+                    format!("For how many minutes should {room} be vacant?"),
+                    Self::vacancy_minute_choices(&room),
+                );
                 return Some(end.max(j + 1));
             }
         };
-        let detail = Some("matched the Home zone".to_owned());
-        self.record_trigger(ParsedTrigger::VacantFor { room, minutes }, detail, &source);
+        self.record_trigger(ParsedTrigger::VacantFor { room, minutes }, None, &source);
         Some(end.max(j + 1))
     }
 
@@ -2225,8 +2415,11 @@ impl Parser<'_> {
         let end;
         let mut offset: i64 = 0;
         let mut note: Option<&'static str> = None;
+        let rise = matches!(word.as_str(), "sunrise" | "sunup")
+            || (word == "sun" && matches!(self.w(t, j + 1), "rises" | "comes"));
+        let event = if rise { "sunrise" } else { "sunset" };
 
-        if word == "sunset" {
+        if matches!(word.as_str(), "sunset" | "sunrise" | "sunup") {
             if self.looks_conditional(t, j) {
                 return None;
             }
@@ -2248,7 +2441,11 @@ impl Parser<'_> {
                         }
                         None => {
                             start = j - 1;
-                            note = Some("No offset given, so it runs at sunset");
+                            note = Some(if rise {
+                                "No minutes given, so it runs at sunrise"
+                            } else {
+                                "No minutes given, so it runs at sunset"
+                            });
                         }
                     }
                 }
@@ -2261,26 +2458,48 @@ impl Parser<'_> {
         } else if word == "sun" && self.w(t, j + 1) == "goes" && self.w(t, j + 2) == "down" {
             start = j;
             end = j + 3;
+        } else if word == "sun" && self.w(t, j + 1) == "rises" {
+            start = j;
+            end = j + 2;
+        } else if word == "sun" && self.w(t, j + 1) == "comes" && self.w(t, j + 2) == "up" {
+            start = j;
+            end = j + 3;
         } else {
             return None;
         }
 
         start = self.absorb_schedule(t, start);
         let source = self.text_range(t, start, end);
+        let sun = |offset_min: i16| {
+            if rise {
+                ParsedTrigger::Sunrise { offset_min }
+            } else {
+                ParsedTrigger::Sunset { offset_min }
+            }
+        };
 
-        let Ok(offset_min) = i16::try_from(offset) else {
-            self.ask(
-                "That sunset offset is too large. How many minutes from sunset should I use?"
-                    .to_owned(),
+        // The hub can wait after the sun crosses the horizon, but it cannot know ahead of time
+        // when that will be, and it waits at most an hour.
+        let offset_min = i16::try_from(offset).unwrap_or(i16::MAX);
+        if offset_min < 0 {
+            self.ask_with(
+                format!("Totem can't start a routine before {event} yet. Run it at {event} instead?"),
+                vec![ParsedChoice::trigger(format!("At {event}"), sun(0))],
             );
             return Some((start, end.max(j + 1)));
-        };
-        let detail = match note {
-            Some(text) => Some(text.to_owned()),
-            None if offset_min != 0 => Some(format!("offset {offset_min} minutes")),
-            None => None,
-        };
-        self.record_trigger(ParsedTrigger::Sunset { offset_min }, detail, &source);
+        }
+        if offset_min > MAX_SUN_OFFSET_MIN {
+            self.ask_with(
+                format!("Totem can wait up to an hour after {event}. How long should it wait?"),
+                vec![
+                    ParsedChoice::trigger(format!("At {event}"), sun(0)),
+                    ParsedChoice::trigger(format!("1 hour after {event}"), sun(MAX_SUN_OFFSET_MIN)),
+                ],
+            );
+            return Some((start, end.max(j + 1)));
+        }
+        let detail = note.map(str::to_owned);
+        self.record_trigger(sun(offset_min), detail, &source);
         Some((start, end.max(j + 1)))
     }
 
@@ -2304,12 +2523,21 @@ impl Parser<'_> {
             ClockRead::Ambiguous(hour) => {
                 let start = self.absorb_schedule(t, j);
                 let source = self.text_range(t, start, end);
-                let morning = format_time_12h(hour as u8, 0);
-                let evening = format_time_12h(((hour + 12) % 24) as u8, 0);
-                self.ask(format!(
-                    "Do you mean {morning} or {evening}? \"{}\" is ambiguous.",
-                    clip(&display_phrase(&source), 24)
-                ));
+                let morning_hour = hour as u8;
+                let evening_hour = ((hour + 12) % 24) as u8;
+                let morning = format_time_12h(morning_hour, 0);
+                let evening = format_time_12h(evening_hour, 0);
+                let at = |hour: u8| ParsedTrigger::TimeOfDay { hour, minute: 0 };
+                self.ask_with(
+                    format!(
+                        "Do you mean {morning} or {evening}? \"{}\" is ambiguous.",
+                        clip(&display_phrase(&source), 24)
+                    ),
+                    vec![
+                        ParsedChoice::trigger(morning.clone(), at(morning_hour)),
+                        ParsedChoice::trigger(evening.clone(), at(evening_hour)),
+                    ],
+                );
                 Some((start, end.max(j + 1)))
             }
             ClockRead::Invalid => {
@@ -2571,7 +2799,7 @@ impl Parser<'_> {
                             field: field.to_owned(),
                             value,
                         },
-                        Some(format!("{schema} on {}", thing.path)),
+                        None,
                     )),
                     None => Err(format!(
                         "{} doesn't report {}, so I can't check it.",
@@ -2702,7 +2930,7 @@ impl Parser<'_> {
 
     fn unknown_question(&self, phrase: &str) -> String {
         format!(
-            "Which device is \"{}\"? I found no matching thing.",
+            "Which device is \"{}\"? I couldn't find it.",
             clip(&display_phrase(phrase), 32)
         )
     }
@@ -2732,22 +2960,9 @@ impl Parser<'_> {
         )
     }
 
-    fn action_detail(&self, verb: ParsedVerb, thing: &Indexed, schema: &str) -> Option<String> {
-        match verb {
-            ParsedVerb::SetLevel => Some(format!(
-                "Matched 1 of {} dimmable devices ({schema} on {})",
-                self.index.count_dimmable(),
-                thing.path
-            )),
-            ParsedVerb::TurnOn | ParsedVerb::TurnOff => Some(format!(
-                "Matched 1 of {} switchable devices",
-                self.index.count_switchable()
-            )),
-            ParsedVerb::Lock | ParsedVerb::Unlock | ParsedVerb::Open | ParsedVerb::Close => {
-                Some(format!("{} accepts {schema}", thing.label))
-            }
-            ParsedVerb::Notify => Some(format!("{NOTIFY_SCHEMA} on {}", thing.path)),
-        }
+    /// Resolution notes are not shown: the clause itself names the device and what happens.
+    fn action_detail(&self, _verb: ParsedVerb, _thing: &Indexed, _schema: &str) -> Option<String> {
+        None
     }
 
     fn finish_action(&self, idx: usize, verb: ParsedVerb, level: Option<u8>) -> ChunkOut {
@@ -2919,7 +3134,7 @@ impl Parser<'_> {
                     level_pct: None,
                     message: Some(message),
                 };
-                let detail = Some(format!("{NOTIFY_SCHEMA} on {}", thing.path));
+                let detail = None;
                 Some(ChunkOut {
                     action: Some(action),
                     detail,
@@ -2929,9 +3144,10 @@ impl Parser<'_> {
                 })
             }
             None => {
-                questions.push(format!(
-                    "Which device should send the notification? I found no thing that accepts {NOTIFY_SCHEMA}."
-                ));
+                questions.push(
+                    "Nothing on your hub can send notifications yet, so I left the notification out."
+                        .to_owned(),
+                );
                 Some(ChunkOut {
                     questions,
                     ..ChunkOut::default()
@@ -3032,8 +3248,22 @@ impl Parser<'_> {
         let idx = match self.index.resolve(&text) {
             Pick::One(i) => i,
             Pick::Many(list) => {
+                // Each candidate that can take the verb becomes an answer.
+                let choices = match verb {
+                    Some(v) => list
+                        .iter()
+                        .take(6)
+                        .filter_map(|i| {
+                            let fin = self.finish_action(*i, v, pct);
+                            let action = fin.action?;
+                            Some(ParsedChoice::action(self.index.things[*i].label.clone(), action))
+                        })
+                        .collect(),
+                    None => Vec::new(),
+                };
                 return ChunkOut {
                     questions: vec![self.ambiguous_question(&text, &list)],
+                    choices,
                     ..ChunkOut::default()
                 };
             }
@@ -3128,8 +3358,12 @@ impl Parser<'_> {
         }
         let source = self.lex.text(&trimmed);
         let out = self.parse_chunk(&trimmed);
-        for question in out.questions {
-            self.ask(question);
+        for (index, question) in out.questions.into_iter().enumerate() {
+            if index == 0 {
+                self.ask_with(question, out.choices.clone());
+            } else {
+                self.ask(question);
+            }
         }
         if let Some(action) = out.action {
             self.push_action(action, out.detail, out.verb, &source);
@@ -3401,12 +3635,8 @@ mod tests {
         assert_eq!(out.clauses[0].label, "Motion is detected in Studio Room");
         assert_eq!(out.clauses[1].kind, ClauseKind::Then);
         assert_eq!(out.clauses[1].label, "Set Studio Desk Lamp to 80%");
-        assert!(
-            out.clauses[1]
-                .detail
-                .as_deref()
-                .is_some_and(|d| d.contains("dimmable") && d.contains("brightness@1"))
-        );
+        // Resolution notes never show schemas, paths or match counts.
+        assert!(out.clauses.iter().all(|clause| clause.detail.is_none()));
     }
 
     #[test]
@@ -3460,33 +3690,20 @@ mod tests {
     #[test]
     fn parses_combined_only_if_conditions() {
         let things = fixtures();
+        // The hub can't check the sun or another device, so both are refused as questions,
+        // and neither reaches the routine.
         let out = parse(
             "When motion is detected in Studio, only if it's after sunset and only if Front Lock is locked, turn on Desk Lamp to 60%",
             &things,
         );
-        assert_eq!(out.unresolved, Vec::<String>::new());
-        assert_eq!(out.routine.conditions.len(), 2);
-        assert_eq!(out.routine.conditions[0], ParsedCondition::AfterSunset);
-        match &out.routine.conditions[1] {
-            ParsedCondition::DeviceState {
-                target,
-                schema,
-                field,
-                value,
-            } => {
-                assert_eq!(target, "/home/entry/front-lock");
-                assert_eq!(schema, "lock@1");
-                assert_eq!(field, "locked");
-                assert_eq!(value, &json!(true));
-            }
-            other => panic!("unexpected condition {other:?}"),
-        }
+        assert!(out.routine.conditions.is_empty());
+        assert_eq!(out.questions.len(), 2);
+        assert!(out.questions[0].text.contains("can't check whether it's dark"));
+        assert_eq!(out.questions[0].choices.len(), 1);
+        assert!(out.questions[1].text.contains("Entry Front Lock is locked"));
+        assert!(out.questions[1].text.contains("can't be a condition"));
         assert_eq!(out.routine.actions.len(), 1);
         assert_eq!(out.routine.actions[0].level_pct, Some(60));
-        assert_eq!(out.clauses.len(), 4);
-        assert_eq!(out.clauses[1].kind, ClauseKind::OnlyIf);
-        assert_eq!(out.clauses[1].label, "It's after sunset");
-        assert_eq!(out.clauses[2].label, "Entry Front Lock is locked");
 
         let window = parse(
             "At sunset, turn on Living Ceiling only between 10pm and 6am",
@@ -3519,7 +3736,7 @@ mod tests {
         assert!(out.routine.actions.is_empty());
         assert_eq!(out.unresolved.len(), 1);
         assert!(out.unresolved[0].contains("patio light"));
-        assert!(out.unresolved[0].contains("no matching thing"));
+        assert!(out.unresolved[0].contains("couldn't find it"));
         assert!(out.clauses.iter().all(|c| c.kind != ClauseKind::Then));
     }
 
@@ -3565,7 +3782,7 @@ mod tests {
 
         let out = parse("At sunset, turn on Grid Power", &things);
         assert!(out.routine.actions.is_empty());
-        assert!(out.unresolved[0].contains("no matching thing"));
+        assert!(out.unresolved[0].contains("couldn't find it"));
     }
 
     #[test]
@@ -3594,13 +3811,22 @@ mod tests {
         assert_eq!(after.clauses[0].label, "15 minutes after sunset");
         assert_eq!(after.routine.actions.len(), 1);
 
+        // The hub can't run anything before the sun crosses the horizon: asked, with an answer.
         let before = parse("Turn on Living Ceiling 10 minutes before sunset", &things);
-        assert_eq!(before.unresolved, Vec::<String>::new());
+        assert_eq!(before.routine.trigger, None);
+        assert!(before.unresolved[0].contains("before sunset"));
         assert_eq!(
-            before.routine.trigger,
-            Some(ParsedTrigger::Sunset { offset_min: -10 })
+            before.questions[0].choices[0].fix,
+            ParsedFix::Trigger(ParsedTrigger::Sunset { offset_min: 0 })
         );
-        assert_eq!(before.clauses[0].label, "10 minutes before sunset");
+
+        let sunrise = parse("Turn on Living Ceiling 20 minutes after sunrise", &things);
+        assert_eq!(sunrise.unresolved, Vec::<String>::new());
+        assert_eq!(
+            sunrise.routine.trigger,
+            Some(ParsedTrigger::Sunrise { offset_min: 20 })
+        );
+        assert_eq!(sunrise.clauses[0].label, "20 minutes after sunrise");
 
         let half = parse("Turn on Living Ceiling half an hour after sunset", &things);
         assert_eq!(
@@ -3692,7 +3918,7 @@ mod tests {
     fn describe_helpers_match_the_clauses_parse_emits() {
         let things = fixtures();
         let out = parse(
-            "When motion is detected in Studio, only if it's after sunset, turn on Desk Lamp to 80% and lock Front Lock",
+            "When motion is detected in Studio, only between 10pm and 6am, turn on Desk Lamp to 80% and lock Front Lock",
             &things,
         );
         assert_eq!(out.unresolved, Vec::<String>::new());
@@ -3865,16 +4091,16 @@ mod tests {
         );
 
         let mut sentence = String::from("At sunset, turn on Living Ceiling");
-        for state in [
-            "Front Lock is locked",
-            "Living Ceiling is on",
-            "Kitchen Counter is off",
-            "Studio Desk Lamp is on",
-            "Front Lock is unlocked",
-            "Main Door is closed",
+        for window in [
+            "between 10pm and 6am",
+            "between 9pm and 5am",
+            "between 8pm and 4am",
+            "between 7pm and 3am",
+            "between 6pm and 2am",
+            "between 5pm and 1am",
         ] {
-            sentence.push_str(" only if ");
-            sentence.push_str(state);
+            sentence.push_str(" only ");
+            sentence.push_str(window);
         }
         let out = parse(&sentence, &things);
         assert_eq!(out.routine.conditions.len(), MAX_PARSED_CONDITIONS);
@@ -3929,9 +4155,9 @@ mod tests {
     #[test]
     fn unsupported_time_phrases_become_questions() {
         let things = fixtures();
-        let sunrise = parse("Turn on Living Ceiling at sunrise", &things);
-        assert!(sunrise.routine.trigger.is_none());
-        assert!(sunrise.unresolved[0].contains("sunrise"));
+        let dusk = parse("Turn on Living Ceiling at dusk", &things);
+        assert!(dusk.routine.trigger.is_none());
+        assert!(dusk.unresolved[0].contains("dusk"));
 
         let ambiguous = parse("Turn on Living Ceiling at 7", &things);
         assert!(ambiguous.routine.trigger.is_none());
@@ -4007,40 +4233,54 @@ mod tests {
     }
 
     #[test]
-    fn device_state_conditions_resolve_real_things() {
+    fn device_state_and_daylight_conditions_are_refused_with_a_sentence() {
         let things = fixtures();
-        let out = parse(
-            "At sunset, turn on Living Ceiling only if Front Lock is locked and only if Living Ceiling is above 50%",
+        let door = parse(
+            "At sunset, turn on Living Ceiling only if Front Lock is locked",
             &things,
         );
-        assert_eq!(out.unresolved, Vec::<String>::new());
-        assert_eq!(out.routine.conditions.len(), 2);
-        match &out.routine.conditions[1] {
-            ParsedCondition::DeviceState {
-                target,
-                schema,
-                field,
-                value,
-            } => {
-                assert_eq!(target, "/home/living/ceiling");
-                assert_eq!(schema, "brightness@1");
-                assert_eq!(field, "level");
-                assert_eq!(value, &json!({ "op": "gt", "threshold": 50 }));
-            }
-            other => panic!("unexpected condition {other:?}"),
-        }
-        assert_eq!(out.clauses[2].label, "Living Ceiling is above 50%");
+        assert!(door.routine.conditions.is_empty());
+        assert_eq!(door.routine.actions.len(), 1);
+        assert_eq!(door.questions.len(), 1);
+        assert_eq!(
+            door.questions[0].text,
+            "Totem can't check another device yet, so \"Entry Front Lock is locked\" can't be a condition."
+        );
+        assert!(door.questions[0].choices.is_empty());
 
-        let unknown = parse(
-            "At sunset, turn on Living Ceiling only if Patio Light is on",
+        let day = parse(
+            "When motion is detected in Studio, turn on Desk Lamp only if it's daytime",
             &things,
         );
-        assert!(unknown.routine.conditions.is_empty());
+        assert!(day.routine.conditions.is_empty());
+        assert!(day.questions[0].text.contains("can't check whether it's daytime"));
+        assert_eq!(
+            day.questions[0].choices[0].fix,
+            ParsedFix::Condition(ParsedCondition::TimeWindow {
+                from_hour: 7,
+                from_minute: 0,
+                to_hour: 19,
+                to_minute: 0,
+            })
+        );
+        for question in door.questions.iter().chain(day.questions.iter()) {
+            assert!(question.text.chars().count() <= MAX_PHRASE_CHARS);
+        }
+    }
+
+    #[test]
+    fn ambiguous_times_and_rooms_come_with_answers() {
+        let things = fixtures();
+        let time = parse("Turn on Living Ceiling at 7", &things);
+        let labels: Vec<&str> = time.questions[0].choices.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, vec!["7:00 AM", "7:00 PM"]);
+
+        let motion = parse("When motion is detected, turn on Desk Lamp", &things);
         assert!(
-            unknown
-                .unresolved
+            motion
+                .questions
                 .iter()
-                .any(|q| q.contains("no matching thing"))
+                .any(|q| q.choices.iter().any(|c| c.label == "Studio"))
         );
     }
 }

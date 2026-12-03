@@ -1,7 +1,6 @@
-//! Visual vertical Timeline and right-hand "Why did this happen?" causal trace inspector.
-//!
-//! Replaces spreadsheet tables with a scannable vertical timeline rail (time column,
-//! continuous vertical line, colored circular nodes, plain-English event cards).
+//! Activity: what happened at home, newest first under real day headers, and a "Why did this
+//! happen?" panel that walks back through what led to an event. Identifiers, message types and
+//! the raw message stay inside its Technical details.
 
 use rune::{Align, Color, El, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, TextInput};
@@ -17,7 +16,7 @@ use crate::state::{
 use crate::view::{
     GUTTER, HEADER_HEIGHT, INSPECTOR_WIDTH, TITLEBAR_INSET, error_banner, signal_danger,
     signal_warn,
-    ty_device_title, ty_mono, ty_mono_sm, ty_overline, ty_section_title, workspace_header,
+    ty_device_title, ty_mono, ty_mono_sm, ty_section_title, workspace_header,
 };
 
 /// Fixed label column shared by every row of the technical details block.
@@ -44,6 +43,12 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
             .border(1.0, k.c.border_muted),
         |r, f| {
             let active = s.event_filter == f;
+            // A phone-width header has room for the short name only.
+            let label = if super::is_narrow() && f == EventFilter::Activity {
+                "Devices"
+            } else {
+                f.label()
+            };
             r.child(
                 el().key(format!("tl-filter-{}", f.label()))
                     .role("radio")
@@ -66,7 +71,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                     })
                     .on_press_tx(move |s: &mut State, tx| dispatch(s, Msg::SetEventFilter(f), tx))
                     .child(
-                        text(f.label())
+                        text(label)
                             .font(k.ty.text_xsmall)
                             .color(if active { k.c.text_base } else { k.c.text_muted })
                             .a11y_hidden(),
@@ -111,58 +116,38 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
     }
 
     if filtered.is_empty() {
-        rail_list = rail_list.child(
-            col()
-                .key("timeline-empty")
-                .w_full()
-                .py(56.0)
-                .center()
-                .child(
-                    text("No matching activity")
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_muted),
-                ),
-        );
+        rail_list = rail_list.child(empty_or_no_results(s, k));
     } else {
         let pending_new = s.pending_timeline_count();
-        let day_hdr = row()
-            .key("timeline-day-hdr")
-            .w_full()
-            .h(26.0)
-            .pb(6.0)
-            .pl(94.0)
-            .center_y()
-            .justify_between()
-            .child(
-                text("TODAY")
-                    .font(ty_overline())
-                    .color(k.c.text_muted),
-            )
-            .children((pending_new > 0).then(|| {
-                let label = if pending_new == 1 {
-                    "1 new, show latest".to_owned()
-                } else {
-                    format!("{pending_new} new, show latest")
-                };
-                Button::new(label)
-                    .variant(ButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::ResumeTimeline, tx))
-                    .build(k)
-                    .key("timeline-resume-btn")
-            }));
-        rail_list = rail_list.child(day_hdr);
-
+        let offset = crate::protocol::local_utc_offset_minutes();
+        let today = crate::activity::today(crate::store::now_ms(), offset);
+        let mut current_day: Option<crate::activity::Day> = None;
+        let mut first_header = true;
         let total = filtered.len();
         for (idx, ev) in filtered.iter().enumerate() {
+            let day = crate::activity::local_day(&ev.timestamp, offset);
+            if day != current_day || idx == 0 {
+                current_day = day;
+                let label = day.map_or_else(
+                    || "Earlier".to_owned(),
+                    |day| crate::activity::day_label(day, today),
+                );
+                rail_list = rail_list.child(day_header(k, &label, idx, first_header.then_some(pending_new)));
+                first_header = false;
+            }
             let is_selected = s.selected_event_id.as_deref() == Some(ev.id.as_str());
+            let next_same_day = filtered
+                .get(idx + 1)
+                .is_some_and(|next| crate::activity::local_day(&next.timestamp, offset) == day);
+            let prev_same_day = idx > 0
+                && crate::activity::local_day(&filtered[idx - 1].timestamp, offset) == day;
             rail_list = rail_list.child(timeline_node_row(
                 k,
                 dark,
                 ev,
                 is_selected,
-                idx == 0,
-                idx + 1 == total,
+                !prev_same_day,
+                idx + 1 == total || !next_same_day,
             ));
         }
     }
@@ -201,6 +186,97 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
     }
 
     split
+}
+
+/// One day's header over the rail, with "N new, show latest" on the first one when the list is
+/// held still under a selection.
+fn day_header(k: &Kit, label: &str, index: usize, pending_new: Option<usize>) -> El {
+    let pending_new = pending_new.unwrap_or(0);
+    row()
+        .key(format!("timeline-day-hdr-{index}"))
+        .w_full()
+        .h(26.0)
+        .pb(6.0)
+        .pt(if index == 0 { 0.0 } else { 10.0 })
+        .pl(94.0)
+        .center_y()
+        .justify_between()
+        .child(
+            text(label)
+                .key(format!("timeline-day-label-{index}"))
+                .font(k.ty.text_xsmall_medium)
+                .color(k.c.text_muted),
+        )
+        .children((pending_new > 0).then(|| {
+            let label = if pending_new == 1 {
+                "1 new, show latest".to_owned()
+            } else {
+                format!("{pending_new} new, show latest")
+            };
+            Button::new(label)
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::ResumeTimeline, tx))
+                .build(k)
+                .key("timeline-resume-btn")
+        }))
+}
+
+/// Nothing to list: either nothing has happened yet, or nothing matches what is chosen.
+fn empty_or_no_results(s: &State, k: &Kit) -> El {
+    let searching = !s.event_search.text.trim().is_empty();
+    let narrowed = searching || s.event_filter != EventFilter::All || s.selected_room.is_some();
+    let (title, note) = if narrowed {
+        (
+            "No activity matches",
+            if searching {
+                "Nothing that happened matches this search. Try another word, or show all activity."
+            } else {
+                "Nothing like this has happened here yet. Show all activity to see everything."
+            },
+        )
+    } else {
+        (
+            "Nothing has happened yet",
+            "Activity shows up here as your devices change, routines run and people ask for things.",
+        )
+    };
+    let mut empty = col()
+        .key(if narrowed { "timeline-no-results" } else { "timeline-empty" })
+        .w_full()
+        .py(56.0)
+        .center()
+        .gap(6.0)
+        .child(
+            text(title)
+                .font(k.ty.ui_medium)
+                .color(k.c.text_muted)
+                .align(Align::Center),
+        )
+        .child(
+            text(note)
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_faint)
+                .max_w(380.0)
+                .w_full()
+                .wrap()
+                .align(Align::Center),
+        );
+    if narrowed {
+        empty = empty.child(
+            Button::new("Show all activity")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .on_press_tx(|s: &mut State, tx| {
+                    s.event_search = rune::TextEdit::new("");
+                    dispatch(s, Msg::SetEventFilter(EventFilter::All), tx);
+                    dispatch(s, Msg::SelectRoom(None), tx);
+                })
+                .build(k)
+                .key("timeline-show-all"),
+        );
+    }
+    empty
 }
 
 fn node_color(k: &Kit, dark: bool, ev: &Event) -> Color {
@@ -433,7 +509,7 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
                 text(if ev.provenance.is_tainted_llm() {
                     "Started by an outside message, then asked for by Assistant. It's waiting for your approval."
                 } else {
-                    "Originated from an external untrusted source."
+                    "This came from outside your home, from a source the hub doesn't trust."
                 })
                 .font(k.ty.text_xsmall)
                 .color(fg)
@@ -477,7 +553,7 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
                 .gap(12.0)
                 .child(summary_stat_fixed(k, "Room", &room, 92.0))
                 .child(summary_stat_fixed(k, "Time", &time, 88.0))
-                .child(summary_stat_flex(k, "Source", &actor)),
+                .child(summary_stat_flex(k, "By", &actor)),
         )
         .children(trust_callout);
 
@@ -611,8 +687,9 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
                 .center_y()
                 .justify_between()
                 .child(
-                    text("CAUSAL CHAIN")
-                        .font(ty_overline())
+                    text("What led to this")
+                        .key("why-chain-title")
+                        .font(k.ty.text_xsmall_medium)
                         .color(k.c.text_muted),
                 )
                 .child(
@@ -621,13 +698,22 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
                     } else {
                         format!("{chain_len} steps")
                     })
-                    .font(ty_mono_sm())
+                    .font(k.ty.text_xsmall)
                     .color(k.c.text_muted),
                 ),
         )
-        .child(chain_card);
+        .child(if chain_len <= 1 {
+            text(format!("Nothing else led to this. {actor} reported it."))
+                .key("why-chain-alone")
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap()
+        } else {
+            chain_card
+        });
 
-    // Collapsible technical details + lazily formatted JSON (aligned flush with CAUSAL CHAIN).
+    // Collapsible technical details and the lazily formatted raw message, closed by default.
     let disclosure_hdr = row()
         .key("why-tech-toggle")
         .role("button")
@@ -684,8 +770,8 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
             .radius(12.0)
             .border(1.0, k.c.border_muted)
             .clip_rounded(12.0)
-            .child(tech_kv(k, "Path", &ev.path))
-            .child(tech_kv_wrap(k, "Message schema", &schema_value))
+            .child(tech_kv(k, "Device path", &ev.path))
+            .child(tech_kv_wrap(k, "Message type", &schema_value))
             .child(tech_kv_wrap_action(
                 k,
                 "Trace ID",
@@ -704,7 +790,7 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
                     .w_full()
                     .center_y()
                     .justify_between()
-                    .child(text("RAW JSON").font(ty_overline()).color(k.c.text_muted))
+                    .child(text("Raw message").font(k.ty.text_xsmall_medium).color(k.c.text_muted))
                     .child(
                         Button::new("Copy")
                             .variant(ButtonVariant::GhostMuted)

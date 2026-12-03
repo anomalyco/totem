@@ -1,15 +1,16 @@
-//! Scenes sub-view: capture how the home is right now, then bring it back in one tap.
+//! Scenes sub-view: save how the home is set right now, then bring it back in one tap.
 //!
-//! Capture needs no form: the hub numbers each new scene, so the button only has to say "save
-//! what is true now". Every row opens a Scene Inspector that lists each Thing in the scene with
-//! its raw path, its schema and the exact target state `Activate` would restore, so nothing
-//! changes unseen. Opening a row never activates anything: `Activate` stays its own control.
+//! A new scene needs no form: the hub numbers each one, so the button only has to say "save
+//! what is true now". Every row opens the scene, which lists each device and the setting
+//! `Activate` restores, so nothing changes unseen. Opening a row never activates anything, and
+//! replacing a scene's settings is its own, confirmed action, never a side effect of a rename.
 
 use rune::{Align, Color, El, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, TextInput};
 use rune_theme_opencode::icons;
 
 use crate::protocol::human_time_12h;
+use crate::routine_edit::RoutineMsg;
 use crate::state::{Msg, SceneEntryView, SceneInspector, SceneSummary, State, dispatch};
 use crate::view::controls::pill_action_button_compact;
 use crate::view::{ty_device_title, ty_mono_strong, ty_overline, ty_section_title};
@@ -52,7 +53,7 @@ fn scenes_header(k: &Kit, dark: bool) -> El {
                     k,
                     dark,
                     "scene-capture-btn".to_owned(),
-                    "Capture current state",
+                    "New scene",
                     Some(&icons::PLUS),
                     true,
                     false,
@@ -71,7 +72,7 @@ fn scenes_header(k: &Kit, dark: bool) -> El {
                 )),
         )
         .child(
-            text("Save how your devices are set right now, then bring it back in one tap.")
+            text("A new scene saves how your devices are set right now. Activate brings it back in one tap.")
                 .key("scenes-explainer")
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_muted)
@@ -102,6 +103,7 @@ fn scenes_card(s: &State, k: &Kit, dark: bool) -> El {
             dark,
             scene,
             open_id == Some(scene.id.as_str()),
+            s.scene_activate_armed.as_deref() == Some(scene.id.as_str()),
         ));
         if index + 1 < s.scenes.len() {
             card = card.child(
@@ -137,7 +139,7 @@ fn empty_state(k: &Kit) -> El {
                 .align(Align::Center),
         )
         .child(
-            text("Capture the lights, locks and covers you care about, then bring them back in one tap.")
+            text("Set the lights, locks and covers the way you like them, then save them as a scene.")
                 .key("scenes-empty-note")
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_faint)
@@ -149,7 +151,7 @@ fn empty_state(k: &Kit) -> El {
 }
 
 /// One scene row: the row opens the Scene Inspector, the trailing pill activates the scene.
-fn scene_row(k: &Kit, dark: bool, scene: &SceneSummary, open: bool) -> El {
+fn scene_row(k: &Kit, dark: bool, scene: &SceneSummary, open: bool, armed: bool) -> El {
     let inspect_id = scene.id.clone();
     let activate_id = scene.id.clone();
     let things = if scene.entries == 1 {
@@ -212,9 +214,10 @@ fn scene_row(k: &Kit, dark: bool, scene: &SceneSummary, open: bool) -> El {
             k,
             dark,
             format!("scene-activate-{}", scene.id),
-            "Activate",
+            // A scene that moves a lock or a door asks for a second press, on the same button.
+            if armed { "Press again to activate" } else { "Activate" },
             None,
-            false,
+            armed,
             false,
             move |s: &mut State, tx| {
                 dispatch(
@@ -228,46 +231,66 @@ fn scene_row(k: &Kit, dark: bool, scene: &SceneSummary, open: bool) -> El {
         ))
 }
 
-/// Scene Inspector / Editor: every Thing and target state inside the scene, plus rename,
-/// re-capture, activate and a two-step delete.
+/// The open scene: every device and the setting it restores, a two-step Delete, the confirmed
+/// Update from your home now, and Activate.
 fn scene_inspector_card(s: &State, k: &Kit, dark: bool, inspector: &SceneInspector) -> El {
     let total = inspector.entries.len();
     let left_out = inspector.excluded.len();
-    let save_reason = s.scene_edit_plan().err();
+    let updating = s.routine_ui.recapture_armed;
+    let name = s
+        .scenes
+        .iter()
+        .find(|scene| scene.id == inspector.id)
+        .map(|scene| scene.name.clone())
+        .unwrap_or_default();
 
-    let name_input = TextInput::new(&s.scene_name)
-        .label("Scene name")
-        .placeholder("Name this scene")
-        .width(None)
-        .on_edit(|s: &mut State| &mut s.scene_name)
-        .build(k)
-        .key("scene-name-input");
-
-    col()
+    let mut card = col()
         .key("scene-inspector")
         .role("complementary")
-        .label("Scene inspector")
+        .label("Scene")
         .w_full()
         .gap(14.0)
         .padding(18.0)
         .fill(k.c.layer_01)
         .radius(14.0)
         .border(1.0, k.c.border_base)
-        .child(inspector_header(k, left_out, total))
-        .child(name_input)
+        .child(inspector_header(k, &name, left_out, total, updating))
         .child(
-            text("WHAT ACTIVATE RESTORES")
-                .key("scene-inspector-entries-label")
-                .font(ty_overline())
-                .color(k.c.text_muted),
+            text(if updating {
+                "KEEP IN THE SCENE"
+            } else {
+                "WHAT ACTIVATE SETS"
+            })
+            .key("scene-inspector-entries-label")
+            .font(ty_overline())
+            .color(k.c.text_muted),
         )
-        .child(inspector_entries(k, dark, inspector))
-        .child(inspector_actions(k, dark, inspector))
-        .child(save_block(k, dark, save_reason))
+        .child(inspector_entries(k, dark, inspector, updating));
+    if updating {
+        card = card.child(update_block(s, k, dark));
+    } else {
+        card = card.child(inspector_actions(
+            k,
+            dark,
+            inspector,
+            s.scene_activate_armed.as_deref() == Some(inspector.id.as_str()),
+        ));
+    }
+    card
 }
 
-/// Inspector title, the left-out count, and a quiet close control.
-fn inspector_header(k: &Kit, left_out: usize, total: usize) -> El {
+/// Scene name, how many devices it sets, and a quiet close control.
+fn inspector_header(k: &Kit, name: &str, left_out: usize, total: usize, updating: bool) -> El {
+    let devices = if total == 1 {
+        "1 device".to_owned()
+    } else {
+        format!("{total} devices")
+    };
+    let summary = if updating && left_out > 0 {
+        format!("{devices}, {left_out} left out of the update")
+    } else {
+        devices
+    };
     row()
         .key("scene-inspector-header")
         .w_full()
@@ -281,13 +304,15 @@ fn inspector_header(k: &Kit, left_out: usize, total: usize) -> El {
                 .min_w(0.0)
                 .gap(2.0)
                 .child(
-                    text("Scene inspector")
+                    text(name)
                         .key("scene-inspector-title")
                         .font(ty_section_title())
-                        .color(k.c.text_base),
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink(),
                 )
                 .child(
-                    text(format!("{left_out} of {total} devices left out"))
+                    text(summary)
                         .key("scene-inspector-summary")
                         .font(k.ty.text_xsmall)
                         .color(k.c.text_muted)
@@ -297,7 +322,7 @@ fn inspector_header(k: &Kit, left_out: usize, total: usize) -> El {
         )
         .child(
             IconButton::new(&icons::CLOSE)
-                .label("Close scene inspector")
+                .label("Close scene")
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::CloseSceneInspector, tx))
@@ -307,7 +332,7 @@ fn inspector_header(k: &Kit, left_out: usize, total: usize) -> El {
 }
 
 /// Every entry the hub reported for this scene, in hub order.
-fn inspector_entries(k: &Kit, dark: bool, inspector: &SceneInspector) -> El {
+fn inspector_entries(k: &Kit, dark: bool, inspector: &SceneInspector, updating: bool) -> El {
     let mut list = col()
         .key("scene-inspector-entries")
         .w_full()
@@ -340,14 +365,21 @@ fn inspector_entries(k: &Kit, dark: bool, inspector: &SceneInspector) -> El {
             );
         }
         let included = !inspector.excluded.contains(&index);
-        list = list.child(scene_entry_row(k, index, entry, included));
+        list = list.child(scene_entry_row(k, index, entry, included, updating));
     }
 
     list
 }
 
-/// One inspected entry: include/exclude toggle, Thing label, raw path, schema, target state.
-fn scene_entry_row(k: &Kit, index: usize, entry: &SceneEntryView, included: bool) -> El {
+/// One device in the scene: its name, room and the setting Activate restores. While updating,
+/// a checkbox decides whether it stays in the scene.
+fn scene_entry_row(
+    k: &Kit,
+    index: usize,
+    entry: &SceneEntryView,
+    included: bool,
+    updating: bool,
+) -> El {
     let label = entry.label();
     let state = entry.state_label();
     let (title_color, detail_color, state_color) = if included {
@@ -364,7 +396,7 @@ fn scene_entry_row(k: &Kit, index: usize, entry: &SceneEntryView, included: bool
         .center_y()
         .justify_between()
         .gap(12.0)
-        .child(include_toggle(k, index, label.as_str(), included))
+        .children(updating.then(|| include_toggle(k, index, label.as_str(), included)))
         .child(
             col()
                 .key(format!("scene-entry-text-{index}"))
@@ -440,37 +472,63 @@ fn include_toggle(k: &Kit, index: usize, label: &str, included: bool) -> El {
         .children(included.then(|| icon(&icons::CHECK, 12.0).color(k.c.icon_base).a11y_hidden()))
 }
 
-/// Delete behind a two-step confirm, with Close and Activate beside it.
-fn inspector_actions(k: &Kit, dark: bool, inspector: &SceneInspector) -> El {
+/// Delete behind a two-step confirm, Update from your home now, and Activate.
+fn inspector_actions(k: &Kit, dark: bool, inspector: &SceneInspector, armed: bool) -> El {
     let delete_id = inspector.id.clone();
     let activate_id = inspector.id.clone();
 
-    let delete = if inspector.delete_armed {
-        row()
+    if inspector.delete_armed {
+        return col()
             .key("scene-delete-armed")
-            .center_y()
+            .w_full()
             .gap(8.0)
             .child(
-                Button::new("Confirm delete")
-                    .icon(&icons::TRASH)
-                    .variant(ButtonVariant::Danger)
-                    .control_size(ControlSize::Regular)
-                    .on_press_tx(move |s: &mut State, tx| {
-                        dispatch(s, Msg::DeleteScene(delete_id.clone()), tx);
-                    })
-                    .build(k)
-                    .key("scene-delete-confirm-btn"),
+                text("Delete this scene? Routines that set its devices keep working.")
+                    .key("scene-delete-question")
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_base)
+                    .w_full()
+                    .wrap(),
             )
             .child(
-                Button::new("Cancel")
-                    .variant(ButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Regular)
-                    .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::CancelSceneDelete, tx))
-                    .build(k)
-                    .key("scene-delete-cancel-btn"),
-            )
-    } else {
-        row().key("scene-delete-idle").center_y().child(
+                row()
+                    .key("scene-delete-armed-row")
+                    .w_full()
+                    .center_y()
+                    .justify_end()
+                    .gap(8.0)
+                    .child(
+                        Button::new("Keep it")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Regular)
+                            .on_press_tx(|s: &mut State, tx| {
+                                dispatch(s, Msg::CancelSceneDelete, tx)
+                            })
+                            .build(k)
+                            .key("scene-delete-cancel-btn"),
+                    )
+                    .child(
+                        Button::new("Delete scene")
+                            .icon(&icons::TRASH)
+                            .variant(ButtonVariant::Danger)
+                            .control_size(ControlSize::Regular)
+                            .on_press_tx(move |s: &mut State, tx| {
+                                dispatch(s, Msg::DeleteScene(delete_id.clone()), tx);
+                            })
+                            .build(k)
+                            .key("scene-delete-confirm-btn"),
+                    ),
+            );
+    }
+
+    row()
+        .key("scene-inspector-actions")
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(12.0)
+        .flex_wrap()
+        .child(
             Button::new("Delete")
                 .icon(&icons::TRASH)
                 .variant(ButtonVariant::GhostMuted)
@@ -479,37 +537,28 @@ fn inspector_actions(k: &Kit, dark: bool, inspector: &SceneInspector) -> El {
                 .build(k)
                 .key("scene-delete-btn"),
         )
-    };
-
-    row()
-        .key("scene-inspector-actions")
-        .w_full()
-        .center_y()
-        .justify_between()
-        .gap(12.0)
-        .child(delete)
         .child(
             row()
                 .key("scene-inspector-primary")
                 .center_y()
                 .gap(8.0)
                 .child(
-                    Button::new("Close")
+                    Button::new("Update from your home now")
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Regular)
                         .on_press_tx(|s: &mut State, tx| {
-                            dispatch(s, Msg::CloseSceneInspector, tx);
+                            dispatch(s, Msg::Routine(RoutineMsg::ArmRecapture), tx);
                         })
                         .build(k)
-                        .key("scene-close-btn"),
+                        .key("scene-update-btn"),
                 )
                 .child(pill_action_button_compact(
                     k,
                     dark,
                     "scene-inspector-activate".to_owned(),
-                    "Activate",
+                    if armed { "Press again to activate" } else { "Activate" },
                     None,
-                    false,
+                    true,
                     false,
                     move |s: &mut State, tx| {
                         dispatch(
@@ -524,43 +573,65 @@ fn inspector_actions(k: &Kit, dark: bool, inspector: &SceneInspector) -> El {
         )
 }
 
-/// Save changes, the exact reason it is blocked, and plainly what saving does.
-fn save_block(k: &Kit, dark: bool, save_reason: Option<String>) -> El {
+/// The explicit update: the name, what it replaces, and a confirming press. The hub saves a
+/// scene's name only together with its settings, so a new name is saved here too.
+fn update_block(s: &State, k: &Kit, dark: bool) -> El {
+    let reason = s.scene_edit_plan().err();
     col()
-        .key("scene-save-block")
+        .key("scene-update-block")
         .w_full()
-        .gap(6.0)
+        .gap(8.0)
         .child(
-            row()
-                .key("scene-save-row")
-                .w_full()
-                .center_y()
-                .child(pill_action_button_compact(
-                    k,
-                    dark,
-                    "scene-save-btn".to_owned(),
-                    "Save changes",
-                    None,
-                    true,
-                    save_reason.is_some(),
-                    |s: &mut State, tx| dispatch(s, Msg::SaveSceneEdits, tx),
-                )),
+            TextInput::new(&s.scene_name)
+                .label("Scene name")
+                .placeholder("Name this scene")
+                .width(None)
+                .on_edit(|s: &mut State| &mut s.scene_name)
+                .build(k)
+                .key("scene-name-input"),
         )
-        .children(save_reason.map(|reason| {
-            text(reason)
-                .key("scene-save-reason")
-                .font(k.ty.text_xsmall)
-                .color(k.c.text_muted)
-                .w_full()
-                .wrap()
-        }))
         .child(
-            text("Saves this scene again from how your home is set right now, with only the devices you left checked and the new name.")
-                .key("scene-save-note")
+            text("Replaces the saved settings with how these devices are set right now. The name is saved with them.")
+                .key("scene-update-note")
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_muted)
                 .w_full()
                 .wrap(),
         )
+        .children(reason.as_deref().map(|reason| {
+            text(reason)
+                .key("scene-save-reason")
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_base)
+                .w_full()
+                .wrap()
+        }))
+        .child(
+            row()
+                .key("scene-update-row")
+                .w_full()
+                .center_y()
+                .justify_end()
+                .gap(8.0)
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Regular)
+                        .on_press_tx(|s: &mut State, tx| {
+                            dispatch(s, Msg::Routine(RoutineMsg::CancelRecapture), tx);
+                        })
+                        .build(k)
+                        .key("scene-update-cancel"),
+                )
+                .child(pill_action_button_compact(
+                    k,
+                    dark,
+                    "scene-save-btn".to_owned(),
+                    "Update scene",
+                    None,
+                    true,
+                    reason.is_some(),
+                    |s: &mut State, tx| dispatch(s, Msg::SaveSceneEdits, tx),
+                )),
+        )
 }
-
