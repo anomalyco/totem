@@ -57,6 +57,9 @@ use totem_core::is_strictly_local_cidr;
 /// Default loopback port the Totem HTTP API binds to.
 pub const DEFAULT_BIND_PORT: u16 = 8787;
 
+/// Default `[homekit] scope`: every device of the home.
+pub const DEFAULT_HOMEKIT_SCOPE: &str = "/**";
+
 /// Default HomeKit accessory-server port used by the bridge scope.
 pub const DEFAULT_HOMEKIT_PORT: u16 = 51826;
 
@@ -4437,7 +4440,13 @@ pub struct HomeKitSection {
     pub setup_code: String,
     /// Persisted pairing store (Ed25519 keys, paired controllers, AIDs).
     pub pairing_store_path: PathBuf,
-    /// Path prefix this Adapter owns on the Totem tree.
+    /// Which devices Apple Home sees and may control, as a path glob. The default, `/**`,
+    /// offers every device of the home the bridge knows how to show.
+    ///
+    /// A path glob never authorizes a Critical capability (locks, garage doors, alarm
+    /// panels): the core still turns each such Apple Home write into an approval unless a
+    /// Thing-pinned grant exists (Genie Aladdin Connect pins its doors for the bridge when
+    /// Apple Home is on), exactly as with a narrower scope.
     pub scope: String,
     /// Whether to advertise the bridge over mDNS.
     pub advertise_mdns: bool,
@@ -4452,7 +4461,7 @@ impl Default for HomeKitSection {
             host_name: "totem-bridge".to_string(),
             setup_code: String::new(),
             pairing_store_path: PathBuf::from("totem-data/homekit-pairings.json"),
-            scope: "/rooms/**".to_string(),
+            scope: DEFAULT_HOMEKIT_SCOPE.to_string(),
             advertise_mdns: true,
         }
     }
@@ -11652,6 +11661,18 @@ secret_handle = "secret://camera_unit"
         assert!(
             matches!(err, ConfigError::Validation(message) if message.contains("owned_prefix"))
         );
+    }
+
+    #[test]
+    fn an_apple_home_bridge_offers_the_homes_devices_by_default() {
+        let config = DaemonConfig::from_toml_str(
+            "[daemon]\ndata_dir = \"/tmp/x\"\nstate_db = \"/tmp/x/state.db\"\n[homekit]\nenabled = true\n",
+        )
+        .expect("a bare [homekit] section is valid");
+        let scope = totem_core::PathGlob::new(&config.homekit.expect("section").scope).expect("glob");
+        for device in ["/hue/lights/1", "/home/kitchen/pendants", "/zigbee/hall_sensor", "/aladdin/garage/main"] {
+            assert!(scope.matches(&totem_core::Path::new(device).unwrap()), "{device}");
+        }
     }
 
     #[test]
