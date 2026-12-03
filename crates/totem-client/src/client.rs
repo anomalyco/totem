@@ -15,6 +15,8 @@
 //! - The capability token is validated at construction time and always redacted from
 //!   `Debug` output.
 
+mod integrations_admin;
+
 use std::collections::VecDeque;
 use std::fmt;
 use std::pin::Pin;
