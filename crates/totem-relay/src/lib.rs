@@ -62,10 +62,17 @@
 //! rather than sharing one `::ffff:0:0/64`). They are only meaningful when TLS terminates
 //! **in** [`RelayServer`] or when a trusted, PROXY-protocol-aware front end preserves the client
 //! address: behind a plain reverse proxy every household shares the proxy's address, so one
-//! busy household can spend the whole per-IP allowance and lock the others out. In that
-//! topology, terminate TLS at the relay or raise the per-IP bounds to match the proxy's fan-in.
+//! busy household can spend the whole per-IP allowance and lock the others out.
+//!
+//! [`RelayConfig::per_ip_limits`] ([`PerIpLimitsPolicy`], default
+//! [`PerIpLimitsPolicy::Auto`]) enforces exactly that: the per-IP limits apply when TLS
+//! terminates in the relay or the peer is loopback, and are bypassed on a non-loopback cleartext
+//! connection so a shared proxy bucket can never lock a household out. An operator whose front
+//! end does supply the real client address sets [`PerIpLimitsPolicy::Always`]; one who wants the
+//! limits off entirely sets [`PerIpLimitsPolicy::Disabled`]. In every case the global bounds,
 //! [`RelayConfig::allowed_hub_ids`] — see [`RelayConfig::self_hosted`], the recommended
-//! constructor for a self-hosted relay — does not depend on the client address at all.
+//! constructor for a self-hosted relay — the signed hub proof and the signed admission tickets
+//! still apply.
 //!
 //! # Rules
 //!
@@ -130,8 +137,8 @@ pub use crypto::{
 
 // The relay rendezvous server: admission control, routing, eviction and embedding.
 pub use relay_server::{
-    start_relay, RelayConfig, RelayServer, RelayServerConfig, RelayShutdown, RelayStats,
-    RunningRelay,
+    start_relay, PerIpLimitsPolicy, RelayConfig, RelayServer, RelayServerConfig, RelayShutdown,
+    RelayStats, RunningRelay,
 };
 
 // The home hub side: device policy, the credential gate and the outbound tunnel.

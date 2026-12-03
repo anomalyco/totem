@@ -51,9 +51,12 @@
 //! listener is keyed by its own IPv4 address rather than sharing one `::ffff:0:0/64` bucket with
 //! every other IPv4 peer. These limits are only meaningful when the relay sees the real client
 //! address — TLS terminated here, or a PROXY-protocol-aware front end — as documented on
-//! [`RelayConfig`]. The hub table is never LRU-evicted: when it is full a *new* hub is refused
-//! with [`crate::wire::RelayControl::Error`] rather than an active proven household being
-//! displaced.
+//! [`RelayConfig`], and [`RelayConfig::per_ip_limits`] ([`PerIpLimitsPolicy`]) enforces exactly
+//! that: under the default [`PerIpLimitsPolicy::Auto`] a non-loopback cleartext connection is
+//! not bucketed by address at all, so one peer behind a plain reverse proxy cannot lock every
+//! other household out of a shared bucket. The hub table is never LRU-evicted: when it is full a
+//! *new* hub is refused with [`crate::wire::RelayControl::Error`] rather than an active proven
+//! household being displaced.
 //!
 //! # Topology
 //!
@@ -270,6 +273,83 @@ const REASON_PROTOCOL_VIOLATION: &str = "relay protocol violation";
 // Configuration
 // ---------------------------------------------------------------------------------------
 
+/// When the per-IP admission limits are enforced.
+///
+/// [`RelayConfig::max_connections_per_ip`], [`RelayConfig::max_handshakes_per_ip_per_minute`]
+/// and [`RelayConfig::max_hubs_per_ip`] bucket connections by the peer address this relay's own
+/// listener reports. That address is only the *real* client address when TLS terminates inside
+/// [`RelayServer`] or when a trusted PROXY-protocol-aware front end supplies it. Behind a plain
+/// reverse proxy that terminates TLS itself, every household shares the proxy's address, so
+/// enforcing the limits turns one busy household into a denial of service against every other
+/// household on the relay — while buying no protection at all, because a stranger's traffic is
+/// bucketed together with a real household's.
+///
+/// This enum is the operator's answer to "do I actually know the client address?". It is
+/// [`PerIpLimitsPolicy::Auto`] by default, which is the safe answer: enforce only when the
+/// relay can see a real client address.
+///
+/// Turning per-IP enforcement off never turns off admission control. The global bounds
+/// ([`RelayConfig::max_connections`], [`RelayConfig::max_hubs`],
+/// [`RelayConfig::max_clients_per_hub`]), [`RelayConfig::allowed_hub_ids`], the signed hub
+/// proof of possession and the signed, single-use client admission tickets all still apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PerIpLimitsPolicy {
+    /// Enforce the per-IP limits only when the relay can see a real client address.
+    ///
+    /// That is: [`RelayConfig::tls`] is `Some` (TLS terminates in the relay), or the peer
+    /// address is loopback (a local or hermetic deployment, where the peer *is* the client).
+    ///
+    /// On a non-loopback cleartext connection — the plain-reverse-proxy topology — per-IP
+    /// bucketing is bypassed entirely: the connection is not counted against any address, and
+    /// no address's counters are touched. This is what stops one peer behind the proxy from
+    /// spending the whole allowance and locking every other household out.
+    #[default]
+    Auto,
+
+    /// Always enforce the per-IP limits.
+    ///
+    /// For a deployment in which a trusted PROXY-protocol-aware front end supplies the real
+    /// client address, or in which the operator has sized the per-IP bounds for the proxy's
+    /// real fan-in and wants the limits applied regardless.
+    Always,
+
+    /// Never enforce the per-IP limits.
+    ///
+    /// Every other bound, the allow-list, the signed proofs and the tickets still apply. This is
+    /// the explicit opt-out for an operator who has decided the per-IP limits are wrong for
+    /// their topology.
+    Disabled,
+}
+
+impl PerIpLimitsPolicy {
+    /// Reports whether a connection from `peer` should be accounted against the per-IP limits.
+    ///
+    /// `tls_terminated_here` is [`RelayConfig::tls`]`.is_some()`. The loopback check is made on
+    /// the canonical form of the address, so an IPv4-mapped loopback peer (`::ffff:127.0.0.1`)
+    /// on a dual-stack `[::]` listener is recognised as loopback just like `127.0.0.1`.
+    #[must_use]
+    pub fn enforces(self, tls_terminated_here: bool, peer: IpAddr) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Disabled => false,
+            Self::Auto => tls_terminated_here || peer_is_loopback(peer),
+        }
+    }
+}
+
+/// Reports whether `ip` is a loopback address, canonicalising an IPv4-mapped IPv6 address first.
+///
+/// A dual-stack listener bound to `[::]` reports an IPv4 peer as `::ffff:a.b.c.d`, and
+/// [`IpAddr::is_loopback`] does not look through that mapping, so `::ffff:127.0.0.1` would
+/// otherwise be treated as a routable address.
+#[must_use]
+fn peer_is_loopback(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_loopback(),
+    }
+}
+
 /// Operator-supplied bounds for a [`RelayServer`].
 ///
 /// Every field exists to make a specific abuse expensive. None of them can be turned off:
@@ -306,6 +386,11 @@ const REASON_PROTOCOL_VIOLATION: &str = "relay protocol violation";
 /// front end in front of it, or raise the per-IP bounds to match the proxy's real fan-in.
 /// [`RelayConfig::allowed_hub_ids`] (see [`RelayConfig::self_hosted`]) is the limit that still
 /// holds in every topology, because it is keyed by a proven hub id rather than by an address.
+///
+/// [`RelayConfig::per_ip_limits`] makes that requirement enforceable rather than merely
+/// documented: under [`PerIpLimitsPolicy::Auto`] the relay only bucketing-accounts a connection
+/// when it can actually see a real client address, so an operator behind a plain reverse proxy
+/// cannot accidentally ship a relay in which one household locks out every other.
 #[derive(Debug, Clone)]
 pub struct RelayConfig {
     /// Largest number of sockets the relay will hold open at once.
@@ -386,7 +471,8 @@ pub struct RelayConfig {
     /// is encrypted on the wire **and** the relay sees each peer's real source address, which is
     /// what makes the per-IP limits meaningful. When absent the relay speaks plain `ws://`, which
     /// is only appropriate behind a terminating proxy or on loopback; behind a plain proxy the
-    /// per-IP limits collapse to one shared bucket, so see the type-level note.
+    /// per-IP limits collapse to one shared bucket, so see the type-level note and
+    /// [`RelayConfig::per_ip_limits`].
     pub tls: Option<Arc<rustls::ServerConfig>>,
 
     /// Optional allow-list of hub ids that may register.
@@ -401,6 +487,14 @@ pub struct RelayConfig {
     /// id that is not on the list is refused with the same coarse reason as a failed proof, so
     /// the list is not an enumeration oracle.
     pub allowed_hub_ids: Option<HashSet<String>>,
+
+    /// When the per-IP limits are enforced. [`PerIpLimitsPolicy::Auto`] by default.
+    ///
+    /// See [`PerIpLimitsPolicy`] and the type-level note on per-IP limits and TLS termination.
+    /// In short: [`PerIpLimitsPolicy::Auto`] enforces the per-IP limits only when TLS terminates
+    /// in this relay or the peer address is loopback, so a relay behind a plain TLS-terminating
+    /// reverse proxy cannot let one household lock every other household out of a shared bucket.
+    pub per_ip_limits: PerIpLimitsPolicy,
 }
 
 /// Alias for [`RelayConfig`], named after the server it configures.
@@ -424,6 +518,7 @@ impl Default for RelayConfig {
             outbound_queue: 32,
             tls: None,
             allowed_hub_ids: None,
+            per_ip_limits: PerIpLimitsPolicy::Auto,
         }
     }
 }
@@ -458,6 +553,19 @@ impl RelayConfig {
             allowed_hub_ids: Some(allowed_hub_ids.into_iter().collect()),
             ..Self::default()
         }
+    }
+
+    /// Reports whether a connection from `peer` is subject to the per-IP limits.
+    ///
+    /// This is [`RelayConfig::per_ip_limits`] applied to this config's TLS setting and to the
+    /// address the listener reported. It is `true` when the relay can see a real client address —
+    /// TLS terminated here, a loopback peer, or an explicit
+    /// [`PerIpLimitsPolicy::Always`] — and `false` when bucketing by address would group
+    /// unrelated households together (a non-loopback cleartext connection, i.e. a plain reverse
+    /// proxy) or when the operator disabled the limits outright.
+    #[must_use]
+    pub fn enforces_per_ip_limits(&self, peer: IpAddr) -> bool {
+        self.per_ip_limits.enforces(self.tls.is_some(), peer)
     }
 
     /// Checks every bound before any I/O happens.
@@ -780,17 +888,27 @@ impl IpAdmission {
 ///
 /// Held as a local of the connection task so it also runs when the task is dropped at
 /// shutdown, which keeps the per-IP counters honest on every exit path.
+///
+/// When [`IpLease::tracked`] is `false` this lease owns nothing: the connection was admitted
+/// without per-IP bucketing (see [`PerIpLimitsPolicy`]), so it must neither spend nor release a
+/// counter. That is what keeps a relay behind a plain reverse proxy from letting one peer's
+/// traffic consume another household's allowance.
 struct IpLease {
     admission: Arc<Mutex<IpAdmission>>,
     ip: IpAddr,
     hub: bool,
     /// Set while a hub slot is reserved but the proof has not verified yet (M1).
     hub_reserved: bool,
+    /// Whether this connection is accounted against the per-IP limits at all.
+    tracked: bool,
 }
 
 impl IpLease {
     /// Records that this connection now owns a proven hub slot for its address.
     fn mark_hub(&mut self) {
+        if !self.tracked {
+            return;
+        }
         if self.hub_reserved {
             // The reservation already accounts for this connection's hub slot; promoting it to
             // "proven" changes nothing in the counters.
@@ -807,8 +925,12 @@ impl IpLease {
     /// Returns `false` when the address is already at `max_hubs_per_ip`. Reserving *before* the
     /// challenge is what makes the limit meaningful: a peer can otherwise open many connections
     /// at once, have all of them pass the pre-challenge check, and only then claim more slots
-    /// than the allowance permits.
+    /// than the allowance permits. An untracked lease always succeeds, because the per-IP hub
+    /// allowance is not enforced for it.
     fn reserve_hub(&mut self, max_hubs_per_ip: usize) -> bool {
+        if !self.tracked {
+            return true;
+        }
         if self.hub || self.hub_reserved {
             return true;
         }
@@ -820,6 +942,9 @@ impl IpLease {
 
 impl Drop for IpLease {
     fn drop(&mut self) {
+        if !self.tracked {
+            return;
+        }
         let mut admission = lock_admission(&self.admission);
         if self.hub || self.hub_reserved {
             admission.remove_hub(self.ip);
@@ -1072,6 +1197,49 @@ impl RelayServer {
         }
     }
 
+    /// Runs the per-IP admission check for one connection and returns its lease.
+    ///
+    /// This is the whole per-address gate, and the only place it is decided: the accept loop
+    /// calls it for every accepted socket. It returns `None` when the address is over
+    /// [`RelayConfig::max_connections_per_ip`] or
+    /// [`RelayConfig::max_handshakes_per_ip_per_minute`], having already counted the refusal.
+    ///
+    /// When [`RelayConfig::enforces_per_ip_limits`] is `false` for this peer — a non-loopback
+    /// cleartext connection under [`PerIpLimitsPolicy::Auto`], or
+    /// [`PerIpLimitsPolicy::Disabled`] — the address is not bucketed at all: no counter is read,
+    /// incremented or released, so a peer sharing a reverse proxy's address cannot spend, or be
+    /// charged for, another household's allowance.
+    fn admit_peer(&self, ip: IpAddr) -> Option<IpLease> {
+        if !self.config.enforces_per_ip_limits(ip) {
+            return Some(IpLease {
+                admission: Arc::clone(&self.admission),
+                ip,
+                hub: false,
+                hub_reserved: false,
+                tracked: false,
+            });
+        }
+        let admitted = lock_admission(&self.admission).try_admit(
+            ip,
+            self.config.max_connections_per_ip,
+            self.config.max_handshakes_per_ip_per_minute,
+            Instant::now(),
+        );
+        if !admitted {
+            self.count_rejected();
+            bump(&self.counters.ip_limit_rejections, 1);
+            tracing::debug!("relay refused a connection: per-address limit reached");
+            return None;
+        }
+        Some(IpLease {
+            admission: Arc::clone(&self.admission),
+            ip,
+            hub: false,
+            hub_reserved: false,
+            tracked: true,
+        })
+    }
+
     /// Accepts connections on `listener` until shutdown is signalled.
     ///
     /// The **peer address is preserved** and is the first thing every connection is judged by:
@@ -1127,25 +1295,9 @@ impl RelayServer {
 
             // Per-IP admission comes first, and it is cheap: an address that is over its limits
             // costs one map lookup and the socket, nothing else.
-            let ip = peer.ip();
-            let admitted = lock_admission(&self.admission).try_admit(
-                ip,
-                self.config.max_connections_per_ip,
-                self.config.max_handshakes_per_ip_per_minute,
-                Instant::now(),
-            );
-            if !admitted {
-                self.count_rejected();
-                bump(&self.counters.ip_limit_rejections, 1);
-                tracing::debug!("relay refused a connection: per-address limit reached");
+            let Some(lease) = self.admit_peer(peer.ip()) else {
                 drop(stream);
                 continue;
-            }
-            let lease = IpLease {
-                admission: Arc::clone(&self.admission),
-                ip,
-                hub: false,
-                hub_reserved: false,
             };
 
             let permit = match Arc::clone(&self.permits).try_acquire_owned() {
@@ -2904,6 +3056,266 @@ mod tests {
             hubs.reserve_hub(mapped_two, 2),
             "two hubs from ::ffff:192.0.2.1 must not block ::ffff:192.0.2.2"
         );
+    }
+
+    // -- per-IP limits are only enforced when the relay can see a real client address --------
+
+    /// Builds a `rustls` server config around a throwaway self-signed certificate.
+    ///
+    /// No handshake is ever completed with it here: these tests only need
+    /// [`RelayConfig::tls`] to be `Some`, because that is what tells
+    /// [`PerIpLimitsPolicy::Auto`] that TLS terminates in the relay and the peer address is
+    /// therefore the real client address.
+    fn throwaway_tls_config() -> Arc<rustls::ServerConfig> {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+            .expect("a self-signed certificate");
+        let cert_der = certified.cert.der().clone();
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()),
+        );
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("safe default protocol versions")
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der], key_der)
+                .expect("a single self-signed certificate"),
+        )
+    }
+
+    /// A routable address from the TEST-NET-1 documentation range, standing in for a real
+    /// household arriving through a reverse proxy.
+    fn external_peer() -> IpAddr {
+        "192.0.2.10".parse().expect("address")
+    }
+
+    /// The same address as a dual-stack `[::]` listener reports it.
+    fn mapped_external_peer() -> IpAddr {
+        "::ffff:192.0.2.10".parse().expect("address")
+    }
+
+    #[test]
+    fn auto_only_enforces_per_ip_limits_when_the_relay_sees_the_real_client_address() {
+        let loopback: IpAddr = "127.0.0.1".parse().expect("address");
+        let mapped_loopback: IpAddr = "::ffff:127.0.0.1".parse().expect("address");
+        let six_loopback: IpAddr = "::1".parse().expect("address");
+
+        // The default is `Auto`.
+        assert_eq!(
+            RelayConfig::default().per_ip_limits,
+            PerIpLimitsPolicy::Auto,
+            "the default policy must be Auto"
+        );
+
+        // Auto + cleartext: a non-loopback peer is the plain-reverse-proxy topology, where every
+        // household shares one bucket, so per-IP bucketing is bypassed. Loopback is a real client
+        // address, so it is still enforced.
+        let cleartext = RelayConfig {
+            per_ip_limits: PerIpLimitsPolicy::Auto,
+            tls: None,
+            ..RelayConfig::default()
+        };
+        assert!(!cleartext.enforces_per_ip_limits(external_peer()));
+        assert!(!cleartext.enforces_per_ip_limits(mapped_external_peer()));
+        assert!(cleartext.enforces_per_ip_limits(loopback));
+        assert!(
+            cleartext.enforces_per_ip_limits(mapped_loopback),
+            "an IPv4-mapped loopback peer on a [::] listener is loopback"
+        );
+        assert!(cleartext.enforces_per_ip_limits(six_loopback));
+
+        // Auto + TLS terminated here: every peer address is real.
+        let terminated = RelayConfig {
+            per_ip_limits: PerIpLimitsPolicy::Auto,
+            tls: Some(throwaway_tls_config()),
+            ..RelayConfig::default()
+        };
+        assert!(terminated.enforces_per_ip_limits(external_peer()));
+        assert!(terminated.enforces_per_ip_limits(mapped_external_peer()));
+
+        // Always: enforced regardless of topology (a trusted PROXY-protocol front end).
+        let always = RelayConfig {
+            per_ip_limits: PerIpLimitsPolicy::Always,
+            tls: None,
+            ..RelayConfig::default()
+        };
+        assert!(always.enforces_per_ip_limits(external_peer()));
+        assert!(always.enforces_per_ip_limits(mapped_external_peer()));
+        assert!(always.enforces_per_ip_limits(loopback));
+
+        // Disabled: never enforced, whatever the topology.
+        let disabled = RelayConfig {
+            per_ip_limits: PerIpLimitsPolicy::Disabled,
+            tls: Some(throwaway_tls_config()),
+            ..RelayConfig::default()
+        };
+        assert!(!disabled.enforces_per_ip_limits(external_peer()));
+        assert!(!disabled.enforces_per_ip_limits(loopback));
+    }
+
+    #[test]
+    fn a_non_loopback_cleartext_peer_is_never_per_ip_blocked_while_loopback_is() {
+        // The exact gate the accept loop runs, with the tightest possible per-IP bounds: one
+        // socket, one handshake per minute, one hub slot.
+        let server = RelayServer::new(RelayConfig {
+            max_connections_per_ip: 1,
+            max_handshakes_per_ip_per_minute: 1,
+            max_hubs_per_ip: 1,
+            per_ip_limits: PerIpLimitsPolicy::Auto,
+            tls: None,
+            ..RelayConfig::default()
+        })
+        .expect("a valid config");
+
+        // A non-loopback cleartext peer is the plain-reverse-proxy topology. No amount of traffic
+        // from it may be refused on per-IP grounds, and it may not spend a hub allowance either:
+        // one household behind the proxy must never lock another one out.
+        let mut held = Vec::new();
+        for _ in 0..8 {
+            for ip in [external_peer(), mapped_external_peer()] {
+                let mut lease = server
+                    .admit_peer(ip)
+                    .expect("a non-loopback cleartext peer is never per-IP refused");
+                assert!(
+                    !lease.tracked,
+                    "a non-loopback cleartext peer is not bucketed"
+                );
+                assert!(
+                    lease.reserve_hub(1),
+                    "a non-loopback cleartext peer cannot spend the per-IP hub allowance"
+                );
+                held.push(lease);
+            }
+        }
+        assert_eq!(
+            server.stats().ip_limit_rejections,
+            0,
+            "no non-loopback cleartext connection may be counted as a per-IP refusal"
+        );
+        drop(held);
+
+        // Loopback *is* a real client address, so the same bounds apply there.
+        let loopback: IpAddr = "127.0.0.1".parse().expect("address");
+        let first = server
+            .admit_peer(loopback)
+            .expect("the first loopback socket is admitted");
+        assert!(first.tracked, "a loopback peer is bucketed");
+        assert!(
+            server.admit_peer(loopback).is_none(),
+            "the second loopback socket must be refused by the per-IP connection budget"
+        );
+        assert_eq!(server.stats().ip_limit_rejections, 1);
+    }
+
+    #[test]
+    fn tls_termination_or_an_explicit_always_policy_enforces_per_ip_limits_for_any_peer() {
+        let policies = [
+            RelayConfig {
+                per_ip_limits: PerIpLimitsPolicy::Auto,
+                tls: Some(throwaway_tls_config()),
+                ..RelayConfig::default()
+            },
+            RelayConfig {
+                per_ip_limits: PerIpLimitsPolicy::Always,
+                tls: None,
+                ..RelayConfig::default()
+            },
+        ];
+
+        for base in policies {
+            // The connection budget.
+            let server = RelayServer::new(RelayConfig {
+                max_connections_per_ip: 1,
+                max_handshakes_per_ip_per_minute: 1,
+                ..base.clone()
+            })
+            .expect("a valid config");
+            let first = server
+                .admit_peer(external_peer())
+                .expect("the first socket is admitted");
+            assert!(
+                first.tracked,
+                "a routable peer is bucketed in this topology"
+            );
+            assert!(
+                server.admit_peer(external_peer()).is_none(),
+                "the second socket from one address must be refused"
+            );
+            assert_eq!(server.stats().ip_limit_rejections, 1);
+
+            // The per-IP hub allowance, on a server with room for the sockets themselves.
+            let server = RelayServer::new(RelayConfig {
+                max_hubs_per_ip: 1,
+                ..base.clone()
+            })
+            .expect("a valid config");
+            let mut first = server.admit_peer(external_peer()).expect("admitted");
+            let mut second = server
+                .admit_peer(mapped_external_peer())
+                .expect("admitted; it is the same address in its mapped spelling");
+            assert!(first.reserve_hub(1), "the first hub slot is free");
+            assert!(
+                !second.reserve_hub(1),
+                "the per-IP hub allowance must be enforced for a routable peer here"
+            );
+        }
+    }
+
+    #[test]
+    fn a_disabled_policy_buckets_no_peer_at_all() {
+        let server = RelayServer::new(RelayConfig {
+            max_connections_per_ip: 1,
+            max_handshakes_per_ip_per_minute: 1,
+            max_hubs_per_ip: 1,
+            per_ip_limits: PerIpLimitsPolicy::Disabled,
+            ..RelayConfig::default()
+        })
+        .expect("a valid config");
+
+        let mut held = Vec::new();
+        for address in ["127.0.0.1", "192.0.2.10"] {
+            let ip: IpAddr = address.parse().expect("address");
+            for _ in 0..4 {
+                let mut lease = server.admit_peer(ip).expect("per-IP limits are disabled");
+                assert!(!lease.tracked);
+                assert!(lease.reserve_hub(1));
+                held.push(lease);
+            }
+        }
+        assert_eq!(server.stats().ip_limit_rejections, 0);
+    }
+
+    #[tokio::test]
+    async fn a_loopback_relay_still_enforces_per_ip_limits_end_to_end_under_auto() {
+        // The hermetic case: a real listener on loopback, cleartext, default policy. Loopback is
+        // a real client address, so the per-IP limits must still bite over a real socket.
+        let relay = start_relay(RelayConfig {
+            max_connections_per_ip: 1,
+            max_handshakes_per_ip_per_minute: 1_000,
+            per_ip_limits: PerIpLimitsPolicy::Auto,
+            tls: None,
+            ..fast_config()
+        })
+        .await
+        .expect("relay starts");
+
+        let _first = connect_role(relay.addr, RelayRole::Client)
+            .await
+            .expect("the first socket is admitted");
+        let second = connect_role(relay.addr, RelayRole::Client).await;
+        match second {
+            Err(_) => {}
+            Ok(mut socket) => assert!(
+                wait_for_close(&mut socket, READ_WAIT).await,
+                "an over-budget loopback socket must be closed immediately"
+            ),
+        }
+        assert!(
+            relay.server.stats().ip_limit_rejections >= 1,
+            "the per-IP limits must still be enforced on loopback under Auto"
+        );
+        relay.shutdown().await;
     }
 
     #[test]
