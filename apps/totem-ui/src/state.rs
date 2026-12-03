@@ -1041,6 +1041,9 @@ pub struct ConnectForm {
     pub notice: Option<String>,
     /// `true` between pressing Connect and the hub's answer.
     pub submitting: bool,
+    /// `true` for the web app served by the hub: the address is the page's own, so only the
+    /// access token is asked for.
+    pub fixed_address: bool,
 }
 
 impl ConnectForm {
@@ -1051,6 +1054,7 @@ impl ConnectForm {
             token: TextEdit::new(""),
             notice: None,
             submitting: false,
+            fixed_address: false,
         }
     }
 
@@ -1365,6 +1369,8 @@ pub enum Msg {
     Device(crate::devices::ui::DeviceMsg),
     /// Settings > General: the unit every temperature is shown in. Saved for the next launch.
     SetTempUnit(crate::devices::format::TempUnit),
+    /// A sign-in link (`#token=`) was opened in a tab that already runs the app.
+    SignInLink(ConnectionConfig),
 }
 
 /// Complete UI application state.
@@ -3382,6 +3388,26 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             begin_connecting(state);
             vec![Effect::Bootstrap]
         }
+        Msg::SignInLink(config) => {
+            // A sign-in link opened in a tab that already runs the app: connect with its token,
+            // as if it had been pasted on the Connect screen.
+            if config.token.is_none() || (state.config == config && state.connection.is_connected()) {
+                return Vec::new();
+            }
+            state.config = config;
+            if let Some(home) = state.homes.iter_mut().find(|h| h.id == state.active_home_id) {
+                home.url = state.config.base_url.clone();
+                home.token = state.config.token.clone();
+            }
+            state.connect.address = TextEdit::new(&state.config.base_url);
+            state.connect.token.clear();
+            state.connect.notice = None;
+            state.connect.submitting = state.connect.open;
+            clear_hub_derived_state(state);
+            state.last_error = None;
+            begin_connecting(state);
+            vec![Effect::Bootstrap]
+        }
         Msg::ExploreDemo => {
             let mut demo = State::new_preview(state.config.clone());
             demo.app_handle = state.app_handle.take();
@@ -3390,6 +3416,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             demo.persist_connection = state.persist_connection;
             demo.devices.unit = state.devices.unit;
             demo.connect.address = std::mem::replace(&mut state.connect.address, TextEdit::new(""));
+            demo.connect.fixed_address = state.connect.fixed_address;
             *state = demo;
             Vec::new()
         }

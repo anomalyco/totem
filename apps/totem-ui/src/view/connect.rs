@@ -105,7 +105,8 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                         ),
                 ),
         )
-        .child(field("Address", address))
+        // The web app served by the hub talks to the page's own address: only the token is asked.
+        .children((!form.fixed_address).then(|| field("Address", address)))
         .child(field("Access token", token));
 
     if let Some(notice) = form.notice.as_deref() {
