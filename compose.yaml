@@ -1,0 +1,27 @@
+# Totem hub with Docker Compose.
+#
+#   docker compose up -d
+#   docker compose exec totem totemd token
+#
+# The app is then at http://127.0.0.1:8787. Data lives in the totem-data volume.
+#
+# Device discovery and Apple Home need the container on the host's own network. To use
+# them, delete the "ports" lines and uncomment network_mode below (Linux only).
+services:
+  totem:
+    build: .
+    image: totem
+    container_name: totem
+    restart: unless-stopped
+    # This computer only. To use the app from other devices on your network, change it to
+    # "8787:8787".
+    ports:
+      - "127.0.0.1:8787:8787"
+    # network_mode: host
+    volumes:
+      - totem-data:/var/lib/totem
+      # To use your own configuration, uncomment and create ./totem.toml first:
+      # - ./totem.toml:/etc/totem/totem.toml:ro
+
+volumes:
+  totem-data:

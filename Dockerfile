@@ -1,52 +1,64 @@
 # syntax=docker/dockerfile:1
 #
-# Minimal multi-stage image for the Totem daemon (`totemd`).
+# Totem hub image: the hub (totemd), the command-line tool (totem) and the web app.
 #
 # Build:
-#   docker build -t totem-daemon .
+#   docker build -t totem .
 # Run:
-#   docker run --rm -it \
-#     -v totem-state:/var/lib/totem \
-#     -v "$PWD/totem.toml:/etc/totem/totem.toml:ro" \
-#     --env-file totem.env \
-#     -p 8080:8080 totem-daemon
+#   docker run -d --name totem -p 127.0.0.1:8787:8787 -v totem-data:/var/lib/totem totem
+#   docker exec totem totemd token
 #
-# The daemon itself is pure Rust: TLS goes through rustls and SQLite is built
-# from the bundled C sources by `rusqlite`. OpenSSL and a system SQLite are
-# therefore never linked or installed.
+# Or use compose.yaml. The hub listens on 8787 on every interface inside the container; the
+# -p option above publishes it on this computer only. Data lives in the /var/lib/totem
+# volume. No environment variables are needed: the access token and vault key are created
+# in the volume on first start.
+
+# Rust version: keep it equal to rust-toolchain.toml.
+ARG RUST_VERSION=1.100.0
 
 # ---------------------------------------------------------------------------
-# Builder
+# Hub and command-line tool
 # ---------------------------------------------------------------------------
-FROM rust:1.90-slim-bookworm AS builder
-
-# `rust:1.90-slim-bookworm` satisfies the MSRV of every crate in the locked graph
-# (`uuid` 1.29.3 needs 1.89+, `time` 0.3.55 / `icu_*` 2.4.0 need 1.88+), and it already
-# carries `gcc` and `libc6-dev`, which is all the builder needs: `ring` compiles a little
-# assembly/C and `libsqlite3-sys` builds the bundled SQLite from C sources. Nothing else
-# is installed here because `rustls` uses `ring` exclusively — there is no `aws-lc-sys`
-# (which would need CMake, Make and Perl) and no OpenSSL (`libssl-dev` / `pkg-config` are
-# not needed either).
+FROM rust:${RUST_VERSION}-slim-bookworm AS hub
 
 WORKDIR /build
 
-COPY Cargo.toml Cargo.lock ./
+# rustls uses ring and SQLite is built from its bundled sources, so the image's gcc and
+# libc6-dev are all the native tooling the build needs. No OpenSSL.
+COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY examples ./examples
 COPY wit ./wit
 
-# Reproducible locked build against the workspace Cargo.lock.
-RUN cargo build --release --locked -p totem-daemon --bin totemd
+RUN cargo build --release --locked -p totem-daemon -p totem-cli \
+    && strip target/release/totemd target/release/totem
 
-# Drop debug symbols so the runtime layer carries only the daemon itself.
-RUN strip target/release/totemd
+# ---------------------------------------------------------------------------
+# Web app
+# ---------------------------------------------------------------------------
+FROM rust:${RUST_VERSION}-slim-bookworm AS web
+
+# build.sh reads the font location with python3.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+COPY rust-toolchain.toml ./
+COPY apps/totem-ui ./apps/totem-ui
+
+# The web build needs the wasm target and wasm-bindgen at the version in the app's Cargo.lock.
+RUN rustup target add wasm32-unknown-unknown \
+    && version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/"/, "", $3); print $3; exit }' apps/totem-ui/Cargo.lock) \
+    && cargo install wasm-bindgen-cli --version "$version" --locked \
+    && apps/totem-ui/web/build.sh /build/ui
 
 # ---------------------------------------------------------------------------
 # Runtime
 # ---------------------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
 
-# CA roots are required for outbound TLS (Hub/Edge federation peers, cloud
-# Adapters). Nothing else is needed at runtime.
+# CA roots for outbound TLS (cloud integrations). Nothing else is needed at runtime.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
@@ -54,19 +66,24 @@ RUN apt-get update \
     && useradd --system --uid 10001 --gid totem \
         --home-dir /var/lib/totem --shell /usr/sbin/nologin totem \
     && install -d -o totem -g totem -m 0700 /var/lib/totem \
-    && install -d -o root -g totem -m 0750 /etc/totem
+    && install -d -o root -g root -m 0755 /etc/totem /usr/share/totem
 
-COPY --from=builder /build/target/release/totemd /usr/local/bin/totemd
+COPY --from=hub /build/target/release/totemd /usr/local/bin/totemd
+COPY --from=hub /build/target/release/totem /usr/local/bin/totem
+COPY --from=web /build/ui /usr/share/totem/ui
+COPY --chmod=0644 deploy/docker/totem.toml /etc/totem/totem.toml
 
 USER totem:totem
 WORKDIR /var/lib/totem
 
-EXPOSE 8080
+EXPOSE 8787
 
-VOLUME ["/var/lib/totem", "/etc/totem"]
+VOLUME ["/var/lib/totem"]
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /v1/health HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3"]
+# Asks the hub itself: healthy while /v1/health answers with a status ("ok" or "degraded",
+# which means an integration is retrying but the hub works).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8787 && printf 'GET /v1/health HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && grep -qE '\"status\":\"(ok|degraded)\"' <&3"]
 
 ENTRYPOINT ["/usr/local/bin/totemd"]
-CMD ["run", "--config", "/etc/totem/totem.toml"]
+CMD ["run"]
