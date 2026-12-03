@@ -497,11 +497,13 @@ mod tests {
         assert_eq!(s.config.base_url, "http://hub.local:8787");
         assert!(s.connect.open && s.connect.submitting);
 
-        // A refused token keeps the Connect screen, says why, and clears the token field.
-        let _ = update(
+        // A refused token keeps the Connect screen, says why, clears the token field and
+        // forgets the saved one.
+        let effects = update(
             &mut s,
             Msg::TransportOffline(crate::hub_error::HubError::Unauthorized),
         );
+        assert_eq!(effects, vec![Effect::ForgetConnection]);
         assert!(s.connect.open && !s.connect.submitting);
         assert!(s.connect.token.text.is_empty());
         let notice = s.connect.notice.clone().expect("notice");

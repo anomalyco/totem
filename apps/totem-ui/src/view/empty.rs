@@ -17,7 +17,7 @@ pub(super) fn no_devices(s: &State, k: &Kit, dark: bool) -> El {
         ),
         ConnectionStatus::Offline { preview: false, .. } => (
             "Can't load devices",
-            "Check that the hub is running, then press Retry.",
+            "They show here once the hub can be reached again.",
             false,
         ),
         _ => (

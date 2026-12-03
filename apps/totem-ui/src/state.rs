@@ -3612,11 +3612,16 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 state.connect.submitting = false;
                 state.connect.notice = Some(plain.sentence());
                 state.connect.address = TextEdit::new(&state.config.base_url);
-                if err.needs_new_token() {
-                    state.connect.token.clear();
-                }
                 state.connection = ConnectionStatus::SignedOut;
                 state.connection_problem = None;
+                if err.needs_new_token() {
+                    state.connect.token.clear();
+                    state.config.token = None;
+                    if state.persist_connection {
+                        // A token the hub refuses must not be offered again on the next launch.
+                        return vec![Effect::ForgetConnection];
+                    }
+                }
                 return Vec::new();
             }
             state.connection = ConnectionStatus::Offline {
