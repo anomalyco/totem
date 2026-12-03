@@ -108,7 +108,7 @@ pub const SCENES: &[SceneEntry] = &[
         s.section = Section::Home;
         s.home_layout = HomeLayout::Grid;
     }),
-    ("timeline-dark", |s| {
+    ("activity-dark", |s| {
         demo_scene(s, ColorScheme::Dark);
         s.section = Section::Timeline;
         s.selected_event_id = Some("0196a1c2-0003-7000-8000-00000000b012".to_owned());
@@ -244,7 +244,175 @@ pub const SCENES: &[SceneEntry] = &[
         s.system_tab = SystemTab::Developer;
         let _ = update(s, Msg::ToggleDevPanel(crate::state::DevPanel::Parts));
     }),
+    ("settings-general-dark", |s| {
+        live_scene(s, ColorScheme::Dark);
+        s.section = Section::System;
+        s.system_tab = SystemTab::General;
+    }),
+    ("settings-general-light", |s| {
+        live_scene(s, ColorScheme::Light);
+        s.section = Section::System;
+        s.system_tab = SystemTab::General;
+        let _ = update(
+            s,
+            Msg::SetTempUnit(crate::devices::format::TempUnit::Fahrenheit),
+        );
+    }),
+    ("approvals-from-hub-dark", |s| {
+        // Approvals the hub kept while the app was away: listed again on connect.
+        live_scene(s, ColorScheme::Dark);
+        s.section = Section::Requests;
+        let _ = update(s, Msg::ApprovalsLoaded(sample_hub_approvals()));
+    }),
+    ("home-lock-pending-dark", |s| {
+        // A connected hub: the lock is being unlocked, and the garage door refused to move.
+        connected_demo_scene(s, ColorScheme::Dark);
+        s.selected_room = Some("Entry".to_owned());
+        let lock = "/home/entry/front-lock".to_owned();
+        let _ = update(s, Msg::ArmLockConfirm { path: lock.clone(), locked: false });
+        let _ = update(s, Msg::ConfirmLock { path: lock, locked: false });
+    }),
+    ("home-door-failed-dark", |s| {
+        connected_demo_scene(s, ColorScheme::Dark);
+        s.selected_room = Some("Garage".to_owned());
+        let door = "/home/garage/main-door".to_owned();
+        let _ = update(s, Msg::ArmCoverConfirm { path: door.clone(), position: 1.0 });
+        let effects = update(s, Msg::ConfirmCover { path: door, position: 1.0 });
+        if let Some(crate::state::Effect::SendRequest { rollback, .. }) = effects.into_iter().next() {
+            let _ = update(
+                s,
+                Msg::RequestFailed {
+                    message: String::new(),
+                    rollback,
+                    approval_id: None,
+                },
+            );
+        }
+    }),
+    ("offline-light", |s| {
+        demo_scene(s, ColorScheme::Light);
+        s.preview_mode = false;
+        s.approvals.clear();
+        s.selected_room = Some("Kitchen".to_owned());
+        let _ = update(
+            s,
+            Msg::TransportOffline(crate::hub_error::HubError::Unreachable),
+        );
+    }),
+    ("narrow-connect-light", |s| connect_scene(s, ColorScheme::Light)),
+    ("narrow-home-dark", |s| {
+        demo_scene(s, ColorScheme::Dark);
+        s.section = Section::Home;
+        s.selected_room = Some("Entry".to_owned());
+    }),
+    ("narrow-room-sheet-dark", |s| {
+        demo_scene(s, ColorScheme::Dark);
+        s.section = Section::Home;
+        let _ = update(s, Msg::ToggleRoomPicker);
+    }),
+    ("narrow-activity-dark", |s| {
+        demo_scene(s, ColorScheme::Dark);
+        s.section = Section::Timeline;
+    }),
+    ("narrow-routines-light", |s| {
+        demo_scene(s, ColorScheme::Light);
+        s.section = Section::Routines;
+    }),
+    ("narrow-settings-dark", |s| {
+        live_scene(s, ColorScheme::Dark);
+        s.section = Section::System;
+        s.system_tab = SystemTab::General;
+    }),
+    ("narrow-approvals-light", |s| {
+        demo_scene(s, ColorScheme::Light);
+        s.section = Section::Requests;
+    }),
+    ("narrow-offline-dark", |s| {
+        demo_scene(s, ColorScheme::Dark);
+        s.preview_mode = false;
+        s.approvals.clear();
+        s.selected_room = Some("Kitchen".to_owned());
+        let _ = update(
+            s,
+            Msg::TransportOffline(crate::hub_error::HubError::Unreachable),
+        );
+    }),
 ];
+
+/// The demo home's devices as if a hub had sent them: connected, nothing is sample data.
+fn connected_demo_scene(s: &mut State, scheme: ColorScheme) {
+    demo_scene(s, scheme);
+    s.preview_mode = false;
+    s.approvals.clear();
+    s.connection = crate::state::ConnectionStatus::Connected {
+        bus_id: "home".to_owned(),
+        principal: "/principals/root".to_owned(),
+        grant_epoch: 1,
+    };
+}
+
+/// Two approvals as `GET /v1/approvals` lists them.
+fn sample_hub_approvals() -> Vec<crate::integrations::HubApproval> {
+    let body = serde_json::json!({ "approvals": [
+        {
+            "id": "0196a1c2-0000-7000-8000-0000000000a1",
+            "device_path": "/home/entry/front-lock",
+            "device_name": "Front Lock",
+            "action": "Change lock",
+            "requested_by": "Assistant",
+            "reason": "Your access rules ask for approval before this change.",
+            "created_ms": 1_796_300_000_000_i64,
+            "expires_ms": 1_796_300_300_000_i64,
+            "schema": "lock@1",
+            "principal": "/principals/home-agent",
+            "correlation_id": "0196a1c2-0000-7000-8000-0000000000c1",
+            "payload_hash": "5f0c1d2e",
+            "expires_at": "2026-12-03T18:05:00Z"
+        },
+        {
+            "id": "0196a1c2-0000-7000-8000-0000000000a2",
+            "device_path": "/home/garage/main-door",
+            "device_name": "Main Door",
+            "action": "Change cover",
+            "requested_by": "Front Gate",
+            "reason": "This device was added recently, so changes to it need your approval first.",
+            "created_ms": 1_796_300_060_000_i64,
+            "expires_ms": 1_796_300_360_000_i64,
+            "schema": "cover@1",
+            "principal": "/principals/front-gate",
+            "correlation_id": "0196a1c2-0000-7000-8000-0000000000c2",
+            "payload_hash": "9a7b3c4d",
+            "expires_at": "2026-12-03T18:06:00Z"
+        }
+    ]});
+    crate::integrations::approvals_from(&body)
+}
+
+/// One snapshot to render: scene name, dark or light, window size in points.
+pub type Snapshot = (&'static str, bool, (u32, u32));
+
+/// Every scene with the theme and window size it is rendered at by `totem-ui-snap`.
+///
+/// Scenes named `narrow-*` render at phone width; device scenes carry their own size.
+pub fn snapshot_plan() -> Vec<Snapshot> {
+    SCENES
+        .iter()
+        .map(|(name, _)| {
+            let dark = !name.ends_with("-light");
+            let size = if name.starts_with("narrow-") {
+                (390, 844)
+            } else {
+                (1280, 800)
+            };
+            (*name, dark, size)
+        })
+        .chain(
+            devices::scenes::SCENES
+                .iter()
+                .map(|(name, dark, size, _)| (*name, *dark, *size)),
+        )
+        .collect()
+}
 
 /// [`SCENES`] plus one scene per device control (`devices::scenes::SCENES`).
 pub fn all_scenes() -> &'static [SceneEntry] {
@@ -1677,7 +1845,203 @@ mod tests {
             Some(false)
         );
     }
+
+    #[test]
+    fn every_room_count_in_the_rail_equals_the_rows_home_shows() {
+        let mut s = State::default();
+        let rooms = s.rooms();
+        assert!(!rooms.is_empty());
+        let mut total = 0;
+        for room in rooms {
+            let _ = update(&mut s, Msg::SelectRoom(Some(room.label.clone())));
+            let rows: usize = s.grouped_things().iter().map(|(_, items)| items.len()).sum();
+            assert_eq!(room.count, rows, "{} says {} but Home shows {rows}", room.label, room.count);
+            total += rows;
+        }
+        let _ = update(&mut s, Msg::SelectRoom(None));
+        assert_eq!(s.home_things_count(), total, "All rooms is the sum of the rooms");
+    }
+
+    fn hub_approval(id: &str) -> crate::integrations::HubApproval {
+        crate::integrations::HubApproval {
+            id: id.to_owned(),
+            device_path: "/home/entry/front-lock".to_owned(),
+            device_name: "Front Lock".to_owned(),
+            action: "Change lock".to_owned(),
+            requested_by: "Assistant".to_owned(),
+            reason: "Your access rules ask for approval before this change.".to_owned(),
+            created_ms: Some(1_796_300_000_000),
+            expires_ms: Some(1_796_300_300_000),
+            schema: "lock@1".to_owned(),
+            principal: "/principals/home-agent".to_owned(),
+            correlation_id: format!("corr-{id}"),
+            payload_hash: "abc123".to_owned(),
+            expires_at: "2026-12-03T10:05:00Z".to_owned(),
+        }
+    }
+
+    #[test]
+    fn pending_approvals_come_back_from_the_hub_after_a_reconnect() {
+        let mut s = connected();
+        s.approvals.clear();
+        let _ = update(&mut s, Msg::ApprovalsLoaded(vec![hub_approval("a1")]));
+        assert_eq!(s.approvals.len(), 1);
+        assert_eq!(s.approvals[0].headline, "Assistant wants to update Front Lock");
+
+        // The hub drops; on reconnect it lists the same approval plus a new one, and one that
+        // was answered elsewhere is gone.
+        let _ = update(
+            &mut s,
+            Msg::TransportOffline(crate::hub_error::HubError::Unreachable),
+        );
+        let _ = update(&mut s, Msg::SnapshotLoaded(Box::new(empty_snapshot())));
+        let _ = update(
+            &mut s,
+            Msg::ApprovalsLoaded(vec![hub_approval("a1"), hub_approval("a2")]),
+        );
+        let ids: Vec<&str> = s.approvals.iter().map(|a| a.ask.approval_id.as_str()).collect();
+        assert_eq!(ids, ["a1", "a2"]);
+        let _ = update(&mut s, Msg::ApprovalsLoaded(vec![hub_approval("a2")]));
+        assert_eq!(s.approvals.len(), 1);
+
+        // Denying sends the hub's own correlation and fingerprint.
+        let effects = update(
+            &mut s,
+            Msg::DecideApproval {
+                approval_id: "a2".to_owned(),
+                approved: false,
+            },
+        );
+        let [crate::state::Effect::SubmitApproval { body, .. }] = effects.as_slice() else {
+            panic!("one decision: {effects:?}")
+        };
+        assert_eq!(body.correlation_id, "corr-a2");
+        assert!(!body.approved);
+    }
+
+    #[test]
+    fn the_home_approval_banner_denies_and_says_so() {
+        let mut rt = make_runtime(true);
+        let id = rt.state.approvals[0].ask.approval_id.clone();
+        assert!(rt.find(&format!("home-req-deny-{id}")).is_some());
+        let before = rt.state.approvals.len();
+        let (x, y) = rt.find(&format!("home-req-deny-{id}")).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.approvals.len(), before - 1);
+        assert!(!rt.state.resolved_approvals[0].approved, "Deny denies the request");
+    }
+
+    #[test]
+    fn the_temperature_unit_is_a_saved_setting() {
+        use crate::devices::format::TempUnit;
+        let mut s = State::default();
+        let effects = update(&mut s, Msg::SetTempUnit(TempUnit::Fahrenheit));
+        assert_eq!(s.devices.unit, TempUnit::Fahrenheit);
+        let [crate::state::Effect::SavePreferences(prefs)] = effects.as_slice() else {
+            panic!("the choice is saved: {effects:?}")
+        };
+        assert_eq!(prefs.temperature_unit.as_deref(), Some("fahrenheit"));
+
+        let text = prefs.to_file_text();
+        let mut fresh = State::new(None, None);
+        fresh.apply_preferences(&crate::connection::Preferences::from_file_text(&text));
+        assert_eq!(fresh.devices.unit, TempUnit::Fahrenheit, "the next launch keeps it");
+        let _ = update(&mut fresh, Msg::ExploreDemo);
+        assert_eq!(fresh.devices.unit, TempUnit::Fahrenheit, "the demo home keeps it too");
+    }
+
+    #[test]
+    fn a_lock_shows_pending_then_its_failure_on_its_own_row() {
+        let path = "/home/entry/front-lock";
+        let mut s = connected();
+        let _ = update(&mut s, Msg::ArmLockConfirm { path: path.to_owned(), locked: false });
+        let effects = update(&mut s, Msg::ConfirmLock { path: path.to_owned(), locked: false });
+        let [crate::state::Effect::SendRequest { rollback, .. }] = effects.as_slice() else {
+            panic!("one request: {effects:?}")
+        };
+        assert_eq!(s.devices.pending_label(path).as_deref(), Some("Unlocking…"));
+        let _ = update(
+            &mut s,
+            Msg::RequestFailed {
+                message: "Couldn't reach the hub.".to_owned(),
+                rollback: rollback.clone(),
+                approval_id: None,
+            },
+        );
+        assert!(s.devices.pending.is_empty());
+        assert_eq!(
+            s.devices.failures.get(path).map(String::as_str),
+            Some("Couldn't reach the hub. Check the connection and try again.")
+        );
+        assert_eq!(s.last_error, None, "the row says it; the banner stays quiet");
+        assert_eq!(
+            s.latest_value(path, "lock@1").and_then(|v| v.get("locked")).cloned(),
+            Some(serde_json::json!(true)),
+            "the lock still shows what it last reported"
+        );
+    }
+
+    #[test]
+    fn a_garage_door_shows_its_move_in_flight() {
+        let path = "/home/garage/main-door";
+        let mut s = connected();
+        let _ = update(&mut s, Msg::ArmCoverConfirm { path: path.to_owned(), position: 1.0 });
+        let effects = update(&mut s, Msg::ConfirmCover { path: path.to_owned(), position: 1.0 });
+        assert_eq!(effects.len(), 1);
+        assert_eq!(s.devices.pending_label(path).as_deref(), Some("Opening…"));
+    }
+
+    #[test]
+    fn offline_rows_keep_their_state_but_their_controls_take_no_input() {
+        let mut s = State {
+            preview_mode: false,
+            selected_room: Some("Kitchen".to_owned()),
+            ..State::default()
+        };
+        s.approvals.clear();
+        let _ = update(
+            &mut s,
+            Msg::TransportOffline(crate::hub_error::HubError::Unreachable),
+        );
+        assert!(s.showing_stale_state());
+        let mut rt = Runtime::new(s, view::view, (1280.0, 800.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        let before = rt.state.latest_value("/home/kitchen/counter", "switch@1").cloned();
+        let (x, y) = rt.find("switch-/home/kitchen/counter").expect("the control still shows");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.latest_value("/home/kitchen/counter", "switch@1").cloned(), before);
+        assert!(rt.state.devices.failures.is_empty(), "the press never reached the control");
+    }
+
+    #[test]
+    fn a_narrow_window_has_section_tabs_and_a_room_sheet() {
+        let s = State::default();
+        let mut rt = Runtime::new(s, view::view, (390.0, 800.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(rt.find("left-rail").is_none());
+        assert!(rt.find("demo-tag").is_some(), "the Demo tag stays in the header");
+        let (x, y) = rt.find("bottom-nav-timeline").expect("section bar");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.section, crate::state::Section::Timeline);
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+
+        let (x, y) = rt.find("room-picker-btn").expect("the title opens the rooms");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.room_picker_open);
+        let (x, y) = rt.find("picker-room-Kitchen").expect("rooms are listed");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.selected_room.as_deref(), Some("Kitchen"));
+        assert!(!rt.state.room_picker_open, "choosing a room closes the sheet");
+    }
 }
-
-
-

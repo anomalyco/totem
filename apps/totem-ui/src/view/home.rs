@@ -122,7 +122,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
 
     // Calm inline pending request banner at the top of Home.
     if let Some(first) = pending.first() {
-        body = body.child(inline_request_banner(k, dark, first, pending.len()));
+        body = body.child(inline_request_banner(k, dark, first, pending.len(), narrow));
     }
 
     if groups.is_empty() && s.home_things_count() == 0 {
@@ -210,6 +210,7 @@ fn inline_request_banner(
     dark: bool,
     item: &PendingApproval,
     total_pending: usize,
+    narrow: bool,
 ) -> El {
     let id = item.ask.approval_id.clone();
     let id_deny = id.clone();
@@ -228,20 +229,24 @@ fn inline_request_banner(
         "Details".to_owned()
     };
 
-    row()
+    // A phone-width window stacks the sentence above the actions, so neither is cut short.
+    let banner = if narrow {
+        col().gap(12.0)
+    } else {
+        row().center_y().justify_between().gap(18.0)
+    };
+    banner
         .key(format!("home-req-banner-{id}"))
         .w_full()
         .px(18.0)
         .py(14.0)
-        .center_y()
-        .justify_between()
-        .gap(18.0)
         .fill(k.c.layer_01)
         .radius(14.0)
         .border(1.0, k.c.border_base)
         .child(
             col()
-                .grow(1.0)
+                .grow(if narrow { 0.0 } else { 1.0 })
+                .w_full()
                 .min_w(0.0)
                 .gap(3.0)
                 .child(
@@ -253,26 +258,25 @@ fn inline_request_banner(
                                 .color(dot_color)
                                 .a11y_hidden(),
                         )
-                        .child(
-                            text(&item.headline)
+                        .child({
+                            let t = text(&item.headline)
                                 .font(ty_device_title())
-                                .color(k.c.text_base)
-                                .truncate()
-                                .shrink(),
-                        ),
+                                .color(k.c.text_base);
+                            if narrow { t.grow(1.0).min_w(0.0).wrap() } else { t.truncate().shrink() }
+                        }),
                 )
-                .child(
-                    text(&item.ask.reason)
+                .child({
+                    let t = text(&item.ask.reason)
                         .pl(22.0)
                         .font(k.ty.text_xsmall)
-                        .color(k.c.text_muted)
-                        .truncate()
-                        .shrink(),
-                ),
+                        .color(k.c.text_muted);
+                    if narrow { t.w_full().wrap() } else { t.truncate().shrink() }
+                }),
         )
         .child(
             row()
                 .center_y()
+                .justify_end()
                 .gap(8.0)
                 .child(
                     Button::new(review_label)
@@ -432,6 +436,10 @@ fn device_row(
                 })
         });
     let strips = controls_devices::strips(s, k, dark, thing, &view, &name);
+    // While the hub is out of reach the row keeps its last known state, but its controls are
+    // dimmed and take no input until the hub is back.
+    let stale = s.showing_stale_state();
+    let inert = |el: El| if stale { el.opacity(0.38).inert() } else { el };
 
     let mut title = row().center_y().gap(6.0).min_w(0.0).child(
         text(&name)
@@ -511,7 +519,7 @@ fn device_row(
                         })),
                 )
                 // Strict uniform control slot so every slider, stepper, button, toggle, and readout shares one spine.
-                .child(
+                .child(inert(
                     row()
                         .key(format!("device-slot-{path}"))
                         .w(control_slot_w)
@@ -521,15 +529,16 @@ fn device_row(
                         .center_y()
                         .justify_end()
                         .child(control),
-                ),
+                )),
         )
-        .children(confirm)
-        .children(strips)
+        .children(confirm.map(inert))
+        .children(strips.into_iter().map(inert))
 }
 
 /// The safety facts that lead Home: smoke, carbon monoxide, a leak, a triggered alarm.
 fn safety_banner(s: &State, k: &Kit, dark: bool) -> Option<El> {
-    let mut lines: Vec<String> = Vec::new();
+    // What happened, and where: two texts side by side, never joined by a separator glyph.
+    let mut lines: Vec<(String, String)> = Vec::new();
     for thing in s
         .things
         .iter()
@@ -543,10 +552,9 @@ fn safety_banner(s: &State, k: &Kit, dark: bool) -> Option<El> {
             let room = crate::state::human_room_name(&crate::state::parent_prefix(
                 &thing.primary_path,
             ));
-            lines.push(format!(
-                "{}: {} in {room}",
+            lines.push((
                 alert.text,
-                human_thing_name(&thing.primary_path)
+                format!("{} in {room}", human_thing_name(&thing.primary_path)),
             ));
         }
     }
@@ -559,7 +567,13 @@ fn safety_banner(s: &State, k: &Kit, dark: bool) -> Option<El> {
         col()
             .key("home-safety-banner")
             .role("alert")
-            .label(lines.join(". "))
+            .label(
+                lines
+                    .iter()
+                    .map(|(what, place)| format!("{what}. {place}."))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
             .w_full()
             .px(18.0)
             .py(12.0)
@@ -567,18 +581,28 @@ fn safety_banner(s: &State, k: &Kit, dark: bool) -> Option<El> {
             .radius(14.0)
             .fill(k.c.danger.bg.alpha(0.14))
             .border(1.0, k.c.danger.border)
-            .children(lines.into_iter().enumerate().map(|(i, line)| {
+            .children(lines.into_iter().enumerate().map(|(i, (what, place))| {
                 row()
                     .key(format!("home-safety-line-{i}"))
+                    .w_full()
                     .center_y()
                     .gap(8.0)
                     .child(icon(&icons::WARNING, 14.0).color(danger).a11y_hidden())
                     .child(
-                        text(line)
+                        text(what)
                             .font(ty_device_title())
                             .color(k.c.text_base)
                             .truncate()
-                            .shrink(),
+                            .shrink()
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        text(place)
+                            .font(k.ty.ui)
+                            .color(k.c.text_muted)
+                            .truncate()
+                            .shrink()
+                            .a11y_hidden(),
                     )
             })),
     )

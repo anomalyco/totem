@@ -242,7 +242,7 @@ impl EventFilter {
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "All",
-            Self::Activity => "Activity",
+            Self::Activity => "Changes",
             Self::Requests => "Requests",
         }
     }
@@ -1592,6 +1592,12 @@ impl State {
             persist_connection: true,
             devices: crate::devices::ui::DeviceUi::default(),
         }
+    }
+
+    /// `true` while a real hub is out of reach: what Home shows is the last state it reported,
+    /// and nothing can be sent until it is back.
+    pub fn showing_stale_state(&self) -> bool {
+        !self.preview_mode && !self.connection.is_connected()
     }
 
     /// The display choices to save for the next launch.
@@ -6499,7 +6505,7 @@ pub fn format_time_12h(hour: u8, minute: u8) -> String {
     format!("{h12}:{minute:02} {suffix}")
 }
 
-fn lowercase_first(input: &str) -> String {
+pub(crate) fn lowercase_first(input: &str) -> String {
     let mut chars = input.chars();
     match chars.next() {
         Some(first) => format!("{}{}", first.to_ascii_lowercase(), chars.as_str()),
