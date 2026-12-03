@@ -23,6 +23,11 @@
 //! [`crate::wire::FRAME_MAGIC`], so a control frame can never be confused with an endpoint
 //! frame in either direction.
 //!
+//! One consequence is worth stating plainly: the admission ticket a client presents carries a
+//! fixed `SHA-256(device public key)`. Noise XK keeps the device's *key* encrypted, but that
+//! hash is stable for the life of the device, so a relay can link every session of one device
+//! together. Sessions are pseudonymous to the relay, never anonymous.
+//!
 //! # Admission control
 //!
 //! Before this relay allocates anything at all it establishes two things:
@@ -42,8 +47,13 @@
 //! On top of that, admission is bounded **per source IP** ([`RelayConfig::max_connections_per_ip`],
 //! [`RelayConfig::max_handshakes_per_ip_per_minute`], [`RelayConfig::max_hubs_per_ip`]) and an
 //! over-limit address is refused before a global connection permit, a hub slot or a client slot
-//! is taken. The hub table is never LRU-evicted: when it is full a *new* hub is refused with
-//! [`crate::wire::RelayControl::Error`] rather than an active proven household being displaced.
+//! is taken. The address is canonicalised first, so an IPv4 peer reaching a dual-stack `[::]`
+//! listener is keyed by its own IPv4 address rather than sharing one `::ffff:0:0/64` bucket with
+//! every other IPv4 peer. These limits are only meaningful when the relay sees the real client
+//! address — TLS terminated here, or a PROXY-protocol-aware front end — as documented on
+//! [`RelayConfig`]. The hub table is never LRU-evicted: when it is full a *new* hub is refused
+//! with [`crate::wire::RelayControl::Error`] rather than an active proven household being
+//! displaced.
 //!
 //! # Topology
 //!
@@ -99,6 +109,15 @@
 //! **already admitted** connection. It never resets, extends or bypasses a registration or
 //! admission deadline: a peer that answers the challenge with nothing but keepalives still runs
 //! out its [`RelayConfig::registration_timeout`].
+//!
+//! The two roles are deliberately asymmetric afterwards. A **registered proven hub** may be kept
+//! alive by keepalives for as long as it holds its slot, because it has already paid for that
+//! slot with an identity-key proof, an allow-list check and a `max_hubs` entry, and a household
+//! tunnel is legitimately silent all night. A **client** session may only be extended for
+//! `KEEPALIVE_IDLE_MULTIPLIER` idle timeouts from its last *delivered* data frame, so a client
+//! that sends nothing but one-byte keepalives cannot hold a hub slot forever. For a hub, only a
+//! frame the relay actually **delivered** counts as data traffic: an unroutable frame naming a
+//! session that no longer exists, or a malformed control frame, resets nothing.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -167,14 +186,22 @@ const PACING_TICK: Duration = Duration::from_millis(5);
 /// Longest a hub frame may be held back waiting for a rate token before the hub is closed.
 const HUB_PACING_BUDGET: Duration = Duration::from_secs(30);
 
-/// How many `idle_timeout`s an admitted connection may be kept alive by relay-level keepalives
-/// alone, counted from the last **real data frame** it sent.
+/// How many `idle_timeout`s an admitted **client** session may be kept alive by relay-level
+/// keepalives alone, counted from the last **real data frame** it sent.
 ///
 /// A keepalive is one byte that carries nothing, so letting it extend the idle deadline forever
 /// lets a peer that sends no data at all hold a connection — and, for a client, a hub slot —
-/// indefinitely. Bounding the extension means keepalives still do their job (an idle hub tunnel
-/// and a client holding an open SSE stream are legitimately silent for a while) without ever
-/// becoming an unlimited lease. Only a real frame resets the budget.
+/// indefinitely. Bounding the extension means keepalives still do their job (a client holding an
+/// open SSE stream is legitimately silent for a while) without ever becoming an unlimited lease.
+/// Only a real frame resets the budget.
+///
+/// This cap deliberately applies to **client sessions only**. A *registered proven hub* is
+/// exempt: it has already spent an identity-key proof, an allow-list check and a
+/// `max_hubs` slot to get where it is, and a household's tunnel is legitimately silent all night
+/// — dropping it after an hour of keepalives would disconnect every remote client of that
+/// household and, because a hub that is dropped is refused on return, could lock a household out
+/// of its own relay. A hub's slot is bounded by `max_hubs`, `max_hubs_per_ip` and
+/// [`RelayConfig::allowed_hub_ids`] instead.
 const KEEPALIVE_IDLE_MULTIPLIER: u32 = 30;
 
 /// Pause after a failed `accept`, so a persistently broken listener cannot become a hot loop.
@@ -197,6 +224,14 @@ const MAX_CONFIG_FRAMES_PER_SECOND: u32 = 1_000_000;
 /// A window this large would be a per-IP connection flood, and the sliding window itself is a
 /// `VecDeque` per address, so the bound also caps how much memory one address can cost.
 const MAX_CONFIG_HANDSHAKES_PER_MINUTE: u32 = 100_000;
+
+/// How many ticket replay caches the relay keeps for hub ids that hold **no** slot.
+///
+/// A cache outlives the connection that created it — that is what makes a ticket single-use
+/// across a hub reconnect — so the map needs a bound of its own. The ceiling is this many
+/// retired caches on top of `max_hubs` live ones, and a registration that would exceed it is
+/// refused rather than a household's replay window being forgotten.
+const MAX_RETIRED_TICKET_CACHES: usize = 1_024;
 
 /// Relay-level reason sent to a client whose hub went away after the client was attached.
 const REASON_HUB_DISCONNECTED: &str = "hub disconnected";
@@ -252,6 +287,25 @@ const REASON_PROTOCOL_VIOLATION: &str = "relay protocol violation";
 ///
 /// plus one in-flight frame per connection. A full queue is never a silent drop: it closes the
 /// offending connection, so queues drain rather than staying pinned.
+///
+/// # Per-IP limits need the real client address
+///
+/// [`RelayConfig::max_connections_per_ip`], [`RelayConfig::max_handshakes_per_ip_per_minute`]
+/// and [`RelayConfig::max_hubs_per_ip`] are keyed by the peer address this relay's own listener
+/// reports, canonicalised by `admission_key`. They are therefore only meaningful when
+///
+/// * [`RelayConfig::tls`] is `Some` — TLS is terminated **inside** `RelayServer`, so the relay
+///   sees the real peer; or
+/// * the relay sits behind a front end that preserves the client address and is trusted to
+///   report it honestly (a PROXY-protocol-aware load balancer).
+///
+/// Behind a **plain reverse proxy** that terminates TLS itself, every peer shares the proxy's
+/// address: all of a relay's households land in one bucket, so one busy household can spend the
+/// whole per-IP allowance and lock every other household out — and the per-IP limits buy nothing
+/// in return. In that topology either terminate TLS at the relay, put a PROXY-protocol-aware
+/// front end in front of it, or raise the per-IP bounds to match the proxy's real fan-in.
+/// [`RelayConfig::allowed_hub_ids`] (see [`RelayConfig::self_hosted`]) is the limit that still
+/// holds in every topology, because it is keyed by a proven hub id rather than by an address.
 #[derive(Debug, Clone)]
 pub struct RelayConfig {
     /// Largest number of sockets the relay will hold open at once.
@@ -261,6 +315,9 @@ pub struct RelayConfig {
     ///
     /// Checked **before** a global connection permit is taken, so one address cannot spend the
     /// whole relay's connection table. At most `MAX_CONFIG_COUNT`.
+    ///
+    /// Keyed by the address the relay's own listener reports; see the type-level note on
+    /// per-IP limits and TLS termination.
     pub max_connections_per_ip: usize,
 
     /// Largest number of connection attempts one source IP may make in any 60-second window.
@@ -269,6 +326,9 @@ pub struct RelayConfig {
     /// a flood is refused at its first over-limit connection instead of being absorbed into a
     /// burst allowance. Checked before any permit, hub slot or client slot is allocated. At
     /// most `MAX_CONFIG_HANDSHAKES_PER_MINUTE`.
+    ///
+    /// Keyed by the address the relay's own listener reports; see the type-level note on
+    /// per-IP limits and TLS termination.
     pub max_handshakes_per_ip_per_minute: u32,
 
     /// Largest number of distinct hub ids that may hold a slot at once.
@@ -281,6 +341,9 @@ pub struct RelayConfig {
     ///
     /// Without this a single address could register `max_hubs` proven hubs and leave no room
     /// for any other household. At most `MAX_CONFIG_COUNT`.
+    ///
+    /// Keyed by the address the relay's own listener reports; see the type-level note on per-IP
+    /// limits and TLS termination.
     pub max_hubs_per_ip: usize,
 
     /// Largest number of remote clients attached to one hub slot. At most `MAX_CONFIG_COUNT`.
@@ -320,18 +383,23 @@ pub struct RelayConfig {
     ///
     /// When present the relay terminates `wss://` itself with
     /// [`tokio_rustls::TlsAcceptor`], so the hub id (which now travels inside the control plane)
-    /// is encrypted on the wire. When absent the relay speaks plain `ws://`, which is only
-    /// appropriate behind a terminating proxy or on loopback.
+    /// is encrypted on the wire **and** the relay sees each peer's real source address, which is
+    /// what makes the per-IP limits meaningful. When absent the relay speaks plain `ws://`, which
+    /// is only appropriate behind a terminating proxy or on loopback; behind a plain proxy the
+    /// per-IP limits collapse to one shared bucket, so see the type-level note.
     pub tls: Option<Arc<rustls::ServerConfig>>,
 
     /// Optional allow-list of hub ids that may register.
     ///
-    /// `None` (the default) admits any hub that can prove possession of its identity key, which
-    /// is what a public relay wants. `Some(set)` restricts registration to the listed hub ids,
-    /// which is what a self-hosted or hosted relay wants: it closes the Sybil attack in which an
-    /// attacker proves *their own* keys and fills `max_hubs` (and every per-IP hub slot), leaving
-    /// no room for a real household. A hub id that is not on the list is refused with the same
-    /// coarse reason as a failed proof, so the list is not an enumeration oracle.
+    /// `None` (the [`RelayConfig::default`] value) admits any hub that can prove possession of
+    /// its identity key, which is what a *public* relay wants. `Some(set)` restricts
+    /// registration to the listed hub ids, and it is the **recommended default for a
+    /// self-hosted relay** — see [`RelayConfig::self_hosted`], which is the constructor to reach
+    /// for. It closes the Sybil attack in which an attacker proves *their own* keys and fills
+    /// `max_hubs` (and every per-IP hub slot), leaving no room for a real household; unlike the
+    /// per-IP limits it does not depend on the relay seeing a trustworthy client address. A hub
+    /// id that is not on the list is refused with the same coarse reason as a failed proof, so
+    /// the list is not an enumeration oracle.
     pub allowed_hub_ids: Option<HashSet<String>>,
 }
 
@@ -361,6 +429,37 @@ impl Default for RelayConfig {
 }
 
 impl RelayConfig {
+    /// Bounded defaults for a **self-hosted** relay that serves a known set of households.
+    ///
+    /// This is the constructor an operator running their own relay should reach for, in
+    /// preference to [`RelayConfig::default`]. It is [`RelayConfig::default`] with
+    /// [`RelayConfig::allowed_hub_ids`] set to `allowed_hub_ids`, which is what keeps a
+    /// stranger's hub — however many identity keys that stranger is willing to generate and
+    /// prove — from taking a routing slot, a `max_clients_per_hub` budget or a per-IP hub
+    /// allowance away from a real household. An unlisted hub id is refused with the same coarse
+    /// reason as a failed proof, so the list is not an enumeration oracle.
+    ///
+    /// Every other bound keeps its default, so the result still passes
+    /// [`RelayConfig::validate`]; an operator that needs different bounds (or
+    /// [`RelayConfig::tls`], which is what makes the per-IP limits meaningful) can override
+    /// individual fields:
+    ///
+    /// ```
+    /// # use totem_relay::RelayConfig;
+    /// let config = RelayConfig {
+    ///     max_hubs: 8,
+    ///     ..RelayConfig::self_hosted(["hub-id-one".to_string(), "hub-id-two".to_string()])
+    /// };
+    /// assert!(config.allowed_hub_ids.is_some());
+    /// ```
+    #[must_use]
+    pub fn self_hosted(allowed_hub_ids: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            allowed_hub_ids: Some(allowed_hub_ids.into_iter().collect()),
+            ..Self::default()
+        }
+    }
+
     /// Checks every bound before any I/O happens.
     ///
     /// # Errors
@@ -524,13 +623,21 @@ const MAX_ADMISSION_BUCKETS: usize = 4_096;
 
 /// Normalises a source address to its admission key.
 ///
-/// IPv4 is keyed exactly. IPv6 is keyed by its `/64` prefix, because that is the smallest
-/// prefix a residential or hosting provider hands out: keying an IPv6 address by its exact
-/// `/128` lets one host rotate through `2^64` source addresses inside a single `/64` and walk
-/// straight past every per-IP limit in this module.
+/// The address is **canonicalised first**: an IPv4-mapped IPv6 address (`::ffff:192.0.2.1`) is
+/// folded to its IPv4 form. A dual-stack listener bound to `[::]` reports *every* IPv4 peer as
+/// an IPv4-mapped address, so without this step two unrelated IPv4 households would both land in
+/// the single `::ffff:0:0/64` bucket and one of them could spend the whole per-address allowance
+/// — which is exactly the "one address blocks another" failure the per-IP limits exist to
+/// prevent. Canonicalising also makes `::ffff:192.0.2.1` and `192.0.2.1` the *same* bucket, so a
+/// peer cannot get a second allowance by choosing which form it connects with.
+///
+/// IPv4 is then keyed exactly. A genuine IPv6 address is keyed by its `/64` prefix, because that
+/// is the smallest prefix a residential or hosting provider hands out: keying an IPv6 address by
+/// its exact `/128` lets one host rotate through `2^64` source addresses inside a single `/64`
+/// and walk straight past every per-IP limit in this module.
 #[must_use]
 fn admission_key(ip: IpAddr) -> IpAddr {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V4(v4) => IpAddr::V4(v4),
         IpAddr::V6(v6) => {
             let segments = v6.segments();
@@ -789,14 +896,21 @@ struct HubSlot {
     clients: HashMap<SessionId, mpsc::Sender<Vec<u8>>>,
     /// Aggregate cap on hub-to-client frames for this slot.
     to_client_limiter: FrameRateLimiter,
-    /// Ticket ids this hub's clients have already spent.
-    tickets: TicketIdReplayCache,
 }
 
-/// The whole mutable state of the relay: a hub id to slot map and nothing else.
+/// The whole mutable state of the relay: a hub id to slot map, the ticket replay caches, and
+/// nothing else.
 #[derive(Debug, Default)]
 struct RelayState {
     hubs: HashMap<String, HubSlot>,
+    /// Ticket ids already spent, keyed by hub id and **kept across that hub's reconnects**.
+    ///
+    /// A hub id is permanent and its Ed25519 identity key does not change when the tunnel drops,
+    /// so a ticket it signed before a reconnect verifies just as well after one. Keying the
+    /// cache by hub id rather than by connection is therefore what keeps a captured ticket
+    /// single-use: rebuilding an empty cache on every reconnect would hand an attacker a fresh
+    /// replay window every time the household's tunnel blipped.
+    tickets: HashMap<String, TicketIdReplayCache>,
     next_generation: u64,
 }
 
@@ -1286,7 +1400,6 @@ impl RelayServer {
         let mut limiter = FrameRateLimiter::new(self.config.max_frames_per_second);
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         let mut deadline = tokio::time::Instant::now() + self.config.idle_timeout;
-        let mut last_data_at = tokio::time::Instant::now();
 
         loop {
             let event = tokio::select! {
@@ -1344,19 +1457,14 @@ impl RelayServer {
                                 );
                                 break;
                             }
-                            // Bounded: a keepalive may extend the idle deadline only while the
-                            // connection is still inside its keepalive budget.
-                            if keepalive_may_extend(
-                                last_data_at,
-                                self.config.idle_timeout,
-                            ) {
-                                deadline =
-                                    tokio::time::Instant::now() + self.config.idle_timeout;
-                            }
+                            // A *proven, registered* hub is exempt from
+                            // `KEEPALIVE_IDLE_MULTIPLIER`: its slot is already paid for by an
+                            // identity-key proof, the allow-list and `max_hubs`, and a household
+                            // tunnel is legitimately silent for hours. Keepalives therefore keep
+                            // it alive for as long as it holds the slot.
+                            deadline = tokio::time::Instant::now() + self.config.idle_timeout;
                             continue;
                         }
-                        last_data_at = tokio::time::Instant::now();
-                        deadline = last_data_at + self.config.idle_timeout;
                         if !pace_hub_frame(&mut limiter).await {
                             self.count_dropped();
                             tracing::debug!(
@@ -1369,7 +1477,15 @@ impl RelayServer {
                             .forward_hub_to_client(&hub_id, generation, &bytes)
                             .await
                         {
-                            Forward::Delivered | Forward::Unroutable => {}
+                            Forward::Delivered => {
+                                // Only a frame that actually reached its addressee counts as
+                                // data traffic. A frame naming a session that no longer exists —
+                                // or one whose delivery failed — proves nothing about the hub
+                                // being alive, so it must not reset the idle deadline.
+                                deadline =
+                                    tokio::time::Instant::now() + self.config.idle_timeout;
+                            }
+                            Forward::Unroutable => {}
                             Forward::CloseClient(session_id) => {
                                 self.detach_client(&hub_id, generation, session_id);
                             }
@@ -1404,6 +1520,9 @@ impl RelayServer {
     /// slot keyed by that id can only ever have been proven by the same household. A *new* hub
     /// id is refused when the table is full — an active proven hub is never evicted to make
     /// room.
+    ///
+    /// The hub's ticket replay cache is **not** rebuilt: it lives in [`RelayState::tickets`],
+    /// keyed by hub id, so a ticket spent before this reconnect is still refused after it.
     fn claim_hub_slot(
         &self,
         hub_id: &str,
@@ -1423,6 +1542,10 @@ impl RelayServer {
         let replaced = state.hubs.remove(hub_id);
         if replaced.is_none() && state.hubs.len() >= self.config.max_hubs {
             tracing::debug!(role = "hub", "relay refused a hub: slot table full");
+            return HubRegistration::Refused(REASON_RELAY_AT_CAPACITY);
+        }
+        if !self.reserve_ticket_cache(&mut state, hub_id) {
+            tracing::debug!(role = "hub", "relay refused a hub: ticket replay table full");
             return HubRegistration::Refused(REASON_RELAY_AT_CAPACITY);
         }
 
@@ -1449,13 +1572,44 @@ impl RelayServer {
                 to_hub,
                 clients: HashMap::new(),
                 to_client_limiter: FrameRateLimiter::new(self.config.max_frames_per_second),
-                tickets: TicketIdReplayCache::with_capacity(TICKET_REPLAY_CACHE_CAPACITY),
             },
         );
         HubRegistration::Registered {
             from_hub,
             generation,
         }
+    }
+
+    /// Makes sure `hub_id` has a ticket replay cache, keeping any it already had.
+    ///
+    /// The map is bounded: every cache is pruned of expired ticket ids first, then caches whose
+    /// hub holds no slot are dropped, and if the table is still at its ceiling the registration
+    /// is refused rather than a live household's replay window being forgotten — the same
+    /// fail-closed rule the cache itself and the per-IP admission table follow.
+    fn reserve_ticket_cache(&self, state: &mut RelayState, hub_id: &str) -> bool {
+        if state.tickets.contains_key(hub_id) {
+            return true;
+        }
+        let now_unix = unix_now();
+        for cache in state.tickets.values_mut() {
+            cache.prune(now_unix);
+        }
+        let ceiling = self
+            .config
+            .max_hubs
+            .saturating_add(MAX_RETIRED_TICKET_CACHES);
+        if state.tickets.len() >= ceiling {
+            let RelayState { hubs, tickets, .. } = state;
+            tickets.retain(|id, _| hubs.contains_key(id));
+        }
+        if state.tickets.len() >= ceiling {
+            return false;
+        }
+        state.tickets.insert(
+            hub_id.to_string(),
+            TicketIdReplayCache::with_capacity(TICKET_REPLAY_CACHE_CAPACITY),
+        );
+        true
     }
 
     /// Runs the client side of a rendezvous slot until the socket ends.
@@ -1638,8 +1792,9 @@ impl RelayServer {
     /// cloned out, so the signature check runs without holding the routing-table lock — a peer
     /// spamming invalid tickets cannot serialise every other connection behind its own
     /// verifications. Then the ticket is verified against the **registered** hub's key and the
-    /// relay's own clock, then the ticket id is spent in that hub's replay cache, and only after
-    /// all of that is a `max_clients_per_hub` slot taken.
+    /// relay's own clock, then the ticket id is spent in that hub id's replay cache — which
+    /// outlives any single hub connection, so a reconnect does not reopen the replay window —
+    /// and only after all of that is a `max_clients_per_hub` slot taken.
     fn admit_client(
         &self,
         hub_id: &str,
@@ -1665,24 +1820,34 @@ impl RelayServer {
             }
         };
 
-        let mut state = self.lock_state();
-        let Some(slot) = state.hubs.get_mut(hub_id) else {
+        let mut guard = self.lock_state();
+        let state = &mut *guard;
+        match state.hubs.get(hub_id) {
+            Some(slot) if slot.generation == generation => {}
+            _ => {
+                // Either the slot is gone or the hub reconnected between the lookup and now. The
+                // ticket was issued for the previous connection's registration, so it is refused
+                // rather than honoured against a slot that has not been told about it.
+                return ClientRegistration::Refused;
+            }
+        }
+        // The replay cache is keyed by hub id, not by connection: a ticket spent before the hub
+        // reconnected is still spent afterwards.
+        let Some(tickets) = state.tickets.get_mut(hub_id) else {
+            // Unreachable: `claim_hub_slot` creates the cache before the slot exists.
+            tracing::debug!(role = "client", "relay refused a client: no replay cache");
             return ClientRegistration::Refused;
         };
-        if slot.generation != generation {
-            // The hub reconnected between the lookup and now. The ticket was issued for the
-            // previous connection's registration, so it is refused rather than honoured against
-            // a slot that has not been told about it.
-            return ClientRegistration::Refused;
-        }
-        if slot
-            .tickets
+        if tickets
             .admit(verified.ticket_id(), verified.expires_at_unix(), now_unix)
             .is_err()
         {
             tracing::debug!(role = "client", "relay refused a replayed admission ticket");
             return ClientRegistration::Refused;
         }
+        let Some(slot) = state.hubs.get_mut(hub_id) else {
+            return ClientRegistration::Refused;
+        };
         if slot.clients.len() >= self.config.max_clients_per_hub {
             tracing::debug!(role = "client", "relay refused a client: hub at its client limit");
             return ClientRegistration::Refused;
@@ -2141,10 +2306,11 @@ async fn read_control_frame(
     }
 }
 
-/// Whether a relay-level keepalive may still extend this connection's idle deadline.
+/// Whether a relay-level keepalive may still extend this **client** session's idle deadline.
 ///
 /// The budget is [`KEEPALIVE_IDLE_MULTIPLIER`] idle timeouts measured from the last real data
-/// frame, so keepalives alone can never keep a connection alive without bound.
+/// frame, so keepalives alone can never keep a client session — and the hub slot it holds —
+/// alive without bound. Registered proven hubs are exempt and never call this.
 fn keepalive_may_extend(last_data_at: tokio::time::Instant, idle_timeout: Duration) -> bool {
     let budget = idle_timeout.saturating_mul(KEEPALIVE_IDLE_MULTIPLIER);
     tokio::time::Instant::now().saturating_duration_since(last_data_at) <= budget
@@ -2235,7 +2401,9 @@ mod tests {
     use crate::crypto::{
         sign_hub_challenge, ClientAdmissionTicket, DeviceKeypair, HubKeypair, HubRegistrationProof,
     };
-    use crate::wire::{build_relay_url, encode_client_keepalive, encode_hub_to_client};
+    use crate::wire::{
+        build_relay_url, encode_client_keepalive, encode_hub_keepalive, encode_hub_to_client,
+    };
     use chrono::Duration as ChronoDuration;
     use tokio_tungstenite::connect_async;
     use tokio_tungstenite::MaybeTlsStream;
@@ -2578,6 +2746,35 @@ mod tests {
         assert_eq!(config.max_hubs, 64);
     }
 
+    #[test]
+    fn self_hosted_sets_the_allow_list_and_keeps_every_other_default() {
+        let base = RelayConfig::default();
+        assert!(
+            base.allowed_hub_ids.is_none(),
+            "the plain default is the public-relay shape"
+        );
+
+        let config = RelayConfig::self_hosted(["hub-one".to_string(), "hub-two".to_string()]);
+        let allowed = config
+            .allowed_hub_ids
+            .as_ref()
+            .expect("self_hosted must set the allow-list");
+        assert_eq!(allowed.len(), 2);
+        assert!(allowed.contains("hub-one") && allowed.contains("hub-two"));
+        // Every other bound is untouched, so the result still validates.
+        assert_eq!(config.max_hubs, base.max_hubs);
+        assert_eq!(config.max_clients_per_hub, base.max_clients_per_hub);
+        assert_eq!(config.idle_timeout, base.idle_timeout);
+        assert!(config.validate().is_ok());
+
+        // Any `IntoIterator<Item = String>` works, including a lazily built one.
+        let from_iter = RelayConfig::self_hosted(std::iter::once("only".to_string()));
+        assert_eq!(
+            from_iter.allowed_hub_ids.as_ref().map(HashSet::len),
+            Some(1)
+        );
+    }
+
     // -- per-IP admission ----------------------------------------------------------------
 
     #[test]
@@ -2651,6 +2848,61 @@ mod tests {
         assert!(
             admission.try_admit(other, 8, 1, now),
             "a different /64 is a different bucket"
+        );
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_addresses_are_canonicalised_into_distinct_buckets() {
+        // A dual-stack listener bound to `[::]` reports every IPv4 peer as an IPv4-mapped IPv6
+        // address. Without canonicalisation both of these would key to `::ffff:0:0/64` and one
+        // household could spend the whole per-address allowance for every other household.
+        let mapped_one: IpAddr = "::ffff:192.0.2.1".parse().expect("address");
+        let mapped_two: IpAddr = "::ffff:192.0.2.2".parse().expect("address");
+        let plain_one: IpAddr = "192.0.2.1".parse().expect("address");
+        let plain_two: IpAddr = "192.0.2.2".parse().expect("address");
+
+        assert_ne!(
+            admission_key(mapped_one),
+            admission_key(mapped_two),
+            "two distinct IPv4 peers behind one [::] listener must be distinct buckets"
+        );
+        assert_eq!(
+            admission_key(mapped_one),
+            admission_key(plain_one),
+            "a mapped address and its plain IPv4 form are one bucket, not two"
+        );
+        assert_eq!(admission_key(mapped_two), admission_key(plain_two));
+
+        let mut admission = IpAdmission::default();
+        let now = Instant::now();
+        assert!(admission.try_admit(mapped_one, 8, 8, now));
+        admission.release_connection(mapped_one);
+        assert!(
+            admission.try_admit(mapped_two, 8, 8, now),
+            "a different IPv4 peer behind the same listener must have its own budget"
+        );
+        admission.release_connection(mapped_two);
+        assert!(
+            !admission.try_admit(plain_one, 8, 1, now),
+            "the mapped and plain spellings of one address must share a window"
+        );
+
+        // The property the review asked for, stated directly: two hubs from `::ffff:192.0.2.1`
+        // must not block a hub from `::ffff:192.0.2.2`.
+        let mut hubs = IpAdmission::default();
+        assert!(hubs.reserve_hub(mapped_one, 2));
+        assert!(hubs.reserve_hub(mapped_one, 2));
+        assert!(
+            !hubs.reserve_hub(mapped_one, 2),
+            "the third hub from one address is refused"
+        );
+        assert!(
+            !hubs.reserve_hub(plain_one, 2),
+            "the plain form of that same address is the same bucket"
+        );
+        assert!(
+            hubs.reserve_hub(mapped_two, 2),
+            "two hubs from ::ffff:192.0.2.1 must not block ::ffff:192.0.2.2"
         );
     }
 
@@ -3171,6 +3423,320 @@ mod tests {
             wait_for_close(&mut client, READ_WAIT).await,
             "a keepalive flood must not hold the admission slot open"
         );
+        relay.shutdown().await;
+    }
+
+    // -- idle deadlines, keepalives and junk traffic ---------------------------------------
+
+    /// Pumps hub keepalives until `done` reports true or `wait` elapses.
+    ///
+    /// Assertions about the relay's state must not be raced by the hub simply going quiet, so
+    /// the keepalives keep flowing while the assertion is being made.
+    async fn pump_hub_keepalives_until(
+        ws: &mut TestSocket,
+        keepalive: &[u8],
+        wait: Duration,
+        done: impl Fn() -> bool,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            if done() {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            if ws.send(Message::binary(keepalive.to_vec())).await.is_err() {
+                return false;
+            }
+            if ws.flush().await.is_err() {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_idle_registered_hub_outlives_the_keepalive_budget() {
+        // A proven hub is exempt from KEEPALIVE_IDLE_MULTIPLIER: its slot is already paid for by
+        // an identity-key proof, an allow-list check and a `max_hubs` entry, and a household
+        // tunnel is legitimately silent all night. A client session is still bounded, so the same
+        // span proves both halves of the rule.
+        let idle = Duration::from_millis(100);
+        let budget = idle.saturating_mul(KEEPALIVE_IDLE_MULTIPLIER);
+        let relay = start_relay(RelayConfig {
+            idle_timeout: idle,
+            ..fast_config()
+        })
+        .await
+        .expect("relay starts");
+        let hub = HubKeypair::generate().expect("csprng");
+        let device = DeviceKeypair::generate().expect("csprng");
+        let mut hub_ws = register_hub(relay.addr, &hub).await.expect("registers");
+
+        let mut client = connect_role(relay.addr, RelayRole::Client)
+            .await
+            .expect("connects");
+        send_control_frame(
+            &mut client,
+            &RelayControl::ClientHello {
+                hub_id: hub.hub_id().to_string(),
+                ticket: ticket_for(&hub, &device),
+            },
+        )
+        .await;
+        assert!(matches!(
+            next_control(&mut client).await.expect("admitted"),
+            RelayControl::ClientAdmitted { .. }
+        ));
+        assert!(matches!(
+            next_control(&mut hub_ws).await.expect("joined"),
+            RelayControl::ClientJoined { .. }
+        ));
+
+        let hub_keepalive = encode_hub_keepalive(SessionId::new(0));
+        let client_keepalive = encode_client_keepalive();
+        let started = tokio::time::Instant::now();
+        let mut hub_dropped = false;
+        let mut client_writable = true;
+        while started.elapsed() < budget + Duration::from_millis(400) {
+            hub_ws
+                .send(Message::binary(hub_keepalive.clone()))
+                .await
+                .expect("the hub keepalive is accepted");
+            hub_ws.flush().await.expect("flush");
+            if client_writable
+                && (client
+                    .send(Message::binary(client_keepalive.clone()))
+                    .await
+                    .is_err()
+                    || client.flush().await.is_err())
+            {
+                client_writable = false;
+            }
+            if relay.server.stats().hubs_registered != 1 {
+                hub_dropped = true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            started.elapsed() > budget,
+            "the test must outlast the keepalive budget"
+        );
+        assert!(
+            !hub_dropped,
+            "an idle proven hub sending keepalives must not be dropped after idle_timeout * KEEPALIVE_IDLE_MULTIPLIER"
+        );
+
+        assert!(
+            pump_hub_keepalives_until(&mut hub_ws, &hub_keepalive, READ_WAIT, || relay
+                .server
+                .stats()
+                .clients_connected
+                == 0)
+                .await,
+            "a client that sends nothing but keepalives must still be bounded and dropped"
+        );
+        assert_eq!(
+            relay.server.stats().hubs_registered,
+            1,
+            "the proven hub must still hold its slot"
+        );
+        relay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unroutable_hub_frames_do_not_count_as_data_traffic() {
+        // No client is attached, so every frame names a session that does not exist. Such junk
+        // proves nothing about the hub being alive and must not reset its idle deadline.
+        let idle = Duration::from_millis(300);
+        let relay = start_relay(RelayConfig {
+            idle_timeout: idle,
+            ..fast_config()
+        })
+        .await
+        .expect("relay starts");
+        let hub = HubKeypair::generate().expect("csprng");
+        let mut hub_ws = register_hub(relay.addr, &hub).await.expect("registers");
+
+        let junk = encode_hub_to_client(SessionId::new(9_999), &[1u8, 2, 3]);
+        let started = tokio::time::Instant::now();
+        while started.elapsed() < idle.saturating_mul(4) {
+            if hub_ws.send(Message::binary(junk.clone())).await.is_err() {
+                break;
+            }
+            if hub_ws.flush().await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert!(
+            wait_for_close(&mut hub_ws, READ_WAIT).await,
+            "a stream of unroutable frames must not keep a hub alive"
+        );
+        assert_eq!(relay.server.stats().hubs_registered, 0);
+        assert!(
+            relay.server.stats().frames_unroutable >= 1,
+            "the junk frames must be counted as unroutable"
+        );
+        assert_eq!(
+            relay.server.stats().frames_forwarded, 0,
+            "no junk frame may be counted as delivered traffic"
+        );
+        relay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_hub_that_delivers_real_frames_stays_alive() {
+        // The other half of the rule: a frame the relay actually delivered *is* data traffic and
+        // does reset the idle deadline, so the fix above cannot starve a working hub.
+        let idle = Duration::from_millis(300);
+        let relay = start_relay(RelayConfig {
+            idle_timeout: idle,
+            ..fast_config()
+        })
+        .await
+        .expect("relay starts");
+        let hub = HubKeypair::generate().expect("csprng");
+        let device = DeviceKeypair::generate().expect("csprng");
+        let mut hub_ws = register_hub(relay.addr, &hub).await.expect("registers");
+
+        let mut client = connect_role(relay.addr, RelayRole::Client)
+            .await
+            .expect("connects");
+        send_control_frame(
+            &mut client,
+            &RelayControl::ClientHello {
+                hub_id: hub.hub_id().to_string(),
+                ticket: ticket_for(&hub, &device),
+            },
+        )
+        .await;
+        let session_id = match next_control(&mut client).await.expect("admitted") {
+            RelayControl::ClientAdmitted { session_id, .. } => session_id,
+            other => panic!("expected ClientAdmitted, got {other:?}"),
+        };
+        assert!(matches!(
+            next_control(&mut hub_ws).await.expect("joined"),
+            RelayControl::ClientJoined { .. }
+        ));
+
+        let client_keepalive = encode_client_keepalive();
+        let started = tokio::time::Instant::now();
+        let mut hub_dropped = false;
+        while started.elapsed() < idle.saturating_mul(4) {
+            hub_ws
+                .send(Message::binary(encode_hub_to_client(session_id, &[7u8, 7])))
+                .await
+                .expect("send");
+            hub_ws.flush().await.expect("flush");
+            // Drain the client so its bounded queue cannot fill, and keep it alive with its own
+            // keepalive: this test is about the *hub's* deadline, not the client's.
+            let _ = try_next_binary(&mut client, Duration::from_millis(10)).await;
+            let _ = client.send(Message::binary(client_keepalive.clone())).await;
+            let _ = client.flush().await;
+            if relay.server.stats().hubs_registered != 1 {
+                hub_dropped = true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert!(
+            !hub_dropped,
+            "a hub that keeps delivering real frames must stay registered"
+        );
+        assert_eq!(relay.server.stats().hubs_registered, 1);
+        assert!(relay.server.stats().frames_forwarded >= 1);
+        relay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn self_hosted_config_refuses_a_hub_that_is_not_listed() {
+        // The recommended shape for a relay an operator runs themselves: proving possession of
+        // your own key is no longer enough to take a routing slot.
+        let listed = HubKeypair::generate().expect("csprng");
+        let config = RelayConfig::self_hosted(vec![listed.hub_id().to_string()]);
+        let relay = start_relay(config).await.expect("relay starts");
+
+        let stranger = HubKeypair::generate().expect("csprng");
+        let mut refused = connect_role(relay.addr, RelayRole::Hub)
+            .await
+            .expect("connects");
+        send_control_frame(
+            &mut refused,
+            &RelayControl::HubHello {
+                hub_id: stranger.hub_id().to_string(),
+            },
+        )
+        .await;
+        match next_control(&mut refused).await.expect("a refusal") {
+            // The same coarse reason as a failed proof, so the list is not an oracle.
+            RelayControl::Error { reason } => assert_eq!(reason, REASON_HUB_PROOF_FAILED),
+            other => panic!("expected an error, got {other:?}"),
+        }
+        assert!(wait_for_close(&mut refused, READ_WAIT).await);
+        assert_eq!(relay.server.stats().hubs_registered, 0);
+
+        let _listed = register_hub(relay.addr, &listed)
+            .await
+            .expect("the listed hub registers");
+        assert_eq!(relay.server.stats().hubs_registered, 1);
+        relay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_ticket_spent_before_a_hub_reconnect_is_still_refused_afterwards() {
+        // The replay cache is keyed by hub id, not by connection: a hub id is permanent and its
+        // signing key does not change when the tunnel drops, so rebuilding an empty cache on
+        // reconnect would hand out a fresh replay window every time a household's tunnel blipped.
+        let relay = start_relay(fast_config()).await.expect("relay starts");
+        let hub = HubKeypair::generate().expect("csprng");
+        let device = DeviceKeypair::generate().expect("csprng");
+        let first_hub = register_hub(relay.addr, &hub).await.expect("registers");
+        let ticket = ticket_for(&hub, &device);
+
+        let mut first = connect_role(relay.addr, RelayRole::Client)
+            .await
+            .expect("connects");
+        send_control_frame(
+            &mut first,
+            &RelayControl::ClientHello {
+                hub_id: hub.hub_id().to_string(),
+                ticket: ticket.clone(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            next_control(&mut first).await.expect("admitted"),
+            RelayControl::ClientAdmitted { .. }
+        ));
+
+        // The hub's tunnel drops and it dials back in under the same hub id.
+        drop(first_hub);
+        let _second_hub = register_hub(relay.addr, &hub)
+            .await
+            .expect("re-registers");
+        assert_eq!(relay.server.stats().hubs_registered, 1);
+
+        let mut replay = connect_role(relay.addr, RelayRole::Client)
+            .await
+            .expect("connects");
+        send_control_frame(
+            &mut replay,
+            &RelayControl::ClientHello {
+                hub_id: hub.hub_id().to_string(),
+                ticket,
+            },
+        )
+        .await;
+        match next_control(&mut replay).await.expect("rejected") {
+            RelayControl::ClientRejected { reason } => {
+                assert_eq!(reason, REASON_CLIENT_REJECTED)
+            }
+            other => panic!("expected ClientRejected, got {other:?}"),
+        }
+        assert_eq!(relay.server.stats().tickets_rejected, 1);
         relay.shutdown().await;
     }
 

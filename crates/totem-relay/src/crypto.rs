@@ -14,7 +14,8 @@
 //!    keeps a photographed invite from locking a household out.
 //! 3. [`DeviceKeypair`] / [`DevicePublicKey`] — one Noise static X25519 keypair per enrolled
 //!    client device. The device proves possession of it inside Noise message 3, encrypted, so
-//!    the relay never learns which device connected.
+//!    the relay never sees the device's *key* — but the admission ticket that let the session
+//!    start carries a fixed `device_key_hash`, so the relay can still link sessions by device.
 //! 4. [`HubKeypair`] and [`HubKeyring`] — the two hub keys bound together with a `key_epoch`,
 //!    plus rotation with a grace window for the previous epoch.
 //! 5. [`NoiseInitiator`], [`NoiseResponder`] and [`NoiseTransport`] — the three-message
@@ -59,9 +60,12 @@
 //! This tunnel is **end-to-end encrypted, with metadata visible to the relay**. The relay
 //! sees the hub id a connection claims, source IPs, how many clients a household has, when
 //! each session starts and ends, and — in the padded bucket sizes — a coarse version of each
-//! frame's length. It never sees a plaintext, a bearer token, a device state, or which
-//! enrolled device a session belongs to. Nothing in this crate is "zero-knowledge", and the
-//! module never claims to be.
+//! frame's length. It never sees a plaintext, a bearer token or a device state, and Noise XK
+//! keeps the client's static *key* out of its reach. It does **not** keep the client anonymous:
+//! every admission ticket carries a fixed `SHA-256(device public key)`, which the relay verifies
+//! and forwards to the hub, so a relay can link every session of one device to that device —
+//! across reconnects, and for as long as the device key lives. Nothing in this crate is
+//! "zero-knowledge", and the module never claims to be.
 //!
 //! # Secret hygiene
 //!
@@ -110,7 +114,9 @@ pub const TICKET_ID_LEN: usize = 16;
 /// `XK` means: the initiator (a client device) knows the responder's (the hub's) static key
 /// in advance, and the initiator's own static key is transmitted **encrypted**. That is
 /// exactly the shape this system needs — a client pins the hub from its invite, and the relay
-/// must not learn which device connected.
+/// must not learn the device's key. It does not make the client anonymous to the relay: the
+/// admission ticket that precedes the handshake carries a fixed `device_key_hash`, so sessions
+/// remain linkable per device.
 pub const NOISE_PATTERN: &str = "Noise_XK_25519_ChaChaPoly_SHA256";
 
 /// Prologue mixed into every handshake.
@@ -574,7 +580,9 @@ impl DevicePublicKey {
     /// Returns `SHA-256(public_key)`, the identifier a ticket is bound to.
     ///
     /// Hashing rather than embedding the key keeps a ticket small and means a relay that
-    /// collects tickets does not accumulate a list of device public keys.
+    /// collects tickets does not accumulate a list of device public keys. It is **not** an
+    /// anonymity measure: the hash is stable for the life of the device key, so a relay that
+    /// sees tickets can still link every session of one device together.
     #[must_use]
     pub fn key_hash(&self) -> [u8; KEY_LEN] {
         Sha256::digest(self.0).into()
@@ -613,8 +621,9 @@ impl fmt::Debug for DevicePublicKey {
 /// An enrolled client device's Noise static keypair.
 ///
 /// The device proves possession of this key inside Noise message 3, which is encrypted under
-/// a forward-secret key. The relay therefore forwards the bytes without learning which device
-/// they belong to.
+/// a forward-secret key. The relay therefore forwards the bytes without learning the device's
+/// key — though the admission ticket that admitted the session carries a fixed
+/// [`DevicePublicKey::key_hash`], so the relay can still link a device's sessions to each other.
 pub struct DeviceKeypair {
     inner: NoiseStaticKeypair,
 }

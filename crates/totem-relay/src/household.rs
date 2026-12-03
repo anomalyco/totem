@@ -2874,8 +2874,12 @@ impl HouseholdDirectory {
     /// device, a device whose principal holds no live grants, and a device whose principal may
     /// not use the relay are all refused.
     ///
-    /// The ticket is bound to `SHA-256(device public key)`, so the relay never learns which
-    /// device it admits, and it expires after [`RELAY_TICKET_TTL`].
+    /// The ticket is bound to `SHA-256(device public key)`, and it expires after
+    /// [`RELAY_TICKET_TTL`].
+    ///
+    /// The relay never learns the device's *key* — Noise XK keeps that encrypted — but the
+    /// `device_key_hash` in the ticket is fixed for the life of the device, so a relay can link
+    /// every session of one device to that device. The hash is an identifier, not a cloak.
     ///
     /// # Errors
     ///

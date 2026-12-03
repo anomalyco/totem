@@ -42,12 +42,30 @@
 //! * the **padded bucket size** of each frame and its per-direction counter — never the exact
 //!   length of a payload, because every application payload is padded to a fixed bucket before
 //!   it is sealed;
-//! * per-event timing, which in a home is a strong signal about when people are awake.
+//! * per-event timing, which in a home is a strong signal about when people are awake;
+//! * a stable per-device identifier. Noise XK encrypts the client's static key, so the relay
+//!   never learns a device's *key* — but every admission ticket carries a fixed
+//!   `SHA-256(device public key)`, which the relay verifies and forwards to the hub, so a relay
+//!   can link all of one device's sessions together across reconnects. Tickets are pseudonymous,
+//!   not anonymous.
 //!
 //! It never sees a plaintext HTTP request, a response, a bearer token, a device state or a
 //! schema payload: all of those travel inside AEAD-sealed frames. "End-to-end encrypted,
 //! metadata visible to the relay" is the accurate claim, and it is the one this crate makes.
 //! A deployment that needs the metadata hidden too has to run its own relay.
+//!
+//! # Deployment: per-IP limits need the real client address
+//!
+//! [`RelayConfig::max_connections_per_ip`], [`RelayConfig::max_handshakes_per_ip_per_minute`]
+//! and [`RelayConfig::max_hubs_per_ip`] are keyed by the peer address the relay's own listener
+//! reports (canonicalised, so an IPv4 peer on a dual-stack `[::]` listener gets its own bucket
+//! rather than sharing one `::ffff:0:0/64`). They are only meaningful when TLS terminates
+//! **in** [`RelayServer`] or when a trusted, PROXY-protocol-aware front end preserves the client
+//! address: behind a plain reverse proxy every household shares the proxy's address, so one
+//! busy household can spend the whole per-IP allowance and lock the others out. In that
+//! topology, terminate TLS at the relay or raise the per-IP bounds to match the proxy's fan-in.
+//! [`RelayConfig::allowed_hub_ids`] — see [`RelayConfig::self_hosted`], the recommended
+//! constructor for a self-hosted relay — does not depend on the client address at all.
 //!
 //! # Rules
 //!
