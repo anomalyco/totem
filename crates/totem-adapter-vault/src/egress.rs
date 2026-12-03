@@ -40,7 +40,7 @@ use crate::error::VaultError;
 use crate::network::{
     manifest_allows_host, validate_resolved_ip, DnsResolver, SystemDnsResolver,
 };
-use crate::oauth::OAuthBroker;
+use crate::oauth::{HttpOAuthRefresher, OAuthBroker};
 use crate::secret::{
     find_secret_placeholders, normalize_secret_name, redact_bytes, redact_str, SecretEntry,
     SecretKind, SecretValue,
@@ -123,6 +123,24 @@ impl EgressBroker {
     /// Creates an `EgressBroker` using system DNS and default safety limits.
     pub fn new(store: Arc<VaultStore>) -> Self {
         let oauth = Arc::new(OAuthBroker::disabled(Arc::clone(&store)));
+        Self::with_components(
+            store,
+            oauth,
+            Arc::new(SystemDnsResolver),
+            EgressBrokerConfig::default(),
+        )
+    }
+
+    /// Creates an `EgressBroker` whose OAuth broker refreshes tokens over HTTPS.
+    ///
+    /// This is the production wiring: a sealed [`OAuthCredential`](crate::OAuthCredential) whose
+    /// access token is expiring is refreshed by [`HttpOAuthRefresher`] against its `token_url`,
+    /// and the rotated refresh token is sealed again before the fresh access token is injected.
+    pub fn with_http_oauth(store: Arc<VaultStore>) -> Self {
+        let oauth = Arc::new(OAuthBroker::new(
+            Arc::clone(&store),
+            Arc::new(HttpOAuthRefresher::new()),
+        ));
         Self::with_components(
             store,
             oauth,

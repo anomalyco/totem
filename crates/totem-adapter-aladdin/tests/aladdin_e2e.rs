@@ -408,6 +408,98 @@ async fn boot_fixture() -> Fixture {
 }
 
 #[tokio::test]
+async fn a_dynamically_discovered_door_emits_and_accepts_a_root_command_once_pinned() {
+    let fixture = boot_fixture().await;
+    let harness = &fixture.harness;
+    let adapter_principal =
+        PrincipalId::new("/adapters/aladdin").expect("static principal is valid");
+    let root = PrincipalId::root();
+
+    // A door the adapter was never configured with appears in the cloud's door list.
+    fixture
+        .cloud
+        .doors
+        .lock()
+        .unwrap()
+        .insert("bay-2".to_string(), "closed".to_string());
+
+    harness
+        .emit_clock_tick("/adapters/clock/aladdin-poll", "aladdin-poll", 1)
+        .expect("clock tick 1");
+    fixture
+        .cloud
+        .wait_for_polls(1, Duration::from_secs(5))
+        .await;
+
+    // Wait briefly for the adapter to mount the newly discovered Thing.
+    let bay2_path =
+        totem_adapter_sdk::totem_core::Path::new("/aladdin/doors/bay-2").expect("valid path");
+    for _ in 0..50 {
+        if harness.bus().paths().resolve(&bay2_path).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        harness.bus().paths().resolve(&bay2_path).is_some(),
+        "newly discovered bay-2 door should be mounted on the path tree"
+    );
+
+    // Explicitly pin the newly discovered Critical door (SafetyClass::Critical requires
+    // ThingId pinning before Emit/Request/Receive bypass Ask).
+    for (principal, action) in [
+        (&adapter_principal, BusAction::Emit),
+        (&adapter_principal, BusAction::Receive),
+        (&root, BusAction::Request),
+        (&root, BusAction::Receive),
+    ] {
+        harness
+            .pin_path(
+                principal,
+                action,
+                "/aladdin/doors/bay-2",
+                SchemaPattern::Exact(schemas::cover()),
+            )
+            .expect("pinned bay-2 grant");
+    }
+
+    // Trigger an observation change so the now-pinned door emits a cover fact.
+    fixture
+        .cloud
+        .doors
+        .lock()
+        .unwrap()
+        .insert("bay-2".to_string(), "open".to_string());
+    harness
+        .emit_clock_tick("/adapters/clock/aladdin-poll", "aladdin-poll", 2)
+        .expect("clock tick 2");
+
+    let fact = harness
+        .next_fact_matching(
+            "/aladdin/doors/bay-2",
+            schemas::cover(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("pinned critical door must emit a cover fact");
+    assert_eq!(fact.payload["state"], "open");
+    assert_eq!(fact.payload["position"], 1.0);
+
+    // Root can now command the pinned door.
+    let response = harness
+        .request(
+            "/aladdin/doors/bay-2",
+            schemas::cover(),
+            json!({ "action": "close" }),
+        )
+        .await
+        .expect("root request on the pinned door");
+    assert_eq!(response.payload["state"], "closed");
+    assert_eq!(response.payload["position"], 0.0);
+    assert_eq!(fixture.cloud.command_hits(), 1);
+}
+
+#[tokio::test]
 async fn vault_bearer_auth_poll_diff_tainted_llm_and_critical_ask_e2e() {
     let fixture = boot_fixture().await;
     let harness = &fixture.harness;

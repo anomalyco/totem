@@ -49,7 +49,8 @@ pub mod host;
 pub use codec::{
     cover_request_to_action, door_status_to_cover, validate_door_id, AladdinApiMode, AladdinCodec,
     CloudDoorCommandRequest, CloudDoorListResponse, CloudDoorStatus, CoverPayload,
-    COVER_SCHEMA_TAG, GENIE_DOORS_PATH, LEGACY_DOORS_PATH,
+    GenieDevice, GenieDeviceDoor, GenieDeviceListResponse, GenieDoor, GenieDoorCommandRequest,
+    GenieDoorListResponse, COVER_SCHEMA_TAG, GENIE_DEVICES_PATH, LEGACY_DOORS_PATH,
 };
 
 #[cfg(feature = "host")]

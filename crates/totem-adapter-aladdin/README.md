@@ -16,7 +16,7 @@ Three wire surfaces are implemented, and they are **not** equally trustworthy:
 | Mode | Trust |
 | --- | --- |
 | `AladdinApiMode::LegacyRest` (default) | this crate's own **placeholder** surface, unchanged from earlier releases. Not a vendor path. No command confirmation. |
-| `AladdinApiMode::GenieOAuth2` | the Genie Partner API shape this crate was built to (`/api/v1/doors`, `x-api-key` + OAuth2 bearer). **Not exercised against a live account**, and it does not match the shape the vendor's published partner documentation describes — see "What was verified and what was inferred". |
+| `AladdinApiMode::GenieOAuth2` | the Genie Partner API as the vendor's published partner documentation describes it: device-oriented `GET /devices`, `POST /devices/{id}/doors/{n}/command`, `x-api-key` + OAuth2 bearer. **Not exercised against a live account.** |
 | `AladdinApiMode::GenieMobile` | the Aladdin Connect mobile API Gateway shape this crate was built to (`GET /devices`, `POST /devices/{id}/door/{n}/command`, integer `door_status`, numeric `fault`). **Not exercised against a live account.** |
 
 The credential plumbing around both Genie modes is real and tested end to end against local
@@ -47,8 +47,18 @@ a real vault in the same test, which is exactly what `tests/aladdin_e2e.rs`,
 | Mode | Poll | Command | Status read used to confirm | Credentials |
 | --- | --- | --- | --- | --- |
 | `LegacyRest` (default) | `GET /v1/doors` | `POST /v1/doors/<id>/command` with `{"action":"open"\|"close"\|"stop"}` | none | one bearer handle |
-| `GenieOAuth2` | `GET /api/v1/doors` | `POST /api/v1/doors/<device>/<n>/open` or `…/close` | `GET /api/v1/doors/<device>/<n>` | bearer handle + `x-api-key` handle |
+| `GenieOAuth2` | `GET /devices` | `POST /devices/<device>/doors/<n>/command` with `{"command":"open"\|"close"}` | `GET /devices` | bearer handle + `x-api-key` handle |
 | `GenieMobile` | `GET /devices` | `POST /devices/<device>/door/<n>/command` with `{"command_key":"OpenDoor"\|"CloseDoor"}` | `GET /devices` | bearer handle + `x-api-key` handle |
+
+The Partner API is **device-oriented**: one `GET /devices` returns every device with its doors
+nested. The decoder accepts that shape and also keeps reading a flat `{"doors":[…]}` list from
+earlier fixtures, so a recording made against either revision replays identically. Field names
+follow the vendor (`id`, `index`, `status`, `linkStatus`, `batteryLevel`), with
+`device_id`/`door_number`/`battery_level` accepted as aliases.
+
+The host's `api_base_url` may already carry a version segment (for example `…/v1`). The codec's
+relative paths are **appended** to that base prefix — `https://host/v1` + `/devices` becomes
+`https://host/v1/devices` — never resolved as an absolute path that would replace it.
 
 Both Genie modes address a door by a **device id plus a door number**, while a bus key is a
 single path segment. `DoorRef` is the one place that translation happens: it builds the segment
@@ -168,23 +178,35 @@ not implement it.
 
 ## Setting up a real Genie Aladdin Connect account
 
-The steps below describe the intended deployment. The credential handling in them is real; the
-wire shapes are described under [Status](#status), so work through the incompatibilities before
-enabling this against a live account.
+The steps below describe the intended deployment. The credential handling in them is real, and
+the Partner wire shape matches the published partner documentation, but none of it has been
+exercised against a live account — work through the limitations under [Status](#status) before
+enabling this in production.
 
 1. **Create the OAuth2 client.** Genie onboards partners and issues a client id, a client
    secret, a partner API key and a base API URL. The public partner documentation
    describes the authorization-code flow and the refresh grant (see Sources). Totem does
    not perform the interactive login itself: run the authorization-code exchange once with
    the credentials Genie issued, and keep the resulting refresh token.
-2. **Seal the credentials in the vault.** Register an `OAuthCredential` with
-   `totem_adapter_vault::OAuthBroker::register`, scoped to the adapter's own principal and
-   to the bare secret name behind your handle (for example `secret://genie_oauth` becomes
-   `genie_oauth`). The credential carries the `token_url`, the `client_id`, the access
-   token, the refresh token, the scopes, the `allowed_hosts` it may be injected into, and
-   its `expires_at`. The refresh token stays sealed inside the vault and never enters
-   adapter memory. Seal the partner API key separately as its own secret and name it with
+2. **Seal the credentials in the vault.** Use `totemd vault seal-oauth` for the refresh
+   credential and `totemd vault seal-secret` for the partner API key. The OAuth credential is
+   scoped to the adapter's own principal (`/adapters/aladdin`) and to the bare secret name
+   behind your handle: a handle `secret://aladdin_oauth` is the bare name `aladdin_oauth`, not
+   the slash-separated `adapters/aladdin/oauth` (a `/` is not a legal secret-name byte, and the
+   egress broker rejects such a handle as an invalid placeholder). The credential carries the
+   `token_url`, the `client_id`, the refresh token, the `allowed_hosts` it may be injected
+   into, and an empty/expired access token so the first request refreshes immediately. The
+   refresh token stays sealed inside the vault and never enters adapter memory. Seal the
+   partner API key separately as its own secret and name it with
    `AladdinConfig::with_api_key_secret_handle`.
+
+   ```sh
+   totemd vault seal-oauth --config totem.toml \
+     --adapter /adapters/aladdin --name aladdin_oauth \
+     --token-url https://auth.example.com/oauth2/token \
+     --allowed-host api.example.com \
+     --refresh-token-env TOTEM_GENIE_REFRESH_TOKEN
+   ```
 3. **Point the configuration at the API origin.** Build an `AladdinConfig` with the API
    origin, the opaque `secret://` handles and an egress rule that permits only that host.
    The origin below is a placeholder: the real base API URL is issued by Genie per partner.
@@ -195,20 +217,23 @@ enabling this against a live account.
    use totem_adapter_sdk::totem_core::EgressRule;
 
    let config = AladdinConfig::new(
-       "https://api.aladdinconnect.example.com",
-       "secret://genie_oauth",
-       EgressRule::HostPattern { hosts: vec!["*.aladdinconnect.example.com".to_string()] },
+       "https://partners.example.com/v1",
+       "secret://aladdin_oauth",
+       EgressRule::HostPattern { hosts: vec!["partners.example.com".to_string()] },
    )?
-   .with_api_key_secret_handle("secret://genie_api_key")?
+   .with_api_key_secret_handle("secret://aladdin_api_key")?
    .with_initial_doors(["dev-1-1"])?
    .with_api_mode(AladdinApiMode::GenieOAuth2);
 
    // The API mode, both handles and the confirmation timing travel inside the configuration.
    let interpreter = build_aladdin_adapter_with_broker(
        config,
-       broker, // Arc<EgressBroker> with an OAuthBroker over the same Arc<VaultStore>
+       broker, // Arc<EgressBroker> built with EgressBroker::with_http_oauth over the store
    )?;
    ```
+
+   The base URL above is a placeholder: the real partner base URL is issued per partner. With
+   that base, the poll is `https://partners.example.com/v1/devices`.
 
    `AladdinConfig::into_host_bindings` and `into_parts` deliberately do **not** carry the
    confirmation timing or the friendly path mapping, so a host that assembles bindings itself
@@ -217,17 +242,17 @@ enabling this against a live account.
    A raw token pasted into the configuration is rejected before anything is mounted: both
    handles must be opaque `secret://` references.
 4. **Let the host refresh.** In `GenieOAuth2` mode the handle names a vault-brokered OAuth2
-   credential. When the access token is close to expiry the host's OAuth broker invokes the
-   `OAuthRefresher` it was constructed with, seals whatever that refresher returns (including
-   a rotated refresh token), and injects the result as `Authorization: Bearer <token>`. The
-   adapter only ever names the handle. If no credential is registered for the handle, the poll
-   fails closed with `auth_unavailable` and no request is made at all — there is no
-   unauthenticated fallback.
+   credential. When the access token is close to expiry the host's OAuth broker invokes
+   `totem_adapter_vault::HttpOAuthRefresher`, seals whatever it returns (including a rotated
+   refresh token), and injects the result as `Authorization: Bearer <token>`. The adapter only
+   ever names the handle. If no credential is registered for the handle, the poll fails closed
+   with `auth_unavailable` and no request is made at all — there is no unauthenticated
+   fallback.
 
-   **This crate does not ship a refresher.** `totem-adapter-vault` ships only
-   `DisabledOAuthRefresher`, so a deployment has to supply its own `OAuthRefresher`
-   implementation; the refresh path in this crate's tests is exercised by a test-local
-   refresher, not by production code.
+   `HttpOAuthRefresher` supports both shapes: a JSON-brokered refresh
+   (`{"refresh_token":"…"}` to a broker) when no client id or client secret is configured, and
+   the RFC 6749 form-urlencoded refresh grant otherwise. It refuses a non-HTTPS endpoint other
+   than loopback, never follows redirects, and bounds the request at 15 seconds.
 
 ## What was verified and what was inferred
 
@@ -244,46 +269,40 @@ Verified against the public sources below:
 - door commands are `POST` requests carrying a JSON body;
 - Genie documents an additional API-key header on every call.
 
+- the Partner API is device-oriented: `GET /devices` returns devices, each with nested doors;
+- a door command is `POST /devices/{deviceId}/doors/{doorIndex}/command` with a JSON body
+  `{"command": "open"}` or `{"command": "close"}`;
+- the documented door fields include `id`, `name`, `status`, `link_status` and a battery
+  reading, and the documented link vocabulary includes `connected` and `not_config`;
+- the vendor accepts only `open` and `close` for a door command.
+
 **Inferred, not verified — treat as unconfirmed until checked against a real account:**
 
-- **The `GenieOAuth2` paths.** `/api/v1/doors`, `/api/v1/doors/<device>/<n>` and
-  `POST /api/v1/doors/<device>/<n>/open|close` are the shape this crate was built to. They do
-  **not** match the shape the published partner documentation describes (device-oriented
-  `GET /devices`, `GET /devices/{deviceId}/doors/{doorIndex}` and
-  `POST /devices/{deviceId}/doors/{doorIndex}/command` with `{"command": "open"}`). Reconciling
-  the two — or pointing `GenieMobile` at the real base URL and confirming its `command_key`
-  body — is an open item, not something this crate has done.
 - **The `GenieMobile` body and integers.** `{"command_key":"OpenDoor"|"CloseDoor"}`, the
   `door_status` integer table and the numeric `fault` code come from the integration
   specification this crate was built to, not from the cited vendor documentation.
-- **The response shapes.** `{"doors":[…]}` for the Partner list and
-  `{"devices":[{"device_id":…,"doors":[…]}]}` for the mobile list are this crate's reading of
-  the vendor's device-oriented model; field names such as `device_id`, `door_number`,
-  `link_status` and `battery_level` have not been confirmed against a live response.
 - **The `stopped` state word.** It is not in the published status vocabulary. The codec
   maps it to the midpoint like the other transitional words, which is a reasonable guess
   and not a documented value.
 - **Polling cadence.** Genie recommends webhooks for state synchronisation and discourages
   frequent polling. This adapter is a poll adapter driven by clock ticks; a webhook-shaped
   `StreamAdapter` would be the better long-term fit.
+- **Field spellings beyond the documented ones.** `door_number`/`doorNumber` and
+  `battery_level` are accepted as aliases for `index` and `batteryLevel` so older recordings
+  keep decoding; only the vendor spellings are documented.
 
-### Known incompatibilities with the published vendor API
+### Known limitations of the published vendor API
 
-- **The Partner door list shape is this crate's own reading.** The vendor returns a list of
-  *devices*, each with nested doors; `GenieMobile` decodes exactly that shape, while
-  `GenieOAuth2` decodes a flat `{"doors":[…]}` list. Whichever the real account returns, one
-  of the two modes will need its decoder reconciled.
 - **A command reply is not an answer.** The vendor answers a door command with a bare `200`
   and no body; it only means the command was received, and the real state arrives later. Both
-  Genie modes therefore ignore the reply for the answer and read the door status instead —
+  Genie modes therefore ignore the reply for the answer and re-read the device list instead —
   but that status read is itself a poll, so a real deployment still wants webhooks.
 - **The vendor accepts only `open` and `close`.** `stop` exists only on this crate's
   placeholder `LegacyRest` surface and is rejected before any request on the Genie modes.
-- **No production OAuth refresher ships.** `totem-adapter-vault` ships only
-  `DisabledOAuthRefresher`; the refresh path in this crate is exercised by a test-local
-  `OAuthRefresher` against a mock token endpoint. Refresh is therefore **not** a shipped
-  capability of this crate: a deployment must supply its own refresher.
-- **Confirmation costs requests.** Confirming a command reads the door status every
+- **The base URL may carry a version prefix.** A base of `https://host/v1` plus the codec's
+  `/devices` resolves to `https://host/v1/devices`; the SDK appends the relative path to the
+  base path rather than replacing it.
+- **Confirmation costs requests.** Confirming a command re-reads `GET /devices` every
   `confirm_poll_interval_ms` until the end state is observed, on top of the ordinary poll. The
   vendor documents a default request quota on the order of ten thousand requests per day (plus
   a default rate limit) and recommends webhooks, so keep the poll interval and the clock-driven
@@ -294,17 +313,18 @@ Verified against the public sources below:
 | File | What it proves |
 | --- | --- |
 | `tests/boundary_rules.rs` | the codec stays pure, the host stays the only feature-gated surface, and `[dependencies]` holds no runtime client, server or core |
-| `tests/aladdin_e2e.rs` | the placeholder `LegacyRest` path end to end against a mock cloud that demands a bearer token |
-| `tests/genie_oauth2_e2e.rs` | the Partner surface end to end: two sealed credentials injected by the host, the vault OAuth broker refreshing an expired access token, the recorded `/api/v1` paths, the status/link/battery mapping, the critical Ask flow, a close that is answered only once the device reports `closed`, a `confirmation_timeout`, a `door_reversed`, and fail-closed behaviour with no credential |
+| `tests/aladdin_e2e.rs` | the placeholder `LegacyRest` path end to end against a mock cloud that demands a bearer token, including a dynamically discovered door that emits a Critical `cover@1` fact and accepts a root command |
+| `tests/genie_oauth2_e2e.rs` | the Partner surface end to end: two sealed credentials injected by the host, the shipped `HttpOAuthRefresher` refreshing an expired access token, the device-oriented `/devices` paths, the nested-device status/link/battery mapping, the critical Ask flow, a close that is answered only once the device reports `closed`, a `confirmation_timeout`, a `door_reversed`, and fail-closed behaviour with no credential |
 | `tests/genie_mobile_e2e.rs` | the mobile surface end to end: the integer status and fault mapping, a close confirmed by `door_status 4`, an obstruction that aborts the command with an error and emits the obstruction fact, a `confirmation_timeout`, and both opaque handles in the manifest |
 
-The codec's own unit tests cover the door-reference grammar, both Genie decoders, the
-verification verdict table (including its replay determinism), the friendly path mapping and
-the fact that no mode ever emits a spec carrying a credential, a clock or I/O.
+The codec's own unit tests cover the door-reference grammar, both Genie decoders (nested
+devices, the legacy flat list and the field aliases), the verification verdict table (including
+its replay determinism), the friendly path mapping and the fact that no mode ever emits a spec
+carrying a credential, a clock or I/O.
 
 Both end-to-end files bind their mock servers to an ephemeral loopback port and use
-placeholder tokens, keys and door ids only. Nothing in them proves the vendor's wire shape, and
-the refresh transport is a test-local `OAuthRefresher`, not a shipped one.
+placeholder tokens, keys and door ids only. Nothing in them proves the vendor's wire behaviour
+against a live account.
 
 ## Sources
 

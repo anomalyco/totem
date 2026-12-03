@@ -25,7 +25,7 @@
 //! | Mode | Poll | Command | Status read used to confirm a command |
 //! | --- | --- | --- | --- |
 //! | [`AladdinApiMode::LegacyRest`] | `GET /v1/doors` | `POST /v1/doors/<id>/command` with `{"action":…}` | — (no verification; see below) |
-//! | [`AladdinApiMode::GenieOAuth2`] | `GET /api/v1/doors` | `POST /api/v1/doors/<device>/<n>/open` or `…/close` | `GET /api/v1/doors/<device>/<n>` |
+//! | [`AladdinApiMode::GenieOAuth2`] | `GET /devices` | `POST /devices/<device>/doors/<n>/command` with `{"command":"open"\|"close"}` | `GET /devices` |
 //! | [`AladdinApiMode::GenieMobile`] | `GET /devices` | `POST /devices/<device>/door/<n>/command` with `{"command_key":"OpenDoor"\|"CloseDoor"}` | `GET /devices` |
 //!
 //! [`LegacyRest`](AladdinApiMode::LegacyRest) is **this crate's own placeholder surface**, kept
@@ -69,7 +69,7 @@ pub enum AladdinApiMode {
     #[default]
     LegacyRest,
     /// The Genie Partner API: `x-api-key` plus an OAuth2 bearer token, polled at
-    /// [`GENIE_DOORS_PATH`].
+    /// [`GENIE_DEVICES_PATH`].
     ///
     /// The credential is brokered by `totem-adapter-vault` and injected by the host as
     /// `Authorization: Bearer ...`; the codec never sees it.
@@ -97,8 +97,12 @@ impl AladdinApiMode {
 /// verified vendor path. See the crate README's "Inferred" section.
 pub const LEGACY_DOORS_PATH: &str = "/v1/doors";
 
-/// Door-list poll path of the Genie Partner API ([`GenieOAuth2`](AladdinApiMode::GenieOAuth2)).
-pub const GENIE_DOORS_PATH: &str = "/api/v1/doors";
+/// Device-list poll path of the Genie Partner API ([`GenieOAuth2`](AladdinApiMode::GenieOAuth2)).
+///
+/// The Partner API is device-oriented: one `GET /devices` returns every device with its doors
+/// nested. The host's `api_base_url` may already carry the version prefix (`…/v1`), so this path
+/// is appended to it rather than replacing it.
+pub const GENIE_DEVICES_PATH: &str = "/devices";
 
 /// Device-list poll path of the Aladdin Connect mobile API Gateway
 /// ([`GenieMobile`](AladdinApiMode::GenieMobile)).
@@ -177,10 +181,74 @@ pub struct GenieDoor {
 }
 
 /// Body of the Genie Partner API door-list response.
+///
+/// Kept for compatibility with the flat door list an earlier build of this crate expected; the
+/// current Partner surface nests doors inside devices (see [`GenieDeviceListResponse`]) and both
+/// shapes decode.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenieDoorListResponse {
     /// Every door the credential can see.
     pub doors: Vec<GenieDoor>,
+}
+
+/// One door as the Genie Partner API nests it inside a device.
+///
+/// The vendor names the door index `index` and the battery reading `batteryLevel`; both
+/// `door_number`/`battery_level` spellings are accepted too so a recorded fixture from either
+/// revision decodes identically.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenieDeviceDoor {
+    /// Door index on the device, starting at 1.
+    #[serde(
+        default,
+        alias = "door_number",
+        alias = "doorNumber",
+        alias = "door_index"
+    )]
+    pub index: u32,
+    /// Optional human-readable label. Never used as an identifier.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Vendor status word: `open`, `closed`, `opening`, `closing` or `unknown`.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Vendor link word: `connected`, `paired` or `not_config`.
+    #[serde(default, alias = "linkStatus")]
+    pub link_status: Option<String>,
+    /// Battery percentage reported for a wireless door sensor, when the device reports one.
+    #[serde(default, alias = "batteryLevel")]
+    pub battery_level: Option<u8>,
+}
+
+/// One device as the Genie Partner API reports it, with its doors nested.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenieDevice {
+    /// Cloud-side device identifier.
+    #[serde(default, alias = "device_id", alias = "deviceId")]
+    pub id: String,
+    /// Optional human-readable label. Never used as an identifier.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Device-level status, used only when a nested door omits its own.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Every door the device exposes.
+    #[serde(default)]
+    pub doors: Vec<GenieDeviceDoor>,
+}
+
+/// Body of the Genie Partner API device-list response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenieDeviceListResponse {
+    /// Every device the credential can see.
+    pub devices: Vec<GenieDevice>,
+}
+
+/// Body of a Genie Partner API door command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenieDoorCommandRequest {
+    /// Vendor command verb: `open` or `close`.
+    pub command: String,
 }
 
 /// One door as the Aladdin Connect mobile API Gateway reports it.
@@ -775,7 +843,7 @@ impl AladdinCodec {
     pub const fn doors_path(&self) -> &'static str {
         match self.mode {
             AladdinApiMode::LegacyRest => LEGACY_DOORS_PATH,
-            AladdinApiMode::GenieOAuth2 => GENIE_DOORS_PATH,
+            AladdinApiMode::GenieOAuth2 => GENIE_DEVICES_PATH,
             AladdinApiMode::GenieMobile => GENIE_MOBILE_DEVICES_PATH,
         }
     }
@@ -847,12 +915,15 @@ impl AladdinCodec {
                     ));
                 }
                 let path = format!(
-                    "{}/{}/{}/{action}",
-                    GENIE_DOORS_PATH, door.device_id, door.door_number
+                    "{GENIE_DEVICES_PATH}/{}/doors/{}/command",
+                    door.device_id, door.door_number
                 );
-                // The vendor's actuation endpoints take no parameters; an empty JSON object keeps
-                // the request's content type explicit without inventing a body shape.
-                let spec = HttpSpec::post_json(path, &serde_json::json!({}))?;
+                let spec = HttpSpec::post_json(
+                    path,
+                    &GenieDoorCommandRequest {
+                        command: action.to_string(),
+                    },
+                )?;
                 spec.validate()?;
                 Ok(spec)
             }
@@ -895,12 +966,10 @@ impl AladdinCodec {
         let door_id = self.door_id_from_key(key)?;
         let spec = match self.mode {
             AladdinApiMode::GenieOAuth2 => {
-                let door = DoorRef::parse(&door_id)
+                DoorRef::parse(&door_id)
                     .map_err(|_| AlgebraError::UnknownThing { key: key.clone() })?;
-                HttpSpec::get(format!(
-                    "{}/{}/{}",
-                    GENIE_DOORS_PATH, door.device_id, door.door_number
-                ))
+                // Ownership check only; the Partner API confirms by re-reading `GET /devices`.
+                HttpSpec::get(GENIE_DEVICES_PATH)
             }
             AladdinApiMode::GenieMobile => HttpSpec::get(GENIE_MOBILE_DEVICES_PATH),
             AladdinApiMode::LegacyRest => HttpSpec::get(LEGACY_DOORS_PATH),
@@ -949,23 +1018,15 @@ impl AladdinCodec {
                 Ok(door_status_to_cover(&door.state))
             }
             AladdinApiMode::GenieOAuth2 => {
-                let door: GenieDoor =
-                    serde_json::from_slice(body).map_err(|err| AlgebraError::Decode {
-                        message: err.to_string(),
-                    })?;
                 let expected = DoorRef::parse(&door_id)
                     .map_err(|_| AlgebraError::UnknownThing { key: key.clone() })?;
-                if DoorRef::new(door.device_id.clone(), door.door_number)
-                    .map_err(|_| AlgebraError::UnknownThing { key: key.clone() })?
-                    != expected
-                {
-                    return Err(AlgebraError::UnknownThing { key: key.clone() });
-                }
-                Ok(genie_status_to_cover(
-                    &door.status,
-                    door.link_status.as_deref(),
-                    door.battery_level,
-                ))
+                let doors = genie_doors_from_body(body)?;
+                let cover = doors
+                    .into_iter()
+                    .find(|(door, _)| door == &expected)
+                    .map(|(_, cover)| cover)
+                    .ok_or_else(|| AlgebraError::UnknownThing { key: key.clone() })?;
+                Ok(cover)
             }
             AladdinApiMode::GenieMobile => {
                 let list: MobileDeviceListResponse =
@@ -1059,21 +1120,8 @@ impl PollAdapter for AladdinCodec {
                 }
             }
             AladdinApiMode::GenieOAuth2 => {
-                let list: GenieDoorListResponse =
-                    serde_json::from_slice(body).map_err(|err| AlgebraError::Decode {
-                        message: err.to_string(),
-                    })?;
-                for door in list.doors {
-                    let Ok(door_ref) = DoorRef::new(door.device_id.clone(), door.door_number)
-                    else {
-                        continue;
-                    };
+                for (door_ref, cover) in genie_doors_from_body(body)? {
                     let key = self.thing_key_for_door(&door_ref.key_segment())?;
-                    let cover = genie_status_to_cover(
-                        &door.status,
-                        door.link_status.as_deref(),
-                        door.battery_level,
-                    );
                     deltas.push(self.cover_delta(&key, &cover)?);
                 }
             }
@@ -1258,6 +1306,76 @@ impl PollAdapter for AladdinCodec {
     }
 }
 
+/// Decodes either Partner API list shape into `(door reference, cover)` pairs.
+///
+/// The current vendor surface is device-oriented: `{"devices":[{"id":…,"doors":[…]}]}`. A flat
+/// `{"doors":[{…}]}` list from an earlier revision is still accepted, and so is a single door
+/// object, so a recorded fixture never has to be rewritten to keep decoding. A door with a
+/// hostile device id or an out-of-range index is skipped rather than aborting the whole list.
+///
+/// # Errors
+///
+/// [`AlgebraError::Decode`] when the body is none of the accepted shapes.
+fn genie_doors_from_body(body: &[u8]) -> Result<Vec<(DoorRef, CoverPayload)>, AlgebraError> {
+    if let Ok(list) = serde_json::from_slice::<GenieDeviceListResponse>(body) {
+        let mut doors = Vec::new();
+        for device in list.devices {
+            for door in device.doors {
+                let Ok(door_ref) = DoorRef::new(device.id.clone(), door.index) else {
+                    continue;
+                };
+                let status = door
+                    .status
+                    .as_deref()
+                    .or(device.status.as_deref())
+                    .unwrap_or("unknown");
+                doors.push((
+                    door_ref,
+                    genie_status_to_cover(status, door.link_status.as_deref(), door.battery_level),
+                ));
+            }
+        }
+        return Ok(doors);
+    }
+
+    if let Ok(list) = serde_json::from_slice::<GenieDoorListResponse>(body) {
+        let mut doors = Vec::new();
+        for door in list.doors {
+            let Ok(door_ref) = DoorRef::new(door.device_id, door.door_number) else {
+                continue;
+            };
+            doors.push((
+                door_ref,
+                genie_status_to_cover(
+                    &door.status,
+                    door.link_status.as_deref(),
+                    door.battery_level,
+                ),
+            ));
+        }
+        return Ok(doors);
+    }
+
+    if let Ok(door) = serde_json::from_slice::<GenieDoor>(body) {
+        let door_ref =
+            DoorRef::new(door.device_id, door.door_number).map_err(|_| AlgebraError::Decode {
+                message: "door status response carries an invalid door reference".to_string(),
+            })?;
+        return Ok(vec![(
+            door_ref,
+            genie_status_to_cover(
+                &door.status,
+                door.link_status.as_deref(),
+                door.battery_level,
+            ),
+        )]);
+    }
+
+    Err(AlgebraError::Decode {
+        message: "body is not a Genie device list, door list, or door status".to_string(),
+    })
+}
+
 /// Builds the JSON state value for one cover payload.
 fn cover_value(cover: &CoverPayload) -> Result<serde_json::Value, AlgebraError> {
     serde_json::to_value(cover).map_err(|err| AlgebraError::Encode {
@@ -1298,19 +1416,35 @@ mod tests {
         ]
     }"#;
 
-    /// One recorded Genie Partner API door list.
+    /// One recorded Genie Partner API device list. Field names follow the vendor's device-oriented
+    /// shape (`id`, `index`, `batteryLevel`).
     const GENIE_POLL_FIXTURE: &[u8] = br#"{
+        "devices": [
+            {"id": "dev-1", "name": "Main",
+             "doors": [
+                {"index": 1, "name": "Main", "status": "closed",
+                 "link_status": "connected", "batteryLevel": 92},
+                {"index": 2, "status": "Opening"}
+             ]},
+            {"id": "dev-2", "doors": [
+                {"index": 1, "status": "open", "link_status": "paired"},
+                {"door_number": 2, "status": "closing"}
+            ]},
+            {"id": "dev-3", "doors": [
+                {"index": 1, "status": "unknown", "link_status": "not_config"}
+            ]},
+            {"id": "../escape", "doors": [{"index": 1, "status": "open"}]},
+            {"id": "dev-4", "doors": [{"index": 0, "status": "open"}]},
+            {"id": "dev-5", "doors": [{"index": 4000, "status": "open"}]}
+        ]
+    }"#;
+
+    /// The flat `{"doors": […]}` list an earlier revision decoded, kept as a compatibility
+    /// fixture.
+    const GENIE_FLAT_POLL_FIXTURE: &[u8] = br#"{
         "doors": [
-            {"device_id": "dev-1", "door_number": 1, "name": "Main", "status": "closed",
-             "link_status": "connected", "battery_level": 92},
-            {"device_id": "dev-1", "door_number": 2, "status": "Opening"},
-            {"device_id": "dev-2", "door_number": 1, "status": "open", "link_status": "paired"},
-            {"device_id": "dev-2", "door_number": 2, "status": "closing"},
-            {"device_id": "dev-3", "door_number": 1, "status": "unknown",
-             "link_status": "not_config"},
-            {"device_id": "../escape", "door_number": 1, "status": "open"},
-            {"device_id": "dev-4", "door_number": 0, "status": "open"},
-            {"device_id": "dev-5", "door_number": 4000, "status": "open"}
+            {"device_id": "dev-1", "door_number": 1, "status": "closed",
+             "link_status": "connected", "battery_level": 92}
         ]
     }"#;
 
@@ -1365,7 +1499,7 @@ mod tests {
 
     fn plan(context: &str) -> CommandVerification {
         CommandVerification {
-            spec: HttpSpec::get(GENIE_DOORS_PATH),
+            spec: HttpSpec::get(GENIE_DEVICES_PATH),
             interval_ms: DEFAULT_CONFIRM_POLL_INTERVAL_MS,
             timeout_ms: DEFAULT_CONFIRM_TIMEOUT_MS,
             context: context.to_string(),
@@ -1854,14 +1988,14 @@ mod tests {
     /// Every mode the codec can speak, with the door-list path each one polls.
     const MODES: [(AladdinApiMode, &str); 3] = [
         (AladdinApiMode::LegacyRest, LEGACY_DOORS_PATH),
-        (AladdinApiMode::GenieOAuth2, GENIE_DOORS_PATH),
+        (AladdinApiMode::GenieOAuth2, GENIE_DEVICES_PATH),
         (AladdinApiMode::GenieMobile, GENIE_MOBILE_DEVICES_PATH),
     ];
 
     #[test]
     fn each_mode_polls_and_commands_its_own_surface() {
         assert_eq!(LEGACY_DOORS_PATH, "/v1/doors");
-        assert_eq!(GENIE_DOORS_PATH, "/api/v1/doors");
+        assert_eq!(GENIE_DEVICES_PATH, "/devices");
         assert_eq!(GENIE_MOBILE_DEVICES_PATH, "/devices");
 
         let legacy = AladdinCodec::new();
@@ -1878,17 +2012,25 @@ mod tests {
 
         let partner = AladdinCodec::genie_oauth2();
         assert_eq!(partner.mode(), AladdinApiMode::GenieOAuth2);
-        assert_eq!(partner.doors_path(), "/api/v1/doors");
-        assert_eq!(partner.poll_spec().relative_path, "/api/v1/doors");
+        assert_eq!(partner.doors_path(), "/devices");
+        assert_eq!(partner.poll_spec().relative_path, "/devices");
         let open = partner
             .encode_command(&(), &key("doors/dev-1-1"), command(Some("open"), None, None))
             .expect("command encodes");
-        assert_eq!(open.relative_path, "/api/v1/doors/dev-1/1/open");
+        assert_eq!(open.relative_path, "/devices/dev-1/doors/1/command");
         assert_eq!(open.method.as_str(), "POST");
+        assert_eq!(
+            open.body.as_deref(),
+            Some(br#"{"command":"open"}"#.as_slice())
+        );
         let close = partner
             .encode_command(&(), &key("doors/dev-1-1"), command(None, Some(0.0), None))
             .expect("command encodes");
-        assert_eq!(close.relative_path, "/api/v1/doors/dev-1/1/close");
+        assert_eq!(close.relative_path, "/devices/dev-1/doors/1/command");
+        assert_eq!(
+            close.body.as_deref(),
+            Some(br#"{"command":"close"}"#.as_slice())
+        );
 
         let mobile = AladdinCodec::genie_mobile();
         assert_eq!(mobile.mode(), AladdinApiMode::GenieMobile);
@@ -2050,6 +2192,69 @@ mod tests {
     }
 
     #[test]
+    fn genie_decodes_both_the_nested_device_shape_and_the_flat_door_list() {
+        let codec = AladdinCodec::genie_oauth2();
+
+        let (_, nested) = codec
+            .decode_poll(&(), 200, GENIE_POLL_FIXTURE)
+            .expect("the device-oriented list decodes");
+        assert_eq!(
+            upserts(&nested)[0],
+            (
+                "doors/dev-1-1".to_string(),
+                serde_json::json!({
+                    "position": 0.0,
+                    "state": "closed",
+                    "link_status": "connected",
+                    "battery_level": 92
+                })
+            )
+        );
+
+        let (_, flat) = codec
+            .decode_poll(&(), 200, GENIE_FLAT_POLL_FIXTURE)
+            .expect("the flat door list still decodes");
+        assert_eq!(
+            upserts(&flat),
+            vec![(
+                "doors/dev-1-1".to_string(),
+                serde_json::json!({
+                    "position": 0.0,
+                    "state": "closed",
+                    "link_status": "connected",
+                    "battery_level": 92
+                })
+            )]
+        );
+
+        // `batteryLevel`/`battery_level`, `index`/`door_number` and camel-case aliases all decode.
+        let aliases: &[u8] = br#"{"devices":[{"deviceId":"dev-1","doors":[
+            {"doorNumber":2,"status":"open","linkStatus":"connected","battery_level":7}
+        ]}]}"#;
+        let (_, deltas) = codec
+            .decode_poll(&(), 200, aliases)
+            .expect("aliases decode");
+        assert_eq!(
+            upserts(&deltas),
+            vec![(
+                "doors/dev-1-2".to_string(),
+                serde_json::json!({
+                    "position": 1.0,
+                    "state": "open",
+                    "link_status": "connected",
+                    "battery_level": 7
+                })
+            )]
+        );
+
+        // A body that is none of the accepted shapes is a decode failure, not an empty poll.
+        assert!(matches!(
+            codec.decode_poll(&(), 200, b"{}"),
+            Err(AlgebraError::Decode { .. })
+        ));
+    }
+
+    #[test]
     fn the_mobile_integer_status_table_is_fully_covered() {
         for (code, state, position) in [
             (1_i64, "open", Some(1.0)),
@@ -2181,7 +2386,8 @@ mod tests {
             AladdinCodec::new().poll_spec()
         );
         assert_ne!(AladdinCodec::genie_oauth2(), AladdinCodec::new());
-        assert_ne!(
+        // Both Genie modes read the same device-oriented list path; their command shapes differ.
+        assert_eq!(
             AladdinCodec::genie_mobile().poll_spec(),
             AladdinCodec::genie_oauth2().poll_spec()
         );
@@ -2310,7 +2516,7 @@ mod tests {
         let plan = partner
             .command_verification(&(), &door, &command(Some("close"), None, None))
             .expect("a close declares a plan");
-        assert_eq!(plan.spec.relative_path, "/api/v1/doors/dev-1/1");
+        assert_eq!(plan.spec.relative_path, "/devices");
         assert_eq!(plan.spec.method.as_str(), "GET");
         assert_eq!(plan.context, "close");
         assert_eq!(plan.timeout_ms, DEFAULT_CONFIRM_TIMEOUT_MS);

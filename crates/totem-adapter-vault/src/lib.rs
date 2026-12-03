@@ -27,7 +27,8 @@ pub use network::{
     validate_resolved_ip, DnsResolver, StaticDnsResolver, SystemDnsResolver,
 };
 pub use oauth::{
-    DisabledOAuthRefresher, OAuthBroker, OAuthCredential, OAuthRefresher, RefreshedToken,
+    DisabledOAuthRefresher, HttpOAuthRefresher, OAuthBroker, OAuthCredential, OAuthRefresher,
+    RefreshedToken,
 };
 pub use secret::{
     find_secret_placeholders, host_matches_pattern, is_valid_secret_name, normalize_secret_name,

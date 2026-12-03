@@ -392,6 +392,24 @@ mod tests {
     }
 
     #[test]
+    fn keeps_a_versioned_base_prefix_for_a_device_style_path() {
+        // A vendor base URL often already carries `/v1`; the adapter's relative path must be
+        // appended to it, never replace it (which would silently drop the version segment).
+        for (base_url, expected) in [
+            ("https://host.example/v1", "https://host.example/v1/devices"),
+            ("https://host.example/v1/", "https://host.example/v1/devices"),
+        ] {
+            let request = build_egress_request(
+                &base(base_url),
+                &bindings(base_url),
+                &HttpSpec::get("/devices"),
+            )
+            .expect("build");
+            assert_eq!(request.url, expected);
+        }
+    }
+
+    #[test]
     fn encodes_query_pairs_instead_of_concatenating_them() {
         let base = base("https://api.example.com/");
         let spec = HttpSpec::get("/items")

@@ -115,10 +115,7 @@ use totem_adapter_unifi::{
 };
 use totem_adapter_ups::{build_ups_adapter, UpsAdapterConfig};
 use totem_adapter_vacuum::{build_vacuum_adapter, VacuumConfig};
-use totem_adapter_vault::{
-    DisabledOAuthRefresher, EgressBroker, EgressBrokerConfig, OAuthBroker, SystemDnsResolver,
-    VaultAdapter, VaultStore,
-};
+use totem_adapter_vault::{EgressBroker, VaultAdapter, VaultStore};
 use totem_adapter_voice::{
     CriticalVoicePolicy, IntentAdapter, IntentConfig, IntentTarget, PiperHttpBackend,
     ScriptedWakeSource, SttAdapter, SttBackend, SttConfig, TargetKind, TtsAdapter, TtsBackend,
@@ -646,7 +643,9 @@ impl DaemonRuntime {
                 grants.as_ref(),
                 aladdin,
                 vault_store.as_ref(),
-            )?;
+                config.homekit.as_ref().is_some_and(|hk| hk.enabled),
+            )
+            .await?;
             enabled_adapters.push("aladdin");
         }
 
@@ -1036,16 +1035,11 @@ fn start_vault_adapter(
     let vault_store = VaultStore::encrypted_file(vault.path.clone(), passphrase.as_bytes())
         .map_err(|err| adapter_failed("vault", err))?;
     let vault_store = Arc::new(vault_store);
-    let oauth = Arc::new(OAuthBroker::new(
-        Arc::clone(&vault_store),
-        Arc::new(DisabledOAuthRefresher),
-    ));
-    let egress = Arc::new(EgressBroker::with_components(
-        Arc::clone(&vault_store),
-        Arc::clone(&oauth),
-        Arc::new(SystemDnsResolver),
-        EgressBrokerConfig::default(),
-    ));
+    // The vault adapter, its own egress broker and every other adapter share the live HTTP
+    // refresher, so an OAuth credential sealed with `totemd vault seal-oauth` rotates on the
+    // first request after startup rather than failing closed on a disabled transport.
+    let egress = Arc::new(EgressBroker::with_http_oauth(Arc::clone(&vault_store)));
+    let oauth = Arc::clone(egress.oauth());
     let adapter = Arc::new(VaultAdapter::new(Arc::clone(&vault_store), oauth, egress));
     let principal = start_guarded_root_adapter(supervisor, grants, adapter as Arc<dyn Adapter>)?;
     Ok((principal, vault_store))
@@ -1837,11 +1831,12 @@ fn start_mqtt_adapter(
 /// the opaque `secret://` handles this section names out of the encrypted store, and without it
 /// it falls back to an empty in-memory store so a request fails closed with `auth_unavailable`
 /// instead of dialling unauthenticated.
-fn start_aladdin_adapter(
+async fn start_aladdin_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     aladdin: &crate::config::AladdinSection,
     vault_store: Option<&Arc<VaultStore>>,
+    homekit_enabled: bool,
 ) -> Result<(), DaemonError> {
     let egress = if aladdin.allowed_hosts.is_empty() {
         EgressRule::LocalOnly {
@@ -1897,14 +1892,72 @@ fn start_aladdin_adapter(
             .map_err(|err| adapter_failed("aladdin", err))?;
     }
 
+    // Ensure every operator-configured door (both initial_doors and friendly_paths targets)
+    // is pre-mounted at startup so it can be ThingId-pinned for SafetyClass::Critical cover@1.
+    let prefix_trimmed = aladdin.owned_prefix.trim_end_matches('/');
+    let mut configured_doors: Vec<String> = aladdin.initial_doors.clone();
+    for raw in aladdin.friendly_paths.values() {
+        let abs = if raw.starts_with('/') {
+            raw.clone()
+        } else {
+            format!("{prefix_trimmed}/{}", raw.trim_start_matches('/'))
+        };
+        if !configured_doors.contains(&abs) {
+            configured_doors.push(abs);
+        }
+    }
+
     let config = config
-        .with_initial_doors(aladdin.initial_doors.clone())
+        .with_initial_doors(configured_doors.clone())
         .map_err(|err| adapter_failed("aladdin", err))?;
 
     let broker = egress_broker(vault_store);
-    let app = build_aladdin_adapter_with_broker(config, broker)
+    let app = Arc::new(
+        build_aladdin_adapter_with_broker(config, broker)
+            .map_err(|err| adapter_failed("aladdin", err))?,
+    );
+    let adapter_principal = app.manifest().principal.clone();
+    start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+    app.wait_ready()
+        .await
         .map_err(|err| adapter_failed("aladdin", err))?;
-    start_guarded_root_adapter(supervisor, grants, Arc::new(app) as Arc<dyn Adapter>)?;
+
+    // Pin SafetyClass::Critical cover@1 on every operator-declared door ThingId.
+    let cover_schema = SchemaName::parse("cover@1").expect("static schema is valid");
+    let root = PrincipalId::root();
+    let homekit_principal =
+        PrincipalId::new("/adapters/homekit").expect("static principal is valid");
+    for raw_path in &configured_doors {
+        let abs = if raw_path.starts_with('/') {
+            raw_path.clone()
+        } else {
+            format!("{prefix_trimmed}/{}", raw_path.trim_start_matches('/'))
+        };
+        if let Ok(path) = totem_core::Path::new(&abs) {
+            if let Some(tid) = supervisor.bus().paths().resolve(&path) {
+                let mut pairs: Vec<(&PrincipalId, BusAction)> = vec![
+                    (&adapter_principal, BusAction::Emit),
+                    (&adapter_principal, BusAction::Receive),
+                    (&root, BusAction::Request),
+                    (&root, BusAction::Receive),
+                ];
+                if homekit_enabled {
+                    pairs.push((&homekit_principal, BusAction::Receive));
+                    pairs.push((&homekit_principal, BusAction::Request));
+                }
+                for (principal, action) in pairs {
+                    let _ = grants.add_grant(Grant::new(
+                        principal.clone(),
+                        action,
+                        GrantTarget::Thing(tid),
+                        SchemaPattern::Exact(cover_schema.clone()),
+                        GrantEffect::Allow,
+                        root.clone(),
+                    ));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1953,10 +2006,10 @@ fn start_weather_adapter(
 /// `secret://` handle an Adapter declares resolves to nothing and the request
 /// fails closed with `auth_unavailable` instead of dialling unauthenticated.
 fn egress_broker(vault_store: Option<&Arc<VaultStore>>) -> Arc<EgressBroker> {
-    let store = vault_store
-        .cloned()
-        .unwrap_or_else(|| Arc::new(VaultStore::in_memory()));
-    Arc::new(EgressBroker::new(store))
+    match vault_store {
+        Some(store) => Arc::new(EgressBroker::with_http_oauth(Arc::clone(store))),
+        None => Arc::new(EgressBroker::new(Arc::new(VaultStore::in_memory()))),
+    }
 }
 
 /// Turns a validated `allowed_hosts` / `allowed_cidrs` pair into an [`EgressRule`].

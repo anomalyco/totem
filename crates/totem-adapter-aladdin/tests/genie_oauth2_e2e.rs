@@ -5,21 +5,20 @@
 //!
 //! Everything here runs against local HTTP servers bound to an ephemeral loopback port. Nothing
 //! in this file ever touches a real host, a real account or a real token, and the refresh
-//! transport is a test-local `OAuthRefresher` rather than a shipped one
-//! (`totem-adapter-vault` ships only `DisabledOAuthRefresher`).
+//! transport is the shipped `HttpOAuthRefresher`.
 //!
 //! What it proves:
 //!
-//! 1. a clock tick polls `GET /api/v1/doors`; the vault's OAuth broker detects that the sealed
+//! 1. a clock tick polls `GET /devices`; the vault's OAuth broker detects that the sealed
 //!    access token has expired, invokes the refresher this test configured, seals the rotated
 //!    tokens, and the egress broker injects the fresh token as `Authorization: Bearer …`
 //!    **together with** the separately sealed partner key in `x-api-key`;
 //! 2. the API mode carried by the configuration, and nothing else, puts the mount on the Partner
-//!    surface: every path the mock API recorded starts with `/api/v1` and none starts with `/v1`;
+//!    surface: every path the mock API recorded is the device-oriented `/devices` family;
 //! 3. the vendor status words map onto `cover@1` state and position, `link_status` and
 //!    `battery_level` are carried through, and an `unknown` status claims no position;
 //! 4. `cover@1` is `SafetyClass::Critical`: an operator's unpinned path-glob `Allow` is
-//!    downgraded to `Ask`, an approval performs `POST /api/v1/doors/<device>/<n>/close` and the
+//!    downgraded to `Ask`, an approval performs `POST /devices/<device>/doors/<n>/command` and the
 //!    answer is only produced once the device itself reports `closed`; a denial never reaches the
 //!    API. Separately, a tainted LLM request is denied by the core because this fixture's grant
 //!    carries `deny_tainted_llm`, not because of the safety class;
@@ -34,7 +33,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::routing::{get, post};
@@ -44,7 +42,7 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 
 use totem_adapter_aladdin::codec::{
-    AladdinApiMode, AladdinCodec, CoverPayload, COVER_SCHEMA_TAG, GENIE_DOORS_PATH,
+    AladdinApiMode, AladdinCodec, CoverPayload, COVER_SCHEMA_TAG, GENIE_DEVICES_PATH,
 };
 use totem_adapter_aladdin::host::{
     build_aladdin_adapter_with_broker, AladdinConfig, GENIE_API_HOST_PATTERN,
@@ -56,8 +54,7 @@ use totem_adapter_sdk::totem_core::{
 };
 use totem_adapter_sdk::{schemas, PollAdapter, TestHarness, ThingKey};
 use totem_adapter_vault::{
-    EgressBroker, EgressBrokerConfig, InMemoryVault, OAuthBroker, OAuthCredential, OAuthRefresher,
-    RefreshedToken, SecretEntry, SecretKind, SecretValue, SystemDnsResolver, VaultError, VaultStore,
+    EgressBroker, InMemoryVault, OAuthCredential, SecretEntry, SecretKind, SecretValue, VaultStore,
 };
 
 /// Access token sealed in the vault before the test starts. It is already expired.
@@ -92,12 +89,10 @@ const DOOR_ID: &str = "dev-1-1";
 const DOOR_PATH: &str = "/aladdin/doors/dev-1-1";
 /// Clock path every tick is emitted on.
 const CLOCK_PATH: &str = "/adapters/clock/aladdin-poll";
-/// Path the mock API serves the door list on.
-const PARTNER_DOORS_PATH: &str = "/api/v1/doors";
-/// Path the mock API serves one door's status on.
-const PARTNER_STATUS_PATH: &str = "/api/v1/doors/dev-1/1";
+/// Path the mock API serves the device list on.
+const PARTNER_DEVICES_PATH: &str = "/devices";
 /// Path the mock API serves a close command on.
-const PARTNER_CLOSE_PATH: &str = "/api/v1/doors/dev-1/1/close";
+const PARTNER_CLOSE_PATH: &str = "/devices/dev-1/doors/1/command";
 /// How long the host waits between two status reads in these tests.
 const CONFIRM_INTERVAL: Duration = Duration::from_millis(200);
 /// How long a command may wait for its end state in these tests.
@@ -111,8 +106,6 @@ const REQUEST_DEADLINE_MS: u64 = 20_000;
 
 const BASE64_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
 /// Standard, padded base64 of `input`, so a test can compare against a sealed bundle field.
 fn base64_standard(input: &[u8]) -> String {
@@ -144,35 +137,6 @@ fn base64_standard(input: &[u8]) -> String {
         } else {
             out.push('=');
         }
-    }
-    out
-}
-
-/// Percent-encodes one `application/x-www-form-urlencoded` component.
-fn percent_encode(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for byte in raw.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            out.push('%');
-            out.push(char::from(HEX_DIGITS[usize::from(byte >> 4) % HEX_DIGITS.len()]));
-            out.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f) % HEX_DIGITS.len()]));
-        }
-    }
-    out
-}
-
-/// Builds an `application/x-www-form-urlencoded` body from ordered pairs.
-fn urlencoded_form(pairs: &[(&str, String)]) -> String {
-    let mut out = String::new();
-    for (index, (key, value)) in pairs.iter().enumerate() {
-        if index > 0 {
-            out.push('&');
-        }
-        out.push_str(&percent_encode(key));
-        out.push('=');
-        out.push_str(&percent_encode(value));
     }
     out
 }
@@ -243,80 +207,6 @@ async fn spawn_mock_token_endpoint() -> (String, MockTokenEndpoint) {
     (format!("http://{addr}"), state)
 }
 
-/// Test-local OAuth2 refresh transport: it POSTs a refresh grant to the mock token endpoint.
-struct MockRefresher {
-    client: reqwest::Client,
-}
-
-#[async_trait]
-impl OAuthRefresher for MockRefresher {
-    async fn refresh(&self, credential: &OAuthCredential) -> Result<RefreshedToken, VaultError> {
-        let sealed_refresh = credential
-            .refresh_token
-            .as_ref()
-            .ok_or_else(|| VaultError::OAuthRefreshFailed {
-                secret_name: SECRET_NAME.to_string(),
-                reason: "no refresh token is sealed".to_string(),
-            })?
-            .as_str()
-            .map_err(|err| VaultError::Crypto(err.to_string()))?
-            .to_string();
-
-        let form = urlencoded_form(&[
-            ("grant_type", "refresh_token".to_string()),
-            ("client_id", credential.client_id.clone()),
-            ("refresh_token", sealed_refresh),
-        ]);
-
-        let response = self
-            .client
-            .post(credential.token_url.as_str())
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(form)
-            .send()
-            .await
-            .map_err(|err| VaultError::HttpTransport(err.to_string()))?;
-
-        let status = response.status().as_u16();
-        if !(200..300).contains(&status) {
-            return Err(VaultError::OAuthRefreshFailed {
-                secret_name: SECRET_NAME.to_string(),
-                reason: format!("token endpoint answered HTTP {status}"),
-            });
-        }
-
-        let payload: Value = response
-            .json()
-            .await
-            .map_err(|err| VaultError::HttpTransport(err.to_string()))?;
-
-        let access_token = payload
-            .get("access_token")
-            .and_then(Value::as_str)
-            .ok_or_else(|| VaultError::OAuthRefreshFailed {
-                secret_name: SECRET_NAME.to_string(),
-                reason: "token response carried no access_token".to_string(),
-            })?
-            .to_string();
-
-        let rotated = payload
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .map(|token| SecretValue::from_utf8(token.to_string()));
-
-        let expires_in = payload
-            .get("expires_in")
-            .and_then(Value::as_i64)
-            .unwrap_or(3_600);
-
-        Ok(RefreshedToken {
-            access_token: SecretValue::from_utf8(access_token),
-            refresh_token: rotated,
-            expires_at: Some(Utc::now() + ChronoDuration::seconds(expires_in)),
-        })
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // (b) A mock Genie Partner API that demands both credentials and can script a door's status.
 // ---------------------------------------------------------------------------------------------
@@ -374,14 +264,13 @@ impl DoorSim {
         }
     }
 
-    fn as_json(&self, device_id: &str, door_number: u32) -> Value {
+    fn as_json(&self, door_number: u32) -> Value {
         json!({
-            "device_id": device_id,
-            "door_number": door_number,
+            "index": door_number,
             "name": "Main",
             "status": self.status,
             "link_status": self.link_status,
-            "battery_level": self.battery_level,
+            "batteryLevel": self.battery_level,
         })
     }
 }
@@ -530,7 +419,9 @@ fn authorized(headers: &HeaderMap) -> bool {
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         == Some(expected.as_str())
-        && headers.get("x-api-key").and_then(|value| value.to_str().ok())
+        && headers
+            .get("x-api-key")
+            .and_then(|value| value.to_str().ok())
             == Some(API_KEY_VALUE)
 }
 
@@ -545,47 +436,35 @@ async fn list_doors(
         return Err(StatusCode::UNAUTHORIZED);
     }
     state.poll_hits.fetch_add(1, Ordering::SeqCst);
-
-    let doors: Vec<Value> = state
-        .doors
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .iter()
-        .map(|(key, door)| {
-            let (device_id, number) = key.split_once('/').unwrap_or((DEVICE_ID, "1"));
-            door.as_json(device_id, number.parse().unwrap_or(DOOR_NUMBER))
-        })
-        .collect();
-
-    Ok(Json(json!({ "doors": doors })))
-}
-
-async fn door_status(
-    State(state): State<MockGenieApi>,
-    AxumPath((device_id, door_number)): AxumPath<(String, u32)>,
-    uri: Uri,
-    headers: HeaderMap,
-) -> Result<Json<Value>, StatusCode> {
-    state.record_path(uri.path());
-    state.record_credentials(&headers);
-    if !authorized(&headers) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
     state.status_hits.fetch_add(1, Ordering::SeqCst);
 
-    let key = format!("{device_id}/{door_number}");
+    let mut devices: std::collections::BTreeMap<String, Vec<Value>> =
+        std::collections::BTreeMap::new();
     let mut doors = state
         .doors
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let door = doors.get_mut(&key).ok_or(StatusCode::NOT_FOUND)?;
+    for (key, door) in doors.iter_mut() {
+        let (device_id, number) = key.split_once('/').unwrap_or((DEVICE_ID, "1"));
+        let door_number = number.parse().unwrap_or(DOOR_NUMBER);
     door.next_status();
-    Ok(Json(door.as_json(&device_id, door_number)))
+        devices
+            .entry(device_id.to_string())
+            .or_default()
+            .push(door.as_json(door_number));
+    }
+
+    let devices: Vec<Value> = devices
+        .into_iter()
+        .map(|(id, doors)| json!({ "id": id, "name": "Garage", "doors": doors }))
+        .collect();
+
+    Ok(Json(json!({ "devices": devices })))
 }
 
 async fn door_command(
     State(state): State<MockGenieApi>,
-    AxumPath((device_id, door_number, verb)): AxumPath<(String, u32, String)>,
+    AxumPath((device_id, door_number)): AxumPath<(String, u32)>,
     uri: Uri,
     headers: HeaderMap,
     body: String,
@@ -601,6 +480,12 @@ async fn door_command(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(body.clone());
 
+    let command: Value = serde_json::from_str(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let verb = command
+        .get("command")
+        .and_then(Value::as_str)
+        .ok_or(StatusCode::BAD_REQUEST)?;
+
     let key = format!("{device_id}/{door_number}");
     let mut doors = state
         .doors
@@ -609,7 +494,7 @@ async fn door_command(
     let door = doors.get_mut(&key).ok_or(StatusCode::NOT_FOUND)?;
 
     // The command is *accepted*: the door starts moving, and only later reaches its end state.
-    match verb.as_str() {
+    match verb {
         "open" => {
             let scripted = door.open_script.clone();
             door.accept_command(scripted, &["opening", "open"]);
@@ -621,7 +506,7 @@ async fn door_command(
         _ => return Err(StatusCode::BAD_REQUEST),
     }
 
-    Ok(Json(door.as_json(&device_id, door_number)))
+    Ok(Json(json!({})))
 }
 
 /// Records any request the adapter made that is not part of the Partner surface.
@@ -633,13 +518,9 @@ async fn record_unexpected(State(state): State<MockGenieApi>, uri: Uri) -> Statu
 async fn spawn_mock_genie_api(initial_state: &str) -> (String, MockGenieApi) {
     let state = MockGenieApi::with_door(initial_state);
     let app = Router::new()
-        .route(PARTNER_DOORS_PATH, get(list_doors))
+        .route(PARTNER_DEVICES_PATH, get(list_doors))
         .route(
-            "/api/v1/doors/{device_id}/{door_number}",
-            get(door_status),
-        )
-        .route(
-            "/api/v1/doors/{device_id}/{door_number}/{verb}",
+            "/devices/{device_id}/doors/{door_number}/command",
             post(door_command),
         )
         .fallback(record_unexpected)
@@ -682,18 +563,9 @@ async fn boot(initial_state: &str, register_credential: bool) -> Fixture {
     let harness = TestHarness::new();
 
     let store = Arc::new(VaultStore::with_backend(Box::new(InMemoryVault::new())));
-    let oauth = Arc::new(OAuthBroker::new(
-        Arc::clone(&store),
-        Arc::new(MockRefresher {
-            client: reqwest::Client::new(),
-        }),
-    ));
-    let broker = Arc::new(EgressBroker::with_components(
-        Arc::clone(&store),
-        Arc::clone(&oauth),
-        Arc::new(SystemDnsResolver),
-        EgressBrokerConfig::default(),
-    ));
+    // The shipped refresh transport, wired exactly as the daemon wires it.
+    let broker = Arc::new(EgressBroker::with_http_oauth(Arc::clone(&store)));
+    let oauth = Arc::clone(broker.oauth());
 
     // The API mode, both credential handles and the confirmation timing all travel inside the
     // configuration; nothing here names a mode for the interpreter builder.
@@ -879,8 +751,8 @@ async fn vault_broker_refreshes_an_expired_access_token_and_injects_both_credent
     let codec = AladdinCodec::genie_oauth2();
     assert!(matches!(codec.mode(), AladdinApiMode::GenieOAuth2));
     let poll_spec = codec.poll_spec();
-    assert_eq!(poll_spec.relative_path, GENIE_DOORS_PATH);
-    assert_eq!(poll_spec.relative_path, "/api/v1/doors");
+    assert_eq!(poll_spec.relative_path, GENIE_DEVICES_PATH);
+    assert_eq!(poll_spec.relative_path, "/devices");
     poll_spec
         .validate()
         .expect("the partner poll spec is host-safe");
@@ -894,7 +766,7 @@ async fn vault_broker_refreshes_an_expired_access_token_and_injects_both_credent
             },
         )
         .expect("the partner command encodes");
-    assert_eq!(command_spec.relative_path, "/api/v1/doors/dev-1/1/open");
+    assert_eq!(command_spec.relative_path, "/devices/dev-1/doors/1/command");
     command_spec
         .validate()
         .expect("the partner command spec is host-safe");
@@ -983,8 +855,8 @@ async fn vault_broker_refreshes_an_expired_access_token_and_injects_both_credent
 
     let paths = fixture.api.requested_paths();
     assert!(
-        paths.iter().any(|path| path == PARTNER_DOORS_PATH),
-        "the poll must hit /api/v1/doors, saw {paths:?}"
+        paths.iter().any(|path| path == PARTNER_DEVICES_PATH),
+        "the poll must hit /devices, saw {paths:?}"
     );
     assert!(
         paths.iter().all(|path| !path.starts_with("/v1")),
@@ -993,7 +865,7 @@ async fn vault_broker_refreshes_an_expired_access_token_and_injects_both_credent
 }
 
 // ---------------------------------------------------------------------------------------------
-// 2. The configuration alone selects the wire: the API records /api/v1 paths only.
+// 2. The configuration alone selects the wire: the API records /devices paths only.
 // ---------------------------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1015,7 +887,7 @@ async fn the_configured_api_mode_puts_the_mount_on_the_partner_surface() {
         "the mount must have reached the mock API"
     );
     assert!(
-        paths.iter().all(|path| path.starts_with("/api/v1")),
+        paths.iter().all(|path| path.starts_with("/devices")),
         "every recorded path must be on the Partner surface, saw {paths:?}"
     );
 }
@@ -1188,16 +1060,18 @@ async fn genie_critical_commands_ask_first_and_are_answered_only_by_the_observed
     );
     assert_eq!(
         fixture.api.last_command_body().as_deref(),
-        Some("{}"),
-        "the Partner actuation endpoint takes no parameters"
+        Some("{\"command\":\"open\"}"),
+        "the Partner actuation endpoint takes a command verb"
     );
     let paths = fixture.api.requested_paths();
     assert!(
-        paths.iter().any(|path| path == "/api/v1/doors/dev-1/1/open"),
+        paths
+            .iter()
+            .any(|path| path == "/devices/dev-1/doors/1/command"),
         "the command must be POSTed to the Partner open path, saw {paths:?}"
     );
     assert!(
-        paths.iter().any(|path| path == PARTNER_STATUS_PATH),
+        paths.iter().any(|path| path == PARTNER_DEVICES_PATH),
         "the confirmation must read the door status, saw {paths:?}"
     );
 
@@ -1219,9 +1093,17 @@ async fn genie_critical_commands_ask_first_and_are_answered_only_by_the_observed
     assert_eq!(fixture.api.command_hits(), 2);
     let paths = fixture.api.requested_paths();
     assert_eq!(
-        paths.iter().filter(|path| *path == PARTNER_CLOSE_PATH).count(),
-        1,
-        "one close command, saw {paths:?}"
+        paths
+            .iter()
+            .filter(|path| *path == PARTNER_CLOSE_PATH)
+            .count(),
+        2,
+        "one open and one close command share the Partner command path, saw {paths:?}"
+    );
+    assert_eq!(
+        fixture.api.last_command_body().as_deref(),
+        Some("{\"command\":\"close\"}"),
+        "the second command must be a close"
     );
 
     // (d) A denied Ask never reaches the API.
@@ -1508,17 +1390,17 @@ fn partner_configuration_keeps_opaque_handles_and_the_critical_cover_schema() {
         .build_egress_request(&AladdinCodec::genie_oauth2().poll_spec())
         .expect("the partner poll spec is host-safe");
     assert!(
-        genie_poll.url.ends_with(PARTNER_DOORS_PATH),
+        genie_poll.url.ends_with(PARTNER_DEVICES_PATH),
         "unexpected partner poll URL {}",
         genie_poll.url
     );
     assert!(
-        !genie_poll.url.ends_with("/v1/doors") || genie_poll.url.contains("/api/v1/doors"),
+        !genie_poll.url.ends_with("/v1/doors"),
         "the partner poll must never reach the placeholder surface: {}",
         genie_poll.url
     );
     assert!(
-        genie_poll.url.ends_with(PARTNER_DOORS_PATH),
+        genie_poll.url.ends_with(PARTNER_DEVICES_PATH),
         "unexpected partner poll URL {}",
         genie_poll.url
     );

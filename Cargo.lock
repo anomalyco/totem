@@ -4224,6 +4224,7 @@ dependencies = [
  "ipnet",
  "parking_lot",
  "rand_core 0.6.4",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",

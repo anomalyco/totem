@@ -21,16 +21,18 @@
 //!
 //! - [`AladdinApiMode::LegacyRest`] polls `/v1/doors`, this crate's own placeholder REST surface.
 //!   It is the default, so every existing deployment keeps its behaviour.
-//! - [`AladdinApiMode::GenieOAuth2`] is an OAuth2-bearer-token mode that polls `/v2/doors`, again
-//!   this crate's own placeholder surface. Neither path is a verified vendor path.
+//! - [`AladdinApiMode::GenieOAuth2`] is the Genie Partner API: an OAuth2 bearer token plus the
+//!   partner `x-api-key`, polling the device-oriented `GET /devices` and commanding
+//!   `POST /devices/<device>/doors/<n>/command`. The host's base URL may already carry the
+//!   version prefix; the codec's relative paths are appended to it.
 //!
 //! In `GenieOAuth2` mode the handle in [`AladdinConfig::secret_handle`] names an OAuth2
 //! credential brokered by `totem-adapter-vault`. The host's vault broker refreshes that
 //! credential's access token and injects the result as `Authorization: Bearer <token>` on the
 //! adapter's behalf. The refresh token never leaves the vault and the access token never enters
 //! the adapter: the codec only ever sees the opaque `secret://` handle. The wire shape of this
-//! mode — paths, request body field and status words — is still to be confirmed against the
-//! vendor documentation; see the crate README's "Sources" and "Inferred" sections.
+//! mode — paths, request body field and status words — follows the vendor's published partner
+//! documentation; see the crate README's "Sources" section.
 //!
 //! # The API mode is not carried by the bindings
 //!

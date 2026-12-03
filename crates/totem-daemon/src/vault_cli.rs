@@ -1,0 +1,232 @@
+//! `totemd vault` subcommands: seal a static secret or an OAuth credential into the encrypted
+//! vault, and list the sealed metadata.
+//!
+//! # Naming convention
+//!
+//! A secret is always keyed by `(adapter_id, secret_name)`:
+//!
+//! - `--adapter` is the full principal path the adapter runs as, for example
+//!   `/adapters/aladdin`;
+//! - `--name` is the **bare** secret name, for example `aladdin_oauth`.
+//!
+//! An adapter passes `Authorization: Bearer secret://aladdin_oauth`; the egress broker strips
+//! the `secret://` prefix and looks up `(manifest.principal, "aladdin_oauth")`. It does **not**
+//! treat a slash-separated handle (`secret://adapters/aladdin/oauth`) as a path: `/` is not a
+//! legal secret-name byte, so such a handle is refused as an invalid placeholder. The name
+//! sealed here must therefore be exactly the bare name behind the handle, for exactly the
+//! adapter's principal.
+//!
+//! Secret values are read from an environment variable or stdin, never from a command-line
+//! flag, so they do not appear in the process list or shell history.
+
+use std::io::Read as _;
+use std::path::Path;
+
+use chrono::{Duration as ChronoDuration, Utc};
+use serde_json::{json, Value};
+use totem_adapter_vault::{
+    is_valid_secret_name, OAuthBroker, OAuthCredential, SecretEntry, SecretKind, SecretValue,
+    VaultStore,
+};
+use totem_core::PrincipalId;
+use zeroize::Zeroizing;
+
+use crate::config::DaemonConfig;
+
+/// CLI result carrying a JSON report for `main` to print.
+pub type VaultCliResult = Result<Value, Box<dyn std::error::Error>>;
+
+/// Seals one static secret (`api-key`, `bearer-token` or `password`) into the vault.
+///
+/// The value comes from `value_env` when set, otherwise from stdin. It is rejected when empty.
+pub fn seal_secret(
+    config_path: &Path,
+    adapter: &str,
+    name: &str,
+    kind: &str,
+    allowed_hosts: &[String],
+    value_env: Option<&str>,
+) -> VaultCliResult {
+    let principal = adapter_principal(adapter)?;
+    validate_secret_name(name)?;
+    validate_hosts(allowed_hosts)?;
+    let secret_kind = secret_kind_from_arg(kind)?;
+    let value = read_secret(value_env, "secret value")?;
+
+    let store = open_vault(config_path)?;
+    store.put(SecretEntry::new(
+        principal.clone(),
+        name,
+        allowed_hosts.to_vec(),
+        secret_kind.clone(),
+        SecretValue::from_utf8(value.as_str().to_string()),
+        None,
+    ))?;
+
+    Ok(json!({
+        "stored": {
+            "adapter": principal.to_string(),
+            "name": name,
+            "kind": secret_kind.kind_label(),
+            "allowed_hosts": allowed_hosts,
+        }
+    }))
+}
+
+/// Seals one OAuth 2.0 credential into the vault.
+///
+/// The refresh token (and optional client secret) come from an environment variable or stdin.
+/// The stored access token is empty and already expired, so the first request after startup
+/// triggers a refresh through the shipped `HttpOAuthRefresher` and seals the rotated tokens.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_oauth(
+    config_path: &Path,
+    adapter: &str,
+    name: &str,
+    token_url: &str,
+    allowed_hosts: &[String],
+    client_id: Option<&str>,
+    client_secret_env: Option<&str>,
+    refresh_token_env: Option<&str>,
+) -> VaultCliResult {
+    let principal = adapter_principal(adapter)?;
+    validate_secret_name(name)?;
+    validate_hosts(allowed_hosts)?;
+    if !(token_url.starts_with("https://")
+        || token_url.starts_with("http://127.0.0.1")
+        || token_url.starts_with("http://[::1]")
+        || token_url.starts_with("http://localhost"))
+    {
+        return Err("token_url must use https://, or a loopback http:// origin".into());
+    }
+
+    let refresh_token = read_secret(refresh_token_env, "refresh token")?;
+    let client_secret = client_secret_env
+        .map(|env| read_secret(Some(env), "client secret"))
+        .transpose()?;
+
+    let store = open_vault(config_path)?;
+    let credential = OAuthCredential {
+        token_url: token_url.to_string(),
+        client_id: client_id.unwrap_or_default().to_string(),
+        client_secret: client_secret
+            .map(|secret| SecretValue::from_utf8(secret.as_str().to_string())),
+        // Empty and already expired: the first resolve refreshes before injecting anything.
+        access_token: SecretValue::from_utf8(""),
+        refresh_token: Some(SecretValue::from_utf8(refresh_token.as_str().to_string())),
+        scopes: Vec::new(),
+        allowed_hosts: allowed_hosts.to_vec(),
+        expires_at: Some(Utc::now() - ChronoDuration::seconds(1)),
+    };
+    OAuthBroker::disabled(std::sync::Arc::new(store)).store_credential(
+        principal.clone(),
+        name,
+        credential,
+    )?;
+
+    Ok(json!({
+        "stored": {
+            "adapter": principal.to_string(),
+            "name": name,
+            "kind": "oauth_token",
+            "token_url": token_url,
+            "allowed_hosts": allowed_hosts,
+            "access_token": "refresh_on_first_use",
+        }
+    }))
+}
+
+/// Lists sealed secret metadata only: never a value, a token or a client secret.
+pub fn list(config_path: &Path) -> VaultCliResult {
+    let store = open_vault(config_path)?;
+    let mut secrets = Vec::new();
+    for metadata in store.list_metadata(None)? {
+        secrets.push(json!({
+            "adapter": metadata.adapter_id.to_string(),
+            "name": metadata.secret_name,
+            "kind": metadata.kind.kind_label(),
+        }));
+    }
+    Ok(json!({ "secrets": secrets }))
+}
+
+fn open_vault(config_path: &Path) -> Result<VaultStore, Box<dyn std::error::Error>> {
+    let config = DaemonConfig::load(config_path)?;
+    let section = config
+        .vault
+        .as_ref()
+        .filter(|section| section.enabled)
+        .ok_or("the configuration has no enabled [vault] section")?;
+    let passphrase = section
+        .passphrase
+        .as_deref()
+        .filter(|passphrase| !passphrase.trim().is_empty())
+        .ok_or("vault.passphrase is not set (use an ${ENV_VAR} placeholder)")?;
+    VaultStore::encrypted_file(section.path.clone(), passphrase.as_bytes()).map_err(Into::into)
+}
+
+fn adapter_principal(adapter: &str) -> Result<PrincipalId, Box<dyn std::error::Error>> {
+    PrincipalId::new(adapter).map_err(Into::into)
+}
+
+fn validate_secret_name(name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if is_valid_secret_name(name) {
+        Ok(())
+    } else {
+        Err(format!(
+            "--name '{name}' is not a valid bare vault secret name; \
+             a handle like secret://adapters/aladdin/oauth resolves to an invalid name, \
+             so pass the bare name used after secret:// (for example aladdin_oauth)"
+        )
+        .into())
+    }
+}
+
+fn validate_hosts(hosts: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if hosts.is_empty() {
+        return Err("at least one --allowed-host is required".into());
+    }
+    if hosts.iter().any(|host| host.trim().is_empty()) {
+        return Err("--allowed-host must not be empty".into());
+    }
+    Ok(())
+}
+
+fn secret_kind_from_arg(kind: &str) -> Result<SecretKind, Box<dyn std::error::Error>> {
+    match kind {
+        "api-key" => Ok(SecretKind::StaticToken),
+        "bearer-token" => Ok(SecretKind::CloudToken),
+        "password" => Ok(SecretKind::StaticToken),
+        other => Err(format!(
+            "unsupported --kind '{other}' (expected api-key, bearer-token or password)"
+        )
+        .into()),
+    }
+}
+
+/// Reads a secret from `env_name`, or from stdin when no variable is named.
+///
+/// Only a trailing newline is removed; internal spaces are preserved. An empty value is
+/// rejected instead of sealing a credential that could never work.
+fn read_secret(
+    env_name: Option<&str>,
+    label: &str,
+) -> Result<Zeroizing<String>, Box<dyn std::error::Error>> {
+    let mut value = match env_name {
+        Some(name) => Zeroizing::new(std::env::var(name).map_err(|_| {
+            format!("environment variable {name} is not set (refusing to read {label} from a flag)")
+        })?),
+        None => {
+            let mut buffer = Zeroizing::new(String::new());
+            std::io::stdin().read_to_string(&mut buffer)?;
+            buffer
+        }
+    };
+    while value.ends_with(['\r', '\n']) {
+        value.pop();
+    }
+    if value.is_empty() {
+        return Err(format!("{label} is empty").into());
+    }
+    Ok(value)
+}

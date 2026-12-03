@@ -23,6 +23,12 @@ use crate::secret::{
 };
 use crate::store::VaultStore;
 
+/// Default lifetime assumed when a token endpoint omits `expires_in`, in seconds.
+const DEFAULT_ACCESS_TOKEN_TTL_SECS: u64 = 3000;
+
+/// Upper bound on an accepted `expires_in`, so a hostile value cannot overflow the clock.
+const MAX_ACCESS_TOKEN_TTL_SECS: u64 = 3_155_760_000;
+
 /// Refresh lead time before `expires_at` when an access token is proactively refreshed.
 const DEFAULT_REFRESH_SKEW_SECS: i64 = 30;
 
@@ -148,6 +154,161 @@ impl OAuthRefresher for DisabledOAuthRefresher {
     }
 }
 
+/// Generic HTTP OAuth 2.0 refresh transport.
+///
+/// Supports the two refresh shapes Totem deployments actually meet:
+///
+/// - **JSON-brokered refresh** — when the credential names neither a client id nor a client
+///   secret, the refresh token is POSTed as `{"refresh_token":"<rt>"}` with
+///   `Content-Type: application/json`. A vault broker that front-ends the vendor's token
+///   endpoint accepts this shape.
+/// - **RFC 6749 refresh grant** — otherwise the standard form-urlencoded body
+///   (`grant_type=refresh_token`, `refresh_token`, `client_id`, optional `client_secret`) is
+///   POSTed.
+///
+/// The token endpoint must be `https://`, or a loopback `http://127.0.0.1`, `http://[::1]` or
+/// `http://localhost` origin so local tests can use a mock server. Redirects are never followed
+/// and the request is bounded by a 15-second timeout, so a hostile endpoint cannot bounce the
+/// sealed refresh token to another origin.
+pub struct HttpOAuthRefresher {
+    client: reqwest::Client,
+}
+
+impl Default for HttpOAuthRefresher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HttpOAuthRefresher {
+    /// Builds the redirect-refusing, 15-second client used by every refresh.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the process-wide TLS backend cannot build a client at all, which is a
+    /// startup misconfiguration rather than a per-request failure.
+    #[must_use]
+    pub fn new() -> Self {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .expect("reqwest client for OAuth refresh should build");
+        Self { client }
+    }
+}
+
+#[async_trait]
+impl OAuthRefresher for HttpOAuthRefresher {
+    async fn refresh(&self, credential: &OAuthCredential) -> Result<RefreshedToken, VaultError> {
+        let token_url = credential.token_url.trim();
+        if !is_allowed_token_url(token_url) {
+            return Err(refresh_failed(
+                "token_url must use https://, or loopback http:// for a local endpoint",
+            ));
+        }
+
+        let refresh_token = credential
+            .refresh_token
+            .as_ref()
+            .ok_or_else(|| refresh_failed("no refresh token is sealed"))?
+            .as_str()
+            .map_err(|err| refresh_failed(&err.to_string()))?
+            .to_string();
+
+        let request = if credential.client_id.is_empty() && credential.client_secret.is_none() {
+            self.client
+                .post(token_url)
+                .json(&serde_json::json!({ "refresh_token": refresh_token }))
+        } else {
+            let mut form: Vec<(&str, &str)> = vec![
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token.as_str()),
+                ("client_id", credential.client_id.as_str()),
+            ];
+            if let Some(secret) = credential.client_secret.as_ref() {
+                form.push((
+                    "client_secret",
+                    secret
+                        .as_str()
+                        .map_err(|err| refresh_failed(&err.to_string()))?,
+                ));
+            }
+            self.client.post(token_url).form(&form)
+        };
+
+        let response = request
+            .send()
+            .await
+            .map_err(|err| refresh_failed(&format!("token endpoint request failed: {err}")))?;
+
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(refresh_failed(&format!(
+                "token endpoint answered HTTP {status}"
+            )));
+        }
+
+        let payload: TokenEndpointResponse = response.json().await.map_err(|err| {
+            refresh_failed(&format!("token response was not the expected JSON: {err}"))
+        })?;
+
+        if payload.access_token.trim().is_empty() {
+            return Err(refresh_failed(
+                "token response carried an empty access_token",
+            ));
+        }
+
+        let ttl = payload
+            .expires_in
+            .unwrap_or(DEFAULT_ACCESS_TOKEN_TTL_SECS)
+            .min(MAX_ACCESS_TOKEN_TTL_SECS);
+        let expires_at = Utc::now().checked_add_signed(Duration::seconds(ttl as i64));
+
+        Ok(RefreshedToken {
+            access_token: SecretValue::from_utf8(payload.access_token),
+            refresh_token: payload
+                .refresh_token
+                .filter(|token| !token.is_empty())
+                .map(SecretValue::from_utf8),
+            expires_at,
+        })
+    }
+}
+
+/// Token endpoint success payload; unrelated fields are ignored.
+#[derive(Deserialize)]
+struct TokenEndpointResponse {
+    access_token: String,
+    #[serde(default)]
+    expires_in: Option<u64>,
+    #[serde(default)]
+    refresh_token: Option<String>,
+}
+
+/// Builds a refresh failure without ever including secret material in the reason.
+fn refresh_failed(reason: &str) -> VaultError {
+    VaultError::OAuthRefreshFailed {
+        secret_name: "oauth".to_string(),
+        reason: reason.to_string(),
+    }
+}
+
+/// Accepts `https://` anywhere and plain `http://` only on a loopback origin.
+fn is_allowed_token_url(token_url: &str) -> bool {
+    let lower = token_url.trim().to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return true;
+    }
+    ["http://127.0.0.1", "http://[::1]", "http://localhost"]
+        .iter()
+        .any(|base| {
+            lower
+                .strip_prefix(base)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/', '?', '#']))
+        })
+}
+
 /// Manages OAuth 2.0 credentials, persisting sealed bundles inside [`VaultStore`]
 /// and serializing refreshes per `(adapter_id, secret_name)`.
 pub struct OAuthBroker {
@@ -246,6 +407,19 @@ impl OAuthBroker {
         self.persist_bundle(&adapter_id, &secret_name, &credential)?;
         self.credentials.write().insert(key, credential);
         Ok(())
+    }
+
+    /// Stores an OAuth credential under `(adapter_id, secret_name)`.
+    ///
+    /// An explicit, intent-revealing alias for [`Self::register`] used by `totemd vault
+    /// seal-oauth`: it seals both the active access token and the full refresh bundle.
+    pub fn store_credential(
+        &self,
+        adapter_id: PrincipalId,
+        secret_name: impl Into<String>,
+        credential: OAuthCredential,
+    ) -> Result<(), VaultError> {
+        self.register(adapter_id, secret_name, credential)
     }
 
     /// Removes an OAuth credential and deletes both its access token and sealed refresh bundle.

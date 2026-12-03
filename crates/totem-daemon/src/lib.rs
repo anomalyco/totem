@@ -15,6 +15,7 @@ pub mod backup;
 pub mod config;
 pub mod ha_readonly;
 pub mod runtime;
+pub mod vault_cli;
 
 pub use backup::{
     create_encrypted_backup, restore_encrypted_backup, BackupCreateRequest, BackupError,

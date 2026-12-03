@@ -54,6 +54,11 @@ enum Command {
         #[command(subcommand)]
         action: PrincipalAction,
     },
+    /// Seal secrets and OAuth credentials into the encrypted vault.
+    Vault {
+        #[command(subcommand)]
+        action: VaultAction,
+    },
 }
 
 #[derive(Args)]
@@ -135,6 +140,73 @@ enum PrincipalAction {
     Revoke(PrincipalRevokeArgs),
 }
 
+#[derive(Subcommand)]
+enum VaultAction {
+    /// Seal a static API key, bearer token, or password.
+    SealSecret(SealSecretArgs),
+    /// Seal an OAuth 2.0 refresh credential.
+    SealOauth(SealOauthArgs),
+    /// List sealed secret metadata (never values).
+    List(VaultListArgs),
+}
+
+#[derive(Args)]
+struct SealSecretArgs {
+    /// Path to totem.toml.
+    #[arg(long, value_name = "PATH")]
+    config: PathBuf,
+    /// Adapter principal that owns the secret, for example /adapters/aladdin.
+    #[arg(long, value_name = "PRINCIPAL")]
+    adapter: String,
+    /// Bare secret name behind the secret:// handle, for example aladdin_oauth.
+    #[arg(long, value_name = "NAME")]
+    name: String,
+    /// Secret kind: api-key, bearer-token, or password.
+    #[arg(long, value_name = "KIND", value_parser = ["api-key", "bearer-token", "password"])]
+    kind: String,
+    /// Host the secret may be injected into (repeatable).
+    #[arg(long = "allowed-host", value_name = "HOST", required = true)]
+    allowed_hosts: Vec<String>,
+    /// Environment variable holding the secret; stdin is read when omitted.
+    #[arg(long, value_name = "ENV")]
+    value_env: Option<String>,
+}
+
+#[derive(Args)]
+struct SealOauthArgs {
+    /// Path to totem.toml.
+    #[arg(long, value_name = "PATH")]
+    config: PathBuf,
+    /// Adapter principal that owns the credential, for example /adapters/aladdin.
+    #[arg(long, value_name = "PRINCIPAL")]
+    adapter: String,
+    /// Bare secret name behind the secret:// handle, for example aladdin_oauth.
+    #[arg(long, value_name = "NAME")]
+    name: String,
+    /// OAuth 2.0 token endpoint.
+    #[arg(long, value_name = "URL")]
+    token_url: String,
+    /// Host the access token may be injected into (repeatable).
+    #[arg(long = "allowed-host", value_name = "HOST", required = true)]
+    allowed_hosts: Vec<String>,
+    /// OAuth 2.0 client id, when the token endpoint uses the RFC 6749 form grant.
+    #[arg(long, value_name = "ID")]
+    client_id: Option<String>,
+    /// Environment variable holding the OAuth client secret.
+    #[arg(long, value_name = "ENV")]
+    client_secret_env: Option<String>,
+    /// Environment variable holding the refresh token; stdin is read when omitted.
+    #[arg(long, value_name = "ENV")]
+    refresh_token_env: Option<String>,
+}
+
+#[derive(Args)]
+struct VaultListArgs {
+    /// Path to totem.toml.
+    #[arg(long, value_name = "PATH")]
+    config: PathBuf,
+}
+
 #[derive(Args)]
 struct PrincipalMintArgs {
     /// Path to totem.toml.
@@ -192,7 +264,35 @@ async fn run(cli: Cli) -> CliResult {
             PrincipalAction::List(args) => run_principal_list(args),
             PrincipalAction::Revoke(args) => run_principal_revoke(args),
         },
+        Command::Vault { action } => run_vault(action),
     }
+}
+
+fn run_vault(action: VaultAction) -> CliResult {
+    init_tracing("warn");
+    let report = match action {
+        VaultAction::SealSecret(args) => totem_daemon::vault_cli::seal_secret(
+            &args.config,
+            &args.adapter,
+            &args.name,
+            &args.kind,
+            &args.allowed_hosts,
+            args.value_env.as_deref(),
+        )?,
+        VaultAction::SealOauth(args) => totem_daemon::vault_cli::seal_oauth(
+            &args.config,
+            &args.adapter,
+            &args.name,
+            &args.token_url,
+            &args.allowed_hosts,
+            args.client_id.as_deref(),
+            args.client_secret_env.as_deref(),
+            args.refresh_token_env.as_deref(),
+        )?,
+        VaultAction::List(args) => totem_daemon::vault_cli::list(&args.config)?,
+    };
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
 }
 
 async fn run_daemon(args: RunArgs) -> CliResult {
