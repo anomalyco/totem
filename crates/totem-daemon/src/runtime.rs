@@ -24,14 +24,17 @@ use tokio::sync::watch;
 use totem_adapter_aladdin::{
     build_aladdin_adapter_with_broker, AladdinApiMode, AladdinConfig,
 };
+use totem_adapter_appletv::{build_appletv_adapter, AppleTvConfig, AppleTvEndpoint, PairingHandle};
 use totem_adapter_backup::{
     build_backup_app, BackupConfig, BackupError as AdapterBackupError,
     BackupResult as AdapterBackupResult, PassphraseSource,
 };
+use totem_adapter_ble::{BleAdapter, BleAdapterConfig, BleAdvertisementSource, RawAdvertisement};
 use totem_adapter_calendar::{build_calendar_adapter, CalendarConfig};
 use totem_adapter_camera::{
     CameraAdapter, CameraAdapterConfig, CameraBackend, OnvifBackend, OnvifConfig,
 };
+use totem_adapter_cast::{build_cast_adapter, CastConfig, CastDeviceEndpoint};
 use totem_adapter_clock::{build_clock_adapter, ClockConfig, ClockDriver, TickSchedule};
 use totem_adapter_config::{ConfigAdapter, ConfigAdapterConfig};
 use totem_adapter_diagnostics::{build_diagnostics_app, DiagnosticsConfig, LivenessPolicy};
@@ -97,6 +100,11 @@ use totem_adapter_state::{
 use totem_adapter_sun::{build_sun_adapter, SolarCoordinates, SunConfig};
 use totem_adapter_tplink::{
     build_tplink_adapter_with_vault, PowerUnit, TplinkConfig, TplinkFamily, TplinkTransport,
+};
+use totem_adapter_tv::{build_tv_adapter, TvConfig, TvDialect, TvEndpoint};
+use totem_adapter_unifi::{
+    UnifiAdapter, UnifiAdapterConfig, UnifiAuthKind, UnifiCredential, UnifiError,
+    UnifiSecretResolver,
 };
 use totem_adapter_vault::{
     DisabledOAuthRefresher, EgressBroker, EgressBrokerConfig, OAuthBroker, SystemDnsResolver,
@@ -741,6 +749,32 @@ impl DaemonRuntime {
         if let Some(section) = config.lifx.as_ref().filter(|section| section.enabled) {
             start_lifx_adapter(&supervisor, grants.as_ref(), section).await?;
             enabled_adapters.push("lifx");
+        }
+
+        if let Some(section) = config.appletv.as_ref().filter(|section| section.enabled) {
+            start_appletv_adapter(&supervisor, grants.as_ref(), section).await?;
+            enabled_adapters.push("appletv");
+        }
+
+        if let Some(section) = config.cast.as_ref().filter(|section| section.enabled) {
+            start_cast_adapter(&supervisor, grants.as_ref(), section).await?;
+            enabled_adapters.push("cast");
+        }
+
+        if let Some(section) = config.unifi.as_ref().filter(|section| section.enabled) {
+            start_unifi_adapter(&supervisor, grants.as_ref(), section, vault_store.as_ref())
+                .await?;
+            enabled_adapters.push("unifi");
+        }
+
+        if let Some(section) = config.ble.as_ref().filter(|section| section.enabled) {
+            start_ble_adapter(&supervisor, grants.as_ref(), section).await?;
+            enabled_adapters.push("ble");
+        }
+
+        if let Some(section) = config.tv.as_ref().filter(|section| section.enabled) {
+            start_tv_adapter(&supervisor, grants.as_ref(), section, vault_store.as_ref()).await?;
+            enabled_adapters.push("tv");
         }
 
         if let Some(federation) = config.federation.as_ref() {
@@ -2636,6 +2670,419 @@ async fn start_lifx_adapter(
         &principal,
         async { app.wait_ready().await.map_err(CoreError::from) },
         "lifx",
+    )
+    .await?;
+    Ok(())
+}
+
+async fn start_appletv_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::AppleTvSection,
+) -> Result<(), DaemonError> {
+    let mut devices: Vec<AppleTvEndpoint> = Vec::with_capacity(section.devices.len());
+    for device in &section.devices {
+        let mut endpoint = AppleTvEndpoint::new(device.id.trim(), device.host.trim())
+            .with_airplay_port(device.airplay_port)
+            .with_companion_port(device.companion_port);
+        // The handle is a name, never the credential: the manifest declares it as an opaque
+        // secret and the host injects the bytes. A device that names none is never actuated.
+        if let Some(handle) = device
+            .secret_handle
+            .as_deref()
+            .map(str::trim)
+            .filter(|handle| !handle.is_empty())
+        {
+            let parsed = PairingHandle::parse(handle)
+                .map_err(|err| adapter_failed("appletv", format!("{err}")))?;
+            endpoint = endpoint.with_credential(parsed);
+        }
+        devices.push(endpoint);
+    }
+
+    let config = AppleTvConfig::new(devices)
+        .map_err(|err| adapter_failed("appletv", err))?
+        .with_name(section.name.trim())
+        .with_owned_prefix(section.owned_prefix.trim())
+        .with_poll_interval(Duration::from_secs(section.poll_interval_secs.max(1)))
+        .with_request_timeout(Duration::from_secs(section.request_timeout_secs.max(1)))
+        .with_companion_read_window(Duration::from_millis(
+            section.companion_read_window_ms.max(1),
+        ))
+        .with_session_id(section.session_id.trim())
+        .with_egress_cidrs(
+            section
+                .allowed_cidrs
+                .iter()
+                .map(|cidr| cidr.trim().to_string()),
+        );
+
+    let adapter =
+        Arc::new(build_appletv_adapter(config).map_err(|err| adapter_failed("appletv", err))?);
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&adapter) as Arc<dyn Adapter>)?;
+    wait_adapter_ready(
+        supervisor,
+        &principal,
+        async { adapter.wait_ready().await.map_err(CoreError::from) },
+        "appletv",
+    )
+    .await?;
+    Ok(())
+}
+
+async fn start_cast_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::CastSection,
+) -> Result<(), DaemonError> {
+    let mut receivers: Vec<CastDeviceEndpoint> = Vec::with_capacity(section.receivers.len());
+    for receiver in &section.receivers {
+        // A plaintext connection is only ever accepted for a loopback host, which the pure
+        // endpoint validator enforces again at build time.
+        let mut endpoint = if receiver.plaintext {
+            CastDeviceEndpoint::plain(receiver.id.trim(), receiver.host.trim())
+        } else {
+            CastDeviceEndpoint::tls(receiver.id.trim(), receiver.host.trim())
+        };
+        endpoint = endpoint.with_port(receiver.port);
+        if let Some(server_name) = receiver
+            .server_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            endpoint = endpoint.with_server_name(server_name);
+        }
+        if let Some(pem) = receiver
+            .pinned_cert_pem
+            .as_deref()
+            .filter(|pem| !pem.trim().is_empty())
+        {
+            endpoint = endpoint.with_pinned_cert_pem(pem.as_bytes().to_vec());
+        }
+        receivers.push(endpoint);
+    }
+
+    let mut config = CastConfig::new(receivers)
+        .map_err(|err| adapter_failed("cast", err))?
+        .with_name(section.name.trim())
+        .with_owned_prefix(section.owned_prefix.trim())
+        .with_sender_id(section.sender_id.trim())
+        .with_heartbeat_interval(Duration::from_millis(section.heartbeat_interval_ms.max(1)))
+        .with_connect_timeout(Duration::from_secs(section.connect_timeout_secs.max(1)))
+        .with_backoff(
+            Duration::from_millis(section.initial_backoff_ms.max(1)),
+            Duration::from_secs(section.max_backoff_secs.max(1)),
+        )
+        .with_egress_cidrs(
+            section
+                .allowed_cidrs
+                .iter()
+                .map(|cidr| cidr.trim().to_string()),
+        );
+    for host in &section.allowed_uri_hosts {
+        config = config.with_allowed_uri_host(host.trim());
+    }
+
+    let adapter = Arc::new(build_cast_adapter(config).map_err(|err| adapter_failed("cast", err))?);
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&adapter) as Arc<dyn Adapter>)?;
+    wait_adapter_ready(
+        supervisor,
+        &principal,
+        async { adapter.wait_ready().await.map_err(CoreError::from) },
+        "cast",
+    )
+    .await?;
+    Ok(())
+}
+
+/// A [`UnifiSecretResolver`] over the Vault the daemon already owns.
+///
+/// The handle is the only thing this ever sees; the sealed value is read per request and never
+/// logged, emitted or handed to the pure core.
+struct VaultUnifiSecretResolver {
+    vault: Arc<VaultStore>,
+    principal: PrincipalId,
+}
+
+impl UnifiSecretResolver for VaultUnifiSecretResolver {
+    fn resolve(&self, handle: &str) -> Result<String, UnifiError> {
+        let name = handle
+            .trim()
+            .strip_prefix("secret://")
+            .unwrap_or_else(|| handle.trim());
+        let entry = self
+            .vault
+            .get(&self.principal, name)
+            .map_err(|_| UnifiError::Credential)?
+            .ok_or(UnifiError::Credential)?;
+        entry
+            .value
+            .as_str()
+            .map(str::to_string)
+            .map_err(|_| UnifiError::Credential)
+    }
+}
+
+async fn start_unifi_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::UnifiSection,
+    vault_store: Option<&Arc<VaultStore>>,
+) -> Result<(), DaemonError> {
+    let vault = vault_store.ok_or_else(|| {
+        adapter_failed(
+            "unifi",
+            "unifi.secret_handle requires [vault] enabled = true",
+        )
+    })?;
+    let handle = section
+        .secret_handle
+        .as_deref()
+        .map(str::trim)
+        .filter(|handle| !handle.is_empty())
+        .ok_or_else(|| {
+            adapter_failed(
+                "unifi",
+                "unifi.secret_handle is required when the Adapter is enabled",
+            )
+        })?;
+    let kind = match section.auth_kind.trim() {
+        "api_key" => UnifiAuthKind::ApiKey,
+        "session_cookie" => UnifiAuthKind::SessionCookie,
+        "bearer" => UnifiAuthKind::Bearer,
+        other => {
+            return Err(adapter_failed(
+                "unifi",
+                format!("unsupported unifi auth_kind '{other}'"),
+            ));
+        }
+    };
+    let principal = PrincipalId::new(format!("/adapters/{}", section.name.trim()))
+        .map_err(|err| adapter_failed("unifi", err))?;
+    let credential = UnifiCredential::opaque_handle(
+        handle,
+        kind,
+        Arc::new(VaultUnifiSecretResolver {
+            vault: Arc::clone(vault),
+            principal,
+        }),
+    );
+
+    let mut config = UnifiAdapterConfig::new()
+        .with_name(section.name.trim())
+        .with_owned_prefix(section.owned_prefix.trim())
+        .with_console(section.console_host.trim(), section.console_port)
+        .with_site(section.site.trim())
+        .with_legacy_network_api(section.legacy_network_api)
+        .with_network(section.network)
+        .with_protect(section.protect)
+        .with_hysteresis(
+            Duration::from_millis(section.join_confirm_ms),
+            Duration::from_millis(section.leave_after_ms),
+        )
+        .with_intervals(
+            Duration::from_secs(section.poll_interval_secs.max(1)),
+            Duration::from_secs(section.startup_wait_secs.max(1)),
+        )
+        .with_budgets(
+            Duration::from_secs(section.connect_timeout_secs.max(1)),
+            Duration::from_secs(section.request_timeout_secs.max(1)),
+            section.max_response_bytes.max(1),
+        )
+        .with_allowed_cidrs(
+            section
+                .allowed_cidrs
+                .iter()
+                .map(|cidr| cidr.trim().to_string()),
+        )
+        .with_cleartext_loopback(section.allow_cleartext_loopback)
+        .with_ephemeral_analytics(section.ephemeral_analytics)
+        .with_subscribe_items(
+            section
+                .subscribe_items
+                .iter()
+                .map(|item| item.trim().to_string()),
+        );
+    for client in &section.tracked_clients {
+        config = config.with_tracked_client(client.mac.trim(), client.person.trim());
+    }
+    if let Some(pem) = section
+        .pinned_ca_pem
+        .as_deref()
+        .filter(|pem| !pem.trim().is_empty())
+    {
+        config = config.with_pinned_ca_pem(pem.as_bytes().to_vec());
+    }
+    if let Some(name) = section
+        .tls_server_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        config = config.with_tls_server_name(name);
+    }
+
+    let adapter =
+        UnifiAdapter::build(config, credential).map_err(|err| adapter_failed("unifi", err))?;
+    let app = adapter.app();
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+    wait_adapter_ready(
+        supervisor,
+        &principal,
+        async { app.wait_ready().await.map_err(CoreError::from) },
+        "unifi",
+    )
+    .await?;
+    Ok(())
+}
+
+/// A [`BleAdvertisementSource`] that never yields.
+///
+/// The daemon owns no radio: a host that runs a local HCI scanner or an ESPHome Bluetooth Proxy
+/// bridge publishes `ble.advertisement@1` on the bus, and the Adapter reads it from there. This
+/// source exists so the Adapter's own source feed is well-formed rather than immediately closed.
+struct NoRadioBleSource;
+
+#[async_trait]
+impl BleAdvertisementSource for NoRadioBleSource {
+    async fn next(&self) -> Option<RawAdvertisement> {
+        std::future::pending().await
+    }
+}
+
+async fn start_ble_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::BleSection,
+) -> Result<(), DaemonError> {
+    let mut config = BleAdapterConfig::new()
+        .with_name(section.name.trim())
+        .with_owned_prefix(section.owned_prefix.trim())
+        .with_dedup_retransmissions(section.dedup_retransmissions)
+        .with_hardware_capabilities(
+            section
+                .hardware_capabilities
+                .iter()
+                .map(|spec| spec.trim().to_string()),
+        );
+    config = match section
+        .bus_source_glob
+        .as_deref()
+        .map(str::trim)
+        .filter(|glob| !glob.is_empty())
+    {
+        Some(glob) => config.with_bus_source(glob),
+        None => config.without_bus_source(),
+    };
+
+    let adapter = BleAdapter::build(config, Arc::new(NoRadioBleSource))
+        .map_err(|err| adapter_failed("ble", err))?;
+    let app = adapter.app();
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+    wait_adapter_ready(
+        supervisor,
+        &principal,
+        async { app.wait_ready().await.map_err(CoreError::from) },
+        "ble",
+    )
+    .await?;
+    Ok(())
+}
+
+async fn start_tv_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::TvSection,
+    vault_store: Option<&Arc<VaultStore>>,
+) -> Result<(), DaemonError> {
+    // A television that names a pairing credential needs a Vault to resolve it; without one the
+    // pure validator refuses the configuration rather than building an adapter that can never
+    // authenticate.
+    fn handle_of(value: Option<&str>) -> Option<&str> {
+        value.map(str::trim).filter(|handle| !handle.is_empty())
+    }
+    let needs_vault = section
+        .televisions
+        .iter()
+        .any(|television| handle_of(television.secret_handle.as_deref()).is_some());
+    if needs_vault && vault_store.is_none() {
+        return Err(adapter_failed(
+            "tv",
+            "tv.televisions[].secret_handle requires [vault] enabled = true",
+        ));
+    }
+
+    let mut televisions: Vec<TvEndpoint> = Vec::with_capacity(section.televisions.len());
+    for television in &section.televisions {
+        let dialect = TvDialect::from_word(television.dialect.trim()).ok_or_else(|| {
+            adapter_failed(
+                "tv",
+                format!("unsupported tv dialect '{}'", television.dialect.trim()),
+            )
+        })?;
+        let mut endpoint = TvEndpoint::new(television.id.trim(), dialect, television.host.trim())
+            .map_err(|err| adapter_failed("tv", err))?;
+        // Port `0` in configuration means "the dialect's default port", which `TvEndpoint::new`
+        // has already applied.
+        if television.port != 0 {
+            endpoint = endpoint.with_port(television.port);
+        }
+        endpoint = endpoint.with_secure(television.secure);
+        if let Some(mac) = television
+            .mac
+            .as_deref()
+            .map(str::trim)
+            .filter(|mac| !mac.is_empty())
+        {
+            endpoint = endpoint
+                .with_mac(mac)
+                .map_err(|err| adapter_failed("tv", err))?;
+        }
+        if let Some(name) = television
+            .friendly_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            endpoint = endpoint.with_friendly_name(name);
+        }
+        if let Some(handle) = handle_of(television.secret_handle.as_deref()) {
+            endpoint = endpoint.with_secret_handle(handle);
+        }
+        televisions.push(endpoint);
+    }
+
+    let mut config = TvConfig::new(televisions)
+        .map_err(|err| adapter_failed("tv", err))?
+        .with_name(section.name.trim())
+        .with_owned_prefix(section.owned_prefix.trim())
+        .with_poll_interval(Duration::from_secs(section.poll_interval_secs.max(1)))
+        .with_request_timeout(Duration::from_secs(section.request_timeout_secs.max(1)))
+        .with_egress_cidrs(
+            section
+                .allowed_cidrs
+                .iter()
+                .map(|cidr| cidr.trim().to_string()),
+        )
+        .with_broadcast(section.broadcast_host.trim(), section.broadcast_port)
+        .map_err(|err| adapter_failed("tv", err))?;
+    if let Some(vault) = vault_store {
+        config = config.with_vault(Arc::clone(vault));
+    }
+
+    let adapter = Arc::new(build_tv_adapter(config).map_err(|err| adapter_failed("tv", err))?);
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&adapter) as Arc<dyn Adapter>)?;
+    wait_adapter_ready(
+        supervisor,
+        &principal,
+        async { adapter.wait_ready().await.map_err(CoreError::from) },
+        "tv",
     )
     .await?;
     Ok(())

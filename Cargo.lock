@@ -2942,6 +2942,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-adapter-appletv"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "totem-adapter-media",
+ "totem-adapter-sdk",
+ "totem-adapter-vault",
+]
+
+[[package]]
 name = "totem-adapter-backup"
 version = "0.1.0"
 dependencies = [
@@ -2961,6 +2976,22 @@ dependencies = [
  "tracing",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "totem-adapter-ble"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "totem-adapter-camera",
+ "totem-adapter-sdk",
+ "totem-core",
+ "tracing",
 ]
 
 [[package]]
@@ -2998,6 +3029,19 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "totem-adapter-cast"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "tokio",
+ "totem-adapter-media",
+ "totem-adapter-sdk",
+ "tracing",
 ]
 
 [[package]]
@@ -3559,6 +3603,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-adapter-tv"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "totem-adapter-media",
+ "totem-adapter-sdk",
+ "totem-adapter-vault",
+]
+
+[[package]]
+name = "totem-adapter-unifi"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "futures-util",
+ "parking_lot",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "totem-adapter-camera",
+ "totem-adapter-presence",
+ "totem-adapter-sdk",
+ "totem-adapter-vault",
+ "totem-core",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "totem-adapter-vault"
 version = "0.1.0"
 dependencies = [
@@ -3761,9 +3845,12 @@ dependencies = [
  "tokio",
  "toml",
  "totem-adapter-aladdin",
+ "totem-adapter-appletv",
  "totem-adapter-backup",
+ "totem-adapter-ble",
  "totem-adapter-calendar",
  "totem-adapter-camera",
+ "totem-adapter-cast",
  "totem-adapter-clock",
  "totem-adapter-config",
  "totem-adapter-diagnostics",
@@ -3794,6 +3881,8 @@ dependencies = [
  "totem-adapter-state",
  "totem-adapter-sun",
  "totem-adapter-tplink",
+ "totem-adapter-tv",
+ "totem-adapter-unifi",
  "totem-adapter-vault",
  "totem-adapter-voice",
  "totem-adapter-weather",

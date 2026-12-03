@@ -1,0 +1,31 @@
+[package]
+name = "totem-adapter-unifi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room local-first UniFi OS adapter for Totem: UniFi Network Wi-Fi client presence (presence@1) and UniFi Protect cameras, doorbells and smart detections (motion@1, detection@1, doorbell.ring@1, camera.status@1) over LAN HTTPS plus the Protect binary updates WebSocket, with a pure-functional codec and a thin async shell."
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+parking_lot.workspace = true
+# `reqwest` is used only for its header types on the SDK's hardened HTTP client; the version
+# and feature set are the workspace's, so nothing new enters the lockfile.
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+totem-adapter-camera = { path = "../totem-adapter-camera" }
+totem-adapter-presence = { path = "../totem-adapter-presence" }
+totem-adapter-sdk = { path = "../totem-adapter-sdk" }
+totem-adapter-vault = { path = "../totem-adapter-vault" }
+totem-core = { path = "../totem-core" }
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

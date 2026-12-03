@@ -279,6 +279,212 @@ impl DiscoveryCatalog {
                     properties_equals: BTreeMap::new(),
                     properties_contains: BTreeMap::new(),
                 },
+                // Google Cast needs no new rule: `mdns-googlecast` above already attributes
+                // `_googlecast._tcp` to `totem-adapter-cast`, and that service type is the whole
+                // fingerprint the Cast adapter reads. A second rule here would duplicate it.
+                //
+                // Apple TV. `_airplay._tcp` on its own says only "this device speaks AirPlay 2",
+                // which is true of every AirPlay receiver, so both rules require the `model` TXT
+                // word the adapter itself treats as the only positive evidence: a record naming
+                // another model, or none at all, is deliberately not attributed here. The
+                // Companion Link service type is published by Apple rather than documented per
+                // device, so treat a match as a hint and let the adapter's pairing gate decide.
+                CatalogRule {
+                    adapter_id: "totem-adapter-appletv".to_string(),
+                    rule_name: "mdns-appletv-airplay".to_string(),
+                    display_name: "Apple TV (AirPlay)".to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Mdns,
+                    service_type: Some("_airplay._tcp".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::from([(
+                        "model".to_string(),
+                        "appletv".to_string(),
+                    )]),
+                },
+                CatalogRule {
+                    adapter_id: "totem-adapter-appletv".to_string(),
+                    rule_name: "mdns-appletv-companion-link".to_string(),
+                    display_name: "Apple TV (Companion Link)".to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Mdns,
+                    service_type: Some("_companion-link._tcp".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::from([(
+                        "model".to_string(),
+                        "appletv".to_string(),
+                    )]),
+                },
+                // Roku's External Control Protocol search target. It is Roku's own `ST`, so it
+                // identifies the vendor on its own and needs no header alongside it.
+                CatalogRule {
+                    adapter_id: "totem-adapter-tv".to_string(),
+                    rule_name: "ssdp-roku-ecp".to_string(),
+                    display_name: "Roku Television (ECP)".to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Ssdp,
+                    service_type: Some("roku:ecp".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
+                // LG webOS. `_lg-smartshare._tcp` is LG's own media service, so the service type
+                // identifies the vendor on its own.
+                CatalogRule {
+                    adapter_id: "totem-adapter-tv".to_string(),
+                    rule_name: "mdns-lg-webos".to_string(),
+                    display_name: "LG webOS Television".to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Mdns,
+                    service_type: Some("_lg-smartshare._tcp".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
+                // A webOS television's SSDP announcement uses the generic DLNA MediaRenderer
+                // target, which says nothing about who made the device. The `USN` prefix is what
+                // the adapter's own classifier requires before it will name an LG, and a
+                // catalog `instance_prefix` matches the SSDP `USN`, so this rule is that same
+                // condition expressed declaratively. A MediaRenderer with no such `USN` is
+                // deliberately left unattributed.
+                CatalogRule {
+                    adapter_id: "totem-adapter-tv".to_string(),
+                    rule_name: "ssdp-lg-webos".to_string(),
+                    display_name: "LG webOS Television (UPnP)".to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Ssdp,
+                    service_type: Some("urn:schemas-upnp-org:device:MediaRenderer:1".to_string()),
+                    instance_prefix: Some("uuid:lg-".to_string()),
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
+                // Samsung Tizen. `_samsungmsf._tcp` is Samsung's Multi-Screen Framework remote
+                // service, so the service type identifies the vendor on its own.
+                CatalogRule {
+                    adapter_id: "totem-adapter-tv".to_string(),
+                    rule_name: "mdns-samsung-tizen".to_string(),
+                    display_name: "Samsung Tizen Television".to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Mdns,
+                    service_type: Some("_samsungmsf._tcp".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
+                // Samsung's own SSDP device types. Both are vendor-namespaced, so each names the
+                // vendor without needing a `USN` prefix alongside it.
+                CatalogRule {
+                    adapter_id: "totem-adapter-tv".to_string(),
+                    rule_name: "ssdp-samsung-tizen-remote".to_string(),
+                    display_name: "Samsung Tizen Television (RemoteControlReceiver)".to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Ssdp,
+                    service_type: Some(
+                        "urn:samsung.com:device:RemoteControlReceiver:1".to_string(),
+                    ),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
+                CatalogRule {
+                    adapter_id: "totem-adapter-tv".to_string(),
+                    rule_name: "ssdp-samsung-tizen-main-tv".to_string(),
+                    display_name: "Samsung Tizen Television (MainTVServer2)".to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Ssdp,
+                    service_type: Some("urn:samsung.com:device:MainTVServer2:1".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
+                // Sony Bravia. Sony's three local services are vendor-namespaced search targets,
+                // so each identifies a Bravia on its own; no `USN` prefix is required. Sony
+                // publishes no vendor mDNS service type for a television, so no mDNS rule is
+                // declared rather than declaring one that could never match.
+                CatalogRule {
+                    adapter_id: "totem-adapter-tv".to_string(),
+                    rule_name: "ssdp-sony-bravia-scalar".to_string(),
+                    display_name: "Sony Bravia Television (ScalarWebAPI)".to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Ssdp,
+                    service_type: Some("urn:schemas-sony-com:service:ScalarWebAPI:1".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
+                CatalogRule {
+                    adapter_id: "totem-adapter-tv".to_string(),
+                    rule_name: "ssdp-sony-bravia-ircc".to_string(),
+                    display_name: "Sony Bravia Television (IRCC)".to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Ssdp,
+                    service_type: Some("urn:schemas-sony-com:service:IRCC:1".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
+                CatalogRule {
+                    adapter_id: "totem-adapter-tv".to_string(),
+                    rule_name: "ssdp-sony-bravia-video-screen".to_string(),
+                    display_name: "Sony Bravia Television (VideoScreen)".to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Ssdp,
+                    service_type: Some("urn:schemas-sony-com:service:VideoScreen:1".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
+                // UniFi OS console. Both rules are **unverified hints**: the authoritative
+                // Ubiquiti fingerprint is a UDP/TCP port 10001 discovery probe, which is neither
+                // mDNS nor SSDP and therefore cannot be expressed as a catalog rule at all. An
+                // operator who does not see a candidate configures the console address directly.
+                CatalogRule {
+                    adapter_id: "totem-adapter-unifi".to_string(),
+                    rule_name: "mdns-unifi-console".to_string(),
+                    display_name: "UniFi OS Console (unverified: configure the address)"
+                        .to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Mdns,
+                    service_type: Some("_https._tcp".to_string()),
+                    instance_prefix: Some("unifi".to_string()),
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
+                CatalogRule {
+                    adapter_id: "totem-adapter-unifi".to_string(),
+                    rule_name: "ssdp-unifi-console".to_string(),
+                    display_name: "UniFi OS Console (unverified: configure the address)"
+                        .to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Ssdp,
+                    service_type: Some("upnp:rootdevice".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::from([(
+                        "server".to_string(),
+                        "ubiquiti".to_string(),
+                    )]),
+                },
+                // Passive Bluetooth Low Energy. No sensor this adapter decodes announces over
+                // mDNS or SSDP: a BTHome, RuuviTag, SwitchBot or MiBeacon device is found by
+                // listening for its advertisements, so a rule for one could never match. The one
+                // rule that can match is a *source*, not a sensor: an ESPHome node running the
+                // Bluetooth Proxy component republishes the advertisements it hears. It overlaps
+                // by design with `mdns-esphomelib`, and which adapter a host acts on is the
+                // host's decision.
+                CatalogRule {
+                    adapter_id: "totem-adapter-ble".to_string(),
+                    rule_name: "mdns-ble-proxy".to_string(),
+                    display_name: "ESPHome Bluetooth Proxy (BLE advertisement source)".to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Mdns,
+                    service_type: Some("_esphomelib._tcp".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
             ],
         }
     }
@@ -458,5 +664,181 @@ mod tests {
             .iter()
             .all(|matched| matched.rule_name != "mdns-zigbee2mqtt-broker"
                 || matched.display_name.contains("confirm over MQTT")));
+    }
+
+    #[test]
+    fn builtin_rules_cover_the_wave_two_local_adapters() {
+        let catalog = DiscoveryCatalog::default_builtin();
+        let empty = BTreeMap::new();
+
+        // Apple TV: `_airplay._tcp` and `_companion-link._tcp` are attributed only when the
+        // `model` TXT word names an Apple TV, because the service types alone are shared with
+        // every other AirPlay 2 receiver and with HomePod, iPad and Mac.
+        let apple_tv = BTreeMap::from([("model".to_string(), "AppleTV6,2".to_string())]);
+        for service in ["_airplay._tcp.local.", "_companion-link._tcp.local."] {
+            let matched = catalog.match_service(
+                DiscoveryTransport::Mdns,
+                service,
+                "Living Room._airplay._tcp.local.",
+                &apple_tv,
+            );
+            assert_eq!(matched.len(), 1, "unexpected matches for {service}");
+            assert_eq!(matched[0].adapter_id, "totem-adapter-appletv");
+        }
+
+        let speaker = BTreeMap::from([("model".to_string(), "AudioAccessory5,1".to_string())]);
+        assert!(catalog
+            .match_service(
+                DiscoveryTransport::Mdns,
+                "_airplay._tcp.local.",
+                "Kitchen._airplay._tcp.local.",
+                &speaker,
+            )
+            .is_empty());
+        assert!(catalog
+            .match_service(
+                DiscoveryTransport::Mdns,
+                "_airplay._tcp.local.",
+                "Kitchen._airplay._tcp.local.",
+                &empty,
+            )
+            .is_empty());
+
+        // Google Cast is matched by the pre-existing `mdns-googlecast` rule, and by exactly
+        // one rule: a second fingerprint for the same service type would be a duplicate.
+        let cast = catalog.match_service(
+            DiscoveryTransport::Mdns,
+            "_googlecast._tcp.local.",
+            "abc123._googlecast._tcp.local.",
+            &empty,
+        );
+        assert_eq!(cast.len(), 1, "{cast:?}");
+        assert_eq!(cast[0].adapter_id, "totem-adapter-cast");
+        assert_eq!(cast[0].rule_name, "mdns-googlecast");
+
+        // Roku: SSDP `roku:ecp`.
+        let roku = catalog.match_service(
+            DiscoveryTransport::Ssdp,
+            "roku:ecp",
+            "uuid:roku:ecp:00000000",
+            &empty,
+        );
+        assert_eq!(roku.len(), 1);
+        assert_eq!(roku[0].adapter_id, "totem-adapter-tv");
+        assert_eq!(roku[0].rule_name, "ssdp-roku-ecp");
+
+        // LG webOS: the vendor mDNS service, and the generic MediaRenderer target only when the
+        // `USN` names LG.
+        let lg = catalog.match_service(
+            DiscoveryTransport::Mdns,
+            "_lg-smartshare._tcp.local.",
+            "Living Room._lg-smartshare._tcp.local.",
+            &empty,
+        );
+        assert_eq!(lg.len(), 1);
+        assert_eq!(lg[0].rule_name, "mdns-lg-webos");
+
+        let lg_upnp = catalog.match_service(
+            DiscoveryTransport::Ssdp,
+            "urn:schemas-upnp-org:device:MediaRenderer:1",
+            "uuid:LG-00000000::urn:schemas-upnp-org:device:MediaRenderer:1",
+            &empty,
+        );
+        assert_eq!(lg_upnp.len(), 1, "{lg_upnp:?}");
+        assert_eq!(lg_upnp[0].rule_name, "ssdp-lg-webos");
+        assert!(catalog
+            .match_service(
+                DiscoveryTransport::Ssdp,
+                "urn:schemas-upnp-org:device:MediaRenderer:1",
+                "uuid:00000000-0000-0000-0000-000000000000::urn:schemas-upnp-org:device:MediaRenderer:1",
+                &empty,
+            )
+            .is_empty());
+
+        // Samsung Tizen and Sony Bravia: vendor-namespaced records, one match each.
+        for (service_type, rule_name) in [
+            ("_samsungmsf._tcp.local.", "mdns-samsung-tizen"),
+            (
+                "urn:samsung.com:device:RemoteControlReceiver:1",
+                "ssdp-samsung-tizen-remote",
+            ),
+            (
+                "urn:samsung.com:device:MainTVServer2:1",
+                "ssdp-samsung-tizen-main-tv",
+            ),
+            (
+                "urn:schemas-sony-com:service:ScalarWebAPI:1",
+                "ssdp-sony-bravia-scalar",
+            ),
+            (
+                "urn:schemas-sony-com:service:IRCC:1",
+                "ssdp-sony-bravia-ircc",
+            ),
+            (
+                "urn:schemas-sony-com:service:VideoScreen:1",
+                "ssdp-sony-bravia-video-screen",
+            ),
+        ] {
+            let transport = if service_type.starts_with("urn:") {
+                DiscoveryTransport::Ssdp
+            } else {
+                DiscoveryTransport::Mdns
+            };
+            let matched = catalog.match_service(
+                transport,
+                service_type,
+                "uuid:00000000::announcement",
+                &empty,
+            );
+            assert_eq!(matched.len(), 1, "unexpected matches for {service_type}");
+            assert_eq!(matched[0].adapter_id, "totem-adapter-tv");
+            assert_eq!(matched[0].rule_name, rule_name);
+        }
+
+        // UniFi: both fingerprints are hints, and the display name says so.
+        let unifi = catalog.match_service(
+            DiscoveryTransport::Mdns,
+            "_https._tcp.local.",
+            "unifi.local._https._tcp.local.",
+            &empty,
+        );
+        assert_eq!(unifi.len(), 1, "{unifi:?}");
+        assert_eq!(unifi[0].adapter_id, "totem-adapter-unifi");
+        assert!(unifi[0].display_name.contains("unverified"));
+
+        let unifi_ssdp = catalog.match_service(
+            DiscoveryTransport::Ssdp,
+            "upnp:rootdevice",
+            "uuid:unifi-console::upnp:rootdevice",
+            &BTreeMap::from([("server".to_string(), "Linux/5.4 Ubiquiti/1.0".to_string())]),
+        );
+        assert_eq!(unifi_ssdp.len(), 1, "{unifi_ssdp:?}");
+        assert_eq!(unifi_ssdp[0].adapter_id, "totem-adapter-unifi");
+        assert!(unifi_ssdp[0].display_name.contains("unverified"));
+
+        // BLE: the only rule a passive decoder can match is a source, and it overlaps with the
+        // ESPHome rule by design.
+        let proxy = catalog.match_service(
+            DiscoveryTransport::Mdns,
+            "_esphomelib._tcp.local.",
+            "garage-relay._esphomelib._tcp.local.",
+            &empty,
+        );
+        let ids: Vec<&str> = proxy
+            .iter()
+            .map(|matched| matched.adapter_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["totem-adapter-ble", "totem-adapter-esphome"]);
+    }
+
+    #[test]
+    fn no_builtin_rule_is_declared_twice() {
+        let catalog = DiscoveryCatalog::default_builtin();
+        let mut seen: Vec<(&str, &str)> = Vec::new();
+        for rule in &catalog.rules {
+            let key = (rule.adapter_id.as_str(), rule.rule_name.as_str());
+            assert!(!seen.contains(&key), "duplicate rule {key:?}");
+            seen.push(key);
+        }
     }
 }

@@ -17,7 +17,9 @@
 //!   `notify.channels[].secret_handle`,
 //!   `notify.channels[].user_secret_handle`, `shelly.devices[].secret_handle`,
 //!   `media.secret_handle`, `calendar.secret_handle`,
-//!   `camera.cameras[].secret_handle` and `tplink.devices[].secret_handle`
+//!   `camera.cameras[].secret_handle`, `tplink.devices[].secret_handle`,
+//!   `appletv.devices[].secret_handle`, `unifi.secret_handle` and
+//!   `tv.televisions[].secret_handle`
 //!   must instead be opaque `secret://`
 //!   Vault references: the cleartext stays in the sealed Vault and only the
 //!   reference is written here.
@@ -86,13 +88,19 @@ const REDACTED: &str = "[REDACTED]";
 ///
 /// - passive / read-only / onboarding Adapters: `vault`, `recorder`, `clock`,
 ///   `sun`, `weather`, `discovery`, `setup`, `presence`, `energy`, `notify`,
-///   `diagnostics`, `calendar` and `http`;
+///   `diagnostics`, `calendar`, `http`, `unifi` and `ble`;
 /// - `ha_bridge` with `read_only = true`.
 ///
 /// `http` is passive with respect to the house: it only receives inbound webhooks and
 /// polls outbound JSON, and every Event it produces is tagged `ExternalUntrusted`, so
 /// it can never actuate anything by itself. It is refused under this profile only
 /// indirectly, through the sections that would consume its Events.
+///
+/// `unifi` and `ble` are passive for the same reason. The UniFi Adapter is read-only by
+/// construction — it accepts no Request, exposes no actuator and never carries video, so
+/// mirroring an existing controller through it writes nothing. The BLE Adapter is a
+/// passive advertisement decoder with no egress at all: it reads what is already on the
+/// air (or on the bus under `ble.bus_source_glob`) and emits sensor facts.
 ///
 /// `setup` is optional in this mode. Its steps only contact strictly local
 /// targets, but a Hue or Lutron link-button pairing still presses the local
@@ -107,7 +115,8 @@ const REDACTED: &str = "[REDACTED]";
 /// `hue`, `lutron`, `insteon`, `homekit`, `homekit_controller`, `mqtt`,
 /// `esphome`, `zwave`, `matter`, `aladdin`, `federation.hub`,
 /// `federation.edge`, `config`, `backup`, `helpers`, `shelly`, `media`,
-/// `camera`, `voice`, `zigbee`, `sonos`, `tplink`, `wled` and `lifx`.
+/// `camera`, `voice`, `zigbee`, `sonos`, `tplink`, `wled`, `lifx`, `appletv`,
+/// `cast` and `tv`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SafetyProfile {
@@ -527,6 +536,16 @@ pub struct DaemonConfig {
     pub wled: Option<WledSection>,
     /// Optional LIFX LAN UDP Adapter section.
     pub lifx: Option<LifxSection>,
+    /// Optional Apple TV / AirPlay 2 Adapter section.
+    pub appletv: Option<AppleTvSection>,
+    /// Optional Google Cast (CastV2) Adapter section.
+    pub cast: Option<CastSection>,
+    /// Optional read-only UniFi OS Network & Protect Adapter section.
+    pub unifi: Option<UnifiSection>,
+    /// Optional passive Bluetooth Low Energy sensor decoder Adapter section.
+    pub ble: Option<BleSection>,
+    /// Optional Smart TV (webOS / Tizen / Bravia / Roku) Adapter section.
+    pub tv: Option<TvSection>,
 }
 
 impl DaemonConfig {
@@ -617,7 +636,8 @@ log_level = "info"
 #                           zwave, matter, aladdin, federation.hub,
 #                           federation.edge, config, backup, helpers, shelly,
 #                           media, camera, voice, zigbee, sonos, tplink, wled,
-#                           lifx) fails validation.
+#                           lifx, appletv, cast, tv) fails validation. The
+#                           read-only unifi and ble sections stay allowed.
 safety_profile = "standard"
 
 [vault]
@@ -1296,6 +1316,26 @@ max_discovered_candidates = 128
             validate_lifx_section(section, &mut adapter_names)?;
         }
 
+        if let Some(section) = &self.appletv {
+            validate_appletv_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.cast {
+            validate_cast_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.unifi {
+            validate_unifi_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.ble {
+            validate_ble_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.tv {
+            validate_tv_section(section, &mut adapter_names)?;
+        }
+
         require_vault_for_secret_handles(self)?;
 
         Ok(())
@@ -1366,6 +1406,29 @@ fn require_vault_for_secret_handles(config: &DaemonConfig) -> Result<(), ConfigE
             .any(|target| secret_handle_of(target.secret_handle.as_deref()).is_some())
         {
             declared.push("http.poll_targets[].secret_handle");
+        }
+    }
+    if let Some(section) = config.appletv.as_ref().filter(|section| section.enabled) {
+        if section
+            .devices
+            .iter()
+            .any(|device| secret_handle_of(device.secret_handle.as_deref()).is_some())
+        {
+            declared.push("appletv.devices[].secret_handle");
+        }
+    }
+    if let Some(section) = config.unifi.as_ref().filter(|section| section.enabled) {
+        if secret_handle_of(section.secret_handle.as_deref()).is_some() {
+            declared.push("unifi.secret_handle");
+        }
+    }
+    if let Some(section) = config.tv.as_ref().filter(|section| section.enabled) {
+        if section
+            .televisions
+            .iter()
+            .any(|television| secret_handle_of(television.secret_handle.as_deref()).is_some())
+        {
+            declared.push("tv.televisions[].secret_handle");
         }
     }
     if declared.is_empty() {
@@ -2505,6 +2568,316 @@ fn validate_lifx_section(
     Ok(())
 }
 
+fn validate_appletv_section(
+    section: &AppleTvSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    let mut device_ids: HashSet<String> = HashSet::new();
+    for (index, device) in section.devices.iter().enumerate() {
+        let field = format!("appletv.devices[{index}]");
+        require_flat_secret_handle(
+            device.secret_handle.as_deref(),
+            &format!("{field}.secret_handle"),
+        )?;
+        if !section.enabled {
+            continue;
+        }
+        totem_adapter_appletv::validate_device_id(device.id.trim()).map_err(|err| {
+            ConfigError::Validation(format!("{field}.id is not a usable device id: {err}"))
+        })?;
+        if !device_ids.insert(device.id.trim().to_string()) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.id duplicates another declared Apple TV"
+            )));
+        }
+        totem_adapter_appletv::validate_host(device.host.trim()).map_err(|err| {
+            ConfigError::Validation(format!("{field}.host must be a local address: {err}"))
+        })?;
+        for (port, name) in [
+            (device.airplay_port, "airplay_port"),
+            (device.companion_port, "companion_port"),
+        ] {
+            totem_adapter_appletv::validate_port(port).map_err(|err| {
+                ConfigError::Validation(format!("{field}.{name} is not usable: {err}"))
+            })?;
+        }
+    }
+    if !section.enabled {
+        return Ok(());
+    }
+    require_adapter_name(&section.name, "appletv.name", adapter_names)?;
+    require_owned_prefix_outside_reserved(&section.owned_prefix, "appletv.owned_prefix")?;
+    require_totem_path(&section.owned_prefix, "appletv.owned_prefix")?;
+    require_non_empty(&section.session_id, "appletv.session_id")?;
+    if section.devices.is_empty() {
+        return Err(ConfigError::Validation(
+            "appletv.devices must not be empty when the Apple TV Adapter is enabled".to_string(),
+        ));
+    }
+    if section.devices.len() > MAX_DECLARED_DEVICES {
+        return Err(ConfigError::Validation(format!(
+            "appletv.devices must declare at most {MAX_DECLARED_DEVICES} devices"
+        )));
+    }
+    if section.poll_interval_secs == 0
+        || section.request_timeout_secs == 0
+        || section.companion_read_window_ms == 0
+    {
+        return Err(ConfigError::Validation(
+            "appletv poll_interval_secs, request_timeout_secs and companion_read_window_ms must all be greater than zero".to_string(),
+        ));
+    }
+    require_strictly_local_cidrs("appletv.allowed_cidrs", &section.allowed_cidrs)?;
+    Ok(())
+}
+
+fn validate_cast_section(
+    section: &CastSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    if !section.enabled {
+        return Ok(());
+    }
+    require_adapter_name(&section.name, "cast.name", adapter_names)?;
+    require_owned_prefix_outside_reserved(&section.owned_prefix, "cast.owned_prefix")?;
+    require_totem_path(&section.owned_prefix, "cast.owned_prefix")?;
+    require_non_empty(&section.sender_id, "cast.sender_id")?;
+    if section.receivers.is_empty() {
+        return Err(ConfigError::Validation(
+            "cast.receivers must not be empty when the Cast Adapter is enabled".to_string(),
+        ));
+    }
+    if section.receivers.len() > MAX_DECLARED_DEVICES {
+        return Err(ConfigError::Validation(format!(
+            "cast.receivers must declare at most {MAX_DECLARED_DEVICES} receivers"
+        )));
+    }
+    let mut receiver_ids: HashSet<String> = HashSet::new();
+    for (index, receiver) in section.receivers.iter().enumerate() {
+        let field = format!("cast.receivers[{index}]");
+        totem_adapter_cast::validate_device_id(receiver.id.trim()).map_err(|err| {
+            ConfigError::Validation(format!("{field}.id is not a usable device id: {err}"))
+        })?;
+        if !receiver_ids.insert(receiver.id.trim().to_string()) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.id duplicates another declared receiver"
+            )));
+        }
+        totem_adapter_cast::validate_host(receiver.host.trim()).map_err(|err| {
+            ConfigError::Validation(format!("{field}.host must be a local address: {err}"))
+        })?;
+        totem_adapter_cast::validate_port(receiver.port)
+            .map_err(|err| ConfigError::Validation(format!("{field}.port is not usable: {err}")))?;
+        // The pure endpoint validator refuses a plaintext connection anywhere but loopback, so
+        // the configuration says so here rather than aborting the boot at Adapter build time.
+        if receiver.plaintext && !totem_adapter_cast::is_loopback_host(receiver.host.trim()) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.plaintext is only accepted for a loopback host"
+            )));
+        }
+    }
+    for host in &section.allowed_uri_hosts {
+        require_non_empty(host, "cast.allowed_uri_hosts[]")?;
+    }
+    if section.heartbeat_interval_ms == 0
+        || section.connect_timeout_secs == 0
+        || section.initial_backoff_ms == 0
+        || section.max_backoff_secs == 0
+    {
+        return Err(ConfigError::Validation(
+            "cast heartbeat_interval_ms, connect_timeout_secs, initial_backoff_ms and max_backoff_secs must all be greater than zero".to_string(),
+        ));
+    }
+    require_strictly_local_cidrs("cast.allowed_cidrs", &section.allowed_cidrs)?;
+    Ok(())
+}
+
+fn validate_unifi_section(
+    section: &UnifiSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    require_flat_secret_handle(section.secret_handle.as_deref(), "unifi.secret_handle")?;
+    if !section.enabled {
+        return Ok(());
+    }
+    require_adapter_name(&section.name, "unifi.name", adapter_names)?;
+    require_owned_prefix_outside_reserved(&section.owned_prefix, "unifi.owned_prefix")?;
+    require_totem_path(&section.owned_prefix, "unifi.owned_prefix")?;
+    if !totem_adapter_unifi::is_permitted_console_host(section.console_host.trim()) {
+        return Err(ConfigError::Validation(
+            "unifi.console_host must be a local address literal or a .local name".to_string(),
+        ));
+    }
+    if section.console_port == 0 {
+        return Err(ConfigError::Validation(
+            "unifi.console_port must be greater than zero".to_string(),
+        ));
+    }
+    if !totem_adapter_unifi::is_valid_site(section.site.trim()) {
+        return Err(ConfigError::Validation(
+            "unifi.site must be 1 to 64 characters of [A-Za-z0-9_-]".to_string(),
+        ));
+    }
+    require_one_of(
+        &section.auth_kind,
+        &["api_key", "session_cookie", "bearer"],
+        "unifi.auth_kind",
+    )?;
+    // The Adapter cannot be built without a credential, so a missing handle is refused here
+    // rather than aborting the boot.
+    if secret_handle_of(section.secret_handle.as_deref()).is_none() {
+        return Err(ConfigError::Validation(
+            "unifi.secret_handle must be set when the UniFi Adapter is enabled".to_string(),
+        ));
+    }
+    if !section.network && !section.protect {
+        return Err(ConfigError::Validation(
+            "unifi must enable at least one of network or protect".to_string(),
+        ));
+    }
+    if section.tracked_clients.len() > MAX_DECLARED_DEVICES {
+        return Err(ConfigError::Validation(format!(
+            "unifi.tracked_clients must declare at most {MAX_DECLARED_DEVICES} clients"
+        )));
+    }
+    let mut persons: HashSet<String> = HashSet::new();
+    for (index, client) in section.tracked_clients.iter().enumerate() {
+        let field = format!("unifi.tracked_clients[{index}]");
+        require_non_empty(&client.mac, &format!("{field}.mac"))?;
+        require_non_empty(&client.person, &format!("{field}.person"))?;
+        if client.person.contains('/') {
+            return Err(ConfigError::Validation(format!(
+                "{field}.person must be a single path segment"
+            )));
+        }
+        if !persons.insert(client.person.trim().to_string()) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.person duplicates another tracked client"
+            )));
+        }
+    }
+    if section.poll_interval_secs == 0
+        || section.request_timeout_secs == 0
+        || section.connect_timeout_secs == 0
+        || section.startup_wait_secs == 0
+    {
+        return Err(ConfigError::Validation(
+            "unifi poll_interval_secs, request_timeout_secs, connect_timeout_secs and startup_wait_secs must all be greater than zero".to_string(),
+        ));
+    }
+    if section.max_response_bytes == 0 {
+        return Err(ConfigError::Validation(
+            "unifi.max_response_bytes must be greater than zero".to_string(),
+        ));
+    }
+    require_strictly_local_cidrs("unifi.allowed_cidrs", &section.allowed_cidrs)?;
+    Ok(())
+}
+
+fn validate_ble_section(
+    section: &BleSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    if !section.enabled {
+        return Ok(());
+    }
+    require_adapter_name(&section.name, "ble.name", adapter_names)?;
+    require_owned_prefix_outside_reserved(&section.owned_prefix, "ble.owned_prefix")?;
+    require_totem_path(&section.owned_prefix, "ble.owned_prefix")?;
+    if let Some(glob) = section.bus_source_glob.as_deref() {
+        require_glob(glob, "ble.bus_source_glob")?;
+    }
+    for spec in &section.hardware_capabilities {
+        require_non_empty(spec, "ble.hardware_capabilities[]")?;
+    }
+    Ok(())
+}
+
+fn validate_tv_section(
+    section: &TvSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    let mut tv_ids: HashSet<String> = HashSet::new();
+    for (index, television) in section.televisions.iter().enumerate() {
+        let field = format!("tv.televisions[{index}]");
+        require_flat_secret_handle(
+            television.secret_handle.as_deref(),
+            &format!("{field}.secret_handle"),
+        )?;
+        if !section.enabled {
+            continue;
+        }
+        let dialect = totem_adapter_tv::TvDialect::from_word(television.dialect.trim())
+            .ok_or_else(|| {
+                ConfigError::Validation(format!(
+                    "{field}.dialect must be one of webos, tizen, bravia, roku"
+                ))
+            })?;
+        totem_adapter_tv::validate_tv_id(television.id.trim()).map_err(|err| {
+            ConfigError::Validation(format!("{field}.id is not a usable television id: {err}"))
+        })?;
+        if !tv_ids.insert(television.id.trim().to_string()) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.id duplicates another declared television"
+            )));
+        }
+        totem_adapter_tv::validate_host(television.host.trim()).map_err(|err| {
+            ConfigError::Validation(format!("{field}.host must be a local address: {err}"))
+        })?;
+        // Port `0` means "the dialect's default port", which the shell applies.
+        if television.port != 0 {
+            totem_adapter_tv::validate_port(television.port).map_err(|err| {
+                ConfigError::Validation(format!("{field}.port is not usable: {err}"))
+            })?;
+        }
+        // A dialect with no TLS port cannot be reached over `wss://`, so asking for one would
+        // only fail at Adapter build time.
+        if television.secure && dialect.secure_port().is_none() {
+            return Err(ConfigError::Validation(format!(
+                "{field}.secure is not available for the {} dialect",
+                dialect.as_str()
+            )));
+        }
+        if let Some(mac) = television.mac.as_deref() {
+            totem_adapter_tv::parse_mac(mac).map_err(|err| {
+                ConfigError::Validation(format!("{field}.mac is not a usable MAC address: {err}"))
+            })?;
+        }
+    }
+    if !section.enabled {
+        return Ok(());
+    }
+    require_adapter_name(&section.name, "tv.name", adapter_names)?;
+    require_owned_prefix_outside_reserved(&section.owned_prefix, "tv.owned_prefix")?;
+    require_totem_path(&section.owned_prefix, "tv.owned_prefix")?;
+    if section.televisions.is_empty() {
+        return Err(ConfigError::Validation(
+            "tv.televisions must not be empty when the TV Adapter is enabled".to_string(),
+        ));
+    }
+    if section.televisions.len() > MAX_DECLARED_DEVICES {
+        return Err(ConfigError::Validation(format!(
+            "tv.televisions must declare at most {MAX_DECLARED_DEVICES} televisions"
+        )));
+    }
+    if section.poll_interval_secs == 0 || section.request_timeout_secs == 0 {
+        return Err(ConfigError::Validation(
+            "tv poll_interval_secs and request_timeout_secs must both be greater than zero"
+                .to_string(),
+        ));
+    }
+    totem_adapter_tv::validate_wol_destination(section.broadcast_host.trim()).map_err(|err| {
+        ConfigError::Validation(format!(
+            "tv.broadcast_host is not a local destination: {err}"
+        ))
+    })?;
+    totem_adapter_tv::validate_port(section.broadcast_port).map_err(|err| {
+        ConfigError::Validation(format!("tv.broadcast_port is not usable: {err}"))
+    })?;
+    require_strictly_local_cidrs("tv.allowed_cidrs", &section.allowed_cidrs)?;
+    Ok(())
+}
+
 fn validate_calendar_section(
     section: &CalendarSection,
     adapter_names: &mut HashSet<String>,
@@ -3054,8 +3427,9 @@ fn validate_homekit_controller_section(
 /// [`DaemonConfig::validate`] refuses any of these under
 /// [`SafetyProfile::SideBySideReadonly`]. Passive / read-only / onboarding
 /// sections (`vault`, `recorder`, `clock`, `sun`, `weather`, `discovery`,
-/// `setup`, `presence`, `energy`, `notify`, `diagnostics`, `calendar`, and
-/// `ha_bridge` with `read_only = true`) are deliberately absent from this list.
+/// `setup`, `presence`, `energy`, `notify`, `diagnostics`, `calendar`, `http`,
+/// `unifi`, `ble`, and `ha_bridge` with `read_only = true`) are deliberately
+/// absent from this list.
 fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'static str> {
     let hub_enabled = config
         .federation
@@ -3068,7 +3442,7 @@ fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'static str> {
         .and_then(|federation| federation.edge.as_ref())
         .is_some_and(|edge| edge.enabled);
 
-    let candidates: [(&'static str, bool); 25] = [
+    let candidates: [(&'static str, bool); 28] = [
         ("flows", config.flows.enabled),
         ("hue", config.hue.as_ref().is_some_and(|s| s.enabled)),
         ("lutron", config.lutron.as_ref().is_some_and(|s| s.enabled)),
@@ -3119,6 +3493,12 @@ fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'static str> {
         ("tplink", config.tplink.as_ref().is_some_and(|s| s.enabled)),
         ("wled", config.wled.as_ref().is_some_and(|s| s.enabled)),
         ("lifx", config.lifx.as_ref().is_some_and(|s| s.enabled)),
+        (
+            "appletv",
+            config.appletv.as_ref().is_some_and(|s| s.enabled),
+        ),
+        ("cast", config.cast.as_ref().is_some_and(|s| s.enabled)),
+        ("tv", config.tv.as_ref().is_some_and(|s| s.enabled)),
     ];
 
     candidates
@@ -5297,6 +5677,443 @@ impl Default for LifxSection {
     }
 }
 
+/// One Apple TV the Adapter may reach.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct AppleTvDevice {
+    /// The device identifier, which is also its thing key segment.
+    pub id: String,
+    /// The device's host: loopback, an RFC 1918 literal, or a local name.
+    pub host: String,
+    /// The AirPlay HTTP port.
+    pub airplay_port: u16,
+    /// The Companion Link TCP port.
+    pub companion_port: u16,
+    /// Optional opaque `secret://` handle holding this device's pairing credential.
+    ///
+    /// A device that names no handle is never sent a control frame: the Adapter treats an
+    /// unpaired device as read-only.
+    pub secret_handle: Option<String>,
+}
+
+impl Default for AppleTvDevice {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            host: String::new(),
+            airplay_port: totem_adapter_appletv::DEFAULT_AIRPLAY_PORT,
+            companion_port: totem_adapter_appletv::DEFAULT_COMPANION_PORT,
+            secret_handle: None,
+        }
+    }
+}
+
+/// Apple TV / AirPlay 2 Adapter settings: one Adapter for every declared device.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct AppleTvSection {
+    /// Whether the Adapter is started.
+    pub enabled: bool,
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this Adapter owns on the Totem tree.
+    pub owned_prefix: String,
+    /// The Apple TVs this Adapter talks to.
+    pub devices: Vec<AppleTvDevice>,
+    /// Interval between poll rounds in seconds.
+    pub poll_interval_secs: u64,
+    /// Per-request timeout in seconds.
+    pub request_timeout_secs: u64,
+    /// How long one Companion Link exchange is read for, in milliseconds.
+    pub companion_read_window_ms: u64,
+    /// The AirPlay session identifier this deployment sends.
+    pub session_id: String,
+    /// Strictly local CIDRs the devices may be reached on.
+    pub allowed_cidrs: Vec<String>,
+}
+
+impl Default for AppleTvSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: totem_adapter_appletv::DEFAULT_NAME.to_string(),
+            owned_prefix: totem_adapter_appletv::DEFAULT_OWNED_PREFIX.to_string(),
+            devices: Vec::new(),
+            poll_interval_secs: totem_adapter_appletv::DEFAULT_POLL_INTERVAL.as_secs(),
+            request_timeout_secs: totem_adapter_appletv::DEFAULT_REQUEST_TIMEOUT.as_secs(),
+            companion_read_window_ms: u64::try_from(
+                totem_adapter_appletv::DEFAULT_COMPANION_READ_WINDOW.as_millis(),
+            )
+            .unwrap_or(250),
+            session_id: totem_adapter_appletv::DEFAULT_SESSION_ID.to_string(),
+            allowed_cidrs: totem_adapter_appletv::DEFAULT_DEVICE_CIDRS
+                .iter()
+                .map(|cidr| (*cidr).to_string())
+                .collect(),
+        }
+    }
+}
+
+impl fmt::Debug for AppleTvSection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppleTvSection")
+            .field("enabled", &self.enabled)
+            .field("name", &self.name)
+            .field("owned_prefix", &self.owned_prefix)
+            .field("devices", &self.devices)
+            .field("poll_interval_secs", &self.poll_interval_secs)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("companion_read_window_ms", &self.companion_read_window_ms)
+            .field("session_id", &self.session_id)
+            .field("allowed_cidrs", &self.allowed_cidrs)
+            .finish()
+    }
+}
+
+/// One Google Cast receiver the Adapter may reach.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct CastReceiver {
+    /// The device identifier, which is also its thing key segment.
+    pub id: String,
+    /// The receiver's host: loopback, an RFC 1918 literal, or a local name.
+    pub host: String,
+    /// The CastV2 port.
+    pub port: u16,
+    /// Whether the connection is plaintext, which is only ever accepted for a loopback host.
+    pub plaintext: bool,
+    /// Optional name a TLS certificate is expected to carry, when it differs from the host.
+    pub server_name: Option<String>,
+    /// Optional PEM certificate pinned as the only TLS trust anchor for this receiver.
+    pub pinned_cert_pem: Option<String>,
+}
+
+impl Default for CastReceiver {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            host: String::new(),
+            port: totem_adapter_cast::DEFAULT_CAST_PORT,
+            plaintext: false,
+            server_name: None,
+            pinned_cert_pem: None,
+        }
+    }
+}
+
+/// Google Cast (CastV2) Adapter settings: one Adapter for every declared receiver.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct CastSection {
+    /// Whether the Adapter is started.
+    pub enabled: bool,
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this Adapter owns on the Totem tree.
+    pub owned_prefix: String,
+    /// The sender identity this Adapter signs its messages with.
+    pub sender_id: String,
+    /// The receivers this Adapter talks to.
+    pub receivers: Vec<CastReceiver>,
+    /// Interval between heartbeats in milliseconds.
+    pub heartbeat_interval_ms: u64,
+    /// Connect and handshake timeout in seconds.
+    pub connect_timeout_secs: u64,
+    /// Backoff before the first reconnect in milliseconds.
+    pub initial_backoff_ms: u64,
+    /// Longest backoff between reconnect attempts in seconds.
+    pub max_backoff_secs: u64,
+    /// Extra hosts an announcement or `load` URI may name beyond local ones.
+    pub allowed_uri_hosts: Vec<String>,
+    /// Strictly local CIDRs the receivers may be reached on.
+    pub allowed_cidrs: Vec<String>,
+}
+
+impl Default for CastSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: totem_adapter_cast::DEFAULT_NAME.to_string(),
+            owned_prefix: totem_adapter_cast::DEFAULT_OWNED_PREFIX.to_string(),
+            sender_id: totem_adapter_cast::DEFAULT_SENDER_ID.to_string(),
+            receivers: Vec::new(),
+            heartbeat_interval_ms: u64::try_from(
+                totem_adapter_cast::DEFAULT_HEARTBEAT_INTERVAL.as_millis(),
+            )
+            .unwrap_or(5_000),
+            connect_timeout_secs: totem_adapter_cast::DEFAULT_CONNECT_TIMEOUT.as_secs(),
+            initial_backoff_ms: u64::try_from(
+                totem_adapter_cast::DEFAULT_INITIAL_BACKOFF.as_millis(),
+            )
+            .unwrap_or(250),
+            max_backoff_secs: totem_adapter_cast::DEFAULT_MAX_BACKOFF.as_secs(),
+            allowed_uri_hosts: Vec::new(),
+            allowed_cidrs: totem_adapter_cast::DEFAULT_DEVICE_CIDRS
+                .iter()
+                .map(|cidr| (*cidr).to_string())
+                .collect(),
+        }
+    }
+}
+
+/// One UniFi Network client tracked as one person's presence.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct UnifiTrackedClient {
+    /// The client MAC address, in any spelling the Adapter's parser accepts.
+    pub mac: String,
+    /// The person slug the presence Thing is mounted under.
+    pub person: String,
+}
+
+/// Read-only UniFi OS Network & Protect Adapter settings.
+///
+/// The Adapter accepts no Request at all, so this section is safe under
+/// [`SafetyProfile::SideBySideReadonly`]. It does need a credential, which is an opaque
+/// `secret://` handle resolved through the Vault.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct UnifiSection {
+    /// Whether the Adapter is started.
+    pub enabled: bool,
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this Adapter owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Console host: a local address literal or a `.local` name, never a port.
+    pub console_host: String,
+    /// Console port.
+    pub console_port: u16,
+    /// UniFi Network site name.
+    pub site: String,
+    /// Whether the self-hosted Network API shape without the UniFi OS proxy prefix is used.
+    pub legacy_network_api: bool,
+    /// Whether the Network client table is polled.
+    pub network: bool,
+    /// Whether Protect bootstrap and the updates socket are used.
+    pub protect: bool,
+    /// The clients whose presence is tracked.
+    pub tracked_clients: Vec<UnifiTrackedClient>,
+    /// How the credential is presented: `"api_key"`, `"session_cookie"` or `"bearer"`.
+    pub auth_kind: String,
+    /// Opaque `secret://` handle holding the console credential. Required when enabled.
+    pub secret_handle: Option<String>,
+    /// How long a client must stay visible before it counts as home, in milliseconds.
+    pub join_confirm_ms: u64,
+    /// How long a client must be missing before it counts as away, in milliseconds.
+    pub leave_after_ms: u64,
+    /// Interval between polls in seconds.
+    pub poll_interval_secs: u64,
+    /// Per-request timeout in seconds.
+    pub request_timeout_secs: u64,
+    /// Connect timeout in seconds.
+    pub connect_timeout_secs: u64,
+    /// How long startup waits for the first Thing, in seconds.
+    pub startup_wait_secs: u64,
+    /// Cap on one response body, in bytes.
+    pub max_response_bytes: usize,
+    /// Optional PEM certificate(s) pinned as the only TLS trust anchor.
+    pub pinned_ca_pem: Option<String>,
+    /// Optional name to verify the console certificate against instead of the host.
+    pub tls_server_name: Option<String>,
+    /// Whether cleartext is permitted, which is only ever accepted for a loopback console.
+    pub allow_cleartext_loopback: bool,
+    /// Whether `detection@1` and `doorbell.ring@1` are registered `ephemeral`.
+    pub ephemeral_analytics: bool,
+    /// Opt-in client action frames sent after the updates socket opens.
+    pub subscribe_items: Vec<String>,
+    /// Strictly local CIDRs declared as the Adapter's only permitted egress.
+    pub allowed_cidrs: Vec<String>,
+}
+
+impl Default for UnifiSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: totem_adapter_unifi::DEFAULT_ADAPTER_NAME.to_string(),
+            owned_prefix: totem_adapter_unifi::DEFAULT_OWNED_PREFIX.to_string(),
+            console_host: String::new(),
+            console_port: totem_adapter_unifi::UNIFI_DEFAULT_HTTPS_PORT,
+            site: totem_adapter_unifi::DEFAULT_SITE.to_string(),
+            legacy_network_api: false,
+            network: true,
+            protect: true,
+            tracked_clients: Vec::new(),
+            auth_kind: "api_key".to_string(),
+            secret_handle: None,
+            join_confirm_ms: u64::try_from(totem_adapter_unifi::DEFAULT_JOIN_CONFIRM_MS.max(0))
+                .unwrap_or(0),
+            leave_after_ms: u64::try_from(totem_adapter_unifi::DEFAULT_LEAVE_AFTER_MS.max(0))
+                .unwrap_or(0),
+            poll_interval_secs: totem_adapter_unifi::DEFAULT_POLL_INTERVAL.as_secs(),
+            request_timeout_secs: totem_adapter_unifi::DEFAULT_REQUEST_TIMEOUT.as_secs(),
+            connect_timeout_secs: totem_adapter_unifi::DEFAULT_CONNECT_TIMEOUT.as_secs(),
+            startup_wait_secs: totem_adapter_unifi::DEFAULT_STARTUP_WAIT.as_secs(),
+            max_response_bytes: totem_adapter_unifi::DEFAULT_MAX_RESPONSE_BYTES,
+            pinned_ca_pem: None,
+            tls_server_name: None,
+            allow_cleartext_loopback: false,
+            ephemeral_analytics: false,
+            subscribe_items: Vec::new(),
+            allowed_cidrs: totem_adapter_unifi::DEFAULT_LOCAL_CIDRS
+                .iter()
+                .map(|cidr| (*cidr).to_string())
+                .collect(),
+        }
+    }
+}
+
+impl fmt::Debug for UnifiSection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnifiSection")
+            .field("enabled", &self.enabled)
+            .field("name", &self.name)
+            .field("owned_prefix", &self.owned_prefix)
+            .field("console_host", &self.console_host)
+            .field("console_port", &self.console_port)
+            .field("site", &self.site)
+            .field("legacy_network_api", &self.legacy_network_api)
+            .field("network", &self.network)
+            .field("protect", &self.protect)
+            .field("tracked_clients", &self.tracked_clients)
+            .field("auth_kind", &self.auth_kind)
+            .field(
+                "secret_handle",
+                &self.secret_handle.as_ref().map(|_| REDACTED),
+            )
+            .field("join_confirm_ms", &self.join_confirm_ms)
+            .field("leave_after_ms", &self.leave_after_ms)
+            .field("poll_interval_secs", &self.poll_interval_secs)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("connect_timeout_secs", &self.connect_timeout_secs)
+            .field("startup_wait_secs", &self.startup_wait_secs)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("pinned_ca_pem", &self.pinned_ca_pem)
+            .field("tls_server_name", &self.tls_server_name)
+            .field("allow_cleartext_loopback", &self.allow_cleartext_loopback)
+            .field("ephemeral_analytics", &self.ephemeral_analytics)
+            .field("subscribe_items", &self.subscribe_items)
+            .field("allowed_cidrs", &self.allowed_cidrs)
+            .finish()
+    }
+}
+
+/// Passive Bluetooth Low Energy sensor decoder Adapter settings.
+///
+/// The Adapter declares no egress and no secret: it decodes advertisements that were already
+/// broadcast, so it is safe under [`SafetyProfile::SideBySideReadonly`]. It owns no radio, so
+/// the daemon reads advertisements from the bus under `bus_source_glob`.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct BleSection {
+    /// Whether the Adapter is started.
+    pub enabled: bool,
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this Adapter owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Glob a bus advertisement source publishes under, or `None` to read no bus feed.
+    pub bus_source_glob: Option<String>,
+    /// Whether a frame whose retransmission token repeats the previous one is dropped whole.
+    pub dedup_retransmissions: bool,
+    /// Hardware capability specs to declare, for a host that wires a local radio scanner.
+    pub hardware_capabilities: Vec<String>,
+}
+
+impl Default for BleSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: totem_adapter_ble::DEFAULT_ADAPTER_NAME.to_string(),
+            owned_prefix: totem_adapter_ble::DEFAULT_OWNED_PREFIX.to_string(),
+            bus_source_glob: Some(totem_adapter_ble::DEFAULT_BUS_SOURCE_GLOB.to_string()),
+            dedup_retransmissions: true,
+            hardware_capabilities: Vec::new(),
+        }
+    }
+}
+
+/// One television the Adapter may reach.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct TvTelevision {
+    /// The television identifier, which is also its thing key segment.
+    pub id: String,
+    /// Which protocol family it speaks: `webos`, `tizen`, `bravia` or `roku`.
+    pub dialect: String,
+    /// The television's host: loopback, an RFC 1918 literal, or a local name.
+    pub host: String,
+    /// The port its dialect is reached on; `0` means the dialect's default port.
+    pub port: u16,
+    /// Whether the WebSocket channel is TLS-protected, where the dialect has a TLS port.
+    pub secure: bool,
+    /// Optional hardware address a Wake-on-LAN magic packet is sent to.
+    pub mac: Option<String>,
+    /// Optional name the household gave the television.
+    pub friendly_name: Option<String>,
+    /// Optional opaque `secret://` handle holding this television's pairing credential.
+    pub secret_handle: Option<String>,
+}
+
+/// Smart TV Adapter settings: one Adapter for every declared television.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct TvSection {
+    /// Whether the Adapter is started.
+    pub enabled: bool,
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this Adapter owns on the Totem tree.
+    pub owned_prefix: String,
+    /// The televisions this Adapter talks to.
+    pub televisions: Vec<TvTelevision>,
+    /// Interval between poll rounds in seconds.
+    pub poll_interval_secs: u64,
+    /// Per-request timeout in seconds.
+    pub request_timeout_secs: u64,
+    /// Where a Wake-on-LAN magic packet is sent.
+    pub broadcast_host: String,
+    /// Which UDP port a magic packet is sent to.
+    pub broadcast_port: u16,
+    /// Strictly local CIDRs the televisions may be reached on.
+    pub allowed_cidrs: Vec<String>,
+}
+
+impl Default for TvSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: totem_adapter_tv::DEFAULT_NAME.to_string(),
+            owned_prefix: totem_adapter_tv::DEFAULT_OWNED_PREFIX.to_string(),
+            televisions: Vec::new(),
+            poll_interval_secs: totem_adapter_tv::DEFAULT_POLL_INTERVAL.as_secs(),
+            request_timeout_secs: totem_adapter_tv::DEFAULT_REQUEST_TIMEOUT.as_secs(),
+            broadcast_host: totem_adapter_tv::LIMITED_BROADCAST_HOST.to_string(),
+            broadcast_port: totem_adapter_tv::DEFAULT_BROADCAST_PORT,
+            allowed_cidrs: totem_adapter_tv::DEFAULT_DEVICE_CIDRS
+                .iter()
+                .map(|cidr| (*cidr).to_string())
+                .collect(),
+        }
+    }
+}
+
+impl fmt::Debug for TvSection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TvSection")
+            .field("enabled", &self.enabled)
+            .field("name", &self.name)
+            .field("owned_prefix", &self.owned_prefix)
+            .field("televisions", &self.televisions)
+            .field("poll_interval_secs", &self.poll_interval_secs)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("broadcast_host", &self.broadcast_host)
+            .field("broadcast_port", &self.broadcast_port)
+            .field("allowed_cidrs", &self.allowed_cidrs)
+            .finish()
+    }
+}
+
 /// Read-only calendar Adapter settings (`.ics` / CalDAV feed).
 ///
 /// The Adapter accepts no command schema at all, so it is safe under
@@ -6252,7 +7069,216 @@ owned_prefix = "/adapters/ha-bridge"
             "lifx",
             "[lifx]\nenabled = true\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
         ),
+        (
+            "appletv",
+            "[appletv]\nenabled = true\nallowed_cidrs = [\"192.168.0.0/16\"]\n\n[[appletv.devices]]\nid = \"unit-appletv\"\nhost = \"192.168.0.80\"\n",
+        ),
+        (
+            "cast",
+            "[cast]\nenabled = true\nallowed_cidrs = [\"192.168.0.0/16\"]\n\n[[cast.receivers]]\nid = \"unit-cast\"\nhost = \"192.168.0.81\"\n",
+        ),
+        (
+            "tv",
+            "[tv]\nenabled = true\nallowed_cidrs = [\"192.168.0.0/16\"]\n\n[[tv.televisions]]\nid = \"unit-tv\"\ndialect = \"roku\"\nhost = \"192.168.0.82\"\n",
+        ),
     ];
+
+    /// A Vault-enabled base document every Wave 2 section is layered onto.
+    const WAVE_TWO_BASE: &str = "[daemon]\nbus_id = \"home\"\nsafety_profile = \"standard\"\ndata_dir = \"/var/lib/totem-unit\"\nstate_db = \"/var/lib/totem-unit/state.db\"\n\n[vault]\nenabled = true\npath = \"/var/lib/totem-unit/vault.bin\"\npassphrase = \"${TOTEM_ROOT_TOKEN}\"\n";
+
+    #[test]
+    fn wave_two_sections_parse_and_validate() {
+        let cases = [
+            (
+                "appletv",
+                "[appletv]\nenabled = true\nallowed_cidrs = [\"192.168.0.0/16\"]\n\n[[appletv.devices]]\nid = \"unit-appletv\"\nhost = \"192.168.0.80\"\nsecret_handle = \"secret://appletv-unit\"\n",
+            ),
+            (
+                "cast",
+                "[cast]\nenabled = true\nallowed_cidrs = [\"192.168.0.0/16\"]\n\n[[cast.receivers]]\nid = \"unit-cast\"\nhost = \"192.168.0.81\"\n",
+            ),
+            (
+                "unifi",
+                "[unifi]\nenabled = true\nconsole_host = \"192.168.0.90\"\nallowed_cidrs = [\"192.168.0.0/16\"]\nsecret_handle = \"secret://unifi-console\"\n\n[[unifi.tracked_clients]]\nmac = \"00:11:22:33:44:55\"\nperson = \"unit\"\n",
+            ),
+            ("ble", "[ble]\nenabled = true\n"),
+            (
+                "tv",
+                "[tv]\nenabled = true\nallowed_cidrs = [\"192.168.0.0/16\"]\n\n[[tv.televisions]]\nid = \"unit-tv\"\ndialect = \"webos\"\nhost = \"192.168.0.82\"\nsecure = true\nsecret_handle = \"secret://tv-unit\"\n",
+            ),
+        ];
+
+        for (section, body) in cases {
+            let raw = format!("{WAVE_TWO_BASE}\n{body}");
+            let config = DaemonConfig::from_toml_str_with_env(&raw, secret_env_lookup)
+                .unwrap_or_else(|err| panic!("[{section}] must validate: {err}"));
+            match section {
+                "appletv" => {
+                    let appletv = config.appletv.expect("appletv section");
+                    assert!(appletv.enabled);
+                    assert_eq!(appletv.devices.len(), 1);
+                    assert_eq!(
+                        appletv.devices[0].airplay_port,
+                        totem_adapter_appletv::DEFAULT_AIRPLAY_PORT
+                    );
+                    // The handle is a name; the redacting Debug never prints a value.
+                    assert!(format!("{appletv:?}").contains("AppleTvSection"));
+                }
+                "cast" => {
+                    let cast = config.cast.expect("cast section");
+                    assert_eq!(cast.receivers.len(), 1);
+                    assert!(!cast.receivers[0].plaintext);
+                }
+                "unifi" => {
+                    let unifi = config.unifi.expect("unifi section");
+                    assert_eq!(unifi.auth_kind, "api_key");
+                    assert_eq!(unifi.tracked_clients.len(), 1);
+                    // A redacting Debug must never print the handle itself.
+                    let rendered = format!("{unifi:?}");
+                    assert!(rendered.contains(REDACTED), "{rendered}");
+                    assert!(!rendered.contains("secret://unifi-console"), "{rendered}");
+                }
+                "ble" => {
+                    let ble = config.ble.expect("ble section");
+                    assert_eq!(
+                        ble.bus_source_glob.as_deref(),
+                        Some(totem_adapter_ble::DEFAULT_BUS_SOURCE_GLOB)
+                    );
+                }
+                "tv" => {
+                    let tv = config.tv.expect("tv section");
+                    assert_eq!(tv.televisions.len(), 1);
+                    assert!(tv.televisions[0].secure);
+                }
+                other => panic!("unhandled section {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn wave_two_sections_reject_unsafe_values() {
+        let cases = [
+            // A public host is not a local device.
+            (
+                "[appletv]\nenabled = true\nallowed_cidrs = [\"192.168.0.0/16\"]\n\n[[appletv.devices]]\nid = \"unit\"\nhost = \"8.8.8.8\"\n",
+                "appletv.devices[0].host",
+            ),
+            // A device id that is not one safe path segment.
+            (
+                "[appletv]\nenabled = true\nallowed_cidrs = [\"192.168.0.0/16\"]\n\n[[appletv.devices]]\nid = \"../etc\"\nhost = \"192.168.0.80\"\n",
+                "appletv.devices[0].id",
+            ),
+            // A non-local egress CIDR would widen the Adapter's reach.
+            (
+                "[cast]\nenabled = true\nallowed_cidrs = [\"0.0.0.0/0\"]\n\n[[cast.receivers]]\nid = \"unit\"\nhost = \"192.168.0.81\"\n",
+                "cast.allowed_cidrs",
+            ),
+            // A plaintext Cast socket is refused anywhere but loopback.
+            (
+                "[cast]\nenabled = true\nallowed_cidrs = [\"192.168.0.0/16\"]\n\n[[cast.receivers]]\nid = \"unit\"\nhost = \"192.168.0.81\"\nplaintext = true\n",
+                "cast.receivers[0].plaintext",
+            ),
+            // A console outside the LAN is refused.
+            (
+                "[unifi]\nenabled = true\nconsole_host = \"8.8.8.8\"\nallowed_cidrs = [\"192.168.0.0/16\"]\nsecret_handle = \"secret://unifi-console\"\n",
+                "unifi.console_host",
+            ),
+            // An unknown auth kind is refused rather than guessed at.
+            (
+                "[unifi]\nenabled = true\nconsole_host = \"192.168.0.90\"\nallowed_cidrs = [\"192.168.0.0/16\"]\nauth_kind = \"basic\"\nsecret_handle = \"secret://unifi-console\"\n",
+                "unifi.auth_kind",
+            ),
+            // An unknown dialect is refused rather than guessed at.
+            (
+                "[tv]\nenabled = true\nallowed_cidrs = [\"192.168.0.0/16\"]\n\n[[tv.televisions]]\nid = \"unit\"\ndialect = \"vizio\"\nhost = \"192.168.0.82\"\n",
+                "tv.televisions[0].dialect",
+            ),
+            // Roku has no TLS port, so asking for one could never work.
+            (
+                "[tv]\nenabled = true\nallowed_cidrs = [\"192.168.0.0/16\"]\n\n[[tv.televisions]]\nid = \"unit\"\ndialect = \"roku\"\nhost = \"192.168.0.82\"\nsecure = true\n",
+                "tv.televisions[0].secure",
+            ),
+            // A bus glob the bus would refuse.
+            (
+                "[ble]\nenabled = true\nbus_source_glob = \"ble/raw/**\"\n",
+                "ble.bus_source_glob",
+            ),
+        ];
+
+        for (body, fragment) in cases {
+            let raw = format!("{WAVE_TWO_BASE}\n{body}");
+            let err = DaemonConfig::from_toml_str_with_env(&raw, secret_env_lookup)
+                .expect_err("an unsafe Wave 2 value must be refused");
+            assert!(
+                matches!(&err, ConfigError::Validation(message) if message.contains(fragment)),
+                "expected {fragment:?} for {body:?}, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave_two_secret_handles_must_be_opaque_vault_references() {
+        // A raw credential in the file is refused even when the section is disabled, exactly
+        // like every other handle field.
+        for (body, fragment) in [
+            (
+                "[appletv]\nenabled = false\n\n[[appletv.devices]]\nid = \"unit\"\nhost = \"192.168.0.80\"\nsecret_handle = \"hunter2\"\n",
+                "appletv.devices[0].secret_handle",
+            ),
+            (
+                "[unifi]\nenabled = false\nsecret_handle = \"hunter2\"\n",
+                "unifi.secret_handle",
+            ),
+            (
+                "[tv]\nenabled = false\n\n[[tv.televisions]]\nid = \"unit\"\ndialect = \"roku\"\nhost = \"192.168.0.82\"\nsecret_handle = \"hunter2\"\n",
+                "tv.televisions[0].secret_handle",
+            ),
+            // A handle with a path separator is not a flat Vault secret name.
+            (
+                "[unifi]\nenabled = false\nsecret_handle = \"secret://adapters/unifi/token\"\n",
+                "unifi.secret_handle",
+            ),
+        ] {
+            let raw = format!("{WAVE_TWO_BASE}\n{body}");
+            let err = DaemonConfig::from_toml_str_with_env(&raw, secret_env_lookup)
+                .expect_err("a raw or non-flat secret handle must be refused");
+            assert!(
+                matches!(&err, ConfigError::Validation(message) if message.contains(fragment)),
+                "expected {fragment:?} for {body:?}, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave_two_secret_handles_require_an_enabled_vault() {
+        // No [vault] at all: every declared handle must fail closed rather than booting an
+        // Adapter whose credential can never resolve.
+        for (body, fragment) in [
+            (
+                "[appletv]\nenabled = true\nallowed_cidrs = [\"192.168.0.0/16\"]\n\n[[appletv.devices]]\nid = \"unit\"\nhost = \"192.168.0.80\"\nsecret_handle = \"secret://appletv-unit\"\n",
+                "appletv.devices[].secret_handle",
+            ),
+            (
+                "[unifi]\nenabled = true\nconsole_host = \"192.168.0.90\"\nallowed_cidrs = [\"192.168.0.0/16\"]\nsecret_handle = \"secret://unifi-console\"\n",
+                "unifi.secret_handle",
+            ),
+            (
+                "[tv]\nenabled = true\nallowed_cidrs = [\"192.168.0.0/16\"]\n\n[[tv.televisions]]\nid = \"unit\"\ndialect = \"roku\"\nhost = \"192.168.0.82\"\nsecret_handle = \"secret://tv-unit\"\n",
+                "tv.televisions[].secret_handle",
+            ),
+        ] {
+            let raw = format!(
+                "[daemon]\nbus_id = \"home\"\nsafety_profile = \"standard\"\ndata_dir = \"/var/lib/totem-unit\"\nstate_db = \"/var/lib/totem-unit/state.db\"\n\n{body}"
+            );
+            let err = DaemonConfig::from_toml_str_with_env(&raw, secret_env_lookup)
+                .expect_err("a secret handle without a Vault must be refused");
+            assert!(
+                matches!(&err, ConfigError::Validation(message)
+                    if message.contains(fragment) && message.contains("[vault]")),
+                "expected {fragment:?} for {body:?}, got {err}"
+            );
+        }
+    }
 
     #[test]
     fn side_by_side_readonly_rejects_every_write_adapter() {
@@ -6339,6 +7365,20 @@ enabled = true
 api_base_url = "https://calendar.example.com"
 feed_path = "/calendar.ics"
 allowed_hosts = ["calendar.example.com"]
+
+[vault]
+enabled = true
+path = "/var/lib/totem-unit/vault.bin"
+passphrase = "${TOTEM_ROOT_TOKEN}"
+
+[unifi]
+enabled = true
+console_host = "192.168.0.90"
+allowed_cidrs = ["192.168.0.0/16"]
+secret_handle = "secret://unifi-console"
+
+[ble]
+enabled = true
 "#;
         let config = DaemonConfig::from_toml_str_with_env(raw, secret_env_lookup)
             .expect("passive sections are allowed under side_by_side_readonly");
@@ -6348,6 +7388,8 @@ allowed_hosts = ["calendar.example.com"]
         );
         assert!(config.ha_bridge.as_ref().is_some_and(|b| b.read_only));
         assert!(config.setup.as_ref().is_some_and(|s| s.enabled));
+        assert!(config.unifi.as_ref().is_some_and(|s| s.enabled));
+        assert!(config.ble.as_ref().is_some_and(|s| s.enabled));
 
         // The same passive set must still be refused when a single write Adapter
         // sneaks in next to it.

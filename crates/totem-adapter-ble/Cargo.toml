@@ -1,0 +1,26 @@
+[package]
+name = "totem-adapter-ble"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room passive Bluetooth Low Energy sensor decoder Adapter for Totem (BTHome v2, RuuviTag RAWv2, SwitchBot, Xiaomi MiBeacon): allocation-free advertisement codecs and a pure reducer that map decoded readings to temperature@1, humidity@1, pressure@1, illuminance@1, contact@1, motion@1, co2@1, battery@1 and button@1, plus a thin async shell over a pluggable advertisement source."
+
+[dependencies]
+async-trait.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }
+totem-core = { path = "../totem-core" }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+# Only used by `tests/pure_codec.rs`, to prove this crate's `motion@1` descriptor is
+# byte-identical to the one the camera Adapter registers. The core refuses a second
+# registration of one schema name that disagrees with the first, so a drift here would break
+# a host that mounts both Adapters.
+totem-adapter-camera = { path = "../totem-adapter-camera" }

@@ -1,0 +1,1165 @@
+#![cfg(feature = "host")]
+
+//! Simulated end-to-end tests: four fake televisions, a real Totem bus, a real adapter.
+//!
+//! Nothing here talks to a real household. Each dialect gets a fake that answers exactly what the
+//! protocol defines — an HTTP server for Roku's External Control Protocol and Sony's JSON-RPC, a
+//! WebSocket server for LG's SSAP and Samsung's remote channel, and a UDP socket for the
+//! Wake-on-LAN magic packet — and the adapter is mounted on a real hardened [`TestHarness`] bus,
+//! so the tests exercise the whole path: pure planning, the wire, response parsing, reduction,
+//! thing mounting, grants and facts.
+//!
+//! What is asserted:
+//!
+//! - a startup poll turns into `media_player@1`, `tv@1` and `tv.status@1` facts, with exactly the
+//!   fields each dialect can honestly report and no others;
+//! - a `media_player@1` request becomes exactly the request the pure planner described;
+//! - a `tv.request@1` request becomes the dialect's own command — a Roku key press, a Bravia
+//!   volume call, a webOS toast, a Tizen key frame;
+//! - a power-on request sends a 102-byte magic packet to the configured destination;
+//! - the pairing handshake completes and the issued credential is written into the vault, never
+//!   into a payload;
+//! - a command a dialect cannot express is refused without touching the television.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::routing::{get, post};
+use axum::Router;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio_tungstenite::tungstenite::Message;
+
+use totem_adapter_sdk::testing::TestHarness;
+use totem_adapter_sdk::totem_core::{Adapter, PrincipalId, SchemaName};
+use totem_adapter_tv::dialect::TvDialect;
+use totem_adapter_tv::host::{
+    build_tv_adapter, media_player_schema_name, status_schema_name, tv_request_schema_name,
+    tv_schema_name, TvAdapter, TvConfig, TvEndpoint,
+};
+use totem_adapter_tv::wol;
+use totem_adapter_vault::{SecretEntry, SecretKind, SecretValue, VaultStore};
+
+const TV_ID: &str = "living-room";
+const TV_PATH: &str = "/tv/tvs/living-room";
+const STATUS_PATH: &str = "/tv/status";
+const TEST_MAC: &str = "a4:cf:12:34:56:78";
+const TEST_PSK: &str = "psk-1234";
+const SECRET_NAME: &str = "living-room";
+
+/// One HTTP request a fake television received.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordedHttp {
+    method: String,
+    path: String,
+    body: String,
+    psk: Option<String>,
+}
+
+impl RecordedHttp {
+    fn paths(calls: &[RecordedHttp]) -> Vec<String> {
+        calls.iter().map(|call| call.path.clone()).collect()
+    }
+}
+
+/// Awaits facts on one path and schema until one satisfies `accept`.
+///
+/// A single poll round publishes several facts for one thing, so a test that wants the settled
+/// picture has to look past the earlier ones.
+async fn await_fact_where<F>(
+    harness: &TestHarness,
+    path: &str,
+    schema: SchemaName,
+    mut accept: F,
+) -> Value
+where
+    F: FnMut(&Value) -> bool,
+{
+    for _ in 0..32 {
+        let fact = harness
+            .next_fact_matching(path, schema.clone(), Duration::from_secs(5))
+            .await
+            .expect("a fact arrives");
+        if accept(&fact.payload) {
+            return fact.payload;
+        }
+    }
+    panic!("no fact on {path} satisfied the predicate");
+}
+
+/// A configuration every test starts from: one poll at startup, local egress only.
+fn config(tvs: Vec<TvEndpoint>) -> TvConfig {
+    TvConfig::new(tvs)
+        .expect("configuration is valid")
+        .with_poll_interval(Duration::from_secs(60))
+        .with_request_timeout(Duration::from_secs(3))
+        .with_egress_cidrs(["127.0.0.0/8"])
+}
+
+/// Boots the adapter against the fakes on a real bus.
+async fn start_adapter(config: TvConfig) -> (TestHarness, Arc<TvAdapter>) {
+    let harness = TestHarness::new();
+    let adapter = Arc::new(build_tv_adapter(config).expect("adapter builds"));
+    harness
+        .mount_adapter(Arc::clone(&adapter) as Arc<dyn Adapter>)
+        .await
+        .expect("adapter mounts");
+    tokio::time::timeout(Duration::from_secs(15), adapter.wait_ready())
+        .await
+        .expect("adapter becomes ready")
+        .expect("startup succeeds");
+    (harness, adapter)
+}
+
+/// Submits one request and asserts it was performed, reporting the adapter's own answer when it
+/// was not.
+async fn expect_ok(harness: &TestHarness, schema: SchemaName, payload: Value) {
+    let response = harness
+        .request(TV_PATH, schema, payload.clone())
+        .await
+        .expect("the request is answered");
+    assert_ne!(
+        response.schema.as_str(),
+        "adapter.error@1",
+        "the request must be performed, not refused: {payload} -> {}",
+        response.payload
+    );
+    assert_eq!(
+        response.payload["ok"], true,
+        "{payload}: {}",
+        response.payload
+    );
+}
+
+/// Submits one request and asserts the adapter refused it without actuating anything.
+async fn expect_refused(harness: &TestHarness, schema: SchemaName, payload: Value) {
+    let response = harness
+        .request(TV_PATH, schema, payload.clone())
+        .await
+        .expect("the request is answered with an error");
+    assert_eq!(
+        response.schema.as_str(),
+        "adapter.error@1",
+        "the request must be refused: {payload} -> {}",
+        response.payload
+    );
+}
+
+/// Waits until `check` returns `Some`.
+///
+/// A fake television runs in its own task, so a frame it was sent or a datagram it was sent may
+/// not have been observed yet even though the adapter's call has already returned. Everything the
+/// fake answers *synchronously* — an HTTP reply — needs no wait; a WebSocket frame or a UDP
+/// datagram does.
+async fn await_until<T, F>(what: &str, mut check: F) -> T
+where
+    F: FnMut() -> Option<T>,
+{
+    for _ in 0..300 {
+        if let Some(value) = check() {
+            return value;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the fake television never observed {what}");
+}
+
+/// The principal the SDK derives for an adapter named `tv`.
+fn tv_principal() -> PrincipalId {
+    PrincipalId::new("/adapters/tv").expect("principal")
+}
+
+/// Attaches a vault and a `secret://` handle to a configuration that has none yet.
+fn with_vault(config: &mut TvConfig, vault: Arc<VaultStore>) {
+    config.tvs[0].secret_handle = Some(format!("secret://{SECRET_NAME}"));
+    config.vault = Some(vault);
+    config.validate().expect("configuration is valid");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Roku: plain HTTP on one port, XML replies, empty-bodied actions.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Default)]
+struct FakeRoku {
+    calls: Mutex<Vec<RecordedHttp>>,
+}
+
+impl FakeRoku {
+    fn calls(&self) -> Vec<RecordedHttp> {
+        self.calls.lock().expect("call log").clone()
+    }
+
+    fn record(&self, method: &Method, uri: &Uri, body: &Bytes) {
+        self.calls.lock().expect("call log").push(RecordedHttp {
+            method: method.as_str().to_owned(),
+            path: uri.path().to_owned(),
+            body: String::from_utf8_lossy(body).to_string(),
+            psk: None,
+        });
+    }
+}
+
+const ROKU_DEVICE_INFO: &str = r#"<?xml version="1.0"?>
+<device-info>
+  <friendly-name>Living Room</friendly-name>
+  <model-name>Example 4K</model-name>
+  <is-tv>true</is-tv>
+  <power-mode>PowerOn</power-mode>
+</device-info>"#;
+
+const ROKU_APPS: &str = r#"<apps>
+  <app id="12" type="appl" version="4.1">Example</app>
+  <app id="13535" type="appl">Other</app>
+</apps>"#;
+
+const ROKU_ACTIVE_APP: &str = r#"<active-app><app id="12" type="appl">Example</app></active-app>"#;
+
+const ROKU_MEDIA_PLAYER: &str = r#"<player state="play" position="1000" duration="60000"/>"#;
+
+async fn roku_query(
+    State(roku): State<Arc<FakeRoku>>,
+    method: Method,
+    uri: Uri,
+) -> (StatusCode, String) {
+    roku.record(&method, &uri, &Bytes::new());
+    let body = match uri.path() {
+        "/query/device-info" => ROKU_DEVICE_INFO,
+        "/query/apps" => ROKU_APPS,
+        "/query/active-app" => ROKU_ACTIVE_APP,
+        "/query/media-player" => ROKU_MEDIA_PLAYER,
+        _ => "",
+    };
+    (StatusCode::OK, body.to_owned())
+}
+
+async fn roku_action(
+    State(roku): State<Arc<FakeRoku>>,
+    method: Method,
+    uri: Uri,
+    body: Bytes,
+) -> StatusCode {
+    roku.record(&method, &uri, &body);
+    StatusCode::OK
+}
+
+async fn start_fake_roku() -> (Arc<FakeRoku>, SocketAddr) {
+    let roku = Arc::new(FakeRoku::default());
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("fake roku binds");
+    let addr = listener.local_addr().expect("fake roku address");
+    let app = Router::new()
+        .route("/query/device-info", get(roku_query))
+        .route("/query/apps", get(roku_query))
+        .route("/query/active-app", get(roku_query))
+        .route("/query/media-player", get(roku_query))
+        .route("/keypress/{key}", post(roku_action))
+        .route("/keydown/{key}", post(roku_action))
+        .route("/keyup/{key}", post(roku_action))
+        .route("/launch/{app}", post(roku_action))
+        .with_state(Arc::clone(&roku));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (roku, addr)
+}
+
+fn roku_endpoint(addr: SocketAddr) -> TvEndpoint {
+    TvEndpoint::new(TV_ID, TvDialect::Roku, "127.0.0.1")
+        .expect("endpoint")
+        .with_port(addr.port())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sony Bravia: plain HTTP, JSON-RPC replies, a pre-shared key header.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Default)]
+struct FakeBravia {
+    calls: Mutex<Vec<RecordedHttp>>,
+    volume: Mutex<u8>,
+    power: Mutex<bool>,
+}
+
+impl FakeBravia {
+    fn calls(&self) -> Vec<RecordedHttp> {
+        self.calls.lock().expect("call log").clone()
+    }
+
+    fn reply(&self, method: &str) -> Value {
+        match method {
+            "getPowerStatus" => json!({
+                "result": [{ "status": if *self.power.lock().expect("power") { "active" } else { "standby" } }]
+            }),
+            "setPowerStatus" => json!({ "result": [] }),
+            "getVolumeInformation" => json!({
+                "result": [{
+                    "target": "speaker",
+                    "volume": *self.volume.lock().expect("volume"),
+                    "maxVolume": 100,
+                    "minVolume": 0,
+                    "muted": false
+                }]
+            }),
+            "setAudioVolume" => json!({ "result": [] }),
+            "setAudioMute" => json!({ "result": [] }),
+            "getContentList" => json!({
+                "result": [
+                    { "uri": "extInput:hdmi?port=1", "title": "HDMI 1" },
+                    { "uri": "extInput:hdmi?port=2", "title": "HDMI 2" }
+                ]
+            }),
+            "setPlayContent" => json!({ "result": [] }),
+            "getSystemInformation" => json!({
+                "result": [{ "name": "Living Room", "model": "XBR-1" }]
+            }),
+            other => json!({ "error": [3, format!("unknown method {other}")] }),
+        }
+    }
+}
+
+async fn bravia_rpc(
+    State(bravia): State<Arc<FakeBravia>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, String) {
+    let text = String::from_utf8_lossy(&body).to_string();
+    let psk = headers
+        .get("x-auth-psk")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    bravia.calls.lock().expect("call log").push(RecordedHttp {
+        method: method.as_str().to_owned(),
+        path: uri.path().to_owned(),
+        body: text.clone(),
+        psk,
+    });
+
+    let request: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    let rpc_method = request
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let id = request.get("id").and_then(Value::as_u64).unwrap_or(0);
+
+    if rpc_method == "setAudioVolume" {
+        if let Some(volume) = request
+            .get("params")
+            .and_then(Value::as_array)
+            .and_then(|params| params.first())
+            .and_then(|params| params.get("volume"))
+            .and_then(Value::as_u64)
+        {
+            *bravia.volume.lock().expect("volume") = volume.min(100) as u8;
+        }
+    }
+
+    let mut reply = bravia.reply(&rpc_method);
+    if let Some(object) = reply.as_object_mut() {
+        object.insert("id".to_owned(), json!(id));
+    }
+    (StatusCode::OK, reply.to_string())
+}
+
+async fn start_fake_bravia() -> (Arc<FakeBravia>, SocketAddr) {
+    let bravia = Arc::new(FakeBravia {
+        calls: Mutex::new(Vec::new()),
+        volume: Mutex::new(30),
+        power: Mutex::new(true),
+    });
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("fake bravia binds");
+    let addr = listener.local_addr().expect("fake bravia address");
+    let app = Router::new()
+        .route("/sony/system", post(bravia_rpc))
+        .route("/sony/audio", post(bravia_rpc))
+        .route("/sony/avContent", post(bravia_rpc))
+        .with_state(Arc::clone(&bravia));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (bravia, addr)
+}
+
+fn bravia_endpoint(addr: SocketAddr) -> TvEndpoint {
+    TvEndpoint::new(TV_ID, TvDialect::Bravia, "127.0.0.1")
+        .expect("endpoint")
+        .with_port(addr.port())
+}
+
+// ---------------------------------------------------------------------------------------------
+// LG webOS: a WebSocket that starts with a register handshake.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Default)]
+struct FakeWebos {
+    frames: Mutex<Vec<String>>,
+}
+
+impl FakeWebos {
+    fn frames(&self) -> Vec<String> {
+        self.frames.lock().expect("frame log").clone()
+    }
+
+    fn reply_for(&self, uri: &str) -> Value {
+        match uri {
+            "ssap://audio/volume" => json!({ "volume": 20, "muted": false, "maxVolume": 100 }),
+            "ssap://com.webos.applicationManager/getForegroundAppInfo" => {
+                json!({ "appId": "netflix", "appName": "Netflix" })
+            }
+            "ssap://tv/getExternalInputList" => json!({
+                "devices": [
+                    { "id": "HDMI_1", "label": "HDMI 1", "connected": true, "available": true },
+                    { "id": "AV_1", "label": "AV", "connected": false, "available": false }
+                ]
+            }),
+            "ssap://system.launcher/getApps" => json!({
+                "apps": [
+                    { "id": "netflix", "title": "Netflix" },
+                    { "id": "com.webos.app.livetv", "title": "Live TV" }
+                ]
+            }),
+            _ => json!({}),
+        }
+    }
+}
+
+async fn serve_webos(stream: TcpStream, webos: Arc<FakeWebos>) {
+    let Ok(channel) = tokio_tungstenite::accept_async(stream).await else {
+        return;
+    };
+    let (mut sink, mut source) = channel.split();
+    while let Some(Ok(message)) = source.next().await {
+        let Message::Text(text) = message else {
+            continue;
+        };
+        webos
+            .frames
+            .lock()
+            .expect("frame log")
+            .push(text.to_string());
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let id = value
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let reply = match value.get("type").and_then(Value::as_str) {
+            Some("register") => json!({
+                "id": id,
+                "type": "response",
+                "payload": { "client-key": "issued-client-key" }
+            }),
+            Some("request") => {
+                let uri = value.get("uri").and_then(Value::as_str).unwrap_or_default();
+                json!({ "id": id, "type": "response", "payload": webos.reply_for(uri) })
+            }
+            _ => continue,
+        };
+        if sink
+            .send(Message::Text(reply.to_string().into()))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
+async fn start_fake_webos() -> (Arc<FakeWebos>, SocketAddr) {
+    let webos = Arc::new(FakeWebos::default());
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("fake webos binds");
+    let addr = listener.local_addr().expect("fake webos address");
+    let state = Arc::clone(&webos);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let state = Arc::clone(&state);
+            tokio::spawn(async move { serve_webos(stream, state).await });
+        }
+    });
+    (webos, addr)
+}
+
+fn webos_endpoint(addr: SocketAddr) -> TvEndpoint {
+    TvEndpoint::new(TV_ID, TvDialect::Webos, "127.0.0.1")
+        .expect("endpoint")
+        .with_port(addr.port())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Samsung Tizen: a WebSocket that announces itself and then only accepts key frames.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Default)]
+struct FakeTizen {
+    frames: Mutex<Vec<String>>,
+}
+
+impl FakeTizen {
+    fn frames(&self) -> Vec<String> {
+        self.frames.lock().expect("frame log").clone()
+    }
+}
+
+async fn serve_tizen(stream: TcpStream, tizen: Arc<FakeTizen>) {
+    let Ok(channel) = tokio_tungstenite::accept_async(stream).await else {
+        return;
+    };
+    let (mut sink, mut source) = channel.split();
+    let announce = json!({
+        "data": { "token": "issued-token" },
+        "event": "ms.channel.connect"
+    });
+    if sink
+        .send(Message::Text(announce.to_string().into()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    while let Some(Ok(message)) = source.next().await {
+        if let Message::Text(text) = message {
+            tizen
+                .frames
+                .lock()
+                .expect("frame log")
+                .push(text.to_string());
+        }
+    }
+}
+
+async fn start_fake_tizen() -> (Arc<FakeTizen>, SocketAddr) {
+    let tizen = Arc::new(FakeTizen::default());
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("fake tizen binds");
+    let addr = listener.local_addr().expect("fake tizen address");
+    let state = Arc::clone(&tizen);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let state = Arc::clone(&state);
+            tokio::spawn(async move { serve_tizen(stream, state).await });
+        }
+    });
+    (tizen, addr)
+}
+
+fn tizen_endpoint(addr: SocketAddr) -> TvEndpoint {
+    TvEndpoint::new(TV_ID, TvDialect::Tizen, "127.0.0.1")
+        .expect("endpoint")
+        .with_port(addr.port())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wake-on-LAN: a UDP socket that receives one datagram.
+// ---------------------------------------------------------------------------------------------
+
+async fn start_wol_listener() -> (Arc<Mutex<Vec<Vec<u8>>>>, u16) {
+    let socket = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("wol listener binds");
+    let port = socket.local_addr().expect("wol listener address").port();
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&received);
+    tokio::spawn(async move {
+        let mut buffer = vec![0u8; 2048];
+        loop {
+            let Ok((read, _)) = socket.recv_from(&mut buffer).await else {
+                break;
+            };
+            sink.lock()
+                .expect("datagram log")
+                .push(buffer[..read].to_vec());
+        }
+    });
+    (received, port)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_roku_startup_poll_becomes_player_tv_and_status_facts() {
+    let (roku, addr) = start_fake_roku().await;
+    let (harness, _adapter) = start_adapter(config(vec![roku_endpoint(addr)])).await;
+
+    let paths = RecordedHttp::paths(&roku.calls());
+    for expected in [
+        "/query/device-info",
+        "/query/apps",
+        "/query/active-app",
+        "/query/media-player",
+    ] {
+        assert!(
+            paths.iter().any(|path| path == expected),
+            "the startup poll must query {expected}: {paths:?}"
+        );
+    }
+
+    let player = await_fact_where(
+        &harness,
+        TV_PATH,
+        media_player_schema_name().expect("schema"),
+        |payload| payload.get("app").is_some() && payload["state"] == "playing",
+    )
+    .await;
+    assert_eq!(player["state"], "playing", "the media player reported play");
+    assert_eq!(player["muted"], false);
+    assert_eq!(player["app"], "Example");
+    assert_eq!(
+        player["source"], "Example",
+        "a Roku application's name is also its input name"
+    );
+    assert!(
+        player.get("volume").is_none(),
+        "a Roku device reports no volume, so the fact must not claim one: {player}"
+    );
+
+    let television = await_fact_where(
+        &harness,
+        TV_PATH,
+        tv_schema_name().expect("schema"),
+        |payload| {
+            payload.get("on").is_some()
+                && payload["inputs"]
+                    .as_array()
+                    .is_some_and(|list| list.len() == 2)
+        },
+    )
+    .await;
+    assert_eq!(television["on"], true);
+    assert_eq!(television["configured_name"], "Living Room");
+    assert_eq!(television["dialect"], "roku");
+    assert_eq!(television["observed"], true);
+    assert_eq!(television["inputs"].as_array().map(Vec::len), Some(2));
+    assert_eq!(television["input_source_type"], "application");
+    assert_eq!(television["input_device_type"], "playback");
+    assert_eq!(television["is_configured"], true);
+    assert!(television["active_identifier"].as_u64().is_some());
+    assert!(
+        television.get("level").is_none(),
+        "no volume was reported, so no level is claimed"
+    );
+
+    let status = await_fact_where(
+        &harness,
+        STATUS_PATH,
+        status_schema_name().expect("schema"),
+        |payload| payload["last_poll_ok"] == true,
+    )
+    .await;
+    assert_eq!(status["tvs"], 1);
+    assert_eq!(status["observed_tvs"], 1);
+    assert_eq!(status["inputs_known"], 2);
+    assert_eq!(status["degraded"], false);
+}
+
+#[tokio::test]
+async fn a_roku_media_request_becomes_the_planned_keypress() {
+    let (roku, addr) = start_fake_roku().await;
+    let (harness, _adapter) = start_adapter(config(vec![roku_endpoint(addr)])).await;
+    let before = roku.calls().len();
+
+    expect_ok(
+        &harness,
+        media_player_schema_name().expect("schema"),
+        json!({ "action": "pause" }),
+    )
+    .await;
+
+    let calls = roku.calls();
+    let new_calls = &calls[before..];
+    assert_eq!(new_calls.len(), 1, "{new_calls:?}");
+    assert_eq!(new_calls[0].method, "POST");
+    assert_eq!(new_calls[0].path, "/keypress/Pause");
+}
+
+#[tokio::test]
+async fn a_roku_tv_request_launches_an_application_and_selects_an_input() {
+    let (roku, addr) = start_fake_roku().await;
+    let (harness, _adapter) = start_adapter(config(vec![roku_endpoint(addr)])).await;
+    // Let the startup poll land so the application list is known.
+    let _ = await_fact_where(
+        &harness,
+        TV_PATH,
+        tv_schema_name().expect("schema"),
+        |payload| {
+            payload["inputs"]
+                .as_array()
+                .is_some_and(|list| list.len() == 2)
+        },
+    )
+    .await;
+
+    let before = roku.calls().len();
+    expect_ok(
+        &harness,
+        tv_request_schema_name().expect("schema"),
+        json!({ "action": "launch_app", "app": "Other" }),
+    )
+    .await;
+    let calls = roku.calls();
+    assert_eq!(calls[before].path, "/launch/13535", "{:?}", calls[before]);
+
+    // A Roku "input" is an application, so selecting one launches it.
+    let before = roku.calls().len();
+    expect_ok(
+        &harness,
+        tv_request_schema_name().expect("schema"),
+        json!({ "input": "Example" }),
+    )
+    .await;
+    let calls = roku.calls();
+    assert_eq!(calls[before].path, "/launch/12", "{:?}", calls[before]);
+}
+
+#[tokio::test]
+async fn a_roku_power_on_sends_a_magic_packet_and_power_off_presses_the_key() {
+    let (roku, addr) = start_fake_roku().await;
+    let (received, wol_port) = start_wol_listener().await;
+    let endpoint = roku_endpoint(addr).with_mac(TEST_MAC).expect("mac");
+    let configuration = config(vec![endpoint])
+        .with_broadcast("127.0.0.1", wol_port)
+        .expect("broadcast destination");
+    let (harness, _adapter) = start_adapter(configuration).await;
+
+    expect_ok(
+        &harness,
+        tv_request_schema_name().expect("schema"),
+        json!({ "action": "power_on" }),
+    )
+    .await;
+
+    let datagrams = await_until("the magic packet", || {
+        let received = received.lock().expect("datagram log").clone();
+        (!received.is_empty()).then_some(received)
+    })
+    .await;
+    assert_eq!(datagrams.len(), 1, "exactly one magic packet");
+    let mac = wol::parse_mac(TEST_MAC).expect("mac");
+    assert_eq!(
+        wol::parse_magic_packet(&datagrams[0]),
+        Some(mac),
+        "the datagram is a 102-byte magic packet for the configured address"
+    );
+    assert_eq!(datagrams[0].len(), wol::MAGIC_PACKET_LEN);
+
+    let before = roku.calls().len();
+    expect_ok(
+        &harness,
+        tv_request_schema_name().expect("schema"),
+        json!({ "active": false }),
+    )
+    .await;
+    let calls = roku.calls();
+    assert_eq!(
+        calls[before].path, "/keypress/PowerOff",
+        "{:?}",
+        calls[before]
+    );
+}
+
+#[tokio::test]
+async fn a_bravia_startup_poll_carries_the_pre_shared_key_and_becomes_facts() {
+    let (bravia, addr) = start_fake_bravia().await;
+    let vault = Arc::new(VaultStore::in_memory());
+    vault
+        .put(SecretEntry::new(
+            tv_principal(),
+            SECRET_NAME,
+            vec!["127.0.0.1".to_owned()],
+            SecretKind::StaticToken,
+            SecretValue::from_utf8(TEST_PSK),
+            None,
+        ))
+        .expect("the secret is sealed");
+
+    let mut configuration = config(vec![bravia_endpoint(addr)]);
+    with_vault(&mut configuration, Arc::clone(&vault));
+    let (harness, _adapter) = start_adapter(configuration).await;
+
+    let calls = bravia.calls();
+    assert!(!calls.is_empty(), "the startup poll asked something");
+    for call in &calls {
+        assert_eq!(
+            call.psk.as_deref(),
+            Some(TEST_PSK),
+            "every call carries the vault's pre-shared key: {call:?}"
+        );
+    }
+
+    let player = await_fact_where(
+        &harness,
+        TV_PATH,
+        media_player_schema_name().expect("schema"),
+        |payload| payload.get("volume").is_some(),
+    )
+    .await;
+    assert_eq!(player["volume"], 0.3);
+    assert_eq!(player["muted"], false);
+    assert_eq!(player["state"], "idle", "bravia reports no transport state");
+
+    let television = await_fact_where(
+        &harness,
+        TV_PATH,
+        tv_schema_name().expect("schema"),
+        |payload| payload.get("configured_name").is_some(),
+    )
+    .await;
+    assert_eq!(television["on"], true);
+    assert_eq!(television["level"], 0.3);
+    assert_eq!(television["configured_name"], "Living Room");
+    assert_eq!(television["dialect"], "bravia");
+    assert_eq!(television["inputs"][0]["input_source_type"], "hdmi");
+    assert_eq!(television["inputs"][0]["input_id"], "extInput:hdmi?port=1");
+
+    // No payload ever carries the key.
+    let rendered = television.to_string();
+    assert!(!rendered.contains(TEST_PSK), "{rendered}");
+}
+
+#[tokio::test]
+async fn a_bravia_tv_request_sets_the_volume_and_switches_an_input() {
+    let (bravia, addr) = start_fake_bravia().await;
+    let (harness, _adapter) = start_adapter(config(vec![bravia_endpoint(addr)])).await;
+    let _ = await_fact_where(
+        &harness,
+        TV_PATH,
+        tv_schema_name().expect("schema"),
+        |payload| {
+            payload["inputs"]
+                .as_array()
+                .is_some_and(|list| list.len() == 2)
+        },
+    )
+    .await;
+
+    let before = bravia.calls().len();
+    expect_ok(
+        &harness,
+        tv_request_schema_name().expect("schema"),
+        json!({ "level": 0.5 }),
+    )
+    .await;
+    let calls = bravia.calls();
+    let call = &calls[before];
+    assert_eq!(call.path, "/sony/audio");
+    assert!(call.body.contains("setAudioVolume"), "{}", call.body);
+    assert!(call.body.contains("\"volume\":50"), "{}", call.body);
+    assert_eq!(*bravia.volume.lock().expect("volume"), 50);
+
+    let before = bravia.calls().len();
+    expect_ok(
+        &harness,
+        tv_request_schema_name().expect("schema"),
+        json!({ "input": "HDMI 2" }),
+    )
+    .await;
+    let calls = bravia.calls();
+    let call = &calls[before];
+    assert_eq!(call.path, "/sony/avContent");
+    assert!(call.body.contains("setPlayContent"), "{}", call.body);
+    assert!(
+        call.body.contains("extInput:hdmi?port=2"),
+        "the input name resolved to the television's own uri: {}",
+        call.body
+    );
+}
+
+#[tokio::test]
+async fn a_webos_startup_poll_completes_the_register_handshake_and_becomes_facts() {
+    let (webos, addr) = start_fake_webos().await;
+    let vault = Arc::new(VaultStore::in_memory());
+    let mut configuration = config(vec![webos_endpoint(addr)]);
+    with_vault(&mut configuration, Arc::clone(&vault));
+    let (harness, _adapter) = start_adapter(configuration).await;
+
+    let frames = webos.frames();
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame.contains("\"type\":\"register\"")),
+        "the adapter must open the channel with a register frame: {frames:?}"
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame.contains("ssap://audio/volume")),
+        "the poll must ask for the volume: {frames:?}"
+    );
+
+    // The issued pairing key went into the vault, not into a payload.
+    let entry = vault
+        .get(&tv_principal(), SECRET_NAME)
+        .expect("the vault answers")
+        .expect("the client key was stored");
+    assert_eq!(entry.value.as_str().expect("utf-8"), "issued-client-key");
+
+    let player = await_fact_where(
+        &harness,
+        TV_PATH,
+        media_player_schema_name().expect("schema"),
+        |payload| payload.get("volume").is_some() && payload.get("app").is_some(),
+    )
+    .await;
+    assert_eq!(player["volume"], 0.2);
+    assert_eq!(player["app"], "Netflix");
+    assert_eq!(player["state"], "idle", "webos reports no transport state");
+
+    let television = await_fact_where(
+        &harness,
+        TV_PATH,
+        tv_schema_name().expect("schema"),
+        |payload| {
+            payload["paired"] == true
+                && payload["inputs"]
+                    .as_array()
+                    .is_some_and(|list| list.len() == 2)
+        },
+    )
+    .await;
+    assert_eq!(television["dialect"], "webos");
+    assert_eq!(television["inputs"].as_array().map(Vec::len), Some(2));
+    assert_eq!(television["inputs"][0]["input_source_type"], "hdmi");
+    assert!(
+        television.get("on").is_none(),
+        "webos cannot report its own power state, so none is claimed"
+    );
+    assert!(!television.to_string().contains("issued-client-key"));
+}
+
+#[tokio::test]
+async fn a_webos_tv_request_shows_a_toast_and_switches_an_input() {
+    let (webos, addr) = start_fake_webos().await;
+    let (harness, _adapter) = start_adapter(config(vec![webos_endpoint(addr)])).await;
+    let _ = await_fact_where(
+        &harness,
+        TV_PATH,
+        tv_schema_name().expect("schema"),
+        |payload| {
+            payload["inputs"]
+                .as_array()
+                .is_some_and(|list| list.len() == 2)
+        },
+    )
+    .await;
+
+    let before = webos.frames().len();
+    expect_ok(
+        &harness,
+        tv_request_schema_name().expect("schema"),
+        json!({ "message": "Dinner is ready" }),
+    )
+    .await;
+    let new_frames = await_until("the toast frame", || {
+        let frames = webos.frames();
+        let new_frames = frames[before..].to_vec();
+        new_frames
+            .iter()
+            .any(|frame| frame.contains("createToast"))
+            .then_some(new_frames)
+    })
+    .await;
+    assert!(
+        new_frames.iter().any(|frame| frame.contains("createToast")),
+        "{new_frames:?}"
+    );
+    assert!(
+        new_frames
+            .iter()
+            .any(|frame| frame.contains("Dinner is ready")),
+        "{new_frames:?}"
+    );
+
+    let before = webos.frames().len();
+    expect_ok(
+        &harness,
+        tv_request_schema_name().expect("schema"),
+        json!({ "input": "AV" }),
+    )
+    .await;
+    let new_frames = await_until("the input switch frame", || {
+        let frames = webos.frames();
+        let new_frames = frames[before..].to_vec();
+        new_frames
+            .iter()
+            .any(|frame| frame.contains("switchInput"))
+            .then_some(new_frames)
+    })
+    .await;
+    assert!(
+        new_frames.iter().any(|frame| frame.contains("switchInput")),
+        "{new_frames:?}"
+    );
+    assert!(
+        new_frames.iter().any(|frame| frame.contains("AV_1")),
+        "the input name resolved to the television's own id: {new_frames:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_tizen_television_is_configured_rather_than_observed_and_sends_key_frames() {
+    let (tizen, addr) = start_fake_tizen().await;
+    let vault = Arc::new(VaultStore::in_memory());
+    let mut configuration = config(vec![tizen_endpoint(addr)]);
+    with_vault(&mut configuration, Arc::clone(&vault));
+    let (harness, _adapter) = start_adapter(configuration).await;
+
+    // A Tizen remote channel is write-only: the thing publishes what it was told and nothing else.
+    let television = await_fact_where(
+        &harness,
+        TV_PATH,
+        tv_schema_name().expect("schema"),
+        |payload| payload["dialect"] == "tizen",
+    )
+    .await;
+    assert_eq!(television["observed"], false);
+    assert_eq!(television["inputs"], json!([]));
+    assert!(television.get("on").is_none());
+    assert!(television.get("level").is_none());
+
+    let player = await_fact_where(
+        &harness,
+        TV_PATH,
+        media_player_schema_name().expect("schema"),
+        |_| true,
+    )
+    .await;
+    assert_eq!(player["state"], "idle");
+    assert_eq!(player["muted"], false);
+    assert!(player.get("volume").is_none());
+
+    let before = tizen.frames().len();
+    expect_ok(
+        &harness,
+        tv_request_schema_name().expect("schema"),
+        json!({ "remote_key": 13 }),
+    )
+    .await;
+    let new_frames = await_until("the remote key frame", || {
+        let frames = tizen.frames();
+        let new_frames = frames[before..].to_vec();
+        (!new_frames.is_empty()).then_some(new_frames)
+    })
+    .await;
+    assert_eq!(new_frames.len(), 1, "{new_frames:?}");
+    assert!(
+        new_frames[0].contains("ms.remote.control"),
+        "{new_frames:?}"
+    );
+    assert!(new_frames[0].contains("KEY_HOME"), "{new_frames:?}");
+
+    // A relative volume change is a bounded run of key presses.
+    let before = tizen.frames().len();
+    expect_ok(
+        &harness,
+        tv_request_schema_name().expect("schema"),
+        json!({ "action": "volume_step", "steps": 3 }),
+    )
+    .await;
+    let new_frames = await_until("three volume key frames", || {
+        let frames = tizen.frames();
+        let new_frames = frames[before..].to_vec();
+        (new_frames.len() >= 3).then_some(new_frames)
+    })
+    .await;
+    assert_eq!(new_frames.len(), 3, "{new_frames:?}");
+    assert!(new_frames.iter().all(|frame| frame.contains("KEY_VOLUP")));
+
+    // The token the television issued went into the vault.
+    let entry = vault
+        .get(&tv_principal(), SECRET_NAME)
+        .expect("the vault answers")
+        .expect("the token was stored");
+    assert_eq!(entry.value.as_str().expect("utf-8"), "issued-token");
+}
+
+#[tokio::test]
+async fn a_command_a_dialect_cannot_express_is_refused_without_touching_the_television() {
+    let (roku, addr) = start_fake_roku().await;
+    let (harness, _adapter) = start_adapter(config(vec![roku_endpoint(addr)])).await;
+    let _ = await_fact_where(
+        &harness,
+        TV_PATH,
+        tv_schema_name().expect("schema"),
+        |payload| {
+            payload["inputs"]
+                .as_array()
+                .is_some_and(|list| list.len() == 2)
+        },
+    )
+    .await;
+    let before = roku.calls().len();
+
+    // A Roku device has no absolute volume and no stop key.
+    for payload in [
+        json!({ "action": "set_volume", "volume": 0.5 }),
+        json!({ "action": "stop" }),
+    ] {
+        expect_refused(
+            &harness,
+            media_player_schema_name().expect("schema"),
+            payload,
+        )
+        .await;
+    }
+    for payload in [
+        json!({ "action": "set_volume", "level": 0.5 }),
+        json!({ "action": "toast", "message": "hello" }),
+    ] {
+        expect_refused(&harness, tv_request_schema_name().expect("schema"), payload).await;
+    }
+
+    assert_eq!(
+        roku.calls().len(),
+        before,
+        "a refused command must not reach the television"
+    );
+}
+
+#[tokio::test]
+async fn an_ambiguous_or_unknown_tv_request_is_refused() {
+    let (roku, addr) = start_fake_roku().await;
+    let (harness, _adapter) = start_adapter(config(vec![roku_endpoint(addr)])).await;
+    let _ = await_fact_where(
+        &harness,
+        TV_PATH,
+        tv_schema_name().expect("schema"),
+        |payload| payload["dialect"] == "roku",
+    )
+    .await;
+    let before = roku.calls().len();
+
+    for payload in [
+        json!({ "active": true, "level": 0.5 }),
+        json!({}),
+        json!({ "action": "explode" }),
+        json!({ "remote_key": 99 }),
+        json!({ "bogus": 1 }),
+    ] {
+        expect_refused(&harness, tv_request_schema_name().expect("schema"), payload).await;
+    }
+
+    assert_eq!(roku.calls().len(), before);
+}

@@ -1,0 +1,29 @@
+[package]
+name = "totem-adapter-appletv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room local Apple TV and AirPlay 2 adapter: pure functional codecs (binary property lists, Companion Link framing and control messages, AirPlay HTTP commands, LAN-only endpoint validation, mDNS fingerprints) plus a thin async HTTP/TCP shell that maps Apple TVs to media_player@1 and appletv.remote@1."
+
+[features]
+default = ["host"]
+host = ["dep:async-trait", "dep:reqwest", "dep:tokio"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }
+totem-adapter-media = { path = "../totem-adapter-media", default-features = false }
+totem-adapter-vault = { path = "../totem-adapter-vault" }
+async-trait = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+axum.workspace = true
+tokio.workspace = true
+# The `host` feature of the media adapter is enabled for tests only, so a test can assert this
+# crate's `media_player@1` descriptor is identical to the one the media adapter registers. The
+# core refuses a second registration of one schema name that disagrees with the first.
+totem-adapter-media = { path = "../totem-adapter-media", features = ["host"] }

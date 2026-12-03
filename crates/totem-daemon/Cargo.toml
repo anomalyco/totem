@@ -79,6 +79,11 @@ totem-adapter-sonos = { path = "../totem-adapter-sonos" }
 totem-adapter-tplink = { path = "../totem-adapter-tplink" }
 totem-adapter-wled = { path = "../totem-adapter-wled" }
 totem-adapter-lifx = { path = "../totem-adapter-lifx" }
+totem-adapter-appletv = { path = "../totem-adapter-appletv" }
+totem-adapter-cast = { path = "../totem-adapter-cast" }
+totem-adapter-unifi = { path = "../totem-adapter-unifi" }
+totem-adapter-ble = { path = "../totem-adapter-ble" }
+totem-adapter-tv = { path = "../totem-adapter-tv" }
 url.workspace = true
 
 [dev-dependencies]

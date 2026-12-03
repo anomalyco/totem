@@ -1,0 +1,27 @@
+[package]
+name = "totem-adapter-cast"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room local-first Google Cast (CastV2) adapter: a pure-functional protobuf wire codec and CastV2 namespace reducer plus a thin async TCP/TLS shell that maps Chromecast and Nest receivers to media_player@1, cast.announce@1, cast.control@1 and cast.status@1."
+
+[features]
+default = ["host"]
+host = ["dep:async-trait", "dep:tokio", "dep:tracing"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }
+totem-adapter-media = { path = "../totem-adapter-media", default-features = false }
+async-trait = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio.workspace = true
+# The `host` feature of the media adapter is enabled for tests only, so a test can assert this
+# crate's `media_player@1` descriptor is identical to the one the media adapter registers. The
+# core refuses a second registration of one schema name that disagrees with the first.
+totem-adapter-media = { path = "../totem-adapter-media", features = ["host"] }
