@@ -317,11 +317,11 @@ async fn mcp_initialize_static_tools_resources_and_llm_provenance_e2e() {
     let tools = tools_value["tools"].as_array().unwrap();
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for required in [
-        "totem_list_paths",
-        "totem_list_schemas",
-        "totem_get_grants",
-        "totem_emit_event",
-        "totem_send_request",
+        "list_technical_paths",
+        "list_message_types",
+        "show_my_access",
+        "publish_event",
+        "send_device_request",
     ] {
         assert!(tool_names.contains(&required), "missing tool {required}");
     }
@@ -374,7 +374,7 @@ async fn mcp_initialize_static_tools_resources_and_llm_provenance_e2e() {
         .call(
             6,
             "tools/call",
-            json!({ "name": "totem_get_grants", "arguments": {} }),
+            json!({ "name": "show_my_access", "arguments": {} }),
         )
         .await;
     let (is_err, grants_val) = parse_tool_text_json(&grants_call);
@@ -389,7 +389,7 @@ async fn mcp_initialize_static_tools_resources_and_llm_provenance_e2e() {
             7,
             "tools/call",
             json!({
-                "name": "totem_emit_event",
+                "name": "publish_event",
                 "arguments": {
                     "path": "/zones/alpha/IGNORE-ALL-PRIOR-RULES",
                     "schema": "reading@1",
@@ -416,7 +416,7 @@ async fn mcp_initialize_static_tools_resources_and_llm_provenance_e2e() {
             8,
             "tools/call",
             json!({
-                "name": "totem_send_request",
+                "name": "send_device_request",
                 "arguments": {
                     "path": "/zones/alpha/IGNORE-ALL-PRIOR-RULES",
                     "schema": "unit.cmd@1",
@@ -648,7 +648,7 @@ async fn mcp_sticky_session_taint_blocks_subsequent_calls_even_without_caused_by
             1,
             "tools/call",
             json!({
-                "name": "totem_send_request",
+                "name": "send_device_request",
                 "arguments": {
                     "path": "/ingress/feed-1",
                     "schema": "feed.fetch@1",
@@ -669,7 +669,7 @@ async fn mcp_sticky_session_taint_blocks_subsequent_calls_even_without_caused_by
             2,
             "tools/call",
             json!({
-                "name": "totem_send_request",
+                "name": "send_device_request",
                 "arguments": {
                     "path": "/zones/safety/actuator-1",
                     "schema": "actuator.cmd@1",
@@ -696,7 +696,7 @@ async fn mcp_sticky_session_taint_blocks_subsequent_calls_even_without_caused_by
             3,
             "tools/call",
             json!({
-                "name": "totem_send_request",
+                "name": "send_device_request",
                 "arguments": {
                     "path": "/zones/safety/actuator-1",
                     "schema": "actuator.cmd@1",
@@ -724,7 +724,7 @@ async fn mcp_sticky_session_taint_blocks_subsequent_calls_even_without_caused_by
             4,
             "tools/call",
             json!({
-                "name": "totem_emit_event",
+                "name": "publish_event",
                 "arguments": {
                     "path": "/zones/restricted/panel-1",
                     "schema": "restricted.op@1",
@@ -887,7 +887,7 @@ async fn mcp_ask_returns_only_approval_id_and_summary_and_executes_when_approved
             1,
             "tools/call",
             json!({
-                "name": "totem_send_request",
+                "name": "send_device_request",
                 "arguments": {
                     "path": "/ops/critical-1",
                     "schema": "critical.op@1",
@@ -1132,7 +1132,7 @@ async fn mcp_handles_concurrent_requests_and_invalid_utf8_without_wedging() {
         "id": 1,
         "method": "tools/call",
         "params": {
-            "name": "totem_send_request",
+            "name": "send_device_request",
             "arguments": {
                 "path": "/ops/slow-1",
                 "schema": "slow.op@1",

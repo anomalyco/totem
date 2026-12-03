@@ -1,0 +1,359 @@
+//! The home tools (`list_devices`, `control_device`, `list_approvals`, ...) against a real
+//! hub API. The point of these tests is that rewording the tools changed no policy: a
+//! critical change asked for through MCP still waits for a person's approval, is marked as
+//! coming from an assistant, and the assistant can neither see the approval's binding
+//! details nor approve it itself.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use totem_client::TotemClient;
+use totem_core::{
+    BusAction, DeliveryClass, Event, EventBus, EventKind, Grant, GrantEffect, GrantTarget, Origin,
+    Path, PathGlob, PrincipalId, PrincipalKind, Route, RouteFilter, SafetyClass, Schema,
+    SchemaName, SchemaPattern, SubscriberClass, Supervisor, ThingId,
+};
+use totem_mcp::McpServer;
+use totem_server::ServerAdapter;
+
+fn p(raw: &str) -> Path {
+    Path::new(raw).unwrap()
+}
+
+fn schema(raw: &str) -> SchemaName {
+    SchemaName::parse(raw).unwrap()
+}
+
+const DOOR: &str = "/home/hall/front-door";
+const LAMP: &str = "/home/living-room/ceiling-lamp";
+
+struct Home {
+    bus: Arc<EventBus>,
+    supervisor: Arc<Supervisor>,
+    url: String,
+    root_token: String,
+    door: ThingId,
+    lamp: ThingId,
+    /// Every request the integration received, with its provenance origin.
+    received: mpsc::UnboundedReceiver<(String, Value, Origin)>,
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        self.supervisor.shutdown_all();
+    }
+}
+
+fn grant(who: &PrincipalId, action: BusAction, target: GrantTarget, effect: GrantEffect) -> Grant {
+    Grant::new(who.clone(), action, target, SchemaPattern::Any, effect, PrincipalId::root())
+}
+
+/// A home with a critical front door lock and an ordinary lamp, owned by an integration
+/// that answers every request it receives.
+async fn start_home() -> Home {
+    let bus = EventBus::new("home");
+    bus.grants().set_policy_active(true);
+    let root = PrincipalId::root();
+    let owner = PrincipalId::new("/adapters/demo").unwrap();
+    bus.schemas()
+        .register(
+            Schema::new(schema("lock@1"), json!({}))
+                .with_retained(true)
+                .with_safety(SafetyClass::Critical),
+        )
+        .unwrap();
+    bus.schemas()
+        .register(Schema::new(schema("switch@1"), json!({})).with_retained(true))
+        .unwrap();
+    let door = bus
+        .paths()
+        .register_owned(p(DOOR), vec![schema("lock@1")], vec![schema("lock@1")], owner.clone())
+        .unwrap();
+    let lamp = bus
+        .paths()
+        .register_owned(p(LAMP), vec![schema("switch@1")], vec![schema("switch@1")], owner.clone())
+        .unwrap();
+    // Grants pinned to each Thing, as the hub gives an integration its own devices.
+    for thing in [door, lamp] {
+        for action in [BusAction::Emit, BusAction::Receive] {
+            bus.grants()
+                .add_grant(grant(&owner, action, GrantTarget::Thing(thing), GrantEffect::Allow))
+                .unwrap();
+        }
+        for action in [BusAction::Emit, BusAction::Receive, BusAction::Request, BusAction::Approve] {
+            bus.grants()
+                .add_grant(grant(&root, action, GrantTarget::Thing(thing), GrantEffect::Allow))
+                .unwrap();
+        }
+    }
+    for action in [BusAction::Receive, BusAction::Emit] {
+        bus.grants()
+            .add_grant(grant(&root, action, GrantTarget::PathGlob(PathGlob::any()), GrantEffect::Allow))
+            .unwrap();
+    }
+    bus.emit(Event::fact(door, p(DOOR), schema("lock@1"), json!({"locked": true}), owner.clone(), Origin::Adapter))
+        .unwrap();
+    bus.emit(Event::fact(lamp, p(LAMP), schema("switch@1"), json!({"on": false}), owner.clone(), Origin::Adapter))
+        .unwrap();
+
+    let (tx, received) = mpsc::unbounded_channel();
+    let requests = bus.subscribe(Route::new(
+        owner.clone(),
+        SubscriberClass::Standard,
+        RouteFilter::new(GrantTarget::PathGlob(PathGlob::new("/home/**").unwrap()), SchemaPattern::Any),
+        DeliveryClass::Latest { capacity: 64 },
+    ));
+    let integration_bus = Arc::clone(&bus);
+    tokio::spawn(async move {
+        while let Some(delivery) = requests.recv().await {
+            let event = &delivery.event;
+            if !matches!(event.kind, EventKind::Request { .. }) {
+                continue;
+            }
+            let _ = tx.send((
+                event.path.as_str().to_owned(),
+                event.payload.clone(),
+                event.provenance.origin,
+            ));
+            let _ = integration_bus.emit(Event::response_to(
+                event,
+                event.schema.clone(),
+                event.payload.clone(),
+                owner.clone(),
+                Origin::Adapter,
+            ));
+        }
+    });
+
+    let root_token = bus
+        .grants()
+        .mint_stream_token(&root, GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, 600)
+        .unwrap()
+        .encode_bearer()
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Arc::new(ServerAdapter::with_listener(listener).unwrap());
+    let supervisor = Supervisor::new(Arc::clone(&bus));
+    supervisor.start_root_adapter(server).unwrap();
+    Home {
+        bus,
+        supervisor,
+        url: format!("http://{addr}"),
+        root_token,
+        door,
+        lamp,
+        received,
+    }
+}
+
+impl Home {
+    /// An assistant that may see everything and turn the lamp on, and whose door changes
+    /// need a person's approval.
+    fn assistant(&self, door_effect: GrantEffect) -> McpServer {
+        let agent = PrincipalId::new("/principals/assistant").unwrap();
+        let grants = self.bus.grants();
+        grants.register_principal(agent.clone(), PrincipalKind::LlmAgent, SubscriberClass::Agent);
+        grants
+            .add_grant(grant(&agent, BusAction::Receive, GrantTarget::PathGlob(PathGlob::any()), GrantEffect::Allow))
+            .unwrap();
+        grants
+            .add_grant(grant(&agent, BusAction::Request, GrantTarget::Thing(self.lamp), GrantEffect::Allow))
+            .unwrap();
+        grants
+            .add_grant(grant(&agent, BusAction::Request, GrantTarget::Thing(self.door), door_effect))
+            .unwrap();
+        let token = grants
+            .mint_stream_token(&agent, GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, 600)
+            .unwrap()
+            .encode_bearer()
+            .unwrap();
+        McpServer::try_new(self.url.as_str(), token.as_str()).unwrap()
+    }
+
+    fn person(&self) -> TotemClient {
+        TotemClient::new(&self.url, Some(self.root_token.clone())).unwrap()
+    }
+}
+
+/// Calls a tool and returns `(is_error, body)`.
+async fn call(server: &McpServer, name: &str, arguments: Value) -> (bool, Value) {
+    let raw = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": name, "arguments": arguments },
+    })
+    .to_string();
+    let response = server.handle_raw_message(&raw).await.expect("a response");
+    assert!(response.error.is_none(), "{:?}", response.error);
+    let result = response.result.unwrap();
+    let text = result["content"][0]["text"].as_str().unwrap();
+    (
+        result["isError"].as_bool().unwrap_or(false),
+        serde_json::from_str(text).unwrap(),
+    )
+}
+
+async fn next_request(home: &mut Home) -> (String, Value, Origin) {
+    tokio::time::timeout(Duration::from_secs(5), home.received.recv())
+        .await
+        .expect("the integration receives the request")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_critical_change_through_mcp_waits_for_a_persons_approval() {
+    let mut home = start_home().await;
+    let assistant = home.assistant(GrantEffect::Ask);
+
+    // The assistant finds the door by the name people use.
+    let (is_error, devices) = call(&assistant, "list_devices", json!({})).await;
+    assert!(!is_error, "{devices}");
+    let door = devices["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == json!("Front Door"))
+        .expect("the door is listed")
+        .clone();
+    assert_eq!(door["state"], json!("Locked"));
+    assert_eq!(door["can"], json!(["lock", "unlock"]));
+
+    let (is_error, asked) = call(
+        &assistant,
+        "control_device",
+        json!({ "device": "front door", "action": "unlock" }),
+    )
+    .await;
+    assert!(!is_error, "{asked}");
+    assert_eq!(asked["status"], json!("pending_approval"));
+    let approval_id = asked["approval_id"].as_str().unwrap().to_owned();
+    let summary = asked["summary"].as_str().unwrap();
+    assert!(summary.starts_with("Unlocking Front Door needs a person's approval"), "{summary}");
+    for secret in ["correlation_id", "payload_hash", "approve_command"] {
+        assert!(asked.get(secret).is_none(), "{secret} must never reach the assistant: {asked}");
+    }
+
+    // Nothing happened yet.
+    assert!(home.received.try_recv().is_err(), "the door must not move before approval");
+
+    // The assistant can see that it is waiting, in words, without what answering needs.
+    let (_, waiting) = call(&assistant, "list_approvals", json!({})).await;
+    let entry = &waiting["approvals"][0];
+    assert_eq!(entry["approval_id"], json!(approval_id));
+    assert_eq!(entry["change"], json!("Unlock"));
+    assert_eq!(entry["device"], json!("Front Door"));
+    let raw = waiting.to_string();
+    for secret in ["correlation_id", "payload_hash", "expires_at", "\"payload\""] {
+        assert!(!raw.contains(secret), "{secret} leaked: {raw}");
+    }
+
+    // The assistant has no way to approve: no tool answers approvals.
+    let tools = assistant
+        .handle_raw_message(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    for tool in tools["tools"].as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap();
+        assert!(
+            !name.contains("approve") && !name.contains("allow") && !name.contains("deny"),
+            "{name}"
+        );
+    }
+
+    // A person allows it, from the hub's list (what an app sees after reconnecting).
+    let person = home.person();
+    let pending = person.list_approvals().await.unwrap().approvals;
+    let pending = pending
+        .iter()
+        .find(|a| a.id.to_string() == approval_id)
+        .expect("the person sees the approval");
+    assert_eq!(pending.change.as_deref(), Some("Unlock"));
+    assert_eq!(pending.payload, Some(json!({"locked": false})));
+    person.answer_approval(pending, true, None).await.unwrap();
+
+    // Only now does the door get the request, marked as coming from an assistant.
+    let (path, payload, origin) = next_request(&mut home).await;
+    assert_eq!(path, DOOR);
+    assert_eq!(payload, json!({"locked": false}));
+    assert_eq!(origin, Origin::LlmDerived);
+}
+
+#[tokio::test]
+async fn a_denied_critical_change_never_reaches_the_device() {
+    let mut home = start_home().await;
+    let assistant = home.assistant(GrantEffect::Deny);
+    let (is_error, refused) = call(
+        &assistant,
+        "control_device",
+        json!({ "device": "Hall/Front Door", "action": "unlock" }),
+    )
+    .await;
+    assert!(is_error, "{refused}");
+    assert_eq!(refused["status"], json!("denied"));
+    assert!(refused["message"].as_str().unwrap().starts_with("Unlocking Front Door was refused"));
+    // The hub refused before dispatching, so nothing can still be on its way.
+    assert!(home.received.try_recv().is_err(), "a denied change must not reach the door");
+}
+
+#[tokio::test]
+async fn ordinary_changes_go_straight_through_and_mistakes_read_as_words() {
+    let mut home = start_home().await;
+    let assistant = home.assistant(GrantEffect::Ask);
+
+    let (is_error, done) = call(
+        &assistant,
+        "control_device",
+        json!({ "device": "ceiling lamp", "action": "turn_on" }),
+    )
+    .await;
+    assert!(!is_error, "{done}");
+    assert_eq!(done["status"], json!("ok"));
+    assert_eq!(done["message"], json!("Ceiling Lamp is on"));
+    let (path, payload, origin) = next_request(&mut home).await;
+    assert_eq!((path.as_str(), payload), (LAMP, json!({"on": true})));
+    assert_eq!(origin, Origin::LlmDerived);
+
+    let (is_error, unknown) = call(&assistant, "control_device", json!({ "device": "sofa", "action": "turn_on" })).await;
+    assert!(is_error);
+    assert_eq!(unknown["status"], json!("unknown_device"));
+    let (is_error, wrong) = call(&assistant, "control_device", json!({ "device": "front door", "action": "set_brightness", "value": 40 })).await;
+    assert!(is_error);
+    assert_eq!(wrong["message"], json!("Front Door can't change brightness. It can: lock, unlock."));
+
+    let (is_error, rooms) = call(&assistant, "list_rooms", json!({})).await;
+    assert!(!is_error);
+    assert_eq!(rooms["rooms"].as_array().unwrap().len(), 2, "{rooms}");
+    let (_, status) = call(&assistant, "hub_status", json!({})).await;
+    assert_eq!(status["hub"]["name"], json!("Totem"));
+}
+
+#[tokio::test]
+async fn instructions_and_tool_list_speak_the_homes_language() {
+    let home = start_home().await;
+    let assistant = home.assistant(GrantEffect::Ask);
+    let init = assistant
+        .handle_raw_message(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    let instructions = init["instructions"].as_str().unwrap();
+    assert!(instructions.contains("need a person's approval"), "{instructions}");
+    let tools = assistant
+        .handle_raw_message(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    let all = format!("{instructions}{tools}");
+    for word in ["EventBus", "Grant", "principal", "Thing", "Fact", "taint", "\u{2014}", "\u{00B7}"] {
+        assert!(!all.contains(word), "{word} in: {all}");
+    }
+}

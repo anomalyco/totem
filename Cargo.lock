@@ -4777,6 +4777,7 @@ dependencies = [
  "tokio",
  "totem-client",
  "totem-core",
+ "totem-daemon",
  "totem-protocol",
  "totem-server",
  "tracing-subscriber",
