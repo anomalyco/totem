@@ -243,9 +243,7 @@ pub struct RunningDaemon {
     safety_profile: SafetyProfile,
     ha_bridge: Arc<StdMutex<Option<HaBridgeStartup>>>,
     integrations: watch::Receiver<StatusBoard>,
-    _integration_board: watch::Sender<StatusBoard>,
-    integration_stop_tx: watch::Sender<bool>,
-    integration_tasks: Vec<tokio::task::JoinHandle<()>>,
+    integration_runtime: Arc<IntegrationRuntime>,
     revocation_stop_tx: watch::Sender<bool>,
     revocation_task: Option<tokio::task::JoinHandle<()>>,
     _hub_lock: std::fs::File,
@@ -422,10 +420,7 @@ impl RunningDaemon {
     /// Always tears down the supervisor and checkpoints even if an earlier step errors.
     pub async fn shutdown(mut self) -> Result<(), DaemonError> {
         // Stop the integration retry loops first so nothing restarts while Adapters stop.
-        let _ = self.integration_stop_tx.send(true);
-        for task in std::mem::take(&mut self.integration_tasks) {
-            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
-        }
+        self.integration_runtime.shutdown_all().await;
         let _ = self.revocation_stop_tx.send(true);
         if let Some(handle) = self.revocation_task.take() {
             let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
@@ -492,12 +487,153 @@ tokio::task_local! {
 }
 
 /// Everything an integration start needs, shared by its retry task.
+///
+/// The configuration is swappable: integrations added or changed from the app replace it,
+/// and every start attempt reads the latest one.
 struct IntegrationContext {
     supervisor: Arc<Supervisor>,
     grants: Arc<GrantTable>,
-    config: Arc<DaemonConfig>,
+    config: std::sync::RwLock<Arc<DaemonConfig>>,
     vault_store: Option<Arc<VaultStore>>,
     ha_bridge: Arc<StdMutex<Option<HaBridgeStartup>>>,
+}
+
+impl IntegrationContext {
+    fn config(&self) -> Arc<DaemonConfig> {
+        match self.config.read() {
+            Ok(config) => Arc::clone(&config),
+            Err(poisoned) => Arc::clone(&poisoned.into_inner()),
+        }
+    }
+}
+
+/// Grace period for an integration's task to stop its Adapters and end.
+const INTEGRATION_STOP_WAIT: Duration = Duration::from_secs(5);
+
+/// The live integrations: one supervised task per id, the status board and the current
+/// configuration. Shared by the hub and the app's integration routes.
+pub(crate) struct IntegrationRuntime {
+    context: Arc<IntegrationContext>,
+    start_fn: StartFn,
+    board: watch::Sender<StatusBoard>,
+    tasks: StdMutex<BTreeMap<&'static str, (watch::Sender<bool>, tokio::task::JoinHandle<()>)>>,
+    mounted: watch::Receiver<std::collections::BTreeSet<String>>,
+}
+
+impl IntegrationRuntime {
+    /// The configuration integrations start from.
+    pub(crate) fn config(&self) -> Arc<DaemonConfig> {
+        self.context.config()
+    }
+
+    /// Replaces the configuration; the next start attempt of every integration reads it.
+    pub(crate) fn swap_config(&self, config: DaemonConfig) {
+        let config = Arc::new(config);
+        match self.context.config.write() {
+            Ok(mut slot) => *slot = config,
+            Err(poisoned) => *poisoned.into_inner() = config,
+        }
+    }
+
+    /// The vault, when it is turned on.
+    pub(crate) fn vault(&self) -> Option<&Arc<VaultStore>> {
+        self.context.vault_store.as_ref()
+    }
+
+    /// Sets one integration's status without a task (turned off, or unusable settings).
+    pub(crate) fn set_status(
+        &self,
+        id: &'static str,
+        state: IntegrationState,
+        message: Option<String>,
+    ) {
+        let now = crate::supervise::now_ms();
+        self.board.send_modify(|board| {
+            board
+                .entry(id.to_string())
+                .or_insert_with(|| IntegrationStatus::starting(id, now))
+                .transition(state, message, None, now);
+        });
+    }
+
+    /// Starts supervising `id`. Does nothing when it is already supervised.
+    pub(crate) fn spawn(&self, id: &'static str) {
+        let Ok(mut tasks) = self.tasks.lock() else {
+            return;
+        };
+        if tasks.contains_key(id) {
+            return;
+        }
+        self.set_status(id, IntegrationState::Starting, None);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let handle = tokio::spawn(supervise_integration(
+            id,
+            Arc::clone(&self.start_fn),
+            Arc::clone(&self.context.supervisor),
+            self.board.clone(),
+            stop_rx,
+        ));
+        tasks.insert(id, (stop_tx, handle));
+    }
+
+    /// Stops supervising `id`: its Adapters are stopped and its status becomes `stopped`.
+    pub(crate) async fn stop(&self, id: &str) {
+        let task = self.tasks.lock().ok().and_then(|mut tasks| tasks.remove(id));
+        if let Some((stop_tx, handle)) = task {
+            let _ = stop_tx.send(true);
+            let _ = tokio::time::timeout(INTEGRATION_STOP_WAIT, handle).await;
+        }
+    }
+
+    /// Drops `id` from the board and waits until its status Thing is unmounted.
+    pub(crate) async fn forget(&self, id: &str) {
+        self.board.send_modify(|board| {
+            board.remove(id);
+        });
+        let mut mounted = self.mounted.clone();
+        let _ = tokio::time::timeout(
+            INTEGRATION_STOP_WAIT,
+            mounted.wait_for(|mounted| !mounted.contains(id)),
+        )
+        .await;
+    }
+
+    /// Waits until `id` leaves `starting`, for at most `limit`, and returns its status.
+    pub(crate) async fn first_status(&self, id: &str, limit: Duration) -> Option<IntegrationStatus> {
+        let mut board = self.board.subscribe();
+        let _ = tokio::time::timeout(
+            limit,
+            board.wait_for(|board| {
+                board
+                    .get(id)
+                    .is_some_and(|status| status.state != IntegrationState::Starting)
+            }),
+        )
+        .await;
+        let status = board.borrow().get(id).cloned();
+        status
+    }
+
+    async fn shutdown_all(&self) {
+        let tasks = self
+            .tasks
+            .lock()
+            .map(|mut tasks| std::mem::take(&mut *tasks))
+            .unwrap_or_default();
+        for (stop_tx, _) in tasks.values() {
+            let _ = stop_tx.send(true);
+        }
+        for (_, (_, handle)) in tasks {
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        }
+    }
+}
+
+/// Test and embedding hooks for [`DaemonRuntime::start_with_options`].
+#[derive(Default)]
+pub struct DaemonOptions {
+    /// Replaces the Philips Hue link-button pairing (tests use a simulated bridge).
+    pub hue_pairer: Option<Arc<dyn totem_adapter_setup::HuePairer>>,
 }
 
 /// Builds a hub-part failure that names the part, the config key and the fix.
@@ -699,7 +835,8 @@ pub fn resolve_config_secret(
 /// Starts one integration by id. Every Adapter it starts is recorded through
 /// [`STARTED_PRINCIPALS`] by [`start_guarded_root_adapter`].
 async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result<(), DaemonError> {
-    let config = ctx.config.as_ref();
+    let snapshot = ctx.config();
+    let config = snapshot.as_ref();
     let supervisor = &ctx.supervisor;
     let grants = ctx.grants.as_ref();
     let vault = ctx.vault_store.as_ref();
@@ -906,7 +1043,22 @@ impl DaemonRuntime {
     /// started afterwards, each under its own retry task: one that fails is reported on
     /// `/system/integrations/<id>` and retried, never returned as an error here.
     pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, DaemonError> {
+        Self::start_with_options(config, DaemonOptions::default()).await
+    }
+
+    /// [`Self::start`] with test and embedding hooks.
+    ///
+    /// `config` is totem.toml as loaded. Integrations added from the app are merged in from
+    /// `<data_dir>/integrations/` here (see [`crate::managed`]); a saved file that cannot be
+    /// used marks only its own integration failed.
+    pub async fn start_with_options(
+        config: DaemonConfig,
+        options: DaemonOptions,
+    ) -> Result<RunningDaemon, DaemonError> {
         config.validate()?;
+        let base_config = config;
+        let merge = crate::managed::merge_managed(&base_config);
+        let config = merge.config.clone();
 
         ensure_private_dir(&config.daemon.data_dir).map_err(|err| {
             hub_failed(
@@ -1089,8 +1241,28 @@ impl DaemonRuntime {
             for id in &integration_ids {
                 board.insert((*id).to_string(), IntegrationStatus::starting(id, now));
             }
+            // Added from the app but turned off, or saved settings that cannot be used.
+            for (id, entry) in &merge.managed {
+                let Some(id) = crate::integrations::static_id(id) else {
+                    continue;
+                };
+                if entry.enabled && entry.problem.is_none() {
+                    continue;
+                }
+                let mut status = IntegrationStatus::starting(id, now);
+                match &entry.problem {
+                    Some(problem) => {
+                        tracing::warn!("{}: {problem}", crate::integrations::display_name(id));
+                        status.transition(IntegrationState::Failed, Some(problem.clone()), None, now);
+                    }
+                    None => status.transition(IntegrationState::Stopped, None, None, now),
+                }
+                board.insert(id.to_string(), status);
+            }
         });
-        let status_adapter = IntegrationStatusAdapter::new(board_rx.clone())?;
+        let status_adapter = IntegrationStatusAdapter::new(board_rx.clone())?
+            .with_path_tree(Arc::clone(bus.paths()));
+        let mounted_rx = status_adapter.mounted_watcher();
         let status_principal = start_guarded_root_adapter(
             &supervisor,
             grants.as_ref(),
@@ -1108,6 +1280,55 @@ impl DaemonRuntime {
                 dir.display()
             );
         }
+        let ha_bridge: Arc<StdMutex<Option<HaBridgeStartup>>> = Arc::new(StdMutex::new(None));
+        let context = Arc::new(IntegrationContext {
+            supervisor: Arc::clone(&supervisor),
+            grants: Arc::clone(&grants),
+            config: std::sync::RwLock::new(Arc::new(config.clone())),
+            vault_store: vault_store.clone(),
+            ha_bridge: Arc::clone(&ha_bridge),
+        });
+        let start_fn: StartFn = {
+            let context = Arc::clone(&context);
+            Arc::new(move |id, collected| {
+                let context = Arc::clone(&context);
+                Box::pin(async move {
+                    let result = STARTED_PRINCIPALS
+                        .scope(Arc::clone(&collected), start_integration(id, &context))
+                        .await;
+                    let principals = collected
+                        .lock()
+                        .map(|list| list.clone())
+                        .unwrap_or_default();
+                    StartAttempt {
+                        principals,
+                        result: result.map_err(|err| err.to_string()),
+                    }
+                })
+            })
+        };
+        let integration_runtime = Arc::new(IntegrationRuntime {
+            context,
+            start_fn,
+            board: board_tx,
+            tasks: StdMutex::new(BTreeMap::new()),
+            mounted: mounted_rx,
+        });
+
+        // The app's integration routes, and the found-on-network table they read.
+        let admin = crate::admin::HubIntegrationAdmin::new(
+            Arc::clone(&integration_runtime),
+            base_config.clone(),
+            merge.managed.clone(),
+            options.hue_pairer.clone(),
+        );
+        let found_watcher = Arc::new(crate::admin::FoundWatcher::new(admin.found_sink())?);
+        start_guarded_root_adapter(
+            &supervisor,
+            grants.as_ref(),
+            found_watcher as Arc<dyn Adapter>,
+        )?;
+
         let http_adapter = Arc::new(
             DaemonHttpAdapter::new(
                 bind_addr,
@@ -1116,7 +1337,8 @@ impl DaemonRuntime {
                 root_token.as_str(),
             )
             .map_err(|err| http_failed(bind_addr, err.into()))?
-            .with_ui(web_app.assets()),
+            .with_ui(web_app.assets())
+            .with_integration_admin(Arc::new(admin)),
         );
         let mut bound_addr = http_adapter.bound_addr_watcher();
         let http_principal = start_guarded_root_adapter(
@@ -1129,44 +1351,9 @@ impl DaemonRuntime {
             .map_err(|err| http_failed(bind_addr, err))?;
         critical_adapters.push(http_principal);
 
-        let ha_bridge: Arc<StdMutex<Option<HaBridgeStartup>>> = Arc::new(StdMutex::new(None));
-        let context = Arc::new(IntegrationContext {
-            supervisor: Arc::clone(&supervisor),
-            grants: Arc::clone(&grants),
-            config: Arc::new(config.clone()),
-            vault_store: vault_store.clone(),
-            ha_bridge: Arc::clone(&ha_bridge),
-        });
-        let start_fn: StartFn = Arc::new(move |id| {
-            let context = Arc::clone(&context);
-            Box::pin(async move {
-                let collected: Arc<StdMutex<Vec<PrincipalId>>> = Arc::default();
-                let result = STARTED_PRINCIPALS
-                    .scope(Arc::clone(&collected), start_integration(id, &context))
-                    .await;
-                let principals = collected
-                    .lock()
-                    .map(|list| list.clone())
-                    .unwrap_or_default();
-                StartAttempt {
-                    principals,
-                    result: result.map_err(|err| err.to_string()),
-                }
-            })
-        });
-        let (integration_stop_tx, integration_stop_rx) = watch::channel(false);
-        let integration_tasks = integration_ids
-            .iter()
-            .map(|id| {
-                tokio::spawn(supervise_integration(
-                    id,
-                    Arc::clone(&start_fn),
-                    Arc::clone(&supervisor),
-                    board_tx.clone(),
-                    integration_stop_rx.clone(),
-                ))
-            })
-            .collect::<Vec<_>>();
+        for id in &integration_ids {
+            integration_runtime.spawn(id);
+        }
 
         // Give every integration one attempt before reporting, so the banner says what
         // actually happened instead of "starting" for everything.
@@ -1218,9 +1405,7 @@ impl DaemonRuntime {
             safety_profile: config.daemon.safety_profile,
             ha_bridge,
             integrations: board_rx,
-            _integration_board: board_tx,
-            integration_stop_tx,
-            integration_tasks,
+            integration_runtime,
             revocation_stop_tx,
             revocation_task: Some(revocation_task),
             _hub_lock: hub_lock,
@@ -4138,6 +4323,7 @@ pub struct DaemonHttpAdapter {
     store: Arc<StateStore>,
     root_token_sha256: [u8; 32],
     ui: UiAssets,
+    integration_admin: Option<Arc<dyn totem_server::IntegrationAdmin>>,
     bound_addr_tx: watch::Sender<Option<SocketAddr>>,
     bound_addr_rx: watch::Receiver<Option<SocketAddr>>,
 }
@@ -4181,6 +4367,7 @@ impl DaemonHttpAdapter {
             store,
             root_token_sha256,
             ui: UiAssets::None,
+            integration_admin: None,
             bound_addr_tx,
             bound_addr_rx,
         })
@@ -4189,6 +4376,12 @@ impl DaemonHttpAdapter {
     /// Serves the web app from `ui` on every non-`/v1` GET.
     pub fn with_ui(mut self, ui: UiAssets) -> Self {
         self.ui = ui;
+        self
+    }
+
+    /// Lets the app add, change and remove integrations through `admin`.
+    pub fn with_integration_admin(mut self, admin: Arc<dyn totem_server::IntegrationAdmin>) -> Self {
+        self.integration_admin = Some(admin);
         self
     }
 
@@ -4221,8 +4414,15 @@ impl Adapter for DaemonHttpAdapter {
             store: Arc::clone(&self.store),
             root_token_sha256: self.root_token_sha256,
         };
-        let router = build_router_with_ui(ctx, self.ui.clone())
-            .layer(from_fn_with_state(auth_state, authorize_request))
+        let router = match &self.integration_admin {
+            Some(admin) => totem_server::build_router_with_integration_admin(
+                ctx,
+                self.ui.clone(),
+                Arc::clone(admin),
+            ),
+            None => build_router_with_ui(ctx, self.ui.clone()),
+        }
+        .layer(from_fn_with_state(auth_state, authorize_request))
             .layer(ConcurrencyLimitLayer::new(256));
 
         axum::serve(listener, router)

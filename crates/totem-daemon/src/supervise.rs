@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -20,8 +20,8 @@ use tokio::sync::watch;
 use totem_core::{
     Adapter, AdapterContext, AdapterManifest, AdapterStatus, BusAction, CoreError, EgressRule,
     Event, Grant, GrantEffect, GrantTarget, Origin, Path as TotemPath, PathGlob, PrincipalId,
-    PrincipalKind, SandboxCapability, Schema, SchemaName, SchemaPattern, SubscriberClass,
-    Supervisor, ThingId,
+    PathTree, PrincipalKind, SandboxCapability, Schema, SchemaName, SchemaPattern,
+    SubscriberClass, Supervisor, ThingId,
 };
 
 use crate::integrations::{
@@ -43,8 +43,12 @@ pub struct StartAttempt {
 /// Boxed future returned by a [`StartFn`].
 pub type StartFuture = Pin<Box<dyn Future<Output = StartAttempt> + Send>>;
 
-/// Starts one integration by id.
-pub type StartFn = Arc<dyn Fn(&'static str) -> StartFuture + Send + Sync>;
+/// Every principal an attempt has started so far, filled in while it runs, so an attempt
+/// that is stopped or times out half way can still be cleaned up.
+pub type StartedPrincipals = Arc<StdMutex<Vec<PrincipalId>>>;
+
+/// Starts one integration by id, recording each principal it starts in the collector.
+pub type StartFn = Arc<dyn Fn(&'static str, StartedPrincipals) -> StartFuture + Send + Sync>;
 
 /// How often a running integration's Adapters are checked.
 const WATCH_INTERVAL: Duration = Duration::from_millis(500);
@@ -90,7 +94,15 @@ fn stop_all(supervisor: &Supervisor, principals: &[PrincipalId]) {
     }
 }
 
+fn collected(started: &StartedPrincipals) -> Vec<PrincipalId> {
+    started.lock().map(|list| list.clone()).unwrap_or_default()
+}
+
 /// Runs one integration until `shutdown` fires, restarting it with backoff on failure.
+///
+/// When `shutdown` fires, every Adapter the integration started is stopped (which revokes
+/// its grants) before the status turns `stopped`, so turning an integration off or
+/// removing it leaves nothing running.
 pub async fn supervise_integration(
     id: &'static str,
     start: StartFn,
@@ -107,15 +119,19 @@ pub async fn supervise_integration(
             break;
         }
 
+        let started: StartedPrincipals = Arc::default();
         let attempt = tokio::select! {
-            attempt = tokio::time::timeout(ATTEMPT_TIMEOUT, start(id)) => match attempt {
+            attempt = tokio::time::timeout(ATTEMPT_TIMEOUT, start(id, Arc::clone(&started))) => match attempt {
                 Ok(attempt) => attempt,
                 Err(_) => StartAttempt {
-                    principals: Vec::new(),
+                    principals: collected(&started),
                     result: Err("did not become ready in time".to_string()),
                 },
             },
-            _ = shutdown.changed() => break,
+            _ = shutdown.changed() => {
+                stop_all(&supervisor, &collected(&started));
+                break;
+            }
         };
 
         let raw_failure = match attempt.result {
@@ -138,6 +154,7 @@ pub async fn supervise_integration(
                     }
                 };
                 let Some(failure) = failure else {
+                    stop_all(&supervisor, &attempt.principals);
                     break;
                 };
                 if started.elapsed() >= BACKOFF_RESET_AFTER {
@@ -180,9 +197,14 @@ pub async fn supervise_integration(
 }
 
 /// Publishes the status board as retained `integration.status@1` Facts.
+///
+/// When an integration leaves the board (it was removed), its status Thing is unmounted so
+/// its last status is no longer replayed.
 pub struct IntegrationStatusAdapter {
     manifest: AdapterManifest,
     board: watch::Receiver<StatusBoard>,
+    paths: Option<Arc<PathTree>>,
+    mounted: watch::Sender<std::collections::BTreeSet<String>>,
 }
 
 impl IntegrationStatusAdapter {
@@ -226,7 +248,27 @@ impl IntegrationStatusAdapter {
             ],
             sandbox: vec![SandboxCapability::Egress(EgressRule::None)],
         };
-        Ok(Self { manifest, board })
+        Ok(Self {
+            manifest,
+            board,
+            paths: None,
+            mounted: watch::Sender::new(std::collections::BTreeSet::new()),
+        })
+    }
+
+    /// Ids whose status Thing is currently mounted, updated after each publish, so the hub
+    /// can wait for a removed integration's status to be gone.
+    pub fn mounted_watcher(&self) -> watch::Receiver<std::collections::BTreeSet<String>> {
+        self.mounted.subscribe()
+    }
+
+    /// Lets the publisher unmount the status of a removed integration.
+    ///
+    /// The Adapter context has no unmount call, so the hub hands over its path tree; only
+    /// paths under `/system/integrations/` are ever unmounted through it.
+    pub fn with_path_tree(mut self, paths: Arc<PathTree>) -> Self {
+        self.paths = Some(paths);
+        self
     }
 }
 
@@ -289,31 +331,65 @@ impl Adapter for IntegrationStatusAdapter {
 
         loop {
             let snapshot = board.borrow_and_update().clone();
+            let removed: Vec<String> = things
+                .keys()
+                .filter(|id| !snapshot.contains_key(*id))
+                .cloned()
+                .collect();
+            for id in removed {
+                published.remove(&id);
+                if let Some((_, path)) = things.remove(&id) {
+                    if let Some(paths) = &self.paths {
+                        if let Err(err) = paths.unmount(&path) {
+                            tracing::debug!(error = %err, "integration status was already unmounted");
+                        }
+                    }
+                }
+            }
             for (id, status) in snapshot {
                 if published.get(&id) == Some(&status) {
                     continue;
                 }
-                let (thing_id, path) = match things.get(&id) {
-                    Some(entry) => entry.clone(),
-                    None => {
-                        let path = TotemPath::new(format!("{INTEGRATION_STATUS_PREFIX}/{id}"))?;
-                        let thing_id = mount_status_thing(&ctx, &path)?;
-                        things.insert(id.clone(), (thing_id, path.clone()));
-                        (thing_id, path)
-                    }
-                };
                 let payload = serde_json::to_value(&status)
                     .map_err(|err| CoreError::Adapter(err.to_string()))?;
-                ctx.emit(Event::fact(
-                    thing_id,
-                    path,
-                    schema.clone(),
-                    payload,
-                    ctx.principal().clone(),
-                    Origin::Adapter,
-                ))?;
+                let path = TotemPath::new(format!("{INTEGRATION_STATUS_PREFIX}/{id}"))?;
+                let cached = things.get(&id).map(|(thing_id, _)| *thing_id);
+                let thing_id = match cached {
+                    Some(thing_id) => thing_id,
+                    None => mount_status_thing(&ctx, &path)?,
+                };
+                let fact = |thing_id| {
+                    Event::fact(
+                        thing_id,
+                        path.clone(),
+                        schema.clone(),
+                        payload.clone(),
+                        ctx.principal().clone(),
+                        Origin::Adapter,
+                    )
+                };
+                let thing_id = match ctx.emit(fact(thing_id)) {
+                    Ok(_) => thing_id,
+                    // A cached Thing that went away (removed, then added again): mount afresh.
+                    Err(_) if cached.is_some() => {
+                        let fresh = mount_status_thing(&ctx, &path)?;
+                        ctx.emit(fact(fresh))?;
+                        fresh
+                    }
+                    Err(err) => return Err(err),
+                };
+                things.insert(id.clone(), (thing_id, path));
                 published.insert(id, status);
             }
+            self.mounted.send_if_modified(|mounted| {
+                let now: std::collections::BTreeSet<String> = things.keys().cloned().collect();
+                if *mounted == now {
+                    false
+                } else {
+                    *mounted = now;
+                    true
+                }
+            });
 
             tokio::select! {
                 changed = board.changed() => {
@@ -339,7 +415,7 @@ mod tests {
     use totem_core::EventBus;
 
     fn failing_start(attempts: Arc<AtomicUsize>) -> StartFn {
-        Arc::new(move |_id| {
+        Arc::new(move |_id, _started| {
             let attempts = Arc::clone(&attempts);
             Box::pin(async move {
                 attempts.fetch_add(1, Ordering::SeqCst);
@@ -404,7 +480,7 @@ mod tests {
         let start: StartFn = {
             let supervisor = Arc::clone(&supervisor);
             let starts = Arc::clone(&starts);
-            Arc::new(move |_id| {
+            Arc::new(move |_id, _started| {
                 let supervisor = Arc::clone(&supervisor);
                 let starts = Arc::clone(&starts);
                 Box::pin(async move {
