@@ -3991,7 +3991,8 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                         headline: item.headline,
                         room: human_room_name(&parent_prefix(&item.ask.path)),
                         approved,
-                        decided_at: "Confirmed".to_owned(),
+                        // The Recent row reads "<room> at <time>".
+                        decided_at: crate::protocol::human_time_12h_from_ms(crate::store::now_ms()),
                     },
                 );
             }

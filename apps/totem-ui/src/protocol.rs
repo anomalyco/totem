@@ -573,6 +573,12 @@ pub fn human_time_12h(ts: &str) -> String {
     format!("{hour12}:{min:02} {suffix}")
 }
 
+/// 12-hour local time of a Unix millisecond instant (e.g. `"2:54 PM"`).
+pub fn human_time_12h_from_ms(ms: u64) -> String {
+    let secs = (ms / 1000) % 86_400;
+    human_time_12h(&format!("1970-01-01T{:02}:{:02}:{:02}Z", secs / 3600, secs % 3600 / 60, secs % 60))
+}
+
 /// Formats an RFC 3339 timestamp into 12-hour local human time with seconds (e.g. `"8:36:14 AM"`).
 pub fn human_time_12h_secs(ts: &str) -> String {
     let Some((hour24, min, sec)) = parse_local_hms(ts) else {

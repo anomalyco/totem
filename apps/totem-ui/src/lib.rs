@@ -2012,6 +2012,18 @@ mod tests {
     }
 
     #[test]
+    fn an_answered_approval_is_listed_with_the_time_it_was_answered() {
+        assert_eq!(crate::protocol::human_time_12h_from_ms(13 * 3_600_000 + 5 * 60_000), "1:05 PM");
+        assert_eq!(crate::protocol::human_time_12h_from_ms(86_400_000 + 30_000), "12:00 AM");
+        let mut s = connected();
+        s.approvals.clear();
+        let _ = update(&mut s, Msg::ApprovalsLoaded(vec![hub_approval("a1")]));
+        let _ = update(&mut s, Msg::ApprovalConfirmed { approval_id: "a1".to_owned(), approved: false });
+        let at = &s.resolved_approvals[0].decided_at;
+        assert!(at.ends_with(" AM") || at.ends_with(" PM"), "a time, not a word: {at}");
+    }
+
+    #[test]
     fn an_approval_reloaded_from_the_hub_can_be_allowed_and_says_what_it_changes() {
         let mut s = connected();
         s.approvals.clear();
