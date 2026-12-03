@@ -279,6 +279,17 @@ pub const SCENES: &[SceneEntry] = &[
         s.section = Section::Requests;
         let _ = update(s, Msg::ApprovalsLoaded(sample_hub_approvals()));
     }),
+    ("home-integration-notice-dark", |s| {
+        // Zigbee lost its coordinator: Home says so once, above the devices it brings in.
+        connected_demo_scene(s, ColorScheme::Dark);
+        let _ = update(
+            s,
+            Msg::IntegrationsLoaded(vec![serde_json::json!({
+                "id": "zigbee", "name": "Zigbee", "state": "retrying",
+                "message": "Could not reach the coordinator.", "retry_at_ms": crate::store::now_ms() + 30_000
+            })]),
+        );
+    }),
     ("home-lock-pending-dark", |s| {
         // A connected hub: the lock is being unlocked, and the garage door refused to move.
         connected_demo_scene(s, ColorScheme::Dark);

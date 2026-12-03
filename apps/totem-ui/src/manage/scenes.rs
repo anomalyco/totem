@@ -122,6 +122,42 @@ fn details(s: &mut State, dark: bool, id: &str) {
     }
 }
 
+fn group_form(s: &mut State, dark: bool) {
+    connected(s, dark);
+    manage(s, ManageMsg::OpenPicker);
+    manage(s, ManageMsg::Choose("shelly".to_owned()));
+    type_in(s, "devices.0.host", "192.0.2.40");
+    type_in(s, "devices.0.name", "Porch");
+    manage(s, ManageMsg::AddItem { target: FormTarget::Add, key: "devices".to_owned() });
+    type_in(s, "devices.1.host", "192.0.2.41");
+}
+
+fn serial_ports(s: &mut State, dark: bool, found: bool) {
+    connected(s, dark);
+    manage(s, ManageMsg::OpenPicker);
+    manage(s, ManageMsg::Choose("insteon".to_owned()));
+    let body = if found { samples::serial_ports_json() } else { serde_json::json!({ "options": [] }) };
+    hub(s, AdminOp::Options { target: FormTarget::Add, key: "port".to_owned() }, body);
+}
+
+/// The list with every health word the hub can send.
+fn health(s: &mut State, dark: bool) {
+    connected(s, dark);
+    let now = crate::store::now_ms();
+    let _ = update(
+        s,
+        Msg::IntegrationsLoaded(vec![
+            serde_json::json!({ "id": "zigbee", "name": "Zigbee", "state": "disconnected",
+                "message": "Lost the connection to the coordinator.", "retry_at_ms": now + 45_000 }),
+            serde_json::json!({ "id": "shelly", "name": "Shelly", "state": "degraded",
+                "message": "2 of 5 devices are not answering." }),
+            serde_json::json!({ "id": "hue", "name": "Philips Hue", "state": "starting" }),
+            serde_json::json!({ "id": "sun", "name": "Sun", "state": "stopped" }),
+            serde_json::json!({ "id": "lutron", "name": "Lutron Caséta", "state": "running" }),
+        ]),
+    );
+}
+
 fn apple_home(s: &mut State, dark: bool) {
     connected(s, dark);
     manage(s, ManageMsg::OpenPicker);
@@ -164,6 +200,17 @@ pub const SCENES: &[ManageScene] = &[
     }),
     ("integrations-apple-home-dark", true, WIDE, |s| apple_home(s, true)),
     ("narrow-integrations-apple-home-dark", true, PHONE, |s| apple_home(s, true)),
+    ("integrations-health-dark", true, WIDE, |s| health(s, true)),
+    ("integrations-health-light", false, WIDE, |s| health(s, false)),
+    ("integrations-picker-file-only-dark", true, WIDE, |s| {
+        picker(s, true);
+        s.manage.search = TextEdit::new("plugs");
+    }),
+    ("integrations-group-dark", true, WIDE, |s| group_form(s, true)),
+    ("integrations-group-light", false, WIDE, |s| group_form(s, false)),
+    ("narrow-integrations-group-dark", true, PHONE, |s| group_form(s, true)),
+    ("integrations-serial-ports-dark", true, WIDE, |s| serial_ports(s, true, true)),
+    ("integrations-serial-none-dark", true, WIDE, |s| serial_ports(s, true, false)),
     ("connect-web-dark", true, WIDE, |s| {
         *s = State::new(None, None);
         s.color_scheme = ColorScheme::Dark;
@@ -208,6 +255,12 @@ mod tests {
             ("integrations-cloud-dark", "add-not-here-text"),
             ("integrations-apple-home-dark", "apple-home-qr"),
             ("connect-web-dark", "connect-token"),
+            ("integrations-health-dark", "integration-state-shelly"),
+            ("integrations-picker-file-only-dark", "picker-file-only-reason"),
+            ("integrations-group-dark", "group-add-devices"),
+            ("integrations-group-dark", "group-remove-devices.1"),
+            ("integrations-serial-ports-dark", "field-choice-port-/dev/ttyACM0"),
+            ("integrations-serial-none-dark", "field-reload-port"),
         ];
         for (name, key) in expect {
             let (_, dark, size, setup) = SCENES
