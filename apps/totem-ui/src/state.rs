@@ -1833,6 +1833,7 @@ impl State {
     pub fn preferences(&self) -> crate::connection::Preferences {
         crate::connection::Preferences {
             temperature_unit: Some(self.devices.unit.key().to_owned()),
+            theme: Some(if self.color_scheme == ColorScheme::Light { "light" } else { "dark" }.to_owned()),
         }
     }
 
@@ -1845,6 +1846,7 @@ impl State {
         {
             self.devices.unit = unit;
         }
+        self.color_scheme = if prefs.light() { ColorScheme::Light } else { ColorScheme::Dark };
     }
 
     /// Returns the display name of the currently selected Home profile.
@@ -2398,7 +2400,8 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 ColorScheme::Dark => ColorScheme::Light,
                 ColorScheme::Light | ColorScheme::System => ColorScheme::Dark,
             };
-            Vec::new()
+            // Kept for the next launch, and for the web page's loading cover.
+            vec![Effect::SavePreferences(state.preferences())]
         }
         Msg::SetTempUnit(unit) => {
             state.devices.unit = unit;

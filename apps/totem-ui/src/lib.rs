@@ -478,7 +478,10 @@ pub fn build_app() -> App<State> {
     spec.fonts = rune_theme_opencode::FONTS;
     spec.families = rune_theme_opencode::FAMILIES;
 
-    let app = App::new(spec).color_scheme(ColorScheme::Dark);
+    // The saved appearance from the first frame, so a light choice never flashes dark.
+    let saved = crate::store::load_preferences();
+    let scheme = if saved.light() { ColorScheme::Light } else { ColorScheme::Dark };
+    let app = App::new(spec).color_scheme(scheme);
     let handle = app.handle();
     let init_handle = handle.clone();
     let ready_handle = handle.clone();
@@ -487,7 +490,7 @@ pub fn build_app() -> App<State> {
         let startup = crate::store::startup();
         let mut s = State::new(startup.config, Some(init_handle.clone()));
         s.persist_connection = !startup.from_env;
-        s.apply_preferences(&crate::store::load_preferences());
+        s.apply_preferences(&saved);
         s.connect.fixed_address = crate::store::address_is_fixed();
         if s.connect.open {
             s.connect.address = rune::TextEdit::new(crate::store::suggested_address());
@@ -2081,6 +2084,20 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.approvals.len(), before - 1);
         assert!(!rt.state.resolved_approvals[0].approved, "Deny denies the request");
+    }
+
+    #[test]
+    fn the_appearance_is_a_saved_setting() {
+        let mut s = State::default();
+        assert_eq!(s.color_scheme, ColorScheme::Dark);
+        let effects = update(&mut s, Msg::ToggleColorScheme);
+        let [crate::state::Effect::SavePreferences(prefs)] = effects.as_slice() else {
+            panic!("the choice is saved: {effects:?}")
+        };
+        assert!(prefs.light());
+        let mut next = State::default();
+        next.apply_preferences(&crate::connection::Preferences::from_file_text(&prefs.to_file_text()));
+        assert_eq!(next.color_scheme, ColorScheme::Light, "the next launch opens light");
     }
 
     #[test]
