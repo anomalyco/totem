@@ -37,12 +37,14 @@ pub const ROOT_ONLY: &str =
     "This access token can't change integrations. Sign in with the one totemd token prints.";
 /// Settings from the hub's own config file.
 pub const READ_ONLY: &str =
-    "Set up in the hub's totem.toml file. Change it there, then restart the hub.";
-/// A cloud sign-in the app cannot do.
-pub const NEST_NOT_YET: &str = "Google Nest needs a sign-in with your Google account, which the app can't do. You can set it up in the hub's totem.toml file; the Google Nest guide shows how.";
-/// Any other integration only the config file can add.
+    "Set in the hub's config file. Change it there, then restart the hub.";
+/// A part of the hub that reports a status, such as device discovery.
+pub const HUB_PART: &str = "Part of the hub. It has no settings to change here.";
+/// A cloud sign-in the app cannot do, when the hub gave no reason of its own.
+pub const NEST_NOT_YET: &str = "Google Nest needs a sign-in with your Google account, which the app can't do. It can be set up in the hub's config file; the Google Nest guide shows how.";
+/// Any other integration only the config file can add, when the hub gave no reason.
 pub const CONFIG_FILE_ONLY: &str =
-    "This integration is set up in the hub's totem.toml file. Its guide shows how.";
+    "This integration is set up in the hub's config file. Its guide shows how.";
 
 /// HTTP method of one hub call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,16 +237,36 @@ impl ManageUi {
         self.catalog.ready()?.iter().find(|e| e.id == id)
     }
 
-    /// Found items worth offering: not added, and for an integration the catalog lists.
+    /// Found items worth offering: not added, for an integration the catalog lists, and each
+    /// device once (the hub can see one device more than once, under several found ids).
     pub fn offers(&self) -> Vec<&FoundItem> {
-        self.found
+        let mut out: Vec<&FoundItem> = Vec::new();
+        for item in self
+            .found
             .iter()
             .filter(|f| !f.already_added)
             .filter(|f| match self.entry(&f.integration) {
                 Some(entry) => !entry.is_added(),
                 None => self.catalog.ready().is_none(),
             })
-            .collect()
+        {
+            let same = |o: &&FoundItem| {
+                o.integration == item.integration && o.address == item.address && o.values == item.values
+            };
+            match out.iter().position(same) {
+                // Keep the one seen most recently: its found id is the freshest.
+                Some(i) if item.last_seen_ms > out[i].last_seen_ms => out[i] = item,
+                Some(_) => {}
+                None => out.push(item),
+            }
+        }
+        out
+    }
+
+    /// `true` for a running part of the hub itself (device discovery, say): it reports a
+    /// status but is not in the catalog, so it has nothing to change or remove.
+    pub fn is_hub_part(&self, id: &str) -> bool {
+        self.catalog.ready().is_some_and(|list| !list.iter().any(|e| e.id == id))
     }
 
     pub fn form(&self, target: FormTarget) -> Option<&Form> {
@@ -694,7 +716,9 @@ fn open_details(state: &mut State, id: String) -> Vec<Effect> {
         notice: None,
     };
     let mut effects = on_shown(state);
-    if state.preview_mode {
+    if state.manage.is_hub_part(&id) {
+        details.settings = Load::Failed(HUB_PART.to_owned());
+    } else if state.preview_mode {
         details.settings = samples::settings(&id).map_or_else(
             || Load::Failed("No saved settings for this integration.".to_owned()),
             Load::Ready,
@@ -878,6 +902,8 @@ fn answer(state: &mut State, op: AdminOp, result: Result<Value, AdminFailure>) -
                     ),
                     Err(f) if f.not_available() => Load::Failed(NOT_AVAILABLE.to_owned()),
                     Err(f) if f.code == "root_only" => Load::Failed(ROOT_ONLY.to_owned()),
+                    // Running, but not something the app can add: a part of the hub.
+                    Err(f) if f.code == "unknown_integration" => Load::Failed(HUB_PART.to_owned()),
                     Err(f) => Load::Failed(f.message),
                 };
             }
@@ -1187,6 +1213,37 @@ mod tests {
         let fx = m(&mut s, ManageMsg::ShowList);
         let ops: Vec<AdminOp> = calls(&fx).into_iter().map(|c| c.0).collect();
         assert_eq!(ops, [AdminOp::Found]);
+    }
+
+    #[test]
+    fn one_device_seen_twice_is_offered_once() {
+        let mut s = loaded();
+        let twice = json!({ "found": [
+            { "found_id": "f-1", "integration": "matter", "name": "Matter server", "address": "192.0.2.30",
+              "values": { "host": "192.0.2.30", "port": 5580 }, "last_seen_ms": 10 },
+            { "found_id": "f-2", "integration": "matter", "name": "Matter server", "address": "192.0.2.30",
+              "values": { "host": "192.0.2.30", "port": 5580 }, "last_seen_ms": 20 },
+            { "found_id": "f-3", "integration": "matter", "name": "Matter server", "address": "192.0.2.31",
+              "values": { "host": "192.0.2.31", "port": 5580 }, "last_seen_ms": 5 }
+        ]});
+        hub(&mut s, AdminOp::Found, twice);
+        let ids: Vec<&str> = s.manage.offers().iter().map(|f| f.found_id.as_str()).collect();
+        assert_eq!(ids, ["f-2", "f-3"], "the freshest of the two, and the other address");
+    }
+
+    #[test]
+    fn a_part_of_the_hub_opens_without_asking_for_settings() {
+        let mut s = loaded();
+        let fx = m(&mut s, ManageMsg::OpenDetails("discovery".to_owned()));
+        assert!(!calls(&fx).iter().any(|c| c.2.ends_with("/settings")), "not in the catalog: nothing to read");
+        assert_eq!(s.manage.details.as_ref().unwrap().settings, Load::Failed(HUB_PART.to_owned()));
+
+        // Before the catalog arrives, the hub's 404 says the same thing in the app's words.
+        let mut early = connected();
+        m(&mut early, ManageMsg::OpenDetails("discovery".to_owned()));
+        refuse(&mut early, AdminOp::Settings("discovery".to_owned()), 404,
+            r#"{"error":{"code":"unknown_integration","message":"The hub does not know that integration. Update the app and try again."}}"#);
+        assert_eq!(early.manage.details.as_ref().unwrap().settings, Load::Failed(HUB_PART.to_owned()));
     }
 
     #[test]

@@ -248,8 +248,68 @@ pub fn matches(entry: &CatalogEntry, query: &str) -> bool {
 
 /// The catalog under category headings, filtered by `query`, names sorted within each group.
 pub fn grouped<'a>(entries: &'a [CatalogEntry], query: &str) -> Vec<(String, Vec<&'a CatalogEntry>)> {
+    let all: Vec<&CatalogEntry> = entries.iter().collect();
+    grouped_refs(&all, query)
+}
+
+/// The picker's contents: what the app can add (or has added), by category, then what only
+/// the hub's config file can set up.
+#[derive(Debug, Default)]
+pub struct PickerList<'a> {
+    pub groups: Vec<(String, Vec<&'a CatalogEntry>)>,
+    /// Not added, and set up only in the hub's config file, sorted by name.
+    pub file_only: Vec<&'a CatalogEntry>,
+    /// The hub's reason shared by most of `file_only`, said once above them.
+    pub file_only_reason: Option<String>,
+}
+
+impl PickerList<'_> {
+    pub fn is_empty(&self) -> bool {
+        self.groups.is_empty() && self.file_only.is_empty()
+    }
+
+    /// The line under a file-only entry: its own reason when it differs from the shared one.
+    pub fn own_reason(&self, entry: &CatalogEntry) -> Option<String> {
+        let reason = crate::manage::not_addable_reason(entry)?;
+        (Some(&reason) != self.file_only_reason.as_ref()).then_some(reason)
+    }
+}
+
+/// `true` for an entry only the hub's config file can set up, and that is not set up yet.
+pub fn file_only(entry: &CatalogEntry) -> bool {
+    use crate::manage::wire::AddKind;
+    !entry.is_added() && !matches!(entry.add, AddKind::Form | AddKind::Pairing)
+}
+
+/// Splits the catalog for the picker, filtered by `query`.
+pub fn picker_list<'a>(entries: &'a [CatalogEntry], query: &str) -> PickerList<'a> {
+    let in_app: Vec<&CatalogEntry> = entries.iter().filter(|e| !file_only(e)).collect();
+    let mut file: Vec<&CatalogEntry> = entries
+        .iter()
+        .filter(|e| file_only(e) && matches(e, query))
+        .collect();
+    file.sort_by_key(|e| e.name.to_lowercase());
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for reason in file.iter().filter_map(|e| crate::manage::not_addable_reason(e)) {
+        match counts.iter_mut().find(|(r, _)| *r == reason) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((reason, 1)),
+        }
+    }
+    let file_only_reason = counts
+        .into_iter()
+        .max_by_key(|(_, n)| *n)
+        .map(|(reason, _)| reason);
+    PickerList {
+        groups: grouped_refs(&in_app, query),
+        file_only: file,
+        file_only_reason,
+    }
+}
+
+fn grouped_refs<'a>(entries: &[&'a CatalogEntry], query: &str) -> Vec<(String, Vec<&'a CatalogEntry>)> {
     let mut groups: Vec<(&str, Vec<&CatalogEntry>)> = Vec::new();
-    for entry in entries.iter().filter(|e| matches(e, query)) {
+    for entry in entries.iter().copied().filter(|e| matches(e, query)) {
         match groups.iter_mut().find(|(c, _)| *c == entry.category) {
             Some((_, list)) => list.push(entry),
             None => groups.push((&entry.category, vec![entry])),
@@ -269,6 +329,30 @@ pub fn grouped<'a>(entries: &'a [CatalogEntry], query: &str) -> Vec<(String, Vec
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn file_only_entries_sit_apart_with_the_hubs_reason_said_once() {
+        let reason = "This integration is set up in the hub's config file. Its guide shows how.";
+        let catalog = vec![
+            entry(json!({ "id": "hue", "name": "Philips Hue", "category": "lights", "add": "pairing", "state": "not_added", "allowed": true })),
+            entry(json!({ "id": "shelly", "name": "Shelly", "category": "lights", "add": "config_file", "state": "not_added", "allowed": false, "blocked_reason": reason })),
+            entry(json!({ "id": "wled", "name": "WLED", "category": "lights", "add": "config_file", "state": "added_in_config_file", "allowed": false, "blocked_reason": reason })),
+            entry(json!({ "id": "govee", "name": "Govee", "category": "lights", "add": "config_file", "state": "not_added", "allowed": false, "blocked_reason": reason })),
+            entry(json!({ "id": "nest", "name": "Google Nest", "category": "climate", "add": "config_file", "connection": "cloud", "state": "not_added", "allowed": false, "blocked_reason": "Google Nest needs a sign-in with your Google account." })),
+        ];
+        let list = picker_list(&catalog, "");
+        let in_app: Vec<&str> = list.groups.iter().flat_map(|(_, l)| l.iter().map(|e| e.id.as_str())).collect();
+        assert_eq!(in_app, ["hue", "wled"], "one set up in the config file stays with its category");
+        let file: Vec<&str> = list.file_only.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(file, ["nest", "govee", "shelly"], "sorted by name: Google Nest, Govee, Shelly");
+        assert_eq!(list.file_only_reason.as_deref(), Some(reason));
+        assert_eq!(list.own_reason(list.file_only[2]), None, "the shared reason is said once");
+        assert!(list.own_reason(list.file_only[1]).is_none());
+        let nest = list.file_only.iter().find(|e| e.id == "nest").unwrap();
+        assert!(list.own_reason(nest).unwrap().starts_with("Google Nest needs"));
+        assert_eq!(picker_list(&catalog, "nest").file_only.len(), 1);
+        assert!(picker_list(&catalog, "zzz").is_empty());
+    }
 
     fn spec(v: Value) -> FieldSpec {
         serde_json::from_value(v).unwrap()

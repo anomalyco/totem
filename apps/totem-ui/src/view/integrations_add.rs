@@ -155,7 +155,11 @@ fn field_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget) -> El 
         }
         FieldKind::Select => choice_row(k, dark, field, target),
         _ => {
+            // An empty field marked in red would draw its example address in red too, so it
+            // would read as a typed value: the example goes while the error shows.
+            let empty_with_error = field.error.is_some() && field.text.text.is_empty();
             let placeholder = match spec.kind {
+                _ if empty_with_error => "",
                 FieldKind::Host => "192.168.1.20",
                 FieldKind::Secret if field.secret_saved => "Saved. Leave empty to keep it.",
                 _ => "",
