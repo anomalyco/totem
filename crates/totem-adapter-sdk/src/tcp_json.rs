@@ -345,6 +345,102 @@ impl StreamConnector for TlsConnector {
     }
 }
 
+/// Records the certificate a peer presents during one handshake, and only that.
+///
+/// Used by [`capture_presented_certificate`] alone: it accepts any certificate so the hub can
+/// learn it, while the handshake signature is still checked against the presented key.
+#[derive(Debug)]
+struct CaptureCertificate {
+    seen: Mutex<Option<Vec<u8>>>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for CaptureCertificate {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        *self.seen.lock() = Some(end_entity.as_ref().to_vec());
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// Learns the certificate a local device presents, as a PEM document, for trust on first
+/// use: connects once to `config.addr` under its egress policy, completes the TLS handshake,
+/// keeps the end-entity certificate and closes without sending anything.
+///
+/// The caller then pins exactly that certificate ([`TlsConnectorConfig::pin_only_custom_ca`]
+/// falls back to an exact DER match), so every later connection must reach the same device.
+/// This is for devices whose maker's certificate authority the hub has no copy of, reached
+/// on the home network right after a person proved physical access to them.
+pub async fn capture_presented_certificate(config: &TlsConnectorConfig) -> SdkResult<Vec<u8>> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(CaptureCertificate {
+        seen: Mutex::new(None),
+        provider: Arc::clone(&provider),
+    });
+    let tls_config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| SdkError::Tls(format!("TLS protocol version setup failed: {e}")))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::clone(&verifier) as Arc<dyn rustls::client::danger::ServerCertVerifier>)
+        .with_no_client_auth();
+    let server_name = ServerName::try_from(config.server_name.clone())
+        .map_err(|e| SdkError::Tls(format!("invalid TLS server name: {e}")))?;
+    let tcp = connect_tcp_validated(&config.addr, config.connect_timeout, config.egress.as_ref()).await?;
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config));
+    let mut stream = tokio::time::timeout(config.connect_timeout, connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| SdkError::Timeout("TLS handshake timed out".to_string()))?
+        .map_err(|e| SdkError::Tls(format!("TLS handshake failed: {e}")))?;
+    let _ = stream.shutdown().await;
+    let der = verifier
+        .seen
+        .lock()
+        .take()
+        .ok_or_else(|| SdkError::Tls("the device presented no certificate".to_string()))?;
+    Ok(pem_certificate(&der))
+}
+
+/// `-----BEGIN CERTIFICATE-----` PEM text for one DER certificate.
+pub fn pem_certificate(der: &[u8]) -> Vec<u8> {
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(der);
+    let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+    for line in encoded.as_bytes().chunks(64) {
+        pem.push_str(&String::from_utf8_lossy(line));
+        pem.push('\n');
+    }
+    pem.push_str("-----END CERTIFICATE-----\n");
+    pem.into_bytes()
+}
+
 /// Deterministic in-memory [`StreamConnector`] backed by [`tokio::io::duplex`] for tests.
 ///
 /// Each connection attempt delivers a fresh server-side [`tokio::io::DuplexStream`] to the

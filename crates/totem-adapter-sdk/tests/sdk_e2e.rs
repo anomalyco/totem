@@ -1971,3 +1971,64 @@ async fn a_runner_that_fails_stops_the_adapter_with_its_error() {
     let message = ended.expect_err("a failed runner fails the adapter").to_string();
     assert!(message.contains("the bridge did not answer"), "{message}");
 }
+
+/// A device whose certificate authority the hub has no copy of: the hub learns the
+/// certificate it presents once, then every later connection must present exactly that one.
+#[tokio::test]
+async fn a_presented_certificate_is_learned_once_and_then_pinned() {
+    use tokio::io::AsyncWriteExt as _;
+    use totem_adapter_sdk::tcp_json::capture_presented_certificate;
+
+    let key_pair = rcgen::KeyPair::generate().expect("key");
+    let cert = rcgen::CertificateParams::new(vec!["bridge.local".to_string()])
+        .expect("params")
+        .self_signed(&key_pair)
+        .expect("self-signed");
+    let der = cert.der().to_vec();
+    let key = rustls::pki_types::PrivateKeyDer::try_from(key_pair.serialize_der()).expect("key der");
+    let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("versions")
+    .with_no_client_auth()
+    .with_single_cert(vec![rustls::pki_types::CertificateDer::from(der.clone())], key)
+    .expect("server config");
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                if let Ok(mut tls) = acceptor.accept(tcp).await {
+                    let _ = tls.write_all(b"{\"ok\":true}\n").await;
+                    let _ = tls.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let config = || {
+        let mut config = TlsConnectorConfig::new(addr.to_string(), "bridge.local");
+        config.egress = Some(EgressPolicy::local_only(["127.0.0.0/8"]));
+        config
+    };
+    let pem = capture_presented_certificate(&config()).await.expect("learned");
+    let parsed: Vec<_> = rustls_pemfile::certs(&mut std::io::Cursor::new(pem.clone()))
+        .collect::<Result<_, _>>()
+        .expect("PEM");
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].as_ref(), der.as_slice());
+
+    let pinned = TlsConnector::new(config().pin_only_custom_ca(pem)).expect("pinned connector");
+    pinned.connect().await.expect("the same device is accepted");
+
+    let other = generate_test_ca_pem();
+    let wrong = TlsConnector::new(config().pin_only_custom_ca(other.into_bytes())).expect("connector");
+    assert!(wrong.connect().await.is_err(), "another certificate is refused");
+
+    let mut outside = config();
+    outside.egress = Some(EgressPolicy::local_only(["10.0.0.0/8"]));
+    assert!(capture_presented_certificate(&outside).await.is_err(), "never outside its policy");
+}

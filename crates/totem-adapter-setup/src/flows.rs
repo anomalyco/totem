@@ -227,6 +227,16 @@ impl LutronPairer for RealLutronPairer {
         if cidrs.iter().any(|cidr| !is_strictly_local_cidr(cidr)) {
             return Err("invalid_lap_cidr: every allowed CIDR must be strictly local".to_string());
         }
+        // No certificate given: learn the one the bridge presents, then pin exactly it.
+        let lap_ca_pem = if lap_ca_pem.is_empty() {
+            let probe = totem_adapter_lutron::lap_tls_config(&host, server_name.clone(), Vec::new(), None, None)
+                .with_egress_policy(totem_adapter_sdk::EgressPolicy::local_only(cidrs.clone()));
+            totem_adapter_sdk::tcp_json::capture_presented_certificate(&probe)
+                .await
+                .map_err(|err| format!("lap_certificate_unavailable: {err}"))?
+        } else {
+            lap_ca_pem
+        };
 
         // The same declared CIDR list is attached to the TLS config, so the policy reported to
         // the core and the policy enforced on the dial cannot diverge.
@@ -844,10 +854,10 @@ fn flow_steps(kind: SetupFlowKind) -> Vec<StepSpec> {
                         "lap_ca_pem",
                         "Bridge CA certificate (PEM)",
                         "pem",
-                        true,
+                        false,
                         false,
                         None,
-                        "PEM document containing a CERTIFICATE block; pins TLS trust.",
+                        "Optional PEM document containing a CERTIFICATE block; pins TLS trust. Without it the hub pins the certificate the bridge presents when pairing starts.",
                     ),
                     field(
                         "timeout_secs",
@@ -2491,12 +2501,16 @@ impl FlowRegistry {
         if let Err(message) = validate_printable_ascii("server_name", &server_name, 64) {
             return StepAdvance::Retry(message);
         }
-        let lap_ca_pem = match required_string(inputs, "lap_ca_pem") {
-            Ok(value) => value,
+        // Without a certificate the hub learns the one the bridge presents when pairing
+        // starts (right after the person pressed its button) and pins exactly that one.
+        let lap_ca_pem = match optional_string(inputs, "lap_ca_pem") {
+            Ok(value) => value.unwrap_or_default(),
             Err(message) => return StepAdvance::Retry(message),
         };
-        if let Err(message) = validate_pem("lap_ca_pem", &lap_ca_pem) {
-            return StepAdvance::Retry(message);
+        if !lap_ca_pem.is_empty() {
+            if let Err(message) = validate_pem("lap_ca_pem", &lap_ca_pem) {
+                return StepAdvance::Retry(message);
+            }
         }
         let timeout_secs = match optional_u64(inputs, "timeout_secs", 60) {
             Ok(value) => value.clamp(1, 120),
