@@ -28,6 +28,11 @@ fn openapi_spec_is_valid_3_1_with_all_endpoints_and_core_schemas() {
         "/v1/schemas",
         "/v1/grants",
         "/v1/approvals/{id}",
+        "/v1/hub",
+        "/v1/integrations",
+        "/v1/devices",
+        "/v1/rooms",
+        "/v1/approvals",
     ] {
         assert!(
             paths.contains_key(required_path),
@@ -58,6 +63,13 @@ fn openapi_spec_is_valid_3_1_with_all_endpoints_and_core_schemas() {
         "GrantAskPayload",
         "GrantApprovalPayload",
         "ApprovalDecisionRequest",
+        "ApiErrorEnvelope",
+        "HubInfoResponse",
+        "IntegrationStatus",
+        "PendingApproval",
+        "Device",
+        "DeviceKind",
+        "Room",
     ] {
         assert!(
             schemas.contains_key(required_schema),
@@ -94,4 +106,56 @@ fn checked_in_openapi_v1_json_is_not_stale() {
         checked_in, generated,
         "docs/openapi/v1.json is stale! Regenerate with:\n  cargo run -p totem-protocol --example export_openapi > docs/openapi/v1.json"
     );
+}
+
+#[test]
+fn event_stream_filters_are_optional_query_parameters() {
+    let spec = openapi_spec();
+    let params = spec["paths"]["/v1/events"]["get"]["parameters"]
+        .as_array()
+        .expect("GET /v1/events declares parameters");
+    let names: Vec<&str> = params.iter().map(|p| p["name"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        ["path_glob", "schema", "delivery", "capacity", "include_retained"]
+    );
+    for param in params {
+        assert_eq!(param["in"], "query", "{param}");
+        assert_eq!(param["required"], false, "{param}");
+    }
+}
+
+#[test]
+fn every_error_response_documents_the_envelope() {
+    let spec = openapi_spec();
+    let envelope_ref = "#/components/schemas/ApiErrorEnvelope";
+    for (path, item) in spec["paths"].as_object().unwrap() {
+        for (method, operation) in item.as_object().unwrap() {
+            for (status, response) in operation["responses"].as_object().unwrap() {
+                if status.starts_with('4') || status.starts_with('5') {
+                    let schema = &response["content"]["application/json"]["schema"]["$ref"];
+                    assert_eq!(schema, envelope_ref, "{method} {path} {status}");
+                }
+            }
+        }
+    }
+    let envelope = &spec["components"]["schemas"]["ApiErrorEnvelope"];
+    assert_eq!(envelope["required"], serde_json::json!(["error"]));
+}
+
+#[test]
+fn the_error_envelope_round_trips_and_reads_the_older_flat_form() {
+    use totem_protocol::ApiErrorResponse;
+    let error = ApiErrorResponse {
+        code: "invalid_token".to_string(),
+        message: "That access token is not valid. Check it, or sign in again.".to_string(),
+    };
+    let wire = serde_json::to_value(&error).unwrap();
+    assert_eq!(
+        wire,
+        serde_json::json!({"error": {"code": "invalid_token", "message": error.message}})
+    );
+    assert_eq!(serde_json::from_value::<ApiErrorResponse>(wire).unwrap(), error);
+    let flat = serde_json::json!({"code": "invalid_token", "message": error.message});
+    assert_eq!(serde_json::from_value::<ApiErrorResponse>(flat).unwrap(), error);
 }

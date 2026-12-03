@@ -144,19 +144,33 @@
           }
         ]
       },
-      "ApiErrorResponse": {
-        "description": "Uniform error envelope returned by HTTP endpoints.",
+      "ApiErrorDetail": {
+        "description": "The `error` member of [`ApiErrorEnvelope`].",
         "properties": {
           "code": {
+            "description": "Stable `snake_case` identifier, for example `invalid_token`.",
             "type": "string"
           },
           "message": {
+            "description": "Plain sentence saying what happened and what to do next.",
             "type": "string"
           }
         },
         "required": [
           "code",
           "message"
+        ],
+        "type": "object"
+      },
+      "ApiErrorEnvelope": {
+        "description": "Wire form of every HTTP error: `{\"error\": {\"code\", \"message\"}}`.",
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/ApiErrorDetail"
+          }
+        },
+        "required": [
+          "error"
         ],
         "type": "object"
       },
@@ -210,6 +224,21 @@
           "approval_id",
           "event_id",
           "approved"
+        ],
+        "type": "object"
+      },
+      "ApprovalsResponse": {
+        "description": "Response returned by `GET /v1/approvals`.",
+        "properties": {
+          "approvals": {
+            "items": {
+              "$ref": "#/components/schemas/PendingApproval"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "approvals"
         ],
         "type": "object"
       },
@@ -319,6 +348,103 @@
             "type": "object"
           }
         ]
+      },
+      "Device": {
+        "description": "One device, returned by `GET /v1/devices`.",
+        "properties": {
+          "available": {
+            "description": "`false` when the hub holds no state for the device, or the device reports itself offline.",
+            "type": "boolean"
+          },
+          "capabilities": {
+            "description": "Schemas the device emits or accepts, sorted.",
+            "items": {
+              "$ref": "#/components/schemas/SchemaName"
+            },
+            "type": "array"
+          },
+          "id": {
+            "$ref": "#/components/schemas/ThingId",
+            "description": "Stable Thing id (survives renames and moves)."
+          },
+          "integration": {
+            "description": "Integration that owns the device (empty when unknown).",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/DeviceKind"
+          },
+          "name": {
+            "description": "Human name.",
+            "type": "string"
+          },
+          "path": {
+            "$ref": "#/components/schemas/Path",
+            "description": "Current primary path."
+          },
+          "room": {
+            "description": "Human room name.",
+            "type": "string"
+          },
+          "state": {
+            "description": "Normalised state values (keys depend on `kind`). Empty when nothing is known.",
+            "type": "object"
+          },
+          "summary": {
+            "description": "One-line state in words, for example `On · 55%`, or `No data`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "path",
+          "name",
+          "room",
+          "integration",
+          "kind",
+          "available",
+          "summary",
+          "state",
+          "capabilities"
+        ],
+        "type": "object"
+      },
+      "DeviceKind": {
+        "description": "What kind of device a Thing is, derived from the schemas it emits and accepts.",
+        "enum": [
+          "light",
+          "switch",
+          "outlet",
+          "lock",
+          "cover",
+          "garage_door",
+          "thermostat",
+          "fan",
+          "sensor",
+          "media_player",
+          "camera",
+          "vacuum",
+          "valve",
+          "alarm",
+          "printer",
+          "other"
+        ],
+        "type": "string"
+      },
+      "DevicesResponse": {
+        "description": "Response returned by `GET /v1/devices`.",
+        "properties": {
+          "devices": {
+            "items": {
+              "$ref": "#/components/schemas/Device"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "devices"
+        ],
+        "type": "object"
       },
       "EgressRule": {
         "description": "Network egress capability declared in an adapter manifest (Invariant 7).",
@@ -596,7 +722,7 @@
         "description": "Query parameters accepted by `GET /v1/events`.\n\nNote: `SubscriberClass` is fixed per principal at registration and cannot be\noverridden via query parameters (C5).",
         "properties": {
           "capacity": {
-            "description": "Bounded queue capacity (defaults to 64).",
+            "description": "Bounded queue capacity, clamped to `1..=4096`. Defaults to 64 for a live-only stream;\na stream that replays retained state always gets at least 4096.",
             "minimum": 0,
             "type": [
               "integer",
@@ -922,16 +1048,27 @@
         "type": "object"
       },
       "HealthResponse": {
-        "description": "Response returned by `GET /v1/health`.",
+        "description": "Response returned by `GET /v1/health` (no authentication).",
         "properties": {
           "adapters_running": {
+            "description": "Number of internal hub parts running under supervision (kept for older clients).",
             "minimum": 0,
             "type": "integer"
           },
           "bus_id": {
-            "$ref": "#/components/schemas/BusId"
+            "$ref": "#/components/schemas/BusId",
+            "description": "The hub's identifier. Same value as `hub_id` in `GET /v1/hub`."
+          },
+          "integrations": {
+            "$ref": "#/components/schemas/IntegrationCounts",
+            "description": "Integration counts, from the hub's integration status facts."
           },
           "status": {
+            "description": "`ok`, or `degraded` when at least one integration has failed or is retrying.",
+            "type": "string"
+          },
+          "version": {
+            "description": "Hub software version.",
             "type": "string"
           }
         },
@@ -939,6 +1076,123 @@
           "status",
           "bus_id",
           "adapters_running"
+        ],
+        "type": "object"
+      },
+      "HubInfoResponse": {
+        "description": "Response returned by `GET /v1/hub` (no authentication).\n\nLets a client confirm it is talking to a Totem hub, and which one, before it has a token.",
+        "properties": {
+          "api": {
+            "description": "API generation (`v1`).",
+            "type": "string"
+          },
+          "hub_id": {
+            "description": "The hub's configured identifier (for example `home`).",
+            "type": "string"
+          },
+          "name": {
+            "description": "Always `Totem`.",
+            "type": "string"
+          },
+          "version": {
+            "description": "Hub software version.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "version",
+          "hub_id",
+          "api"
+        ],
+        "type": "object"
+      },
+      "IntegrationCounts": {
+        "description": "Integration counts reported by `GET /v1/health`.",
+        "properties": {
+          "failed": {
+            "description": "Integrations that failed or are waiting to retry.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "running": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "running",
+          "failed"
+        ],
+        "type": "object"
+      },
+      "IntegrationState": {
+        "description": "Lifecycle state of one integration, as published in `integration.status@1`.",
+        "enum": [
+          "starting",
+          "running",
+          "failed",
+          "retrying",
+          "stopped",
+          "unknown"
+        ],
+        "type": "string"
+      },
+      "IntegrationStatus": {
+        "description": "One integration's status: the `integration.status@1` payload retained under\n`/system/integrations/<id>`.",
+        "properties": {
+          "id": {
+            "description": "Stable identifier, for example `hue`.",
+            "type": "string"
+          },
+          "message": {
+            "description": "Plain-sentence explanation, present when something needs attention.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Display name shown to people, for example `Philips Hue`.",
+            "type": "string"
+          },
+          "retry_at_ms": {
+            "description": "When the hub will try again, in Unix milliseconds (only while retrying or failed).",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "since_ms": {
+            "description": "When the integration entered `state`, in Unix milliseconds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/IntegrationState"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "state",
+          "since_ms"
+        ],
+        "type": "object"
+      },
+      "IntegrationsResponse": {
+        "description": "Response returned by `GET /v1/integrations`.",
+        "properties": {
+          "integrations": {
+            "items": {
+              "$ref": "#/components/schemas/IntegrationStatus"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "integrations"
         ],
         "type": "object"
       },
@@ -972,6 +1226,80 @@
         },
         "required": [
           "paths"
+        ],
+        "type": "object"
+      },
+      "PendingApproval": {
+        "description": "One change waiting for a person's approval, returned by `GET /v1/approvals`.\n\n`correlation_id`, `payload_hash` and `expires_at` are exactly what\n`POST /v1/approvals/{id}` needs, so a client can answer without having seen the live\n`grant.ask@1` event.",
+        "properties": {
+          "action": {
+            "description": "What the change does, in words (for example `Change lock`).",
+            "type": "string"
+          },
+          "correlation_id": {
+            "$ref": "#/components/schemas/CorrelationId"
+          },
+          "created_ms": {
+            "description": "When the change was requested, in Unix milliseconds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "device_name": {
+            "description": "Human name of that device.",
+            "type": "string"
+          },
+          "device_path": {
+            "$ref": "#/components/schemas/Path",
+            "description": "The device the change targets."
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "expires_ms": {
+            "description": "When the request stops waiting, in Unix milliseconds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "id": {
+            "description": "Approval id; the `{id}` of `POST /v1/approvals/{id}`.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "payload_hash": {
+            "type": "string"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId",
+            "description": "Technical details: the requesting principal."
+          },
+          "reason": {
+            "description": "Why approval is needed, as a plain sentence.",
+            "type": "string"
+          },
+          "requested_by": {
+            "description": "Who asked for the change, in words.",
+            "type": "string"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/SchemaName",
+            "description": "Technical details: the request schema."
+          }
+        },
+        "required": [
+          "id",
+          "device_path",
+          "device_name",
+          "action",
+          "requested_by",
+          "reason",
+          "created_ms",
+          "expires_ms",
+          "schema",
+          "principal",
+          "correlation_id",
+          "payload_hash",
+          "expires_at"
         ],
         "type": "object"
       },
@@ -1147,6 +1475,44 @@
         "required": [
           "correlation_id",
           "outcome"
+        ],
+        "type": "object"
+      },
+      "Room": {
+        "description": "One room, returned by `GET /v1/rooms`.",
+        "properties": {
+          "device_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "description": "Stable slug of the room name, for example `living-room`.",
+            "type": "string"
+          },
+          "name": {
+            "description": "Human room name, for example `Living Room`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "device_count"
+        ],
+        "type": "object"
+      },
+      "RoomsResponse": {
+        "description": "Response returned by `GET /v1/rooms`.",
+        "properties": {
+          "rooms": {
+            "items": {
+              "$ref": "#/components/schemas/Room"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "rooms"
         ],
         "type": "object"
       },
@@ -1655,8 +2021,7 @@
     },
     "securitySchemes": {
       "bearer_capability": {
-        "bearerFormat": "totem_cap_<base64url>",
-        "description": "Short-lived capability token bound to (principal, grant_epoch, expires_at).",
+        "description": "Access token: the hub's own token (see `totemd token`), a member token (`totem_p_...`), or a short-lived capability token (`totem_cap_...`).",
         "scheme": "bearer",
         "type": "http"
       }
@@ -1669,10 +2034,45 @@
       "name": "MIT OR Apache-2.0"
     },
     "title": "Totem API",
-    "version": "1.0.0"
+    "version": "0.1.0"
   },
   "openapi": "3.1.0",
   "paths": {
+    "/v1/approvals": {
+      "get": {
+        "operationId": "list_approvals",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalsResponse"
+                }
+              }
+            },
+            "description": "Changes still waiting for approval that the caller asked for or may approve"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, expired or revoked access token"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "grants"
+        ]
+      }
+    },
     "/v1/approvals/{id}": {
       "post": {
         "operationId": "submit_approval",
@@ -1713,7 +2113,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiErrorResponse"
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
                 }
               }
             },
@@ -1723,7 +2123,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiErrorResponse"
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
                 }
               }
             },
@@ -1733,7 +2133,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiErrorResponse"
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
                 }
               }
             },
@@ -1743,7 +2143,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiErrorResponse"
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
                 }
               }
             },
@@ -1760,69 +2160,89 @@
         ]
       }
     },
+    "/v1/devices": {
+      "get": {
+        "operationId": "list_devices",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DevicesResponse"
+                }
+              }
+            },
+            "description": "Devices visible to the caller, with their current state in words and values"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, expired or revoked access token"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "home"
+        ]
+      }
+    },
     "/v1/events": {
       "get": {
         "operationId": "stream_events",
         "parameters": [
           {
             "description": "Path glob filter (defaults to `/**`).",
-            "in": "path",
+            "in": "query",
             "name": "path_glob",
-            "required": true,
+            "required": false,
             "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             }
           },
           {
             "description": "Schema pattern filter (`*`, `family`, or `family@major`; defaults to `*`).",
-            "in": "path",
+            "in": "query",
             "name": "schema",
-            "required": true,
+            "required": false,
             "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             }
           },
           {
             "description": "Delivery class: `latest` (default) or `reliable`.",
-            "in": "path",
+            "in": "query",
             "name": "delivery",
-            "required": true,
+            "required": false,
             "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             }
           },
           {
-            "description": "Bounded queue capacity (defaults to 64).",
-            "in": "path",
+            "description": "Bounded queue capacity, clamped to `1..=4096`. Defaults to 64 for a live-only stream;\na stream that replays retained state always gets at least 4096.",
+            "in": "query",
             "name": "capacity",
-            "required": true,
+            "required": false,
             "schema": {
               "minimum": 0,
-              "type": [
-                "integer",
-                "null"
-              ]
+              "type": "integer"
             }
           },
           {
             "description": "Whether to replay matching in-memory retained events on connect (defaults to `true`).",
-            "in": "path",
+            "in": "query",
             "name": "include_retained",
-            "required": true,
+            "required": false,
             "schema": {
-              "type": [
-                "boolean",
-                "null"
-              ]
+              "type": "boolean"
             }
           }
         ],
@@ -1841,7 +2261,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiErrorResponse"
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
                 }
               }
             },
@@ -1851,7 +2271,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiErrorResponse"
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
                 }
               }
             },
@@ -1861,7 +2281,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiErrorResponse"
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
                 }
               }
             },
@@ -1904,7 +2324,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiErrorResponse"
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
                 }
               }
             },
@@ -1914,7 +2334,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiErrorResponse"
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
                 }
               }
             },
@@ -1924,7 +2344,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiErrorResponse"
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
                 }
               }
             },
@@ -1934,7 +2354,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiErrorResponse"
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
                 }
               }
             },
@@ -1944,7 +2364,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiErrorResponse"
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
                 }
               }
             },
@@ -1979,7 +2399,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiErrorResponse"
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
                 }
               }
             },
@@ -2008,11 +2428,66 @@
                 }
               }
             },
-            "description": "Bus and server adapter health"
+            "description": "Hub health: `degraded` when an integration has failed or is retrying. Needs no access token."
           }
         },
         "tags": [
           "system"
+        ]
+      }
+    },
+    "/v1/hub": {
+      "get": {
+        "operationId": "get_hub",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubInfoResponse"
+                }
+              }
+            },
+            "description": "Identifies the hub. Needs no access token."
+          }
+        },
+        "tags": [
+          "system"
+        ]
+      }
+    },
+    "/v1/integrations": {
+      "get": {
+        "operationId": "list_integrations",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntegrationsResponse"
+                }
+              }
+            },
+            "description": "Status of every configured integration (empty when none have reported)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, expired or revoked access token"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "home"
         ]
       }
     },
@@ -2052,7 +2527,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiErrorResponse"
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
                 }
               }
             },
@@ -2097,7 +2572,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiErrorResponse"
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
                 }
               }
             },
@@ -2107,7 +2582,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiErrorResponse"
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
                 }
               }
             },
@@ -2117,7 +2592,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiErrorResponse"
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
                 }
               }
             },
@@ -2127,7 +2602,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiErrorResponse"
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
                 }
               }
             },
@@ -2141,6 +2616,41 @@
         ],
         "tags": [
           "requests"
+        ]
+      }
+    },
+    "/v1/rooms": {
+      "get": {
+        "operationId": "list_rooms",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoomsResponse"
+                }
+              }
+            },
+            "description": "Rooms holding at least one visible device"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, expired or revoked access token"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "home"
         ]
       }
     },
@@ -2162,7 +2672,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiErrorResponse"
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
                 }
               }
             },

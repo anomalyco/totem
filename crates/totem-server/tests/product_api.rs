@@ -576,3 +576,40 @@ async fn the_web_app_is_served_without_a_token_and_cannot_leave_its_folder() {
         assert_ne!(reply.status, 200, "{hostile} answered 200: {text}");
     }
 }
+
+#[tokio::test]
+async fn every_documented_operation_is_routed() {
+    // The committed spec is checked against the generator in totem-protocol; this checks the
+    // generator against the router, so a documented route the server lacks fails here.
+    let hub = Hub::start(UiAssets::None).await;
+    let auth = format!("Authorization: Bearer {}", hub.token);
+    let spec = totem_protocol::openapi_spec();
+    let mut checked = 0;
+    for (path, item) in spec["paths"].as_object().unwrap() {
+        for method in item.as_object().unwrap().keys() {
+            let concrete = path.replace("{id}", &uuid::Uuid::now_v7().to_string());
+            // An invalid filter answers at once instead of opening a stream.
+            let concrete = if path == "/v1/events" && method == "get" {
+                format!("{concrete}?delivery=none")
+            } else {
+                concrete
+            };
+            let upper = method.to_ascii_uppercase();
+            let reply = raw(
+                hub.addr,
+                &format!("{upper} {concrete} HTTP/1.1\r\n{auth}\r\nContent-Type: application/json"),
+                b"{}",
+            )
+            .await;
+            if reply.status == 404 || reply.status == 405 {
+                let (code, _) = reply.error();
+                assert!(
+                    code != "not_found" && code != "method_not_allowed",
+                    "{upper} {path} is documented but not routed"
+                );
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked >= 14, "only {checked} operations checked");
+}
