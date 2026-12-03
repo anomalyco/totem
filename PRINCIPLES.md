@@ -33,10 +33,15 @@ write that up under "Open questions" instead of quietly dropping the principle.
 7. **Aggregate, then control, then anything.** First get every source's data into one
    place, then make the controllable sources controllable, then let anything drive
    anything. (Prior art: Zabbix-style aggregation plus a Zapier-style engine.)
-8. **The server knows nothing by default.** Adapters hold the secure connections to
-   remote accounts; the core only routes generic events. Nothing is stored unless a
-   storage adapter is installed, and that adapter can be removed for a purely
-   real-time system. The default install may ship one with a rolling retention period.
+8. **The server knows nothing by default, and is never internet-exposed by default.**
+   Adapters hold the secure connections to remote accounts; the core only routes generic
+   events. Nothing is stored unless a storage adapter is installed, and that adapter can
+   be removed for a purely real-time system. The default install may ship one with a
+   rolling retention period. By default the hub binds to loopback/LAN only with no public
+   listener, no UPnP or port-forwarding, and no outbound remote relay connection; remote
+   relay access is strictly opt-in (`enabled: false`, per-member `remote_allowed: false`
+   by default). LAN-only still means authenticated: capability tokens, grants and the
+   owner-fact rule apply on every LAN request.
 9. **No UI in the core.** The core exposes one API. Dashboards, apps, MCP and the CLI
    are clients over it, and clients can be extended too.
 10. **It drives things for you.** Home Assistant asks a lot of input from the user to get an

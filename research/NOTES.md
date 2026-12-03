@@ -108,3 +108,27 @@ Also note for the UI owner: `apps/totem-ui` now sends cover moves with a 60 s bu
 (`COVER_REQUEST_DEADLINE_MS`) because the adapter confirms the end state before answering, and
 it treats a correlated `adapter.error@1` response as a failure (rollback + visible reason)
 rather than leaving a door looking moved.
+
+---
+
+## 2026-12-02 — `totem-relay` merge & hosted-relay follow-up TODOs
+
+*Signed: relay merge notes, 2026-12-02*
+
+`feat/d2-household-auth-relay` merged into `dev` under the Principle 8 posture: hubs bind
+loopback/LAN only (still authenticated via capability tokens, grants and core Invariant 1),
+and remote relay access is strictly opt-in (`HubTunnelConfig::enabled = false`,
+`RelayConfig::enabled = false`, `HouseholdRole::default_remote_allowed() = false`).
+
+**TODOs before offering a multi-tenant hosted relay (beyond self-hosted `RelayConfig::self_hosted`):**
+1. **Reverse-proxy client IP attribution:** Either require TLS termination directly inside
+   `RelayServer` (`RelayConfig.tls = Some(...)`) or implement PROXY protocol v2 parsing on
+   accepted TCP streams from configured trusted proxy CIDRs so per-IP admission limits apply
+   accurately behind an external TLS load balancer (currently `PerIpLimitsPolicy::Auto`
+   safely bypasses per-IP bucketing on non-loopback cleartext connections so one peer behind
+   a proxy cannot lock out other households).
+2. **Daemon wiring & grant reload on restart:** Wire `totem-relay` into `totem-daemon` behind
+   an opt-in `[relay]` section (default `enabled = false`), and re-compile/re-install
+   persisted household member grants into the live `GrantTable` on daemon restart (plus hook
+   `refresh_member_critical_grants` on dynamic `Critical` schema registration and ticket
+   renewal over an active tunnel).
