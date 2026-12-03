@@ -613,6 +613,15 @@ impl RoutineCondition {
         }
     }
 
+    /// The label as it reads inside a sentence: `it's dark`, but `Entry Front Lock is locked`
+    /// keeps the device's name as it is.
+    pub fn clause(&self) -> String {
+        match self {
+            Self::DeviceState { field, .. } if field != "occupied" => self.label(),
+            _ => lowercase_first(&self.label()),
+        }
+    }
+
     /// Short machine-stable key used to compare two conditions for equality in diffs.
     pub fn key(&self) -> String {
         match self {
@@ -869,7 +878,7 @@ impl RoutineSpec {
         let mut sentence = when;
         for condition in &self.conditions {
             sentence.push_str(", only if ");
-            sentence.push_str(&lowercase_first(&condition.label()));
+            sentence.push_str(&condition.clause());
         }
         sentence.push_str(", then ");
         let then = self

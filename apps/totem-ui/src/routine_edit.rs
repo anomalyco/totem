@@ -238,8 +238,7 @@ pub fn run_message(ran: bool, waits: bool, unmet: Option<&str>, busy: bool) -> S
     }
     match unmet {
         Some(condition) => format!(
-            "Didn't run: it only runs when {}, and right now that isn't so.",
-            crate::state::lowercase_first(condition)
+            "Didn't run: it only runs when {condition}, and right now that isn't so."
         ),
         None => "Didn't run: one of its conditions isn't met right now.".to_owned(),
     }
@@ -313,7 +312,7 @@ pub fn apply_run_response(state: &mut State, payload: &Value) {
         .get("condition")
         .and_then(Value::as_u64)
         .and_then(|index| spec.as_ref()?.conditions.get(usize::try_from(index).ok()?).cloned())
-        .map(|condition| condition.label());
+        .map(|condition| condition.clause());
     let waits = spec
         .as_ref()
         .is_some_and(|spec| spec.actions().iter().any(|action| action.kind == ActionKind::Wait));
@@ -518,7 +517,7 @@ mod tests {
         assert_eq!(run_message(true, false, None, false), "Ran just now.");
         assert!(run_message(true, true, None, false).contains("after a wait"));
         assert_eq!(
-            run_message(false, false, Some("It's dark"), false),
+            run_message(false, false, Some("it's dark"), false),
             "Didn't run: it only runs when it's dark, and right now that isn't so."
         );
         assert!(run_message(false, false, None, true).contains("already running"));
