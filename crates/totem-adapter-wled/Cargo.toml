@@ -1,0 +1,40 @@
+[package]
+name = "totem-adapter-wled"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room pure-functional WLED addressable LED local adapter (HTTP JSON + WebSocket push) mapping the master strip and every segment to switch@1, brightness@1, color@1, color_temp@1 and wled.effect@1."
+
+[features]
+default = ["host"]
+# The host shell is the only half that needs a runtime: the codec and the schema descriptors
+# compile with serde alone, so a `--no-default-features` build is a pure `A -> B` library.
+host = [
+    "totem-adapter-sdk/interpreter",
+    "dep:async-trait",
+    "dep:futures-util",
+    "dep:parking_lot",
+    "dep:reqwest",
+    "dep:rustls",
+    "dep:tokio",
+    "dep:tokio-tungstenite",
+    "dep:tracing",
+    "dep:url",
+    "dep:webpki-roots",
+]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }
+async-trait = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+parking_lot = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }

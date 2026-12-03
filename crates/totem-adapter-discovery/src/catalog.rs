@@ -213,6 +213,72 @@ impl DiscoveryCatalog {
                     properties_equals: BTreeMap::new(),
                     properties_contains: BTreeMap::new(),
                 },
+                // WLED announces itself over mDNS/DNS-SD as `_wled._tcp`. The service type is
+                // the fingerprint; no TXT property is required, so a controller that sends
+                // none is still attributed. SSDP is not claimed: a controller answers
+                // `M-SEARCH` with a `SERVER:` header naming its firmware, which is a weaker
+                // signal than the service type and would double-match unrelated devices.
+                CatalogRule {
+                    adapter_id: "totem-adapter-wled".to_string(),
+                    rule_name: "mdns-wled".to_string(),
+                    display_name: "WLED Controller".to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Mdns,
+                    service_type: Some("_wled._tcp".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
+                // LIFX devices are found authoritatively by broadcasting a `GetService` frame
+                // on UDP 56700, which needs no responder on the LAN. The mDNS rule below is a
+                // passive convenience and is reported by community tooling rather than
+                // verified against a live device, so a host must treat a match as a hint.
+                // LIFX devices are not known to answer SSDP, so no SSDP rule is declared.
+                CatalogRule {
+                    adapter_id: "totem-adapter-lifx".to_string(),
+                    rule_name: "mdns-lifx".to_string(),
+                    display_name: "LIFX Light".to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Mdns,
+                    service_type: Some("_lifx._udp".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
+                // TP-Link publishes `_tplink._tcp.local` as the Bonjour service to reflect for
+                // its devices. Which families actually announce it is inferred rather than
+                // verified, and legacy Kasa devices are found authoritatively by the UDP 9999
+                // probe instead. No SSDP fingerprint is declared: none could be confirmed, so
+                // a host that observes one must not be told this adapter matches it.
+                CatalogRule {
+                    adapter_id: "totem-adapter-tplink".to_string(),
+                    rule_name: "mdns-tplink".to_string(),
+                    display_name: "TP-Link Kasa / Tapo".to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Mdns,
+                    service_type: Some("_tplink._tcp".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
+                // Zigbee2MQTT advertises no service of its own: it is reached through an MQTT
+                // broker, and brokers commonly announce `_mqtt._tcp`. That announcement says
+                // "there is a broker here", not "there is a Zigbee bridge behind it", so this
+                // rule deliberately co-matches with `mdns-mqtt-broker` and a host must confirm
+                // a candidate by reading `<prefix>/bridge/devices` before building an
+                // adapter. Neither Zigbee2MQTT nor a stock broker answers SSDP, so no SSDP
+                // rule is declared rather than declaring one that could never match.
+                CatalogRule {
+                    adapter_id: "totem-adapter-zigbee".to_string(),
+                    rule_name: "mdns-zigbee2mqtt-broker".to_string(),
+                    display_name: "Zigbee2MQTT Bridge (candidate: confirm over MQTT)".to_string(),
+                    third_party: false,
+                    transport: DiscoveryTransport::Mdns,
+                    service_type: Some("_mqtt._tcp".to_string()),
+                    instance_prefix: None,
+                    properties_equals: BTreeMap::new(),
+                    properties_contains: BTreeMap::new(),
+                },
             ],
         }
     }
@@ -312,8 +378,85 @@ mod tests {
             "desk-led._wled._tcp.local.",
             &wled_props,
         );
-        assert_eq!(wled.len(), 1);
+        // The built-in WLED rule matches on the service type alone, so a third-party rule
+        // narrowed by a TXT property matches alongside it rather than instead of it.
+        assert_eq!(wled.len(), 2);
         assert_eq!(wled[0].adapter_id, "community/wled");
         assert!(wled[0].third_party);
+        assert_eq!(wled[1].adapter_id, "totem-adapter-wled");
+        assert!(!wled[1].third_party);
+    }
+
+    #[test]
+    fn builtin_rules_cover_the_wave_one_local_adapters() {
+        let catalog = DiscoveryCatalog::default_builtin();
+        let empty = BTreeMap::new();
+
+        // Sonos: SSDP `ZonePlayer` search target.
+        let sonos = catalog.match_service(
+            DiscoveryTransport::Ssdp,
+            "urn:schemas-upnp-org:device:ZonePlayer:1",
+            "uuid:RINCON_0000000000001400::urn:schemas-upnp-org:device:ZonePlayer:1",
+            &empty,
+        );
+        assert_eq!(sonos.len(), 1);
+        assert_eq!(sonos[0].adapter_id, "totem-adapter-sonos");
+
+        // WLED: mDNS `_wled._tcp`, matched with or without a trailing `.local.`.
+        for observed in ["_wled._tcp", "_wled._tcp.local."] {
+            let wled = catalog.match_service(
+                DiscoveryTransport::Mdns,
+                observed,
+                "desk-led._wled._tcp.local.",
+                &empty,
+            );
+            assert_eq!(wled.len(), 1, "unexpected matches for {observed}");
+            assert_eq!(wled[0].adapter_id, "totem-adapter-wled");
+        }
+
+        // LIFX: mDNS `_lifx._udp`.
+        let lifx = catalog.match_service(
+            DiscoveryTransport::Mdns,
+            "_lifx._udp.local.",
+            "kitchen-lamp._lifx._udp.local.",
+            &empty,
+        );
+        assert_eq!(lifx.len(), 1);
+        assert_eq!(lifx[0].adapter_id, "totem-adapter-lifx");
+
+        // TP-Link: mDNS `_tplink._tcp`, and deliberately no SSDP claim.
+        let tplink = catalog.match_service(
+            DiscoveryTransport::Mdns,
+            "_tplink._tcp.local.",
+            "bench-plug._tplink._tcp.local.",
+            &empty,
+        );
+        assert_eq!(tplink.len(), 1);
+        assert_eq!(tplink[0].adapter_id, "totem-adapter-tplink");
+        assert!(catalog
+            .match_service(
+                DiscoveryTransport::Ssdp,
+                "upnp:rootdevice",
+                "uuid:tplink-plug::upnp:rootdevice",
+                &empty,
+            )
+            .is_empty());
+
+        // Zigbee2MQTT: a broker is only a candidate, so the MQTT rule matches too.
+        let broker = catalog.match_service(
+            DiscoveryTransport::Mdns,
+            "_mqtt._tcp.local.",
+            "mosquitto._mqtt._tcp.local.",
+            &empty,
+        );
+        let ids: Vec<&str> = broker
+            .iter()
+            .map(|matched| matched.adapter_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["totem-adapter-mqtt", "totem-adapter-zigbee"]);
+        assert!(broker
+            .iter()
+            .all(|matched| matched.rule_name != "mdns-zigbee2mqtt-broker"
+                || matched.display_name.contains("confirm over MQTT")));
     }
 }

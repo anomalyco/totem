@@ -1,0 +1,34 @@
+[package]
+name = "totem-adapter-tplink"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room TP-Link Kasa (TCP/UDP 9999 XOR autokey) and Tapo KLAP v2 (HTTP 80, SHA-256 handshake, AES-128-CBC session) local adapter: a pure-functional codec (switch@1, outlet@1, brightness@1, color@1, color_temp@1, power@1) plus a thin async totem-core Adapter shell."
+
+[features]
+default = ["host"]
+host = [
+    "dep:async-trait",
+    "dep:parking_lot",
+    "dep:tokio",
+    "dep:totem-adapter-vault",
+    "dep:tracing",
+    "dep:getrandom",
+]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }
+async-trait = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+parking_lot = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+totem-adapter-vault = { path = "../totem-adapter-vault", optional = true }
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio.workspace = true

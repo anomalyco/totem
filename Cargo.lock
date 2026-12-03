@@ -3280,6 +3280,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-adapter-lifx"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "totem-adapter-sdk",
+ "totem-core",
+ "tracing",
+]
+
+[[package]]
 name = "totem-adapter-lutron"
 version = "0.1.0"
 dependencies = [
@@ -3477,6 +3491,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-adapter-sonos"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "totem-adapter-media",
+ "totem-adapter-sdk",
+]
+
+[[package]]
 name = "totem-adapter-state"
 version = "0.1.0"
 dependencies = [
@@ -3511,6 +3539,23 @@ dependencies = [
  "totem-adapter-flow",
  "totem-adapter-sdk",
  "totem-adapter-vault",
+]
+
+[[package]]
+name = "totem-adapter-tplink"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "getrandom 0.4.3",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tokio",
+ "totem-adapter-sdk",
+ "totem-adapter-vault",
+ "tracing",
 ]
 
 [[package]]
@@ -3582,6 +3627,37 @@ dependencies = [
  "tokio",
  "totem-adapter-sdk",
  "totem-adapter-vault",
+]
+
+[[package]]
+name = "totem-adapter-wled"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures-util",
+ "parking_lot",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "totem-adapter-sdk",
+ "tracing",
+ "url",
+ "webpki-roots 1.0.12",
+]
+
+[[package]]
+name = "totem-adapter-zigbee"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "tokio",
+ "totem-adapter-sdk",
+ "tracing",
 ]
 
 [[package]]
@@ -3702,6 +3778,7 @@ dependencies = [
  "totem-adapter-homekit-controller",
  "totem-adapter-hue",
  "totem-adapter-insteon",
+ "totem-adapter-lifx",
  "totem-adapter-lutron",
  "totem-adapter-matter",
  "totem-adapter-media",
@@ -3712,11 +3789,15 @@ dependencies = [
  "totem-adapter-sdk",
  "totem-adapter-setup",
  "totem-adapter-shelly",
+ "totem-adapter-sonos",
  "totem-adapter-state",
  "totem-adapter-sun",
+ "totem-adapter-tplink",
  "totem-adapter-vault",
  "totem-adapter-voice",
  "totem-adapter-weather",
+ "totem-adapter-wled",
+ "totem-adapter-zigbee",
  "totem-adapter-zwave",
  "totem-core",
  "totem-protocol",

@@ -26,7 +26,8 @@
 //! 11. `side_by_side_readonly` accepts the passive `diagnostics` and `calendar`
 //!     sections and boots with them.
 //! 12. `side_by_side_readonly` refuses every write-capable newer section
-//!     (`config`, `backup`, `helpers`, `shelly`, `media`, `camera`, `voice`),
+//!     (`config`, `backup`, `helpers`, `shelly`, `media`, `camera`, `voice`,
+//!     `zigbee`, `sonos`, `tplink`, `wled`, `lifx`),
 //!     each document otherwise valid under the `standard` profile.
 //! 13. Configuration hygiene for the newer secret fields: a literal
 //!     `backup.passphrase` or `camera.cameras[].password` is rejected before
@@ -2664,6 +2665,61 @@ safety = "standard"
 [voice.tts]
 endpoint = "http://127.0.0.1:9"
 allowed_cidrs = ["127.0.0.1/32"]
+"#,
+    ),
+    (
+        "zigbee",
+        r#"[zigbee]
+enabled = true
+host = "192.0.2.60"
+allowed_cidrs = ["192.168.0.0/16"]
+
+[[zigbee.declared_devices]]
+friendly_name = "e2e-lamp"
+capabilities = ["switch", "brightness"]
+"#,
+    ),
+    (
+        "sonos",
+        r#"[sonos]
+enabled = true
+allowed_cidrs = ["192.168.0.0/16"]
+
+[[sonos.speakers]]
+id = "RINCON_0000000000001400"
+host = "192.168.0.70"
+"#,
+    ),
+    (
+        "tplink",
+        r#"[tplink]
+enabled = true
+
+[[tplink.devices]]
+name = "e2e-plug"
+transport = "kasa"
+host = "192.168.0.71"
+owned_prefix = "/tplink/e2e-plug"
+allowed_cidrs = ["192.168.0.0/16"]
+"#,
+    ),
+    (
+        "wled",
+        r#"[wled]
+enabled = true
+
+[[wled.devices]]
+name = "e2e-strip"
+device_base_url = "http://192.168.0.72"
+owned_prefix = "/wled/e2e-strip"
+allowed_cidrs = ["192.168.0.0/16"]
+"#,
+    ),
+    (
+        "lifx",
+        r#"[lifx]
+enabled = true
+allowed_cidrs = ["192.168.0.0/16"]
 "#,
     ),
 ];

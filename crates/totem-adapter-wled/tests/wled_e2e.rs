@@ -1,0 +1,919 @@
+#![cfg(feature = "host")]
+
+//! End-to-end proof that the pure WLED codec is run entirely by the host runtime.
+//!
+//! The codec in `src/codec.rs` never sees a credential, a socket or a clock. This file runs
+//! that same codec against a simulated WLED controller that speaks the production wire shape
+//! (`GET /json/state`, `GET /json/info`, `GET /json/effects`, `GET /json/palettes`,
+//! `POST /json/state` and a `/ws` push channel), with a real core bus deciding who may
+//! actuate.
+//!
+//! What it proves, in order:
+//!
+//! 1. the configuration refuses a non-local origin, a public CIDR and an out-of-range segment,
+//!    and the manifest it builds declares strictly local egress, the five schemas and an
+//!    external-untrusted principal;
+//! 2. the first poll projects the master strip and every segment, and every fact stays tainted
+//!    by the external device;
+//! 3. a bus request becomes exactly one `POST /json/state`, the reply is folded back into
+//!    state, and the acknowledgement is the non-retained `adapter.ack@1` `{"ok":true}` rather
+//!    than the device's own JSON;
+//! 4. a rejected command never reaches the device, and an effect index the device does not
+//!    have is refused because the capability sync read its effect list;
+//! 5. a pushed frame updates the bus, and the adapter reconnects after the device drops its
+//!    push channel;
+//! 6. a hostile state document yields only safe, canonical keys.
+
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::broadcast;
+use tokio_tungstenite::tungstenite::Message;
+
+use totem_adapter_sdk::totem_core::{
+    Adapter, EgressRule, Event, EventKind, PrincipalKind, SandboxCapability, SchemaName,
+};
+use totem_adapter_sdk::{adapter_ack_name, adapter_error_name, schemas, TestHarness};
+
+use totem_adapter_wled::{
+    build_wled_adapter, color, wled_effect, WledConfig, BRIGHTNESS_SCHEMA_TAG, COLOR_SCHEMA_TAG,
+    COLOR_TEMP_SCHEMA_TAG, EFFECT_SCHEMA_TAG, STATE_FIXTURE, SWITCH_SCHEMA_TAG,
+};
+
+/// Frame the mock pushes to make it drop its current WebSocket connection.
+const CLOSE_SENTINEL: &str = "__close__";
+
+/// How long a test waits for a fact or a reconnect before failing.
+const WAIT: Duration = Duration::from_secs(10);
+
+/// Largest request head the mock will buffer before dropping a connection.
+const MAX_HEAD_BYTES: usize = 64 * 1024;
+
+// ---------------------------------------------------------------------------------------------
+// A simulated WLED controller: one state document, an HTTP API and a `/ws` push channel.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct MockDevice {
+    state: Arc<Mutex<Value>>,
+    posts: Arc<Mutex<Vec<Value>>>,
+    state_hits: Arc<AtomicUsize>,
+    connections: Arc<AtomicUsize>,
+    frames: broadcast::Sender<String>,
+}
+
+impl MockDevice {
+    fn new(state: Value) -> Self {
+        let (frames, _) = broadcast::channel(32);
+        Self {
+            state: Arc::new(Mutex::new(state)),
+            posts: Arc::new(Mutex::new(Vec::new())),
+            state_hits: Arc::new(AtomicUsize::new(0)),
+            connections: Arc::new(AtomicUsize::new(0)),
+            frames,
+        }
+    }
+
+    fn state(&self) -> Value {
+        self.state.lock().expect("state lock").clone()
+    }
+
+    fn posts(&self) -> Vec<Value> {
+        self.posts.lock().expect("posts lock").clone()
+    }
+
+    fn state_hits(&self) -> usize {
+        self.state_hits.load(Ordering::SeqCst)
+    }
+
+    fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+
+    /// Replaces one top-level field of the state document.
+    fn set_field(&self, field: &str, value: Value) {
+        let mut guard = self.state.lock().expect("state lock");
+        if let Some(root) = guard.as_object_mut() {
+            root.insert(field.to_string(), value);
+        }
+    }
+
+    /// Pushes one frame to every connected push client.
+    fn push(&self, frame: &str) {
+        let _ = self.frames.send(frame.to_string());
+    }
+
+    /// Applies a partial state object the way a controller merges `POST /json/state`.
+    fn apply(&self, patch: &Value) -> Value {
+        let mut guard = self.state.lock().expect("state lock");
+        let mut state = guard.clone();
+        if let (Some(root), Some(patch)) = (state.as_object_mut(), patch.as_object()) {
+            for (key, value) in patch {
+                if key != "seg" {
+                    root.insert(key.clone(), value.clone());
+                }
+            }
+            if let (Some(Value::Array(entries)), Some(Value::Array(segments))) =
+                (patch.get("seg"), root.get_mut("seg"))
+            {
+                for entry in entries {
+                    let Some(entry) = entry.as_object() else {
+                        continue;
+                    };
+                    let Some(id) = entry.get("id").and_then(Value::as_u64) else {
+                        continue;
+                    };
+                    let Some(segment) = segments
+                        .iter_mut()
+                        .find(|candidate| candidate.get("id").and_then(Value::as_u64) == Some(id))
+                    else {
+                        continue;
+                    };
+                    if let Some(segment) = segment.as_object_mut() {
+                        for (key, value) in entry {
+                            if key != "id" {
+                                segment.insert(key.clone(), value.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        *guard = state.clone();
+        state
+    }
+}
+
+fn handle_state(device: &MockDevice) -> (u16, Value) {
+    device.state_hits.fetch_add(1, Ordering::SeqCst);
+    (200, device.state())
+}
+
+fn handle_info() -> (u16, Value) {
+    (
+        200,
+        json!({
+            "ver": "0.14.0",
+            "name": "simulated-wled",
+            "mac": "aabbccddeeff",
+            "leds": { "count": 60, "maxseg": 32 },
+            "fxcount": 118,
+            "palcount": 71
+        }),
+    )
+}
+
+fn handle_effects() -> (u16, Value) {
+    (
+        200,
+        json!([
+            "Solid",
+            "Blink",
+            "Breath",
+            "Wipe",
+            "Scan",
+            "Dual Scan",
+            "Fade",
+            "Chase",
+            "Rainbow",
+            "Chase 2",
+            "Sparkle",
+            "Strobe"
+        ]),
+    )
+}
+
+fn handle_palettes() -> (u16, Value) {
+    (
+        200,
+        json!([
+            "Default",
+            "Random Cycle",
+            "Primary Color",
+            "Party",
+            "Cloud",
+            "Lava"
+        ]),
+    )
+}
+
+/// A stream whose first bytes were already read off the socket, so a WebSocket handshake can
+/// still be completed after the mock inspected the request head.
+struct Prefixed {
+    prefix: Vec<u8>,
+    position: usize,
+    inner: TcpStream,
+}
+
+impl AsyncRead for Prefixed {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.position < this.prefix.len() {
+            let remaining = &this.prefix[this.position..];
+            let take = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..take]);
+            this.position += take;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Prefixed {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// The end of the request head, if it has arrived.
+fn head_end(buffer: &[u8]) -> Option<usize> {
+    buffer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|index| index + 4)
+}
+
+/// Boots the mock controller: one loopback port serving both the JSON API and `/ws`, exactly
+/// as a real WLED device does. Never a real host.
+async fn spawn_device(device: MockDevice) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("the mock device binds an ephemeral loopback port");
+    let addr = listener
+        .local_addr()
+        .expect("the mock device has a local address");
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let device = device.clone();
+            tokio::spawn(async move {
+                serve_connection(stream, device).await;
+            });
+        }
+    });
+
+    addr
+}
+
+/// Serves one connection: either a JSON API request or a push-channel upgrade.
+async fn serve_connection(mut stream: TcpStream, device: MockDevice) {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 2048];
+    let head_end = loop {
+        let Ok(read) = stream.read(&mut chunk).await else {
+            return;
+        };
+        if read == 0 {
+            return;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(end) = head_end(&buffer) {
+            break end;
+        }
+        if buffer.len() > MAX_HEAD_BYTES {
+            return;
+        }
+    };
+
+    let head = String::from_utf8_lossy(&buffer[..head_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let Some(request_line) = lines.next() else {
+        return;
+    };
+    let mut parts = request_line.split(' ');
+    let method = parts.next().unwrap_or_default().to_string();
+    let path = parts.next().unwrap_or_default().to_string();
+
+    let mut content_length = 0usize;
+    let mut wants_websocket = false;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        if name == "content-length" {
+            content_length = value.parse().unwrap_or(0);
+        }
+        if name == "upgrade" && value.to_ascii_lowercase().contains("websocket") {
+            wants_websocket = true;
+        }
+    }
+
+    if wants_websocket {
+        let prefixed = Prefixed {
+            prefix: buffer,
+            position: 0,
+            inner: stream,
+        };
+        if let Ok(socket) = tokio_tungstenite::accept_async(prefixed).await {
+            pump_frames(socket, device).await;
+        }
+        return;
+    }
+
+    // Read whatever of the body has not arrived yet.
+    let mut body = buffer[head_end..].to_vec();
+    while body.len() < content_length {
+        let Ok(read) = stream.read(&mut chunk).await else {
+            break;
+        };
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+
+    let (status, payload) = match (method.as_str(), path.as_str()) {
+        ("GET", "/json/state") => handle_state(&device),
+        ("GET", "/json/info") => handle_info(),
+        ("GET", "/json/effects") => handle_effects(),
+        ("GET", "/json/palettes") => handle_palettes(),
+        ("POST", "/json/state") => {
+            let patch: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let next = device.apply(&patch);
+            device.posts.lock().expect("posts lock").push(patch);
+            (200, next)
+        }
+        _ => (404, json!({ "error": "not found" })),
+    };
+
+    let body = payload.to_string();
+    let reason = if status == 200 { "OK" } else { "Not Found" };
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
+}
+
+/// Forwards pushed frames to one connected push client until it goes away.
+async fn pump_frames(mut socket: tokio_tungstenite::WebSocketStream<Prefixed>, device: MockDevice) {
+    device.connections.fetch_add(1, Ordering::SeqCst);
+    let mut frames = device.frames.subscribe();
+    loop {
+        tokio::select! {
+            frame = frames.recv() => {
+                let Ok(frame) = frame else { break };
+                if frame == CLOSE_SENTINEL {
+                    let _ = socket.close(None).await;
+                    break;
+                }
+                if socket.send(Message::Text(frame.into())).await.is_err() {
+                    break;
+                }
+            }
+            inbound = socket.next() => {
+                match inbound {
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------------------------
+
+struct Fixture {
+    harness: TestHarness,
+    device: MockDevice,
+}
+
+fn schema(tag: &str) -> SchemaName {
+    SchemaName::parse(tag).expect("static schema tag is valid")
+}
+
+fn fixture_state() -> Value {
+    serde_json::from_slice(STATE_FIXTURE).expect("the shared fixture is JSON")
+}
+
+/// A state document built to escape the adapter's owned prefix or poison a retained payload.
+fn hostile_state() -> Value {
+    json!({
+        "on": true,
+        "bri": 200,
+        "mainseg": 0,
+        "seg": [
+            { "id": 0, "on": true, "bri": 10, "col": [[1, 2, 3]], "cct": 10, "fx": 1, "pal": 1 },
+            { "id": 64, "on": true },
+            { "id": -1, "on": true },
+            { "id": "1", "on": true },
+            { "id": 1.5, "on": true },
+            { "id": null, "on": true },
+            { "on": true },
+            "not-an-object",
+            { "id": 1, "on": true, "col": "red", "cct": "warm", "fx": "rainbow", "pal": -3 }
+        ]
+    })
+}
+
+async fn boot(state: Value, websocket: bool, initial_segments: Vec<u32>) -> Fixture {
+    let device = MockDevice::new(state);
+    let addr = spawn_device(device.clone()).await;
+    let base_url = format!("http://{addr}");
+
+    let harness = TestHarness::new();
+
+    let config = WledConfig::new(base_url.clone())
+        .expect("a loopback origin is accepted")
+        .with_egress_cidrs(["127.0.0.1/32"])
+        .with_websocket(websocket)
+        .with_initial_segments(initial_segments)
+        .expect("declared segments are in range")
+        .with_backoff(Duration::from_millis(100), Duration::from_secs(1))
+        .with_poll_interval(Duration::from_secs(30))
+        .with_idle_timeout(Duration::from_secs(30))
+        .with_request_timeout(Duration::from_secs(5));
+
+    let app = Arc::new(build_wled_adapter(config).expect("the adapter builds"));
+    harness
+        .mount_app(Arc::clone(&app))
+        .await
+        .expect("the adapter mounts and becomes ready");
+
+    Fixture { harness, device }
+}
+
+async fn fact(harness: &TestHarness, path: &str, tag: SchemaName) -> Event {
+    harness
+        .next_fact_matching(path, tag, WAIT)
+        .await
+        .unwrap_or_else(|err| panic!("no fact for {path}: {err}"))
+}
+
+/// Pushes the device's current state until the bus reports it.
+///
+/// A frame pushed before the adapter has finished (re)subscribing is lost, and an unchanged
+/// state is suppressed by the change-only diff, so the push is repeated until the fact lands.
+async fn wait_for_pushed_fact(
+    harness: &TestHarness,
+    device: &MockDevice,
+    path: &str,
+    tag: SchemaName,
+) -> Event {
+    for _ in 0..40 {
+        device.push(&device.state().to_string());
+        if let Ok(event) = harness
+            .next_fact_matching(path, tag.clone(), Duration::from_millis(500))
+            .await
+        {
+            return event;
+        }
+    }
+    panic!("no fact for {path} after repeated pushes");
+}
+
+async fn wait_for_connections(device: &MockDevice, expected: usize) {
+    let started = std::time::Instant::now();
+    while device.connections() < expected {
+        assert!(
+            started.elapsed() < WAIT,
+            "timed out waiting for {expected} push connections, saw {}",
+            device.connections()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn assert_close(actual: &Value, expected: f64, context: &str) {
+    let seen = actual
+        .as_f64()
+        .unwrap_or_else(|| panic!("{context}: expected a number, got {actual}"));
+    assert!(
+        (seen - expected).abs() < 1e-9,
+        "{context}: expected {expected}, got {seen}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. Configuration and manifest
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn configuration_refuses_unsafe_setups_and_the_manifest_declares_local_egress() {
+    assert!(
+        WledConfig::new("ftp://192.168.0.10").is_err(),
+        "a non-http origin must be refused"
+    );
+    assert!(
+        WledConfig::new("http://user:secret@192.168.0.10").is_err(),
+        "an origin with credentials must be refused"
+    );
+    assert!(
+        WledConfig::new("http://192.168.0.10")
+            .expect("a private origin is accepted")
+            .with_egress_cidrs(["192.0.2.0/24"])
+            .validate()
+            .is_err(),
+        "a public egress CIDR must be refused"
+    );
+
+    let config = WledConfig::new("http://127.0.0.1:9")
+        .expect("a loopback origin is accepted")
+        .with_egress_cidrs(["127.0.0.1/32"])
+        .with_initial_segments([0])
+        .expect("segment 0 is in range");
+    let app = build_wled_adapter(config).expect("the adapter builds without I/O");
+    let manifest = app.manifest();
+
+    assert_eq!(manifest.principal.as_str(), "/adapters/wled");
+    assert_eq!(manifest.owned_prefix.as_str(), "/wled");
+    assert_eq!(
+        manifest.principal_kind,
+        PrincipalKind::ExternalUntrusted,
+        "device-derived facts must stay tainted by the external device"
+    );
+    assert!(
+        manifest.sandbox.iter().any(|capability| matches!(
+            capability,
+            SandboxCapability::Egress(EgressRule::LocalOnly { .. })
+        )),
+        "the manifest must declare strictly local egress"
+    );
+    for tag in [
+        SWITCH_SCHEMA_TAG,
+        BRIGHTNESS_SCHEMA_TAG,
+        COLOR_SCHEMA_TAG,
+        COLOR_TEMP_SCHEMA_TAG,
+        EFFECT_SCHEMA_TAG,
+    ] {
+        assert!(
+            manifest
+                .schemas_emitted
+                .iter()
+                .any(|name| name.as_str() == tag),
+            "the manifest must emit {tag}"
+        );
+        assert!(
+            manifest
+                .schemas_accepted
+                .iter()
+                .any(|name| name.as_str() == tag),
+            "the manifest must accept {tag}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. The first poll projects the master strip and every segment
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_first_poll_projects_the_master_and_every_segment() {
+    let fixture = boot(fixture_state(), false, Vec::new()).await;
+    let harness = &fixture.harness;
+
+    assert!(
+        fixture.device.state_hits() >= 1,
+        "the adapter polled the device before becoming ready"
+    );
+
+    let master = fact(harness, "/wled/strip", schemas::switch()).await;
+    assert_eq!(master.payload["on"], json!(true));
+    assert!(
+        master.provenance.tainted_by_external,
+        "device-derived facts must stay tainted"
+    );
+
+    let brightness = fact(harness, "/wled/strip/brightness", schemas::brightness()).await;
+    assert_close(
+        &brightness.payload["level"],
+        128.0 / 255.0,
+        "strip brightness",
+    );
+
+    let colour = fact(harness, "/wled/strip/color", color()).await;
+    assert_eq!(colour.payload["r"], json!(255));
+    assert_eq!(colour.payload["g"], json!(160));
+    assert_eq!(colour.payload["b"], json!(0));
+
+    let temperature = fact(harness, "/wled/strip/color_temp", schemas::color_temp()).await;
+    assert_eq!(temperature.payload["kelvin"], json!(4241));
+
+    let effect = fact(harness, "/wled/strip/effect", wled_effect()).await;
+    assert_eq!(effect.payload, json!({ "effect": 0, "palette": 0 }));
+
+    let preset = fact(harness, "/wled/strip/preset", wled_effect()).await;
+    assert_eq!(preset.payload, json!({ "preset": 3 }));
+
+    for (path, tag) in [
+        ("/wled/seg/0", schemas::switch()),
+        ("/wled/seg/0/brightness", schemas::brightness()),
+        ("/wled/seg/0/color", color()),
+        ("/wled/seg/0/color_temp", schemas::color_temp()),
+        ("/wled/seg/0/effect", wled_effect()),
+        ("/wled/seg/1", schemas::switch()),
+        ("/wled/seg/1/brightness", schemas::brightness()),
+        ("/wled/seg/1/color", color()),
+        ("/wled/seg/1/color_temp", schemas::color_temp()),
+        ("/wled/seg/1/effect", wled_effect()),
+    ] {
+        let event = fact(harness, path, tag).await;
+        assert!(
+            event.provenance.tainted_by_external,
+            "{path} must stay tainted"
+        );
+    }
+
+    // An unchanged second poll emits no duplicate.
+    harness.drain_events();
+    assert!(
+        harness
+            .next_fact_matching("/wled/strip", schemas::switch(), Duration::from_millis(300))
+            .await
+            .is_err(),
+        "an unchanged device must not emit a duplicate switch@1 fact"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. A command reaches the device exactly once and is acknowledged without device JSON
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_command_reaches_the_device_and_the_reply_is_folded_back() {
+    let fixture = boot(fixture_state(), false, Vec::new()).await;
+    let harness = &fixture.harness;
+    let device = &fixture.device;
+
+    fact(harness, "/wled/strip", schemas::switch()).await;
+    harness.drain_events();
+
+    let response = harness
+        .request("/wled/strip", schemas::switch(), json!({ "on": false }))
+        .await
+        .expect("a command response");
+    assert!(matches!(response.kind, EventKind::Response { .. }));
+    assert_eq!(
+        response.schema,
+        adapter_ack_name(),
+        "an accepted command is acknowledged on the non-retained adapter.ack@1"
+    );
+    assert_eq!(
+        response.payload,
+        json!({ "ok": true }),
+        "the device's reply body is never echoed back onto the bus"
+    );
+    assert!(
+        response.provenance.tainted_by_external,
+        "an external command response must preserve external taint"
+    );
+
+    let posts = device.posts();
+    assert_eq!(posts.len(), 1, "exactly one POST per accepted command");
+    assert_eq!(posts[0], json!({ "on": false }));
+
+    // The reply is a state document, so the bus learns the new state without waiting for a
+    // push or a poll.
+    let updated = fact(harness, "/wled/strip", schemas::switch()).await;
+    assert_eq!(updated.payload["on"], json!(false));
+}
+
+#[tokio::test]
+async fn a_segment_colour_command_becomes_a_segment_patch() {
+    let fixture = boot(fixture_state(), false, Vec::new()).await;
+    let harness = &fixture.harness;
+    let device = &fixture.device;
+
+    fact(harness, "/wled/seg/1/color", color()).await;
+    harness.drain_events();
+
+    let response = harness
+        .request(
+            "/wled/seg/1/color",
+            color(),
+            json!({ "r": 10, "g": 20, "b": 30 }),
+        )
+        .await
+        .expect("a command response");
+    assert_eq!(response.schema, adapter_ack_name());
+
+    let posts = device.posts();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(
+        posts[0],
+        json!({ "seg": [{ "id": 1, "col": [[10, 20, 30]] }] })
+    );
+
+    let updated = fact(harness, "/wled/seg/1/color", color()).await;
+    assert_eq!(updated.payload["r"], json!(10));
+    assert_eq!(updated.payload["g"], json!(20));
+    assert_eq!(updated.payload["b"], json!(30));
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. A rejected command never reaches the device
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_rejected_command_never_reaches_the_device() {
+    let fixture = boot(fixture_state(), false, Vec::new()).await;
+    let harness = &fixture.harness;
+    let device = &fixture.device;
+
+    fact(harness, "/wled/strip", schemas::switch()).await;
+
+    // A schema that does not match the key's aspect.
+    let mismatched = harness
+        .request(
+            "/wled/strip",
+            schemas::brightness(),
+            json!({ "level": 0.5 }),
+        )
+        .await
+        .expect("a correlated error response");
+    assert_eq!(mismatched.schema, adapter_error_name());
+    assert_eq!(mismatched.payload["ok"], json!(false));
+    assert_eq!(mismatched.payload["code"], json!("unsupported_command"));
+
+    // A field the aspect does not accept.
+    let foreign_field = harness
+        .request(
+            "/wled/strip",
+            schemas::switch(),
+            json!({ "on": true, "level": 0.5 }),
+        )
+        .await
+        .expect("a correlated error response");
+    assert_eq!(foreign_field.schema, adapter_error_name());
+
+    // An effect index the device does not have: the capability sync read its effect list.
+    let unknown_effect = harness
+        .request(
+            "/wled/seg/0/effect",
+            wled_effect(),
+            json!({ "effect": 999 }),
+        )
+        .await
+        .expect("a correlated error response");
+    assert_eq!(unknown_effect.schema, adapter_error_name());
+    assert_eq!(unknown_effect.payload["code"], json!("unsupported_command"));
+
+    // A path that was never mounted.
+    let unmounted = harness
+        .request("/wled/seg/9", schemas::switch(), json!({ "on": true }))
+        .await;
+    assert!(
+        unmounted.is_err(),
+        "a path that is not mounted must never reach a handler"
+    );
+
+    assert!(
+        device.posts().is_empty(),
+        "a rejected command must never reach the device"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// 5. The push channel
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_pushed_frame_updates_the_bus() {
+    let fixture = boot(fixture_state(), true, Vec::new()).await;
+    let harness = &fixture.harness;
+    let device = &fixture.device;
+
+    fact(harness, "/wled/strip/brightness", schemas::brightness()).await;
+    wait_for_connections(device, 1).await;
+    // The adapter resynchronises with one poll on every connect; an unchanged poll must not
+    // emit a duplicate.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    harness.drain_events();
+    assert!(
+        harness
+            .next_fact_matching("/wled/strip", schemas::switch(), Duration::from_millis(300))
+            .await
+            .is_err(),
+        "an unchanged resync poll must not emit a duplicate switch@1 fact"
+    );
+
+    device.set_field("bri", json!(200));
+    let pushed = wait_for_pushed_fact(
+        harness,
+        device,
+        "/wled/strip/brightness",
+        schemas::brightness(),
+    )
+    .await;
+    assert_close(&pushed.payload["level"], 200.0 / 255.0, "pushed brightness");
+    assert!(pushed.provenance.tainted_by_external);
+}
+
+#[tokio::test]
+async fn the_adapter_reconnects_after_the_device_drops_its_push_channel() {
+    let fixture = boot(fixture_state(), true, Vec::new()).await;
+    let harness = &fixture.harness;
+    let device = &fixture.device;
+
+    fact(harness, "/wled/strip", schemas::switch()).await;
+    wait_for_connections(device, 1).await;
+    harness.drain_events();
+
+    device.push(CLOSE_SENTINEL);
+    wait_for_connections(device, 2).await;
+
+    // Whether the new state arrives through the resync poll the adapter performs on connect or
+    // through a frame pushed afterwards, it proves the push loop is alive again.
+    device.set_field("bri", json!(64));
+    let updated = wait_for_pushed_fact(
+        harness,
+        device,
+        "/wled/strip/brightness",
+        schemas::brightness(),
+    )
+    .await;
+    assert_close(
+        &updated.payload["level"],
+        64.0 / 255.0,
+        "brightness after reconnect",
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// 6. A hostile document
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_hostile_state_document_yields_only_canonical_keys() {
+    let fixture = boot(hostile_state(), false, Vec::new()).await;
+    let harness = &fixture.harness;
+
+    // The one usable segment is projected.
+    let segment = fact(harness, "/wled/seg/0", schemas::switch()).await;
+    assert_eq!(segment.payload["on"], json!(true));
+    let colour = fact(harness, "/wled/seg/0/color", color()).await;
+    assert_eq!(colour.payload["r"], json!(1));
+
+    // Nothing hostile becomes a thing.
+    for hostile in [
+        "/wled/seg/64",
+        "/wled/seg/-1",
+        "/wled/seg/1.5",
+        "/wled/seg/null",
+        "/wled/seg/0/color/extra",
+        "/wled/strip/colour",
+    ] {
+        for tag in [
+            schemas::switch(),
+            schemas::brightness(),
+            color(),
+            schemas::color_temp(),
+            wled_effect(),
+        ] {
+            assert!(
+                harness
+                    .next_fact_matching(hostile, tag.clone(), Duration::from_millis(150))
+                    .await
+                    .is_err(),
+                "{hostile} must never become a thing"
+            );
+        }
+    }
+
+    // The segment whose colour, colour temperature and effect were device strings carries none
+    // of them.
+    for tag in [COLOR_SCHEMA_TAG, COLOR_TEMP_SCHEMA_TAG, EFFECT_SCHEMA_TAG] {
+        assert!(
+            harness
+                .next_fact_matching("/wled/seg/1", schema(tag), Duration::from_millis(150))
+                .await
+                .is_err(),
+            "a device string must never become a {tag} payload"
+        );
+    }
+}

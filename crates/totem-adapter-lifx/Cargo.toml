@@ -1,0 +1,20 @@
+[package]
+name = "totem-adapter-lifx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room LIFX local LAN UDP binary Adapter for Totem (switch@1, brightness@1, color@1, color_temp@1): a pure-functional little-endian packet codec and reducer plus a thin tokio UDP shell."
+
+[dependencies]
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+totem-adapter-sdk = { path = "../totem-adapter-sdk" }
+totem-core = { path = "../totem-core" }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

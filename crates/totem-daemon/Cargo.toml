@@ -73,6 +73,11 @@ totem-adapter-media = { path = "../totem-adapter-media" }
 totem-adapter-calendar = { path = "../totem-adapter-calendar" }
 totem-adapter-camera = { path = "../totem-adapter-camera" }
 totem-adapter-voice = { path = "../totem-adapter-voice" }
+totem-adapter-zigbee = { path = "../totem-adapter-zigbee" }
+totem-adapter-sonos = { path = "../totem-adapter-sonos" }
+totem-adapter-tplink = { path = "../totem-adapter-tplink" }
+totem-adapter-wled = { path = "../totem-adapter-wled" }
+totem-adapter-lifx = { path = "../totem-adapter-lifx" }
 url.workspace = true
 
 [dev-dependencies]

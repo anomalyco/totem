@@ -1,0 +1,981 @@
+//! The thin imperative shell around the pure codec.
+//!
+//! Everything here is host policy and I/O; none of it decides what a device means:
+//!
+//! - [`ZigbeeConfig`] expresses a deployment as one value: the adapter's name, the prefix it
+//!   owns, the MQTT topic prefix it reads, the egress rule its transport may use, the bounds
+//!   the codec enforces and the devices that must exist before readiness.
+//! - [`ZigbeeShared`] owns the two pieces of mutable state a run needs — the pure
+//!   [`ZigbeeState`] and the registry of mounted things — behind one lock.
+//! - [`ZigbeeAdapter`] is the [`totem_core::Adapter`] a host mounts. Its whole job is to move
+//!   messages from a [`ZigbeeTransport`] into [`ZigbeeCodec::decode_frame`], apply the
+//!   resulting deltas, and turn an inbound request into
+//!   [`ZigbeeCodec::encode_command`] plus a publish.
+//!
+//! # Critical things must be declared and pinned
+//!
+//! `lock@1`, `cover@1` and `blind@1` are `SafetyClass::Critical`, which is what makes the core
+//! downgrade an unpinned path-glob `Allow` on a newly mounted thing to `Ask`. A Critical emit
+//! on a thing the host has not pinned cannot suspend for `Ask`, so a lock, cover or blind that
+//! must be able to emit has to be declared with [`ZigbeeConfig::with_declared_devices`] and
+//! pinned by the host before the bridge reports it.
+//!
+//! # Schema registration is tolerant
+//!
+//! Several descriptors this adapter speaks (`lock@1`, `motion@1`, `availability@1`) are also
+//! declared by other adapters in this workspace. Registration therefore treats a
+//! `SchemaConflict` — and a `Denied` on a Critical descriptor the host has not registered — as
+//! "the host already owns this descriptor" and keeps running, rather than failing the adapter.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::json;
+use tokio::sync::Mutex;
+
+use totem_adapter_sdk::pure::{AlgebraError, SchemaTag, ThingDelta, ThingKey};
+use totem_adapter_sdk::totem_core::{
+    Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, DeliveryClass, EgressRule,
+    Grant, GrantEffect, GrantTarget, Path, PrincipalId, SchemaName, SchemaPattern,
+};
+use totem_adapter_sdk::{
+    adapter_ack_name, adapter_ack_schema, adapter_error_schema, AdapterApp, AdapterRuntime,
+    HandlerResponse, RequestContext, SdkError, SdkResult,
+};
+
+use crate::codec::{
+    availability_key, capability_key, is_safe_topic_segment, parse_capability_key, slugify,
+    ZigbeeCapability, ZigbeeCodec, ZigbeeCommand, ZigbeeFrame, ZigbeeState, MAX_DEVICES,
+    MAX_EXPOSES_PER_DEVICE, MAX_FRIENDLY_NAME_BYTES, MAX_PAYLOAD_BYTES, MAX_TOPIC_PREFIX_BYTES,
+};
+use crate::schemas::{
+    capability_schema, command_schema_names, emitted_schema_names, zigbee_schemas,
+};
+use crate::transport::{ZigbeeMessage, ZigbeeTransport};
+
+/// The topic prefix a Zigbee2MQTT bridge uses by default.
+pub const DEFAULT_TOPIC_PREFIX: &str = "zigbee2mqtt";
+
+/// Default adapter name, also the last segment of its derived principal.
+pub const DEFAULT_ADAPTER_NAME: &str = "zigbee";
+
+/// Default prefix this adapter owns on the bus.
+pub const DEFAULT_OWNED_PREFIX: &str = "/zigbee";
+
+/// Default per-publish timeout.
+pub const DEFAULT_PUBLISH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Local-network CIDRs a Zigbee2MQTT broker typically lives on.
+///
+/// `127.0.0.0/8` is loopback and `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16` are the
+/// three RFC 1918 private blocks — never a real host address. A deployment should narrow this
+/// to the subnet its broker actually sits on.
+pub const DEFAULT_BROKER_CIDRS: &[&str] = &[
+    "127.0.0.0/8",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+];
+
+/// Prefix roots an adapter must never claim as its owned subtree.
+const RESERVED_PREFIXES: &[&str] = &["/system", "/adapters", "/principals", "/agents"];
+
+/// The bus path a schema registration grant targets.
+const BUS_PATH: &str = "/system/bus";
+
+/// One device a host declares before readiness.
+///
+/// Declaring a device mounts its capability things up front, which is what a
+/// `SafetyClass::Critical` thing needs before it can ever emit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredDevice {
+    /// The bridge's friendly name for the device.
+    pub friendly_name: String,
+    /// The capabilities to mount.
+    pub capabilities: Vec<ZigbeeCapability>,
+}
+
+impl DeclaredDevice {
+    /// Declares one device with its capabilities.
+    #[must_use]
+    pub fn new(
+        friendly_name: impl Into<String>,
+        capabilities: impl IntoIterator<Item = ZigbeeCapability>,
+    ) -> Self {
+        Self {
+            friendly_name: friendly_name.into(),
+            capabilities: capabilities.into_iter().collect(),
+        }
+    }
+}
+
+/// One thing a declared device mounts: its path, the schemas it emits and the schemas it
+/// accepts a command on.
+pub type DeclaredThing = (String, Vec<SchemaName>, Vec<SchemaName>);
+
+/// The usual Zigbee2MQTT deployment, expressed as host policy.
+///
+/// Every field is public because other host code reads it, and every field may therefore be
+/// mutated after construction. [`ZigbeeConfig::validate`] re-runs on
+/// [`ZigbeeConfig::codec`], [`ZigbeeConfig::declared_things`] and inside
+/// [`ZigbeeAdapter::new`], so mutating a field cannot smuggle a broken configuration past the
+/// reserved-prefix or topic rules.
+#[derive(Debug, Clone)]
+pub struct ZigbeeConfig {
+    /// Adapter name, also the last segment of its derived principal.
+    pub name: String,
+    /// Prefix the adapter owns on the bus.
+    pub owned_prefix: String,
+    /// MQTT topic prefix the bridge publishes under.
+    pub topic_prefix: String,
+    /// Network egress the host transport is allowed to use.
+    pub egress_rule: EgressRule,
+    /// Largest number of devices the codec tracks.
+    pub max_devices: usize,
+    /// Largest number of exposes read from one device document.
+    pub max_exposes_per_device: usize,
+    /// Largest accepted MQTT payload, in bytes.
+    pub max_payload_bytes: usize,
+    /// Devices mounted before the adapter signals readiness.
+    pub declared_devices: Vec<DeclaredDevice>,
+    /// Per-publish timeout.
+    pub publish_timeout: Duration,
+}
+
+impl Default for ZigbeeConfig {
+    fn default() -> Self {
+        Self {
+            name: DEFAULT_ADAPTER_NAME.to_string(),
+            owned_prefix: DEFAULT_OWNED_PREFIX.to_string(),
+            topic_prefix: DEFAULT_TOPIC_PREFIX.to_string(),
+            egress_rule: EgressRule::LocalOnly {
+                cidrs: DEFAULT_BROKER_CIDRS
+                    .iter()
+                    .map(|cidr| (*cidr).to_string())
+                    .collect(),
+            },
+            max_devices: MAX_DEVICES,
+            max_exposes_per_device: MAX_EXPOSES_PER_DEVICE,
+            max_payload_bytes: MAX_PAYLOAD_BYTES,
+            declared_devices: Vec::new(),
+            publish_timeout: DEFAULT_PUBLISH_TIMEOUT,
+        }
+    }
+}
+
+impl ZigbeeConfig {
+    /// Creates a configuration with the defaults above.
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`ZigbeeConfig::validate`] reports.
+    pub fn new() -> SdkResult<Self> {
+        let config = Self::default();
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Sets the adapter name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// Sets the prefix the adapter owns on the bus.
+    #[must_use]
+    pub fn with_owned_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.owned_prefix = prefix.into();
+        self
+    }
+
+    /// Sets the MQTT topic prefix the bridge publishes under.
+    #[must_use]
+    pub fn with_topic_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.topic_prefix = prefix.into();
+        self
+    }
+
+    /// Sets the egress rule the host transport may use.
+    #[must_use]
+    pub fn with_egress_rule(mut self, rule: EgressRule) -> Self {
+        self.egress_rule = rule;
+        self
+    }
+
+    /// Narrows the codec's bounds.
+    #[must_use]
+    pub fn with_limits(
+        mut self,
+        max_devices: usize,
+        max_exposes_per_device: usize,
+        max_payload_bytes: usize,
+    ) -> Self {
+        self.max_devices = max_devices;
+        self.max_exposes_per_device = max_exposes_per_device;
+        self.max_payload_bytes = max_payload_bytes;
+        self
+    }
+
+    /// Declares devices to exist before the adapter signals readiness.
+    ///
+    /// Duplicates are collapsed, keeping the first declaration of each friendly name.
+    #[must_use]
+    pub fn with_declared_devices<I: IntoIterator<Item = DeclaredDevice>>(
+        mut self,
+        devices: I,
+    ) -> Self {
+        let mut seen: Vec<String> = Vec::new();
+        for device in devices {
+            if seen.contains(&device.friendly_name) {
+                continue;
+            }
+            seen.push(device.friendly_name.clone());
+            self.declared_devices.push(device);
+        }
+        self
+    }
+
+    /// Sets the per-publish timeout.
+    #[must_use]
+    pub fn with_publish_timeout(mut self, timeout: Duration) -> Self {
+        self.publish_timeout = timeout;
+        self
+    }
+
+    /// Re-checks every rule this configuration must satisfy.
+    ///
+    /// # Errors
+    ///
+    /// [`SdkError::Core`] when the owned prefix is not a valid path, is the root, or sits
+    /// under a reserved root, and [`SdkError::Protocol`] for an unusable adapter name, an
+    /// unusable topic prefix, a bound of zero, or two declared devices that would claim the
+    /// same slug.
+    pub fn validate(&self) -> SdkResult<()> {
+        let name = self.name.trim();
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || !name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+        {
+            return Err(SdkError::Protocol(format!(
+                "adapter name '{name}' must be a single path segment"
+            )));
+        }
+
+        let prefix = Path::new(self.owned_prefix.as_str())?;
+        if prefix.as_str() == "/" {
+            return Err(SdkError::Protocol(
+                "owned_prefix must not be the root '/'".to_string(),
+            ));
+        }
+        for reserved in RESERVED_PREFIXES {
+            let reserved_path = Path::new(reserved).expect("static reserved path is valid");
+            if prefix.is_under(&reserved_path) {
+                return Err(SdkError::Protocol(format!(
+                    "owned_prefix '{prefix}' must not be under reserved prefix '{reserved}'"
+                )));
+            }
+        }
+
+        let topic_prefix = self.topic_prefix.trim().trim_matches('/');
+        if !is_safe_topic_segment(topic_prefix) || topic_prefix.len() > MAX_TOPIC_PREFIX_BYTES {
+            return Err(SdkError::Protocol(
+                "topic_prefix must be one MQTT topic segment without wildcards".to_string(),
+            ));
+        }
+
+        if self.max_devices == 0 || self.max_exposes_per_device == 0 || self.max_payload_bytes == 0
+        {
+            return Err(SdkError::Protocol(
+                "every bound must be at least one".to_string(),
+            ));
+        }
+        if self.publish_timeout.is_zero() {
+            return Err(SdkError::Protocol(
+                "publish_timeout must be greater than zero".to_string(),
+            ));
+        }
+
+        let mut slugs: Vec<String> = Vec::new();
+        for device in &self.declared_devices {
+            if !is_safe_topic_segment(&device.friendly_name)
+                || device.friendly_name.len() > MAX_FRIENDLY_NAME_BYTES
+            {
+                return Err(SdkError::Protocol(
+                    "a declared device's friendly_name must be one safe MQTT topic segment"
+                        .to_string(),
+                ));
+            }
+            if device.capabilities.is_empty() {
+                return Err(SdkError::Protocol(format!(
+                    "declared device '{}' must declare at least one capability",
+                    device.friendly_name
+                )));
+            }
+            let slug = slugify(&device.friendly_name);
+            if slugs.contains(&slug) {
+                return Err(SdkError::Protocol(format!(
+                    "two declared devices claim the slug '{slug}'"
+                )));
+            }
+            slugs.push(slug);
+        }
+
+        Ok(())
+    }
+
+    /// The pure codec this configuration implies.
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`ZigbeeConfig::validate`] reports.
+    pub fn codec(&self) -> SdkResult<ZigbeeCodec> {
+        self.validate()?;
+        Ok(ZigbeeCodec::new(self.topic_prefix.as_str()).with_limits(
+            self.max_devices,
+            self.max_exposes_per_device,
+            self.max_payload_bytes,
+        ))
+    }
+
+    /// The `(path, emitted, accepted)` triples every declared device mounts.
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`ZigbeeConfig::validate`] reports, plus [`SdkError::Core`] when a declared
+    /// capability's key or schema name cannot be built.
+    pub fn declared_things(&self) -> SdkResult<Vec<DeclaredThing>> {
+        self.validate()?;
+        let prefix = self.owned_prefix.trim_end_matches('/').to_string();
+        let mut out: Vec<DeclaredThing> = Vec::new();
+        for device in &self.declared_devices {
+            let slug = slugify(&device.friendly_name);
+            let availability = availability_key(&slug)
+                .map_err(|err| SdkError::Protocol(format!("declared key: {err}")))?;
+            out.push((
+                format!("{prefix}/{availability}"),
+                vec![SchemaName::parse(crate::codec::AVAILABILITY_SCHEMA_TAG)
+                    .map_err(SdkError::Core)?],
+                Vec::new(),
+            ));
+            for capability in &device.capabilities {
+                let key = capability_key(&slug, *capability)
+                    .map_err(|err| SdkError::Protocol(format!("declared key: {err}")))?;
+                let schema = capability_schema(*capability).name;
+                let accepted = if capability.is_commandable() {
+                    vec![schema.clone()]
+                } else {
+                    Vec::new()
+                };
+                out.push((format!("{prefix}/{key}"), vec![schema], accepted));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// One mounted thing the shell tracks.
+struct MountedThing {
+    handle: totem_adapter_sdk::ThingHandle,
+    last: Option<serde_json::Value>,
+}
+
+/// The two pieces of mutable state one run needs.
+#[derive(Default)]
+struct ShellState {
+    pure: ZigbeeState,
+    mounted: BTreeMap<String, MountedThing>,
+}
+
+/// State shared by the run loop and every request handler.
+pub struct ZigbeeShared {
+    codec: ZigbeeCodec,
+    transport: Arc<dyn ZigbeeTransport>,
+    publish_timeout: Duration,
+    shell: Mutex<ShellState>,
+}
+
+impl ZigbeeShared {
+    /// The pure codec this adapter runs.
+    #[must_use]
+    pub fn codec(&self) -> &ZigbeeCodec {
+        &self.codec
+    }
+
+    /// The host transport this adapter reads and publishes through.
+    #[must_use]
+    pub fn transport(&self) -> &Arc<dyn ZigbeeTransport> {
+        &self.transport
+    }
+
+    /// A snapshot of the pure state, for tests and hosts that inspect it.
+    pub async fn state(&self) -> ZigbeeState {
+        self.shell.lock().await.pure.clone()
+    }
+
+    /// The keys currently mounted, in sorted order.
+    pub async fn mounted_keys(&self) -> Vec<String> {
+        self.shell.lock().await.mounted.keys().cloned().collect()
+    }
+}
+
+/// A mounted Zigbee adapter.
+///
+/// The wrapper exists so a host has one named type to mount; the work is done by the
+/// [`AdapterApp`] it holds.
+pub struct ZigbeeAdapter {
+    app: Arc<AdapterApp<ZigbeeShared>>,
+}
+
+impl ZigbeeAdapter {
+    /// Builds an adapter over a host-owned transport.
+    ///
+    /// # Errors
+    ///
+    /// [`SdkError`] from configuration validation, manifest assembly or a declared thing that
+    /// cannot be mounted.
+    pub fn new(config: ZigbeeConfig, transport: Arc<dyn ZigbeeTransport>) -> SdkResult<Self> {
+        let codec = config.codec()?;
+        let shared = ZigbeeShared {
+            codec,
+            transport,
+            publish_timeout: config.publish_timeout,
+            shell: Mutex::new(ShellState::default()),
+        };
+
+        let principal = PrincipalId::new(format!("/adapters/{}", config.name.trim()))?;
+        let bus_path = Path::new(BUS_PATH)?;
+
+        let mut builder = AdapterApp::builder(config.name.trim(), config.owned_prefix.as_str())?
+            .version(env!("CARGO_PKG_VERSION"))
+            .egress(config.egress_rule.clone())
+            .emit_schemas(emitted_schema_names())
+            .emit_schema(adapter_ack_name())
+            .accept_schemas(command_schema_names())
+            .request_delivery(DeliveryClass::Reliable { capacity: 64 })
+            .with_state(shared);
+
+        for schema in zigbee_schemas() {
+            builder = builder.grant(register_schema_grant(
+                &principal,
+                &bus_path,
+                schema.name.clone(),
+            ));
+        }
+        for schema in [adapter_ack_schema(), adapter_error_schema()] {
+            builder = builder.grant(register_schema_grant(
+                &principal,
+                &bus_path,
+                schema.name.clone(),
+            ));
+        }
+
+        for (path, emitted, accepted) in config.declared_things()? {
+            builder = builder.mount_thing(path, emitted, accepted)?;
+        }
+
+        let app = builder
+            .on_init(|rt: AdapterRuntime<ZigbeeShared>| async move {
+                register_descriptors(&rt);
+                Ok(())
+            })
+            .on_run(|rt: AdapterRuntime<ZigbeeShared>| async move { pump(rt).await })
+            .on_request_json(
+                format!("{}/**", config.owned_prefix.trim_end_matches('/')),
+                SchemaPattern::Any,
+                |req: RequestContext<ZigbeeShared>| async move { handle_command(req).await },
+            )?
+            .build()?;
+
+        Ok(Self { app: Arc::new(app) })
+    }
+
+    /// The underlying [`AdapterApp`], for a host that wants its readiness helpers.
+    #[must_use]
+    pub fn app(&self) -> Arc<AdapterApp<ZigbeeShared>> {
+        Arc::clone(&self.app)
+    }
+
+    /// The shared state, for a host or test that inspects the pure state.
+    #[must_use]
+    pub fn shared(&self) -> Arc<ZigbeeShared> {
+        self.app.state_arc()
+    }
+
+    /// Waits until schemas are registered, declared things are mounted and routes are
+    /// subscribed.
+    ///
+    /// # Errors
+    ///
+    /// [`SdkError`] when startup failed or the adapter stopped before becoming ready.
+    pub async fn wait_ready(&self) -> SdkResult<()> {
+        self.app.wait_ready().await
+    }
+
+    /// The adapter as the trait object a supervisor mounts.
+    #[must_use]
+    pub fn into_shared_adapter(self) -> Arc<dyn Adapter> {
+        Arc::new(self) as Arc<dyn Adapter>
+    }
+}
+
+#[async_trait]
+impl Adapter for ZigbeeAdapter {
+    fn manifest(&self) -> &AdapterManifest {
+        self.app.manifest()
+    }
+
+    async fn run(
+        &self,
+        ctx: AdapterContext,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), CoreError> {
+        self.app.run(ctx, shutdown).await
+    }
+}
+
+/// Builds an adapter over a host-owned transport.
+///
+/// # Errors
+///
+/// Whatever [`ZigbeeAdapter::new`] reports.
+pub fn build_zigbee_adapter(
+    config: ZigbeeConfig,
+    transport: Arc<dyn ZigbeeTransport>,
+) -> SdkResult<ZigbeeAdapter> {
+    ZigbeeAdapter::new(config, transport)
+}
+
+/// A `RegisterSchema` grant on the bus path for one descriptor.
+fn register_schema_grant(principal: &PrincipalId, bus_path: &Path, schema: SchemaName) -> Grant {
+    Grant::new(
+        principal.clone(),
+        BusAction::RegisterSchema,
+        GrantTarget::ExactPath(bus_path.clone()),
+        SchemaPattern::Exact(schema),
+        GrantEffect::Allow,
+        PrincipalId::root(),
+    )
+    .with_follow_new(true)
+}
+
+/// Registers every descriptor this adapter speaks, tolerating a host that already owns one.
+fn register_descriptors(rt: &AdapterRuntime<ZigbeeShared>) {
+    let mut descriptors = zigbee_schemas();
+    descriptors.push(adapter_ack_schema());
+    descriptors.push(adapter_error_schema());
+    for schema in descriptors {
+        match rt.ctx().register_schema(schema.clone()) {
+            Ok(()) => {}
+            Err(CoreError::SchemaConflict(_)) => {
+                tracing::debug!(
+                    schema = %schema.name,
+                    "descriptor already registered by the host; keeping the host's copy"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    schema = %schema.name,
+                    error = %err,
+                    "descriptor registration refused; the host must register it"
+                );
+            }
+        }
+    }
+}
+
+/// Reads messages off the transport and applies the deltas they imply.
+async fn pump(rt: AdapterRuntime<ZigbeeShared>) -> SdkResult<()> {
+    let shared = rt.state_arc();
+    for filter in shared.codec.subscription_filters() {
+        if let Err(err) = shared.transport.subscribe(&filter).await {
+            tracing::warn!(filter = %filter, error = %err, "zigbee transport refused a subscription");
+        }
+    }
+
+    let mut shutdown = rt.shutdown();
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            message = shared.transport.next_message() => {
+                let Some(message) = message else {
+                    tracing::warn!("zigbee transport closed; stopping the adapter run loop");
+                    break;
+                };
+                let message = match message {
+                    Ok(message) => message,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "zigbee transport reported a failure");
+                        continue;
+                    }
+                };
+                let frame = ZigbeeFrame {
+                    topic: message.topic,
+                    payload: message.payload,
+                    retained: message.retained,
+                };
+                let mut shell = shared.shell.lock().await;
+                match shared.codec.decode_frame(&shell.pure, frame) {
+                    Ok((next, deltas)) => {
+                        shell.pure = next;
+                        apply_deltas(&rt, &mut shell, &deltas);
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "zigbee frame rejected");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Applies one batch of deltas, mounting things on first sight and suppressing unchanged state.
+fn apply_deltas(rt: &AdapterRuntime<ZigbeeShared>, shell: &mut ShellState, deltas: &[ThingDelta]) {
+    for delta in deltas {
+        match delta {
+            ThingDelta::Upsert {
+                key,
+                schemas,
+                state,
+            } => {
+                let Some(primary) = schemas.first() else {
+                    continue;
+                };
+                let Ok(schema_name) = SchemaName::parse(primary.as_str()) else {
+                    continue;
+                };
+                let Some(mounted) = ensure_mounted(rt, shell, key, schemas) else {
+                    continue;
+                };
+                if mounted.last.as_ref() == Some(state) {
+                    continue;
+                }
+                match mounted.handle.emit(schema_name, state.clone()) {
+                    Ok(_) => mounted.last = Some(state.clone()),
+                    Err(err) => {
+                        tracing::warn!(
+                            key = %key,
+                            error = %err,
+                            "zigbee state emit refused; a Critical thing must be pinned by the host"
+                        );
+                    }
+                }
+            }
+            ThingDelta::Emit {
+                key,
+                schema,
+                payload,
+            } => {
+                let Ok(schema_name) = SchemaName::parse(schema.as_str()) else {
+                    continue;
+                };
+                let Some(mounted) = ensure_mounted(rt, shell, key, std::slice::from_ref(schema))
+                else {
+                    continue;
+                };
+                if let Err(err) = mounted.handle.emit(schema_name, payload.clone()) {
+                    tracing::warn!(key = %key, error = %err, "zigbee event emit refused");
+                }
+            }
+            ThingDelta::Remove { key } => {
+                shell.mounted.remove(key.as_str());
+            }
+        }
+    }
+}
+
+/// Mounts `key` on first sight and returns its tracked thing.
+fn ensure_mounted<'a>(
+    rt: &AdapterRuntime<ZigbeeShared>,
+    shell: &'a mut ShellState,
+    key: &ThingKey,
+    schemas: &[SchemaTag],
+) -> Option<&'a mut MountedThing> {
+    if !shell.mounted.contains_key(key.as_str()) {
+        let emitted: Vec<SchemaName> = schemas
+            .iter()
+            .filter_map(|tag| SchemaName::parse(tag.as_str()).ok())
+            .collect();
+        if emitted.is_empty() {
+            return None;
+        }
+        let accepted = accepted_schemas(key, &emitted);
+        let path = thing_path(rt, key)?;
+        match rt.mount_thing(path, emitted, accepted) {
+            Ok(handle) => {
+                shell.mounted.insert(
+                    key.as_str().to_string(),
+                    MountedThing { handle, last: None },
+                );
+            }
+            Err(err) => {
+                tracing::warn!(key = %key, error = %err, "zigbee thing could not be mounted");
+                return None;
+            }
+        }
+    }
+    shell.mounted.get_mut(key.as_str())
+}
+
+/// The schemas a thing accepts a command on.
+fn accepted_schemas(key: &ThingKey, emitted: &[SchemaName]) -> Vec<SchemaName> {
+    let Some((_, capability)) = parse_capability_key(key) else {
+        return Vec::new();
+    };
+    if !capability.is_commandable() {
+        return Vec::new();
+    }
+    let schema = SchemaName::parse(capability.schema_tag()).ok();
+    match schema {
+        Some(schema) if emitted.contains(&schema) => vec![schema],
+        _ => Vec::new(),
+    }
+}
+
+/// The absolute path of one thing under the adapter's owned prefix.
+fn thing_path(rt: &AdapterRuntime<ZigbeeShared>, key: &ThingKey) -> Option<String> {
+    let prefix = rt
+        .ctx()
+        .manifest()
+        .owned_prefix
+        .as_str()
+        .trim_end_matches('/');
+    let path = format!("{prefix}/{key}");
+    Path::new(path.as_str()).ok()?;
+    Some(path)
+}
+
+/// Recovers the relative key of an inbound request path.
+fn key_from_path(prefix: &str, path: &str) -> Option<ThingKey> {
+    let prefix = prefix.trim_end_matches('/');
+    let rest = path.strip_prefix(prefix)?.trim_start_matches('/');
+    if rest.is_empty() {
+        return None;
+    }
+    ThingKey::new(rest).ok()
+}
+
+/// Turns one inbound request into a publish, or into a correlated error.
+async fn handle_command(req: RequestContext<ZigbeeShared>) -> SdkResult<HandlerResponse> {
+    let shared = req.state_arc();
+    let prefix = req
+        .runtime
+        .ctx()
+        .manifest()
+        .owned_prefix
+        .as_str()
+        .to_string();
+    let key = key_from_path(&prefix, req.path().as_str())
+        .ok_or_else(|| SdkError::handler("invalid_key", "request path names no thing"))?;
+    let command = ZigbeeCommand {
+        schema: SchemaTag::new(req.schema().as_str())
+            .map_err(|err| SdkError::handler("invalid_schema", err.to_string()))?,
+        payload: req.payload().clone(),
+    };
+
+    let frame = {
+        let shell = shared.shell.lock().await;
+        if !shell.mounted.contains_key(key.as_str()) {
+            return Err(SdkError::handler(
+                "unknown_thing",
+                format!("thing '{key}' is not mounted"),
+            ));
+        }
+        shared
+            .codec
+            .encode_command(&shell.pure, &key, command)
+            .map_err(|err| SdkError::handler(algebra_code(&err), err.to_string()))?
+    };
+
+    tokio::time::timeout(
+        shared.publish_timeout,
+        shared
+            .transport
+            .publish(&frame.topic, &frame.payload, frame.retained),
+    )
+    .await
+    .map_err(|_| SdkError::Timeout("zigbee publish timed out".to_string()))?
+    .map_err(|err| SdkError::Protocol(err.to_string()))?;
+
+    Ok(HandlerResponse::with_schema(
+        adapter_ack_name(),
+        json!({ "ok": true }),
+    ))
+}
+
+/// The machine-readable code an algebra failure answers with.
+fn algebra_code(err: &AlgebraError) -> &'static str {
+    match err {
+        AlgebraError::UnsupportedCommand { .. } => "unsupported_command",
+        AlgebraError::UnknownThing { .. } => "unknown_thing",
+        AlgebraError::UnexpectedStatus { .. } => "unexpected_status",
+        AlgebraError::Decode { .. } => "decode_failed",
+        AlgebraError::Encode { .. } => "encode_failed",
+        AlgebraError::InvalidKey { .. }
+        | AlgebraError::InvalidSchemaTag { .. }
+        | AlgebraError::InvalidHttpSpec { .. } => "invalid_command",
+    }
+}
+
+/// Builds a message the transport seam understands from a frame the codec produced.
+#[must_use]
+pub fn frame_to_message(frame: ZigbeeFrame) -> ZigbeeMessage {
+    ZigbeeMessage {
+        topic: frame.topic,
+        payload: frame.payload,
+        retained: frame.retained,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::ChannelTransport;
+
+    #[test]
+    fn default_configuration_validates() {
+        let config = ZigbeeConfig::new().expect("defaults are valid");
+        assert_eq!(config.name, DEFAULT_ADAPTER_NAME);
+        assert_eq!(config.owned_prefix, DEFAULT_OWNED_PREFIX);
+        assert_eq!(config.topic_prefix, DEFAULT_TOPIC_PREFIX);
+        assert_eq!(
+            config.codec().expect("codec").prefix(),
+            DEFAULT_TOPIC_PREFIX
+        );
+    }
+
+    #[test]
+    fn reserved_and_root_prefixes_are_rejected() {
+        for prefix in [
+            "/",
+            "/system",
+            "/system/bus",
+            "/adapters/x",
+            "/principals/a",
+            "/agents/b",
+        ] {
+            let err = ZigbeeConfig::default()
+                .with_owned_prefix(prefix)
+                .validate()
+                .expect_err("reserved prefix must be rejected");
+            assert!(matches!(err, SdkError::Protocol(_) | SdkError::Core(_)));
+        }
+        assert!(ZigbeeConfig::default()
+            .with_owned_prefix("zigbee")
+            .validate()
+            .is_err());
+    }
+
+    #[test]
+    fn unusable_names_prefixes_and_bounds_are_rejected() {
+        assert!(ZigbeeConfig::default().with_name("").validate().is_err());
+        assert!(ZigbeeConfig::default().with_name("a/b").validate().is_err());
+        assert!(ZigbeeConfig::default()
+            .with_topic_prefix("zigbee2mqtt/bridge")
+            .validate()
+            .is_err());
+        assert!(ZigbeeConfig::default()
+            .with_topic_prefix("zig+#")
+            .validate()
+            .is_err());
+        assert!(ZigbeeConfig::default()
+            .with_limits(0, 8, 8)
+            .validate()
+            .is_err());
+        assert!(ZigbeeConfig::default()
+            .with_publish_timeout(Duration::from_millis(0))
+            .validate()
+            .is_err());
+    }
+
+    #[test]
+    fn declared_devices_mount_one_thing_per_capability() {
+        let config = ZigbeeConfig::default().with_declared_devices([DeclaredDevice::new(
+            "Front Door",
+            [ZigbeeCapability::Lock, ZigbeeCapability::Battery],
+        )]);
+        let things = config.declared_things().expect("declared things");
+        let paths: Vec<&str> = things.iter().map(|(path, _, _)| path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/zigbee/front-door/availability",
+                "/zigbee/front-door/lock",
+                "/zigbee/front-door/battery",
+            ]
+        );
+        // A lock accepts commands; a battery reading does not.
+        assert_eq!(things[1].2.len(), 1);
+        assert!(things[2].2.is_empty());
+        assert!(things[0].2.is_empty());
+    }
+
+    #[test]
+    fn colliding_declared_devices_are_rejected() {
+        let config = ZigbeeConfig::default().with_declared_devices([
+            DeclaredDevice::new("Lamp", [ZigbeeCapability::Switch]),
+            DeclaredDevice::new("lamp", [ZigbeeCapability::Switch]),
+        ]);
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn duplicate_declarations_collapse() {
+        let config = ZigbeeConfig::default().with_declared_devices([
+            DeclaredDevice::new("lamp", [ZigbeeCapability::Switch]),
+            DeclaredDevice::new("lamp", [ZigbeeCapability::Brightness]),
+        ]);
+        assert_eq!(config.declared_devices.len(), 1);
+        assert_eq!(config.declared_devices[0].capabilities.len(), 1);
+    }
+
+    #[test]
+    fn an_empty_declaration_is_rejected() {
+        let config = ZigbeeConfig::default()
+            .with_declared_devices([DeclaredDevice::new("lamp", Vec::new())]);
+        assert!(config.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn an_adapter_builds_over_a_channel_transport() {
+        let (transport, _inbound, _outbound) = ChannelTransport::pair();
+        let adapter = ZigbeeAdapter::new(ZigbeeConfig::new().expect("config"), Arc::new(transport))
+            .expect("adapter builds");
+        let manifest = adapter.manifest();
+        assert_eq!(manifest.name, DEFAULT_ADAPTER_NAME);
+        assert_eq!(manifest.principal.as_str(), "/adapters/zigbee");
+        assert!(manifest
+            .schemas_emitted
+            .iter()
+            .any(|schema| schema.as_str() == "lock@1"));
+        assert!(manifest
+            .schemas_accepted
+            .iter()
+            .any(|schema| schema.as_str() == "switch@1"));
+        assert!(!manifest
+            .schemas_accepted
+            .iter()
+            .any(|schema| schema.as_str() == "battery@1"));
+    }
+
+    #[test]
+    fn keys_are_recovered_from_request_paths() {
+        assert_eq!(
+            key_from_path("/zigbee", "/zigbee/lamp/switch").map(|key| key.to_string()),
+            Some("lamp/switch".to_string())
+        );
+        assert_eq!(key_from_path("/zigbee", "/zigbee"), None);
+        assert_eq!(key_from_path("/zigbee", "/other/lamp"), None);
+        assert_eq!(key_from_path("/zigbee", "/zigbee/../escape"), None);
+    }
+}

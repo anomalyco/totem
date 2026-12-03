@@ -1,0 +1,29 @@
+[package]
+name = "totem-adapter-sonos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room local Sonos UPnP/SOAP audio adapter: a pure functional codec (SSDP, SOAP AVTransport/RenderingControl/ZoneGroupTopology, GENA LastChange) plus a thin async HTTP/GENA shell that maps speakers to media_player@1 with TTS/doorbell/intercom announcements."
+
+[features]
+default = ["host"]
+host = ["dep:async-trait", "dep:axum", "dep:reqwest", "dep:tokio"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }
+totem-adapter-media = { path = "../totem-adapter-media", default-features = false }
+async-trait = { workspace = true, optional = true }
+axum = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+axum.workspace = true
+tokio.workspace = true
+# The `host` feature of the media adapter is enabled for tests only, so a test can assert this
+# crate's `media_player@1` descriptor is identical to the one the media adapter registers. The
+# core refuses a second registration of one schema name that disagrees with the first.
+totem-adapter-media = { path = "../totem-adapter-media", features = ["host"] }

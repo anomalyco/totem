@@ -63,13 +63,15 @@ use totem_adapter_homekit_controller::{
 };
 use totem_adapter_hue::{HueAdapter, HueAdapterConfig};
 use totem_adapter_insteon::{InsteonAdapter, InsteonConfig, SerialPortTransport};
+use totem_adapter_lifx::{LifxAdapter, LifxAdapterConfig};
 use totem_adapter_lutron::{build_lutron_tls_adapter, leap_tls_config, LutronConfig};
 use totem_adapter_matter::{build_matter_adapter, MatterConfig};
 use totem_adapter_media::{
     build_media_http_adapter, HttpJsonMediaTransport, HttpMediaAuth, MediaConfig, MediaEgress,
 };
 use totem_adapter_mqtt::{
-    MqttAdapter, MqttAdapterConfig, MqttTransport, RumqttcConfig, RumqttcTransport,
+    MqttAdapter, MqttAdapterConfig, MqttMessage, MqttTransport, MqttTransportEvent, QoS,
+    RumqttcConfig, RumqttcTransport,
 };
 use totem_adapter_notify::{
     build_notify_adapter, MockSink, NotifyAdapterConfig, NotifySink, NtfySink, PushoverSink,
@@ -82,11 +84,15 @@ use totem_adapter_recorder::{
 use totem_adapter_sdk::{EgressPolicy, HttpClient, HttpClientConfig};
 use totem_adapter_setup::{SetupAdapter, SetupAdapterConfig};
 use totem_adapter_shelly::{build_shelly_adapter_with_broker, ShellyConfig, ShellyFamily};
+use totem_adapter_sonos::{build_sonos_adapter, SonosConfig, SpeakerEndpoint};
 use totem_adapter_state::{
     restore_state_into_bus, StartupRestoreReport, StateAdapter, StateConfig, StateStorage,
     StateStore,
 };
 use totem_adapter_sun::{build_sun_adapter, SolarCoordinates, SunConfig};
+use totem_adapter_tplink::{
+    build_tplink_adapter_with_vault, PowerUnit, TplinkConfig, TplinkFamily, TplinkTransport,
+};
 use totem_adapter_vault::{
     DisabledOAuthRefresher, EgressBroker, EgressBrokerConfig, OAuthBroker, SystemDnsResolver,
     VaultAdapter, VaultStore,
@@ -97,6 +103,11 @@ use totem_adapter_voice::{
     TtsConfig, VoiceSatellite, VoiceSatelliteConfig, WakeSource, WhisperHttpBackend,
 };
 use totem_adapter_weather::{build_weather_adapter, WeatherConfig, WeatherProvider};
+use totem_adapter_wled::{build_wled_adapter, WledConfig};
+use totem_adapter_zigbee::{
+    build_zigbee_adapter, DeclaredDevice, ZigbeeCapability, ZigbeeConfig, ZigbeeMessage,
+    ZigbeeTransport, ZigbeeTransportError,
+};
 use totem_adapter_zwave::{build_zwave_adapter, ZwaveConfig};
 use totem_core::{
     Adapter, AdapterManifest, AdapterStatus, BusAction, CoreError, EgressRule, EventBus, Grant,
@@ -674,6 +685,32 @@ impl DaemonRuntime {
         if let Some(section) = config.voice.as_ref().filter(|section| section.enabled) {
             start_voice_adapters(&supervisor, grants.as_ref(), section).await?;
             enabled_adapters.push("voice");
+        }
+
+        if let Some(section) = config.zigbee.as_ref().filter(|section| section.enabled) {
+            start_zigbee_adapter(&supervisor, grants.as_ref(), section).await?;
+            enabled_adapters.push("zigbee");
+        }
+
+        if let Some(section) = config.sonos.as_ref().filter(|section| section.enabled) {
+            start_sonos_adapter(&supervisor, grants.as_ref(), section).await?;
+            enabled_adapters.push("sonos");
+        }
+
+        if let Some(section) = config.tplink.as_ref().filter(|section| section.enabled) {
+            start_tplink_adapters(&supervisor, grants.as_ref(), section, vault_store.as_ref())
+                .await?;
+            enabled_adapters.push("tplink");
+        }
+
+        if let Some(section) = config.wled.as_ref().filter(|section| section.enabled) {
+            start_wled_adapters(&supervisor, grants.as_ref(), section).await?;
+            enabled_adapters.push("wled");
+        }
+
+        if let Some(section) = config.lifx.as_ref().filter(|section| section.enabled) {
+            start_lifx_adapter(&supervisor, grants.as_ref(), section).await?;
+            enabled_adapters.push("lifx");
         }
 
         if let Some(federation) = config.federation.as_ref() {
@@ -2081,6 +2118,345 @@ async fn start_media_adapter(
                 .map_err(|err| CoreError::Adapter(err.to_string()))
         },
         "media",
+    )
+    .await?;
+    Ok(())
+}
+
+/// A [`ZigbeeTransport`] over the MQTT client the daemon already owns.
+///
+/// The Zigbee adapter is a pure codec that expects a host-owned broker
+/// connection; this is that connection. It performs no filtering of its own:
+/// every topic filter comes from the codec, and every published topic and
+/// payload comes from a command the codec already encoded.
+struct MqttZigbeeTransport {
+    inner: Arc<dyn MqttTransport>,
+}
+
+#[async_trait]
+impl ZigbeeTransport for MqttZigbeeTransport {
+    async fn subscribe(&self, topic_filter: &str) -> Result<(), ZigbeeTransportError> {
+        self.inner
+            .subscribe(topic_filter, QoS::AtLeastOnce)
+            .await
+            .map_err(|err| ZigbeeTransportError::Rejected(err.to_string()))
+    }
+
+    async fn next_message(&self) -> Option<Result<ZigbeeMessage, ZigbeeTransportError>> {
+        loop {
+            match self.inner.next_event().await {
+                // The broker is gone for good: the codec's run loop stops.
+                None => return None,
+                Some(MqttTransportEvent::Message(message)) => {
+                    return Some(Ok(ZigbeeMessage {
+                        topic: message.topic,
+                        payload: message.payload,
+                        retained: message.retain,
+                    }));
+                }
+                // A (re)connection is not a message; keep waiting for one.
+                Some(MqttTransportEvent::Connected) => continue,
+                Some(MqttTransportEvent::Disconnected { reason }) => {
+                    return Some(Err(ZigbeeTransportError::Io(reason)));
+                }
+            }
+        }
+    }
+
+    async fn publish(
+        &self,
+        topic: &str,
+        payload: &[u8],
+        retain: bool,
+    ) -> Result<(), ZigbeeTransportError> {
+        self.inner
+            .publish(MqttMessage {
+                topic: topic.to_string(),
+                payload: payload.to_vec(),
+                qos: QoS::AtLeastOnce,
+                retain,
+            })
+            .await
+            .map_err(|err| ZigbeeTransportError::Rejected(err.to_string()))
+    }
+}
+
+async fn start_zigbee_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::ZigbeeSection,
+) -> Result<(), DaemonError> {
+    let mut transport_config = RumqttcConfig::new(
+        section.client_id.trim().to_string(),
+        section.host.trim().to_string(),
+        section.port,
+    );
+    if let (Some(username), Some(password)) = (section.username.clone(), section.password.clone()) {
+        transport_config = transport_config.with_credentials(username, password);
+    }
+    let mqtt: Arc<dyn MqttTransport> = Arc::new(RumqttcTransport::connect(transport_config));
+    let transport: Arc<dyn ZigbeeTransport> = Arc::new(MqttZigbeeTransport { inner: mqtt });
+
+    let mut config = ZigbeeConfig::new()
+        .map_err(|err| adapter_failed("zigbee", err))?
+        .with_name(section.name.trim())
+        .with_owned_prefix(section.owned_prefix.trim())
+        .with_topic_prefix(section.topic_prefix.trim())
+        .with_egress_rule(EgressRule::LocalOnly {
+            cidrs: section.allowed_cidrs.clone(),
+        })
+        .with_publish_timeout(Duration::from_secs(section.publish_timeout_secs.max(1)));
+    if !section.declared_devices.is_empty() {
+        let declared = section.declared_devices.iter().map(|device| {
+            DeclaredDevice::new(
+                device.friendly_name.trim(),
+                device
+                    .capabilities
+                    .iter()
+                    .filter_map(|capability| ZigbeeCapability::from_key_segment(capability.trim())),
+            )
+        });
+        config = config.with_declared_devices(declared);
+    }
+
+    let adapter = Arc::new(
+        build_zigbee_adapter(config, transport).map_err(|err| adapter_failed("zigbee", err))?,
+    );
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&adapter) as Arc<dyn Adapter>)?;
+    wait_adapter_ready(
+        supervisor,
+        &principal,
+        async { adapter.wait_ready().await.map_err(CoreError::from) },
+        "zigbee",
+    )
+    .await?;
+    Ok(())
+}
+
+async fn start_sonos_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::SonosSection,
+) -> Result<(), DaemonError> {
+    let callback_bind: SocketAddr = section.callback_bind.trim().parse().map_err(|err| {
+        adapter_failed("sonos", format!("sonos.callback_bind is unusable: {err}"))
+    })?;
+    let speakers = section.speakers.iter().map(|speaker| {
+        SpeakerEndpoint::new(speaker.id.trim(), speaker.host.trim()).with_port(speaker.port)
+    });
+    let mut config = SonosConfig::new(speakers)
+        .map_err(|err| adapter_failed("sonos", err))?
+        .with_name(section.name.trim())
+        .with_owned_prefix(section.owned_prefix.trim())
+        .with_callback(callback_bind, section.callback_host.trim())
+        .with_events(section.subscribe_events)
+        .with_poll_interval(Duration::from_secs(section.poll_interval_secs.max(1)))
+        .with_request_timeout(Duration::from_secs(section.request_timeout_secs.max(1)))
+        .with_egress_cidrs(
+            section
+                .allowed_cidrs
+                .iter()
+                .map(|cidr| cidr.trim().to_string()),
+        );
+    for host in &section.allowed_uri_hosts {
+        config = config.with_allowed_uri_host(host.trim());
+    }
+
+    let adapter =
+        Arc::new(build_sonos_adapter(config).map_err(|err| adapter_failed("sonos", err))?);
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&adapter) as Arc<dyn Adapter>)?;
+    wait_adapter_ready(
+        supervisor,
+        &principal,
+        async { adapter.wait_ready().await.map_err(CoreError::from) },
+        "sonos",
+    )
+    .await?;
+    Ok(())
+}
+
+async fn start_tplink_adapters(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::TplinkSection,
+    vault_store: Option<&Arc<VaultStore>>,
+) -> Result<(), DaemonError> {
+    // A KLAP credential is resolved from the Vault, so the shared store is handed
+    // to every device. Without a configured Vault this is an empty in-memory
+    // store and a KLAP device fails closed with `credentials_unavailable`.
+    let vault = vault_store
+        .cloned()
+        .unwrap_or_else(|| Arc::new(VaultStore::in_memory()));
+    for device in &section.devices {
+        let transport = match device.transport.trim() {
+            "kasa" => TplinkTransport::Kasa,
+            "klap" => TplinkTransport::Klap,
+            other => {
+                return Err(adapter_failed(
+                    "tplink",
+                    format!("unsupported tplink transport '{other}'"),
+                ));
+            }
+        };
+        let mut config = TplinkConfig::new(transport, device.host.trim())
+            .map_err(|err| adapter_failed("tplink", err))?
+            .with_name(device.name.trim())
+            .with_owned_prefix(device.owned_prefix.trim())
+            .with_egress_cidrs(
+                device
+                    .allowed_cidrs
+                    .iter()
+                    .map(|cidr| cidr.trim().to_string()),
+            )
+            .with_poll_interval(Duration::from_secs(device.poll_interval_secs.max(1)))
+            .with_request_timeout(Duration::from_secs(device.request_timeout_secs.max(1)));
+        // Port `0` in configuration means "the transport's default port", which
+        // `TplinkConfig::new` has already applied.
+        if device.port != 0 {
+            config = config.with_port(device.port);
+        }
+        if device.kasa_udp {
+            config = config.with_kasa_udp();
+        }
+        if device.transition_ms > 0 {
+            config = config.with_transition_ms(device.transition_ms);
+        }
+        if let Some(family) = device.family.as_deref() {
+            config = config.with_family(match family.trim() {
+                "plug" => TplinkFamily::Plug,
+                "outlet" => TplinkFamily::Outlet,
+                "dimmer" => TplinkFamily::Dimmer,
+                "bulb" => TplinkFamily::Bulb,
+                other => {
+                    return Err(adapter_failed(
+                        "tplink",
+                        format!("unsupported tplink family '{other}'"),
+                    ));
+                }
+            });
+        }
+        if let Some(unit) = device.power_unit.as_deref() {
+            config = config.with_power_unit(match unit.trim() {
+                "milliwatts" => PowerUnit::Milliwatts,
+                "watts" => PowerUnit::Watts,
+                other => {
+                    return Err(adapter_failed(
+                        "tplink",
+                        format!("unsupported tplink power_unit '{other}'"),
+                    ));
+                }
+            });
+        }
+        if let Some(handle) = device
+            .secret_handle
+            .as_deref()
+            .map(str::trim)
+            .filter(|handle| !handle.is_empty())
+        {
+            config = config
+                .with_secret_handle(handle)
+                .map_err(|err| adapter_failed("tplink", err))?;
+        }
+
+        let app = build_tplink_adapter_with_vault(config, Arc::clone(&vault))
+            .map_err(|err| adapter_failed("tplink", err))?;
+        let principal =
+            start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+        wait_adapter_ready(
+            supervisor,
+            &principal,
+            async { app.wait_ready().await.map_err(CoreError::from) },
+            "tplink",
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn start_wled_adapters(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::WledSection,
+) -> Result<(), DaemonError> {
+    for device in &section.devices {
+        let mut config = WledConfig::new(device.device_base_url.trim())
+            .map_err(|err| adapter_failed("wled", err))?
+            .with_name(device.name.trim())
+            .with_owned_prefix(device.owned_prefix.trim())
+            .with_egress_cidrs(
+                device
+                    .allowed_cidrs
+                    .iter()
+                    .map(|cidr| cidr.trim().to_string()),
+            )
+            .with_websocket(device.websocket)
+            .with_poll_interval(Duration::from_secs(device.poll_interval_secs.max(1)))
+            .with_request_timeout(Duration::from_secs(device.request_timeout_secs.max(1)))
+            .with_connect_timeout(Duration::from_secs(device.connect_timeout_secs.max(1)));
+        if !device.initial_segments.is_empty() {
+            config = config
+                .with_initial_segments(device.initial_segments.iter().copied())
+                .map_err(|err| adapter_failed("wled", err))?;
+        }
+
+        let app = Arc::new(build_wled_adapter(config).map_err(|err| adapter_failed("wled", err))?);
+        let principal =
+            start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+        wait_adapter_ready(
+            supervisor,
+            &principal,
+            async { app.wait_ready().await.map_err(CoreError::from) },
+            "wled",
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn start_lifx_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::LifxSection,
+) -> Result<(), DaemonError> {
+    let config = LifxAdapterConfig::new()
+        .with_name(section.name.trim())
+        .with_owned_prefix(section.owned_prefix.trim())
+        .with_bind_addr(section.bind_addr.trim())
+        .with_broadcast_addr(section.broadcast_addr.trim())
+        .with_static_targets(
+            section
+                .static_targets
+                .iter()
+                .map(|target| target.trim().to_string()),
+        )
+        .with_transition_ms(section.transition_ms)
+        .with_intervals(
+            Duration::from_secs(section.discovery_interval_secs.max(1)),
+            Duration::from_secs(section.poll_interval_secs.max(1)),
+        )
+        .with_request_budget(
+            Duration::from_millis(section.request_timeout_ms.max(1)),
+            section.max_retries,
+        )
+        .with_discovery_wait(Duration::from_secs(section.discovery_wait_secs.max(1)))
+        .with_allowed_cidrs(
+            section
+                .allowed_cidrs
+                .iter()
+                .map(|cidr| cidr.trim().to_string()),
+        );
+
+    let adapter = LifxAdapter::build(config).map_err(|err| adapter_failed("lifx", err))?;
+    let app = adapter.app();
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+    wait_adapter_ready(
+        supervisor,
+        &principal,
+        async { app.wait_ready().await.map_err(CoreError::from) },
+        "lifx",
     )
     .await?;
     Ok(())

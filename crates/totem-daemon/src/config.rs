@@ -5,6 +5,7 @@
 //!
 //! - Every field in [`SECRET_FIELDS`] — `daemon.root_token`, `vault.passphrase`,
 //!   `ha_bridge.token`, `hue.application_key`, `mqtt.password`,
+//!   `zigbee.password`,
 //!   `federation.edge.bearer_token`, `homekit.setup_code`,
 //!   `homekit_controller.setup_code`, `esphome.encryption_key` and
 //!   `backup.passphrase` — must be an `${ENV_VAR}` placeholder expanded from the
@@ -15,8 +16,9 @@
 //! - The dedicated handle fields `aladdin.secret_handle`,
 //!   `notify.channels[].secret_handle`,
 //!   `notify.channels[].user_secret_handle`, `shelly.devices[].secret_handle`,
-//!   `media.secret_handle`, `calendar.secret_handle` and
-//!   `camera.cameras[].secret_handle` must instead be opaque `secret://`
+//!   `media.secret_handle`, `calendar.secret_handle`,
+//!   `camera.cameras[].secret_handle` and `tplink.devices[].secret_handle`
+//!   must instead be opaque `secret://`
 //!   Vault references: the cleartext stays in the sealed Vault and only the
 //!   reference is written here.
 //!
@@ -61,6 +63,7 @@ const SECRET_FIELDS: &[&[&str]] = &[
     &["ha_bridge", "token"],
     &["hue", "application_key"],
     &["mqtt", "password"],
+    &["zigbee", "password"],
     &["federation", "edge", "bearer_token"],
     &["homekit", "setup_code"],
     &["homekit_controller", "setup_code"],
@@ -99,7 +102,7 @@ const REDACTED: &str = "[REDACTED]";
 /// `hue`, `lutron`, `insteon`, `homekit`, `homekit_controller`, `mqtt`,
 /// `esphome`, `zwave`, `matter`, `aladdin`, `federation.hub`,
 /// `federation.edge`, `config`, `backup`, `helpers`, `shelly`, `media`,
-/// `camera` and `voice`.
+/// `camera`, `voice`, `zigbee`, `sonos`, `tplink`, `wled` and `lifx`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SafetyProfile {
@@ -456,6 +459,16 @@ pub struct DaemonConfig {
     pub camera: Option<CameraSection>,
     /// Optional four-stage voice pipeline section.
     pub voice: Option<VoiceSection>,
+    /// Optional Zigbee2MQTT Adapter section.
+    pub zigbee: Option<ZigbeeSection>,
+    /// Optional Sonos UPnP/SOAP Adapter section.
+    pub sonos: Option<SonosSection>,
+    /// Optional TP-Link Kasa / Tapo Adapter section.
+    pub tplink: Option<TplinkSection>,
+    /// Optional WLED Adapter section.
+    pub wled: Option<WledSection>,
+    /// Optional LIFX LAN UDP Adapter section.
+    pub lifx: Option<LifxSection>,
 }
 
 impl DaemonConfig {
@@ -531,7 +544,8 @@ log_level = "info"
 #                           insteon, homekit, homekit_controller, mqtt, esphome,
 #                           zwave, matter, aladdin, federation.hub,
 #                           federation.edge, config, backup, helpers, shelly,
-#                           media, camera, voice) fails validation.
+#                           media, camera, voice, zigbee, sonos, tplink, wled,
+#                           lifx) fails validation.
 safety_profile = "standard"
 
 [vault]
@@ -1151,6 +1165,26 @@ max_discovered_candidates = 128
             validate_voice_section(section)?;
         }
 
+        if let Some(section) = &self.zigbee {
+            validate_zigbee_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.sonos {
+            validate_sonos_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.tplink {
+            validate_tplink_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.wled {
+            validate_wled_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.lifx {
+            validate_lifx_section(section, &mut adapter_names)?;
+        }
+
         require_vault_for_secret_handles(self)?;
 
         Ok(())
@@ -1196,6 +1230,15 @@ fn require_vault_for_secret_handles(config: &DaemonConfig) -> Result<(), ConfigE
             .any(|camera| secret_handle_of(camera.secret_handle.as_deref()).is_some())
         {
             declared.push("camera.cameras[].secret_handle");
+        }
+    }
+    if let Some(section) = config.tplink.as_ref().filter(|section| section.enabled) {
+        if section
+            .devices
+            .iter()
+            .any(|device| secret_handle_of(device.secret_handle.as_deref()).is_some())
+        {
+            declared.push("tplink.devices[].secret_handle");
         }
     }
     if declared.is_empty() {
@@ -1989,6 +2032,352 @@ fn validate_media_section(
     Ok(())
 }
 
+/// Requires a non-empty list of strictly local CIDRs.
+///
+/// Every one of these Adapters reaches a device on the house network only, so a
+/// configuration that names no CIDR, or one that is not strictly local, is
+/// refused rather than silently given a wider egress than the operator asked for.
+fn require_strictly_local_cidrs(field: &str, cidrs: &[String]) -> Result<(), ConfigError> {
+    if cidrs.is_empty() {
+        return Err(ConfigError::Validation(format!(
+            "{field} must not be empty: this Adapter is only reachable on a strictly local network"
+        )));
+    }
+    for cidr in cidrs {
+        if !is_strictly_local_cidr(cidr) {
+            return Err(ConfigError::Validation(format!(
+                "{field} entry '{cidr}' is not a strictly local CIDR"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Requires a `host:port` socket address whose IP is strictly local.
+fn require_local_socket_addr(value: &str, field: &str) -> Result<(), ConfigError> {
+    let addr: SocketAddr = value.trim().parse().map_err(|err| {
+        ConfigError::Validation(format!("{field} must be a host:port socket address: {err}"))
+    })?;
+    let cidr = if addr.ip().is_ipv4() {
+        format!("{}/32", addr.ip())
+    } else {
+        format!("{}/128", addr.ip())
+    };
+    if !is_strictly_local_cidr(&cidr) {
+        return Err(ConfigError::Validation(format!(
+            "{field} must be a strictly local address"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_zigbee_section(
+    section: &ZigbeeSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    if !section.enabled {
+        return Ok(());
+    }
+    require_adapter_name(&section.name, "zigbee.name", adapter_names)?;
+    require_owned_prefix_outside_reserved(&section.owned_prefix, "zigbee.owned_prefix")?;
+    require_totem_path(&section.owned_prefix, "zigbee.owned_prefix")?;
+    require_non_empty(&section.topic_prefix, "zigbee.topic_prefix")?;
+    require_non_empty(&section.host, "zigbee.host")?;
+    require_non_empty(&section.client_id, "zigbee.client_id")?;
+    if section.password.is_some()
+        && section
+            .username
+            .as_deref()
+            .is_none_or(|username| username.trim().is_empty())
+    {
+        return Err(ConfigError::Validation(
+            "zigbee.username must be set when zigbee.password is configured".to_string(),
+        ));
+    }
+    if section.port == 0 {
+        return Err(ConfigError::Validation(
+            "zigbee.port must be greater than zero".to_string(),
+        ));
+    }
+    if section.publish_timeout_secs == 0 {
+        return Err(ConfigError::Validation(
+            "zigbee.publish_timeout_secs must be greater than zero".to_string(),
+        ));
+    }
+    require_strictly_local_cidrs("zigbee.allowed_cidrs", &section.allowed_cidrs)?;
+
+    let mut friendly_names: HashSet<String> = HashSet::new();
+    for (index, device) in section.declared_devices.iter().enumerate() {
+        let field = format!("zigbee.declared_devices[{index}]");
+        require_non_empty(&device.friendly_name, &format!("{field}.friendly_name"))?;
+        if !friendly_names.insert(device.friendly_name.trim().to_string()) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.friendly_name duplicates another declared Zigbee device"
+            )));
+        }
+        if device.capabilities.is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "{field}.capabilities must not be empty"
+            )));
+        }
+        for capability in &device.capabilities {
+            if totem_adapter_zigbee::ZigbeeCapability::from_key_segment(capability.trim()).is_none()
+            {
+                return Err(ConfigError::Validation(format!(
+                    "{field}.capabilities entry '{capability}' is not a Zigbee capability key segment"
+                )));
+            }
+        }
+    }
+    if section.declared_devices.len() > MAX_DECLARED_DEVICES {
+        return Err(ConfigError::Validation(format!(
+            "zigbee.declared_devices must declare at most {MAX_DECLARED_DEVICES} devices"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_sonos_section(
+    section: &SonosSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    if !section.enabled {
+        return Ok(());
+    }
+    require_adapter_name(&section.name, "sonos.name", adapter_names)?;
+    require_owned_prefix_outside_reserved(&section.owned_prefix, "sonos.owned_prefix")?;
+    require_totem_path(&section.owned_prefix, "sonos.owned_prefix")?;
+    section
+        .callback_bind
+        .trim()
+        .parse::<SocketAddr>()
+        .map_err(|err| {
+            ConfigError::Validation(format!(
+                "sonos.callback_bind must be a host:port socket address: {err}"
+            ))
+        })?;
+    require_non_empty(&section.callback_host, "sonos.callback_host")?;
+    totem_adapter_sonos::validate_host(section.callback_host.trim()).map_err(|err| {
+        ConfigError::Validation(format!(
+            "sonos.callback_host must be a local address the speakers can reach: {err}"
+        ))
+    })?;
+    if section.poll_interval_secs == 0 {
+        return Err(ConfigError::Validation(
+            "sonos.poll_interval_secs must be greater than zero".to_string(),
+        ));
+    }
+    if section.request_timeout_secs == 0 {
+        return Err(ConfigError::Validation(
+            "sonos.request_timeout_secs must be greater than zero".to_string(),
+        ));
+    }
+    require_strictly_local_cidrs("sonos.allowed_cidrs", &section.allowed_cidrs)?;
+    for host in &section.allowed_uri_hosts {
+        require_non_empty(host, "sonos.allowed_uri_hosts[]")?;
+    }
+
+    if section.speakers.is_empty() {
+        return Err(ConfigError::Validation(
+            "sonos.speakers must not be empty when the Sonos Adapter is enabled".to_string(),
+        ));
+    }
+    if section.speakers.len() > MAX_DECLARED_DEVICES {
+        return Err(ConfigError::Validation(format!(
+            "sonos.speakers must declare at most {MAX_DECLARED_DEVICES} speakers"
+        )));
+    }
+    let mut speaker_ids: HashSet<String> = HashSet::new();
+    for (index, speaker) in section.speakers.iter().enumerate() {
+        let field = format!("sonos.speakers[{index}]");
+        totem_adapter_sonos::validate_speaker_id(speaker.id.trim()).map_err(|err| {
+            ConfigError::Validation(format!("{field}.id is not a usable speaker id: {err}"))
+        })?;
+        if !speaker_ids.insert(speaker.id.trim().to_string()) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.id duplicates another declared speaker"
+            )));
+        }
+        totem_adapter_sonos::validate_host(speaker.host.trim()).map_err(|err| {
+            ConfigError::Validation(format!("{field}.host must be a local address: {err}"))
+        })?;
+        totem_adapter_sonos::validate_port(speaker.port)
+            .map_err(|err| ConfigError::Validation(format!("{field}.port is not usable: {err}")))?;
+    }
+    Ok(())
+}
+
+fn validate_tplink_section(
+    section: &TplinkSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    let mut prefixes: HashSet<String> = HashSet::new();
+    for (index, device) in section.devices.iter().enumerate() {
+        let field = format!("tplink.devices[{index}]");
+        require_flat_secret_handle(
+            device.secret_handle.as_deref(),
+            &format!("{field}.secret_handle"),
+        )?;
+        if !section.enabled {
+            continue;
+        }
+        require_adapter_name(&device.name, &format!("{field}.name"), adapter_names)?;
+        require_one_of(
+            &device.transport,
+            &["kasa", "klap"],
+            &format!("{field}.transport"),
+        )?;
+        require_non_empty(&device.host, &format!("{field}.host"))?;
+        require_owned_prefix_outside_reserved(
+            &device.owned_prefix,
+            &format!("{field}.owned_prefix"),
+        )?;
+        require_totem_path(&device.owned_prefix, &format!("{field}.owned_prefix"))?;
+        if !prefixes.insert(device.owned_prefix.trim().to_string()) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.owned_prefix duplicates another TP-Link device prefix"
+            )));
+        }
+        if let Some(family) = device.family.as_deref() {
+            require_one_of(
+                family,
+                &["plug", "outlet", "dimmer", "bulb"],
+                &format!("{field}.family"),
+            )?;
+        }
+        if let Some(unit) = device.power_unit.as_deref() {
+            require_one_of(
+                unit,
+                &["milliwatts", "watts"],
+                &format!("{field}.power_unit"),
+            )?;
+        }
+        if device.poll_interval_secs == 0 {
+            return Err(ConfigError::Validation(format!(
+                "{field}.poll_interval_secs must be greater than zero"
+            )));
+        }
+        if device.request_timeout_secs == 0 {
+            return Err(ConfigError::Validation(format!(
+                "{field}.request_timeout_secs must be greater than zero"
+            )));
+        }
+        require_strictly_local_cidrs(&format!("{field}.allowed_cidrs"), &device.allowed_cidrs)?;
+    }
+    if section.enabled && section.devices.is_empty() {
+        return Err(ConfigError::Validation(
+            "tplink.devices must not be empty when the TP-Link Adapter is enabled".to_string(),
+        ));
+    }
+    if section.devices.len() > MAX_DECLARED_DEVICES {
+        return Err(ConfigError::Validation(format!(
+            "tplink.devices must declare at most {MAX_DECLARED_DEVICES} devices"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_wled_section(
+    section: &WledSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    let mut prefixes: HashSet<String> = HashSet::new();
+    for (index, device) in section.devices.iter().enumerate() {
+        let field = format!("wled.devices[{index}]");
+        require_url_hygiene(
+            Some(device.device_base_url.as_str()),
+            &format!("{field}.device_base_url"),
+        )?;
+        if !section.enabled {
+            continue;
+        }
+        require_adapter_name(&device.name, &format!("{field}.name"), adapter_names)?;
+        require_endpoint_url(&device.device_base_url, &format!("{field}.device_base_url"))?;
+        require_owned_prefix_outside_reserved(
+            &device.owned_prefix,
+            &format!("{field}.owned_prefix"),
+        )?;
+        require_totem_path(&device.owned_prefix, &format!("{field}.owned_prefix"))?;
+        if !prefixes.insert(device.owned_prefix.trim().to_string()) {
+            return Err(ConfigError::Validation(format!(
+                "{field}.owned_prefix duplicates another WLED device prefix"
+            )));
+        }
+        if device.poll_interval_secs == 0
+            || device.request_timeout_secs == 0
+            || device.connect_timeout_secs == 0
+        {
+            return Err(ConfigError::Validation(format!(
+                "{field} poll_interval_secs, request_timeout_secs and connect_timeout_secs must all be greater than zero"
+            )));
+        }
+        require_strictly_local_cidrs(&format!("{field}.allowed_cidrs"), &device.allowed_cidrs)?;
+        for segment in &device.initial_segments {
+            if *segment > totem_adapter_wled::MAX_SEGMENT_INDEX {
+                return Err(ConfigError::Validation(format!(
+                    "{field}.initial_segments entry {segment} exceeds the maximum segment index"
+                )));
+            }
+        }
+    }
+    if section.enabled && section.devices.is_empty() {
+        return Err(ConfigError::Validation(
+            "wled.devices must not be empty when the WLED Adapter is enabled".to_string(),
+        ));
+    }
+    if section.devices.len() > MAX_DECLARED_DEVICES {
+        return Err(ConfigError::Validation(format!(
+            "wled.devices must declare at most {MAX_DECLARED_DEVICES} devices"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_lifx_section(
+    section: &LifxSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    if !section.enabled {
+        return Ok(());
+    }
+    require_adapter_name(&section.name, "lifx.name", adapter_names)?;
+    require_owned_prefix_outside_reserved(&section.owned_prefix, "lifx.owned_prefix")?;
+    require_totem_path(&section.owned_prefix, "lifx.owned_prefix")?;
+    for (field, value) in [
+        ("lifx.bind_addr", section.bind_addr.as_str()),
+        ("lifx.broadcast_addr", section.broadcast_addr.as_str()),
+    ] {
+        value.trim().parse::<SocketAddr>().map_err(|err| {
+            ConfigError::Validation(format!("{field} must be a host:port socket address: {err}"))
+        })?;
+    }
+    for target in &section.static_targets {
+        require_local_socket_addr(target, "lifx.static_targets[]")?;
+    }
+    if section.transition_ms == 0 {
+        return Err(ConfigError::Validation(
+            "lifx.transition_ms must be greater than zero".to_string(),
+        ));
+    }
+    if section.discovery_interval_secs == 0
+        || section.poll_interval_secs == 0
+        || section.request_timeout_ms == 0
+        || section.discovery_wait_secs == 0
+    {
+        return Err(ConfigError::Validation(
+            "lifx discovery_interval_secs, poll_interval_secs, request_timeout_ms and discovery_wait_secs must all be greater than zero".to_string(),
+        ));
+    }
+    if section.max_retries > totem_adapter_lifx::MAX_RETRY_LIMIT {
+        return Err(ConfigError::Validation(format!(
+            "lifx.max_retries must not exceed {}",
+            totem_adapter_lifx::MAX_RETRY_LIMIT
+        )));
+    }
+    require_strictly_local_cidrs("lifx.allowed_cidrs", &section.allowed_cidrs)?;
+    Ok(())
+}
+
 fn validate_calendar_section(
     section: &CalendarSection,
     adapter_names: &mut HashSet<String>,
@@ -2399,7 +2788,7 @@ fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'static str> {
         .and_then(|federation| federation.edge.as_ref())
         .is_some_and(|edge| edge.enabled);
 
-    let candidates: [(&'static str, bool); 20] = [
+    let candidates: [(&'static str, bool); 25] = [
         ("flows", config.flows.enabled),
         ("hue", config.hue.as_ref().is_some_and(|s| s.enabled)),
         ("lutron", config.lutron.as_ref().is_some_and(|s| s.enabled)),
@@ -2441,6 +2830,11 @@ fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'static str> {
         ("media", config.media.as_ref().is_some_and(|s| s.enabled)),
         ("camera", config.camera.as_ref().is_some_and(|s| s.enabled)),
         ("voice", config.voice.as_ref().is_some_and(|s| s.enabled)),
+        ("zigbee", config.zigbee.as_ref().is_some_and(|s| s.enabled)),
+        ("sonos", config.sonos.as_ref().is_some_and(|s| s.enabled)),
+        ("tplink", config.tplink.as_ref().is_some_and(|s| s.enabled)),
+        ("wled", config.wled.as_ref().is_some_and(|s| s.enabled)),
+        ("lifx", config.lifx.as_ref().is_some_and(|s| s.enabled)),
     ];
 
     candidates
@@ -4109,6 +4503,332 @@ impl Default for MediaSection {
     }
 }
 
+/// One Zigbee device declared before the Adapter signals readiness.
+///
+/// Declaring a device mounts its capability things up front, which is what a
+/// safety-critical thing (`lock`, `cover`, `blind`) needs before it can emit.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct ZigbeeDeclaredDevice {
+    /// The bridge's friendly name for the device, exactly as Zigbee2MQTT reports it.
+    pub friendly_name: String,
+    /// Capabilities to mount, by key segment (`switch`, `color-temp`, `lock`, ...).
+    pub capabilities: Vec<String>,
+}
+
+/// Zigbee2MQTT Adapter settings.
+///
+/// The Adapter is a pure codec over an MQTT connection the daemon owns: it holds
+/// no credential of its own, so a broker password is an `${ENV_VAR}` placeholder
+/// exactly like `mqtt.password`.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct ZigbeeSection {
+    /// Whether the Adapter is started.
+    pub enabled: bool,
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this Adapter owns on the Totem tree.
+    pub owned_prefix: String,
+    /// MQTT topic prefix the bridge publishes under.
+    pub topic_prefix: String,
+    /// Broker host or IPv4 literal.
+    pub host: String,
+    /// Broker port.
+    pub port: u16,
+    /// Client identifier presented to the broker.
+    pub client_id: String,
+    /// Optional broker username.
+    pub username: Option<String>,
+    /// Optional broker password. Never a literal in the file.
+    pub password: Option<String>,
+    /// Strictly local CIDRs the broker may resolve to.
+    pub allowed_cidrs: Vec<String>,
+    /// Per-publish timeout in seconds.
+    pub publish_timeout_secs: u64,
+    /// Devices mounted before the Adapter signals readiness.
+    pub declared_devices: Vec<ZigbeeDeclaredDevice>,
+}
+
+impl Default for ZigbeeSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: totem_adapter_zigbee::DEFAULT_ADAPTER_NAME.to_string(),
+            owned_prefix: totem_adapter_zigbee::DEFAULT_OWNED_PREFIX.to_string(),
+            topic_prefix: totem_adapter_zigbee::DEFAULT_TOPIC_PREFIX.to_string(),
+            host: String::new(),
+            port: totem_adapter_zigbee::discovery::DEFAULT_MQTT_PORT,
+            client_id: "totem-zigbee".to_string(),
+            username: None,
+            password: None,
+            allowed_cidrs: Vec::new(),
+            publish_timeout_secs: 5,
+            declared_devices: Vec::new(),
+        }
+    }
+}
+
+impl fmt::Debug for ZigbeeSection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ZigbeeSection")
+            .field("enabled", &self.enabled)
+            .field("name", &self.name)
+            .field("owned_prefix", &self.owned_prefix)
+            .field("topic_prefix", &self.topic_prefix)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("client_id", &self.client_id)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| REDACTED))
+            .field("allowed_cidrs", &self.allowed_cidrs)
+            .field("publish_timeout_secs", &self.publish_timeout_secs)
+            .field("declared_devices", &self.declared_devices)
+            .finish()
+    }
+}
+
+/// One Sonos speaker the Adapter may reach.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct SonosSpeaker {
+    /// The speaker identifier (`RINCON_…`), which is also its thing key segment.
+    pub id: String,
+    /// The speaker's host: loopback, an RFC 1918 literal, or a single-label / `.local` name.
+    pub host: String,
+    /// The speaker's UPnP port.
+    pub port: u16,
+}
+
+impl Default for SonosSpeaker {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            host: String::new(),
+            port: totem_adapter_sonos::DEFAULT_SONOS_PORT,
+        }
+    }
+}
+
+/// Sonos UPnP/SOAP Adapter settings.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct SonosSection {
+    /// Whether the Adapter is started.
+    pub enabled: bool,
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this Adapter owns on the Totem tree.
+    pub owned_prefix: String,
+    /// The speakers this Adapter talks to.
+    pub speakers: Vec<SonosSpeaker>,
+    /// Whether to subscribe to GENA event pushes as well as polling.
+    pub subscribe_events: bool,
+    /// `host:port` the GENA callback listener binds to; port `0` picks an ephemeral port.
+    pub callback_bind: String,
+    /// The local address advertised to speakers in the `CALLBACK` header.
+    pub callback_host: String,
+    /// Interval between poll rounds in seconds.
+    pub poll_interval_secs: u64,
+    /// Per-request timeout in seconds.
+    pub request_timeout_secs: u64,
+    /// Extra hosts an announcement or `play_uri` URI may name beyond local ones.
+    pub allowed_uri_hosts: Vec<String>,
+    /// Strictly local CIDRs the speakers may be reached on.
+    pub allowed_cidrs: Vec<String>,
+}
+
+impl Default for SonosSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: totem_adapter_sonos::DEFAULT_NAME.to_string(),
+            owned_prefix: totem_adapter_sonos::DEFAULT_OWNED_PREFIX.to_string(),
+            speakers: Vec::new(),
+            subscribe_events: false,
+            callback_bind: "0.0.0.0:0".to_string(),
+            callback_host: "127.0.0.1".to_string(),
+            poll_interval_secs: 30,
+            request_timeout_secs: 5,
+            allowed_uri_hosts: Vec::new(),
+            allowed_cidrs: totem_adapter_sonos::DEFAULT_DEVICE_CIDRS
+                .iter()
+                .map(|cidr| (*cidr).to_string())
+                .collect(),
+        }
+    }
+}
+
+/// One TP-Link Kasa or Tapo device.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct TplinkDevice {
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Local protocol: `"kasa"` (XOR-framed JSON on 9999) or `"klap"` (HTTP on 80).
+    pub transport: String,
+    /// Device host: a private IPv4 literal or a hostname the shell resolves and re-checks.
+    pub host: String,
+    /// Device port; `0` means the transport's default port.
+    pub port: u16,
+    /// Path prefix this device owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Optional family override: `"plug"`, `"outlet"`, `"dimmer"` or `"bulb"`.
+    pub family: Option<String>,
+    /// Optional unit a KLAP energy reading arrives in: `"milliwatts"` or `"watts"`.
+    pub power_unit: Option<String>,
+    /// Whether the legacy Kasa transport uses headerless UDP datagrams instead of TCP frames.
+    pub kasa_udp: bool,
+    /// Transition duration sent with dimming and colour commands, in milliseconds.
+    pub transition_ms: u32,
+    /// Optional opaque `secret://` handle holding the KLAP credential.
+    pub secret_handle: Option<String>,
+    /// Interval between polls in seconds.
+    pub poll_interval_secs: u64,
+    /// Per-exchange timeout in seconds.
+    pub request_timeout_secs: u64,
+    /// Strictly local CIDRs the device may be reached on.
+    pub allowed_cidrs: Vec<String>,
+}
+
+impl Default for TplinkDevice {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            transport: "kasa".to_string(),
+            host: String::new(),
+            port: 0,
+            owned_prefix: String::new(),
+            family: None,
+            power_unit: None,
+            kasa_udp: false,
+            transition_ms: 0,
+            secret_handle: None,
+            poll_interval_secs: 15,
+            request_timeout_secs: 5,
+            allowed_cidrs: Vec::new(),
+        }
+    }
+}
+
+/// TP-Link Kasa / Tapo Adapter settings: one Adapter per declared device.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct TplinkSection {
+    /// Whether the Adapters are started.
+    pub enabled: bool,
+    /// Declared devices.
+    pub devices: Vec<TplinkDevice>,
+}
+
+/// One WLED controller.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct WledDevice {
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Device origin (`http://` or `https://`, no userinfo, no query, no path).
+    pub device_base_url: String,
+    /// Path prefix this device owns on the Totem tree.
+    pub owned_prefix: String,
+    /// Segment ids mounted before the Adapter signals readiness.
+    pub initial_segments: Vec<u32>,
+    /// Whether the WebSocket push channel is used.
+    pub websocket: bool,
+    /// Cadence of the fallback poll when the push channel is disabled, in seconds.
+    pub poll_interval_secs: u64,
+    /// Per-request timeout in seconds.
+    pub request_timeout_secs: u64,
+    /// TCP connect and WebSocket handshake timeout in seconds.
+    pub connect_timeout_secs: u64,
+    /// Strictly local CIDRs the device may be reached on.
+    pub allowed_cidrs: Vec<String>,
+}
+
+impl Default for WledDevice {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            device_base_url: String::new(),
+            owned_prefix: String::new(),
+            initial_segments: Vec::new(),
+            websocket: true,
+            poll_interval_secs: 30,
+            request_timeout_secs: 5,
+            connect_timeout_secs: 5,
+            allowed_cidrs: Vec::new(),
+        }
+    }
+}
+
+/// WLED Adapter settings: one Adapter per declared controller.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct WledSection {
+    /// Whether the Adapters are started.
+    pub enabled: bool,
+    /// Declared controllers.
+    pub devices: Vec<WledDevice>,
+}
+
+/// LIFX LAN UDP Adapter settings.
+///
+/// LIFX needs no account and no credential: a device answers any host on the
+/// same link, so this section declares no secret field at all.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct LifxSection {
+    /// Whether the Adapter is started.
+    pub enabled: bool,
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this Adapter owns on the Totem tree.
+    pub owned_prefix: String,
+    /// `host:port` the UDP socket binds to; port `0` picks an ephemeral port.
+    pub bind_addr: String,
+    /// `host:port` destination of the discovery probe.
+    pub broadcast_addr: String,
+    /// Extra unicast `host:port` destinations probed in addition to the broadcast.
+    pub static_targets: Vec<String>,
+    /// Transition duration requested for colour and power changes, in milliseconds.
+    pub transition_ms: u32,
+    /// Interval between discovery broadcasts in seconds.
+    pub discovery_interval_secs: u64,
+    /// Interval between state refreshes in seconds.
+    pub poll_interval_secs: u64,
+    /// How long a command waits for its reply before it is retried, in milliseconds.
+    pub request_timeout_ms: u64,
+    /// How long startup waits for the first device before reporting readiness, in seconds.
+    pub discovery_wait_secs: u64,
+    /// Extra sends of a command before it is declared failed.
+    pub max_retries: u8,
+    /// Strictly local CIDRs declared as the Adapter's only permitted egress.
+    pub allowed_cidrs: Vec<String>,
+}
+
+impl Default for LifxSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: "lifx".to_string(),
+            owned_prefix: "/lifx".to_string(),
+            bind_addr: totem_adapter_lifx::DEFAULT_BIND_ADDR.to_string(),
+            broadcast_addr: totem_adapter_lifx::DEFAULT_BROADCAST_ADDR.to_string(),
+            static_targets: Vec::new(),
+            transition_ms: totem_adapter_lifx::DEFAULT_TRANSITION_MS,
+            discovery_interval_secs: 30,
+            poll_interval_secs: 15,
+            request_timeout_ms: 750,
+            discovery_wait_secs: 2,
+            max_retries: totem_adapter_lifx::DEFAULT_MAX_RETRIES,
+            allowed_cidrs: totem_adapter_lifx::DEFAULT_LOCAL_CIDRS
+                .iter()
+                .map(|cidr| (*cidr).to_string())
+                .collect(),
+        }
+    }
+}
+
 /// Read-only calendar Adapter settings (`.ics` / CalDAV feed).
 ///
 /// The Adapter accepts no command schema at all, so it is safe under
@@ -4559,6 +5279,7 @@ mod tests {
                 "hue.application_key",
             ),
             ("[mqtt]\npassword = \"abc123\"\n", "mqtt.password"),
+            ("[zigbee]\npassword = \"abc123\"\n", "zigbee.password"),
             (
                 "[federation.edge]\nbearer_token = \"abc123\"\n",
                 "federation.edge.bearer_token",
@@ -4976,6 +5697,26 @@ owned_prefix = "/adapters/ha-bridge"
         (
             "voice",
             "[voice]\nenabled = true\n\n[[voice.satellites]]\npath = \"/voice/satellites/unit\"\nroom = \"unit\"\nwake_word = \"totem\"\n\n[voice.stt]\nendpoint = \"http://127.0.0.1:9000/v1/transcribe\"\nallowed_cidrs = [\"127.0.0.1/32\"]\n\n[voice.intent]\n\n[[voice.intent.targets]]\npath = \"/rooms/unit/lamp\"\nkind = \"switch\"\naliases = [\"unit lamp\"]\nrequest_schema = \"switch@1\"\nsafety = \"standard\"\n\n[voice.tts]\nendpoint = \"http://127.0.0.1:9001/v1/synthesize\"\nallowed_cidrs = [\"127.0.0.1/32\"]\n",
+        ),
+        (
+            "zigbee",
+            "[zigbee]\nenabled = true\nhost = \"192.0.2.60\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n\n[[zigbee.declared_devices]]\nfriendly_name = \"unit-lamp\"\ncapabilities = [\"switch\", \"brightness\"]\n",
+        ),
+        (
+            "sonos",
+            "[sonos]\nenabled = true\nallowed_cidrs = [\"192.168.0.0/16\"]\n\n[[sonos.speakers]]\nid = \"RINCON_0000000000001400\"\nhost = \"192.168.0.70\"\n",
+        ),
+        (
+            "tplink",
+            "[tplink]\nenabled = true\n\n[[tplink.devices]]\nname = \"unit-plug\"\ntransport = \"kasa\"\nhost = \"192.168.0.71\"\nowned_prefix = \"/tplink/unit-plug\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+        ),
+        (
+            "wled",
+            "[wled]\nenabled = true\n\n[[wled.devices]]\nname = \"unit-strip\"\ndevice_base_url = \"http://192.168.0.72\"\nowned_prefix = \"/wled/unit-strip\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+        ),
+        (
+            "lifx",
+            "[lifx]\nenabled = true\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
         ),
     ];
 
