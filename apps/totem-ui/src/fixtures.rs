@@ -860,7 +860,7 @@ pub fn build_preview_bundle() -> FixtureBundle {
         },
     ];
 
-    FixtureBundle {
+    let mut bundle = FixtureBundle {
         schemas,
         things,
         values,
@@ -870,5 +870,8 @@ pub fn build_preview_bundle() -> FixtureBundle {
         flows,
         adapters,
         discovered,
-    }
+    };
+    // One of every other device kind, so each Home control can be reviewed in the demo.
+    crate::devices::demo::extend(&mut bundle);
+    bundle
 }

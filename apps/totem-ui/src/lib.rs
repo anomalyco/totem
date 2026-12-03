@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod client;
+pub mod devices;
 pub mod fixtures;
 pub mod nl_parser;
 pub mod protocol;
@@ -217,6 +218,10 @@ mod tests {
     #[test]
     fn clicking_non_dimmable_switch_toggles_state() {
         let mut rt = make_runtime(true);
+        // The demo home is taller than the window; show the one room under test.
+        rt.state.selected_room = Some("Kitchen".to_owned());
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
         assert_eq!(
             rt.state.latest_value("/home/kitchen/counter", "switch@1"),
             Some(&serde_json::json!({ "on": false }))
@@ -605,6 +610,7 @@ mod tests {
     #[test]
     fn lock_control_opens_a_confirm_strip_instead_of_unlocking_on_one_click() {
         let mut rt = make_runtime(true);
+        rt.state.selected_room = Some("Entry".to_owned());
         // A bare click must not send anything; it only opens the inline strip.
         click(&mut rt, "lock-btn-/home/entry/front-lock");
         assert!(rt.state.lock_confirm.is_some(), "the strip must arm");
@@ -664,6 +670,9 @@ mod tests {
     #[test]
     fn garage_door_control_is_one_status_badge_and_two_step_open_button() {
         let mut rt = make_runtime(true);
+        rt.state.selected_room = Some("Garage".to_owned());
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
         // A binary garage door is not a position slider: one badge plus one action button.
         assert!(
             rt.find("cover-slider-/home/garage/main-door").is_none(),
