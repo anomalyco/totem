@@ -1,0 +1,248 @@
+//! Headless snapshot scenes for Settings > Integrations.
+//!
+//! Each scene connects to a hub with nothing on it, then plays the hub's part by feeding the
+//! documented answers through the same messages the transport delivers, so a scene shows
+//! exactly what the app would show against a real hub.
+
+use rune::{ColorScheme, TextEdit};
+use serde_json::Value;
+
+use crate::client::ConnectionConfig;
+use crate::manage::wire::failure_from;
+use crate::manage::{AdminOp, FormTarget, ManageMsg, samples};
+use crate::state::{Msg, Section, State, SystemTab, update};
+
+/// Scene name, dark, window size and setup, like `devices::scenes::DeviceScene`.
+pub type ManageScene = (&'static str, bool, (u32, u32), fn(&mut State));
+
+const WIDE: (u32, u32) = (1280, 800);
+const PHONE: (u32, u32) = (390, 844);
+
+fn connected(s: &mut State, dark: bool) {
+    *s = State::new(
+        Some(ConnectionConfig {
+            base_url: crate::connection::DEFAULT_HUB_URL.to_owned(),
+            token: Some("scene-token".to_owned()),
+        }),
+        None,
+    );
+    s.color_scheme = if dark { ColorScheme::Dark } else { ColorScheme::Light };
+    s.persist_connection = false;
+    let _ = update(s, Msg::SnapshotLoaded(Box::new(crate::empty_snapshot())));
+    let _ = update(s, Msg::IntegrationsLoaded(samples::statuses(crate::store::now_ms())));
+    s.section = Section::System;
+    s.system_tab = SystemTab::Integrations;
+    hub(s, AdminOp::Catalog, samples::catalog_json());
+    hub(s, AdminOp::Found, samples::found_json());
+}
+
+fn manage(s: &mut State, msg: ManageMsg) {
+    let _ = update(s, Msg::Manage(msg));
+}
+
+fn hub(s: &mut State, op: AdminOp, body: Value) {
+    manage(s, ManageMsg::Answer { op, result: Ok(body) });
+}
+
+fn refuse(s: &mut State, op: AdminOp, status: u16, body: &str) {
+    let failure = failure_from(status, body, String::new);
+    manage(s, ManageMsg::Answer { op, result: Err(failure) });
+}
+
+fn type_in(s: &mut State, key: &str, value: &str) {
+    *s.manage.edit_for(FormTarget::Add, key) = TextEdit::new(value);
+}
+
+fn list(s: &mut State, dark: bool) {
+    connected(s, dark);
+}
+
+fn picker(s: &mut State, dark: bool) {
+    connected(s, dark);
+    manage(s, ManageMsg::OpenPicker);
+}
+
+fn form_error(s: &mut State, dark: bool) {
+    connected(s, dark);
+    manage(s, ManageMsg::OpenPicker);
+    manage(s, ManageMsg::Choose("ha_bridge".to_owned()));
+    type_in(s, "host", "ha.example.org");
+    type_in(s, "token", "long-lived-token");
+    manage(s, ManageMsg::Submit);
+    refuse(
+        s,
+        AdminOp::Add("ha_bridge".to_owned()),
+        422,
+        r#"{"error":{"code":"host_not_local","message":"Enter an address on your home network, like 192.168.1.20.","field":"host"}}"#,
+    );
+}
+
+fn pairing(s: &mut State, dark: bool) {
+    connected(s, dark);
+    manage(s, ManageMsg::AddFound("f-3c1a9e20".to_owned()));
+    manage(s, ManageMsg::Submit);
+    hub(s, AdminOp::StartPairing("hue".to_owned()), samples::pairing_waiting());
+}
+
+fn pairing_failed(s: &mut State, dark: bool) {
+    pairing(s, dark);
+    manage(s, ManageMsg::ContinuePairing);
+    hub(
+        s,
+        AdminOp::ContinuePairing("p_7Hc2".to_owned()),
+        serde_json::json!({ "pairing_id": "p_7Hc2", "status": "pairing" }),
+    );
+    hub(s, AdminOp::PollPairing("p_7Hc2".to_owned()), samples::pairing_failed());
+}
+
+fn added(s: &mut State, dark: bool) {
+    pairing(s, dark);
+    manage(s, ManageMsg::ContinuePairing);
+    hub(
+        s,
+        AdminOp::ContinuePairing("p_7Hc2".to_owned()),
+        serde_json::json!({ "pairing_id": "p_7Hc2", "status": "pairing" }),
+    );
+    hub(
+        s,
+        AdminOp::PollPairing("p_7Hc2".to_owned()),
+        serde_json::json!({
+            "pairing_id": "p_7Hc2", "status": "done",
+            "integration": { "id": "hue", "name": "Philips Hue", "state": "starting",
+              "since_ms": crate::store::now_ms() }
+        }),
+    );
+}
+
+fn details(s: &mut State, dark: bool, id: &str) {
+    connected(s, dark);
+    manage(s, ManageMsg::OpenDetails(id.to_owned()));
+    if let Some(body) = samples::settings_json(id) {
+        hub(s, AdminOp::Settings(id.to_owned()), body);
+    }
+}
+
+fn apple_home(s: &mut State, dark: bool) {
+    connected(s, dark);
+    manage(s, ManageMsg::OpenPicker);
+    manage(s, ManageMsg::Choose("homekit".to_owned()));
+    manage(s, ManageMsg::Submit);
+    hub(
+        s,
+        AdminOp::Add("homekit".to_owned()),
+        serde_json::json!({ "integration": { "id": "homekit", "name": "Apple Home", "state": "starting" } }),
+    );
+    hub(s, AdminOp::Homekit, samples::homekit_json());
+}
+
+/// Every Settings > Integrations scene.
+pub const SCENES: &[ManageScene] = &[
+    ("integrations-list-dark", true, WIDE, |s| list(s, true)),
+    ("narrow-integrations-list-dark", true, PHONE, |s| list(s, true)),
+    ("integrations-picker-dark", true, WIDE, |s| picker(s, true)),
+    ("integrations-picker-light", false, WIDE, |s| picker(s, false)),
+    ("narrow-integrations-picker-dark", true, PHONE, |s| picker(s, true)),
+    ("integrations-search-empty-dark", true, WIDE, |s| {
+        picker(s, true);
+        s.manage.search = TextEdit::new("sprinkler");
+    }),
+    ("integrations-form-error-dark", true, WIDE, |s| form_error(s, true)),
+    ("integrations-form-error-light", false, WIDE, |s| form_error(s, false)),
+    ("narrow-integrations-form-error-dark", true, PHONE, |s| form_error(s, true)),
+    ("integrations-pairing-dark", true, WIDE, |s| pairing(s, true)),
+    ("integrations-pairing-failed-dark", true, WIDE, |s| pairing_failed(s, true)),
+    ("integrations-added-dark", true, WIDE, |s| added(s, true)),
+    ("integrations-details-dark", true, WIDE, |s| details(s, true, "mqtt")),
+    ("integrations-remove-confirm-dark", true, WIDE, |s| {
+        details(s, true, "mqtt");
+        manage(s, ManageMsg::ArmRemove);
+    }),
+    ("integrations-read-only-dark", true, WIDE, |s| details(s, true, "lutron")),
+    ("integrations-cloud-dark", true, WIDE, |s| {
+        picker(s, true);
+        manage(s, ManageMsg::Choose("nest".to_owned()));
+    }),
+    ("integrations-apple-home-dark", true, WIDE, |s| apple_home(s, true)),
+    ("narrow-integrations-apple-home-dark", true, PHONE, |s| apple_home(s, true)),
+    ("connect-web-dark", true, WIDE, |s| {
+        *s = State::new(None, None);
+        s.color_scheme = ColorScheme::Dark;
+        s.connect.fixed_address = true;
+    }),
+];
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::manage::{AddStage, Page};
+    use rune::{Env, Runtime};
+
+    fn render(setup: fn(&mut State), size: (u32, u32), dark: bool) -> Runtime<State> {
+        let mut s = State::default();
+        setup(&mut s);
+        let mut rt = Runtime::new(
+            s,
+            crate::view::view,
+            (size.0 as f32, size.1 as f32),
+            Env::new(dark, 2.0),
+        );
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn every_scene_renders_its_state() {
+        let expect: &[(&str, &str)] = &[
+            ("integrations-list-dark", "found-f-3c1a9e20"),
+            ("integrations-picker-dark", "picker-entry-hue"),
+            ("narrow-integrations-picker-dark", "integrations-search"),
+            ("integrations-search-empty-dark", "picker-no-match"),
+            ("integrations-form-error-dark", "field-error-host"),
+            ("narrow-integrations-form-error-dark", "field-error-host"),
+            ("integrations-pairing-dark", "pairing-message"),
+            ("integrations-pairing-failed-dark", "pairing-retry"),
+            ("integrations-added-dark", "added-title"),
+            ("integrations-details-dark", "details-remove"),
+            ("integrations-remove-confirm-dark", "remove-yes"),
+            ("integrations-read-only-dark", "details-read-only-text"),
+            ("integrations-cloud-dark", "add-not-here-text"),
+            ("integrations-apple-home-dark", "apple-home-qr"),
+            ("connect-web-dark", "connect-token"),
+        ];
+        for (name, key) in expect {
+            let (_, dark, size, setup) = SCENES
+                .iter()
+                .find(|(n, ..)| n == name)
+                .unwrap_or_else(|| panic!("scene {name}"));
+            let rt = render(*setup, *size, *dark);
+            assert!(rt.find(key).is_some(), "{name} should show {key}");
+        }
+    }
+
+    #[test]
+    fn the_read_only_and_web_scenes_offer_nothing_they_cannot_do() {
+        let find = |name: &str| SCENES.iter().find(|(n, ..)| *n == name).copied().unwrap();
+        let (_, dark, size, setup) = find("integrations-read-only-dark");
+        let rt = render(setup, size, dark);
+        assert!(rt.find("details-remove").is_none());
+        assert!(rt.find("details-enable").is_none());
+        assert!(rt.find("details-change").is_none());
+
+        let (_, dark, size, setup) = find("connect-web-dark");
+        let rt = render(setup, size, dark);
+        assert!(rt.find("connect-address").is_none(), "the hub's own page asks only for the token");
+
+        let (_, dark, size, setup) = find("integrations-cloud-dark");
+        let rt = render(setup, size, dark);
+        assert!(rt.find("add-submit").is_none(), "no dead form for a cloud sign-in");
+    }
+
+    #[test]
+    fn the_scenes_reach_the_states_they_are_named_for() {
+        let mut s = State::default();
+        added(&mut s, true);
+        assert!(matches!(s.manage.adding.as_ref().unwrap().stage, AddStage::Added(_)));
+        apple_home(&mut s, true);
+        assert_eq!(s.manage.page, Page::AppleHome);
+    }
+}

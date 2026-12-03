@@ -74,6 +74,41 @@ fn startup_connection() -> Option<ConnectionConfig> {
     }
 }
 
+/// A `#token=` sign-in link opened while the app is already running (web only): the page's
+/// own hub with the new token, saved for the next visit. The fragment is removed.
+pub fn take_sign_in_link() -> Option<ConnectionConfig> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let origin = web::origin()?;
+        let token = web::take_fragment_token()?;
+        save(&SavedConnection {
+            url: origin.clone(),
+            token: Some(token.clone()),
+        })
+        .ok();
+        Some(ConnectionConfig {
+            base_url: origin,
+            token: Some(token),
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        None
+    }
+}
+
+/// `true` when the hub's address is fixed by where the app was loaded from (the web app).
+pub fn address_is_fixed() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web::origin().is_some()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
 /// The address the Connect screen starts with.
 pub fn suggested_address() -> String {
     #[cfg(target_arch = "wasm32")]

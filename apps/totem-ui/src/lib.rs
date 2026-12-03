@@ -10,6 +10,7 @@ pub mod devices;
 pub mod fixtures;
 pub mod hub_error;
 pub mod integrations;
+pub mod manage;
 pub mod nl_parser;
 pub mod protocol;
 pub mod sse;
@@ -411,10 +412,16 @@ pub fn snapshot_plan() -> Vec<Snapshot> {
                 .iter()
                 .map(|(name, dark, size, _)| (*name, *dark, *size)),
         )
+        .chain(
+            manage::scenes::SCENES
+                .iter()
+                .map(|(name, dark, size, _)| (*name, *dark, *size)),
+        )
         .collect()
 }
 
-/// [`SCENES`] plus one scene per device control (`devices::scenes::SCENES`).
+/// [`SCENES`] plus one scene per device control (`devices::scenes::SCENES`) and per
+/// Settings > Integrations state (`manage::scenes::SCENES`).
 pub fn all_scenes() -> &'static [SceneEntry] {
     static ALL: std::sync::OnceLock<Vec<SceneEntry>> = std::sync::OnceLock::new();
     ALL.get_or_init(|| {
@@ -423,6 +430,11 @@ pub fn all_scenes() -> &'static [SceneEntry] {
             .copied()
             .chain(
                 devices::scenes::SCENES
+                    .iter()
+                    .map(|(name, _, _, setup)| (*name, *setup)),
+            )
+            .chain(
+                manage::scenes::SCENES
                     .iter()
                     .map(|(name, _, _, setup)| (*name, *setup)),
             )
@@ -450,12 +462,15 @@ pub fn build_app() -> App<State> {
         let mut s = State::new(startup.config, Some(init_handle.clone()));
         s.persist_connection = !startup.from_env;
         s.apply_preferences(&crate::store::load_preferences());
+        s.connect.fixed_address = crate::store::address_is_fixed();
         if s.connect.open {
             s.connect.address = rune::TextEdit::new(crate::store::suggested_address());
         }
         s
     })
     .on_ready(move |_| {
+        #[cfg(target_arch = "wasm32")]
+        watch_sign_in_links(ready_handle.clone());
         ready_handle.update(|s, _| {
             let effects = s.startup_effects();
             let handle = s.app_handle.clone();
@@ -463,6 +478,30 @@ pub fn build_app() -> App<State> {
             run_effects(handle.as_ref(), &config, effects);
         });
     })
+}
+
+/// A `#token=` link pasted into a tab that already runs the app changes only the fragment, so
+/// the page does not reload; the app picks the token up from the `hashchange` event.
+#[cfg(target_arch = "wasm32")]
+fn watch_sign_in_links(handle: rune::AppHandle<State>) {
+    use wasm_bindgen::JsCast as _;
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let on_change = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
+        let Some(config) = crate::store::take_sign_in_link() else {
+            return;
+        };
+        handle.update(move |s, _| {
+            let effects = update(s, Msg::SignInLink(config));
+            let app = s.app_handle.clone();
+            let current = s.config.clone();
+            run_effects(app.as_ref(), &current, effects);
+        });
+    });
+    window.set_onhashchange(Some(on_change.as_ref().unchecked_ref()));
+    // The listener lives as long as the page.
+    on_change.forget();
 }
 
 /// Unified entry point for native desktop binaries and `wasm32` browsers.
@@ -793,8 +832,45 @@ mod tests {
         click(&mut rt, "home-empty-integrations");
         assert_eq!(rt.state.section, Section::System);
         assert_eq!(rt.state.system_tab, SystemTab::Integrations);
+        assert_eq!(rt.state.manage.page, crate::manage::Page::Picker, "straight into the picker");
+        assert!(rt.find("integrations-picker").is_some());
+        assert!(rt.find("integrations-search").is_some());
+    }
+
+    #[test]
+    fn an_empty_settings_list_offers_add_without_mentioning_the_config_file() {
+        let mut s = State::new(None, None);
+        s.connect.token = rune::TextEdit::new("secret");
+        let _ = update(&mut s, Msg::SubmitConnect);
+        let _ = update(&mut s, Msg::SnapshotLoaded(Box::new(empty_snapshot())));
+        let effects = update(&mut s, Msg::SelectSection(Section::System));
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::Admin(c) if c.path == "/v1/integrations/catalog")),
+            "opening Integrations asks the hub what can be added"
+        );
+        let mut rt = Runtime::new(s, view::view, (1280.0, 800.0), Env::new(true, 2.0));
+        rt.frame(0.0);
         assert!(rt.find("integrations-empty").is_some(), "an honest empty list");
-        assert!(rt.find("integrations-add-howto").is_some());
+        assert!(rt.find("integrations-add-btn").is_some());
+        assert!(rt.find("integrations-add-howto").is_none());
+    }
+
+    #[test]
+    fn a_sign_in_link_in_a_running_tab_connects_with_its_token() {
+        let mut s = State::new(None, None);
+        s.connect.fixed_address = true;
+        let link = ConnectionConfig {
+            base_url: "http://192.0.2.5:8787".to_owned(),
+            token: Some("fresh".to_owned()),
+        };
+        assert_eq!(update(&mut s, Msg::SignInLink(link.clone())), vec![Effect::Bootstrap]);
+        assert!(s.connect.submitting, "the Connect screen closes once the hub answers");
+        let effects = update(&mut s, Msg::SnapshotLoaded(Box::new(empty_snapshot())));
+        assert!(!s.connect.open && s.connection.is_connected());
+        assert!(effects.iter().any(|e| matches!(e, Effect::SaveConnection(c) if c.token.as_deref() == Some("fresh"))));
+        assert!(update(&mut s, Msg::SignInLink(link)).is_empty(), "the same link twice is a no-op");
+        let none = ConnectionConfig { base_url: "http://192.0.2.5:8787".to_owned(), token: None };
+        assert!(update(&mut s, Msg::SignInLink(none)).is_empty());
     }
 
     #[test]

@@ -1,0 +1,546 @@
+//! Settings > Integrations: what the hub runs, what it found on the network, and the catalog
+//! picker. The add flow, details and the Apple Home panel live in `integrations_add`.
+
+use rune::{Color, El, Tx, col, icon, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner, TextInput};
+use rune_theme_opencode::icons;
+
+use crate::integrations::{IntegrationState, IntegrationStatus};
+use crate::manage::form::grouped;
+use crate::manage::wire::{CatalogEntry, Connection, EntryState, FoundItem};
+use crate::manage::{Load, ManageMsg, Page, not_addable_reason};
+use crate::state::{ConnectionStatus, Msg, State, dispatch};
+use crate::view::controls::pill_action_button_compact;
+use crate::view::system::{card, hairline, section_heading};
+use crate::view::{integrations_add, is_narrow, signal_danger, ty_mono_sm, ty_overline};
+
+/// Sends one [`ManageMsg`] from a press.
+pub(super) fn send(msg: ManageMsg) -> impl Fn(&mut State, &mut Tx) + 'static {
+    move |s: &mut State, tx: &mut Tx| dispatch(s, Msg::Manage(msg.clone()), tx)
+}
+
+pub(super) fn section(s: &State, k: &Kit, dark: bool) -> El {
+    match s.manage.page {
+        Page::List => list_page(s, k, dark),
+        Page::Picker => picker_page(s, k),
+        Page::Add => integrations_add::add_page(s, k, dark),
+        Page::Details => integrations_add::details_page(s, k, dark),
+        Page::AppleHome => integrations_add::apple_home_page(s, k, dark),
+    }
+}
+
+/// A quiet "‹ Integrations" link back up one level.
+pub(super) fn back_link(k: &Kit, key: &str, label: &str, msg: ManageMsg) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(format!("Back to {label}"))
+        .focusable(true)
+        .h(26.0)
+        .pl(4.0)
+        .pr(10.0)
+        .ml(-4.0)
+        .center_y()
+        .gap(4.0)
+        .radius(k.radius.lg)
+        .hover(k.c.hover)
+        .press(k.c.pressed)
+        .on_press_tx(send(msg))
+        .child(icon(&icons::CHEVRON_LEFT, 12.0).color(k.c.icon_muted).a11y_hidden())
+        .child(
+            text(label)
+                .font(k.ty.text_xsmall_medium)
+                .color(k.c.text_muted)
+                .a11y_hidden(),
+        )
+}
+
+/// Colour of a status word: red only for a problem.
+pub(super) fn state_color(k: &Kit, state: IntegrationState) -> Color {
+    match state {
+        IntegrationState::Failed | IntegrationState::Retrying => signal_danger(k),
+        IntegrationState::Running => k.c.text_base,
+        IntegrationState::Starting | IntegrationState::Stopped | IntegrationState::Unknown => {
+            k.c.text_muted
+        }
+    }
+}
+
+/// Why nothing can be added right now, if something stands in the way.
+fn add_blocked(s: &State) -> Option<String> {
+    if let Some(reason) = &s.manage.unavailable {
+        return Some(reason.clone());
+    }
+    match &s.connection {
+        ConnectionStatus::Offline { preview: false, .. } => {
+            Some("Integrations can be added once the hub is reachable again.".to_owned())
+        }
+        ConnectionStatus::Connecting => Some("Waiting for the hub to answer.".to_owned()),
+        _ => None,
+    }
+}
+
+fn list_page(s: &State, k: &Kit, dark: bool) -> El {
+    let list = crate::integrations::collect(&s.values);
+    let problems = list.iter().filter(|i| i.state.is_problem()).count();
+    let now = crate::store::now_ms();
+    let summary = match (list.len(), problems) {
+        (0, _) => String::new(),
+        (n, 0) => format!("{n} {}", if n == 1 { "integration" } else { "integrations" }),
+        (n, p) => format!("{n} {}, {p} not working", if n == 1 { "integration" } else { "integrations" }),
+    };
+
+    let header = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(12.0)
+        .child(section_heading(k, "Integrations"))
+        .child(
+            text(summary)
+                .key("integrations-summary")
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted),
+        );
+
+    let mut body = card(k, "integrations-card");
+    if list.is_empty() {
+        let (title, detail) = match &s.connection {
+            ConnectionStatus::Connected { .. } => (
+                "No integrations yet",
+                "Add one to bring in lights, locks and sensors.",
+            ),
+            ConnectionStatus::Offline { preview: false, .. } => (
+                "Can't load integrations",
+                "They show here once the hub is reachable again.",
+            ),
+            ConnectionStatus::Offline { preview: true, .. } => (
+                "No integrations in the demo home",
+                "Its devices are samples. Connect to your hub to add integrations.",
+            ),
+            _ => ("Loading integrations", "Waiting for the hub to answer."),
+        };
+        body = body.child(
+            col()
+                .key("integrations-empty")
+                .w_full()
+                .py(32.0)
+                .center()
+                .gap(4.0)
+                .px(18.0)
+                .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
+                .child(
+                    text(detail)
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted)
+                        .align(rune::Align::Center)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    } else {
+        for (idx, status) in list.iter().enumerate() {
+            if idx > 0 {
+                body = body.child(hairline(k, &format!("integration-sep-{}", status.id)));
+            }
+            body = body.child(integration_row(k, status, now));
+        }
+    }
+
+    let blocked = add_blocked(s);
+    let mut add_row = row()
+        .key("integrations-add")
+        .w_full()
+        .center_y()
+        .gap(12.0)
+        .child(pill_action_button_compact(
+            k,
+            dark,
+            "integrations-add-btn".to_owned(),
+            "Add an integration",
+            Some(&icons::PLUS),
+            false,
+            blocked.is_some(),
+            send(ManageMsg::OpenPicker),
+        ));
+    if let Some(reason) = blocked {
+        add_row = add_row.child(
+            text(reason)
+                .key("integrations-add-blocked")
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        );
+    }
+
+    let mut section = col()
+        .key("integrations-section")
+        .w_full()
+        .gap(12.0)
+        .child(header);
+    if let Some(notice) = &s.manage.notice {
+        section = section.child(
+            text(notice)
+                .key("integrations-notice")
+                .role("status")
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap(),
+        );
+    }
+    section = section.child(body);
+
+    let offers = s.manage.offers();
+    if !offers.is_empty() && s.manage.unavailable.is_none() {
+        let mut found = card(k, "found-card");
+        for (idx, item) in offers.iter().enumerate() {
+            if idx > 0 {
+                found = found.child(hairline(k, &format!("found-sep-{}", item.found_id)));
+            }
+            found = found.child(found_row(s, k, dark, item));
+        }
+        section = section.child(
+            col()
+                .key("found-section")
+                .w_full()
+                .gap(10.0)
+                .pt(12.0)
+                .child(section_heading(k, "Found on your network"))
+                .child(found),
+        );
+    }
+    section.child(col().w_full().pt(8.0).child(add_row))
+}
+
+fn integration_row(k: &Kit, status: &IntegrationStatus, now_ms: u64) -> El {
+    let detail = status.detail(now_ms);
+    row()
+        .key(format!("integration-{}", status.id))
+        .role("button")
+        .label(format!("{}, {}", status.name, status.state.label()))
+        .focusable(true)
+        .w_full()
+        .min_h(52.0)
+        .pl(18.0)
+        .pr(14.0)
+        .py(10.0)
+        .center_y()
+        .justify_between()
+        .gap(16.0)
+        .hover(k.c.hover)
+        .press(k.c.pressed)
+        .on_press_tx(send(ManageMsg::OpenDetails(status.id.clone())))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(&status.name)
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .a11y_hidden(),
+                )
+                .children(detail.map(|d| {
+                    text(d)
+                        .key(format!("integration-detail-{}", status.id))
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted)
+                        .w_full()
+                        .wrap()
+                })),
+        )
+        .child(
+            row()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text(status.state.label())
+                        .key(format!("integration-state-{}", status.id))
+                        .font(k.ty.text_xsmall_medium)
+                        .color(state_color(k, status.state))
+                        .a11y_hidden(),
+                )
+                .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(k.c.icon_faint).a11y_hidden()),
+        )
+}
+
+fn found_row(s: &State, k: &Kit, dark: bool, item: &FoundItem) -> El {
+    let kind = s
+        .manage
+        .entry(&item.integration)
+        .map(|e| e.name.clone())
+        .unwrap_or_default();
+    let mut sub = row().center_y().gap(8.0).min_w(0.0);
+    if !kind.is_empty() && kind != item.name {
+        sub = sub.child(text(kind).font(k.ty.text_xsmall).color(k.c.text_muted).nowrap());
+    }
+    if !item.address.is_empty() {
+        sub = sub.child(
+            text(&item.address)
+                .font(ty_mono_sm())
+                .color(k.c.text_muted)
+                .truncate()
+                .shrink(),
+        );
+    }
+    row()
+        .key(format!("found-{}", item.found_id))
+        .w_full()
+        .min_h(52.0)
+        .px(18.0)
+        .py(10.0)
+        .center_y()
+        .justify_between()
+        .gap(16.0)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(&item.name)
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink(),
+                )
+                .child(sub),
+        )
+        .child(pill_action_button_compact(
+            k,
+            dark,
+            format!("found-add-{}", item.found_id),
+            "Add",
+            None,
+            false,
+            false,
+            send(ManageMsg::AddFound(item.found_id.clone())),
+        ))
+}
+
+fn picker_page(s: &State, k: &Kit) -> El {
+    let query = s.manage.search.text.trim().to_owned();
+    let search = TextInput::new(&s.manage.search)
+        .label("Search integrations")
+        .placeholder("Search integrations")
+        .leading_icon(&icons::MAGNIFYING_GLASS)
+        .width(None)
+        .on_edit(|s: &mut State| &mut s.manage.search)
+        .build(k)
+        .key("integrations-search");
+
+    let mut page = col()
+        .key("integrations-picker")
+        .w_full()
+        .max_w(720.0)
+        .gap(14.0)
+        .child(back_link(k, "picker-back", "Integrations", ManageMsg::ShowList))
+        .child(section_heading(k, "Add an integration"))
+        .child(search);
+
+    let body = match (&s.manage.catalog, &s.manage.unavailable) {
+        (_, Some(reason)) => quiet_block(k, "picker-unavailable", reason, None),
+        (Load::Ready(entries), _) => {
+            let groups = grouped(entries, &query);
+            if groups.is_empty() {
+                no_match(k, &query)
+            } else {
+                let mut list = col().key("picker-groups").w_full().gap(18.0);
+                for (label, group) in groups {
+                    let mut group_card = card(k, &format!("picker-group-{label}"));
+                    for (idx, entry) in group.iter().enumerate() {
+                        if idx > 0 {
+                            group_card = group_card.child(hairline(k, &format!("picker-sep-{}", entry.id)));
+                        }
+                        group_card = group_card.child(entry_row(k, entry));
+                    }
+                    list = list.child(
+                        col()
+                            .w_full()
+                            .gap(8.0)
+                            .child(
+                                text(label.to_uppercase())
+                                    .font(ty_overline())
+                                    .color(k.c.text_muted),
+                            )
+                            .child(group_card),
+                    );
+                }
+                list
+            }
+        }
+        (Load::Failed(message), _) => quiet_block(
+            k,
+            "picker-failed",
+            message,
+            Some(
+                Button::new("Try again")
+                    .icon(&icons::REFRESH)
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(send(ManageMsg::ReloadCatalog))
+                    .build(k)
+                    .key("picker-retry"),
+            ),
+        ),
+        (Load::Idle | Load::Loading, _) => {
+            if s.connection.is_connected() {
+                loading_line(k, "picker-loading", "Getting the list from the hub")
+            } else {
+                quiet_block(
+                    k,
+                    "picker-offline",
+                    "The list comes from the hub. It shows here once the hub is reachable.",
+                    None,
+                )
+            }
+        }
+    };
+    page = page.child(body);
+    page
+}
+
+fn entry_row(k: &Kit, entry: &CatalogEntry) -> El {
+    let note = match entry.state {
+        EntryState::Added => Some("Added"),
+        EntryState::AddedInConfigFile => Some("In totem.toml"),
+        _ if !entry.allowed => Some("Not allowed"),
+        _ if entry.connection == Connection::Cloud => Some("Needs a sign-in"),
+        _ if not_addable_reason(entry).is_some() => Some("totem.toml only"),
+        _ => None,
+    };
+    // A phone has no room beside the name: the note takes the summary's line instead.
+    let narrow = is_narrow();
+    let subtitle = match (narrow, note) {
+        (true, Some(n)) => n.to_owned(),
+        _ => entry.summary.clone(),
+    };
+    let msg = if entry.is_added() {
+        ManageMsg::OpenDetails(entry.id.clone())
+    } else {
+        ManageMsg::Choose(entry.id.clone())
+    };
+    row()
+        .key(format!("picker-entry-{}", entry.id))
+        .role("button")
+        .label(match note {
+            Some(n) => format!("{}, {}", entry.name, n.to_lowercase()),
+            None => entry.name.clone(),
+        })
+        .focusable(true)
+        .w_full()
+        .min_h(48.0)
+        .pl(18.0)
+        .pr(14.0)
+        .py(8.0)
+        .center_y()
+        .gap(16.0)
+        .hover(k.c.hover)
+        .press(k.c.pressed)
+        .on_press_tx(send(msg))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(&entry.name)
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .a11y_hidden(),
+                )
+                .children((!subtitle.is_empty()).then(|| {
+                    text(subtitle)
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .shrink()
+                })),
+        )
+        .children(note.filter(|_| !narrow).map(|n| {
+            text(n)
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted)
+                .nowrap()
+                .a11y_hidden()
+        }))
+        .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(k.c.icon_faint).a11y_hidden())
+}
+
+fn no_match(k: &Kit, query: &str) -> El {
+    col()
+        .key("picker-no-match")
+        .w_full()
+        .py(28.0)
+        .center()
+        .gap(4.0)
+        .child(
+            text(format!("Nothing matches \u{201c}{query}\u{201d}"))
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .align(rune::Align::Center)
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            text("Check the spelling, or search for the brand or the kind of device.")
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted)
+                .align(rune::Align::Center)
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            col().pt(10.0).child(
+                Button::new("Clear search")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(send(ManageMsg::ClearSearch))
+                    .build(k)
+                    .key("picker-clear"),
+            ),
+        )
+}
+
+/// One muted sentence, with an optional action under it.
+pub(super) fn quiet_block(k: &Kit, key: &str, message: &str, action: Option<El>) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .gap(10.0)
+        .py(6.0)
+        .child(
+            text(message)
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap(),
+        )
+        .children(action.map(|a| row().child(a)))
+}
+
+/// A small spinner with one line beside it.
+pub(super) fn loading_line(k: &Kit, key: &str, message: &str) -> El {
+    row()
+        .key(key)
+        .role("status")
+        .label(message)
+        .center_y()
+        .gap(8.0)
+        .py(6.0)
+        .child(Spinner::new().size(14.0).color(k.c.icon_muted).build(k))
+        .child(
+            text(message)
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted)
+                .a11y_hidden(),
+        )
+}
