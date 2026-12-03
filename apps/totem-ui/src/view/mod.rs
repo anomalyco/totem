@@ -351,6 +351,11 @@ thread_local! {
     };
 }
 
+/// `true` while the current frame is laid out for a phone-width window.
+pub(super) fn is_narrow() -> bool {
+    CHROME.with(|c| c.get().narrow)
+}
+
 /// The section bar along the bottom of a narrow window: the rail's four sections.
 fn bottom_nav(s: &State, k: &Kit, dark: bool, safe_bottom: f32) -> El {
     let mut bar = row()
@@ -977,12 +982,21 @@ fn compact_header(k: &Kit, chrome: Chrome, title: &str, trailing: El) -> El {
             row()
                 .key("compact-title-row")
                 .w_full()
-                .h(46.0)
+                .h(40.0)
                 .px(14.0)
                 .center_y()
-                .justify_between()
-                .gap(10.0)
-                .child(title_el)
+                .child(title_el),
+        )
+        // The page's own controls get a full row: beside the title they would squeeze it away.
+        .child(
+            row()
+                .key("compact-controls-row")
+                .w_full()
+                .px(14.0)
+                .pb(10.0)
+                .center_y()
+                .flex_wrap()
+                .gap(8.0)
                 .child(trailing),
         )
         .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())

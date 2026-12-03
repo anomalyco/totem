@@ -84,7 +84,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
             TextInput::new(&s.event_search)
                 .label("Search activity")
                 .placeholder("Search activity…")
-                .width(Some(190.0))
+                .width(Some(if super::is_narrow() { 150.0 } else { 190.0 }))
                 .on_edit(|s: &mut State| &mut s.event_search)
                 .build(k)
                 .key("timeline-search"),
@@ -97,7 +97,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .clip_fade(0.0, 0.0, 0.0, 16.0)
-        .px(GUTTER)
+        .px(if super::is_narrow() { 12.0 } else { GUTTER })
         .py(20.0);
 
     if let Some(note) = &s.timeline_lag_note {
@@ -225,6 +225,7 @@ fn timeline_node_row(
 ) -> El {
     let id = ev.id.clone();
     let dot_col = node_color(k, dark, ev);
+    let narrow = super::is_narrow();
     let time_label = human_time_12h(&ev.timestamp);
     let subject = human_thing_name(&ev.path);
     let action = human_event_headline(ev);
@@ -297,7 +298,26 @@ fn timeline_node_row(
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(
+                .child(if narrow {
+                    // A phone-width row: the device, then what happened on its own line.
+                    col()
+                        .w_full()
+                        .gap(1.0)
+                        .child(
+                            text(subject)
+                                .font(ty_device_title())
+                                .color(k.c.text_base)
+                                .truncate()
+                                .shrink(),
+                        )
+                        .child(
+                            text(action)
+                                .font(k.ty.ui)
+                                .color(k.c.text_muted)
+                                .w_full()
+                                .wrap(),
+                        )
+                } else {
                     row()
                         .w_full()
                         .center_y()
@@ -315,19 +335,18 @@ fn timeline_node_row(
                                 .min_w(0.0)
                                 .truncate()
                                 .shrink(),
-                        ),
-                )
-                .child(
-                    text(context)
+                        )
+                })
+                .child({
+                    let t = text(context)
                         .font(k.ty.text_xsmall)
                         .color(if ev.provenance.is_tainted_llm() {
                             signal_danger(k)
                         } else {
                             k.c.text_muted
-                        })
-                        .truncate()
-                        .shrink(),
-                ),
+                        });
+                    if narrow { t.w_full().wrap() } else { t.truncate().shrink() }
+                }),
         )
         .child(
             icon(&icons::CHEVRON_RIGHT, 13.0)
@@ -346,7 +365,7 @@ fn timeline_node_row(
         .gap(6.0)
         .child(
             text(time_label)
-                .w(64.0)
+                .w(if narrow { 58.0 } else { 64.0 })
                 .pt(12.0)
                 .font(ty_mono_sm())
                 .color(k.c.text_muted)

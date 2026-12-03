@@ -179,10 +179,14 @@ fn status_strip(s: &State, k: &Kit) -> El {
         .center_y()
         .gap(8.0)
         .child(
-            text(if live {
-                "Live from hub"
+            text(if s.preview_mode {
+                "Sample routines in the demo home"
+            } else if live {
+                "From your hub"
+            } else if s.connection.is_connected() {
+                "Loading from your hub"
             } else {
-                "Preview data"
+                "The hub is offline. This is the last list it sent."
             })
             .key("routines-live-affordance")
             .font(k.ty.text_xsmall)
@@ -301,7 +305,11 @@ fn routine_row(s: &State, k: &Kit, flow: &FlowSummary) -> El {
     let selected = s.routine_builder.editing_id.as_deref() == Some(flow.id.as_str());
     let edit_id = flow.id.clone();
     let toggle_id = flow.id.clone();
-    let summary = format!("{} → {}", flow.trigger_summary, flow.action_summary);
+    let summary = format!(
+        "{}, {}",
+        flow.trigger_summary,
+        crate::state::lowercase_first(&flow.action_summary)
+    );
 
     row()
         .key(format!("routine-row-{}", flow.id))
