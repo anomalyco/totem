@@ -351,6 +351,112 @@ mod tests {
         })
     }
 
+    /// Runs for one second, then fails, like a device connection that drops.
+    struct DiesLater {
+        manifest: AdapterManifest,
+    }
+
+    impl DiesLater {
+        fn new() -> Self {
+            let principal = PrincipalId::new("/adapters/dies-later").expect("principal");
+            Self {
+                manifest: AdapterManifest {
+                    name: "dies-later".to_string(),
+                    version: "0.0.0".to_string(),
+                    principal,
+                    principal_kind: PrincipalKind::Adapter,
+                    subscriber_class: SubscriberClass::Standard,
+                    owned_prefix: TotemPath::new("/adapters/dies-later").expect("prefix"),
+                    is_policy_adapter: false,
+                    schemas_emitted: Vec::new(),
+                    schemas_accepted: Vec::new(),
+                    bus_grants: Vec::new(),
+                    sandbox: vec![SandboxCapability::Egress(EgressRule::None)],
+                },
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Adapter for DiesLater {
+        fn manifest(&self) -> &AdapterManifest {
+            &self.manifest
+        }
+
+        async fn run(
+            &self,
+            _ctx: AdapterContext,
+            _shutdown: watch::Receiver<bool>,
+        ) -> Result<(), CoreError> {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Err(CoreError::Adapter("bridge went away: connection refused".to_string()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_integration_that_dies_later_is_marked_and_restarted() {
+        let bus = EventBus::new("test");
+        let supervisor = Supervisor::new(bus);
+        let (board_tx, mut board_rx) = watch::channel(StatusBoard::new());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let starts = Arc::new(AtomicUsize::new(0));
+
+        let start: StartFn = {
+            let supervisor = Arc::clone(&supervisor);
+            let starts = Arc::clone(&starts);
+            Arc::new(move |_id| {
+                let supervisor = Arc::clone(&supervisor);
+                let starts = Arc::clone(&starts);
+                Box::pin(async move {
+                    starts.fetch_add(1, Ordering::SeqCst);
+                    let adapter: Arc<dyn Adapter> = Arc::new(DiesLater::new());
+                    match supervisor.start_root_adapter(adapter) {
+                        Ok(handle) => StartAttempt {
+                            principals: vec![handle.principal],
+                            result: Ok(()),
+                        },
+                        Err(err) => StartAttempt {
+                            principals: Vec::new(),
+                            result: Err(err.to_string()),
+                        },
+                    }
+                })
+            })
+        };
+        let task = tokio::spawn(supervise_integration(
+            "mqtt",
+            start,
+            Arc::clone(&supervisor),
+            board_tx,
+            stop_rx,
+        ));
+
+        let state_of = |board: &StatusBoard| board.get("mqtt").map(|status| status.state);
+        board_rx
+            .wait_for(|board| state_of(board) == Some(IntegrationState::Running))
+            .await
+            .expect("running");
+        let retrying = board_rx
+            .wait_for(|board| state_of(board) == Some(IntegrationState::Retrying))
+            .await
+            .expect("retrying")
+            .get("mqtt")
+            .cloned()
+            .expect("status");
+        assert_eq!(
+            retrying.message.as_deref(),
+            Some("Could not connect: nothing is answering at that address")
+        );
+        board_rx
+            .wait_for(|board| state_of(board) == Some(IntegrationState::Running))
+            .await
+            .expect("restarted after the backoff");
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+
+        stop_tx.send(true).expect("task listens");
+        task.await.expect("supervision ends");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_failing_integration_is_retried_with_backoff_and_never_escapes() {
         let bus = EventBus::new("test");
