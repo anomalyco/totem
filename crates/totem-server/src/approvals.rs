@@ -12,8 +12,10 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use chrono::{DateTime, Utc};
+use serde_json::Value;
+use totem_core::compute_request_payload_hash;
 use totem_protocol::{
-    BusAction, Grant, GrantAskPayload, GrantEffect, PendingApproval, PrincipalId,
+    BusAction, CorrelationId, Grant, GrantAskPayload, GrantEffect, PendingApproval, PrincipalId,
 };
 use uuid::Uuid;
 
@@ -165,8 +167,235 @@ pub fn reason_text(raw: &str) -> String {
     }
 }
 
-/// The wire form of one pending approval.
-pub fn to_pending_approval(tracked: &TrackedAsk) -> PendingApproval {
+/// Most requests remembered while they are in flight. Each entry lives only as long as its
+/// `POST /v1/requests` call, so this is a backstop, not a working limit.
+pub const MAX_IN_FLIGHT_REQUESTS: usize = 4_096;
+
+/// Requests the hub received over HTTP and is still waiting on, keyed by correlation id.
+///
+/// The bus announces an approval without the request's payload. Remembering what each
+/// in-flight request asked for lets `GET /v1/approvals` say exactly what would change, so a
+/// person (or an app that reconnected) can allow it, not only deny it.
+#[derive(Debug, Default)]
+pub struct InFlightRequests {
+    entries: BTreeMap<CorrelationId, Value>,
+}
+
+impl InFlightRequests {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Remembers a request's payload. Returns `false` (and remembers nothing) when full.
+    pub fn insert(&mut self, correlation_id: CorrelationId, payload: Value) -> bool {
+        if self.entries.len() >= MAX_IN_FLIGHT_REQUESTS
+            && !self.entries.contains_key(&correlation_id)
+        {
+            return false;
+        }
+        self.entries.insert(correlation_id, payload);
+        true
+    }
+
+    pub fn remove(&mut self, correlation_id: &CorrelationId) {
+        self.entries.remove(correlation_id);
+    }
+
+    /// The payload the request with this correlation id carried, when it is still in flight.
+    pub fn payload(&self, correlation_id: &CorrelationId) -> Option<&Value> {
+        self.entries.get(correlation_id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// The remembered payload for `ask`, only when it hashes to exactly what the bus is holding.
+///
+/// The hash binds the approval to the request; a payload that does not match is never shown,
+/// so a person can never be asked to allow something other than what would run.
+pub fn verified_payload<'a>(
+    ask: &GrantAskPayload,
+    in_flight: &'a InFlightRequests,
+) -> Option<&'a Value> {
+    let payload = in_flight.payload(&ask.correlation_id)?;
+    (compute_request_payload_hash(ask.thing_id, &ask.schema, payload) == ask.payload_hash)
+        .then_some(payload)
+}
+
+fn number(value: &Value) -> Option<f64> {
+    value.as_f64()
+}
+
+fn whole(value: f64) -> String {
+    let rounded = (value * 10.0).round() / 10.0;
+    if (rounded - rounded.round()).abs() < f64::EPSILON {
+        format!("{}", rounded.round() as i64)
+    } else {
+        format!("{rounded:.1}")
+    }
+}
+
+/// A `0..=1` fraction or a `0..=100` percentage, as a percentage.
+fn percent(value: f64, fraction: bool) -> String {
+    let pct = if fraction { value * 100.0 } else { value };
+    format!("{}%", whole(pct.clamp(0.0, 100.0)))
+}
+
+fn sentence(raw: &str) -> String {
+    let words = raw.replace(['_', '-'], " ");
+    let mut chars = words.trim().chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+fn arm_text(word: &str) -> String {
+    match word {
+        "disarm" | "disarmed" | "off" => "Disarm".to_owned(),
+        "armed_home" | "stay_armed" | "home" | "stay" => "Arm home".to_owned(),
+        "armed_away" | "away_armed" | "away" => "Arm away".to_owned(),
+        "armed_night" | "night_armed" | "night" => "Arm night".to_owned(),
+        other => sentence(other),
+    }
+}
+
+/// The requested change in words: `lock.request@1 {"locked": false}` -> `Unlock`.
+///
+/// Pure and total: an unfamiliar payload falls back to `Set <field> to <value>` pairs, never
+/// to raw JSON.
+pub fn change_text(schema: &str, payload: &Value) -> String {
+    let family = schema.split_once('@').map_or(schema, |(family, _)| family);
+    let base = [".request", ".command", ".set", ".control"]
+        .iter()
+        .find_map(|suffix| family.strip_suffix(suffix))
+        .unwrap_or(family);
+    let direct = !family.contains('.');
+    let field = |key: &str| payload.get(key);
+    let mut parts: Vec<String> = Vec::new();
+
+    match base {
+        "lock" => {
+            let locked = field("locked").and_then(Value::as_bool).or_else(|| {
+                field("target_state")
+                    .and_then(Value::as_i64)
+                    .map(|state| state == 1)
+            });
+            match locked {
+                Some(true) => parts.push("Lock".to_owned()),
+                Some(false) => parts.push("Unlock".to_owned()),
+                None => {}
+            }
+        }
+        "security_system" | "alarm" => {
+            if let Some(target) = field("target_state").and_then(Value::as_str) {
+                parts.push(arm_text(target));
+            } else if let Some(action) = field("action").and_then(Value::as_str) {
+                if action == "arm" {
+                    let mode = field("mode").and_then(Value::as_str).unwrap_or("away");
+                    parts.push(arm_text(mode));
+                } else {
+                    parts.push(arm_text(action));
+                }
+            }
+        }
+        "cover" | "garage_door" | "blind" | "window_covering" => {
+            let target = field("action")
+                .or_else(|| field("target_state"))
+                .and_then(Value::as_str);
+            match target {
+                Some("open") => parts.push("Open".to_owned()),
+                Some("close" | "closed") => parts.push("Close".to_owned()),
+                Some("stop") => parts.push("Stop".to_owned()),
+                _ => {
+                    if let Some(position) = field("position").and_then(number) {
+                        parts.push(format!("Move to {}", percent(position, position <= 1.0)));
+                    } else if let Some(position) = field("target_position").and_then(number) {
+                        parts.push(format!("Move to {}", percent(position, false)));
+                    }
+                }
+            }
+        }
+        "brightness" => {
+            if let Some(level) = field("level").and_then(number) {
+                let fraction = direct && level <= 1.0;
+                parts.push(format!("Set brightness to {}", percent(level, fraction)));
+            }
+        }
+        "thermostat" | "climate" | "hvac" => {
+            if let Some(mode) = field("mode").and_then(Value::as_str) {
+                parts.push(format!("Switch to {}", sentence(mode).to_lowercase()));
+            }
+            let target = field("target_celsius").or_else(|| field("target_temp"));
+            if let Some(celsius) = target.and_then(number) {
+                parts.push(format!("Set to {} °C", whole(celsius)));
+            }
+        }
+        "valve" => match field("active").and_then(Value::as_bool) {
+            Some(true) => parts.push("Turn on".to_owned()),
+            Some(false) => parts.push("Turn off".to_owned()),
+            None => {}
+        },
+        "media_player" | "tv" => {
+            if let Some(volume) = field("volume").and_then(number) {
+                parts.push(format!("Set volume to {}", percent(volume, volume <= 1.0)));
+            } else if let Some(action) = field("action").and_then(Value::as_str) {
+                parts.push(sentence(action));
+            }
+        }
+        "scene.activate" => {
+            if let Some(id) = field("id").and_then(Value::as_str) {
+                parts.push(format!(
+                    "Activate the scene {}",
+                    human_name_from_segment(id)
+                ));
+            }
+        }
+        _ => {}
+    }
+
+    if parts.is_empty() {
+        if let Some(on) = field("on").and_then(Value::as_bool) {
+            parts.push(if on { "Turn on" } else { "Turn off" }.to_owned());
+            if let Some(speed) = field("speed").and_then(number) {
+                parts.push(format!("speed {}", percent(speed, speed <= 1.0)));
+            }
+        }
+    }
+    if parts.is_empty() {
+        if let Some(object) = payload.as_object() {
+            for (key, value) in object.iter().take(4) {
+                let shown = match value {
+                    Value::Bool(true) => "on".to_owned(),
+                    Value::Bool(false) => "off".to_owned(),
+                    Value::Number(n) => n.to_string(),
+                    Value::String(s) => sentence(s).to_lowercase(),
+                    _ => continue,
+                };
+                let name = sentence(key).to_lowercase();
+                parts.push(format!("set {name} to {shown}"));
+            }
+            if let Some(first) = parts.first_mut() {
+                *first = sentence(first);
+            }
+        }
+    }
+    if parts.is_empty() {
+        "Change settings".to_owned()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// The wire form of one pending approval. `payload` is the request's verified payload (see
+/// [`verified_payload`]), when the hub received the request itself.
+pub fn to_pending_approval(tracked: &TrackedAsk, payload: Option<&Value>) -> PendingApproval {
     let ask = &tracked.ask;
     let path = ask.path.as_str();
     let leaf = path.rsplit('/').next().unwrap_or(path);
@@ -183,6 +412,8 @@ pub fn to_pending_approval(tracked: &TrackedAsk) -> PendingApproval {
         reason: reason_text(&ask.reason),
         created_ms: tracked.announced_at.timestamp_millis(),
         expires_ms: ask.expires_at.timestamp_millis(),
+        change: payload.map(|payload| change_text(ask.schema.as_str(), payload)),
+        payload: payload.cloned(),
         schema: ask.schema.clone(),
         principal: ask.principal.clone(),
         correlation_id: ask.correlation_id,
@@ -308,7 +539,7 @@ mod tests {
             ask: pending.clone(),
             announced_at: at(30),
         };
-        let wire = to_pending_approval(&tracked);
+        let wire = to_pending_approval(&tracked, None);
         assert_eq!(wire.device_name, "Front Door");
         assert_eq!(wire.action, "Change lock");
         assert_eq!(wire.requested_by, "Kitchen Agent");
@@ -329,5 +560,100 @@ mod tests {
         assert!(
             reason_text("newly mounted Thing matched non-pinned grant").contains("added recently")
         );
+    }
+    #[test]
+    fn the_requested_change_reads_as_words() {
+        use serde_json::json;
+        assert_eq!(
+            change_text("lock.request@1", &json!({"locked": false})),
+            "Unlock"
+        );
+        assert_eq!(change_text("lock@1", &json!({"target_state": 1})), "Lock");
+        assert_eq!(change_text("switch@1", &json!({"on": true})), "Turn on");
+        assert_eq!(
+            change_text("brightness@1", &json!({"level": 0.4})),
+            "Set brightness to 40%"
+        );
+        assert_eq!(
+            change_text("brightness.request@1", &json!({"level": 40})),
+            "Set brightness to 40%"
+        );
+        assert_eq!(
+            change_text("thermostat@1", &json!({"target_celsius": 21.5})),
+            "Set to 21.5 °C"
+        );
+        assert_eq!(
+            change_text("cover@1", &json!({"action": "open", "position": 1.0})),
+            "Open"
+        );
+        assert_eq!(
+            change_text("cover@1", &json!({"position": 0.5})),
+            "Move to 50%"
+        );
+        assert_eq!(
+            change_text(
+                "security_system.request@1",
+                &json!({"target_state": "armed_away"})
+            ),
+            "Arm away"
+        );
+        assert_eq!(
+            change_text("alarm.control@1", &json!({"action": "disarm"})),
+            "Disarm"
+        );
+        assert_eq!(
+            change_text("fan@1", &json!({"on": true, "speed": 60})),
+            "Turn on, speed 60%"
+        );
+        assert_eq!(
+            change_text(
+                "sprinkler.request@1",
+                &json!({"zone_mode": "eco", "minutes": 5})
+            ),
+            "Set minutes to 5, set zone mode to eco"
+        );
+        assert_eq!(change_text("x@1", &json!(null)), "Change settings");
+        for text in [
+            change_text("lock@1", &json!({"locked": true})),
+            change_text("odd@1", &json!({"a": [1, 2]})),
+        ] {
+            assert!(
+                !text.contains('\u{00B7}') && !text.contains('\u{2014}'),
+                "{text}"
+            );
+            assert!(!text.contains('{'), "{text}");
+        }
+    }
+
+    #[test]
+    fn only_a_payload_matching_the_hash_is_shown() {
+        use serde_json::json;
+        let mut pending = ask("/principals/agent", "/home/hall/front-door", 600);
+        let payload = json!({"locked": false});
+        pending.payload_hash =
+            compute_request_payload_hash(pending.thing_id, &pending.schema, &payload);
+        let mut in_flight = InFlightRequests::new();
+        assert!(verified_payload(&pending, &in_flight).is_none());
+
+        in_flight.insert(pending.correlation_id, json!({"locked": true}));
+        assert!(
+            verified_payload(&pending, &in_flight).is_none(),
+            "a payload that does not hash to the ask is never shown"
+        );
+
+        in_flight.insert(pending.correlation_id, payload.clone());
+        assert_eq!(verified_payload(&pending, &in_flight), Some(&payload));
+        let wire = to_pending_approval(
+            &TrackedAsk {
+                ask: pending.clone(),
+                announced_at: at(0),
+            },
+            verified_payload(&pending, &in_flight),
+        );
+        assert_eq!(wire.change.as_deref(), Some("Unlock"));
+        assert_eq!(wire.payload, Some(payload));
+
+        in_flight.remove(&pending.correlation_id);
+        assert!(in_flight.is_empty());
     }
 }

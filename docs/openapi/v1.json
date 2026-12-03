@@ -1237,6 +1237,13 @@
             "description": "What the change does, in words (for example `Change lock`).",
             "type": "string"
           },
+          "change": {
+            "description": "The requested change in words, for example `Unlock` or `Set brightness to 40%`.\nAbsent when the hub did not receive the request itself (then only deny is safe).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "correlation_id": {
             "$ref": "#/components/schemas/CorrelationId"
           },
@@ -1266,6 +1273,13 @@
             "description": "Approval id; the `{id}` of `POST /v1/approvals/{id}`.",
             "format": "uuid",
             "type": "string"
+          },
+          "payload": {
+            "description": "Technical details: the exact request payload waiting for approval. Present only when\nit was checked against `payload_hash`, so what a person reads is what they allow.",
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "payload_hash": {
             "type": "string"

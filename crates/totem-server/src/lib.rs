@@ -34,7 +34,8 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 use totem_core::{
-    Adapter, AdapterContext, AdapterManifest, BusAction, Causality, CoreError, DeliveryClass,
+    Adapter, AdapterContext, AdapterManifest, BusAction, Causality, CoreError, CorrelationId,
+    DeliveryClass,
     EgressRule, Event, EventKind, Grant, GrantApprovalPayload, GrantAskPayload, GrantEffect,
     GrantTarget, Origin, Path, PathGlob, PrincipalId, PrincipalKind, PrincipalSession,
     RouteFilter, SandboxCapability, SchemaName, SchemaPattern, StreamCapabilityToken,
@@ -49,7 +50,7 @@ use totem_protocol::{
 };
 use uuid::Uuid;
 
-use crate::approvals::ApprovalIndex;
+use crate::approvals::{ApprovalIndex, InFlightRequests};
 pub use crate::ui::UiAssets;
 
 /// Largest request body accepted (JSON commands and events are small).
@@ -236,6 +237,8 @@ struct AppState {
 struct ApprovalTracker {
     watch: Subscription,
     index: Mutex<ApprovalIndex>,
+    /// Payloads of requests received over HTTP that are still waiting for an answer.
+    in_flight: Arc<Mutex<InFlightRequests>>,
 }
 
 /// Announcements buffered between two `GET /v1/approvals` calls.
@@ -256,6 +259,27 @@ impl ApprovalTracker {
         Self {
             watch,
             index: Mutex::new(ApprovalIndex::new()),
+            in_flight: Arc::new(Mutex::new(InFlightRequests::new())),
+        }
+    }
+
+    fn in_flight(&self) -> std::sync::MutexGuard<'_, InFlightRequests> {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Remembers a request's payload until the returned guard drops (the call finished or the
+    /// client went away).
+    fn track_request(
+        &self,
+        correlation_id: CorrelationId,
+        payload: serde_json::Value,
+    ) -> InFlightGuard {
+        let tracked = self.in_flight().insert(correlation_id, payload);
+        InFlightGuard {
+            in_flight: Arc::clone(&self.in_flight),
+            correlation_id: tracked.then_some(correlation_id),
         }
     }
 
@@ -275,6 +299,23 @@ impl ApprovalTracker {
             }
         }
         index
+    }
+}
+
+/// Forgets an in-flight request when its `POST /v1/requests` call ends, however it ends.
+struct InFlightGuard {
+    in_flight: Arc<Mutex<InFlightRequests>>,
+    correlation_id: Option<CorrelationId>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Some(correlation_id) = self.correlation_id.take() {
+            self.in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&correlation_id);
+        }
     }
 }
 
@@ -1061,7 +1102,9 @@ async fn handle_list_approvals(
             Some(live) => {
                 if approvals::visible_to(&live, session.principal(), &grants, now) {
                     entry.ask = live;
-                    approvals.push(approvals::to_pending_approval(&entry));
+                    let in_flight = state.approvals.in_flight();
+                    let payload = approvals::verified_payload(&entry.ask, &in_flight);
+                    approvals.push(approvals::to_pending_approval(&entry, payload));
                 }
             }
             None => state.approvals.index().forget(entry.ask.approval_id),
@@ -1332,6 +1375,11 @@ async fn handle_submit_request(
         _ => unreachable!("Event::request always produces EventKind::Request"),
     };
 
+    // Held across the wait: if the change needs approval, `GET /v1/approvals` can then say
+    // exactly what it is.
+    let _in_flight = state
+        .approvals
+        .track_request(correlation_id, event.payload.clone());
     let outcome = session.request(event).await.map_err(ApiError::from_core)?;
     Ok(Json(RequestResponse {
         correlation_id,

@@ -128,6 +128,15 @@ pub struct PendingApproval {
     pub created_ms: i64,
     /// When the request stops waiting, in Unix milliseconds.
     pub expires_ms: i64,
+    /// The requested change in words, for example `Unlock` or `Set brightness to 40%`.
+    /// Absent when the hub did not receive the request itself (then only deny is safe).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<String>,
+    /// Technical details: the exact request payload waiting for approval. Present only when
+    /// it was checked against `payload_hash`, so what a person reads is what they allow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub payload: Option<serde_json::Value>,
     /// Technical details: the request schema.
     pub schema: SchemaName,
     /// Technical details: the requesting principal.

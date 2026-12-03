@@ -638,6 +638,10 @@ async fn http_approvals_endpoint_enforces_payload_hash_and_resumes_suspended_req
     assert_eq!(pending.payload_hash, ask.payload_hash);
     assert_eq!(pending.correlation_id, ask.correlation_id);
     assert_eq!(pending.expires_ms, ask.expires_at.timestamp_millis());
+    // The hub received this request itself, so the listing says exactly what would change:
+    // enough to allow it after a reconnect, not only deny it.
+    assert_eq!(pending.payload, Some(json!({"step": "engage"})));
+    assert_eq!(pending.change.as_deref(), Some("Set step to engage"));
 
     let agent_view = http_request(addr, "GET", "/v1/approvals", Some(&agent_list_tok), None).await;
     let agent_view: ApprovalsResponse = serde_json::from_str(&agent_view.body).unwrap();
