@@ -20,7 +20,7 @@ use totem_core::PrincipalId;
 use totem_daemon::access::{self, TokenSource};
 use totem_daemon::backup::{
     create_encrypted_backup, restore_encrypted_backup, verify_encrypted_backup,
-    BackupCreateRequest, BackupKdfParams, BackupManifest, BackupRestoreReport,
+    BackupCreateRequest, BackupError, BackupKdfParams, BackupManifest, BackupRestoreReport,
     BackupRestoreTargets,
 };
 use totem_daemon::banner::{self, BannerInput, FirstRun};
@@ -732,7 +732,11 @@ async fn run_backup_create(flag: Option<&Path>, args: BackupCreateArgs) -> CliRe
         kdf_params: BackupKdfParams::default(),
     };
 
-    let manifest = create_encrypted_backup(&request, passphrase.as_bytes(), &args.output)?;
+    if let Some(parent) = args.output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        access::create_private_dir(parent).map_err(CliError::Runtime)?;
+    }
+    let manifest = create_encrypted_backup(&request, passphrase.as_bytes(), &args.output)
+        .map_err(backup_failed)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&manifest_json(&manifest))?);
     } else {
@@ -740,6 +744,29 @@ async fn run_backup_create(flag: Option<&Path>, args: BackupCreateArgs) -> CliRe
         println!("  Contains: {}", describe_contents(&manifest));
     }
     Ok(())
+}
+
+/// A backup failure in plain words.
+fn backup_failed(err: BackupError) -> CliError {
+    CliError::Runtime(match err {
+        BackupError::Io { path, source } => {
+            format!("could not use {}: {}", path.display(), access::plain_io(&source))
+        }
+        BackupError::AuthenticationFailed => "the backup did not open: the passphrase is wrong, \
+                                             or the file was changed or damaged"
+            .to_string(),
+        BackupError::ChecksumMismatch(_) | BackupError::InvalidArchive(_) => {
+            format!("the backup is damaged and cannot be used ({err})")
+        }
+        BackupError::PassphraseTooShort => {
+            "the backup passphrase must be at least 12 characters".to_string()
+        }
+        BackupError::UnsupportedVersion(version) => format!(
+            "this backup was made by a different version of Totem (format {version}); \
+             use a matching totemd to restore it"
+        ),
+        other => other.to_string(),
+    })
 }
 
 fn describe_contents(manifest: &BackupManifest) -> String {
@@ -848,7 +875,8 @@ fn human_size(bytes: u64) -> String {
 async fn run_backup_verify(args: BackupVerifyArgs) -> CliResult {
     quiet_logs();
     let passphrase = read_passphrase(&args.passphrase).await?;
-    let manifest = verify_encrypted_backup(&args.archive, passphrase.as_bytes())?;
+    let manifest =
+        verify_encrypted_backup(&args.archive, passphrase.as_bytes()).map_err(backup_failed)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&manifest_json(&manifest))?);
     } else {
@@ -893,7 +921,8 @@ async fn run_backup_restore(flag: Option<&Path>, args: BackupRestoreArgs) -> Cli
         extra_keys_dir: Some(args.target_dir.join("keys")),
     };
 
-    let report = restore_encrypted_backup(&args.archive, passphrase.as_bytes(), &targets)?;
+    let report = restore_encrypted_backup(&args.archive, passphrase.as_bytes(), &targets)
+        .map_err(backup_failed)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&restore_json(&report))?);
     } else {
@@ -920,7 +949,19 @@ fn run_access_mint(flag: Option<&Path>, args: AccessMintArgs) -> CliResult {
             .unwrap_or(&args.id)
             .to_string()
     });
-    let minted = store.mint_principal(principal, role, display_name)?;
+    let minted = store
+        .mint_principal(principal, role, display_name)
+        .map_err(|err| {
+            if err.to_string().contains("already exists") {
+                CliError::Usage(format!(
+                    "access for {} already exists. Fix: remove it with `totemd access revoke --id {}`, \
+                     or choose another --id",
+                    args.id, args.id
+                ))
+            } else {
+                CliError::Runtime(err.to_string())
+            }
+        })?;
 
     if args.json {
         let payload = json!({
