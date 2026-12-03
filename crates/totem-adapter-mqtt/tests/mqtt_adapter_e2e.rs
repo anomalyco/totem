@@ -742,3 +742,32 @@ async fn rejects_unique_id_takeover_wildcard_topics_and_enforces_entity_cap() {
 
     sup.shutdown_all();
 }
+
+/// The task keeps running while the broker is away, so the broker connection is reported as
+/// retained `adapter.health@1` on the bridge Thing: once per change.
+#[tokio::test]
+async fn the_broker_connection_is_reported_as_health() {
+    let (bus, sup, broker, transport, _adapter, observer) = setup_bus_and_adapter();
+    let sub = bus.subscribe(Route::observer(
+        observer,
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::PathGlob(PathGlob::new("/adapters/mqtt/**").unwrap()),
+            SchemaPattern::Exact(SchemaName::adapter_health()),
+        )
+        .with_retained(true),
+        DeliveryClass::Reliable { capacity: 64 },
+    ));
+    let up = next_event_matching(&sub, SchemaName::adapter_health(), Duration::from_secs(2)).await;
+    assert_eq!(up.payload["status"], json!("running"));
+    assert_eq!(up.path.as_str(), "/adapters/mqtt");
+
+    broker.simulate_reconnect(transport.client_id());
+    let down = next_event_matching(&sub, SchemaName::adapter_health(), Duration::from_secs(2)).await;
+    assert_eq!(down.payload["status"], json!("disconnected"));
+    assert_eq!(down.payload["reason"], json!("simulated broker reconnect"));
+    let back = next_event_matching(&sub, SchemaName::adapter_health(), Duration::from_secs(2)).await;
+    assert_eq!(back.payload["status"], json!("running"));
+
+    sup.shutdown_all();
+}

@@ -1922,3 +1922,52 @@ async fn tls_and_http_configs_redact_secrets_and_connector_egress_blocks_metadat
     };
     assert!(matches!(err, SdkError::EgressDenied(_)), "got {err:?}");
 }
+
+/// Runs an adapter and hands back how its run ended.
+struct RunOutcome {
+    inner: Arc<dyn totem_core::Adapter>,
+    ended: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<Result<(), totem_core::CoreError>>>>,
+}
+
+#[async_trait::async_trait]
+impl totem_core::Adapter for RunOutcome {
+    fn manifest(&self) -> &totem_core::AdapterManifest {
+        self.inner.manifest()
+    }
+
+    async fn run(
+        &self,
+        ctx: totem_core::AdapterContext,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<(), totem_core::CoreError> {
+        let result = self.inner.run(ctx, shutdown).await;
+        if let Some(ended) = self.ended.lock().take() {
+            let _ = ended.send(result.clone());
+        }
+        result
+    }
+}
+
+/// A background runner is the adapter's connection: when it ends with an error the adapter
+/// stops with that error, so whoever supervises it sees it is not working.
+#[tokio::test]
+async fn a_runner_that_fails_stops_the_adapter_with_its_error() {
+    let harness = TestHarness::new();
+    let app = AdapterApp::builder("gives-up", "/gives-up")
+        .expect("builder")
+        .on_run(|_rt| async { Err(SdkError::Timeout("the bridge did not answer".to_string())) })
+        .build()
+        .expect("app");
+    let (ended_tx, ended_rx) = tokio::sync::oneshot::channel();
+    let probe = Arc::new(RunOutcome {
+        inner: Arc::new(app),
+        ended: parking_lot::Mutex::new(Some(ended_tx)),
+    });
+    harness.mount_adapter(probe).await.expect("started");
+    let ended = tokio::time::timeout(Duration::from_secs(5), ended_rx)
+        .await
+        .expect("the run ends")
+        .expect("reported");
+    let message = ended.expect_err("a failed runner fails the adapter").to_string();
+    assert!(message.contains("the bridge did not answer"), "{message}");
+}

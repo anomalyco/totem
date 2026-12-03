@@ -270,6 +270,24 @@ impl MqttAdapter {
         Ok(())
     }
 
+    /// Publishes the broker connection's health on the bridge Thing.
+    fn publish_health(&self, ctx: &AdapterContext, thing: Option<ThingId>, payload: Value) {
+        let Some(thing_id) = thing else {
+            return;
+        };
+        let event = Event::fact(
+            thing_id,
+            self.config.owned_prefix.clone(),
+            SchemaName::adapter_health(),
+            payload,
+            ctx.principal().clone(),
+            Origin::Adapter,
+        );
+        if let Err(err) = ctx.emit(event) {
+            debug!(error = %err, "could not publish the MQTT connection health");
+        }
+    }
+
     /// Resubscribes every active Thing state/availability topic after an MQTT reconnect.
     async fn resubscribe_active_topics(&self) {
         let active_topics: Vec<(String, QoS)> = {
@@ -715,12 +733,11 @@ impl Adapter for MqttAdapter {
             ctx.register_schema(schema)?;
         }
 
-        // Register the root MQTT bridge Thing at owned_prefix if not already mounted.
-        let _ = ctx.register_thing(
-            self.config.owned_prefix.clone(),
-            vec![SchemaName::adapter_health()],
-            Vec::new(),
-        );
+        // Register the root MQTT bridge Thing at owned_prefix if not already mounted. It
+        // carries the broker connection's health (`adapter.health@1`), because the task keeps
+        // running (and reconnecting) while the broker is unreachable.
+        let health_thing = bridge_thing(&ctx, &self.config.owned_prefix);
+        let mut link = LinkHealth::default();
 
         let prefix_glob = PathGlob::new(format!("{}/**", self.config.owned_prefix.as_str()))?;
         let bus_sub = ctx.subscribe(
@@ -746,9 +763,15 @@ impl Adapter for MqttAdapter {
                         MqttTransportEvent::Connected => {
                             let _ = self.subscribe_discovery_topics().await;
                             self.resubscribe_active_topics().await;
+                            if let Some(payload) = link.connected(&self.config.name) {
+                                self.publish_health(&ctx, health_thing, payload);
+                            }
                         }
                         MqttTransportEvent::Disconnected { reason } => {
-                            warn!(reason = %reason, "MQTT transport disconnected");
+                            if let Some(payload) = link.disconnected(&self.config.name, &reason) {
+                                debug!(reason = %reason, "MQTT broker connection lost");
+                                self.publish_health(&ctx, health_thing, payload);
+                            }
                         }
                         MqttTransportEvent::Message(msg) => {
                             self.handle_mqtt_message(&ctx, msg).await;
@@ -770,6 +793,51 @@ impl Adapter for MqttAdapter {
         }
 
         Ok(())
+    }
+}
+
+/// The broker connection as last reported: what the hub shows for this integration.
+///
+/// Reports only changes, so a broker that stays unreachable (the transport retries every
+/// half second) is reported once.
+#[derive(Debug, Default)]
+struct LinkHealth {
+    last: Option<Value>,
+}
+
+impl LinkHealth {
+    fn connected(&mut self, adapter: &str) -> Option<Value> {
+        self.record(json!({"adapter": adapter, "status": "running"}))
+    }
+
+    fn disconnected(&mut self, adapter: &str, reason: &str) -> Option<Value> {
+        let reason: String = reason.chars().filter(|c| !c.is_control()).take(300).collect();
+        self.record(json!({"adapter": adapter, "status": "disconnected", "reason": reason}))
+    }
+
+    fn record(&mut self, payload: Value) -> Option<Value> {
+        if self.last.as_ref() == Some(&payload) {
+            return None;
+        }
+        self.last = Some(payload.clone());
+        Some(payload)
+    }
+}
+
+/// The bridge Thing at `owned_prefix`: mounted now, or found again after a restart.
+fn bridge_thing(ctx: &AdapterContext, owned_prefix: &Path) -> Option<ThingId> {
+    match ctx.register_thing(owned_prefix.clone(), vec![SchemaName::adapter_health()], Vec::new()) {
+        Ok(thing_id) => Some(thing_id),
+        Err(CoreError::PathAlreadyMounted(_)) => {
+            let token = ctx
+                .mint_stream_token(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, 30)
+                .ok()?;
+            ctx.open_session(&token).ok()?.resolve_path(owned_prefix)
+        }
+        Err(err) => {
+            debug!(error = %err, "could not mount the MQTT bridge Thing");
+            None
+        }
     }
 }
 

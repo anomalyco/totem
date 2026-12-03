@@ -521,6 +521,8 @@ pub(crate) struct IntegrationRuntime {
     context: Arc<IntegrationContext>,
     start_fn: StartFn,
     board: watch::Sender<StatusBoard>,
+    /// Latest connection health each Adapter reported.
+    health: crate::supervise::HealthInbox,
     tasks: StdMutex<BTreeMap<&'static str, IntegrationTask>>,
     mounted: watch::Receiver<std::collections::BTreeSet<String>>,
     /// Every principal each integration has started, to find the Things it mounted.
@@ -578,6 +580,7 @@ impl IntegrationRuntime {
             Arc::clone(&self.start_fn),
             Arc::clone(&self.context.supervisor),
             self.board.clone(),
+            Arc::clone(&self.health),
             stop_rx,
         ));
         tasks.insert(id, (stop_tx, handle));
@@ -1342,6 +1345,15 @@ impl DaemonRuntime {
         )?;
         critical_adapters.push(status_principal);
 
+        // What integrations report about their own connections (see `supervise`).
+        let health_inbox = crate::supervise::HealthInbox::default();
+        start_guarded_root_adapter(
+            &supervisor,
+            grants.as_ref(),
+            Arc::new(crate::supervise::HealthWatcher::new(Arc::clone(&health_inbox))?)
+                as Arc<dyn Adapter>,
+        )?;
+
         // The HTTP listener comes up before any integration, so a slow or broken device
         // never keeps the app from connecting.
         let bind_addr = config.daemon.bind_addr;
@@ -1391,6 +1403,7 @@ impl DaemonRuntime {
             context,
             start_fn,
             board: board_tx,
+            health: health_inbox,
             tasks: StdMutex::new(BTreeMap::new()),
             mounted: mounted_rx,
             principals: started_principals,

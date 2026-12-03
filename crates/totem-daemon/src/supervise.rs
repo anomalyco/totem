@@ -25,9 +25,42 @@ use totem_core::{
 };
 
 use crate::integrations::{
-    display_name, human_duration, plain_failure, Backoff, IntegrationState, IntegrationStatus,
-    BACKOFF_RESET_AFTER, INTEGRATION_STATUS_PREFIX, INTEGRATION_STATUS_SCHEMA,
+    display_name, human_duration, plain_failure, running_health, Backoff, IntegrationState,
+    IntegrationStatus, BACKOFF_RESET_AFTER, INTEGRATION_STATUS_PREFIX, INTEGRATION_STATUS_SCHEMA,
 };
+use totem_adapter_sdk::HealthReport;
+use totem_core::kernel::principal_is_or_descends_from;
+
+/// The latest `adapter.health@1` each Adapter published, keyed by the Adapter's principal.
+/// Filled by [`HealthWatcher`], read by [`supervise_integration`] while an integration runs.
+pub type HealthInbox = Arc<StdMutex<BTreeMap<PrincipalId, HealthReport>>>;
+
+fn reports_for(inbox: &HealthInbox, principals: &[PrincipalId]) -> Vec<HealthReport> {
+    inbox
+        .lock()
+        .map(|reports| {
+            reports
+                .iter()
+                .filter(|(emitter, _)| {
+                    principals
+                        .iter()
+                        .any(|principal| principal_is_or_descends_from(emitter, principal))
+                })
+                .map(|(_, report)| report.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn forget_health(inbox: &HealthInbox, principals: &[PrincipalId]) {
+    if let Ok(mut reports) = inbox.lock() {
+        reports.retain(|emitter, _| {
+            !principals
+                .iter()
+                .any(|principal| principal_is_or_descends_from(emitter, principal))
+        });
+    }
+}
 
 /// Live status of every configured integration, keyed by id.
 pub type StatusBoard = BTreeMap<String, IntegrationStatus>;
@@ -88,14 +121,61 @@ fn first_failure(supervisor: &Supervisor, principals: &[PrincipalId]) -> Option<
         })
 }
 
-fn stop_all(supervisor: &Supervisor, principals: &[PrincipalId]) {
+fn stop_all(supervisor: &Supervisor, health: &HealthInbox, principals: &[PrincipalId]) {
     for principal in principals {
         supervisor.stop_adapter(principal);
     }
+    forget_health(health, principals);
+}
+
+/// Sets the board entry only when something visible changes, so watchers wake on changes.
+fn set_board_if_changed(
+    board: &watch::Sender<StatusBoard>,
+    id: &str,
+    state: IntegrationState,
+    message: Option<String>,
+    retry_at_ms: Option<i64>,
+) -> bool {
+    let now = now_ms();
+    board.send_if_modified(|statuses| {
+        let status = statuses
+            .entry(id.to_string())
+            .or_insert_with(|| IntegrationStatus::starting(id, now));
+        if status.state == state && status.message == message && status.retry_at_ms == retry_at_ms {
+            return false;
+        }
+        status.transition(state, message, retry_at_ms, now);
+        true
+    })
 }
 
 fn collected(started: &StartedPrincipals) -> Vec<PrincipalId> {
     started.lock().map(|list| list.clone()).unwrap_or_default()
+}
+
+/// Logs a change of a running integration's own health once, in plain words.
+fn log_health(
+    name: &str,
+    state: IntegrationState,
+    message: Option<&str>,
+    last_logged: &mut Option<String>,
+) {
+    match (state, message) {
+        (IntegrationState::Running, None) => {
+            if last_logged.take().is_some() {
+                tracing::info!("{name} is working again");
+            }
+        }
+        (_, Some(message)) if last_logged.as_deref() != Some(message) => {
+            if state == IntegrationState::Retrying {
+                tracing::warn!("{name} is not working: {message}. It keeps trying on its own");
+            } else {
+                tracing::warn!("{name} is not fully working: {message}");
+            }
+            *last_logged = Some(message.to_string());
+        }
+        _ => {}
+    }
 }
 
 /// Runs one integration until `shutdown` fires, restarting it with backoff on failure.
@@ -108,6 +188,7 @@ pub async fn supervise_integration(
     start: StartFn,
     supervisor: Arc<Supervisor>,
     board: watch::Sender<StatusBoard>,
+    health: HealthInbox,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let name = display_name(id);
@@ -129,17 +210,20 @@ pub async fn supervise_integration(
                 },
             },
             _ = shutdown.changed() => {
-                stop_all(&supervisor, &collected(&started));
+                stop_all(&supervisor, &health, &collected(&started));
                 break;
             }
         };
 
         let raw_failure = match attempt.result {
             Ok(()) => {
-                update_board(&board, id, IntegrationState::Running, None, None);
-                if last_logged.take().is_some() {
-                    tracing::info!("{name} is working again");
-                }
+                // Alive is not the same as working: what the integration reports about its
+                // own connections decides what people see while its task runs.
+                let parts = attempt.principals.len();
+                let (state, message, retry_at) =
+                    running_health(&reports_for(&health, &attempt.principals), parts);
+                update_board(&board, id, state, message.clone(), retry_at);
+                log_health(name, state, message.as_deref(), &mut last_logged);
                 let started = tokio::time::Instant::now();
                 let mut tick = tokio::time::interval(WATCH_INTERVAL);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -149,12 +233,17 @@ pub async fn supervise_integration(
                             if let Some(message) = first_failure(&supervisor, &attempt.principals) {
                                 break Some(message);
                             }
+                            let (state, message, retry_at) =
+                                running_health(&reports_for(&health, &attempt.principals), parts);
+                            if set_board_if_changed(&board, id, state, message.clone(), retry_at) {
+                                log_health(name, state, message.as_deref(), &mut last_logged);
+                            }
                         }
                         _ = shutdown.changed() => break None,
                     }
                 };
                 let Some(failure) = failure else {
-                    stop_all(&supervisor, &attempt.principals);
+                    stop_all(&supervisor, &health, &attempt.principals);
                     break;
                 };
                 if started.elapsed() >= BACKOFF_RESET_AFTER {
@@ -164,7 +253,7 @@ pub async fn supervise_integration(
             }
             Err(message) => message,
         };
-        stop_all(&supervisor, &attempt.principals);
+        stop_all(&supervisor, &health, &attempt.principals);
 
         let message = plain_failure(&raw_failure);
         let delay = backoff.next_delay();
@@ -194,6 +283,94 @@ pub async fn supervise_integration(
     }
 
     update_board(&board, id, IntegrationState::Stopped, None, None);
+}
+
+/// Collects every Adapter's `adapter.health@1` into a [`HealthInbox`].
+///
+/// Adapters that keep running while their device or service is away (they reconnect or
+/// poll again on their own) report their connection this way; [`supervise_integration`]
+/// turns those reports into what the integration's status says.
+pub struct HealthWatcher {
+    manifest: AdapterManifest,
+    inbox: HealthInbox,
+}
+
+impl HealthWatcher {
+    /// Principal the watcher runs as.
+    pub const PRINCIPAL: &'static str = "/adapters/integration-health";
+
+    /// Builds the watcher feeding `inbox`.
+    pub fn new(inbox: HealthInbox) -> Result<Self, CoreError> {
+        let principal = PrincipalId::new(Self::PRINCIPAL)?;
+        let manifest = AdapterManifest {
+            name: "totem-integration-health".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            principal: principal.clone(),
+            principal_kind: PrincipalKind::Adapter,
+            subscriber_class: SubscriberClass::Standard,
+            owned_prefix: TotemPath::new(Self::PRINCIPAL)?,
+            is_policy_adapter: false,
+            schemas_emitted: Vec::new(),
+            schemas_accepted: Vec::new(),
+            bus_grants: vec![Grant::new(
+                principal,
+                BusAction::Receive,
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Exact(SchemaName::adapter_health()),
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            )
+            .with_follow_new(true)],
+            sandbox: vec![SandboxCapability::Egress(EgressRule::None)],
+        };
+        Ok(Self { manifest, inbox })
+    }
+}
+
+#[async_trait]
+impl Adapter for HealthWatcher {
+    fn manifest(&self) -> &AdapterManifest {
+        &self.manifest
+    }
+
+    async fn run(&self, ctx: AdapterContext, mut shutdown: watch::Receiver<bool>) -> Result<(), CoreError> {
+        let reports = ctx.subscribe_observer(
+            totem_core::RouteFilter::new(
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Exact(SchemaName::adapter_health()),
+            )
+            .with_retained(true),
+            totem_core::DeliveryClass::Latest { capacity: 256 },
+        );
+        loop {
+            let delivery = tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                delivery = reports.recv() => delivery,
+            };
+            let Some(delivery) = delivery else {
+                return Ok(());
+            };
+            if let Some(ack) = delivery.ack {
+                ack.ack();
+            }
+            let event = delivery.event;
+            // The core accepts a Fact on an owned Thing only from its owner, so the emitter is
+            // the Adapter whose connection this is.
+            match serde_json::from_value::<HealthReport>(event.payload) {
+                Ok(report) => {
+                    if let Ok(mut inbox) = self.inbox.lock() {
+                        inbox.insert(event.emitter, report);
+                    }
+                }
+                Err(err) => tracing::debug!(error = %err, "ignoring an unreadable health report"),
+            }
+        }
+    }
 }
 
 /// Publishes the status board as retained `integration.status@1` Facts.
@@ -491,6 +668,7 @@ mod tests {
             start,
             Arc::clone(&supervisor),
             board_tx,
+            HealthInbox::default(),
             stop_rx,
         ));
 
@@ -584,6 +762,7 @@ mod tests {
             start,
             Arc::clone(&supervisor),
             board_tx,
+            HealthInbox::default(),
             stop_rx,
         ));
         board_rx
@@ -620,6 +799,7 @@ mod tests {
             failing_start(Arc::clone(&attempts)),
             Arc::clone(&supervisor),
             board_tx,
+            HealthInbox::default(),
             stop_rx,
         ));
 

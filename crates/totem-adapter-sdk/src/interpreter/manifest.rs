@@ -125,6 +125,11 @@ pub(crate) fn build_manifest(spec: ManifestSpec<'_>) -> Result<AdapterManifest, 
     if emitted_seen.insert(error_schema.as_str()) {
         emitted.push(error_schema.clone());
     }
+    // Connection health (`crate::health`), a core schema, so it is emitted but never registered.
+    let health_schema = SchemaName::adapter_health();
+    if emitted_seen.insert(health_schema.as_str()) {
+        emitted.push(health_schema);
+    }
 
     let mut grants = Vec::new();
 

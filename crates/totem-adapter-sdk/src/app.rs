@@ -327,6 +327,14 @@ impl<S> AdapterRuntime<S> {
         Ok(self.ctx.subscribe_observer(filter, delivery))
     }
 
+    /// Publishes this adapter's connection health (`adapter.health@1`, see
+    /// [`crate::health`]). Use it from a runner that keeps going while its device does not
+    /// answer, together with a [`crate::HealthTracker`] so only changes are published.
+    pub fn report_health(&self, report: &crate::health::HealthReport) -> SdkResult<()> {
+        crate::health::publish_health(&self.ctx, report)?;
+        Ok(())
+    }
+
     /// Convenience observer subscription for `clock.tick@1` events (Principle 5 polling).
     pub fn subscribe_clock_ticks(&self, path_glob: impl AsRef<str>) -> SdkResult<Subscription> {
         self.subscribe_observer(
@@ -1288,18 +1296,22 @@ impl<S: Send + Sync + 'static> AdapterApp<S> {
             }
         }
 
-        // 5. Spawn background runner hooks concurrently.
-        let adapter_name = self.manifest.name.clone();
+        // 5. Spawn background runner hooks concurrently. A runner is the adapter's connection
+        //    to its device or service: when one ends with an error, the adapter stops with that
+        //    error, so its supervisor sees it is not working and starts it again, instead of the
+        //    adapter looking healthy with nothing behind it.
+        let (runner_failed_tx, mut runner_failed_rx) = mpsc::unbounded_channel::<String>();
         for runner in &self.runners {
             let rt = runtime.clone();
             let hook = Arc::clone(runner);
-            let name = adapter_name.clone();
+            let failed = runner_failed_tx.clone();
             cleanup.runner_tasks.push(tokio::spawn(async move {
                 if let Err(err) = hook(rt).await {
-                    tracing::warn!(adapter = %name, error = %err, "adapter background task exited with error");
+                    let _ = failed.send(err.to_string());
                 }
             }));
         }
+        drop(runner_failed_tx);
 
         // 6. Mark ready now that schemas, Things, Request subscriptions and init hooks are done.
         self.publish_state(my_gen, ReadyState::Ready);
@@ -1310,6 +1322,7 @@ impl<S: Send + Sync + 'static> AdapterApp<S> {
         const MAX_SEEN_REQUESTS: usize = 2048;
         // H3: bound concurrent handlers so a Request flood cannot exhaust tasks or file handles.
         let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
+        let mut requests_open = true;
 
         loop {
             if *shutdown.borrow() {
@@ -1324,12 +1337,17 @@ impl<S: Send + Sync + 'static> AdapterApp<S> {
                         break;
                     }
                 }
-                maybe_delivery = req_rx.recv() => {
+                Some(failure) = runner_failed_rx.recv() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                    tracing::debug!(adapter = %self.manifest.name, error = %failure, "a background task ended with an error");
+                    return Err(CoreError::Adapter(failure));
+                }
+                maybe_delivery = req_rx.recv(), if requests_open => {
                     let Some(delivery) = maybe_delivery else {
-                        // No handler routes were registered; wait for shutdown.
-                        if shutdown.changed().await.is_err() || *shutdown.borrow() {
-                            break;
-                        }
+                        // No handler routes were registered; wait for shutdown (or a runner).
+                        requests_open = false;
                         continue;
                     };
 

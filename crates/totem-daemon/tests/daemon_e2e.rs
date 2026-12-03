@@ -2432,6 +2432,65 @@ async fn failing_integration_is_isolated_and_published_as_retained_status() {
 }
 
 #[tokio::test]
+async fn mqtt_with_an_unreachable_broker_reads_as_not_working() {
+    let dir = TempDir::new();
+    // Nothing listens on this port.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = closed.local_addr().expect("addr").port();
+    drop(closed);
+    let raw = format!(
+        "{}\n[mqtt]\nenabled = true\nhost = \"127.0.0.1\"\nport = {port}\nallowed_cidrs = [\"127.0.0.1/32\"]\n",
+        config_toml(dir.path())
+    );
+    let config =
+        DaemonConfig::from_toml_str_with_env(&raw, fixture_env).expect("configuration is valid");
+    let daemon = DaemonRuntime::start(config).await.expect("the hub starts");
+
+    let mut board = daemon.integration_watcher();
+    let mqtt = tokio::time::timeout(
+        Duration::from_secs(20),
+        board.wait_for(|board| {
+            board
+                .get("mqtt")
+                .is_some_and(|status| status.state == IntegrationState::Retrying)
+        }),
+    )
+    .await
+    .expect("MQTT reads as not working")
+    .expect("board open")
+    .get("mqtt")
+    .cloned()
+    .expect("mqtt status");
+    assert_eq!(
+        mqtt.message.as_deref(),
+        Some("Could not connect: nothing is answering at that address")
+    );
+    assert!(mqtt.problem_line(mqtt.since_ms).is_some());
+
+    // The retained status Fact says the same.
+    let statuses = daemon.bus().subscribe(Route::observer(
+        PrincipalId::root(),
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::ExactPath(path("/system/integrations/mqtt")),
+            SchemaPattern::Exact(schema("integration.status@1")),
+        )
+        .with_retained(true),
+        DeliveryClass::Latest { capacity: 8 },
+    ));
+    let mut latest = Value::Null;
+    while latest["state"] != "retrying" {
+        latest = recv_event(&statuses, Duration::from_secs(10))
+            .await
+            .expect("the status Fact is published")
+            .payload;
+    }
+    assert_eq!(latest["message"], "Could not connect: nothing is answering at that address");
+
+    daemon.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
 async fn a_recorder_that_cannot_open_its_database_leaves_the_hub_up_and_says_so() {
     let dir = TempDir::new();
     // A plain file where the history database's folder should be: the recorder cannot start.

@@ -26,6 +26,7 @@ use totem_core::{
 };
 
 use super::bindings::{HostBindings, PollSchedule};
+use crate::health::{publish_health_quietly, HealthTracker};
 use super::diff::{key_from_path, DiffEngine};
 use super::egress::{build_egress_request as build_request, BaseUrl};
 use super::error::RuntimeError;
@@ -209,18 +210,22 @@ impl<A: PollAdapter> PollInterpreter<A> {
         }
 
         let mut state = A::State::default();
+        // The task keeps running while the device does not answer, so the connection's
+        // health is reported separately: once per change, never once per poll.
+        let mut health = HealthTracker::new(&self.bindings.name);
 
         if self.bindings.poll_on_start {
-            if let Err(err) = self
+            let polled = self
                 .poll_once(&ctx, &mut state, &mut diff, &mut shutdown, None)
-                .await
-            {
+                .await;
+            if let Err(err) = &polled {
                 tracing::warn!(
                     adapter = %self.bindings.name,
                     error = %err,
                     "initial poll failed"
                 );
             }
+            note_poll(&ctx, &mut health, &polled);
         }
 
         let mut ticker = match &self.bindings.schedule {
@@ -266,31 +271,33 @@ impl<A: PollAdapter> PollInterpreter<A> {
                     let Some(delivery) = delivery else {
                         break;
                     };
-                    if let Err(err) = self
+                    let polled = self
                         .poll_once(&ctx, &mut state, &mut diff, &mut shutdown, Some(&delivery.event))
-                        .await
-                    {
+                        .await;
+                    if let Err(err) = &polled {
                         tracing::warn!(
                             adapter = %self.bindings.name,
                             error = %err,
                             "clock-driven poll failed"
                         );
                     }
+                    note_poll(&ctx, &mut health, &polled);
                     if let Some(ack) = delivery.ack {
                         ack.ack();
                     }
                 }
                 _ = tick_optional(&mut ticker) => {
-                    if let Err(err) = self
+                    let polled = self
                         .poll_once(&ctx, &mut state, &mut diff, &mut shutdown, None)
-                        .await
-                    {
+                        .await;
+                    if let Err(err) = &polled {
                         tracing::warn!(
                             adapter = %self.bindings.name,
                             error = %err,
                             "interval poll failed"
                         );
                     }
+                    note_poll(&ctx, &mut health, &polled);
                 }
             }
         }
@@ -752,6 +759,17 @@ impl<A: PollAdapter> Adapter for PollInterpreter<A> {
 }
 
 /// Awaits the next delivery, or never resolves when the interpreter has no such route.
+/// Publishes the connection's health when a poll changed it.
+fn note_poll(ctx: &AdapterContext, health: &mut HealthTracker, polled: &Result<(), RuntimeError>) {
+    let report = match polled {
+        Ok(()) => health.succeeded(),
+        Err(err) => health.failed(err.to_string()),
+    };
+    if let Some(report) = report {
+        publish_health_quietly(ctx, &report);
+    }
+}
+
 async fn recv_optional(sub: Option<&Subscription>) -> Option<totem_core::Delivery> {
     match sub {
         Some(sub) => sub.recv().await,
@@ -1065,6 +1083,49 @@ mod tests {
             .as_str()
             .unwrap_or_default()
             .contains("secret://"));
+    }
+
+    #[tokio::test]
+    async fn a_device_that_does_not_answer_is_reported_disconnected_then_running() {
+        // Nothing listens on this port.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}", closed.local_addr().expect("addr"));
+        drop(closed);
+        let harness = TestHarness::new();
+        let command_schema = SchemaName::parse("door.command@1").expect("schema");
+        let broker = Arc::new(EgressBroker::new(Arc::new(VaultStore::in_memory())));
+        let interpreter = Arc::new(
+            PollInterpreter::new(TestPoller, bindings(base, command_schema.clone()), broker)
+                .expect("interpreter"),
+        );
+        harness
+            .mount_adapter(Arc::clone(&interpreter) as Arc<dyn Adapter>)
+            .await
+            .expect("mount");
+        interpreter.wait_ready().await.expect("ready");
+        let health = harness
+            .next_fact_matching("/test/connection", SchemaName::adapter_health(), Duration::from_secs(5))
+            .await
+            .expect("health is published");
+        assert_eq!(health.payload["adapter"], "poll-test");
+        assert_eq!(health.payload["status"], "disconnected");
+        assert!(health.payload["reason"].as_str().is_some_and(|reason| !reason.is_empty()));
+
+        let (base, _server, _task) = start_server().await;
+        let harness = TestHarness::new();
+        let broker = Arc::new(EgressBroker::new(Arc::new(VaultStore::in_memory())));
+        let interpreter = Arc::new(
+            PollInterpreter::new(TestPoller, bindings(base, command_schema), broker).expect("interpreter"),
+        );
+        harness
+            .mount_adapter(Arc::clone(&interpreter) as Arc<dyn Adapter>)
+            .await
+            .expect("mount");
+        let health = harness
+            .next_fact_matching("/test/connection", SchemaName::adapter_health(), Duration::from_secs(5))
+            .await
+            .expect("health is published");
+        assert_eq!(health.payload["status"], "running");
     }
 
     #[tokio::test]

@@ -131,6 +131,57 @@ impl IntegrationStatus {
     }
 }
 
+/// What an integration whose task is alive actually reports about its connections.
+///
+/// `parts` is how many Adapters the integration started (one per device for the
+/// integrations that take a list of devices); `reports` holds the latest
+/// `adapter.health@1` of those that published one. An Adapter that never reported is taken
+/// to be working.
+///
+/// - Every part disconnected: `retrying`, with the first part's reason in plain words and
+///   the earliest retry time any part gave. The integration keeps trying on its own.
+/// - Some parts disconnected or degraded: `running`, with a message saying not everything
+///   works.
+/// - Otherwise: `running`, no message.
+pub fn running_health(
+    reports: &[totem_adapter_sdk::HealthReport],
+    parts: usize,
+) -> (IntegrationState, Option<String>, Option<i64>) {
+    use totem_adapter_sdk::HealthStatus;
+    let down: Vec<&totem_adapter_sdk::HealthReport> = reports
+        .iter()
+        .filter(|report| report.status == HealthStatus::Disconnected)
+        .collect();
+    let degraded = reports
+        .iter()
+        .find(|report| report.status == HealthStatus::Degraded);
+    let parts = parts.max(reports.len()).max(1);
+    let reason = |report: &totem_adapter_sdk::HealthReport| {
+        plain_failure(report.reason.as_deref().unwrap_or_default())
+    };
+    if !down.is_empty() && down.len() >= parts {
+        let retry_at = down.iter().filter_map(|report| report.retry_at_ms).min();
+        return (IntegrationState::Retrying, Some(reason(down[0])), retry_at);
+    }
+    if let Some(first) = down.first() {
+        let message = if parts > 1 {
+            format!(
+                "{} of {parts} devices {} not answering: {}",
+                down.len(),
+                if down.len() == 1 { "is" } else { "are" },
+                lowercase_first(&reason(first))
+            )
+        } else {
+            reason(first)
+        };
+        return (IntegrationState::Running, Some(message), None);
+    }
+    if let Some(report) = degraded {
+        return (IntegrationState::Running, Some(reason(report)), None);
+    }
+    (IntegrationState::Running, None, None)
+}
+
 /// Retry schedule: 5s, 10s, 20s, ... capped at 5 minutes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Backoff {
@@ -700,6 +751,41 @@ mod tests {
             assert!(!INTEGRATION_IDS.contains(id), "{id} is a hub part, not an integration");
             assert_ne!(display_name(id), *id);
         }
+    }
+
+    #[test]
+    fn health_reported_by_the_integration_decides_whether_it_works() {
+        use totem_adapter_sdk::HealthReport;
+        assert_eq!(running_health(&[], 2), (IntegrationState::Running, None, None));
+        let up = HealthReport::running("a");
+        let down = HealthReport::disconnected("b", "I/O: Connection refused (os error 61)");
+        assert_eq!(
+            running_health(std::slice::from_ref(&down), 1),
+            (
+                IntegrationState::Retrying,
+                Some("Could not connect: nothing is answering at that address".to_string()),
+                None
+            )
+        );
+        let both = [down.clone(), HealthReport::disconnected("c", "timed out").with_retry_at_ms(9)];
+        let (state, message, retry) = running_health(&both, 2);
+        assert_eq!(state, IntegrationState::Retrying);
+        assert_eq!(message.as_deref(), Some("Could not connect: nothing is answering at that address"));
+        assert_eq!(retry, Some(9));
+        let (state, message, _) = running_health(&[up.clone(), down.clone()], 2);
+        assert_eq!(state, IntegrationState::Running);
+        assert_eq!(
+            message.as_deref(),
+            Some("1 of 2 devices is not answering: could not connect: nothing is answering at that address")
+        );
+        // One part has not reported yet: it counts as working.
+        assert_eq!(running_health(&[down], 2).0, IntegrationState::Running);
+        let degraded = HealthReport::degraded("a", "Some lights are not answering");
+        assert_eq!(
+            running_health(&[degraded], 1),
+            (IntegrationState::Running, Some("Some lights are not answering".to_string()), None)
+        );
+        assert_eq!(running_health(&[up], 1), (IntegrationState::Running, None, None));
     }
 
     #[test]

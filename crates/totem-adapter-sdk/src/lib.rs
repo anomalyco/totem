@@ -16,6 +16,8 @@
 //! - [`schemas`]: Standard reusable versioned schemas (`switch@1`, `brightness@1`, `color_temp@1`,
 //!   `temperature@1`, `humidity@1`, `occupancy@1`, `cover@1` [`totem_core::SafetyClass::Critical`],
 //!   `thermostat@1`, `sun@1`, `clock.tick@1`) and typed payload structs.
+//! - [`health`]: connection health an adapter reports about itself (`adapter.health@1`),
+//!   with a pure [`HealthTracker`] that reports changes only.
 //! - [`app`] & [`thing`]: Fluent [`AdapterApp`] builder with typed shared state
 //!   ([`AdapterAppBuilder::with_state`]), async `on_init` startup/discovery hooks that complete
 //!   before readiness, [`AdapterRuntime`], [`ThingHandle`], and typed Request dispatch with
@@ -36,6 +38,7 @@
 
 pub mod app;
 pub mod error;
+pub mod health;
 pub mod http;
 #[cfg(feature = "interpreter")]
 #[deny(missing_docs)]
@@ -53,6 +56,9 @@ pub use app::{
     AdapterApp, AdapterAppBuilder, AdapterRuntime, HandlerResponse, ReadyState, RequestContext,
 };
 pub use error::{SdkError, SdkResult};
+pub use health::{
+    health_path, publish_health, publish_health_quietly, HealthReport, HealthStatus, HealthTracker,
+};
 pub use http::{
     run_clock_poller, validate_ca_pem_bundle, EgressPolicy, HttpClient, HttpClientConfig,
     SseConfig, SseDecoder, SseEvent,
