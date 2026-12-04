@@ -423,6 +423,241 @@ fn path_glob_grant_downgrades_newly_mounted_critical_thing_to_ask() {
     ));
 }
 
+#[test]
+fn reading_a_newly_mounted_critical_thing_follows_the_grant_while_acting_still_asks() {
+    let bus = EventBus::new("bus-critical-read");
+    bus.grants().set_policy_active(true);
+    let reader = principal("/adapters/routines");
+    let lock_schema = schema("lock@1");
+    bus.schemas()
+        .register(Schema::new(lock_schema.clone(), json!({})).with_safety(SafetyClass::Critical))
+        .unwrap();
+    for action in [BusAction::Receive, BusAction::Request, BusAction::Emit] {
+        bus.grants()
+            .add_grant(Grant::new(
+                reader.clone(),
+                action,
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            ))
+            .unwrap();
+    }
+    // The lock appears after every grant above was written.
+    let lock = bus
+        .paths()
+        .register(
+            p("/home/hall/front-door"),
+            vec![lock_schema.clone()],
+            vec![lock_schema.clone()],
+        )
+        .unwrap();
+    let check = |who: &PrincipalId, action: BusAction| {
+        bus.grants().evaluate(&GrantCheck {
+            principal: who,
+            subscriber_class: SubscriberClass::Standard,
+            action,
+            thing_id: lock,
+            path: &p("/home/hall/front-door"),
+            schema: &lock_schema,
+            schema_ephemeral: false,
+            schema_safety: SafetyClass::Critical,
+            thing_mounted_at: bus.paths().mounted_at(lock, &p("/home/hall/front-door")),
+            provenance: Provenance::from_origin(Origin::Adapter),
+            hop_count: 4,
+            now: Utc::now(),
+        })
+    };
+
+    // Reading the lock's state is a delivery: it follows the grant.
+    assert!(matches!(
+        check(&reader, BusAction::Receive),
+        GrantDecision::Allow { .. }
+    ));
+    // Acting on it, or speaking for it, still needs a person first.
+    for action in [BusAction::Request, BusAction::Emit] {
+        assert!(matches!(
+            check(&reader, action),
+            GrantDecision::Ask {
+                reason: AskReason::NewThingOnProtectedGrant,
+                ..
+            }
+        ));
+    }
+
+    // A reader whose grant opts out of following new things still does not see it.
+    let strict = principal("/agents/strict-reader");
+    bus.grants()
+        .add_grant(
+            Grant::new(
+                strict.clone(),
+                BusAction::Receive,
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            )
+            .with_follow_new(false),
+        )
+        .unwrap();
+    let late_lock = bus
+        .paths()
+        .register(
+            p("/home/garage/side-door"),
+            vec![lock_schema.clone()],
+            vec![],
+        )
+        .unwrap();
+    let strict_read = bus.grants().evaluate(&GrantCheck {
+        principal: &strict,
+        subscriber_class: SubscriberClass::Standard,
+        action: BusAction::Receive,
+        thing_id: late_lock,
+        path: &p("/home/garage/side-door"),
+        schema: &lock_schema,
+        schema_ephemeral: false,
+        schema_safety: SafetyClass::Critical,
+        thing_mounted_at: bus
+            .paths()
+            .mounted_at(late_lock, &p("/home/garage/side-door")),
+        provenance: Provenance::from_origin(Origin::Adapter),
+        hop_count: 4,
+        now: Utc::now(),
+    });
+    assert!(!matches!(strict_read, GrantDecision::Allow { .. }));
+}
+
+#[test]
+fn an_owner_reports_its_own_new_critical_thing_and_no_one_else_can() {
+    let bus = EventBus::new("bus-critical-owner-fact");
+    bus.grants().set_policy_active(true);
+    let owner = principal("/adapters/zlock");
+    let other = principal("/adapters/other");
+    let lock_schema = schema("lock@1");
+    bus.schemas()
+        .register(
+            Schema::new(lock_schema.clone(), json!({}))
+                .with_retained(true)
+                .with_safety(SafetyClass::Critical),
+        )
+        .unwrap();
+    for who in [&owner, &other] {
+        bus.grants().register_principal(
+            who.clone(),
+            PrincipalKind::Adapter,
+            SubscriberClass::Standard,
+        );
+        bus.grants()
+            .add_grant(Grant::new(
+                who.clone(),
+                BusAction::Emit,
+                GrantTarget::PathGlob(pg("/zlock/**")),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            ))
+            .unwrap();
+    }
+    // Mounted after both grants were written.
+    let lock = bus
+        .paths()
+        .register_owned(
+            p("/zlock/front"),
+            vec![lock_schema.clone()],
+            vec![lock_schema.clone()],
+            owner.clone(),
+        )
+        .unwrap();
+    let fact = |who: &PrincipalId| {
+        Event::fact(
+            lock,
+            p("/zlock/front"),
+            lock_schema.clone(),
+            json!({ "locked": true }),
+            who.clone(),
+            Origin::Adapter,
+        )
+    };
+
+    bus.emit(fact(&owner))
+        .expect("the owner publishes its own new lock's state");
+    assert!(bus.retained_event(lock, &lock_schema).is_some());
+    assert!(
+        bus.emit(fact(&other)).is_err(),
+        "no one else may speak for the lock"
+    );
+
+    // Its answer to a request that reached it is the lock speaking too; no one else may answer.
+    let request = Event::request(
+        lock,
+        p("/zlock/front"),
+        lock_schema.clone(),
+        json!({ "locked": false }),
+        1_000,
+        PrincipalId::root(),
+        Origin::Human,
+    );
+    let answer = |who: &PrincipalId| {
+        Event::response_to(
+            &request,
+            lock_schema.clone(),
+            json!({ "locked": false }),
+            who.clone(),
+            Origin::Adapter,
+        )
+    };
+    bus.emit(answer(&owner))
+        .expect("the owner answers for its own new lock");
+    assert!(
+        bus.emit(answer(&other)).is_err(),
+        "no one else may answer for the lock"
+    );
+
+    // Reporting is all the exemption covers: it gives the owner no way to act on the lock.
+    let decision = bus.grants().evaluate(&GrantCheck {
+        principal: &owner,
+        subscriber_class: SubscriberClass::Standard,
+        action: BusAction::Request,
+        thing_id: lock,
+        path: &p("/zlock/front"),
+        schema: &lock_schema,
+        schema_ephemeral: false,
+        schema_safety: SafetyClass::Critical,
+        thing_mounted_at: bus.paths().mounted_at(lock, &p("/zlock/front")),
+        provenance: Provenance::from_origin(Origin::Adapter),
+        hop_count: 4,
+        now: Utc::now(),
+    });
+    assert!(!matches!(decision, GrantDecision::Allow { .. }));
+}
+
+#[test]
+fn only_receive_is_exempt_from_the_critical_new_thing_rule() {
+    use totem_core::critical_protects_action;
+    for action in [
+        BusAction::Emit,
+        BusAction::Request,
+        BusAction::Spawn,
+        BusAction::Mount,
+        BusAction::Approve,
+        BusAction::RegisterSchema,
+    ] {
+        assert!(
+            critical_protects_action(action, SafetyClass::Critical),
+            "{action:?}"
+        );
+    }
+    assert!(!critical_protects_action(
+        BusAction::Receive,
+        SafetyClass::Critical
+    ));
+    assert!(!critical_protects_action(
+        BusAction::Request,
+        SafetyClass::Standard
+    ));
+}
+
 // ============================================================================
 // Steer #3: Monotone Deny-wins (no carve-out under broader Deny)
 // ============================================================================

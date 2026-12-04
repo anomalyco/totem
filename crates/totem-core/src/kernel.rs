@@ -1610,7 +1610,7 @@ impl KernelGrantState {
             && winner.effect == GrantEffect::Allow
             && !winner.target.is_thing_pinned()
             && is_newly_mounted
-            && (req.schema_safety == SafetyClass::Critical || !winner.follow_new);
+            && (critical_protects_action(req.action, req.schema_safety) || !winner.follow_new);
 
         if winner.effect == GrantEffect::Ask || downgraded_to_ask {
             if !self.policy_active {
@@ -2363,6 +2363,20 @@ pub fn prepare_dispatched_copy(bus_id: &BusId, event: &Event) -> Event {
     dispatched
 }
 
+/// Whether the newly-mounted-Thing protection on a `SafetyClass::Critical` schema applies to
+/// `action` (C1, H3).
+///
+/// The protection exists so that a broad grant written before a Critical Thing existed never
+/// lets anyone *act* on it, or speak for it, without a human deciding first: an unpinned
+/// `Allow` becomes an `Ask` that a human approves. A `Receive` is a delivery, and a delivery
+/// cannot wait on an approval, so an `Ask` there would only ever mean a silent `Deny`: an
+/// observer allowed to read everything would see every Thing except the Critical ones.
+/// Reading is therefore left to the grant itself (its own `follow_new` still applies), while
+/// `Request`, `Emit`, `Mount`, `Approve` and `RegisterSchema` keep the downgrade as before.
+pub fn critical_protects_action(action: BusAction, safety: SafetyClass) -> bool {
+    safety == SafetyClass::Critical && action != BusAction::Receive
+}
+
 // ---------------------------------------------------------------------------
 // Pure delivery decisions.
 // ---------------------------------------------------------------------------
@@ -2901,6 +2915,16 @@ pub fn decide_emit<E: GrantEvaluator + ?Sized>(
         }
     }
 
+    // The registered owner reporting on a Thing it mounted (its state, or its answer to a
+    // request that already reached it) is the Thing speaking, not anyone acting on it or
+    // speaking for it: the owner-fact and owner-response rules above refuse every other
+    // emitter. To its owner a Thing is never "newly mounted": without this an owner could
+    // never publish the first state of its own new Critical Thing, because an emit cannot wait
+    // on an approval. Its `Emit` grant must still match, and Deny grants, tainted provenance
+    // and hop limits still apply.
+    let owner_reports_its_own_thing =
+        matches!(event.kind, EventKind::Fact | EventKind::Response { .. })
+            && inputs.thing_owner == Some(&event.emitter);
     let check = GrantCheck {
         principal: &event.emitter,
         subscriber_class: inputs.emitter_class,
@@ -2910,7 +2934,11 @@ pub fn decide_emit<E: GrantEvaluator + ?Sized>(
         schema: &event.schema,
         schema_ephemeral: schema_desc.ephemeral,
         schema_safety: schema_desc.safety,
-        thing_mounted_at: inputs.thing_mounted_at,
+        thing_mounted_at: if owner_reports_its_own_thing {
+            Some(DateTime::<Utc>::MIN_UTC)
+        } else {
+            inputs.thing_mounted_at
+        },
         provenance: event.provenance,
         hop_count: event.causality.hop_count,
         now: inputs.now,

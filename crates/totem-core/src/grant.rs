@@ -19,8 +19,11 @@
 //!    `max_hops` are combined across ALL matching grants (most restrictive wins).
 //! 5. **Newly mounted Thing protection:** when a non-`ThingId`-pinned `Allow` matches
 //!    a newly mounted Thing (`mounted_at > grant.created_at`, or unknown mount time)
-//!    on a [`SafetyClass::Critical`] schema (or whenever `!grant.follow_new`), the grant
-//!    downgrades to `Ask` (or `Deny` if the policy adapter is inactive).
+//!    on a [`SafetyClass::Critical`] schema for any action but `Receive` (or whenever
+//!    `!grant.follow_new`), the grant downgrades to `Ask` (or `Deny` if the policy adapter is
+//!    inactive). A delivery cannot wait on an approval, so reading follows the grant itself
+//!    (see [`crate::kernel::critical_protects_action`]). The owner reporting on its own Thing
+//!    is never "newly mounted" to itself (see [`crate::kernel::decide_emit`]).
 //! 6. **Default `Deny`:** if no grant matches, access is denied.
 
 use std::collections::HashMap;
@@ -638,7 +641,8 @@ pub struct Grant {
     /// Defaults identically in [`Grant::new`] and JSON deserialization: `false` for
     /// [`GrantTarget::ExactPath`] and `true` for [`GrantTarget::PathGlob`] / [`GrantTarget::Thing`].
     /// For `SafetyClass::Critical` schemas, newly mounted Things ALWAYS downgrade
-    /// to `Ask` under non-pinned grants regardless of `follow_new`.
+    /// to `Ask` under non-pinned grants regardless of `follow_new`, for every action but
+    /// `Receive`: reading follows `follow_new` like any other schema.
     #[schema(required = false)]
     pub follow_new: bool,
     pub issued_by: PrincipalId,
