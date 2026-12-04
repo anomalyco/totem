@@ -3246,6 +3246,89 @@
         "tags": [
           "integrations"
         ]
+      },
+      "post": {
+        "operationId": "start_homekit_pairing",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddIntegrationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PairingResponse"
+                }
+              }
+            },
+            "description": "Pairing with an Apple Home accessory started; poll it every second. The same call as `POST /v1/integrations/{id}/pairing` with `homekit` as the id"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, expired or revoked access token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`root_only`"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`already_added`, `managed_by_config_file`, `watch_only`, `vault_off` or `pairing_in_progress`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_field` or `host_not_local`, with `field`"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`not_available`"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "integrations"
+        ]
       }
     },
     "/v1/integrations/pairing/{pairing_id}": {

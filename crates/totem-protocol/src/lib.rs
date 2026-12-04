@@ -667,6 +667,7 @@ impl Modify for BearerSecurityAddon {
         integration_admin::paths::continue_pairing,
         integration_admin::paths::cancel_pairing,
         integration_admin::paths::homekit_pairing,
+        integration_admin::paths::start_homekit_pairing,
     ),
     components(schemas(
         // Protocol envelopes

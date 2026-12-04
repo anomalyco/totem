@@ -494,4 +494,21 @@ pub(crate) mod paths {
         )
     )]
     pub fn homekit_pairing() {}
+
+    #[utoipa::path(
+        post,
+        path = "/v1/integrations/homekit/pairing",
+        tag = "integrations",
+        request_body = AddIntegrationRequest,
+        security(("bearer_capability" = [])),
+        responses(
+            (status = 201, description = "Pairing with an Apple Home accessory started; poll it every second. The same call as `POST /v1/integrations/{id}/pairing` with `homekit` as the id", body = PairingResponse),
+            (status = 401, description = "Missing, expired or revoked access token", body = ApiErrorEnvelope),
+            (status = 403, description = "`root_only`", body = ApiErrorEnvelope),
+            (status = 409, description = "`already_added`, `managed_by_config_file`, `watch_only`, `vault_off` or `pairing_in_progress`", body = ApiErrorEnvelope),
+            (status = 422, description = "`invalid_field` or `host_not_local`, with `field`", body = ApiErrorEnvelope),
+            (status = 501, description = "`not_available`", body = ApiErrorEnvelope)
+        )
+    )]
+    pub fn start_homekit_pairing() {}
 }
