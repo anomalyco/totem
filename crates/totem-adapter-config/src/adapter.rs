@@ -239,13 +239,21 @@ impl ConfigAdapter {
         let store = ConfigStore::open(config.root.clone()).map_err(|err| {
             CoreError::Adapter(format!("failed to open configuration store: {err}"))
         })?;
+        Self::with_store(config, Arc::new(store))
+    }
+
+    /// Builds the Adapter over a [`ConfigStore`] the supervising process already opened.
+    ///
+    /// A root has one store (its lock file allows no second one), so a hub that keeps rooms in
+    /// the same tree opens the store once and hands it here. `config.root` is informational.
+    pub fn with_store(config: ConfigAdapterConfig, store: Arc<ConfigStore>) -> Result<Self, CoreError> {
         let manifest = Self::build_manifest(&config)?;
         let (ready_tx, ready_rx) = watch::channel(false);
         let (exited_tx, exited_rx) = watch::channel(false);
         Ok(Self {
             manifest,
             config,
-            store: Arc::new(store),
+            store,
             ready_tx,
             ready_rx,
             exited_tx,

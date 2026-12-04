@@ -214,6 +214,8 @@ pub enum ConfigChange {
     SetHome(HomeConfig),
     /// Insert or replace one room in `rooms.toml`.
     UpsertRoom(Room),
+    /// Replace the whole `rooms.toml`: rooms, zones, devices in no room and device names.
+    SetRooms(RoomsConfig),
     /// Insert or replace one Flow in `flows/<id>.toml`.
     UpsertFlow(FlowConfig),
     /// Delete `flows/<id>.toml`.
@@ -641,6 +643,11 @@ impl ConfigStore {
                 rooms.upsert(room.clone());
                 rooms.validate()?;
                 let text = round_trip(&rooms, ROOMS_FILE)?;
+                after.rooms = Some(text.into_bytes());
+            }
+            ConfigChange::SetRooms(rooms) => {
+                rooms.validate()?;
+                let text = round_trip(rooms, ROOMS_FILE)?;
                 after.rooms = Some(text.into_bytes());
             }
             ConfigChange::UpsertFlow(flow) => {
@@ -3503,5 +3510,33 @@ mod tests {
             matches!(err, ConfigError::SymlinkRejected { .. }),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn a_whole_rooms_document_is_stored_and_survives_reopening() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("config");
+        let mut rooms = RoomsConfig::default();
+        let mut zebra = Room::new("zebra", "Zebra");
+        zebra.thing_paths.push("/shelly/plug".to_string());
+        rooms.rooms = vec![zebra, Room::new("attic", "Attic")];
+        rooms.no_room = vec!["/helpers/guest-mode".to_string()];
+        rooms
+            .device_names
+            .insert("/helpers/guest-mode".to_string(), "Guest mode".to_string());
+        {
+            let store = ConfigStore::open(&root).expect("open");
+            let applied = store
+                .apply(ConfigChange::SetRooms(rooms.clone()), &actor())
+                .expect("apply");
+            assert_eq!(applied.changed_paths, vec![ROOMS_FILE.to_string()]);
+        }
+        let store = ConfigStore::open(&root).expect("reopen");
+        assert_eq!(store.load_rooms().expect("load"), rooms);
+
+        let mut bad = rooms.clone();
+        bad.no_room.push("/shelly/plug".to_string());
+        assert!(store.apply(ConfigChange::SetRooms(bad), &actor()).is_err());
+        assert_eq!(store.load_rooms().expect("load"), rooms);
     }
 }

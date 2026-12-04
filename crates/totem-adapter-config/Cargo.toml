@@ -16,6 +16,7 @@ thiserror.workspace = true
 tokio.workspace = true
 toml.workspace = true
 totem-adapter-sdk = { path = "../totem-adapter-sdk" }
+totem-routines = { path = "../totem-routines" }
 tracing.workspace = true
 uuid.workspace = true
 

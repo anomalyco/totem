@@ -289,21 +289,37 @@ pub fn words_from_segment(segment: &str) -> String {
         .join(" ")
 }
 
-/// A room's id from its name: lower case, words joined by `-` (`Dining room` -> `dining-room`).
+/// Words the hub's configuration files use for themselves, so never a room's whole id.
+pub const RESERVED_ROOM_IDS: &[&str] = &["home", "rooms", "flows", "history", "meta"];
+
+/// Longest room id, in characters.
+pub const MAX_ROOM_ID_CHARS: usize = 60;
+
+/// A room's id from its name: lower case ASCII letters and digits, words joined by `-`
+/// (`Dining room` -> `dining-room`).
 ///
-/// A name with no letters or digits gets the id `room`.
+/// Other letters split words (`Büro` -> `b-ro`); a name with none of these letters or digits
+/// gets the id `room`, and a reserved word gets `-room` added (`Home` -> `home-room`).
 pub fn room_slug(name: &str) -> String {
-    let slug = name
-        .split(|c: char| !c.is_alphanumeric())
+    let mut slug = name
+        .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|part| !part.is_empty())
-        .map(str::to_lowercase)
+        .map(str::to_ascii_lowercase)
         .collect::<Vec<_>>()
         .join("-");
-    if slug.is_empty() {
-        "room".to_owned()
-    } else {
-        slug
+    if slug.len() > MAX_ROOM_ID_CHARS {
+        slug.truncate(MAX_ROOM_ID_CHARS);
+        while slug.ends_with('-') {
+            slug.pop();
+        }
     }
+    if slug.is_empty() {
+        return "room".to_owned();
+    }
+    if RESERVED_ROOM_IDS.contains(&slug.as_str()) {
+        slug.push_str("-room");
+    }
+    slug
 }
 
 /// Where the device at `path`, owned by `owner`, is.
@@ -786,7 +802,10 @@ mod tests {
     fn slugs_are_lower_case_words_joined_by_dashes() {
         assert_eq!(room_slug("Dining room"), "dining-room");
         assert_eq!(room_slug("  Kid's   Room "), "kid-s-room");
-        assert_eq!(room_slug("Büro"), "büro");
+        assert_eq!(room_slug("Büro"), "b-ro");
+        assert_eq!(room_slug("Home"), "home-room");
+        assert_eq!(room_slug("Home office"), "home-office");
+        assert_eq!(room_slug(&"a ".repeat(40)).len(), MAX_ROOM_ID_CHARS - 1);
         assert_eq!(room_slug("!!!"), "room");
         assert_eq!(words_from_segment("living_room"), "Living Room");
     }

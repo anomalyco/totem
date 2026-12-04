@@ -830,7 +830,7 @@ pub struct RoomListRequest {}
 pub struct RoomListResponse {
     /// Whether the read succeeded.
     pub ok: bool,
-    /// Every room, sorted by id.
+    /// Every room, in the order they were created.
     pub rooms: Vec<Room>,
     /// Highest published revision at read time.
     pub revision: u64,

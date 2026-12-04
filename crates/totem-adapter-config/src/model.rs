@@ -56,6 +56,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use totem_adapter_sdk::totem_core::{Path, PathGlob, SchemaName};
+use totem_routines::rooms::{HomeLayout, LayoutRoom};
 
 /// Maximum length, in bytes, of an id slug.
 pub const MAX_ID_LEN: usize = 64;
@@ -67,6 +68,8 @@ pub const MAX_ROOMS: usize = 128;
 pub const MAX_THING_PATHS_PER_ROOM: usize = 256;
 /// Maximum number of zones in one configuration tree.
 pub const MAX_ZONES: usize = 64;
+/// Maximum number of devices in `no_room`, and of names in `device_names`.
+pub const MAX_DEVICE_ENTRIES: usize = 2048;
 /// Maximum number of rooms a single zone may group.
 pub const MAX_ROOMS_PER_ZONE: usize = MAX_ROOMS;
 /// Maximum number of Flows in one configuration tree.
@@ -452,9 +455,80 @@ pub struct RoomsConfig {
     /// writes back byte-identically.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub zones: Vec<ZoneConfig>,
+    /// Device paths the person took out of every room, so no suggestion places them.
+    ///
+    /// Serialised only when non-empty, like `zones`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub no_room: Vec<String>,
+    /// Names the person gave devices, keyed by device path, whatever room they are in.
+    ///
+    /// Serialised only when non-empty, like `zones`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub device_names: BTreeMap<String, String>,
 }
 
 impl RoomsConfig {
+    /// What the person set, as the shared [`HomeLayout`]: rooms in their order, where each
+    /// device was put (`None` for no room) and the names given to devices. A room's
+    /// `friendly_names` count as names given to its devices; `device_names` wins over them.
+    pub fn to_layout(&self) -> HomeLayout {
+        let mut layout = HomeLayout::default();
+        for room in &self.rooms {
+            layout.rooms.push(LayoutRoom {
+                id: room.id.clone(),
+                name: room.name.clone(),
+            });
+            for path in &room.thing_paths {
+                layout
+                    .device_rooms
+                    .insert(path.clone(), Some(room.id.clone()));
+            }
+            for (path, name) in &room.friendly_names {
+                layout.device_names.insert(path.clone(), name.clone());
+            }
+        }
+        for path in &self.no_room {
+            layout.device_rooms.insert(path.clone(), None);
+        }
+        for (path, name) in &self.device_names {
+            layout.device_names.insert(path.clone(), name.clone());
+        }
+        layout
+    }
+
+    /// Replaces the rooms, where devices were put and their names with `layout`.
+    ///
+    /// Zones keep only the rooms that still exist, and a zone left with none is dropped.
+    /// Names move to `device_names`, so a room's `friendly_names` end up empty.
+    pub fn set_layout(&mut self, layout: &HomeLayout) {
+        let mut rooms: Vec<Room> = layout
+            .rooms
+            .iter()
+            .map(|room| Room::new(room.id.clone(), room.name.clone()))
+            .collect();
+        let mut no_room = Vec::new();
+        for (path, room_id) in &layout.device_rooms {
+            match room_id {
+                None => no_room.push(path.clone()),
+                Some(id) => {
+                    if let Some(room) = rooms.iter_mut().find(|room| &room.id == id) {
+                        room.thing_paths.push(path.clone());
+                    }
+                }
+            }
+        }
+        let ids: BTreeSet<&str> = rooms.iter().map(|room| room.id.as_str()).collect();
+        let mut zones = std::mem::take(&mut self.zones);
+        for zone in &mut zones {
+            zone.room_ids.retain(|id| ids.contains(id.as_str()));
+        }
+        zones.retain(|zone| !zone.room_ids.is_empty());
+        self.zones = zones;
+        self.rooms = rooms;
+        self.no_room = no_room;
+        self.device_names = layout.device_names.clone();
+    }
+
     /// Validates every room, every zone and the cross-document invariants.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.rooms.len() > MAX_ROOMS {
@@ -485,7 +559,10 @@ impl RoomsConfig {
             }
         }
         self.validate_zones(&ids)?;
+        self.validate_devices(&claimed)?;
         scan_model(&self.rooms, "rooms")?;
+        scan_model(&self.no_room, "no_room")?;
+        scan_model(&self.device_names, "device_names")?;
         scan_model(&self.zones, "zones")
     }
 
@@ -538,6 +615,60 @@ impl RoomsConfig {
         Ok(())
     }
 
+    /// Validates `no_room` and `device_names`: real device paths, a path never both in a room
+    /// and in no room, and names a person could have typed.
+    fn validate_devices(&self, claimed: &BTreeMap<&str, &str>) -> Result<(), ConfigError> {
+        if self.no_room.len() > MAX_DEVICE_ENTRIES {
+            return Err(ConfigError::Validation(format!(
+                "no_room must hold at most {MAX_DEVICE_ENTRIES} devices, found {}",
+                self.no_room.len()
+            )));
+        }
+        if self.device_names.len() > MAX_DEVICE_ENTRIES {
+            return Err(ConfigError::Validation(format!(
+                "device_names must hold at most {MAX_DEVICE_ENTRIES} devices, found {}",
+                self.device_names.len()
+            )));
+        }
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for path in &self.no_room {
+            Path::new(path).map_err(|err| {
+                ConfigError::Validation(format!(
+                    "no_room has an invalid Thing path: {}",
+                    safe_detail(&err)
+                ))
+            })?;
+            if !seen.insert(path.as_str()) {
+                return Err(ConfigError::Validation(format!(
+                    "no_room lists the Thing path '{}' twice",
+                    safe_echo(path)
+                )));
+            }
+            if let Some(room) = claimed.get(path.as_str()) {
+                return Err(ConfigError::Validation(format!(
+                    "Thing path '{}' is in room '{}' and in no_room",
+                    safe_echo(path),
+                    safe_echo(room)
+                )));
+            }
+        }
+        for (path, name) in &self.device_names {
+            Path::new(path).map_err(|err| {
+                ConfigError::Validation(format!(
+                    "device_names has an invalid Thing path: {}",
+                    safe_detail(&err)
+                ))
+            })?;
+            validate_name(name, "device name")?;
+            if name.chars().any(char::is_control) {
+                return Err(ConfigError::Validation(
+                    "device name must not contain control characters".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Returns the room with this id, if any.
     pub fn room(&self, id: &str) -> Option<&Room> {
         self.rooms.iter().find(|room| room.id == id)
@@ -565,7 +696,8 @@ impl RoomsConfig {
             .find(|zone| zone.room_ids.iter().any(|id| id == room_id))
     }
 
-    /// Inserts or replaces a room by id, keeping the list sorted by id.
+    /// Inserts or replaces a room by id. A new room goes last: rooms keep the order they were
+    /// created in.
     pub fn upsert(&mut self, room: Room) {
         match self
             .rooms
@@ -575,7 +707,6 @@ impl RoomsConfig {
             Some(existing) => *existing = room,
             None => self.rooms.push(room),
         }
-        self.rooms.sort_by(|a, b| a.id.cmp(&b.id));
     }
 
     /// Inserts or replaces a zone by id, keeping the list sorted by id.
@@ -2870,6 +3001,7 @@ token = "${HOME_TOKEN}"
         assert!(RoomsConfig {
             rooms: vec![sample_room()],
             zones: Vec::new(),
+            ..RoomsConfig::default()
         }
         .validate()
         .is_ok());
@@ -2965,6 +3097,7 @@ token = "${HOME_TOKEN}"
         let config = RoomsConfig {
             rooms: vec![sample_room(), sample_room()],
             zones: Vec::new(),
+            ..RoomsConfig::default()
         };
         assert!(config.validate().is_err());
 
@@ -2973,6 +3106,7 @@ token = "${HOME_TOKEN}"
         let config = RoomsConfig {
             rooms: vec![sample_room(), other],
             zones: Vec::new(),
+            ..RoomsConfig::default()
         };
         assert!(config.validate().is_err());
     }
@@ -2984,8 +3118,9 @@ token = "${HOME_TOKEN}"
         let mut kitchen = Room::new("kitchen", "Kitchen");
         kitchen.thing_paths = vec!["/things/kitchen/kettle".to_string()];
         config.upsert(kitchen);
-        assert_eq!(config.rooms[0].id, "kitchen");
-        assert_eq!(config.rooms[1].id, "living-room");
+        // Rooms keep the order they were created in.
+        assert_eq!(config.rooms[0].id, "living-room");
+        assert_eq!(config.rooms[1].id, "kitchen");
 
         let mut renamed = sample_room();
         renamed.name = "Lounge".to_string();
@@ -3022,6 +3157,7 @@ token = "${HOME_TOKEN}"
                 ),
                 ZoneConfig::with_rooms("upstairs", "Upstairs", ["bedroom".to_string()]),
             ],
+            ..RoomsConfig::default()
         }
     }
 
@@ -3064,6 +3200,7 @@ token = "${HOME_TOKEN}"
         let config = RoomsConfig {
             rooms: vec![sample_room()],
             zones: Vec::new(),
+            ..RoomsConfig::default()
         };
         let text = toml::to_string(&config).expect("serialise");
         assert!(
@@ -3117,6 +3254,7 @@ token = "${HOME_TOKEN}"
         let mut config = RoomsConfig {
             rooms: vec![sample_room(), Room::new("kitchen", "Kitchen")],
             zones: Vec::new(),
+            ..RoomsConfig::default()
         };
         config.upsert_zone(ZoneConfig::with_rooms(
             "upstairs",
@@ -3256,6 +3394,83 @@ token = "${HOME_TOKEN}"
     }
 
     #[test]
+    fn the_rooms_document_carries_the_persons_layout() {
+        use totem_routines::rooms::{HomeLayout, LayoutRoom};
+        let mut layout = HomeLayout {
+            rooms: vec![
+                LayoutRoom { id: "zebra".into(), name: "Zebra".into() },
+                LayoutRoom { id: "kitchen".into(), name: "Kitchen".into() },
+            ],
+            ..HomeLayout::default()
+        };
+        layout.device_rooms.insert("/shelly/kitchen-plug".into(), Some("kitchen".into()));
+        layout.device_rooms.insert("/helpers/guest-mode".into(), None);
+        layout.device_names.insert("/helpers/guest-mode".into(), "Guest mode".into());
+
+        let mut config = RoomsConfig {
+            zones: vec![ZoneConfig::with_rooms(
+                "downstairs",
+                "Downstairs",
+                ["kitchen".to_string(), "gone".to_string()],
+            )],
+            ..RoomsConfig::default()
+        };
+        config.set_layout(&layout);
+        config.validate().expect("valid");
+        assert_eq!(config.to_layout(), layout);
+        assert_eq!(config.zones[0].room_ids, vec!["kitchen".to_string()]);
+        round_trip(&config);
+
+        let text = toml::to_string(&config).expect("serialise");
+        let zebra = text.find("Zebra").expect("zebra");
+        let kitchen = text.find("\"Kitchen\"").expect("kitchen");
+        assert!(zebra < kitchen, "rooms keep the order they were created in:\n{text}");
+
+        let older = RoomsConfig {
+            rooms: vec![Room::new("kitchen", "Kitchen")],
+            ..RoomsConfig::default()
+        };
+        assert!(!toml::to_string(&older).unwrap().contains("no_room"));
+    }
+
+    #[test]
+    fn friendly_names_count_as_device_names() {
+        let mut room = Room::new("kitchen", "Kitchen");
+        room.thing_paths.push("/home/kitchen/kettle".into());
+        room.friendly_names
+            .insert("/home/kitchen/kettle".into(), "Kettle".into());
+        let config = RoomsConfig { rooms: vec![room], ..RoomsConfig::default() };
+        let layout = config.to_layout();
+        assert_eq!(layout.device_names.get("/home/kitchen/kettle").map(String::as_str), Some("Kettle"));
+        let mut rewritten = config.clone();
+        rewritten.set_layout(&layout);
+        assert!(rewritten.rooms[0].friendly_names.is_empty());
+        assert_eq!(rewritten.to_layout(), layout);
+    }
+
+    #[test]
+    fn a_device_is_never_in_a_room_and_in_no_room() {
+        let mut room = Room::new("kitchen", "Kitchen");
+        room.thing_paths.push("/shelly/plug".into());
+        let config = RoomsConfig {
+            rooms: vec![room],
+            no_room: vec!["/shelly/plug".into()],
+            ..RoomsConfig::default()
+        };
+        assert!(config.validate().is_err());
+        let bad_name = RoomsConfig {
+            device_names: BTreeMap::from([("/shelly/plug".to_string(), "Two\nlines".to_string())]),
+            ..RoomsConfig::default()
+        };
+        assert!(bad_name.validate().is_err());
+        let bad_path = RoomsConfig {
+            no_room: vec!["not a path".into()],
+            ..RoomsConfig::default()
+        };
+        assert!(bad_path.validate().is_err());
+    }
+
+    #[test]
     fn flow_validation_rejects_plaintext_secrets() {
         let mut flow = sample_flow();
         flow.emit[0].payload = Some(json!({ "token": "sk-test-EXAMPLE0000000000000000" }));
@@ -3318,6 +3533,7 @@ token = "${HOME_TOKEN}"
         round_trip(&RoomsConfig {
             rooms: vec![sample_room(), Room::new("attic", "Attic")],
             zones: Vec::new(),
+            ..RoomsConfig::default()
         });
         round_trip(&RoomsConfig::default());
         round_trip(&sample_flow());
