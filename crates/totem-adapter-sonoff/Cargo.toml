@@ -19,7 +19,6 @@ host = [
 
 [dependencies]
 base64.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }
 async-trait = { workspace = true, optional = true }
