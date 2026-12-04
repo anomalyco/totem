@@ -138,7 +138,7 @@ jobs:
       # SHAs cannot be verified from here, so they are deliberately not guessed. Credentials are
       # not persisted, so a compromised action cannot reuse the checkout token later.
       - name: Checkout with full history
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -156,7 +156,7 @@ jobs:
           cargo clippy --version
 
       - name: Cache cargo dependency sources
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry/index
@@ -887,7 +887,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the signed manifest, artifact and verify report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: totem-adapter-package
           path: ci-artifacts/
@@ -912,7 +912,7 @@ jobs:
       contents: read
     steps:
       - name: Download the staged release documents
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: totem-adapter-package
           path: attest-subject

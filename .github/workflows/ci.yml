@@ -36,7 +36,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Free disk space
         run: .github/scripts/free-disk-space.sh
@@ -69,7 +69,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install the pinned Rust toolchain
         run: |
@@ -96,7 +96,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install the pinned Rust toolchain
         run: |
@@ -130,7 +130,7 @@ jobs:
           grep -q '<title>Totem</title>' "$out/index.html"
           ls -la "$out"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: totem-web
           path: ${{ runner.temp }}/totem-web/
@@ -142,7 +142,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Free disk space
         run: .github/scripts/free-disk-space.sh
@@ -188,7 +188,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Free disk space
         run: .github/scripts/free-disk-space.sh
@@ -207,7 +207,7 @@ jobs:
         run: cargo build --release --locked -p totem-daemon -p totem-cli
 
       - name: Fetch the web app built by the web job
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: totem-web
           path: apps/totem-ui/dist
