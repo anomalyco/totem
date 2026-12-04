@@ -22,8 +22,9 @@ The first version. Totem is built from source; there are no packaged releases.
 
 ### Integrations
 
-- 51 integrations. 38 are added from the app: 36 with a form, and Philips Hue and Lutron
+- 52 integrations. 39 are added from the app: 37 with a form, and Philips Hue and Lutron
   Caseta by pressing the button on the bridge. 13 are set up in the configuration file.
+- Helpers: on and off switches that live in the hub are added with a form, one name each.
 - Integrations added from the app can be changed, turned off and removed there, with no
   restart. Removing one removes its devices.
 - Lutron Caseta pairs from the app with no certificate files: the hub keeps the certificates in

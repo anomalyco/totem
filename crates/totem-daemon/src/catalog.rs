@@ -760,6 +760,24 @@ macro_rules! device_group {
 }
 
 const SHELLY_FIELDS: &[FieldSpec] = device_group!(SHELLY_ITEMS, "One entry per Shelly device.");
+
+/// A switch that lives in the hub is only a name; it is kept at `/helpers/<name>`.
+const HELPER_SWITCH_ITEMS: &[FieldSpec] = &[text(
+    "name",
+    "Name",
+    "A short name, like Guest mode. Each switch needs its own.",
+)
+.required()];
+
+/// Only on and off switches are added with the form; numbers, lists, timers, groups and meters
+/// are written in totem.toml, as the Helpers guide shows.
+const HELPERS_FIELDS: &[FieldSpec] = &[group(
+    "switches",
+    "Switches",
+    "One entry per switch. Routines and scenes can turn it on and off, like any switch.",
+    HELPER_SWITCH_ITEMS,
+    MAX_DEVICES,
+)];
 const TPLINK_FIELDS: &[FieldSpec] = device_group!(TPLINK_ITEMS, "One entry per plug, switch or bulb.");
 const WLED_FIELDS: &[FieldSpec] = device_group!(WLED_ITEMS, "One entry per WLED controller.");
 const SONOS_FIELDS: &[FieldSpec] = device_group!(SONOS_ITEMS, "One entry per speaker.");
@@ -898,7 +916,6 @@ pub fn hub_part_reason(id: &str) -> Option<&'static str> {
         "config" => "The home layout is part of the hub, changed from the app's rooms.",
         "backup" => "Backups are part of the hub, made with totemd backup.",
         "diagnostics" => "Diagnostics are part of the hub and always watch the other integrations.",
-        "helpers" => "Helpers are values you define for routines, set up in the hub's totem.toml file.",
         "health" => "Home health is part of the hub and checks batteries and devices that went quiet.",
         _ => return None,
     })
@@ -969,6 +986,7 @@ pub fn spec(id: &str) -> Option<Spec> {
         "unifi" => (Engine::Generic, UNIFI_FIELDS, &[]),
         "media" => (Engine::Generic, MEDIA_FIELDS, &[]),
         "calendar" => (Engine::Generic, CALENDAR_FIELDS, &[]),
+        "helpers" => (Engine::Generic, HELPERS_FIELDS, &[]),
         "ha_bridge" => (Engine::Flow(SetupFlowKind::HomeAssistantMirror), HA_FIELDS, &[]),
         "esphome" => (Engine::Flow(SetupFlowKind::EsphomeNode), ESPHOME_FIELDS, &[]),
         "mqtt" => (Engine::Flow(SetupFlowKind::MqttBroker), MQTT_FIELDS, &[]),
@@ -1063,6 +1081,7 @@ fn describe(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "bambu" => ("bambu", "other", "Bambu Lab 3D printers."),
         "hvac" => ("hvac", "climate", "Thermostats, heat pumps and air conditioners."),
         "federation" => ("federation", "hubs", "Other Totem hubs linked to this one."),
+        "helpers" => ("helpers", "other", "On and off switches that live in the hub, for routines and scenes."),
         _ => return None,
     };
     Some(entry)
@@ -1879,6 +1898,23 @@ pub fn build_section(
             put_str(&mut table, "secret_handle", handle("api_key")?);
             pin(&mut table);
         }
+        "helpers" => {
+            let switches: Vec<toml::Value> = values
+                .items("switches")
+                .iter()
+                .filter_map(|switch| switch.get("name").and_then(Value::as_str))
+                .map(|name| {
+                    let mut entry = toml::Table::new();
+                    entry.insert("path".into(), toml::Value::String(format!("{HELPERS_PREFIX}/{name}")));
+                    entry.insert("name".into(), toml::Value::String(helper_switch_name(name)));
+                    toml::Value::Table(entry)
+                })
+                .collect();
+            if switches.is_empty() {
+                return None;
+            }
+            table.insert("input_booleans".into(), toml::Value::Array(switches));
+        }
         "media" | "calendar" => {
             let token = handle("token");
             let scheme = if token.is_some() { "https" } else { "http" };
@@ -2012,6 +2048,19 @@ pub fn build_section(
         _ => return None,
     }
     Some(table)
+}
+
+/// Where the hub keeps the switches added with the Helpers form.
+const HELPERS_PREFIX: &str = "/helpers";
+
+/// The name a switch shows, from the word it is kept under: `guest-mode` is `Guest mode`.
+fn helper_switch_name(slug: &str) -> String {
+    let words = slug.replace('-', " ");
+    let mut chars = words.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
 }
 
 fn strings(values: Vec<String>) -> toml::Value {
@@ -2325,6 +2374,16 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
             secrets.push(("token".into(), section.secret_handle.clone()));
             section.enabled
         }
+        "helpers" => {
+            let section = config.helpers.as_ref()?;
+            let under = format!("{}/", section.owned_prefix.trim_end_matches('/'));
+            for switch in &section.input_booleans {
+                let name = switch.path.strip_prefix(&under).unwrap_or(&switch.path);
+                items.push(serde_json::json!({"name": name}));
+            }
+            put(values, "switches", Value::Array(std::mem::take(&mut items)));
+            section.enabled
+        }
         "calendar" => {
             let section = config.calendar.as_ref()?;
             host_port(values, &section.api_base_url, true);
@@ -2633,6 +2692,7 @@ mod tests {
             "unifi" => json!({"host": "192.168.1.1", "api_key": "k"}),
             "media" => json!({"host": "192.168.1.79", "token": "t"}),
             "calendar" => json!({"host": "192.168.1.81", "feed_path": "/calendars/home.ics"}),
+            "helpers" => json!({"switches": [{"name": "Guest mode"}, {"name": "Porch light"}]}),
             other => panic!("no sample for {other}"),
         }
     }
@@ -2745,6 +2805,37 @@ mod tests {
                 assert_eq!(saved.handles.get(key), handles.get(key), "{id}: {key}");
             }
         }
+    }
+
+    #[test]
+    fn helpers_add_named_switches_that_live_in_the_hub() {
+        let entry = spec("helpers").expect("helpers is in the catalog");
+        assert_eq!(entry.add_method(), AddMethod::Form);
+        assert_eq!(hub_part_reason("helpers"), None);
+
+        let checked = check("helpers", sample("helpers")).unwrap();
+        let section = build_section("helpers", &checked, &BTreeMap::new(), true, &ctx(false)).unwrap();
+        let file = render_managed_file("helpers", section);
+        let config = crate::config::DaemonConfig::from_toml_str(&format!("{}{file}", base("/tmp/catalog-test", false)))
+            .unwrap_or_else(|err| panic!("{err}\n{file}"));
+        let helpers = config.helpers.as_ref().expect("a helpers section");
+        let switches: Vec<(&str, &str, bool)> = helpers
+            .input_booleans
+            .iter()
+            .map(|switch| (switch.path.as_str(), switch.name.as_str(), switch.initial))
+            .collect();
+        assert_eq!(
+            switches,
+            [("/helpers/guest-mode", "Guest mode", false), ("/helpers/porch-light", "Porch light", false)]
+        );
+        assert!(helpers.input_numbers.is_empty() && helpers.timers.is_empty());
+
+        let missing = check("helpers", json!({"switches": [{"name": "  "}]})).unwrap_err();
+        assert_eq!(missing.field, "switches.0.name");
+        let twice = check("helpers", json!({"switches": [{"name": "Porch"}, {"name": "porch"}]})).unwrap_err();
+        assert_eq!(twice.message, DUPLICATE_NAME_MESSAGE);
+        assert!(check("helpers", json!({"switches": []})).is_err());
+        assert_eq!(helper_switch_name("guest-mode"), "Guest mode");
     }
 
     #[test]

@@ -5,7 +5,7 @@ what you need, a working configuration example and the settings you are most lik
 
 **Three ways to add one.** Most integrations are added from the app, under **Settings >
 Integrations > Add an integration**, or from the command line with
-`totem integrations add <id>`. 36 are added with a short form, and Philips Hue and Lutron Caseta
+`totem integrations add <id>`. 37 are added with a short form, and Philips Hue and Lutron Caseta
 pair with a button press on the bridge. The other 13 need choices a form cannot hold, such as
 rules, people or a cloud sign-in, so you set them up in the configuration file. The table below
 and each entry's **Add it** line say which. Any integration can also be written in the
@@ -71,6 +71,7 @@ checks this table against the hub's own list.
 | [Sonos](#sonos) | `sonos` | Media | Form | Simulated devices |
 | [Bambu Lab printers](#bambu-lab-printers) | `bambu` | Other | Form | Simulated devices |
 | [Calendar](#calendar) | `calendar` | Other | Form | Simulated devices |
+| [Helpers](#helpers) | `helpers` | Other | Form | Simulated devices |
 | [Irrigation](#irrigation) | `irrigation` | Other | Form | Simulated devices |
 | [Notifications](#notifications) | `notify` | Other | Config file | Simulated devices |
 | [Robot vacuums](#robot-vacuums) | `vacuum` | Other | Form | Simulated devices |
@@ -1521,8 +1522,15 @@ longitude = 4.90
 lists, counters and timers, groups of lights or switches that act as one, and meters that add up
 or average other readings.
 
-**Add it:** in the configuration file, as below. Helpers are part of the hub, and you define each
-one there.
+**Add it:** on and off switches with a form: in the app, **Settings > Integrations > Add an
+integration**, then **Helpers**, or from the command line:
+
+```sh
+totem integrations add helpers --set switches.1.name="Guest mode" --set switches.2.name="Porch light"
+```
+
+Each switch is kept at `/helpers/<name>`, like `/helpers/guest-mode`. Numbers, choice lists,
+counters, timers, groups and meters go in the configuration file, as below.
 
 **You need:** nothing.
 

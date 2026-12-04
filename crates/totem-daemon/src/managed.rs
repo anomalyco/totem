@@ -121,6 +121,7 @@ single_sections! {
     "unifi" => unifi,
     "media" => media,
     "calendar" => calendar,
+    "helpers" => helpers,
 }
 
 /// What the hub knows about one saved file.
