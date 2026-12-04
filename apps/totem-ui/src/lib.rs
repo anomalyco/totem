@@ -14,6 +14,8 @@ pub mod first_frame;
 pub mod fixtures;
 pub mod hub_error;
 pub mod integrations;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod local_hub;
 pub mod manage;
 pub mod nl_parser;
 pub mod protocol;
@@ -734,7 +736,11 @@ mod tests {
         assert_eq!(s.connect.address.text, "http://127.0.0.1:8787");
         assert!(s.things.is_empty() && s.events.is_empty() && s.approvals.is_empty());
         assert!(!s.preview_mode);
-        assert!(s.startup_effects().is_empty(), "nothing to connect to yet");
+        assert_eq!(
+            s.startup_effects(),
+            vec![crate::state::Effect::FindLocalHub],
+            "nothing saved: the desktop app looks for a hub on this computer"
+        );
 
         let mut rt = Runtime::new(s, view::view, (1280.0, 800.0), Env::new(true, 2.0));
         rt.frame(0.0);
@@ -742,6 +748,48 @@ mod tests {
         assert!(rt.find("connect-demo").is_some());
         assert!(rt.find("left-rail").is_none(), "no app chrome before a hub is chosen");
         assert!(rt.find("demo-tag").is_none());
+    }
+
+    #[test]
+    fn the_hub_on_this_computer_is_offered_and_signs_in_with_no_typing() {
+        use crate::state::Effect;
+        let mut s = State::new(None, None);
+        assert!(update(&mut s, Msg::ConnectLocalHub).is_empty(), "nothing offered yet");
+        let _ = update(&mut s, Msg::LocalHubFound("http://192.0.2.10:8787".to_owned()));
+        assert_eq!(s.connect.local_hub, None, "only a hub on this computer");
+        let _ = update(&mut s, Msg::LocalHubFound("http://127.0.0.1:8787".to_owned()));
+        assert_eq!(s.connect.local_hub.as_deref(), Some("http://127.0.0.1:8787"));
+
+        let mut rt = Runtime::new(s, view::view, (1280.0, 800.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(rt.find("connect-local-submit").is_some());
+        assert!(rt.find("connect-token").is_some(), "the token field stays for another hub");
+        let mut s = rt.state;
+
+        assert_eq!(update(&mut s, Msg::ConnectLocalHub), vec![Effect::ConnectLocalHub]);
+        assert!(s.connect.submitting);
+        assert!(update(&mut s, Msg::ConnectLocalHub).is_empty(), "one press at a time");
+        let _ = update(&mut s, Msg::LocalHubProblem("This account can't read the hub's access token.".to_owned()));
+        assert!(!s.connect.submitting);
+        assert!(s.connect.notice.as_deref().unwrap().starts_with("This account can't read"));
+
+        let _ = update(&mut s, Msg::ConnectLocalHub);
+        let effects = update(
+            &mut s,
+            Msg::SignInLink(ConnectionConfig {
+                base_url: "http://127.0.0.1:8787".to_owned(),
+                token: Some("hub-token".to_owned()),
+            }),
+        );
+        assert_eq!(effects, vec![Effect::Bootstrap]);
+        assert_eq!(s.config.token.as_deref(), Some("hub-token"));
+
+        // The web app served by the hub never looks at the computer it runs on.
+        let mut web = State::new(None, None);
+        web.connect.fixed_address = true;
+        assert!(web.startup_effects().is_empty());
+        let _ = update(&mut web, Msg::LocalHubFound("http://127.0.0.1:8787".to_owned()));
+        assert_eq!(web.connect.local_hub, None);
     }
 
     #[test]
@@ -974,7 +1022,11 @@ mod tests {
         s.connect.token = rune::TextEdit::new("secret");
         let _ = update(&mut s, Msg::SubmitConnect);
         let _ = update(&mut s, Msg::SnapshotLoaded(Box::new(empty_snapshot())));
-        assert_eq!(update(&mut s, Msg::SignOut), vec![crate::state::Effect::ForgetConnection]);
+        assert_eq!(
+            update(&mut s, Msg::SignOut),
+            vec![crate::state::Effect::ForgetConnection, crate::state::Effect::FindLocalHub],
+            "the desktop app looks for a hub on this computer again"
+        );
         assert!(s.connect.open && s.config.token.is_none());
         assert_eq!(s.connection, crate::state::ConnectionStatus::SignedOut);
     }

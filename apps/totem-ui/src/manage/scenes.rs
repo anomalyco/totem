@@ -237,6 +237,16 @@ pub const SCENES: &[ManageScene] = &[
     ("integrations-lutron-pairing-dark", true, WIDE, |s| lutron_pairing(s, true)),
     ("integrations-serial-ports-dark", true, WIDE, |s| serial_ports(s, true, true)),
     ("integrations-serial-none-dark", true, WIDE, |s| serial_ports(s, true, false)),
+    ("connect-local-hub-dark", true, WIDE, |s| {
+        *s = State::new(None, None);
+        s.color_scheme = ColorScheme::Dark;
+        s.connect.local_hub = Some(crate::connection::DEFAULT_HUB_URL.to_owned());
+    }),
+    ("connect-local-hub-light", false, WIDE, |s| {
+        *s = State::new(None, None);
+        s.color_scheme = ColorScheme::Light;
+        s.connect.local_hub = Some(crate::connection::DEFAULT_HUB_URL.to_owned());
+    }),
     ("connect-web-dark", true, WIDE, |s| {
         *s = State::new(None, None);
         s.color_scheme = ColorScheme::Dark;
@@ -281,6 +291,7 @@ mod tests {
             ("integrations-cloud-dark", "add-not-here-text"),
             ("integrations-apple-home-dark", "apple-home-qr"),
             ("connect-web-dark", "connect-token"),
+            ("connect-local-hub-dark", "connect-local-submit"),
             ("integrations-health-dark", "integration-state-shelly"),
             ("integrations-picker-file-only-dark", "picker-entry-room_presence"),
             ("integrations-group-dark", "group-add-devices"),

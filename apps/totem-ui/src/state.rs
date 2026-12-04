@@ -1328,6 +1328,9 @@ pub struct ConnectForm {
     /// `true` for the web app served by the hub: the address is the page's own, so only the
     /// access token is asked for.
     pub fixed_address: bool,
+    /// The desktop app only: the address of a hub that answered on this computer, offered as
+    /// "Connect to the hub on this Mac" (its token is read from the hub's own files).
+    pub local_hub: Option<String>,
 }
 
 impl ConnectForm {
@@ -1339,7 +1342,14 @@ impl ConnectForm {
             notice: None,
             submitting: false,
             fixed_address: false,
+            local_hub: None,
         }
+    }
+
+    /// `true` when the desktop app should look for a hub on this computer: the Connect screen
+    /// is up and the address is the person's to choose. Never in the web build.
+    pub fn looks_for_local_hub(&self) -> bool {
+        !cfg!(target_arch = "wasm32") && self.open && !self.fixed_address
     }
 
     /// Both fields are filled and nothing is in flight.
@@ -1454,6 +1464,12 @@ pub enum Effect {
     SavePreferences(crate::connection::Preferences),
     /// One call to the hub's integration routes (Settings > Integrations).
     Admin(crate::manage::AdminCall),
+    /// Desktop only: asks whether a hub answers on this computer, at the address its own
+    /// configuration names (127.0.0.1:8787 by default). Delivers [`Msg::LocalHubFound`].
+    FindLocalHub,
+    /// Desktop only: reads the access token of the hub on this computer from its files and
+    /// signs in with it ([`Msg::SignInLink`]), or says why not ([`Msg::LocalHubProblem`]).
+    ConnectLocalHub,
 }
 
 /// Messages driving every state transition in `totem-ui`.
@@ -1659,6 +1675,12 @@ pub enum Msg {
     Manage(crate::manage::ManageMsg),
     /// A sign-in link (`#token=`) was opened in a tab that already runs the app.
     SignInLink(ConnectionConfig),
+    /// A hub answered on this computer, at this address.
+    LocalHubFound(String),
+    /// "Connect to the hub on this Mac".
+    ConnectLocalHub,
+    /// The hub on this computer could not be signed in to without typing; why, in words.
+    LocalHubProblem(String),
     /// Routine editing beyond the builder basics (see [`crate::routine_edit::RoutineMsg`]).
     Routine(crate::routine_edit::RoutineMsg),
 }
@@ -1803,10 +1825,13 @@ impl State {
         s
     }
 
-    /// Effects to run once the window is up: connect when a connection is known.
+    /// Effects to run once the window is up: connect when a connection is known, otherwise
+    /// (desktop only) look for a hub on this computer.
     pub fn startup_effects(&self) -> Vec<Effect> {
         if self.connection == ConnectionStatus::Connecting {
             vec![Effect::Bootstrap]
+        } else if self.connect.looks_for_local_hub() {
+            vec![Effect::FindLocalHub]
         } else {
             Vec::new()
         }
@@ -3821,8 +3846,32 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.connect.notice = None;
             state.connect.token.clear();
             state.connect.address = TextEdit::new(&state.config.base_url);
+            state.connect.local_hub = None;
             state.connection = ConnectionStatus::SignedOut;
-            vec![Effect::ForgetConnection]
+            let mut effects = vec![Effect::ForgetConnection];
+            if state.connect.looks_for_local_hub() {
+                effects.push(Effect::FindLocalHub);
+            }
+            effects
+        }
+        Msg::LocalHubFound(url) => {
+            if state.connect.looks_for_local_hub() && crate::connection::is_loopback(&url) {
+                state.connect.local_hub = Some(url);
+            }
+            Vec::new()
+        }
+        Msg::ConnectLocalHub => {
+            if state.connect.local_hub.is_none() || state.connect.submitting || !state.connect.looks_for_local_hub() {
+                return Vec::new();
+            }
+            state.connect.submitting = true;
+            state.connect.notice = None;
+            vec![Effect::ConnectLocalHub]
+        }
+        Msg::LocalHubProblem(sentence) => {
+            state.connect.submitting = false;
+            state.connect.notice = Some(sentence);
+            Vec::new()
         }
         Msg::ReconnectDue(generation) => {
             let offline = matches!(state.connection, ConnectionStatus::Offline { preview: false, .. });

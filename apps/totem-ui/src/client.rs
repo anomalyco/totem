@@ -113,6 +113,13 @@ pub fn run_effects(
                 let _ = crate::store::save_preferences(&prefs);
             }
             Effect::Admin(call) => spawn_admin(handle.clone(), config.clone(), call),
+            // The web build never looks at the computer it runs on.
+            #[cfg(not(target_arch = "wasm32"))]
+            Effect::FindLocalHub => native::spawn_find_local_hub(handle.clone()),
+            #[cfg(not(target_arch = "wasm32"))]
+            Effect::ConnectLocalHub => native::spawn_connect_local_hub(handle.clone()),
+            #[cfg(target_arch = "wasm32")]
+            Effect::FindLocalHub | Effect::ConnectLocalHub => {}
         }
     }
 }
@@ -279,6 +286,58 @@ mod native {
             req = req.set("Authorization", &format!("Bearer {tok}"));
         }
         decode_call(req.send_json(body))
+    }
+
+    /// Looks for a hub on this computer: at the address its configuration names, or
+    /// 127.0.0.1:8787. A hub that answers `GET /v1/hub` (no sign-in needed) is offered.
+    pub fn spawn_find_local_hub(handle: AppHandle<State>) {
+        let _ = rune::task::spawn("totem-local-hub", move || {
+            if let Some(url) = find_local_hub(&crate::local_hub::ThisMachine) {
+                deliver_msg(&handle, Msg::LocalHubFound(url), false);
+            }
+        });
+    }
+
+    /// The address of a hub that answers on this computer, if one does.
+    pub fn find_local_hub(machine: &dyn crate::local_hub::Machine) -> Option<String> {
+        let url = crate::local_hub::discover(machine)
+            .map(|hub| hub.url)
+            .unwrap_or_else(|_| DEFAULT_HUB_URL.to_owned());
+        if !crate::connection::is_loopback(&url) {
+            return None;
+        }
+        let http = agent(Duration::from_secs(2));
+        get_json::<HubInfo>(&http, &format!("{url}/v1/hub"), None)
+            .is_ok_and(|info| info.name.is_some() || info.version.is_some())
+            .then_some(url)
+    }
+
+    /// Reads the access token of the hub on this computer the way the `totem` command finds
+    /// it, and signs in with it. The token goes only to a hub on this computer.
+    pub fn spawn_connect_local_hub(handle: AppHandle<State>) {
+        let _ = rune::task::spawn("totem-local-sign-in", move || {
+            let msg = local_sign_in(&crate::local_hub::ThisMachine);
+            deliver_msg(&handle, msg, false);
+        });
+    }
+
+    /// What "Connect to the hub on this Mac" does: sign in with the hub's own token, or say why
+    /// it can't.
+    pub fn local_sign_in(machine: &dyn crate::local_hub::Machine) -> Msg {
+        use crate::local_hub::{PASTE_IT, discover};
+        match discover(machine) {
+            Ok(hub) if !crate::connection::is_loopback(&hub.url) => Msg::LocalHubProblem(format!(
+                "The hub on this computer listens on another address. {PASTE_IT}"
+            )),
+            Ok(hub) => match hub.token {
+                Ok(token) => Msg::SignInLink(ConnectionConfig {
+                    base_url: hub.url,
+                    token: Some(token),
+                }),
+                Err(problem) => Msg::LocalHubProblem(problem),
+            },
+            Err(problem) => Msg::LocalHubProblem(format!("{problem} {PASTE_IT}")),
+        }
     }
 
     pub fn spawn_bootstrap(handle: AppHandle<State>, config: ConnectionConfig) {
@@ -918,6 +977,99 @@ mod tests {
         .expect("new shape");
         assert_eq!(new.status, "degraded");
         assert_eq!(health_from(&json!({ "hello": "world" })), Err(HubError::UnexpectedReply));
+    }
+
+    /// A hub on this computer: its files as `totemd` leaves them, and a real listener that
+    /// answers `GET /v1/hub` on a free port.
+    #[cfg(not(target_arch = "wasm32"))]
+    mod local_hub {
+        use std::collections::BTreeMap;
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::path::{Path, PathBuf};
+
+        use crate::local_hub::{Machine, ReadProblem};
+        use crate::state::Msg;
+
+        struct Files(BTreeMap<PathBuf, String>);
+
+        impl Machine for Files {
+            fn env(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn home(&self) -> Option<PathBuf> {
+                Some(PathBuf::from("/srv/owner"))
+            }
+            fn exists(&self, path: &Path) -> bool {
+                self.0.contains_key(path)
+            }
+            fn read(&self, path: &Path) -> Result<String, ReadProblem> {
+                self.0.get(path).cloned().ok_or(ReadProblem::Missing)
+            }
+        }
+
+        fn hub_files(port: u16, token: Option<&str>) -> Files {
+            let mut files = BTreeMap::new();
+            files.insert(
+                PathBuf::from("/srv/owner/.config/totem/totem.toml"),
+                format!("[daemon]\nbind_addr = \"127.0.0.1:{port}\"\ndata_dir = \"/srv/owner/.local/share/totem\"\n"),
+            );
+            if let Some(token) = token {
+                files.insert(PathBuf::from("/srv/owner/.local/share/totem/access-token"), format!("{token}\n"));
+            }
+            Files(files)
+        }
+
+        /// Answers one request like the hub's `GET /v1/hub`.
+        fn one_answer(listener: TcpListener) -> std::thread::JoinHandle<String> {
+            std::thread::spawn(move || {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = conn.read(&mut buf).unwrap();
+                let body = r#"{"name":"Totem","version":"0.1.0","hub_id":"home","api":"v1"}"#;
+                let _ = write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                String::from_utf8_lossy(&buf[..n]).into_owned()
+            })
+        }
+
+        #[test]
+        fn a_hub_that_answers_here_is_found_and_signed_in_to_with_its_own_token() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = one_answer(listener);
+            let files = hub_files(port, Some("hub-own-token"));
+            assert_eq!(super::super::native::find_local_hub(&files), Some(format!("http://127.0.0.1:{port}")));
+            let request = server.join().unwrap();
+            assert!(request.starts_with("GET /v1/hub "), "{request}");
+            assert!(!request.to_ascii_lowercase().contains("authorization"), "the token is not sent to look");
+
+            match super::super::native::local_sign_in(&files) {
+                Msg::SignInLink(config) => {
+                    assert_eq!(config.base_url, format!("http://127.0.0.1:{port}"));
+                    assert_eq!(config.token.as_deref(), Some("hub-own-token"));
+                }
+                other => panic!("{other:?}"),
+            }
+            match super::super::native::local_sign_in(&hub_files(port, None)) {
+                Msg::LocalHubProblem(sentence) => assert!(sentence.starts_with("The hub has not made its access token yet")),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        #[test]
+        fn nothing_is_offered_when_no_hub_answers() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            drop(listener);
+            assert_eq!(super::super::native::find_local_hub(&hub_files(port, Some("t"))), None);
+            match super::super::native::local_sign_in(&Files(BTreeMap::new())) {
+                Msg::LocalHubProblem(sentence) => assert_eq!(
+                    sentence,
+                    "No hub configuration was found on this computer. Run totemd token on this computer and paste the token here."
+                ),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[test]

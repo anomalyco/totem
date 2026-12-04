@@ -65,7 +65,14 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                         .key("connect-title")
                         .font(k.ty.ui_medium)
                         .color(k.c.text_base),
-                )
+                ),
+        )
+        // The desktop app on the hub's own computer signs in with the hub's own token.
+        .children(form.local_hub.as_deref().filter(|_| !form.fixed_address).map(|url| local_hub_offer(k, dark, url, form.submitting)))
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
                 .child(
                     text("To see the access token, run this on the computer the hub runs on:")
                         .key("connect-hint")
@@ -195,3 +202,56 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                 .child(card),
         )
 }
+
+/// "Connect to the hub on this Mac": one press, no typing. The token is read from the hub's own
+/// files on this computer, the way the totem command finds it.
+fn local_hub_offer(k: &Kit, dark: bool, url: &str, submitting: bool) -> El {
+    col()
+        .key("connect-local")
+        .w_full()
+        .gap(8.0)
+        .pt(4.0)
+        .child(
+            pill_action_button(
+                k,
+                dark,
+                "connect-local-submit".to_owned(),
+                if submitting { "Connecting…" } else { LOCAL_HUB_LABEL },
+                None,
+                true,
+                submitting,
+                |s: &mut State, tx| dispatch(s, Msg::ConnectLocalHub, tx),
+            )
+            .w_full(),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .child(text("A hub is running here at").font(k.ty.text_xsmall).color(k.c.text_muted))
+                .child(
+                    text(crate::connection::display_host(url))
+                        .key("connect-local-address")
+                        .font(ty_mono_strong())
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .shrink(),
+                ),
+        )
+        .child(
+            el().w_full()
+                .h(1.0)
+                .mt(8.0)
+                .fill(k.c.border_muted)
+                .a11y_hidden(),
+        )
+}
+
+/// The offer's words. The desktop app ships for macOS; on another system it names the
+/// computer instead.
+pub(crate) const LOCAL_HUB_LABEL: &str = if cfg!(target_os = "macos") {
+    "Connect to the hub on this Mac"
+} else {
+    "Connect to the hub on this computer"
+};
