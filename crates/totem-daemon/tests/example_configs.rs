@@ -208,6 +208,128 @@ fn every_section_has_a_reference_entry() {
     );
 }
 
+/// How the app titles each catalog category, as the README's integrations table uses them.
+const CATEGORY_LABELS: &[(&str, &str)] = &[
+    ("Lights", "lights"),
+    ("Bridges and hubs", "hubs"),
+    ("Climate", "climate"),
+    ("Energy", "energy"),
+    ("Security", "security"),
+    ("Sensors", "sensors"),
+    ("Media", "media"),
+    ("Other", "other"),
+];
+
+/// Pure: the cells of every body row of the first table under the `## <heading>` heading.
+fn table_rows(markdown: &str, heading: &str) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut in_section = false;
+    let mut seen_separator = false;
+    for line in markdown.lines() {
+        if let Some(title) = line.strip_prefix("## ") {
+            if in_section {
+                break;
+            }
+            in_section = title.trim() == heading;
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        let trimmed = line.trim();
+        if !trimmed.starts_with('|') {
+            if seen_separator {
+                break;
+            }
+            continue;
+        }
+        let cells: Vec<String> = trimmed
+            .trim_matches('|')
+            .split('|')
+            .map(|cell| cell.trim().to_string())
+            .collect();
+        if cells.iter().all(|cell| cell.chars().all(|c| c == '-' || c == ':')) {
+            seen_separator = true;
+        } else if seen_separator {
+            rows.push(cells);
+        }
+    }
+    rows
+}
+
+#[test]
+fn readme_integrations_table_matches_the_catalog() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use totem_daemon::catalog::spec;
+    use totem_protocol::AddMethod;
+    use totem_daemon::integrations::display_name;
+
+    let specs: Vec<_> = INTEGRATION_IDS.iter().filter_map(|id| spec(id)).collect();
+    let mut by_category: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for entry in &specs {
+        by_category
+            .entry(entry.category)
+            .or_default()
+            .insert(display_name(entry.id).to_string());
+    }
+
+    let readme = read(&workspace_root().join("README.md"));
+    let rows = table_rows(&readme, "Integrations");
+    let mut listed = BTreeSet::new();
+    for row in &rows {
+        let [label, count, names] = row.as_slice() else {
+            panic!("README integrations row should have three cells: {row:?}");
+        };
+        let category = CATEGORY_LABELS
+            .iter()
+            .find(|(shown, _)| shown == label)
+            .map(|(_, category)| *category)
+            .unwrap_or_else(|| panic!("README category {label:?} is not one the app shows"));
+        listed.insert(category);
+        let names: BTreeSet<String> = names.split(", ").map(str::to_string).collect();
+        let expected = by_category.get(category).cloned().unwrap_or_default();
+        assert_eq!(names, expected, "README row {label:?} should list the catalog's integrations");
+        assert_eq!(count, &expected.len().to_string(), "README count for {label:?}");
+    }
+    let categories: BTreeSet<&str> = by_category.keys().copied().collect();
+    assert_eq!(listed, categories, "README should have one row per catalog category");
+
+    let count = |method: AddMethod| specs.iter().filter(|entry| entry.add_method() == method).count();
+    let (forms, pairings, files) = (
+        count(AddMethod::Form),
+        count(AddMethod::Pairing),
+        count(AddMethod::ConfigFile),
+    );
+    for (file, phrases) in [
+        (
+            "README.md",
+            vec![
+                format!("{} integrations, by the category", specs.len()),
+                format!("{} are added from the app: {forms} with a", forms + pairings),
+                format!("The other {files}"),
+            ],
+        ),
+        (
+            "docs/integrations.md",
+            vec![format!("{forms} are added with a short form"), format!("The other {files} need")],
+        ),
+    ] {
+        let text = read(&workspace_root().join(file)).split_whitespace().collect::<Vec<_>>().join(" ");
+        for phrase in phrases {
+            assert!(text.contains(&phrase), "{file} should say {phrase:?}, to match the catalog");
+        }
+    }
+}
+
+#[test]
+fn table_rows_reads_the_first_table_under_a_heading() {
+    let doc = "## Other\n| a | b |\n| --- | --- |\n| x | y |\n## Integrations\nText.\n\n| A | B |\n| --- | --- |\n| 1 | p, q |\n| 2 | r |\n\nAfter.\n| 9 | 9 |\n";
+    assert_eq!(
+        table_rows(doc, "Integrations"),
+        vec![vec!["1".to_string(), "p, q".to_string()], vec!["2".to_string(), "r".to_string()]]
+    );
+}
+
 /// Pure: the targets of every inline Markdown link and image outside fenced code blocks.
 fn link_targets(markdown: &str) -> Vec<String> {
     let mut targets = Vec::new();
