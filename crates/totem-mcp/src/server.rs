@@ -421,13 +421,13 @@ impl McpServer {
             }),
             json!({
                 "name": "list_devices",
-                "description": "List the devices in the home: lights, switches, plugs, locks, doors, shades, thermostats, fans, speakers, alarms and sensors. Each has a name, a room, its current state in words (for example \"On, 80%\" or \"Locked\") and what it can do. Use this to find a device before changing it, or to answer questions such as whether the front door is locked.",
+                "description": "List the devices in the home: lights, switches, plugs, locks, doors, shades, thermostats, fans, speakers, alarms and sensors. Each has a name, a room (null when it is in no room), its current state in words (for example \"On, 80%\" or \"Locked\") and what it can do. Use this to find a device before changing it, or to answer questions such as whether the front door is locked.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "room": {
                             "type": "string",
-                            "description": "Only devices in this room, for example \"Kitchen\""
+                            "description": "Only devices in this room, for example \"Kitchen\". \"No room\" lists the devices that are in no room."
                         }
                     },
                     "additionalProperties": false
@@ -935,7 +935,17 @@ impl McpServer {
         };
         let list: Vec<Value> = devices
             .iter()
-            .filter(|(d, _)| room.as_ref().is_none_or(|r| find::normalize(&d.room) == *r))
+            .filter(|(d, _)| {
+                room.as_ref().is_none_or(|r| {
+                    // A room by name or id; "No room" lists the devices in none.
+                    match (d.room.as_deref(), d.room_id.as_deref()) {
+                        (Some(name), id) => {
+                            find::normalize(name) == *r || id.is_some_and(|id| find::normalize(id) == *r)
+                        }
+                        (None, _) => r == "no room",
+                    }
+                })
+            })
             .map(|(d, accepted)| {
                 json!({
                     "id": d.id,

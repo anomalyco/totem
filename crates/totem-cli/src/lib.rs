@@ -13,6 +13,7 @@ pub mod everyday;
 pub mod format;
 pub mod home;
 pub mod problem;
+pub mod rooms;
 pub mod routines;
 pub mod setup;
 
@@ -137,8 +138,18 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
 
     match &cli.command {
         Command::Status => everyday::status(&hub, out).await,
-        Command::Devices(args) => everyday::devices(&hub, args, out).await,
-        Command::Rooms => everyday::rooms(&hub, out).await,
+        Command::Devices(args) => match &args.command {
+            None => everyday::devices(&hub, args, out).await,
+            Some(command) => rooms::device(&hub, command, out).await,
+        },
+        Command::Rooms(args) => match &args.command {
+            None => everyday::rooms(&hub, out).await,
+            Some(command) => {
+                use std::io::IsTerminal as _;
+                let interactive = !json && std::io::stdin().is_terminal();
+                rooms::run(&hub, command, input, interactive, out, err).await
+            }
+        },
         Command::On(args) => everyday::control(&hub, args, Action::On, "on", out, err).await,
         Command::Off(args) => everyday::control(&hub, args, Action::Off, "off", out, err).await,
         Command::Toggle(args) => everyday::control(&hub, args, Action::Toggle, "toggle", out, err).await,

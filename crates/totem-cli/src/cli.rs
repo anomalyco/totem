@@ -55,11 +55,11 @@ pub enum Command {
     /// Show the hub, its version, its integrations and anything that needs attention
     Status,
 
-    /// List devices and their state
+    /// List devices and their state; move one to a room, or rename one
     Devices(DevicesArgs),
 
-    /// List rooms
-    Rooms,
+    /// List rooms; add, rename or remove one
+    Rooms(RoomsArgs),
 
     /// Turn a device on
     On(DeviceArgs),
@@ -119,10 +119,85 @@ pub enum Command {
 
 /// Arguments for `totem devices`.
 #[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct DevicesArgs {
-    /// Only devices in this room
+    #[command(subcommand)]
+    pub command: Option<DevicesCommand>,
+
+    /// Only devices in this room ("No room" for devices in none)
     #[arg(long)]
     pub room: Option<String>,
+}
+
+/// `totem devices` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum DevicesCommand {
+    /// Move a device to a room, for example: totem devices move Guest mode --to Office
+    Move {
+        /// The device: its name, or Room/Name
+        #[arg(required = true, num_args = 1.., value_name = "DEVICE")]
+        device: Vec<String>,
+
+        /// The room to move it to
+        #[arg(long, value_name = "ROOM", required_unless_present = "no_room", conflicts_with = "no_room")]
+        to: Option<String>,
+
+        /// Take it out of every room
+        #[arg(long)]
+        no_room: bool,
+    },
+    /// Give a device a name, for example: totem devices rename Guest mode --to Visitors
+    Rename {
+        /// The device: its name, or Room/Name
+        #[arg(required = true, num_args = 1.., value_name = "DEVICE")]
+        device: Vec<String>,
+
+        /// Its new name
+        #[arg(long, value_name = "NAME", required_unless_present = "own_name", conflicts_with = "own_name")]
+        to: Option<String>,
+
+        /// Give it back its own name
+        #[arg(long)]
+        own_name: bool,
+    },
+}
+
+/// Arguments for `totem rooms`.
+#[derive(Debug, Args)]
+pub struct RoomsArgs {
+    #[command(subcommand)]
+    pub command: Option<RoomsCommand>,
+}
+
+/// `totem rooms` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum RoomsCommand {
+    /// Add a room, for example: totem rooms add Dining room
+    Add {
+        /// The room's name
+        #[arg(required = true, num_args = 1.., value_name = "NAME")]
+        name: Vec<String>,
+    },
+    /// Rename a room, for example: totem rooms rename Office --to Study
+    Rename {
+        /// The room's name
+        #[arg(required = true, num_args = 1.., value_name = "ROOM")]
+        room: Vec<String>,
+
+        /// Its new name
+        #[arg(long, value_name = "NAME")]
+        to: String,
+    },
+    /// Remove a room; the devices in it are then in no room
+    Remove {
+        /// The room's name
+        #[arg(required = true, num_args = 1.., value_name = "ROOM")]
+        room: Vec<String>,
+
+        /// Remove it without asking, even when devices are in it
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
 }
 
 /// How long a command waits for a device to answer.

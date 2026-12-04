@@ -158,9 +158,12 @@ pub async fn status<W: Write>(hub: &Hub, out: &mut W) -> Done {
         .iter()
         .filter(|i| i.state == totem_protocol::IntegrationState::Running)
         .count();
-    let mut rooms: Vec<&str> = devices.iter().map(|d| d.room.as_str()).collect();
-    rooms.sort_unstable();
-    rooms.dedup();
+    let rooms = hub
+        .client
+        .list_rooms()
+        .await
+        .map_err(|e| hub.problem(&e))?
+        .rooms;
     let problems: Vec<&IntegrationStatus> = integrations.iter().filter(|i| text::is_problem(i)).collect();
     let degraded = !problems.is_empty();
 
@@ -235,33 +238,18 @@ pub async fn status<W: Write>(hub: &Hub, out: &mut W) -> Done {
 pub async fn devices<W: Write>(hub: &Hub, args: &DevicesArgs, out: &mut W) -> Done {
     let mut devices = hub.devices().await?;
     if let Some(room) = &args.room {
-        let rooms = hub
-            .client
-            .list_rooms()
-            .await
-            .map_err(|e| hub.problem(&e))?
-            .rooms;
-        let chosen = match find::find_room(&rooms, room) {
-            Found::One(r) => r.name.clone(),
-            Found::Many(list) => {
-                let names: Vec<String> = list.iter().map(|r| r.name.clone()).collect();
-                return Err(Problem::usage(
-                    "ambiguous_room",
-                    format!("\"{room}\" could be {}. Say which one.", names.join(", ")),
-                ));
-            }
-            Found::None(close) => {
-                let hint = close
-                    .first()
-                    .map(|r| format!(" Did you mean {}?", r.name))
-                    .unwrap_or_default();
-                return Err(Problem::not_found(
-                    "unknown_room",
-                    format!("No room is called \"{room}\".{hint} Run `totem rooms` to see them all."),
-                ));
-            }
-        };
-        devices.retain(|d| d.room == chosen);
+        if find::normalize(room) == find::normalize(crate::rooms::NO_ROOM) {
+            devices.retain(|d| d.room.is_none());
+        } else {
+            let rooms = hub
+                .client
+                .list_rooms()
+                .await
+                .map_err(|e| hub.problem(&e))?
+                .rooms;
+            let chosen = crate::rooms::pick_room(&rooms, room)?.id.clone();
+            devices.retain(|d| d.room_id.as_deref() == Some(chosen.as_str()));
+        }
     }
     if hub.json {
         return json_out(out, &json!({ "devices": devices }));
@@ -281,7 +269,7 @@ pub async fn devices<W: Write>(hub: &Hub, args: &DevicesArgs, out: &mut W) -> Do
             } else {
                 "No data".to_owned()
             };
-            vec![d.room.clone(), d.name.clone(), state]
+            vec![crate::rooms::room_label(d), d.name.clone(), state]
         })
         .collect();
     print(out, &text::table(&["Room", "Device", "State"], &rows))
@@ -297,13 +285,25 @@ pub async fn rooms<W: Write>(hub: &Hub, out: &mut W) -> Done {
     if hub.json {
         return json_out(out, &json!({ "rooms": rooms }));
     }
+    let in_none = hub.devices().await?.iter().filter(|d| d.room.is_none()).count();
     if rooms.is_empty() {
-        return print(out, "No rooms yet. Rooms appear as devices are added.\n");
+        let line = if in_none == 0 {
+            "No rooms yet. Add one with `totem rooms add Kitchen`.\n".to_owned()
+        } else {
+            format!(
+                "No rooms yet: {} in no room. Add one with `totem rooms add Kitchen`, then move devices into it with `totem devices move`.\n",
+                text::count(in_none, "device is", "devices are")
+            )
+        };
+        return print(out, &line);
     }
-    let rows: Vec<Vec<String>> = rooms
+    let mut rows: Vec<Vec<String>> = rooms
         .iter()
         .map(|r| vec![r.name.clone(), r.device_count.to_string()])
         .collect();
+    if in_none > 0 {
+        rows.push(vec![crate::rooms::NO_ROOM.to_owned(), in_none.to_string()]);
+    }
     print(out, &text::table(&["Room", "Devices"], &rows))
 }
 
@@ -1178,7 +1178,7 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
                         "summary": device.summary,
                         "state": device.state,
                     }),
-                    format!("{}  {}  {}  {summary}", clock(time), device.room, device.name),
+                    format!("{}  {}  {}  {summary}", clock(time), crate::rooms::room_label(&device), device.name),
                 )
             })
         } else {
