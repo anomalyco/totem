@@ -1,7 +1,10 @@
 //! Finding the device or room a person named.
 //!
 //! Devices are named the way the app names them: by name ("Ceiling Lamp") or by room and
-//! name ("Living Room/Ceiling Lamp" or "living room ceiling lamp"), case-insensitively. A
+//! name ("Living Room/Ceiling Lamp" or "living room ceiling lamp"), case-insensitively. The room
+//! and the name are the ones the hub lists (`room` and `name` of each device), so a device the
+//! person moved or renamed is found by its new room and name; a device in no room is found by
+//! its name alone. Its own name still finds it when no device has that name. A
 //! name that fits more than one device is never guessed at: the caller gets every candidate
 //! so it can ask which one. Pure: no I/O.
 
@@ -21,12 +24,19 @@ pub fn normalize(raw: &str) -> String {
         .join(" ")
 }
 
-/// How a device is written so it is unique: `Room/Name`, or the name when it has no room.
+/// How a device is written so it is unique: `Room/Name`, or the name when it is in no room.
 pub fn label(device: &Device) -> String {
-    if device.room.trim().is_empty() {
-        device.name.clone()
-    } else {
-        format!("{}/{}", device.room, device.name)
+    match device.room.as_deref().map(str::trim).filter(|room| !room.is_empty()) {
+        Some(room) => format!("{room}/{}", device.name),
+        None => device.name.clone(),
+    }
+}
+
+/// The device's room and name as words, or its name alone when it is in no room.
+fn room_and_name(device: &Device) -> String {
+    match device.room.as_deref() {
+        Some(room) => format!("{room} {}", device.name),
+        None => device.name.clone(),
     }
 }
 
@@ -108,7 +118,7 @@ pub fn find_device<'a>(devices: &'a [Device], query: &str) -> Found<'a, Device> 
     if q.is_empty() {
         return Found::None(Vec::new());
     }
-    let full = |d: &Device| normalize(&format!("{} {}", d.room, d.name));
+    let full = |d: &Device| normalize(&room_and_name(d));
 
     let exact_full: Vec<&Device> = devices.iter().filter(|d| full(d) == q).collect();
     if !exact_full.is_empty() {
@@ -117,6 +127,10 @@ pub fn find_device<'a>(devices: &'a [Device], query: &str) -> Found<'a, Device> 
     let exact_name: Vec<&Device> = devices.iter().filter(|d| normalize(&d.name) == q).collect();
     if !exact_name.is_empty() {
         return one_or_many(exact_name);
+    }
+    let exact_own: Vec<&Device> = devices.iter().filter(|d| normalize(&d.own_name) == q).collect();
+    if !exact_own.is_empty() {
+        return one_or_many(exact_own);
     }
     let q_words = words(trimmed);
     let partial: Vec<&Device> = devices
@@ -129,7 +143,7 @@ pub fn find_device<'a>(devices: &'a [Device], query: &str) -> Found<'a, Device> 
         return one_or_many(partial);
     }
     Found::None(suggestions(devices, trimmed, |d| {
-        vec![d.name.clone(), format!("{} {}", d.room, d.name)]
+        vec![d.name.clone(), room_and_name(d)]
     }))
 }
 
@@ -173,9 +187,17 @@ pub(crate) mod tests {
         let slug = |s: &str| s.to_lowercase().replace(' ', "-");
         Device {
             id: Uuid::now_v7(),
-            path: Path::new(format!("/home/{}/{}", slug(room), slug(name))).unwrap(),
+            path: Path::new(if room.is_empty() {
+                format!("/helpers/{}", slug(name))
+            } else {
+                format!("/home/{}/{}", slug(room), slug(name))
+            })
+            .unwrap(),
             name: name.to_owned(),
-            room: room.to_owned(),
+            own_name: name.to_owned(),
+            room: (!room.is_empty()).then(|| room.to_owned()),
+            room_id: (!room.is_empty()).then(|| slug(room)),
+            room_source: (!room.is_empty()).then_some(totem_protocol::RoomSource::Suggested),
             integration: "demo".to_owned(),
             kind,
             available: true,
@@ -261,5 +283,19 @@ pub(crate) mod tests {
         assert!(matches!(find_room(&rooms, "living-room"), Found::One(_)));
         assert!(matches!(find_room(&rooms, "kit"), Found::One(r) if r.name == "Kitchen"));
         assert!(matches!(find_room(&rooms, "kitchn"), Found::None(list) if list.len() == 1));
+    }
+
+    #[test]
+    fn a_moved_or_renamed_device_is_found_by_its_new_room_and_name() {
+        let mut porch = device("", "Guest Mode", DeviceKind::Switch);
+        assert_eq!(label(&porch), "Guest Mode");
+        porch.name = "Visitors".to_owned();
+        porch.room = Some("Study".to_owned());
+        porch.room_id = Some("office".to_owned());
+        let devices = vec![porch, device("Kitchen", "Lamp", DeviceKind::Light)];
+        assert_eq!(name(find_device(&devices, "Study/Visitors")), "Study/Visitors");
+        assert_eq!(name(find_device(&devices, "visitors")), "Study/Visitors");
+        // Its own name still finds it.
+        assert_eq!(name(find_device(&devices, "guest mode")), "Study/Visitors");
     }
 }

@@ -16,6 +16,7 @@
 //!   `Debug` output.
 
 mod integrations_admin;
+mod rooms;
 
 pub use integrations_admin::AdminCallError;
 
@@ -1491,6 +1492,67 @@ mod tests {
         assert_eq!(auths.len(), 5, "{auths:?}");
         assert!(auths[0].is_empty());
         assert!(auths[1..].iter().all(|h| h == &format!("Bearer {SECRET_TOKEN}")));
+    }
+
+    #[tokio::test]
+    async fn room_calls_send_the_right_method_path_and_body() {
+        type Seen = Arc<Mutex<Vec<(String, String, serde_json::Value)>>>;
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let device = json!({"device": {"id": Uuid::now_v7(), "path": "/helpers/guest-mode",
+            "name": "Visitors", "own_name": "Guest Mode", "room": "Study", "room_id": "office",
+            "room_source": "assigned", "integration": "helpers", "kind": "switch",
+            "available": true, "summary": "Off", "state": {}, "capabilities": ["switch@1"]}});
+        let record = |answer: serde_json::Value| {
+            let seen = Arc::clone(&seen);
+            move |method: axum::http::Method, uri: axum::http::Uri, body: String| {
+                let seen = Arc::clone(&seen);
+                let answer = answer.clone();
+                async move {
+                    let body = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                    seen.lock().unwrap().push((method.to_string(), uri.path().to_owned(), body));
+                    json_response(&answer)
+                }
+            }
+        };
+        let room = json!({"room": {"id": "office", "name": "Study", "device_count": 1}});
+        let app = Router::new()
+            .route("/v1/rooms", axum::routing::post(record(room.clone())))
+            .route(
+                "/v1/rooms/{id}",
+                axum::routing::patch(record(room)).delete(record(
+                    json!({"id": "office", "removed": true, "devices_unassigned": 1}),
+                )),
+            )
+            .route("/v1/devices/{id}/room", axum::routing::put(record(device.clone())))
+            .route("/v1/devices/{id}", axum::routing::patch(record(device)));
+        let base = spawn(app).await;
+        let client = TotemClient::new(&base, Some(SECRET_TOKEN.to_string())).unwrap();
+        let id = "0190a5c4-7d1e-7b3a-9f00-2c5e8d1a4b6f";
+
+        assert_eq!(client.create_room("Office").await.unwrap().room.id, "office");
+        assert_eq!(client.rename_room("office", "Study").await.unwrap().room.name, "Study");
+        assert_eq!(client.delete_room("office").await.unwrap().devices_unassigned, 1);
+        let moved = client.set_device_room(id, Some("office")).await.unwrap().device;
+        assert_eq!(moved.room_source, Some(totem_protocol::RoomSource::Assigned));
+        client.set_device_room(id, None).await.unwrap();
+        client.rename_device(id, Some("Visitors")).await.unwrap();
+        client.rename_device(id, None).await.unwrap();
+        assert!(client.delete_room("../v1/hub").await.is_err());
+
+        let seen = seen.lock().unwrap().clone();
+        let expected = [
+            ("POST", "/v1/rooms".to_owned(), json!({"name": "Office"})),
+            ("PATCH", "/v1/rooms/office".to_owned(), json!({"name": "Study"})),
+            ("DELETE", "/v1/rooms/office".to_owned(), serde_json::Value::Null),
+            ("PUT", format!("/v1/devices/{id}/room"), json!({"room": "office"})),
+            ("PUT", format!("/v1/devices/{id}/room"), json!({"room": null})),
+            ("PATCH", format!("/v1/devices/{id}"), json!({"name": "Visitors"})),
+            ("PATCH", format!("/v1/devices/{id}"), json!({"name": null})),
+        ];
+        assert_eq!(seen.len(), expected.len(), "{seen:?}");
+        for ((method, path, body), (want_method, want_path, want_body)) in seen.iter().zip(expected) {
+            assert_eq!((method.as_str(), path, body), (want_method, &want_path, &want_body));
+        }
     }
 
     #[tokio::test]

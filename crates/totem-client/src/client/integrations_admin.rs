@@ -38,7 +38,7 @@ impl From<ClientError> for AdminCallError {
 }
 
 /// Keeps an id to one path segment, so it can never reach another route.
-fn segment(id: &str) -> Result<&str, ClientError> {
+pub(super) fn segment(id: &str) -> Result<&str, ClientError> {
     if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
         Ok(id)
     } else {
@@ -56,7 +56,7 @@ fn field_of(body: &[u8]) -> Option<String> {
 }
 
 impl TotemClient {
-    async fn admin_call<B, T>(&self, method: Method, suffix: &str, body: Option<&B>) -> Result<T, AdminCallError>
+    pub(super) async fn admin_call<B, T>(&self, method: Method, suffix: &str, body: Option<&B>) -> Result<T, AdminCallError>
     where
         B: serde::Serialize + ?Sized,
         T: serde::de::DeserializeOwned,

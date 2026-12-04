@@ -188,14 +188,18 @@ pub struct Device {
     pub path: Path,
     /// The name a person gave the device, or its own name.
     pub name: String,
-    /// The device's own name, from its integration.
+    /// The device's own name, from its integration. Always sent; empty from hubs that
+    /// predate rooms.
+    #[serde(default)]
     pub own_name: String,
     /// The room's name, or `null` when the device is in no room.
     pub room: Option<String>,
     /// The room's id (`kitchen`), or `null` when the device is in no room.
+    #[serde(default)]
     pub room_id: Option<String>,
     /// Where the room came from: `assigned` (a person put it there, or took it out of every
     /// room), `suggested` (its integration organises devices by room), or `null`.
+    #[serde(default)]
     pub room_source: Option<RoomSource>,
     /// Integration that owns the device (empty when unknown).
     pub integration: String,

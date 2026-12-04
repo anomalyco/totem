@@ -564,7 +564,7 @@
             "type": "string"
           },
           "own_name": {
-            "description": "The device's own name, from its integration.",
+            "description": "The device's own name, from its integration. Always sent; empty from hubs that\npredate rooms.",
             "type": "string"
           },
           "path": {
@@ -609,7 +609,6 @@
           "id",
           "path",
           "name",
-          "own_name",
           "integration",
           "kind",
           "available",
