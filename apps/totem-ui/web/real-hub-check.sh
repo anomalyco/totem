@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
 # Runs the web app against a real hub and walks through adding, changing, turning off and
-# removing integrations, then adding a room, moving a device into it, renaming and removing
-# it, in headless Chrome, saving a screenshot of every step. On a hub without the room routes
-# the rooms steps are skipped with a message saying so.
+# removing integrations, then rooms: Helpers' switches in No room, a room made from a device's
+# row, renamed, a device renamed and given its own name back, a reload, the room removed, and a
+# family and a guest token, in headless Chrome, saving a screenshot of every step. The `totem`
+# command runs beside the app on the same hub and has to agree with it at every rooms step.
 #
 # Usage: apps/totem-ui/web/real-hub-check.sh [screenshot-folder]
 #
 #   screenshot-folder  defaults to apps/totem-ui/target/real-hub-check
 #   CHROME=<binary>    Chrome, Chromium or chrome-headless-shell (found on its own if unset)
-#   SKIP_BUILD=1       reuse target/debug/totemd and the last web build in target/real-hub-web
+#   SKIP_BUILD=1       reuse target/debug/totemd, target/debug/totem and the last web build in
+#                      target/real-hub-web
 #
-# Each run starts a new totemd in a fresh temporary HOME on a free port, signs in with the
-# hub's own access token, and removes everything again when it ends. Needs Node 22 or later.
-# check/real-hub.mjs and check/approvals.mjs hold the steps and what each one checks.
+# Each run starts a new totemd in a fresh temporary HOME on a free port (and a second one for the
+# rooms steps), signs in with the hub's own access token (family and guest tokens are minted
+# with totemd access mint), and removes everything again when it ends. Needs Node 22 or later. check/real-hub.mjs,
+# check/rooms.mjs and check/approvals.mjs hold the steps and what each one checks.
 set -euo pipefail
 
 ui_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -42,29 +45,35 @@ if ! node -e 'process.exit(typeof WebSocket === "function" ? 0 : 1)' 2>/dev/null
 fi
 
 if [[ -z ${SKIP_BUILD:-} ]]; then
-    (cd "$repo" && cargo build -p totem-daemon)
+    (cd "$repo" && cargo build -p totem-daemon -p totem-cli)
     "$ui_dir/web/build.sh" "$web"
 fi
 totemd=$(cd "$repo" && cargo metadata --format-version 1 --no-deps 2>/dev/null \
     | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug/totemd
-if [[ ! -x $totemd || ! -f $web/index.html ]]; then
+totem=$(dirname "$totemd")/totem
+if [[ ! -x $totemd || ! -x $totem || ! -f $web/index.html ]]; then
     echo "Build first: run without SKIP_BUILD." >&2
     exit 2
 fi
 
-home=$(mktemp -d "${TMPDIR:-/tmp}/totem-real-hub.XXXXXX")
-hub_pid=
+homes=()
+hub_pids=()
 cleanup() {
-    if [[ -n $hub_pid ]]; then kill "$hub_pid" 2>/dev/null || true; wait "$hub_pid" 2>/dev/null || true; fi
-    rm -rf "$home"
+    for pid in "${hub_pids[@]}"; do kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; done
+    for dir in "${homes[@]}"; do rm -rf "$dir"; done
 }
 trap cleanup EXIT
 
-port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-config=$home/totem.toml
-HOME=$home "$totemd" init --output "$config" --data-dir "$home/data" >/dev/null
-# The hub serves this build of the web app, on a port nothing else uses.
-python3 - "$config" "$port" "$web" <<'EOF'
+# Starts a new totemd in a fresh temporary HOME on a free port, serving this build of the web
+# app. Sets home, config and base.
+start_hub() {
+    home=$(mktemp -d "${TMPDIR:-/tmp}/totem-real-hub.XXXXXX")
+    homes+=("$home")
+    local port
+    port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    config=$home/totem.toml
+    HOME=$home "$totemd" init --output "$config" --data-dir "$home/data" >/dev/null
+    python3 - "$config" "$port" "$web" <<'EOF'
 import sys
 path, port, web = sys.argv[1:]
 text = open(path).read()
@@ -72,26 +81,45 @@ text = text.replace('bind_addr = "127.0.0.1:8787"', f'bind_addr = "127.0.0.1:{po
 text = text.replace('# ui_dir = ', f'ui_dir = "{web}"\n# ui_dir = ', 1)
 open(path, "w").write(text)
 EOF
+    HOME=$home "$totemd" --config "$config" >"$home/hub.log" 2>&1 &
+    local pid=$!
+    hub_pids+=("$pid")
+    base=http://127.0.0.1:$port
+    for _ in $(seq 1 100); do
+        if curl -fsS "$base/v1/hub" >/dev/null 2>&1; then break; fi
+        if ! kill -0 "$pid" 2>/dev/null; then cat "$home/hub.log" >&2; exit 1; fi
+        sleep 0.2
+    done
+    curl -fsS "$base/v1/hub" >/dev/null || { echo "The hub did not start:" >&2; cat "$home/hub.log" >&2; exit 1; }
+}
 
-HOME=$home "$totemd" --config "$config" >"$home/hub.log" 2>&1 &
-hub_pid=$!
-base=http://127.0.0.1:$port
-for _ in $(seq 1 100); do
-    if curl -fsS "$base/v1/hub" >/dev/null 2>&1; then break; fi
-    if ! kill -0 "$hub_pid" 2>/dev/null; then cat "$home/hub.log" >&2; exit 1; fi
-    sleep 0.2
-done
-curl -fsS "$base/v1/hub" >/dev/null || { echo "The hub did not start:" >&2; cat "$home/hub.log" >&2; exit 1; }
+hub_failed() {
+    echo "Hub log:" >&2
+    tail -n 40 "$home/hub.log" >&2
+    exit "$1"
+}
 
 mkdir -p "$out"
 rm -f "$out"/*.png
 status=0
+
+start_hub
 CHROME=$chrome node "$ui_dir/web/check/real-hub.mjs" "$base" "$home/data/access-token" "$out" || status=$?
-if [[ $status -ne 0 ]]; then
-    echo "Hub log:" >&2
-    tail -n 40 "$home/hub.log" >&2
-    exit $status
-fi
+[[ $status -eq 0 ]] || hub_failed $status
+
+# Rooms on a hub of their own, with the `totem` command beside the app, a family member and a
+# guest. (Helpers, which the rooms steps add, can't start on a hub that has already run Shelly:
+# both register energy.kwh@1 with different definitions.)
+start_hub
+for role in family guest; do
+    HOME=$home "$totemd" access mint --config "$config" --id "/principals/check-$role" --role "$role" \
+        --name "Check $role" --json 2>/dev/null \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin)["bearer_token"])' >"$home/$role-token"
+done
+CHROME=$chrome TOTEM_CLI=$totem FAMILY_TOKEN_FILE=$home/family-token GUEST_TOKEN_FILE=$home/guest-token \
+    CHECK_HOME=$home node "$ui_dir/web/check/rooms.mjs" "$base" "$home/data/access-token" "$out" || status=$?
+[[ $status -eq 0 ]] || hub_failed $status
+
 # A fresh hub has no device a member's request would need approval for, so the approval
 # step plays the hub (see check/approvals.mjs) against the same build of the app.
 CHROME=$chrome node "$ui_dir/web/check/approvals.mjs" "$web" "$out"
