@@ -326,7 +326,8 @@ fn picker_view(s: &State, k: &Kit, dark: bool, path: &str, current: Option<&str>
 
 /// The one quiet line Home shows while the home has devices and every one is in no room.
 pub(super) fn unplaced_notice(s: &State, k: &Kit) -> Option<El> {
-    if !s.every_device_in_no_room() || s.selected_room.is_some() {
+    // Only where rooms can be set up: on a hub that refuses them the line would lead nowhere.
+    if !s.every_device_in_no_room() || s.selected_room.is_some() || !s.rooms_editable() {
         return None;
     }
     let message = "None of your devices are in a room yet.";
@@ -471,6 +472,7 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
     let armed = id.is_some() && ui.remove_armed.as_deref() == id;
 
     if armed {
+        let narrow = crate::view::is_narrow();
         let room_id = key.clone();
         let detail = match count {
             0 => "It has no devices.".to_owned(),
@@ -487,12 +489,9 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
             .gap(8.0)
             .fill(k.c.danger.bg.alpha(0.08))
             .child(
-                row()
+                // A phone-width window puts the actions under the sentence.
+                if narrow { col().gap(10.0) } else { row().center_y().justify_between().gap(12.0) }
                     .w_full()
-                    .center_y()
-                    .justify_between()
-                    .gap(12.0)
-                    .flex_wrap()
                     .child(
                         col()
                             .grow(1.0)
@@ -502,8 +501,9 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
                             .child(muted_line(k, format!("room-remove-detail-{room_id}"), &detail)),
                     )
                     .child(
-                        row()
+                        if narrow { row().w_full() } else { row() }
                             .center_y()
+                            .justify_end()
                             .gap(8.0)
                             .child(text_button(k, format!("room-remove-cancel-{room_id}"), "Cancel", "Cancel removing".to_owned(), send(RoomsMsg::CancelRemove)))
                             .child(

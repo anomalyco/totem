@@ -249,6 +249,14 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.system_tab, SystemTab::Rooms);
         assert!(render("rooms-home-grid-dark").find("home-rooms-notice").is_none());
+        // A hub that can't change rooms gets no line leading nowhere.
+        let (_, dark, (w, h), setup) = SCENES.iter().find(|(n, ..)| *n == "rooms-all-unplaced-dark").copied().unwrap();
+        let mut s = State::default();
+        setup(&mut s);
+        s.rooms.access = crate::rooms::Access::NotAvailable;
+        let mut rt = Runtime::new(s, crate::view::view, (w as f32, h as f32), Env::new(dark, 2.0));
+        rt.frame(0.0);
+        assert!(rt.find("home-rooms-notice").is_none());
     }
 
     #[test]
