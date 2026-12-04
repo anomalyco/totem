@@ -148,14 +148,16 @@ pub fn from_client(err: &ClientError, url: &str, token_note: Option<&str>) -> Pr
             status: 403,
             code,
             message,
-        } => Problem::new(
-            Exit::NotAllowed,
-            code.clone(),
-            format!(
-                "{} Ask the hub's owner for access.",
-                sentence(message, "This access token is not allowed to do that.")
-            ),
-        ),
+        } => {
+            // A refusal that already says whom to ask (the room routes do) is not told twice.
+            let said = sentence(message, "This access token is not allowed to do that.");
+            let said = if said.contains("Ask ") {
+                said
+            } else {
+                format!("{said} Ask the hub's owner for access.")
+            };
+            Problem::new(Exit::NotAllowed, code.clone(), said)
+        }
         ClientError::Api {
             status: 404,
             code,
@@ -230,6 +232,13 @@ mod tests {
         let missing_route = from_client(&api(404, "unknown_device", "no such device"), url, None);
         assert_eq!(missing_route.exit_code(), 5);
         assert_eq!(missing_route.message, "No such device.");
+
+        let forbidden = from_client(&api(403, "not_allowed", "That is not allowed."), url, None);
+        assert_eq!(forbidden.exit_code(), 4);
+        assert_eq!(forbidden.message, "That is not allowed. Ask the hub's owner for access.");
+        // A refusal that already says whom to ask is not told twice.
+        let rooms = "Your access does not allow changing rooms. Ask someone in the household with full access.";
+        assert_eq!(from_client(&api(403, "not_allowed", rooms), url, None).message, rooms);
 
         let refused = from_client(&api(400, "invalid_json", "The request body is not valid JSON."), url, None);
         assert_eq!(refused.exit_code(), 1);
