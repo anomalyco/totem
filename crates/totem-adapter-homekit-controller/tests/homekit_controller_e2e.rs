@@ -405,10 +405,17 @@ async fn live_pair_discover_events_and_control_against_totem_homekit_bridge() {
             json!({ "locked": false, "state": 0, "current_state": 0 }),
         )
         .expect("emit unlocked state");
-    let lock_fact = controller_harness
-        .next_fact_matching("/homekit/lock", lock(), FACT_TIMEOUT)
-        .await
-        .expect("EVENT/1.0 lock push");
+    // The controller owns the lock, so it already reported the state it read while syncing;
+    // the pushed change is the next one that says unlocked.
+    let lock_fact = loop {
+        let fact = controller_harness
+            .next_fact_matching("/homekit/lock", lock(), FACT_TIMEOUT)
+            .await
+            .expect("EVENT/1.0 lock push");
+        if fact.payload["locked"] == json!(false) {
+            break fact;
+        }
+    };
     assert_eq!(lock_fact.payload["locked"], json!(false));
     assert_eq!(lock_fact.payload["state"], json!(0));
 

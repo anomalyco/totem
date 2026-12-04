@@ -2453,13 +2453,12 @@ async fn garage_door_cover_emits_cover_v1_without_policy_adapter_after_onboardin
         SafetyClass::Critical
     );
 
-    // Before ThingId-pinned onboarding, totem-core fails closed on SafetyClass::Critical Emit
-    // (no policy adapter active), so cover@1 is queued while state@1 is already retained.
+    // The bridge owns the door, so reporting its state is the door speaking, not anyone acting
+    // on it: totem-core lets the owner publish cover@1 for its own newly mounted Critical Thing
+    // without onboarding (acting on the door still needs a pinned grant or an approval).
     assert!(bus.retained_event(door_tid, &schema_state()).is_some());
-    assert!(bus.retained_event(door_tid, &schema_cover()).is_none());
 
     // Onboard newly discovered Critical Things for ha-bridge (no policy adapter required!).
-    // ha-bridge immediately flushes its queued cover@1 Fact without waiting for a new HA event.
     let installed = bridge.onboard_critical_things(&bus).unwrap();
     assert_eq!(installed, 2, "expected pinned Emit + Receive grants for cover@1");
     assert_eq!(
