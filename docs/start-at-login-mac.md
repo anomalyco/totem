@@ -29,6 +29,8 @@ The script refuses while another hub is running, so two hubs never compete for t
 - Messages: `tail -f ~/Library/Logs/totem/totemd.log`
 - After you edit the configuration, or reinstall `totemd`: run `deploy/macos/start-at-login.sh`
   again. It stops the hub and starts it with the new settings.
+- `pkill -x totemd` stops the hub until you next log in: launchd starts it again only when it
+  stops by mistake, not when it is asked to stop.
 
 The hub runs while you are logged in, and stops when you log out. To keep it running with nobody
 logged in, use a Linux machine ([Install as a service](install-systemd.md)) or

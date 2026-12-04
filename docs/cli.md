@@ -118,9 +118,9 @@ totem approvals allow 3f9c2a1b
 
 ```sh
 totem routines add "At sunset, turn on the porch light"
-totem routines off "at sunset turn on the porch light"
-totem routines on "at sunset turn on the porch light"
-totem routines remove "at sunset turn on the porch light" --yes
+totem routines off "helpers porch light at sunset"
+totem routines on "helpers porch light at sunset"
+totem routines remove "helpers porch light at sunset" --yes
 totem routines run "porch light for guests"
 totem routines run "porch light for guests" --check-conditions
 totem scenes save "Movie night"
@@ -144,7 +144,7 @@ what the sentence asks, it says so in one sentence, saves nothing and exits with
 Totem read this as:
   When     At sunset
   Then     Turn on Helpers Porch Light
-Saved the routine At Sunset Turn On The Porch Light 1. It is on. See it with: totem routines
+Saved the routine Helpers Porch Light At Sunset 1. It is on. See it with: totem routines
 ```
 
 `--check-conditions` runs the routine only if its conditions are met, and says which one was
