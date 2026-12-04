@@ -350,6 +350,24 @@ fn signed_happy_path_prints_verified_human_report() {
     );
     assert!(!run.stdout.contains("SKIP  "), "{}", run.stdout);
     assert!(!run.stdout.contains('\u{1b}'), "{}", run.stdout);
+    let gates: Vec<&str> = run
+        .stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("PASS  "))
+        .collect();
+    assert_eq!(
+        gates,
+        [
+            "metadata_and_provenance",
+            "revocation_list_signature_and_floor",
+            "revocation_kill_switch",
+            "sha256_digest",
+            "ed25519_signature",
+            "core_manifest_and_exfiltration_triangle",
+            "wasm_magic_and_import_allowlist",
+        ],
+        "the signed gates, in the order they run"
+    );
 }
 
 #[test]
@@ -474,6 +492,28 @@ fn unsigned_preflight_passes_and_names_every_skipped_gate() {
         run.stdout
     );
     assert!(!run.stdout.contains("signer_key_id"), "{}", run.stdout);
+    let gates: Vec<&str> = run
+        .stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("PASS  ").or_else(|| line.strip_prefix("SKIP  ")))
+        .map(|rest| rest.split(' ').next().unwrap_or(rest))
+        .collect();
+    assert_eq!(
+        gates,
+        [
+            "artifact_non_empty",
+            "metadata_and_provenance",
+            "revocation_list_signature_and_floor",
+            "revocation_kill_switch",
+            "artifact_size",
+            "sha256_digest",
+            "ed25519_signature",
+            "core_manifest_and_exfiltration_triangle",
+            "wasm_magic_and_import_allowlist",
+        ],
+        "the preflight gates, in the order they run: {}",
+        run.stdout
+    );
 }
 
 #[test]

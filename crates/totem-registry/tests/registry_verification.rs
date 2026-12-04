@@ -173,11 +173,19 @@ fn valid_signed_wasm_package_passes_all_verification_gates() {
     assert_eq!(report.signer_key_id, "registry-ci-2026");
     assert_eq!(report.wasm_format, Some(WasmBinaryFormat::CoreModule));
     assert_eq!(report.wasm_imports.len(), 3);
-    assert!(report.checks_passed.contains(&"sha256_digest".to_string()));
-    assert!(report.checks_passed.contains(&"ed25519_signature".to_string()));
-    assert!(report
-        .checks_passed
-        .contains(&"wasm_magic_and_import_allowlist".to_string()));
+    // The gates run in this order and stop at the first failure; the report names them so.
+    assert_eq!(
+        report.checks_passed,
+        [
+            "metadata_and_provenance",
+            "revocation_list_signature_and_floor",
+            "revocation_kill_switch",
+            "sha256_digest",
+            "ed25519_signature",
+            "core_manifest_and_exfiltration_triangle",
+            "wasm_magic_and_import_allowlist",
+        ]
+    );
 }
 
 #[test]
