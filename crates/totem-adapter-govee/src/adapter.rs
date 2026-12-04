@@ -23,11 +23,21 @@
 //! `devStatus` query; it waits on a one-shot channel that the receive loop resolves with the
 //! device's own report, which is why a command is confirmed from the device instead of from an
 //! optimistic guess.
+//!
+//! # Late replies never overwrite a confirmation
+//!
+//! A `devStatus` reply does not say which query it answers. If a refresh query went out before a
+//! command and its reply arrives after the reply that confirmed the command (a reordered or
+//! delayed datagram), it describes the device *before* the command. The shell records when each
+//! uncorrelated status query was sent; once a command is confirmed, and for as long as a query
+//! sent before it could still be answered (`request_timeout`, the same bound a command attempt
+//! uses), replies go to the codec as [`GoveeInput::FencedStatusReply`], which drops one that
+//! contradicts the confirmed state instead of publishing the light bouncing back.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
 use tokio::net::UdpSocket;
@@ -39,8 +49,8 @@ use totem_adapter_sdk::{
 use totem_adapter_sdk::totem_core::{is_strictly_local_cidr, SchemaName};
 
 use crate::codec::{
-    decode_datagram, CommandFailure, CommandTicket, GoveeCodec, GoveeDatagram, GoveeEffect,
-    GoveeFact, GoveeInput, GoveeSchema,
+    decode_datagram, CommandFailure, CommandIntent, CommandTicket, GoveeCodec, GoveeDatagram,
+    GoveeEffect, GoveeFact, GoveeInput, GoveeSchema,
 };
 use crate::net_policy::{
     self, validate_bind_host, validate_scan_target_host, GoveeEndpoint, GOVEE_COMMAND_PORT,
@@ -76,6 +86,8 @@ pub const MAX_RETRY_LIMIT: u8 = 8;
 /// Upper bound on simultaneously in-flight commands, so a Request flood cannot grow the
 /// correlation table without bound.
 pub const MAX_PENDING_COMMANDS: usize = 64;
+/// Upper bound on devices whose status-query timing is remembered; the oldest is forgotten first.
+const MAX_STATUS_FENCES: usize = 256;
 
 /// Configuration for [`GoveeAdapter`].
 ///
@@ -321,6 +333,68 @@ struct PendingCommand {
     slot: Arc<Mutex<Option<oneshot::Sender<CommandOutcome>>>>,
 }
 
+/// When one device was last asked for its state without a correlation, and what that means for
+/// the replies that follow its latest command.
+///
+/// Every method takes `now` so the rule is a plain function of the times it is given.
+#[derive(Debug, Clone, PartialEq)]
+struct StatusFence {
+    host: String,
+    /// When the latest uncorrelated status query to this device was sent.
+    last_query: Option<Instant>,
+    /// `last_query` as it stood once the latest command had gone out.
+    query_before_command: Option<Instant>,
+    /// The latest confirmed command and the instant after which no query sent before it can
+    /// still be answered.
+    confirmed: Option<(CommandIntent, Instant)>,
+}
+
+impl StatusFence {
+    fn new(host: &str) -> Self {
+        Self {
+            host: host.to_string(),
+            last_query: None,
+            query_before_command: None,
+            confirmed: None,
+        }
+    }
+
+    /// An uncorrelated status query is about to be sent.
+    fn query_sent(&mut self, now: Instant) {
+        self.last_query = Some(now);
+    }
+
+    /// A command's datagram has been sent: every query recorded so far went out before it, and
+    /// an earlier command's fence no longer describes the latest command.
+    fn command_sent(&mut self) {
+        self.query_before_command = self.last_query;
+        self.confirmed = None;
+    }
+
+    /// The latest command was confirmed as `intent`. A fence is kept only while a query sent
+    /// before the command could still be answered: a reply later than `window` counts as lost,
+    /// exactly as it does for a command attempt.
+    fn command_confirmed(&mut self, intent: &CommandIntent, window: Duration, now: Instant) {
+        self.confirmed = self
+            .query_before_command
+            .and_then(|sent| sent.checked_add(window))
+            .filter(|until| *until > now)
+            .map(|until| (intent.clone(), until));
+    }
+
+    /// The confirmed intent a status reply arriving `now` must be fenced by, if any.
+    fn fence(&mut self, now: Instant) -> Option<CommandIntent> {
+        match &self.confirmed {
+            Some((intent, until)) if *until > now => Some(intent.clone()),
+            Some(_) => {
+                self.confirmed = None;
+                None
+            }
+            None => None,
+        }
+    }
+}
+
 /// The result of performing one reducer step's effects.
 enum Applied {
     /// Effects were performed and nothing needs answering.
@@ -347,6 +421,7 @@ struct GoveeShell {
     codec: RwLock<GoveeCodec>,
     socket: OnceCell<Arc<UdpSocket>>,
     pending: Mutex<Vec<PendingCommand>>,
+    fences: Mutex<Vec<StatusFence>>,
     next_command_id: AtomicU64,
     static_targets: Vec<GoveeEndpoint>,
     discovered_tx: watch::Sender<bool>,
@@ -364,6 +439,7 @@ impl GoveeShell {
             codec: RwLock::new(codec),
             socket: OnceCell::new(),
             pending: Mutex::new(Vec::new()),
+            fences: Mutex::new(Vec::new()),
             next_command_id: AtomicU64::new(1),
             static_targets,
             discovered_tx,
@@ -433,6 +509,25 @@ impl GoveeShell {
         let mut guard = self.pending.lock();
         let index = guard.iter().position(|pending| pending.host == host)?;
         Some(guard.remove(index))
+    }
+
+    /// Runs `step` on the status-query record of `host`, creating it if needed.
+    fn with_fence<T>(&self, host: &str, step: impl FnOnce(&mut StatusFence) -> T) -> T {
+        let mut guard = self.fences.lock();
+        let index = match guard.iter().position(|fence| fence.host == host) {
+            Some(index) => index,
+            None => {
+                if guard.len() >= MAX_STATUS_FENCES {
+                    guard.remove(0);
+                }
+                guard.push(StatusFence::new(host));
+                guard.len().saturating_sub(1)
+            }
+        };
+        match guard.get_mut(index) {
+            Some(fence) => step(fence),
+            None => step(&mut StatusFence::new(host)),
+        }
     }
 
     /// Returns a copy of the ticket of the in-flight command for `host`, if any.
@@ -684,6 +779,7 @@ async fn apply_effects(
                 endpoint,
                 bytes,
                 command,
+                status_query,
             } => match (mode, command) {
                 (ApplyMode::Handler, Some(ticket)) => {
                     return run_command(shell, rt, &endpoint, &bytes, ticket).await;
@@ -695,6 +791,10 @@ async fn apply_effects(
                         );
                     }
                     let socket = shell.socket().await?;
+                    if status_query && command.is_none() {
+                        // Recorded before the send, so a reply can never precede its record.
+                        shell.with_fence(&endpoint.host, |fence| fence.query_sent(Instant::now()));
+                    }
                     if let Err(err) = send_datagram(&socket, &endpoint, &bytes).await {
                         tracing::warn!(
                             endpoint = %endpoint.key(),
@@ -726,6 +826,8 @@ async fn run_command(
     ticket: CommandTicket,
 ) -> SdkResult<Applied> {
     let socket = shell.socket().await?;
+    // The command datagram itself went out just before this status query.
+    shell.with_fence(&endpoint.host, StatusFence::command_sent);
     let (tx, mut rx) = oneshot::channel::<CommandOutcome>();
     let slot = Arc::new(Mutex::new(Some(tx)));
     let id = shell.register_pending(&endpoint.host, ticket.clone(), Arc::clone(&slot))?;
@@ -810,6 +912,12 @@ async fn handle_datagram(shell: &GoveeShell, rt: &AdapterRuntime, bytes: &[u8], 
                     },
                 };
                 if let Some(pending) = shell.take_pending(&endpoint.host) {
+                    if matches!(outcome, CommandOutcome::Confirmed(_)) {
+                        let window = shell.config.request_timeout;
+                        shell.with_fence(&endpoint.host, |fence| {
+                            fence.command_confirmed(&pending.ticket.intent, window, Instant::now());
+                        });
+                    }
                     let mut slot = pending.slot.lock();
                     if let Some(sender) = slot.take() {
                         let _ = sender.send(outcome);
@@ -817,7 +925,14 @@ async fn handle_datagram(shell: &GoveeShell, rt: &AdapterRuntime, bytes: &[u8], 
                 }
                 return;
             }
-            shell.reduce(GoveeInput::StatusReply { endpoint, status })
+            match shell.with_fence(&endpoint.host, |fence| fence.fence(Instant::now())) {
+                Some(confirmed) => shell.reduce(GoveeInput::FencedStatusReply {
+                    endpoint,
+                    status,
+                    confirmed,
+                }),
+                None => shell.reduce(GoveeInput::StatusReply { endpoint, status }),
+            }
         }
         GoveeDatagram::Unknown => return,
     };
@@ -1027,6 +1142,71 @@ mod tests {
         )
         .expect("builds");
         assert_eq!(adapter.app().manifest().name, "govee");
+    }
+
+    #[test]
+    fn a_fence_covers_a_query_sent_before_the_command_until_it_counts_as_lost() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let window = Duration::from_millis(1_000);
+        let off = CommandIntent::Switch { on: false };
+        let mut fence = StatusFence::new("192.168.1.44");
+
+        fence.query_sent(at(0));
+        fence.command_sent();
+        fence.command_confirmed(&off, window, at(40));
+        assert_eq!(fence.fence(at(50)), Some(off.clone()));
+        assert_eq!(fence.fence(at(999)), Some(off.clone()));
+        assert_eq!(
+            fence.fence(at(1_000)),
+            None,
+            "that query's reply now counts as lost"
+        );
+        assert_eq!(fence.fence(at(50)), None, "an expired fence is forgotten");
+    }
+
+    #[test]
+    fn no_fence_without_a_recent_query_before_the_command() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let window = Duration::from_millis(1_000);
+        let off = CommandIntent::Switch { on: false };
+
+        let mut never_queried = StatusFence::new("192.168.1.44");
+        never_queried.command_sent();
+        never_queried.command_confirmed(&off, window, at(10));
+        assert_eq!(never_queried.fence(at(20)), None);
+
+        let mut long_ago = StatusFence::new("192.168.1.44");
+        long_ago.query_sent(at(0));
+        long_ago.command_sent();
+        long_ago.command_confirmed(&off, window, at(5_000));
+        assert_eq!(long_ago.fence(at(5_010)), None);
+
+        // A query sent after the command answers with the commanded state; it needs no fence.
+        let mut after = StatusFence::new("192.168.1.44");
+        after.command_sent();
+        after.query_sent(at(5));
+        after.command_confirmed(&off, window, at(10));
+        assert_eq!(after.fence(at(20)), None);
+    }
+
+    #[test]
+    fn the_next_command_replaces_the_previous_fence() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let window = Duration::from_millis(1_000);
+        let mut fence = StatusFence::new("192.168.1.44");
+        fence.query_sent(at(0));
+        fence.command_sent();
+        fence.command_confirmed(&CommandIntent::Switch { on: false }, window, at(10));
+        fence.command_sent();
+        assert_eq!(fence.fence(at(20)), None);
+        fence.command_confirmed(&CommandIntent::Switch { on: true }, window, at(30));
+        assert_eq!(
+            fence.fence(at(40)),
+            Some(CommandIntent::Switch { on: true })
+        );
     }
 
     #[test]

@@ -682,6 +682,9 @@ pub enum GoveeEffect {
         bytes: Vec<u8>,
         /// The Request this datagram serves, when it serves one.
         command: Option<CommandTicket>,
+        /// `true` when the datagram asks the device for its state (`devStatus`). The reply names
+        /// no query, so the shell needs to know when such a question went out.
+        status_query: bool,
     },
     /// The Request succeeded; the shell confirms with this fact.
     Confirmed {
@@ -718,6 +721,20 @@ pub enum GoveeInput {
         endpoint: GoveeEndpoint,
         /// Reported state.
         status: GoveeStatus,
+    },
+    /// A `devStatus` reply that may answer a query sent before the latest command, which the
+    /// device already confirmed as `confirmed`.
+    ///
+    /// Replies name no query, so the shell cannot say which question this one answers. A reply
+    /// that contradicts the confirmed state is taken to describe the device before the command
+    /// and is dropped rather than published over the confirmation.
+    FencedStatusReply {
+        /// Address the reply came from.
+        endpoint: GoveeEndpoint,
+        /// Reported state.
+        status: GoveeStatus,
+        /// What the latest command asked for and the device confirmed.
+        confirmed: CommandIntent,
     },
     /// The reply to a command this adapter sent.
     CommandReply {
@@ -920,6 +937,11 @@ fn apply(state: &mut GoveeState, input: GoveeInput) -> Vec<GoveeEffect> {
         GoveeInput::Discover { endpoints } => discover(state, endpoints),
         GoveeInput::ScanReply { endpoint, reply } => scan_reply(state, endpoint, reply),
         GoveeInput::StatusReply { endpoint, status } => status_reply(state, &endpoint, status),
+        GoveeInput::FencedStatusReply {
+            endpoint,
+            status,
+            confirmed,
+        } => fenced_status_reply(state, &endpoint, status, &confirmed),
         GoveeInput::CommandReply {
             path,
             intent,
@@ -1024,23 +1046,20 @@ fn path_base(sku: &str, id: &str) -> String {
     format!("{}-{}", sku_slug, slugify_segment(id))
 }
 
-fn datagram(
-    endpoint: GoveeEndpoint,
-    command: &GoveeCommand,
-    ticket: Option<CommandTicket>,
-) -> Vec<GoveeEffect> {
+fn datagram(endpoint: GoveeEndpoint, command: &GoveeCommand) -> Vec<GoveeEffect> {
     match encode_command(command) {
         Ok(bytes) => vec![GoveeEffect::SendDatagram {
             endpoint,
             bytes,
-            command: ticket,
+            command: None,
+            status_query: matches!(command, GoveeCommand::DevStatus),
         }],
         Err(_) => Vec::new(),
     }
 }
 
 fn send_dev_status(endpoint: &GoveeEndpoint) -> Vec<GoveeEffect> {
-    datagram(endpoint.clone(), &GoveeCommand::DevStatus, None)
+    datagram(endpoint.clone(), &GoveeCommand::DevStatus)
 }
 
 fn discover(_state: &GoveeState, endpoints: Vec<GoveeEndpoint>) -> Vec<GoveeEffect> {
@@ -1052,7 +1071,7 @@ fn discover(_state: &GoveeState, endpoints: Vec<GoveeEndpoint>) -> Vec<GoveeEffe
         if !endpoint.is_permitted_target() {
             continue;
         }
-        effects.extend(datagram(endpoint, &GoveeCommand::Scan, None));
+        effects.extend(datagram(endpoint, &GoveeCommand::Scan));
     }
     effects
 }
@@ -1167,6 +1186,21 @@ fn update_status(state: &mut GoveeState, id: &str, status: GoveeStatus) -> Vec<G
     effects
 }
 
+fn fenced_status_reply(
+    state: &mut GoveeState,
+    endpoint: &GoveeEndpoint,
+    status: GoveeStatus,
+    confirmed: &CommandIntent,
+) -> Vec<GoveeEffect> {
+    // The device already reported the confirmed state after the command. A reply saying
+    // otherwise can only be trusted once no query from before the command can still be
+    // answered, which is the shell's call; until then it is the older reply arriving late.
+    if !intent_satisfied(&status, confirmed) {
+        return Vec::new();
+    }
+    status_reply(state, endpoint, status)
+}
+
 fn command_reply(
     state: &mut GoveeState,
     path: &str,
@@ -1245,6 +1279,7 @@ fn plan_command(
             endpoint: endpoint.clone(),
             bytes: command_bytes,
             command: None,
+            status_query: false,
         },
         GoveeEffect::SendDatagram {
             endpoint,
@@ -1253,6 +1288,7 @@ fn plan_command(
                 path: path.to_string(),
                 intent,
             }),
+            status_query: true,
         },
     ]
 }
@@ -1273,6 +1309,7 @@ fn poll_tick(state: &GoveeState) -> Vec<GoveeEffect> {
             endpoint: device.endpoint.clone(),
             bytes: bytes.clone(),
             command: None,
+            status_query: true,
         });
     }
     effects
@@ -1827,6 +1864,129 @@ mod tests {
         let state = state_with_device();
         let effects = reduce(&state, GoveeInput::PollTick).1;
         assert_eq!(effects.len(), 1);
-        assert!(matches!(effects[0], GoveeEffect::SendDatagram { .. }));
+        assert!(matches!(
+            effects[0],
+            GoveeEffect::SendDatagram {
+                command: None,
+                status_query: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn only_state_questions_are_marked_as_status_queries() {
+        let effects = discover(
+            &GoveeState::new("/govee", 4003),
+            vec![GoveeEndpoint::new("239.255.255.250", 4001)],
+        );
+        assert!(matches!(
+            effects.as_slice(),
+            [GoveeEffect::SendDatagram {
+                status_query: false,
+                ..
+            }]
+        ));
+        let effects = reduce(
+            &state_with_device(),
+            GoveeInput::TurnRequest {
+                path: "/govee/h6159-aa-bb-cc-dd-ee-ff".to_string(),
+                on: false,
+            },
+        )
+        .1;
+        assert!(matches!(
+            effects.as_slice(),
+            [
+                GoveeEffect::SendDatagram {
+                    status_query: false,
+                    ..
+                },
+                GoveeEffect::SendDatagram {
+                    status_query: true,
+                    ..
+                }
+            ]
+        ));
+    }
+
+    /// A device confirmed `off`; a late reply still saying `on` answers a query from before the
+    /// command and must not be published over the confirmation.
+    #[test]
+    fn a_fenced_reply_contradicting_the_confirmed_state_is_dropped() {
+        let path = "/govee/h6159-aa-bb-cc-dd-ee-ff";
+        let mut off = status_of(status_document());
+        off.on_off = false;
+        let (state, _) = reduce(
+            &state_with_device(),
+            GoveeInput::CommandReply {
+                path: path.to_string(),
+                intent: CommandIntent::Switch { on: false },
+                status: off.clone(),
+            },
+        );
+
+        let (after, effects) = reduce(
+            &state,
+            GoveeInput::FencedStatusReply {
+                endpoint: GoveeEndpoint::new("192.168.1.44", 4002),
+                status: status_of(status_document()),
+                confirmed: CommandIntent::Switch { on: false },
+            },
+        );
+        assert!(
+            effects.is_empty(),
+            "the late reply was published: {effects:?}"
+        );
+        assert_eq!(after, state, "the late reply changed the projection");
+
+        // The same late reply, unfenced, is what used to bounce the light back on.
+        let (_, effects) = reduce(
+            &state,
+            GoveeInput::StatusReply {
+                endpoint: GoveeEndpoint::new("192.168.1.44", 4002),
+                status: status_of(status_document()),
+            },
+        );
+        assert!(effects.contains(&GoveeEffect::EmitFact {
+            path: path.to_string(),
+            fact: GoveeFact::Switch(SwitchState { on: true }),
+        }));
+    }
+
+    #[test]
+    fn a_fenced_reply_agreeing_with_the_confirmed_state_is_applied() {
+        let path = "/govee/h6159-aa-bb-cc-dd-ee-ff";
+        let mut off = status_of(status_document());
+        off.on_off = false;
+        let (state, _) = reduce(
+            &state_with_device(),
+            GoveeInput::CommandReply {
+                path: path.to_string(),
+                intent: CommandIntent::Switch { on: false },
+                status: off.clone(),
+            },
+        );
+        let mut dimmer = off;
+        dimmer.brightness = 20;
+        let (_, effects) = reduce(
+            &state,
+            GoveeInput::FencedStatusReply {
+                endpoint: GoveeEndpoint::new("192.168.1.44", 4002),
+                status: dimmer,
+                confirmed: CommandIntent::Switch { on: false },
+            },
+        );
+        assert!(effects.contains(&GoveeEffect::EmitFact {
+            path: path.to_string(),
+            fact: GoveeFact::Switch(SwitchState { on: false }),
+        }));
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            GoveeEffect::EmitFact {
+                fact: GoveeFact::Brightness(_),
+                ..
+            }
+        )));
     }
 }

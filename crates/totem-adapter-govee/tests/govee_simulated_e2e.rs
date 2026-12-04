@@ -13,13 +13,14 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use tokio::net::UdpSocket;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use totem_adapter_govee::schemas::color;
 use totem_adapter_govee::{GoveeAdapter, GoveeAdapterConfig};
 use totem_adapter_sdk::schemas::{brightness, color_temp, switch};
 use totem_adapter_sdk::TestHarness;
-use totem_core::{PrincipalId, PrincipalKind, SubscriberClass};
+use totem_core::{Event, PrincipalId, PrincipalKind, SchemaName, SubscriberClass};
 
 /// A synthetic device identifier; no real device is addressed.
 const DEVICE_ID: &str = "AA:BB:CC:DD:EE:FF";
@@ -44,10 +45,36 @@ impl Default for DeviceState {
     }
 }
 
+/// Where the fake device is in holding back one status reply.
+///
+/// This is how a test forces the reply to a refresh query to reach the adapter only after the
+/// reply that confirms a later command: the device reads its state when the query arrives, keeps
+/// the answer, and sends it straight after the first status reply it sends once a `turn` has been
+/// applied. Ordering is decided by the device, never by a timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldStage {
+    /// Every status query is answered at once.
+    Idle,
+    /// The next status query will be answered late.
+    Armed,
+    /// A reply describing the state before any command is held back.
+    Holding,
+    /// The held reply was sent, after a reply describing the commanded state.
+    Released,
+}
+
+struct Hold {
+    stage: HoldStage,
+    reply: Option<(Value, std::net::SocketAddr)>,
+    turned: bool,
+}
+
 struct FakeDevice {
     addr: std::net::SocketAddr,
     state: Arc<Mutex<DeviceState>>,
     answers_status: Arc<AtomicBool>,
+    hold: Arc<Mutex<Hold>>,
+    stage_rx: watch::Receiver<HoldStage>,
     task: JoinHandle<()>,
 }
 
@@ -104,8 +131,15 @@ impl FakeDevice {
         let addr = socket.local_addr().expect("fake device address");
         let state = Arc::new(Mutex::new(DeviceState::default()));
         let answers_status = Arc::new(AtomicBool::new(true));
+        let hold = Arc::new(Mutex::new(Hold {
+            stage: HoldStage::Idle,
+            reply: None,
+            turned: false,
+        }));
+        let (stage_tx, stage_rx) = watch::channel(HoldStage::Idle);
         let loop_state = Arc::clone(&state);
         let loop_answers = Arc::clone(&answers_status);
+        let loop_hold = Arc::clone(&hold);
 
         let task = tokio::spawn(async move {
             let mut buffer = vec![0u8; 8192];
@@ -122,14 +156,34 @@ impl FakeDevice {
                 let Some(command) = command_of(&value) else {
                     continue;
                 };
+                let mut late = None;
                 let reply = match command {
                     "scan" => Some(scan_document()),
                     "devStatus" if loop_answers.load(Ordering::Relaxed) => {
-                        Some(status_document(&loop_state.lock()))
+                        let document = status_document(&loop_state.lock());
+                        let mut hold = loop_hold.lock();
+                        match hold.stage {
+                            HoldStage::Armed => {
+                                hold.stage = HoldStage::Holding;
+                                hold.reply = Some((document, from));
+                                let _ = stage_tx.send(HoldStage::Holding);
+                                None
+                            }
+                            HoldStage::Holding if hold.turned => {
+                                hold.stage = HoldStage::Released;
+                                late = hold.reply.take();
+                                Some(document)
+                            }
+                            _ => Some(document),
+                        }
                     }
                     "turn" => {
                         if let Some(value) = data_of(&value, "value").and_then(Value::as_i64) {
                             loop_state.lock().on_off = value != 0;
+                        }
+                        let mut hold = loop_hold.lock();
+                        if hold.stage == HoldStage::Holding {
+                            hold.turned = true;
                         }
                         None
                     }
@@ -162,13 +216,17 @@ impl FakeDevice {
                     }
                     _ => None,
                 };
-                let Some(reply) = reply else {
-                    continue;
-                };
-                let Ok(bytes) = serde_json::to_vec(&reply) else {
-                    continue;
-                };
-                let _ = socket.send_to(&bytes, from).await;
+                if let Some(reply) = reply {
+                    if let Ok(bytes) = serde_json::to_vec(&reply) {
+                        let _ = socket.send_to(&bytes, from).await;
+                    }
+                }
+                if let Some((reply, to)) = late {
+                    if let Ok(bytes) = serde_json::to_vec(&reply) {
+                        let _ = socket.send_to(&bytes, to).await;
+                    }
+                    let _ = stage_tx.send(HoldStage::Released);
+                }
             }
         });
 
@@ -176,8 +234,31 @@ impl FakeDevice {
             addr,
             state,
             answers_status,
+            hold,
+            stage_rx,
             task,
         }
+    }
+
+    /// Makes the device answer the next status query late (see [`HoldStage`]).
+    fn hold_next_status_reply(&self) {
+        let mut hold = self.hold.lock();
+        hold.stage = HoldStage::Armed;
+        hold.reply = None;
+        hold.turned = false;
+    }
+
+    /// Waits, bounded, until the hold reaches `stage`.
+    async fn reached(&self, stage: HoldStage) {
+        let mut rx = self.stage_rx.clone();
+        tokio::time::timeout(Duration::from_secs(3), rx.wait_for(|now| *now == stage))
+            .await
+            .unwrap_or_else(|_| panic!("the fake device never reached {stage:?}"))
+            .expect("the fake device is running");
+    }
+
+    fn set_brightness(&self, brightness: u8) {
+        self.state.lock().brightness = brightness;
     }
 
     fn snapshot(&self) -> DeviceState {
@@ -203,6 +284,41 @@ fn config(device: &FakeDevice) -> GoveeAdapterConfig {
         .with_discovery_wait(Duration::from_secs(3))
         .with_request_budget(Duration::from_millis(300), 2)
         .with_intervals(Duration::from_secs(30), Duration::from_secs(30))
+}
+
+/// Awaits the fact the adapter published to confirm the Request that `response` answers.
+///
+/// The confirmation is the fact caused by that Request. Waiting for it by causation means a fact
+/// that was already queued (the start-up state, a refresh) can never be taken for it.
+async fn fact_confirming(harness: &TestHarness, response: &Event, schema: SchemaName) -> Event {
+    let request = response
+        .causality
+        .caused_by
+        .expect("a response names the Request it answers");
+    next_fact_where(harness, schema, |fact| {
+        fact.causality.caused_by == Some(request)
+    })
+    .await
+}
+
+/// Awaits the next fact of `schema` on the device's path that satisfies `wanted`, within one
+/// bounded wait. Facts that do not satisfy it are consumed.
+async fn next_fact_where(
+    harness: &TestHarness,
+    schema: SchemaName,
+    wanted: impl Fn(&Event) -> bool,
+) -> Event {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let fact = harness
+            .next_fact_matching(DEVICE_PATH, schema.clone(), left)
+            .await
+            .expect("the awaited fact");
+        if wanted(&fact) {
+            return fact;
+        }
+    }
 }
 
 async fn boot() -> (TestHarness, GoveeAdapter, FakeDevice) {
@@ -264,11 +380,96 @@ async fn a_switch_request_is_confirmed_by_the_device_status_reply() {
     assert_eq!(response.payload["on"], json!(false));
     assert!(!device.snapshot().on_off, "the device really turned off");
 
-    let fact = harness
+    let fact = fact_confirming(&harness, &response, switch()).await;
+    assert_eq!(fact.payload["on"], json!(false));
+    harness.shutdown();
+}
+
+/// The interleaving that failed in CI, forced. `wait_discovered` resolves when the Thing is
+/// mounted, which is before the loop publishes the start-up state, so a drain right after it can
+/// run before that state is on the bus. Not draining at all leaves exactly that queue: the
+/// start-up `on` fact ahead of the confirmation of the test's own Request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_confirmation_is_found_behind_a_start_up_fact_still_queued() {
+    let (harness, _adapter, device) = boot().await;
+
+    let response = harness
+        .request(DEVICE_PATH, switch(), json!({ "on": false }))
+        .await
+        .expect("a correlated response");
+    assert_eq!(response.payload["on"], json!(false));
+    assert!(!device.snapshot().on_off, "the device really turned off");
+
+    let fact = fact_confirming(&harness, &response, switch()).await;
+    assert_eq!(fact.payload["on"], json!(false));
+    harness.shutdown();
+}
+
+/// A refresh query goes out before a command, and its reply (still `on`) reaches the adapter only
+/// after the reply that confirmed `off`. That late reply describes the light before the command;
+/// publishing it would show the light bouncing back on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refresh_reply_requested_before_a_command_never_overwrites_its_confirmation() {
+    let device = FakeDevice::start().await;
+    let harness = TestHarness::new();
+    // Refreshes every 20ms, so one is in flight whenever a command goes out. A reply may stay in
+    // flight for one attempt's timeout, generous here so a loaded machine cannot outlast it.
+    let adapter = GoveeAdapter::build(
+        config(&device)
+            .with_request_budget(Duration::from_secs(2), 0)
+            .with_intervals(Duration::from_secs(30), Duration::from_millis(20)),
+    )
+    .expect("adapter builds");
+    harness
+        .mount_app(adapter.app())
+        .await
+        .expect("adapter becomes ready");
+    adapter
+        .wait_discovered()
+        .await
+        .expect("the fake device is discovered");
+    // The start-up state is published once; nothing changes it until the Request.
+    let start_up = harness
         .next_fact_matching(DEVICE_PATH, switch(), Duration::from_secs(3))
         .await
-        .expect("the confirmed fact");
-    assert_eq!(fact.payload["on"], json!(false));
+        .expect("the start-up switch fact");
+    assert_eq!(start_up.payload["on"], json!(true));
+
+    // The device reads its state (on) for the next refresh query and keeps the answer back.
+    device.hold_next_status_reply();
+    device.reached(HoldStage::Holding).await;
+
+    let response = harness
+        .request(DEVICE_PATH, switch(), json!({ "on": false }))
+        .await
+        .expect("a correlated response");
+    assert_eq!(response.payload["on"], json!(false));
+
+    // The held `on` reply is on the wire, behind the reply that confirmed `off`. A brightness the
+    // device reports only in replies sent after it marks the point where the adapter has handled
+    // the held reply.
+    device.reached(HoldStage::Released).await;
+    device.set_brightness(77);
+    next_fact_where(&harness, brightness(), |fact| {
+        fact.payload["level"]
+            .as_f64()
+            .is_some_and(|level| (level - 0.77).abs() <= 0.01)
+    })
+    .await;
+
+    let mut published = Vec::new();
+    while let Ok(fact) = harness
+        .next_fact_matching(DEVICE_PATH, switch(), Duration::ZERO)
+        .await
+    {
+        published.push(fact.payload["on"].clone());
+    }
+    assert!(!published.is_empty(), "the confirmation was published");
+    assert!(
+        published.iter().all(|on| *on == json!(false)),
+        "after the confirmed off the light was published as {published:?}"
+    );
+    assert!(!device.snapshot().on_off);
     harness.shutdown();
 }
 
