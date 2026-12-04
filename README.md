@@ -59,7 +59,7 @@ totem devices
 totem rooms
 ```
 
-You should see: each integration `Running`, and its devices by room. If not: the `Detail` column says what is wrong; see [Troubleshooting](docs/troubleshooting.md).
+You should see: each integration `Running`, and its devices by room. A device that has not reported yet shows `No data`. If not: the `Detail` column says what is wrong; see [Troubleshooting](docs/troubleshooting.md).
 
 **6. Control something, then make a routine and a scene.** Without hardware, use two switches that live in the hub and a routine that turns on Porch light when Guest mode turns on:
 
@@ -112,7 +112,7 @@ You should see: `Nothing is waiting for approval.`, or the waiting changes. The 
 totemd backup create --passphrase-stdin --output ~/totem-backups/home.totembak
 ```
 
-You should see: the backup's path. If not: see [Backup and restore](docs/backup-and-restore.md).
+You should see: `Backup saved to` and the backup's path, then what it contains. If not: see [Backup and restore](docs/backup-and-restore.md).
 
 **10. Start the hub at boot.** On Linux, [install it as a service](docs/install-systemd.md). With Docker, [run it in a container](docs/install-docker.md). On a Mac, keep a terminal running `totemd`.
 

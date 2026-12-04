@@ -123,10 +123,11 @@ totem scenes activate "movie night"
 totem scenes rename "movie night" --to "Film night"
 ```
 
-`totem scenes save` keeps how your devices are set right now, like **New scene** in the app:
+`totem scenes save` keeps how your devices are set right now, like **New scene** in the app. It
+keeps what devices can be set to, not readings such as the weather:
 
 ```text
-Saved Movie night: 4 settings. Bring it back with: totem scenes activate "Movie night"
+Saved Porch on: 4 settings. Bring it back with: totem scenes activate "Porch on"
 ```
 
 `--check-conditions` runs the routine only if its conditions are met, and says which one was
