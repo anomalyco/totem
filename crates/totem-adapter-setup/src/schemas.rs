@@ -305,6 +305,12 @@ pub struct DiscoveredFlowCandidate {
     pub display_name: String,
     /// mDNS/SSDP instance name as advertised on the LAN.
     pub instance_name: String,
+    /// The device's own name, when it advertises a readable one (cleaned, untrusted text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertised_name: Option<String>,
+    /// The device's model, when it advertises one (cleaned, untrusted text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// Advertised host name, when the transport supplied one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,

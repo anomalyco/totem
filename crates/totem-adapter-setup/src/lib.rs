@@ -42,6 +42,7 @@
 #![forbid(unsafe_code)]
 
 pub mod adapter;
+pub mod advertised;
 pub mod flows;
 pub mod schemas;
 

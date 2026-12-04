@@ -302,6 +302,11 @@ pub fn classify_candidate(payload: &DiscoveryFoundPayload) -> Option<DiscoveredF
         .filter(|address| !address.is_empty())
         .collect();
     addresses.dedup();
+    let advertised = crate::advertised::advertised_identity(
+        &payload.instance_name,
+        &payload.service_type,
+        &payload.properties,
+    );
 
     Some(DiscoveredFlowCandidate {
         fingerprint,
@@ -313,6 +318,8 @@ pub fn classify_candidate(payload: &DiscoveryFoundPayload) -> Option<DiscoveredF
         },
         display_name: sanitize_text(&display_name, MAX_DISPLAY_NAME_CHARS),
         instance_name: sanitize_text(&instance_name, MAX_INSTANCE_NAME_CHARS),
+        advertised_name: advertised.name,
+        model: advertised.model,
         host: payload
             .host
             .as_deref()

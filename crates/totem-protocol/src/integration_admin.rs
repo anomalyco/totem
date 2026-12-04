@@ -145,7 +145,12 @@ pub struct FoundItem {
     /// Pass back as `found_id` when adding.
     pub found_id: String,
     pub integration: String,
+    /// The device's own advertised name when it has a readable one, otherwise the
+    /// integration's name.
     pub name: String,
+    /// The device's advertised model, when it advertises one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub address: String,
     #[schema(value_type = Object)]
     pub values: FieldValues,

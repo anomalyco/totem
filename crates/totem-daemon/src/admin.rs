@@ -25,7 +25,7 @@ use tokio::sync::watch;
 use totem_adapter_discovery::schemas::{discovery_found, discovery_lost};
 use totem_adapter_discovery::{DiscoveryFoundPayload, DiscoveryLostPayload};
 use totem_adapter_setup::{
-    default_local_cidrs, execute_pairing, DiscoveredFlowCandidate, FlowRegistry, FlowsConfig,
+    advertised, default_local_cidrs, execute_pairing, DiscoveredFlowCandidate, FlowRegistry, FlowsConfig,
     HuePairer, LutronPairer, RealHuePairer, RealLutronPairer, SetupFlowKind, SetupFlowListRequest,
     SetupFlowStartRequest, SetupFlowStatus, SetupFlowStepRequest, StepAction, StepResponse,
 };
@@ -235,26 +235,78 @@ pub fn found_item(
     if let (Some(port), Some(_)) = (candidate.port, spec.field("port")) {
         values.insert("port".into(), Value::from(port));
     }
-    let name: String = candidate
-        .display_name
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(64)
-        .collect();
+    // The device's own name and model, cleaned once more: they are untrusted text.
+    let name = candidate
+        .advertised_name
+        .as_deref()
+        .and_then(|name| advertised::clean(name, advertised::MAX_ADVERTISED_NAME_CHARS));
+    let model = candidate
+        .model
+        .as_deref()
+        .and_then(|model| advertised::clean(model, advertised::MAX_ADVERTISED_MODEL_CHARS));
     let already_added = configured_host(integration, config).is_some_and(|host| host == address);
     Some(FoundItem {
         found_id: found_id(&candidate.fingerprint),
         integration: integration.to_string(),
-        name: if name.trim().is_empty() {
-            display_name(integration).to_string()
-        } else {
-            name.trim().to_string()
-        },
+        name: name.unwrap_or_else(|| display_name(integration).to_string()),
+        model,
         address,
         values,
         already_added,
         last_seen_ms: candidate.discovered_at.timestamp_millis(),
     })
+}
+
+/// Integrations that reach a device through a shared accessory protocol rather than its own.
+/// A device that also announces its own integration is listed for that one alone.
+const ACCESSORY_PROTOCOLS: &[&str] = &["homekit_controller", "matter"];
+
+/// How strongly a found item speaks for its device: its own integration first, then the
+/// accessory protocols in order.
+fn found_rank(integration: &str) -> usize {
+    ACCESSORY_PROTOCOLS
+        .iter()
+        .position(|id| *id == integration)
+        .map_or(0, |at| at + 1)
+}
+
+/// Lists each physical device once. Announcements at one address for one integration (a
+/// device announcing several services, or an old and a new announcement) become one item,
+/// keeping the most recent and filling a missing model from the others. At an address where a
+/// device announces its own integration, its accessory-protocol entries (HomeKit, Matter) are
+/// dropped; with only accessory protocols, the first in [`ACCESSORY_PROTOCOLS`] is kept.
+/// Different integrations at one address (a home server running several services) stay.
+/// `items` arrive most recent first and keep that order.
+pub fn one_per_device(items: Vec<FoundItem>) -> Vec<FoundItem> {
+    let mut best_rank: BTreeMap<String, usize> = BTreeMap::new();
+    for item in &items {
+        let rank = found_rank(&item.integration);
+        best_rank
+            .entry(item.address.clone())
+            .and_modify(|best| *best = (*best).min(rank))
+            .or_insert(rank);
+    }
+    let mut kept: Vec<FoundItem> = Vec::new();
+    for item in items {
+        let rank = found_rank(&item.integration);
+        let best = best_rank.get(&item.address).copied().unwrap_or(rank);
+        if rank > best {
+            continue;
+        }
+        match kept
+            .iter_mut()
+            .find(|seen| seen.address == item.address && seen.integration == item.integration)
+        {
+            Some(seen) => {
+                seen.already_added |= item.already_added;
+                if seen.model.is_none() {
+                    seen.model = item.model;
+                }
+            }
+            None => kept.push(item),
+        }
+    }
+    kept
 }
 
 /// Maps a guided-setup error (`"<input>: <text>"`) to the app's field, one at a time.
@@ -1415,7 +1467,9 @@ impl IntegrationAdmin for HubIntegrationAdmin {
             .collect();
         found.sort_by(|a, b| b.last_seen_ms.cmp(&a.last_seen_ms).then_with(|| a.found_id.cmp(&b.found_id)));
         found.dedup_by(|a, b| a.found_id == b.found_id);
-        Ok(FoundResponse { found })
+        Ok(FoundResponse {
+            found: one_per_device(found),
+        })
     }
 
     async fn settings(&self, id: &str) -> AdminResult<IntegrationSettings> {
@@ -1668,8 +1722,10 @@ mod tests {
             fingerprint: format!("fp-{name}"),
             flow_kind: kind,
             adapter_id: "x".into(),
-            display_name: name.into(),
+            display_name: "Rule name".into(),
             instance_name: name.into(),
+            advertised_name: Some(name.into()),
+            model: None,
             host: None,
             addresses: addresses.iter().map(|a| (*a).to_string()).collect(),
             port: Some(1883),
@@ -1677,6 +1733,71 @@ mod tests {
             unverified: true,
             discovered_at: Utc::now(),
         }
+    }
+
+    fn item(integration: &str, address: &str, name: &str, model: Option<&str>) -> FoundItem {
+        FoundItem {
+            found_id: format!("f-{integration}-{name}"),
+            integration: integration.into(),
+            name: name.into(),
+            model: model.map(str::to_string),
+            address: address.into(),
+            values: FieldValues::new(),
+            already_added: false,
+            last_seen_ms: 0,
+        }
+    }
+
+    #[test]
+    fn each_physical_device_is_found_once() {
+        let listed = one_per_device(vec![
+            // A bridge that also announces HomeKit and Matter is listed for its own integration.
+            item("hue", "192.168.1.10", "Hall bridge", None),
+            item("homekit_controller", "192.168.1.10", "Hall bridge", Some("BSB002")),
+            item("matter", "192.168.1.10", "Matter", None),
+            // An accessory seen over both accessory protocols is listed once.
+            item("matter", "192.168.1.11", "Matter", None),
+            item("homekit_controller", "192.168.1.11", "Porch light", Some("Lantern")),
+            // Two announcements of one ESPHome node merge, keeping the model.
+            item("esphome", "192.168.1.12", "Garage sensor", None),
+            item("esphome", "192.168.1.12", "Garage sensor", Some("esp32")),
+            // A home server running two services keeps both.
+            item("mqtt", "192.168.1.13", "MQTT", None),
+            item("ha_bridge", "192.168.1.13", "Home Assistant", None),
+        ]);
+        let summary: Vec<(&str, &str, Option<&str>)> = listed
+            .iter()
+            .map(|found| (found.integration.as_str(), found.address.as_str(), found.model.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("hue", "192.168.1.10", None),
+                ("homekit_controller", "192.168.1.11", Some("Lantern")),
+                ("esphome", "192.168.1.12", Some("esp32")),
+                ("mqtt", "192.168.1.13", None),
+                ("ha_bridge", "192.168.1.13", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_found_device_reads_as_its_own_name_and_model_not_the_matching_rule() {
+        let config = config();
+        let cidrs = default_local_cidrs();
+        let mut accessory = candidate(SetupFlowKind::HomeKitController, "Porch\u{202E} light", &["192.168.1.30"]);
+        accessory.display_name = "HomeKit Accessory Protocol".into();
+        accessory.model = Some("Lantern\u{7} 2".into());
+        let found = found_item(&accessory, &config, &cidrs).unwrap();
+        assert_eq!(found.name, "Porch light");
+        assert_eq!(found.model.as_deref(), Some("Lantern 2"));
+
+        let mut node = candidate(SetupFlowKind::MatterSidecar, "", &["192.168.1.31"]);
+        node.display_name = "Matter Operational Node".into();
+        node.advertised_name = None;
+        let found = found_item(&node, &config, &cidrs).unwrap();
+        assert_eq!(found.name, display_name("matter"));
+        assert_ne!(found.name, "Matter Operational Node");
     }
 
     #[test]
@@ -1690,7 +1811,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(item.integration, "mqtt");
-        assert_eq!(item.name, "BrokerIn Hall");
+        assert_eq!(item.name, "Broker In Hall");
         assert_eq!(item.address, "192.168.1.20");
         assert!(item.already_added);
         assert_eq!(item.values["host"], json!("192.168.1.20"));
