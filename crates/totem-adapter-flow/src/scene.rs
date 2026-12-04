@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     CorrelationId, Event, EventKind, GrantTarget, Origin, Path, PrincipalId, Provenance,
     SafetyClass, Schema, SchemaName, SchemaPattern, ThingId,
 };
@@ -743,7 +743,7 @@ pub fn build_scene_activation_events(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use totem_core::{Causality, PathGlob};
+    use totem_adapter_sdk::totem_core::{Causality, PathGlob};
 
     fn path(raw: &str) -> Path {
         Path::new(raw).unwrap()

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, FixedOffset, Local, Timelike, Utc};
 use serde_json::{Map, Value};
-use totem_core::{CorrelationId, Event, EventKind, Origin, Path, PrincipalId, Provenance, ThingId};
+use totem_adapter_sdk::totem_core::{CorrelationId, Event, EventKind, Origin, Path, PrincipalId, Provenance, ThingId};
 
 use crate::spec::{
     DayOfWeek, DebounceMode, EmitAction, EventKindMatch, FilterPredicate, FlowSpec, MapOp, TimeZoneSpec,

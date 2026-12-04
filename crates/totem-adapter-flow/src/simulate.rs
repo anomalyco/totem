@@ -17,7 +17,7 @@
 //! is the anchor plus `at_ms` rendered as RFC 3339, so a report can be read against the
 //! historical log it replayed.
 //!
-//! Derived events are built through `totem_core`'s own derivation helpers so causality
+//! Derived events are built through `totem_adapter_sdk::totem_core`'s own derivation helpers so causality
 //! (`trace_id`, `caused_by`, remaining `hop_count`) and monotonic provenance are exactly what
 //! the live engine would produce. The bus decrements `hop_count` once more on dispatch; the
 //! reported value is the derived event's own budget. Minted identifiers and the core's
@@ -29,7 +29,7 @@ use std::time::Duration;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     CorrelationId, Event, EventKind, Origin, Path, PrincipalId, Provenance, SafetyClass, Schema,
     SchemaName, ThingId,
 };
@@ -1745,7 +1745,7 @@ mod tests {
     use super::*;
     use crate::script::ExecutionMode;
     use crate::spec::{DebounceMode, EmitAction, TriggerRoute};
-    use totem_core::{GrantTarget, PathGlob, RouteFilter, SchemaPattern};
+    use totem_adapter_sdk::totem_core::{GrantTarget, PathGlob, RouteFilter, SchemaPattern};
 
     fn base_time() -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")

@@ -3806,6 +3806,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "totem-adapter-clock",
+ "totem-adapter-sdk",
  "totem-core",
  "tracing",
  "uuid",

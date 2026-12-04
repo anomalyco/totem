@@ -15,7 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use totem_core::{GrantTarget, Path, RouteFilter, SchemaName};
+use totem_adapter_sdk::totem_core::{GrantTarget, Path, RouteFilter, SchemaName};
 
 use crate::spec::FilterPredicate;
 
@@ -531,7 +531,7 @@ pub fn collect_target_paths(steps: &[ScriptStep], out: &mut Vec<Path>) {
 mod tests {
     use super::*;
     use serde_json::json;
-    use totem_core::{GrantTarget, SchemaPattern};
+    use totem_adapter_sdk::totem_core::{GrantTarget, SchemaPattern};
 
     fn path(raw: &str) -> Path {
         Path::new(raw).unwrap()
@@ -543,7 +543,7 @@ mod tests {
 
     fn route() -> RouteFilter {
         RouteFilter::new(
-            GrantTarget::PathGlob(totem_core::PathGlob::new("/sensors/**").unwrap()),
+            GrantTarget::PathGlob(totem_adapter_sdk::totem_core::PathGlob::new("/sensors/**").unwrap()),
             SchemaPattern::Exact(schema("reading@1")),
         )
     }

@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use totem_core::{Event, Path, SchemaName};
+use totem_adapter_sdk::totem_core::{Event, Path, SchemaName};
 
 use crate::eval::evaluate_predicate_on_payload;
 use crate::scene::SceneStateCache;
@@ -134,7 +134,7 @@ impl ObservedStates {
 
     /// Records `event` when it is a Fact.
     pub fn observe(&mut self, event: &Event) {
-        if matches!(event.kind, totem_core::EventKind::Fact) {
+        if matches!(event.kind, totem_adapter_sdk::totem_core::EventKind::Fact) {
             self.set(&event.path, &event.schema, event.payload.clone());
         }
     }
@@ -209,7 +209,7 @@ pub fn first_unmet_condition(
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone;
-    use totem_core::{Origin, PrincipalId, ThingId};
+    use totem_adapter_sdk::totem_core::{Origin, PrincipalId, ThingId};
 
     use super::*;
     use crate::spec::{DayOfWeek, TimeZoneSpec};

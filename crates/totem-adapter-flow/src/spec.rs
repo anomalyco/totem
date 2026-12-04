@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     DeliveryClass, GrantTarget, Origin, Path, PrincipalId, RouteFilter, SafetyClass, Schema,
     SchemaName, MAX_REQUEST_DEADLINE_MS,
 };

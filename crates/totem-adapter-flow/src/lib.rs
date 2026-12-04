@@ -1,6 +1,6 @@
 //! `totem-adapter-flow`: Removable, data-driven Flow Engine Adapter for Totem.
 //!
-//! Strictly implements `totem_core::Adapter` against the public `AdapterContext`
+//! Strictly implements `totem_adapter_sdk::totem_core::Adapter` against the public `AdapterContext`
 //! API only (zero private core hooks). Evaluates serializable [`FlowSpec`]
 //! definitions (`trigger_route`, `filter_predicates`, `transform`, `emit_actions`),
 //! preserves `causality` (`trace_id`, `caused_by`, decremented `hop_count`) and
@@ -27,7 +27,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, DeliveryClass, EgressRule,
     Event, EventKind, Grant, GrantEffect, GrantTarget, Origin, Path, PathGlob, PrincipalId,
     PrincipalKind, PrincipalSession, Provenance, RejectionReason, RouteFilter, SandboxCapability,
@@ -383,7 +383,7 @@ struct DeferredEntry {
     hold: Option<HoldCompletion>,
 }
 
-/// Removable data-driven Flow Engine Adapter implementing `totem_core::Adapter`.
+/// Removable data-driven Flow Engine Adapter implementing `totem_adapter_sdk::totem_core::Adapter`.
 pub struct FlowEngineAdapter {
     manifest: AdapterManifest,
     config: FlowEngineConfig,

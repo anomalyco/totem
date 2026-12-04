@@ -2,7 +2,7 @@
 //!
 //! [`execute_script`] runs a validated [`ScriptStep`] tree against an abstract
 //! [`ScriptHost`], so the whole executor is unit-testable with zero bus access:
-//! the production host is implemented on top of `totem_core::AdapterContext`,
+//! the production host is implemented on top of `totem_adapter_sdk::totem_core::AdapterContext`,
 //! while tests inject a fake host plus a [`crate::clock::VirtualFlowClock`].
 //!
 //! Security invariants enforced here:
@@ -30,7 +30,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::watch;
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     CorrelationId, Event, EventKind, Origin, Path, PrincipalId, Provenance, RejectionReason,
     RouteFilter, SchemaName, ThingId,
 };
@@ -932,7 +932,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use serde_json::json;
-    use totem_core::{GrantTarget, PathGlob, RejectionReason, SchemaPattern};
+    use totem_adapter_sdk::totem_core::{GrantTarget, PathGlob, RejectionReason, SchemaPattern};
 
     use crate::clock::VirtualFlowClock;
     use crate::script::MAX_SCRIPT_DELAY_MS;
