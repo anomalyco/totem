@@ -83,6 +83,29 @@ fn motion_in_a_room_the_person_made_runs_on_the_sensor_they_moved_there() {
     );
     let back = read_in_home(&wire, &home).expect("reads back");
     assert_eq!(back.room, "Study");
+    // The action names the switch the way the person named it.
+    assert_eq!(back.actions()[0].target, "Visitors");
+}
+
+#[test]
+fn a_saved_routine_names_its_devices_by_the_room_they_are_in_not_their_path() {
+    let mut home = home(HomeLayout::default());
+    home.things.push(thing("/home/kitchen/pendants", "/adapters/insteon", &["switch@1"], &["switch@1"]));
+    let outcome = parse_in_home("At 10 PM turn off the kitchen pendants", &home.things, &[], &home.layout);
+    assert!(outcome.unresolved.is_empty(), "{:?}", outcome.unresolved);
+    let spec = overlay_parsed_routine(&RoutineSpec::default(), &outcome.routine);
+    let wire = compile(&home, &spec, "pendants", true).expect("compiles");
+    assert_eq!(read_in_home(&wire, &home).expect("reads").actions()[0].target, "Kitchen Pendants");
+
+    // Moved to the den: the routine says so, though its path still says kitchen.
+    home.layout.rooms.push(LayoutRoom { id: "den".into(), name: "Den".into() });
+    home.layout
+        .device_rooms
+        .insert("/home/kitchen/pendants".into(), Some("den".into()));
+    let moved = read_in_home(&wire, &home).expect("reads");
+    assert_eq!(moved.actions()[0].target, "Den Pendants");
+    let again = compile(&home, &moved, "pendants", true).expect("saves again");
+    assert_eq!(again["emit_actions"], wire["emit_actions"]);
 }
 
 #[test]

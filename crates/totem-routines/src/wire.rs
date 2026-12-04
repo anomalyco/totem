@@ -519,6 +519,36 @@ pub fn read_in_home(raw: &Value, home: &dyn Home) -> Option<RoutineSpec> {
                 .unwrap_or_else(|| crate::rooms::name_of(thing, home.layout()));
         }
     }
+    // Devices are named by the room they are in and the name the person gave them, never by
+    // the room their path shows.
+    let label = |path: &str| {
+        home.things()
+            .iter()
+            .find(|thing| thing.primary_path == path)
+            .map(|thing| crate::build::thing_label_in(thing, home.layout()))
+    };
+    if let Some(subject) = spec.subject.as_mut()
+        && !subject.change.is_presence()
+        && let Some(named) = label(&subject.path)
+    {
+        subject.label = named;
+    }
+    let mut actions = spec.actions();
+    let mut renamed = false;
+    for action in &mut actions {
+        if matches!(
+            action.kind,
+            ActionKind::Light | ActionKind::Lock | ActionKind::Cover | ActionKind::Device
+        ) && let Some(named) = action.target_path.as_deref().and_then(label)
+            && action.target != named
+        {
+            action.target = named;
+            renamed = true;
+        }
+    }
+    if renamed {
+        spec.set_actions(actions);
+    }
     Some(spec)
 }
 
