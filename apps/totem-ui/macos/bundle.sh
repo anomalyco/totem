@@ -2,7 +2,7 @@
 # Builds a release Totem.app for macOS from apps/totem-ui.
 #
 # Usage: apps/totem-ui/macos/bundle.sh [output-dir]
-# Output defaults to apps/totem-ui/target/macos. See README.md beside this script.
+# Output defaults to apps/totem-ui/target/macos.
 
 set -euo pipefail
 
@@ -64,7 +64,8 @@ sed -e "s/@VERSION@/$version/g" "$here/Info.plist.in" > "$app/Contents/Info.plis
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 printf 'APPL????' > "$app/Contents/PkgInfo"
 
-# Ad-hoc signature: enough for the app to launch on this Mac. It is not notarized.
+# An ad hoc signature opens only on the Mac that built the app. To give it to someone else,
+# sign it with a Developer ID and notarize it, or Gatekeeper on their Mac refuses to open it.
 codesign --force --deep --sign - "$app"
 codesign --verify --strict "$app"
 

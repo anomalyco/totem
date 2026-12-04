@@ -10,7 +10,7 @@
 #
 # Each run starts a new totemd in a fresh temporary HOME on a free port, signs in with the
 # hub's own access token, and removes everything again when it ends. Needs Node 22 or later.
-# See README.md beside this script for what each step checks.
+# check/real-hub.mjs and check/approvals.mjs hold the steps and what each one checks.
 set -euo pipefail
 
 ui_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
