@@ -3,6 +3,7 @@
 `totemd backup` writes one encrypted file with everything you need to rebuild your hub:
 
 - your configuration file,
+- the integrations you added from the app,
 - devices, rooms, routines and access tokens for other people and apps,
 - the vault with your devices' passwords,
 - the vault key and the hub's access token,
@@ -70,23 +71,29 @@ must be stopped: `restore` refuses while a hub is running with the same data fol
    ```
 
    The folder then holds `totem.toml`, `state.db`, `vault.bin`, the Apple Home pairing if there
-   was one, and `keys/` with `vault.key` and `access-token`.
+   was one, and `keys/` with `vault.key`, `access-token` and one `integration-<name>.toml` for
+   each integration you added from the app.
 
 3. Move your current data folder aside and put the restored files in a fresh one. With the
    default locations:
 
    ```sh
    mv ~/.local/share/totem ~/.local/share/totem.before-restore
-   mkdir -m 700 ~/.local/share/totem
-   cp ~/totem-restore/state.db ~/totem-restore/vault.bin ~/totem-restore/keys/* ~/.local/share/totem/
+   mkdir -m 700 ~/.local/share/totem ~/.local/share/totem/integrations
+   cp ~/totem-restore/state.db ~/totem-restore/vault.bin ~/totem-restore/keys/vault.key ~/totem-restore/keys/access-token ~/.local/share/totem/
+   for f in ~/totem-restore/keys/integration-*.toml; do [ -e "$f" ] && cp "$f" ~/.local/share/totem/integrations/"${f#*/keys/integration-}"; done
    cp ~/totem-restore/totem.toml ~/.config/totem/totem.toml
    ```
+
+   The loop puts each integration you added from the app back in the data folder's
+   `integrations/` folder, as `<name>.toml`.
 
    If there is a `homekit-pairings.json`, copy it into the data folder too. On a different
    computer, check that `data_dir` and the other file names in the restored `totem.toml` match
    the new machine.
 
-4. Run `totemd check`, then start the hub. Your devices, routines and sign-in are back. The
+4. Run `totemd check`, then start the hub. Your devices, integrations, routines and sign-in are
+   back. The
    access token is the same as before, so the app stays signed in.
 
 When everything works, delete `~/.local/share/totem.before-restore` and `~/totem-restore`.
