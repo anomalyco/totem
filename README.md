@@ -6,7 +6,7 @@ Totem is a home hub that runs on your own computer and brings your devices under
 
 ![The Totem app showing the demo home](docs/images/home-light.png)
 
-**Use this to** set up a home hub on your own computer and bring its devices under one app, command line and API. Follow the steps in order. Each says what you should see, and what to do when you do not.
+**Use this to** set up a home: follow the steps in order. Each says what you should see, and what to do when you do not.
 
 **You need** a Mac or Linux computer that stays on, with [Rust](https://rustup.rs), `git`, a C compiler and `python3`, about 5 GB of free disk space, and an internet connection for the build.
 
@@ -164,7 +164,7 @@ Totem is at version 0.1.0, built from source; there are no packaged releases yet
 
 ## How it is built and documented
 
-`totemd` is the hub, written in Rust. `totem`, `totem-mcp` and the app are clients of its HTTP API ([docs/openapi/v1.json](docs/openapi/v1.json)). A small core checks every request against the sender's access before it reaches a device. Each integration runs on its own and may contact only the addresses it was given. Devices, rooms and routines are kept in SQLite, passwords in an encrypted vault. The principles are in [PRINCIPLES.md](PRINCIPLES.md), the rules for changes in [RULES.md](RULES.md), and the changes in [CHANGELOG.md](CHANGELOG.md). [The user guide](docs/README.md) covers every topic, including [the command line](docs/cli.md), [adding devices](docs/adding-devices.md), [routines and scenes](docs/routines-and-scenes.md), [security](docs/security.md) and [troubleshooting](docs/troubleshooting.md).
+`totemd` is the hub, written in Rust. `totem`, `totem-mcp` and the app are clients of its HTTP API ([docs/openapi/v1.json](docs/openapi/v1.json)). A small core checks every request against the sender's access before it reaches a device. Each integration runs on its own and may contact only the addresses it was given. Devices, rooms and routines are kept in SQLite, passwords in an encrypted vault. The changes are in [CHANGELOG.md](CHANGELOG.md). [The user guide](docs/README.md) covers every topic, including [the command line](docs/cli.md), [adding devices](docs/adding-devices.md), [routines and scenes](docs/routines-and-scenes.md), [security](docs/security.md) and [troubleshooting](docs/troubleshooting.md).
 
 ## License
 
