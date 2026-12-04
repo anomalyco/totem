@@ -904,7 +904,7 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
                 ]
             })
             .collect();
-        return print(out, &text::table(&["Scene", "Devices"], &rows));
+        return print(out, &text::table(&["Scene", "Settings"], &rows));
     };
 
     let query = scene.join(" ");
@@ -955,7 +955,7 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
             }),
         );
     }
-    let mut line = format!("Activated {name}: {confirmed} of {requested} devices changed");
+    let mut line = format!("Activated {name}: {confirmed} of {requested} settings applied");
     if rejected > 0 {
         line.push_str(&format!(", {rejected} refused"));
     }
