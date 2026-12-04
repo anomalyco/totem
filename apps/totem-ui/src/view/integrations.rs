@@ -215,10 +215,15 @@ fn list_page(s: &State, k: &Kit, dark: bool) -> El {
 
 fn integration_row(k: &Kit, status: &IntegrationStatus, now_ms: u64) -> El {
     let detail = status.detail(now_ms);
-    row()
+    let mut line = row()
         .key(format!("integration-{}", status.id))
         .role("button")
-        .label(format!("{}, {}", status.name, status.health().label()))
+        .label(format!("{}, {}", status.name, status.health().label()));
+    // The reason is read after the name and state, as it is seen under them.
+    if let Some(d) = &detail {
+        line = line.description(d.clone());
+    }
+    line
         .focusable(true)
         .w_full()
         .min_h(52.0)

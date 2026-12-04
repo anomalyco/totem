@@ -169,7 +169,7 @@ fn field_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
                 .center_y()
                 .gap(10.0)
                 .child(
-                    text("Nothing found yet. Plug it into the hub, then look again.")
+                    text("The hub sees no serial port yet.")
                         .font(k.ty.text_xsmall)
                         .color(k.c.text_muted)
                         .grow(1.0)
