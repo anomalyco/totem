@@ -263,7 +263,8 @@ async fn cli_health_openapi_discovery_grants_emit_and_request_e2e() {
     assert!(!out_emit_denied.status.success());
     assert_eq!(out_emit_denied.status.code(), Some(4), "not allowed exits 4");
     let denied_text = String::from_utf8_lossy(&out_emit_denied.stderr);
-    assert!(denied_text.contains("Ask the hub's owner"), "{denied_text}");
+    // The refusal says whom to ask, once (the hub's own sentence already does).
+    assert_eq!(denied_text.matches("Ask the hub").count(), 1, "{denied_text}");
 
     // 8. `totem request` correlated response from owning adapter
     let owner = principal("/adapters/unit-owner");
