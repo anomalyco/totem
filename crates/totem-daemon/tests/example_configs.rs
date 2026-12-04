@@ -655,12 +655,10 @@ fn configuration_the_docs_append_from_the_shell_loads() {
     let root = workspace_root();
     // What the hub writes on its first start, which these blocks are appended to.
     let base: toml::Value = toml::from_str(&DaemonConfig::default_template("totem-data")).expect("starter is TOML");
-    let mut checked = 0;
     let mut failures = Vec::new();
     for file in command_docs() {
         let shown = file.strip_prefix(&root).unwrap_or(&file).display().to_string();
         for block in config_heredocs(&read(&file)) {
-            checked += 1;
             let snippet: toml::Value = match toml::from_str(&block.text) {
                 Ok(value) => value,
                 Err(err) => {
@@ -675,6 +673,21 @@ fn configuration_the_docs_append_from_the_shell_loads() {
             }
         }
     }
-    assert!(checked >= 1, "the README appends a routine and helpers to the configuration");
     assert!(failures.is_empty(), "configuration appended in the docs that does not load:\n{}", failures.join("\n"));
+    // The README sets up a home with commands only: nothing in it edits the configuration file.
+    let readme = config_heredocs(&read(&root.join("README.md")));
+    assert!(
+        readme.is_empty(),
+        "README.md:{}: appends to totem.toml; use a command instead",
+        readme.first().map_or(0, |block| block.line)
+    );
+}
+
+#[test]
+fn config_heredocs_finds_what_a_shell_block_appends_to_the_configuration() {
+    let doc = "```sh\ncat >> ~/.config/totem/totem.toml <<'EOF'\n[helpers]\nenabled = true\nEOF\ntotemd check\n```\n";
+    let found = config_heredocs(doc);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].text, "[helpers]\nenabled = true\n");
+    assert!(config_heredocs("```sh\ntotem status\n```\n").is_empty());
 }
