@@ -9,9 +9,14 @@
 //! `flow.upsert.request@1` / `flow.remove.request@1` from `/adapters/flow`, remembers
 //! the requested change by `correlation_id` in a bounded map, and writes the change
 //! only after the matching `flow.*.response@1` from `/adapters/flow` reports `ok: true`.
+//!
+//! Scenes are kept the same way: a confirmed `scene.capture.response@1` or
+//! `scene.rename.response@1` from `/adapters/flow` carries the Scene as the engine stored it,
+//! and a confirmed `scene.remove.response@1` names the Scene it removed.
 
 mod principal;
 mod restore;
+mod scene_change;
 mod store;
 
 use std::collections::{HashMap, VecDeque};
@@ -26,6 +31,7 @@ use totem_adapter_flow::{
     FlowUpsertRequest, FLOW_REMOVE_REQUEST_SCHEMA, FLOW_REMOVE_RESPONSE_SCHEMA,
     FLOW_UPSERT_REQUEST_SCHEMA, FLOW_UPSERT_RESPONSE_SCHEMA,
 };
+use scene_change::{confirmed_scene_change, SceneChange, SCENE_RESPONSE_SCHEMAS};
 use totem_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, CorrelationId, Delivery,
     DeliveryClass, EgressRule, EventKind, Grant, GrantEffect, GrantTarget, Path, PathGlob,
@@ -174,6 +180,13 @@ fn flow_schema_names() -> Vec<SchemaName> {
         flow_remove_request_schema_name(),
         flow_remove_response_schema_name(),
     ]
+    .into_iter()
+    .chain(
+        SCENE_RESPONSE_SCHEMAS
+            .iter()
+            .map(|name| SchemaName::parse(name).expect("static scene schema is valid")),
+    )
+    .collect()
 }
 
 enum PendingFlowOp {
@@ -291,6 +304,16 @@ impl StateAdapter {
         }
         let schema = event.schema.as_str();
 
+        if SCENE_RESPONSE_SCHEMAS.contains(&schema) {
+            if matches!(event.kind, EventKind::Response { .. })
+                && event.emitter.as_str() == FLOW_ADAPTER_PRINCIPAL
+            {
+                self.persist_scene_change(confirmed_scene_change(schema, &event.payload))
+                    .await;
+            }
+            return;
+        }
+
         if schema == FLOW_UPSERT_REQUEST_SCHEMA {
             let EventKind::Request { correlation_id, .. } = event.kind else {
                 return;
@@ -351,6 +374,28 @@ impl StateAdapter {
                 log_persist(outcome, "Flow", &flow_id, false);
             }
             None => {}
+        }
+    }
+}
+
+impl StateAdapter {
+    async fn persist_scene_change(&self, change: Option<SceneChange>) {
+        let Some(change) = change else { return };
+        let store = Arc::clone(&self.store);
+        match change {
+            SceneChange::Keep(scene) => {
+                let id = scene.id.clone();
+                let outcome = tokio::task::spawn_blocking(move || store.upsert_scene(&scene)).await;
+                log_persist(outcome, "Scene", &id, true);
+            }
+            SceneChange::Forget(id) => {
+                let scene_id = id.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    store.remove_scene(&scene_id).map(|_removed| ())
+                })
+                .await;
+                log_persist(outcome, "Scene", &id, false);
+            }
         }
     }
 }

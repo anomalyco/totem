@@ -209,6 +209,8 @@ pub struct FlowEngineConfig {
     pub principal: PrincipalId,
     pub owned_prefix: Path,
     pub initial_flows: Vec<FlowSpec>,
+    /// Scenes a storage adapter kept from an earlier run, loaded before the first request.
+    pub initial_scenes: Vec<SceneSpec>,
     /// Additional bus grants declared in the manifest for trigger subscriptions and emit actions.
     pub extra_grants: Vec<Grant>,
     /// Principals (in addition to non-tainted `PrincipalId::root()`) authorized to manage flows.
@@ -238,6 +240,7 @@ impl FlowEngineConfig {
             principal: PrincipalId::new("/adapters/flow").expect("static flow principal valid"),
             owned_prefix: Path::new("/adapters/flow").expect("static flow prefix valid"),
             initial_flows: Vec::new(),
+            initial_scenes: Vec::new(),
             extra_grants: Vec::new(),
             manager_policies: Vec::new(),
             max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
@@ -279,6 +282,13 @@ impl FlowEngineConfig {
 
     pub fn with_initial_flows(mut self, flows: Vec<FlowSpec>) -> Self {
         self.initial_flows = flows;
+        self
+    }
+
+    /// Loads Scenes kept from an earlier run (in the order they were first stored), so a
+    /// routine's scene step keeps working after a restart without saving the scene again.
+    pub fn with_initial_scenes(mut self, scenes: Vec<SceneSpec>) -> Self {
+        self.initial_scenes = scenes;
         self
     }
 
@@ -390,6 +400,19 @@ pub struct FlowEngineAdapter {
     ready_rx: watch::Receiver<bool>,
 }
 
+/// A [`SceneStore`] holding the Scenes kept from an earlier run. A kept Scene that no longer
+/// validates is left out (and logged) rather than failing the whole engine, and never more
+/// than [`MAX_SCENES`] are loaded.
+fn restored_scene_store(scenes: &[SceneSpec]) -> SceneStore {
+    let mut store = SceneStore::new(MAX_SCENES);
+    for scene in scenes.iter().take(MAX_SCENES) {
+        if let Err(err) = store.upsert(scene.clone()) {
+            tracing::warn!(scene = %scene.id, error = %err, "a saved scene could not be loaded");
+        }
+    }
+    store
+}
+
 impl FlowEngineAdapter {
     /// Creates a new [`FlowEngineAdapter`] after validating all initial [`FlowSpec`]s.
     pub fn new(config: FlowEngineConfig) -> Result<Self, CoreError> {
@@ -404,6 +427,7 @@ impl FlowEngineAdapter {
                 .clamp(1, MAX_SCENE_ACTIVATE_CONCURRENCY),
         ));
         let (ready_tx, ready_rx) = watch::channel(false);
+        let scene_store = restored_scene_store(&config.initial_scenes);
         Ok(Self {
             manifest,
             config,
@@ -413,7 +437,7 @@ impl FlowEngineAdapter {
             scene_cache: Arc::new(parking_lot::Mutex::new(SceneStateCache::new(
                 MAX_SCENE_STATE_KEYS,
             ))),
-            scene_store: Arc::new(parking_lot::Mutex::new(SceneStore::new(MAX_SCENES))),
+            scene_store: Arc::new(parking_lot::Mutex::new(scene_store)),
             scene_activating: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
             simulate_semaphore: Arc::new(Semaphore::new(1)),
             ready_tx,
@@ -610,6 +634,7 @@ impl FlowEngineAdapter {
             scenes: scene_count,
             truncated: false,
             error: Some(message),
+            scene: None,
         };
 
         if let Err(msg) = SceneSpec::validate_identity(&parsed.id, &parsed.name) {
@@ -721,6 +746,7 @@ impl FlowEngineAdapter {
             capture_provenance: req.provenance,
         };
         let entry_count = scene.entries.len();
+        let stored = scene.clone();
 
         let validated = scene.validate();
         let upserted = match validated {
@@ -737,6 +763,7 @@ impl FlowEngineAdapter {
                     scenes,
                     truncated,
                     error: None,
+                    scene: Some(stored),
                 }
             }
             Err(msg) => fail(parsed.id, msg),
@@ -829,6 +856,7 @@ impl FlowEngineAdapter {
             renamed: false,
             name: None,
             error: Some(message),
+            scene: None,
         };
         if let Err(msg) = self.authorize_management(req, "rename scenes") {
             return fail(msg);
@@ -859,6 +887,7 @@ impl FlowEngineAdapter {
                 renamed,
                 name: Some(parsed.name.trim().to_string()),
                 error: None,
+                scene: self.scene_store.lock().get(&parsed.id).cloned(),
             },
             Err(msg) => fail(msg),
         }
@@ -2717,6 +2746,7 @@ impl Adapter for FlowEngineAdapter {
                                     error: Some(format!(
                                         "invalid scene.capture.request@1 payload: {err}"
                                     )),
+                                    scene: None,
                                 },
                             },
                             Err(msg) => SceneCaptureResponse {
@@ -2726,6 +2756,7 @@ impl Adapter for FlowEngineAdapter {
                                 scenes: self.scene_store.lock().len(),
                                 truncated: false,
                                 error: Some(msg),
+                                scene: None,
                             },
                         };
                         let resp_ev = Event::response_to(

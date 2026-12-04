@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
-use totem_adapter_flow::FlowSpec;
+use totem_adapter_flow::{FlowSpec, SceneSpec};
 use totem_core::{CoreError, EventBus, Grant, GrantEffect, GrantTarget, PrincipalId, ThingId};
 use uuid::Uuid;
 
@@ -26,6 +26,8 @@ pub struct StartupRestoreReport {
     pub grants_restored: usize,
     /// Persisted declarative Flows ready to be re-installed by the Flow Adapter.
     pub flows: Vec<FlowSpec>,
+    /// Persisted Scenes, in the order they were first stored, for the Flow Adapter to load.
+    pub scenes: Vec<SceneSpec>,
 }
 
 /// Restores persisted mounts, principals, Grants and Flows into `bus`.
@@ -185,5 +187,6 @@ pub fn restore_state_into_bus(
     }
 
     report.flows = store.list_flows()?;
+    report.scenes = store.list_scenes()?;
     Ok(report)
 }

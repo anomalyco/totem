@@ -1,12 +1,14 @@
 //! Removable durable state store for Totem.
 //!
-//! Persists four things across daemon restarts:
+//! Persists five things across daemon restarts:
 //! - `thing_mounts`: the canonical `ThingId` behind every mounted [`Path`], so identity
 //!   survives restarts and Grants pinned to a Thing keep pointing at the same Thing.
 //! - `grants`: serialized [`Grant`]s.
 //! - `principals`: household principals with **only** a SHA-256 digest of their bearer
 //!   token. The plaintext token is returned once at mint time and never stored.
 //! - `flows`: declarative [`FlowSpec`]s.
+//! - `scenes`: [`SceneSpec`]s as the routine engine last confirmed them, in the order they
+//!   were first stored.
 //!
 //! The store configures `PRAGMA secure_delete = ON`, `PRAGMA journal_mode = WAL`,
 //! `PRAGMA synchronous = FULL`, `PRAGMA foreign_keys = ON`, and restricts the database
@@ -23,7 +25,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use totem_adapter_flow::FlowSpec;
+use totem_adapter_flow::{FlowSpec, SceneSpec};
 use totem_core::{CoreError, Grant, Path, PathTree, PrincipalId, SchemaName, ThingId, ThingRecord};
 use uuid::Uuid;
 
@@ -146,6 +148,13 @@ impl StateStore {
                 flow_id TEXT PRIMARY KEY,
                 spec_json TEXT NOT NULL,
                 enabled INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS scenes (
+                position INTEGER PRIMARY KEY AUTOINCREMENT,
+                scene_id TEXT NOT NULL UNIQUE,
+                spec_json TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
             "#,
@@ -710,6 +719,56 @@ impl StateStore {
             flows.push(decode_json(&raw, "FlowSpec")?);
         }
         Ok(flows)
+    }
+
+    /// Inserts or replaces a [`SceneSpec`] by its id. A replaced Scene keeps its position.
+    pub fn upsert_scene(&self, scene: &SceneSpec) -> Result<(), CoreError> {
+        let encoded = serde_json::to_string(scene)
+            .map_err(|e| CoreError::Adapter(format!("failed to encode SceneSpec: {e}")))?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO scenes (scene_id, spec_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(scene_id) DO UPDATE SET
+                 spec_json = excluded.spec_json,
+                 updated_at = excluded.updated_at",
+            params![scene.id.as_str(), encoded, Utc::now().to_rfc3339()],
+        )
+        .map_err(|e| CoreError::Adapter(format!("failed to persist SceneSpec: {e}")))?;
+        Ok(())
+    }
+
+    /// Removes a persisted Scene by id, returning whether it existed.
+    pub fn remove_scene(&self, scene_id: &str) -> Result<bool, CoreError> {
+        let conn = self.conn.lock();
+        let removed = conn
+            .execute("DELETE FROM scenes WHERE scene_id = ?1", params![scene_id])
+            .map_err(|e| CoreError::Adapter(format!("failed to remove Scene: {e}")))?;
+        Ok(removed > 0)
+    }
+
+    /// Lists every persisted Scene in the order it was first stored.
+    pub fn list_scenes(&self) -> Result<Vec<SceneSpec>, CoreError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT spec_json FROM scenes ORDER BY position ASC LIMIT {LIST_LIMIT}"
+            ))
+            .map_err(|e| CoreError::Adapter(format!("failed to prepare Scene listing: {e}")))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| CoreError::Adapter(format!("failed to list Scenes: {e}")))?;
+        let mut scenes = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| CoreError::Adapter(format!("failed to read Scene row: {e}")))?
+        {
+            let raw: String = row
+                .get(0)
+                .map_err(|e| CoreError::Adapter(format!("failed to read Scene json: {e}")))?;
+            scenes.push(decode_json(&raw, "SceneSpec")?);
+        }
+        Ok(scenes)
     }
 }
 

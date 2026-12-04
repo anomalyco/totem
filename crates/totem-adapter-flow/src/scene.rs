@@ -162,7 +162,9 @@ pub fn scene_management_schemas() -> Vec<Schema> {
             json!({ "type": "object", "required": ["id", "name"] }),
         )
         .with_safety(SafetyClass::Standard)
-        .with_description("Request to change a stored Scene's display name without re-capturing it"),
+        .with_description(
+            "Request to change a stored Scene's display name without re-capturing it",
+        ),
         Schema::new(
             scene_rename_response_schema_name(),
             json!({ "type": "object", "required": ["ok", "id", "renamed"] }),
@@ -172,7 +174,7 @@ pub fn scene_management_schemas() -> Vec<Schema> {
 }
 
 /// One captured Thing state inside a Scene.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SceneEntry {
     pub target_path: Path,
     pub schema: SchemaName,
@@ -184,7 +186,7 @@ pub struct SceneEntry {
 }
 
 /// A named, bounded snapshot of Thing states that can be restored on demand.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SceneSpec {
     pub id: String,
     pub name: String,
@@ -255,7 +257,9 @@ fn validate_scene_identity(id: &str, name: &str) -> Result<(), String> {
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     {
-        return Err("scene id must contain only ASCII letters, digits, '.', '_' or '-'".to_string());
+        return Err(
+            "scene id must contain only ASCII letters, digits, '.', '_' or '-'".to_string(),
+        );
     }
     if name.trim().is_empty() {
         return Err("scene name must be non-empty".to_string());
@@ -292,6 +296,9 @@ pub struct SceneCaptureResponse {
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The Scene as stored, on success, so a storage adapter can keep it across restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<SceneSpec>,
 }
 
 /// Payload of `scene.remove.request@1`.
@@ -329,6 +336,9 @@ pub struct SceneRenameResponse {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The renamed Scene as stored, so a storage adapter can keep the new name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<SceneSpec>,
 }
 
 /// Payload of `scene.activate.request@1`.
@@ -1198,9 +1208,24 @@ mod tests {
     #[test]
     fn latest_state_is_looked_up_by_path_and_by_schema() {
         let mut cache = SceneStateCache::new(8);
-        cache.observe(&fact("/astronomy/sun", "sun@1", json!({ "above_horizon": true }), Origin::Adapter));
-        cache.observe(&fact("/entry/front", "lock@1", json!({ "locked": false }), Origin::Adapter));
-        cache.observe(&fact("/entry/front", "lock@1", json!({ "locked": true }), Origin::Adapter));
+        cache.observe(&fact(
+            "/astronomy/sun",
+            "sun@1",
+            json!({ "above_horizon": true }),
+            Origin::Adapter,
+        ));
+        cache.observe(&fact(
+            "/entry/front",
+            "lock@1",
+            json!({ "locked": false }),
+            Origin::Adapter,
+        ));
+        cache.observe(&fact(
+            "/entry/front",
+            "lock@1",
+            json!({ "locked": true }),
+            Origin::Adapter,
+        ));
 
         assert_eq!(
             cache.latest(&path("/entry/front"), &schema("lock@1")),

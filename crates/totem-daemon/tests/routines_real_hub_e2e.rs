@@ -1,4 +1,5 @@
-//! Routines read locks, garage doors and the other protected devices on a real hub.
+//! Routines on a real hub: they read locks, garage doors and the other protected devices,
+//! and the scenes they set survive a restart.
 //!
 //! The hub starts its routines engine before any integration mounts a device, so every lock
 //! is "newly mounted" compared with the engine's grants. Reading its state must still work
@@ -18,7 +19,7 @@ use chrono::Utc;
 use serde_json::{json, Value};
 use tokio::sync::watch;
 use totem_adapter_flow::{
-    EmitAction, FilterPredicate, FlowSpec, FlowUpsertRequest, StateCondition, TransformSpec,
+    ScriptStep, EmitAction, FilterPredicate, FlowSpec, FlowUpsertRequest, StateCondition, TransformSpec,
     TriggerRoute,
 };
 use totem_core::{
@@ -268,6 +269,35 @@ impl Adapter for SimHome {
     }
 }
 
+/// Registers the home's schemas and starts its integration on a running hub, returning once
+/// every device is mounted.
+async fn start_home(daemon: &RunningDaemon) -> Arc<SimHome> {
+    let bus = daemon.bus();
+    bus.schemas()
+        .register(
+            Schema::new(schema("lock@1"), json!({ "type": "object" }))
+                .with_retained(true)
+                .with_safety(SafetyClass::Critical),
+        )
+        .expect("lock@1");
+    for name in ["motion@1", "switch@1", CONFIRMED] {
+        bus.schemas()
+            .register(
+                Schema::new(schema(name), json!({ "type": "object" }))
+                    .with_retained(name != CONFIRMED),
+            )
+            .expect("standard schema");
+    }
+    let (home, mut ready) = SimHome::new();
+    daemon
+        .start_adapter(Arc::clone(&home) as Arc<dyn Adapter>)
+        .expect("the home's integration starts");
+    while !*ready.borrow() {
+        ready.changed().await.expect("the home starts");
+    }
+    home
+}
+
 async fn wait_for<F: FnMut() -> bool>(what: &str, mut done: F) {
     let deadline = Instant::now() + Duration::from_secs(8);
     while !done() {
@@ -459,29 +489,7 @@ async fn a_routine_reads_a_lock_that_appears_after_it_started_but_cannot_unlock_
 
     // The lock's integration arrives after the routines engine, with only the broad grants
     // over its own devices that any integration has: nothing is pinned to the lock.
-    let bus = daemon.bus();
-    bus.schemas()
-        .register(
-            Schema::new(schema("lock@1"), json!({ "type": "object" }))
-                .with_retained(true)
-                .with_safety(SafetyClass::Critical),
-        )
-        .expect("lock@1");
-    for name in ["motion@1", "switch@1", CONFIRMED] {
-        bus.schemas()
-            .register(
-                Schema::new(schema(name), json!({ "type": "object" }))
-                    .with_retained(name != CONFIRMED),
-            )
-            .expect("standard schema");
-    }
-    let (home, mut ready) = SimHome::new();
-    daemon
-        .start_adapter(Arc::clone(&home) as Arc<dyn Adapter>)
-        .expect("the lock's integration starts");
-    while !*ready.borrow() {
-        ready.changed().await.expect("the home starts");
-    }
+    let home = start_home(&daemon).await;
     // 1. "When the front door unlocks": the trigger fires.
     home.report(FRONT_DOOR, "lock@1", json!({ "locked": false }));
     wait_for("the unlock trigger to turn the hall light on", || {
@@ -570,5 +578,113 @@ async fn a_routine_reads_a_lock_that_appears_after_it_started_but_cannot_unlock_
         "nothing reached the lock without approval"
     );
 
+    daemon.shutdown().await.expect("the hub stops");
+}
+
+/// "Set the scene Hall light on", run by hand.
+fn set_hall_scene() -> FlowSpec {
+    FlowSpec {
+        id: "evening".to_string(),
+        enabled: true,
+        trigger_route: TriggerRoute::new(RouteFilter::new(
+            GrantTarget::ExactPath(p("/home/never")),
+            SchemaPattern::Exact(schema("clock.tick@1")),
+        )),
+        filter_predicates: Vec::new(),
+        transform: TransformSpec::Script {
+            steps: vec![ScriptStep::ActivateScene {
+                scene_id: "scene-hall".into(),
+                deadline_ms: 3_000,
+            }],
+        },
+        conditions: Vec::new(),
+        emit_actions: Vec::new(),
+    }
+}
+
+fn stored_scene_names(daemon: &RunningDaemon) -> Vec<String> {
+    daemon
+        .state_store()
+        .list_scenes()
+        .expect("read stored scenes")
+        .into_iter()
+        .map(|scene| scene.name)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_routine_sets_a_scene_saved_before_the_hub_restarted() {
+    let dir = TempDir::new();
+    let client = reqwest::Client::new();
+
+    // ---- First run: save a scene of the hall light, rename it, and a routine that sets it.
+    let daemon = DaemonRuntime::start(hub_config(dir.path()))
+        .await
+        .expect("the hub starts");
+    let addr = daemon.http_addr();
+    let home = start_home(&daemon).await;
+    save_routine(&client, addr, set_hall_scene()).await;
+    home.report(HALL_LIGHT, "switch@1", json!({ "on": true }));
+    // The engine learns the light's state from its own subscription; capture until it has.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let captured = ask_hub(
+            &client,
+            addr,
+            "scene.capture.request@1",
+            json!({
+                "id": "scene-hall",
+                "name": "Hall",
+                "target": serde_json::to_value(GrantTarget::ExactPath(p(HALL_LIGHT))).unwrap(),
+            }),
+        )
+        .await;
+        assert_eq!(captured["ok"], json!(true), "{captured}");
+        if captured["entries"] == json!(1) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the light's state never reached the engine");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let renamed = ask_hub(
+        &client,
+        addr,
+        "scene.rename.request@1",
+        json!({ "id": "scene-hall", "name": "Hall light on" }),
+    )
+    .await;
+    assert_eq!(renamed["renamed"], json!(true), "{renamed}");
+    wait_for("the renamed scene to be stored", || {
+        stored_scene_names(&daemon) == vec!["Hall light on".to_string()]
+    })
+    .await;
+    daemon.shutdown().await.expect("the hub stops");
+
+    // ---- Second run over the same data folder: the scene was never saved again.
+    let daemon = DaemonRuntime::start(hub_config(dir.path()))
+        .await
+        .expect("the hub starts again");
+    let addr = daemon.http_addr();
+    let home = start_home(&daemon).await;
+    let listed = ask_hub(&client, addr, "scene.list.request@1", json!({})).await;
+    assert_eq!(listed["scenes"][0]["name"], json!("Hall light on"), "{listed}");
+    assert_eq!(
+        listed["scenes"][0]["entries"][0]["payload"],
+        json!({ "on": true }),
+        "{listed}"
+    );
+
+    let ran = run_now(&client, addr, "evening", false).await;
+    assert_eq!(ran["ran"], json!(true), "{ran}");
+    wait_for("the scene to turn the hall light on", || {
+        !home.received_at(HALL_LIGHT).is_empty()
+    })
+    .await;
+    assert_eq!(home.received_at(HALL_LIGHT)[0].payload, json!({ "on": true }));
+
+    // Removing it is kept too.
+    let removed = ask_hub(&client, addr, "scene.remove.request@1", json!({ "id": "scene-hall" })).await;
+    assert_eq!(removed["removed"], json!(true), "{removed}");
+    wait_for("the scene to be forgotten", || stored_scene_names(&daemon).is_empty()).await;
     daemon.shutdown().await.expect("the hub stops");
 }

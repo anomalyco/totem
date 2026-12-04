@@ -1794,6 +1794,7 @@ async fn start_flow_adapter(
 
     let config = FlowEngineConfig::new()
         .with_initial_flows(merged.into_values().collect())
+        .with_initial_scenes(restore_report.scenes.clone())
         .with_max_concurrent_requests(flows.max_concurrent_requests)
         .with_flow_access(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any)
         .with_manager(PrincipalId::root());

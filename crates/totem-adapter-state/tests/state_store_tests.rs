@@ -754,3 +754,34 @@ async fn adapter_persists_flows_only_after_confirmed_flow_responses() {
     })
     .await;
 }
+
+#[test]
+fn scenes_are_kept_in_the_order_first_stored_and_restored_for_the_routine_engine() {
+    let dir = std::env::temp_dir().join(format!("totem-state-scenes-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let db = dir.join("state.db");
+    let scene = |id: &str, name: &str| -> totem_adapter_flow::SceneSpec {
+        serde_json::from_value(json!({
+            "id": id,
+            "name": name,
+            "entries": [{ "target_path": "/home/hall/light", "schema": "switch@1", "payload": { "on": true } }]
+        }))
+        .expect("scene")
+    };
+    {
+        let store = StateStore::open(&StateStorage::SqliteFile(db.clone())).expect("open store");
+        store.upsert_scene(&scene("evening", "Evening")).unwrap();
+        store.upsert_scene(&scene("morning", "Morning")).unwrap();
+        store.upsert_scene(&scene("away", "Away")).unwrap();
+        // A rename keeps its place; a removal forgets it.
+        store.upsert_scene(&scene("evening", "Evening glow")).unwrap();
+        assert!(store.remove_scene("morning").unwrap());
+        assert!(!store.remove_scene("morning").unwrap());
+    }
+    let store = StateStore::open(&StateStorage::SqliteFile(db)).expect("reopen store");
+    let bus = EventBus::new("bus-scenes-restore");
+    let report = totem_adapter_state::restore_state_into_bus(&store, &bus).expect("restore");
+    let names: Vec<&str> = report.scenes.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, vec!["Evening glow", "Away"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
