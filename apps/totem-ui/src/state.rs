@@ -73,6 +73,8 @@ impl totem_routines::Home for State {
 pub const COVER_REQUEST_DEADLINE_MS: u64 = 60_000;
 /// Maximum retained events kept in the in-memory live stream ring buffer.
 pub const MAX_EVENTS: usize = 500;
+/// Status shown when the hub refuses this token the routines (a guest's).
+const ROUTINES_NOT_ALLOWED: &str = "This access token can't see or change routines. Ask the person who runs the hub.";
 /// Status shown when a routine could only be kept on this computer.
 const LOCAL_ONLY_STATUS: &str = "Saved on this computer only. None of its devices are on the hub yet.";
 /// Thermostat setpoint bounds and step increment in degrees Celsius.
@@ -3633,7 +3635,13 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
         // Adapter management traffic never becomes thing state and never raises the banner.
         effects = apply_management_response(state, &event);
     } else {
-        if let EventKind::Rejection { ref reason, .. } = event.kind {
+        if matches!(event.kind, EventKind::Rejection { .. })
+            && (event.path == FLOW_MANAGEMENT_PATH || event.path.starts_with("/adapters/flow/"))
+        {
+            // The hub refused to list or change routines for this token (a guest's): nothing
+            // changed, so no banner; Routines says why it is empty.
+            state.routines_status = Some(ROUTINES_NOT_ALLOWED.to_owned());
+        } else if let EventKind::Rejection { ref reason, .. } = event.kind {
             state.last_error = Some(crate::hub_error::rejection_sentence(
                 &human_thing_name(&event.path),
                 reason,
@@ -6671,6 +6679,19 @@ mod tests {
             Some("Connect to your hub to test a routine.")
         );
         assert!(s.last_error.is_none());
+    }
+
+    #[test]
+    fn a_refused_routines_list_is_said_on_routines_not_as_a_device_that_did_not_change() {
+        let mut s = State::default();
+        let mut refused = management_event("ev-flow-refused", "request.rejected@1", json!({}));
+        refused.kind = EventKind::Rejection {
+            correlation_id: "0196a1ee-0000-7000-8000-0000000000f9".to_owned(),
+            reason: json!({"message": "no grant for this principal"}),
+        };
+        let _ = update(&mut s, Msg::EventReceived(Box::new(refused)));
+        assert_eq!(s.last_error, None, "no banner");
+        assert_eq!(s.routines_status.as_deref(), Some(ROUTINES_NOT_ALLOWED));
     }
 
     #[test]
