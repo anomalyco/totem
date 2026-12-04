@@ -575,7 +575,7 @@ fn added_view(k: &Kit, dark: bool, entry: &CatalogEntry, status: Option<&serde_j
             .key("added-state")
             .center_y()
             .gap(6.0)
-            .child(text(st.state.label()).font(k.ty.text_xsmall_medium).color(state_color(k, st.state)))
+            .child(text(st.health().label()).font(k.ty.text_xsmall_medium).color(state_color(k, st.health())))
             .children(st.detail(now).map(|d| {
                 text(d).font(k.ty.text_xsmall).color(k.c.text_muted).grow(1.0).min_w(0.0).wrap()
             }))
@@ -753,10 +753,10 @@ fn details_header(k: &Kit, name: &str, status: Option<&IntegrationStatus>) -> El
                 .gap(12.0)
                 .child(text(name).font(ty_section_title()).color(k.c.text_base).truncate().shrink())
                 .children(status.map(|st| {
-                    text(st.state.label())
+                    text(st.health().label())
                         .key("details-state")
                         .font(k.ty.text_xsmall_medium)
-                        .color(state_color(k, st.state))
+                        .color(state_color(k, st.health()))
                         .nowrap()
                 })),
         )

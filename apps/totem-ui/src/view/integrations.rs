@@ -5,7 +5,7 @@ use rune::{Color, El, Tx, col, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner, TextInput};
 use rune_theme_opencode::icons;
 
-use crate::integrations::{IntegrationState, IntegrationStatus};
+use crate::integrations::{Health, IntegrationStatus};
 use crate::manage::form::{file_only, picker_list};
 use crate::manage::wire::{CatalogEntry, EntryState, FoundItem};
 use crate::manage::{Load, ManageMsg, Page, not_addable_reason};
@@ -56,16 +56,11 @@ pub(super) fn back_link(k: &Kit, key: &str, label: &str, msg: ManageMsg) -> El {
 }
 
 /// Colour of a status word: red only for a problem.
-pub(super) fn state_color(k: &Kit, state: IntegrationState) -> Color {
-    match state {
-        IntegrationState::Failed
-        | IntegrationState::Retrying
-        | IntegrationState::Degraded
-        | IntegrationState::Disconnected => signal_danger(k),
-        IntegrationState::Running => k.c.text_base,
-        IntegrationState::Starting | IntegrationState::Stopped | IntegrationState::Unknown => {
-            k.c.text_muted
-        }
+pub(super) fn state_color(k: &Kit, health: Health) -> Color {
+    match health {
+        Health::NotWorking | Health::PartlyWorking => signal_danger(k),
+        Health::Working => k.c.text_base,
+        Health::Starting | Health::TurnedOff | Health::NoData => k.c.text_muted,
     }
 }
 
@@ -85,7 +80,7 @@ fn add_blocked(s: &State) -> Option<String> {
 
 fn list_page(s: &State, k: &Kit, dark: bool) -> El {
     let list = crate::integrations::collect(&s.values);
-    let problems = list.iter().filter(|i| i.state.is_problem()).count();
+    let problems = list.iter().filter(|i| i.health() == Health::NotWorking).count();
     let now = crate::store::now_ms();
     let summary = match (list.len(), problems) {
         (0, _) => String::new(),
@@ -223,7 +218,7 @@ fn integration_row(k: &Kit, status: &IntegrationStatus, now_ms: u64) -> El {
     row()
         .key(format!("integration-{}", status.id))
         .role("button")
-        .label(format!("{}, {}", status.name, status.state.label()))
+        .label(format!("{}, {}", status.name, status.health().label()))
         .focusable(true)
         .w_full()
         .min_h(52.0)
@@ -263,10 +258,10 @@ fn integration_row(k: &Kit, status: &IntegrationStatus, now_ms: u64) -> El {
                 .center_y()
                 .gap(8.0)
                 .child(
-                    text(status.state.label())
+                    text(status.health().label())
                         .key(format!("integration-state-{}", status.id))
                         .font(k.ty.text_xsmall_medium)
-                        .color(state_color(k, status.state))
+                        .color(state_color(k, status.health()))
                         .a11y_hidden(),
                 )
                 .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(k.c.icon_faint).a11y_hidden()),
