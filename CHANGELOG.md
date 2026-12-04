@@ -3,28 +3,69 @@
 All notable changes to Totem are listed here, newest first. Versions follow
 [Semantic Versioning](https://semver.org).
 
-## Unreleased
+## 0.1.0 (not yet released)
 
-### Added
+The first version. Totem is built from source; there are no packaged releases.
 
-- A user guide in `docs/`: installing, first run, the app, adding devices, a reference for every
-  integration and hub setting, Apple Home, routines and scenes, backups, upgrading, security,
-  remote access, troubleshooting, the API and uninstalling.
-- A short starter configuration, `totem.example.toml`, that needs no environment variables.
-  Every configuration example in the docs is loaded by the real configuration loader in a test.
-- A Docker image with the hub, the command-line tool and the web app, and a Compose file.
-- `deploy/install.sh` and `deploy/uninstall.sh` for running the hub as a systemd service.
-- License files, a security policy and continuous integration.
+### The hub
 
-## 0.1.0
+- `totemd` sets itself up on first start: configuration, data folder, access token and vault
+  key, with no environment variables. It listens on `127.0.0.1:8787` until you change it.
+- `totemd check`, `token`, `homekit`, `backup`, `vault` and `access` commands.
+- An integration that fails is marked as not working, retried from 5 seconds up to every 5
+  minutes, and never stops the hub. Activity history, routines and the clock no longer stop the
+  hub either.
+- Integrations report their own connection. When some of an integration's devices stop
+  answering, its status says how many.
+- Error messages and log lines are written in plain words.
+- Encrypted backups, which include the integrations added from the app.
 
-The first working version.
+### Integrations
 
-- The hub (`totemd`) sets itself up on first start: configuration, data folder, access token and
-  vault key, with no environment variables.
-- The app for the web and macOS: Home, Activity, Routines and Settings, with a demo home.
-- 52 built-in integrations. Home Assistant and Lutron Caseta have been run against real
-  equipment; the rest against simulated devices.
-- Integrations that fail are retried and never stop the hub.
-- Encrypted backups, an Apple Home bridge, routines and scenes, and access tokens with roles and
-  approvals.
+- 51 integrations. 38 are added from the app: 36 with a form, and Philips Hue and Lutron
+  Caseta by pressing the button on the bridge. 13 are set up in the configuration file.
+- Integrations added from the app can be changed, turned off and removed there, with no
+  restart. Removing one removes its devices.
+- Lutron Caseta pairs from the app with no certificate files: the hub keeps the certificates in
+  the vault.
+- Insteon's modem is chosen from the serial ports the hub sees.
+- The Apple Home bridge offers every device it can show by default (`scope = "/**"`).
+- Run in a real home on real equipment: Insteon, Philips Hue, Lutron Caseta, Genie Aladdin
+  Connect, Home Assistant, weather, and sunrise and sunset. The others have been tested against
+  simulated devices built from each maker's published protocol.
+
+### Routines and scenes
+
+- Triggers on sunrise and sunset, up to two hours before or an hour after, on chosen days of
+  the week; on a time of day; and on devices, motion and vacancy.
+- Conditions on a time window, daylight or dark, and another device's state.
+- Actions on devices, including colors and white temperature, scenes, waits and notifications.
+- Run a routine now, with or without checking its conditions.
+- Rename a scene. Routines follow the scene by reference.
+
+### The app
+
+- One app for the web and macOS: Home, Activity, Routines and Settings, with a demo home.
+- Settings, Integrations adds, changes, turns off and removes integrations, lists devices found
+  on your network, and shows each integration's health in words.
+- Approvals reloaded from the hub say what they change and can be allowed.
+- The light or dark appearance is saved.
+- `apps/totem-ui/macos/bundle.sh` builds `Totem.app`.
+
+### The command line
+
+- `totem` everyday commands in the app's words: `status`, `devices`, `rooms`, `on`, `off`,
+  `toggle`, `set`, `lock`, `unlock`, `open`, `close`, `arm`, `disarm`, `routines`, `scenes`,
+  `approvals`, `integrations`, `watch` and `completions`. The raw API moved under `totem dev`.
+- On the hub's own computer it needs no flags, and it defaults to port 8787.
+- `--json` for scripts, and documented exit codes.
+- `totem-mcp` gives an assistant tools for devices, rooms, routines, scenes and approvals, with
+  its own access token and the same approval rules.
+
+### Documentation and packaging
+
+- A user guide in `docs/`, a starter configuration `totem.example.toml`, and a test that loads
+  every configuration example in the docs with the hub's own configuration loader.
+- A Docker image and Compose file, and `deploy/install.sh` and `deploy/uninstall.sh` for a
+  systemd service.
+- License files, a security policy and a continuous integration workflow.
