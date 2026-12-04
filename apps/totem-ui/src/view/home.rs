@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::protocol::{NO_DATA, ThingRecord, summarize_payload, title_case_word};
 use crate::state::{
-    HomeLayout, Msg, PendingApproval, Section, State, dispatch, human_thing_name,
+    HomeLayout, Msg, PendingApproval, Section, State, dispatch,
 };
 use crate::view::controls::{
     CoverBadgeTone, cover_position_pill, cover_status_badge_keyed, dimmer_pill,
@@ -37,7 +37,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
     let pending = s.filtered_approvals();
     let narrow = window_w < NARROW_WIDTH;
     // `selected_room` already holds a human room label, so merged rooms title correctly.
-    let active_room = s.selected_room.clone();
+    let active_room = s.selected_room_label();
     let use_grid = s.home_layout == HomeLayout::Grid
         && s.selected_room.is_none()
         && groups.len() > 1
@@ -130,6 +130,11 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
         body = body.child(line);
     }
 
+    // While every device is in no room, one line leads to Settings > Rooms.
+    if let Some(line) = crate::view::rooms::unplaced_notice(s, k) {
+        body = body.child(line);
+    }
+
     if groups.is_empty() && s.home_things_count() == 0 {
         body = body.child(crate::view::empty::no_devices(s, k, dark));
     } else if groups.is_empty() {
@@ -156,7 +161,12 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
         );
     } else if use_grid {
         // Balanced 2-column Room Layout Grid (greedily places each room in the shorter column).
+        // Devices in no room stay together, last, across both columns.
         let mut sorted = groups;
+        let no_room = sorted
+            .iter()
+            .position(|(label, _)| label == crate::rooms::NO_ROOM)
+            .map(|idx| sorted.remove(idx));
         sorted.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
 
         let mut left_col = col().key("home-grid-left").grow(1.0).min_w(0.0).gap(18.0);
@@ -184,6 +194,9 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
                 .child(left_col)
                 .child(right_col),
         );
+        if let Some((label, items)) = no_room {
+            body = body.child(room_section(s, k, dark, &label, &items, CONTROL_SLOT_GRID));
+        }
     } else {
         for (room_prefix, items) in groups {
             body = body.child(room_section(
@@ -435,7 +448,7 @@ fn device_row(
     control_slot_w: f32,
 ) -> El {
     let path = &thing.primary_path;
-    let name = human_thing_name(path);
+    let name = s.device_name(path);
     let view = crate::devices::view_for(s, thing);
     let pending = s.devices.pending_label(path);
     let subtitle = pending.clone().or_else(|| match (view.kind, &view.presence) {
@@ -496,7 +509,8 @@ fn device_row(
             .truncate()
             .shrink(),
     );
-    if controls_devices::has_details(&view) {
+    // Every row has details: at least its room and name.
+    {
         let open = s.devices.expanded.contains(path.as_str());
         let toggle_path = path.clone();
         title = title.child(
@@ -505,7 +519,11 @@ fn device_row(
                 .label(format!(
                     "{} {}",
                     if open { "Hide" } else { "Show" },
-                    controls_devices::disclosure_label(view.kind).to_lowercase()
+                    if controls_devices::has_details(&view) {
+                        format!("{} and room", controls_devices::disclosure_label(view.kind).to_lowercase())
+                    } else {
+                        "room and name".to_owned()
+                    }
                 ))
                 .checked(open)
                 .focusable(true)
@@ -597,13 +615,12 @@ fn safety_banner(s: &State, k: &Kit, dark: bool) -> Option<El> {
             continue;
         }
         if let Some(alert) = view.alert.filter(|a| a.tone == Tone::Danger) {
-            let room = crate::state::human_room_name(&crate::state::parent_prefix(
-                &thing.primary_path,
-            ));
-            lines.push((
-                alert.text,
-                format!("{} in {room}", human_thing_name(&thing.primary_path)),
-            ));
+            let name = s.device_name(&thing.primary_path);
+            let place = match s.room_id_of(&thing.primary_path) {
+                Some(id) => format!("{name} in {}", s.room_name(&id)),
+                None => name,
+            };
+            lines.push((alert.text, place));
         }
     }
     if lines.is_empty() {

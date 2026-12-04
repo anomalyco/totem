@@ -16,7 +16,7 @@ use crate::devices::model::{Detail, ThermoMode};
 use crate::protocol::{Event, EventKind, SubmitRequestBody};
 use crate::state::{
     DEFAULT_REQUEST_DEADLINE_MS, Effect, LOCK_CONFIRM_TICKS, OptimisticRollback, State,
-    THERMOSTAT_MAX_C, THERMOSTAT_MIN_C, human_thing_name,
+    THERMOSTAT_MAX_C, THERMOSTAT_MIN_C,
 };
 
 /// Longest code the keypad accepts, matching the alarm schema's `maxLength`.
@@ -308,7 +308,7 @@ fn send(state: &mut State, path: &str, action: DeviceAction, pin: Option<&str>) 
     let Some(thing) = state.things.iter().find(|t| t.primary_path == path) else {
         return Vec::new();
     };
-    let name = human_thing_name(path);
+    let name = state.device_name(path);
     let target = crate::devices::target_for(state, thing);
     let Some(request) = build_request(&target, &action, pin) else {
         state.devices.failures.insert(
@@ -393,7 +393,7 @@ fn send(state: &mut State, path: &str, action: DeviceAction, pin: Option<&str>) 
 
 /// Records a refused command on its row, opening the keypad when the panel asked for a code.
 fn reject(state: &mut State, path: &str, action: &DeviceAction, code: &str) {
-    let name = human_thing_name(path);
+    let name = state.device_name(path);
     // A panel asking for its code is a prompt, not a failure: the keypad says it.
     if !(action.is_alarm() && code == "missing_pin") {
         state
@@ -456,7 +456,7 @@ pub fn observe_request_failed(state: &mut State, rollback: Option<&OptimisticRol
     let Some(pending) = state.devices.pending.remove(&rb.path) else {
         return false;
     };
-    let name = human_thing_name(&rb.path);
+    let name = state.device_name(&rb.path);
     state.devices.failures.insert(
         rb.path.clone(),
         failure_sentence("transport", &name, &pending.action),

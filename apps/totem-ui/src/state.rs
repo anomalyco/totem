@@ -145,14 +145,16 @@ impl Section {
 pub enum SystemTab {
     #[default]
     Integrations,
+    Rooms,
     General,
     About,
     Developer,
 }
 
 impl SystemTab {
-    pub const ALL: [SystemTab; 4] = [
+    pub const ALL: [SystemTab; 5] = [
         SystemTab::Integrations,
+        SystemTab::Rooms,
         SystemTab::General,
         SystemTab::About,
         SystemTab::Developer,
@@ -161,6 +163,7 @@ impl SystemTab {
     pub fn label(self) -> &'static str {
         match self {
             Self::Integrations => "Integrations",
+            Self::Rooms => "Rooms",
             Self::General => "General",
             Self::About => "About",
             Self::Developer => "Developer",
@@ -779,15 +782,12 @@ impl std::fmt::Debug for HomeProfile {
     }
 }
 
-/// One room entry in the left-rail ROOMS list.
-///
-/// Two adapters that mount the same human room under different path prefixes (`/home/insteon/
-/// kitchen` and `/home/lutron/kitchen`) collapse into one entry, so a multi-protocol house never
-/// shows the same room heading twice.
+/// One room entry in the left-rail ROOMS list: a room from the hub, or "No room" last.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoomNode {
-    /// Every path prefix that maps to this display label, sorted.
-    pub prefixes: Vec<String>,
+    /// What [`State::selected_room`] holds when this entry is selected: the room's id, or
+    /// [`crate::rooms::NO_ROOM_KEY`].
+    pub key: String,
     pub label: String,
     pub count: usize,
 }
@@ -1042,6 +1042,8 @@ pub enum Msg {
     LocalHubProblem(String),
     /// Routine editing beyond the builder basics (see [`crate::routine_edit::RoutineMsg`]).
     Routine(crate::routine_edit::RoutineMsg),
+    /// Rooms: moving and naming devices, and Settings > Rooms (see [`crate::rooms::RoomsMsg`]).
+    Rooms(crate::rooms::RoomsMsg),
 }
 
 /// Complete UI application state.
@@ -1052,6 +1054,8 @@ pub struct State {
     pub section: Section,
     pub home_layout: HomeLayout,
     pub system_tab: SystemTab,
+    /// The room Home, Activity and approvals are narrowed to: a room id, or
+    /// [`crate::rooms::NO_ROOM_KEY`].
     pub selected_room: Option<String>,
     pub connection: ConnectionStatus,
     pub thing_search: TextEdit,
@@ -1150,6 +1154,8 @@ pub struct State {
     pub devices: crate::devices::ui::DeviceUi,
     /// Settings > Integrations: catalog, found devices, the add flow and details.
     pub manage: crate::manage::ManageUi,
+    /// The home's rooms, where each device is, and the room controls.
+    pub rooms: crate::rooms::Rooms,
 }
 
 impl Default for State {
@@ -1277,6 +1283,7 @@ impl State {
             persist_connection: true,
             devices: crate::devices::ui::DeviceUi::default(),
             manage: crate::manage::ManageUi::default(),
+            rooms: crate::rooms::Rooms::default(),
         }
     }
 
@@ -1328,43 +1335,27 @@ impl State {
         self.values.get(&(path.to_owned(), schema.to_owned()))
     }
 
-    /// Builds the clean human ROOMS list for the left rail (excluding system/adapter/utility paths).
-    ///
-    /// Rooms are keyed by their human display name, not by path prefix, so the same room reached
-    /// through two adapters appears once with the combined device count.
+    /// The ROOMS list for the left rail and the room sheet: the hub's rooms in the person's
+    /// order (empty ones included), then "No room" when any device is in none.
     pub fn rooms(&self) -> Vec<RoomNode> {
-        let mut by_label: BTreeMap<String, (Vec<String>, usize)> = BTreeMap::new();
-        for thing in &self.things {
-            if !self.is_home_row(thing) {
-                continue;
-            }
-            let prefix = parent_prefix(&thing.primary_path);
-            let label = human_room_name(&prefix);
-            let entry = by_label.entry(label).or_insert_with(|| (Vec::new(), 0));
-            if !entry.0.contains(&prefix) {
-                entry.0.push(prefix);
-            }
-            entry.1 += 1;
-        }
-        by_label
+        let mut out: Vec<RoomNode> = self
+            .room_list()
             .into_iter()
-            .map(|(label, (mut prefixes, count))| {
-                prefixes.sort();
-                RoomNode {
-                    prefixes,
-                    label,
-                    count,
-                }
+            .map(|room| RoomNode {
+                key: room.id,
+                label: room.name,
+                count: room.count,
             })
-            .collect()
-    }
-
-    /// `true` when `path` belongs to the room displayed as `label`.
-    ///
-    /// Matching is on the human room name, so selecting a merged room covers every adapter
-    /// prefix that shares its name.
-    pub fn path_in_room(&self, path: &str, label: &str) -> bool {
-        human_room_name(&parent_prefix(path)).eq_ignore_ascii_case(label)
+            .collect();
+        let none = self.no_room_count();
+        if none > 0 {
+            out.push(RoomNode {
+                key: crate::rooms::NO_ROOM_KEY.to_owned(),
+                label: crate::rooms::NO_ROOM.to_owned(),
+                count: none,
+            });
+        }
+        out
     }
 
     /// Count of rows Home shows across every room.
@@ -1378,26 +1369,40 @@ impl State {
         is_home_thing(thing) && !crate::devices::is_folded_into_sibling(self, thing)
     }
 
-    /// Returns Things filtered by active room and search query, grouped by room prefix.
+    /// Home rows filtered by the selected room and the search, grouped by room in the order
+    /// the rail lists rooms, with the devices in no room together last.
     pub fn grouped_things(&self) -> Vec<(String, Vec<&ThingRecord>)> {
         let query = self.thing_search.text.trim().to_ascii_lowercase();
-        let mut groups: BTreeMap<String, Vec<&ThingRecord>> = BTreeMap::new();
+        let rooms = self.room_list();
+        let mut groups: BTreeMap<Option<String>, Vec<&ThingRecord>> = BTreeMap::new();
         for thing in &self.things {
             if !self.is_home_row(thing) {
                 continue;
             }
-            if let Some(room) = &self.selected_room
-                && !self.path_in_room(&thing.primary_path, room)
-            {
-                continue;
+            let room = self.placement_of(thing).room;
+            if let Some(key) = &self.selected_room {
+                let in_room = match room.as_deref() {
+                    None => key == crate::rooms::NO_ROOM_KEY,
+                    Some(id) => {
+                        id == key
+                            || rooms
+                                .iter()
+                                .any(|r| r.id == id && r.name.eq_ignore_ascii_case(key))
+                    }
+                };
+                if !in_room {
+                    continue;
+                }
             }
+            let room_label = room
+                .as_deref()
+                .map_or_else(|| crate::rooms::NO_ROOM.to_owned(), |id| self.room_name(id));
             if !query.is_empty() {
-                let name_hit = human_thing_name(&thing.primary_path)
+                let name_hit = self
+                    .device_name(&thing.primary_path)
                     .to_ascii_lowercase()
                     .contains(&query);
-                let room_hit = human_room_name(&parent_prefix(&thing.primary_path))
-                    .to_ascii_lowercase()
-                    .contains(&query);
+                let room_hit = room_label.to_ascii_lowercase().contains(&query);
                 let path_hit = thing.primary_path.to_ascii_lowercase().contains(&query);
                 let schema_hit = thing
                     .schemas_emitted
@@ -1408,11 +1413,18 @@ impl State {
                     continue;
                 }
             }
-            // Group by human room name so the same room reached through two adapters renders once.
-            let group = human_room_name(&parent_prefix(&thing.primary_path));
-            groups.entry(group).or_default().push(thing);
+            groups.entry(room).or_default().push(thing);
         }
-        groups.into_iter().collect()
+        let mut out: Vec<(String, Vec<&ThingRecord>)> = Vec::new();
+        for room in &rooms {
+            if let Some(items) = groups.remove(&Some(room.id.clone())) {
+                out.push((room.name.clone(), items));
+            }
+        }
+        if let Some(items) = groups.remove(&None) {
+            out.push((crate::rooms::NO_ROOM.to_owned(), items));
+        }
+        out
     }
 
     /// Returns pending approvals filtered by active room.
@@ -1531,7 +1543,7 @@ impl State {
                     return true;
                 }
                 let headline = human_event_headline(ev).to_ascii_lowercase();
-                let room = human_room_name(&parent_prefix(&ev.path)).to_ascii_lowercase();
+                let room = self.room_label_of(&ev.path).to_ascii_lowercase();
                 headline.contains(&query)
                     || room.contains(&query)
                     || ev.path.to_ascii_lowercase().contains(&query)
@@ -1584,15 +1596,15 @@ impl State {
         ancestors
     }
 
-    /// Real household rooms offered as motion / vacancy trigger sources.
+    /// The hub's rooms that hold a device, offered as motion / vacancy trigger sources.
     ///
-    /// Derived only from discovered Things, so adapter namespaces (`Energy`, `Weather`,
-    /// `Simulated`, …) can never be offered as a room.
+    /// Never "No room" and never an integration's name.
     pub fn routine_room_options(&self) -> Vec<String> {
         let mut rooms: Vec<String> = self
-            .rooms()
+            .room_list()
             .into_iter()
-            .map(|room| room.label)
+            .filter(|room| room.count > 0)
+            .map(|room| room.name)
             .filter(|label| !is_namespace_noise_label(label))
             .collect();
         rooms.sort();
@@ -1819,6 +1831,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
         Msg::Device(msg) => crate::devices::ui::update(state, msg),
         Msg::Manage(msg) => crate::manage::update(state, msg),
         Msg::Routine(msg) => crate::routine_edit::update(state, msg),
+        Msg::Rooms(msg) => crate::rooms::update(state, msg),
         Msg::SelectSection(sec) => {
             state.section = sec;
             if sec != Section::Timeline {
@@ -1835,13 +1848,9 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
         }
         Msg::SelectRoom(room) => {
             state.room_picker_open = false;
-            // Accept either a path prefix or an already-resolved room label, so callers can pass
-            // whichever they hold and a merged room is always selected as one.
-            state.selected_room =
-                room.map(|value| match value.strip_prefix('/') {
-                    Some(_) => human_room_name(&value),
-                    None => value,
-                });
+            // Accept a room id, a room's name or a path prefix, so callers can pass whichever
+            // they hold; a room the home doesn't have selects every room.
+            state.selected_room = room.and_then(|value| state.room_key_for(&value));
             if matches!(state.section, Section::Routines | Section::System) {
                 state.section = Section::Home;
             }
@@ -2425,7 +2434,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 ResolvedApproval {
                     approval_id: item.ask.approval_id,
                     headline: item.headline,
-                    room: human_room_name(&parent_prefix(&item.ask.path)),
+                    room: state.room_label_of(&item.ask.path),
                     approved,
                     decided_at: "Just now".to_owned(),
                 },
@@ -3409,14 +3418,16 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.flow_rollback.clear();
             state.flow_removed.clear();
             state.selected_event_id = None;
+            let mut effects = vec![Effect::StartSse];
+            let rooms = crate::rooms::on_connected(state);
             if let Some(selected) = state.selected_room.as_deref()
-                && !state.rooms().iter().any(|r| r.label == selected)
+                && !state.rooms().iter().any(|r| r.key == selected)
             {
                 state.selected_room = None;
             }
             state.adapters = derive_adapters_from_snapshot(&state.things, &state.grants);
-            let mut effects = vec![Effect::StartSse];
             effects.extend(routines_list_effects());
+            effects.extend(rooms);
             if crate::manage::is_shown(state) {
                 effects.extend(crate::manage::on_shown(state));
             }
@@ -3470,7 +3481,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                     ResolvedApproval {
                         approval_id: item.ask.approval_id,
                         headline: item.headline,
-                        room: human_room_name(&parent_prefix(&item.ask.path)),
+                        room: state.room_label_of(&item.ask.path),
                         approved,
                         // The Recent row reads "<room> at <time>".
                         decided_at: crate::protocol::human_time_12h_from_ms(crate::store::now_ms()),
@@ -3587,6 +3598,12 @@ fn apply_incoming_event(state: &mut State, event: Event) -> Vec<Effect> {
     if state.events.iter().any(|e| e.id == event.id) {
         return Vec::new();
     }
+    if event.path == crate::rooms::LAYOUT_PATH
+        && event.schema == crate::rooms::LAYOUT_SCHEMA
+        && matches!(event.kind, EventKind::Fact)
+    {
+        crate::rooms::apply_layout(state, &event.payload);
+    }
 
     let mut effects = Vec::new();
     let mut skip_timeline_dup = false;
@@ -3690,7 +3707,7 @@ fn apply_incoming_event(state: &mut State, event: Event) -> Vec<Effect> {
                 ResolvedApproval {
                     approval_id: item.ask.approval_id,
                     headline: item.headline,
-                    room: human_room_name(&parent_prefix(&item.ask.path)),
+                    room: state.room_label_of(&item.ask.path),
                     approved: decision.approved,
                     decided_at: crate::protocol::human_time_12h(&event.timestamp),
                 },
@@ -3849,6 +3866,7 @@ fn clear_hub_derived_state(state: &mut State) {
     state.cover_drag.clear();
     state.devices.clear_hub_state();
     state.manage.clear_hub_state();
+    state.rooms.clear_hub_state();
     state.expanded_adapters.clear();
     state.scene_activate_armed = None;
     state.expanded_request_traces.clear();
@@ -5129,9 +5147,7 @@ fn trigger_target(
 ) -> (&'static str, String) {
     let found = state.things.iter().find(|thing| {
         thing.schemas_emitted.iter().any(|s| s == schema)
-            && room.is_none_or(|room| {
-                human_room_name(&parent_prefix(&thing.primary_path)).eq_ignore_ascii_case(room)
-            })
+            && room.is_none_or(|room| state.path_in_room(&thing.primary_path, room))
     });
     match found {
         Some(thing) => ("exact_path", thing.primary_path.clone()),
@@ -5765,15 +5781,21 @@ pub fn human_event_headline(ev: &Event) -> String {
 }
 
 /// Plain-English context line under a Timeline item.
-pub fn human_event_context(ev: &Event) -> String {
-    let room = human_room_name(&parent_prefix(&ev.path));
+pub fn human_event_context(s: &State, ev: &Event) -> String {
+    let room = s.room_id_of(&ev.path).map(|id| s.room_name(&id));
     if ev.provenance.is_tainted_llm() {
-        format!("In {room}, started by an outside message")
+        match room {
+            Some(room) => format!("In {room}, started by an outside message"),
+            None => "Started by an outside message".to_owned(),
+        }
     } else if ev.provenance.tainted_by_external {
         "From an outside message the hub doesn't trust".to_owned()
     } else {
         let actor = human_actor_name(&ev.emitter);
-        format!("In {room}, by {actor}")
+        match room {
+            Some(room) => format!("In {room}, by {actor}"),
+            None => format!("By {actor}"),
+        }
     }
 }
 
@@ -6273,10 +6295,14 @@ mod tests {
         assert!(s.flows.is_empty());
         assert!(s.scenes.is_empty());
         assert!(!s.routines_live);
-        assert_eq!(effects.len(), 4);
+        assert_eq!(effects.len(), 6);
         assert_eq!(effects[0], Effect::StartSse);
         assert!(
-            matches!(&effects[3], Effect::SaveConnection(saved) if saved.url == s.config.base_url),
+            effects[3..5].iter().all(|e| matches!(e, Effect::Admin(c) if c.path == "/v1/devices" || c.path == "/v1/rooms")),
+            "each device's room and the rooms come from the hub"
+        );
+        assert!(
+            matches!(&effects[5], Effect::SaveConnection(saved) if saved.url == s.config.base_url),
             "a working connection is saved for the next launch"
         );
         for effect in &effects[1..3] {

@@ -19,6 +19,7 @@ pub mod local_hub;
 pub mod manage;
 pub use totem_routines::reader as nl_parser;
 pub mod protocol;
+pub mod rooms;
 pub mod routine_choices;
 pub mod routine_edit;
 #[cfg(test)]
@@ -297,14 +298,14 @@ pub const SCENES: &[SceneEntry] = &[
     ("home-lock-pending-dark", |s| {
         // A connected hub: the lock is being unlocked, and the garage door refused to move.
         connected_demo_scene(s, ColorScheme::Dark);
-        s.selected_room = Some("Entry".to_owned());
+        s.selected_room = s.room_key_for("Entry");
         let lock = "/home/entry/front-lock".to_owned();
         let _ = update(s, Msg::ArmLockConfirm { path: lock.clone(), locked: false });
         let _ = update(s, Msg::ConfirmLock { path: lock, locked: false });
     }),
     ("home-door-failed-dark", |s| {
         connected_demo_scene(s, ColorScheme::Dark);
-        s.selected_room = Some("Garage".to_owned());
+        s.selected_room = s.room_key_for("Garage");
         let door = "/home/garage/main-door".to_owned();
         let _ = update(s, Msg::ArmCoverConfirm { path: door.clone(), position: 1.0 });
         let effects = update(s, Msg::ConfirmCover { path: door, position: 1.0 });
@@ -323,7 +324,7 @@ pub const SCENES: &[SceneEntry] = &[
         demo_scene(s, ColorScheme::Light);
         s.preview_mode = false;
         s.approvals.clear();
-        s.selected_room = Some("Kitchen".to_owned());
+        s.selected_room = s.room_key_for("Kitchen");
         let _ = update(
             s,
             Msg::TransportOffline(crate::hub_error::HubError::Unreachable),
@@ -333,7 +334,7 @@ pub const SCENES: &[SceneEntry] = &[
     ("narrow-home-dark", |s| {
         demo_scene(s, ColorScheme::Dark);
         s.section = Section::Home;
-        s.selected_room = Some("Entry".to_owned());
+        s.selected_room = s.room_key_for("Entry");
     }),
     ("narrow-room-sheet-dark", |s| {
         demo_scene(s, ColorScheme::Dark);
@@ -361,7 +362,7 @@ pub const SCENES: &[SceneEntry] = &[
         demo_scene(s, ColorScheme::Dark);
         s.preview_mode = false;
         s.approvals.clear();
-        s.selected_room = Some("Kitchen".to_owned());
+        s.selected_room = s.room_key_for("Kitchen");
         let _ = update(
             s,
             Msg::TransportOffline(crate::hub_error::HubError::Unreachable),
@@ -453,6 +454,11 @@ pub fn snapshot_plan() -> Vec<Snapshot> {
                 .iter()
                 .map(|(name, dark, size, _)| (*name, *dark, *size)),
         )
+        .chain(
+            rooms::scenes::SCENES
+                .iter()
+                .map(|(name, dark, size, _)| (*name, *dark, *size)),
+        )
         .collect()
 }
 
@@ -476,6 +482,11 @@ pub fn all_scenes() -> &'static [SceneEntry] {
             )
             .chain(
                 routine_snaps::SCENES
+                    .iter()
+                    .map(|(name, _, _, setup)| (*name, *setup)),
+            )
+            .chain(
+                rooms::scenes::SCENES
                     .iter()
                     .map(|(name, _, _, setup)| (*name, *setup)),
             )
@@ -623,7 +634,7 @@ mod tests {
     fn clicking_non_dimmable_switch_toggles_state() {
         let mut rt = make_runtime(true);
         // The demo home is taller than the window; show the one room under test.
-        rt.state.selected_room = Some("Kitchen".to_owned());
+        rt.state.selected_room = Some("kitchen".to_owned());
         rt.invalidate();
         rt.frame(1.0 / 60.0);
         assert_eq!(
@@ -1193,15 +1204,12 @@ mod tests {
             "Unassigned diagnostic sensors must not appear in Home"
         );
 
-        // Adding a real controllable device in Unassigned surfaces Unassigned with count 1.
+        // A real controllable device there shows in No room: "unassigned" is never a room.
+        let before = s.no_room_count();
         s.things
             .push(mk("u10", "/home/unassigned/porch_plug", &["switch@1"]));
-        let unassigned = s
-            .rooms()
-            .into_iter()
-            .find(|r| r.label == "Unassigned")
-            .expect("Unassigned appears when it has a controllable device");
-        assert_eq!(unassigned.count, 1);
+        assert!(!s.rooms().iter().any(|r| r.label == "Unassigned"));
+        assert_eq!(s.no_room_count(), before + 1);
     }
 
     #[test]
@@ -1277,7 +1285,7 @@ mod tests {
     #[test]
     fn lock_control_opens_a_confirm_strip_instead_of_unlocking_on_one_click() {
         let mut rt = make_runtime(true);
-        rt.state.selected_room = Some("Entry".to_owned());
+        rt.state.selected_room = Some("entry".to_owned());
         // A bare click must not send anything; it only opens the inline strip.
         click(&mut rt, "lock-btn-/home/entry/front-lock");
         assert!(rt.state.lock_confirm.is_some(), "the strip must arm");
@@ -1337,7 +1345,7 @@ mod tests {
     #[test]
     fn garage_door_control_is_one_status_badge_and_two_step_open_button() {
         let mut rt = make_runtime(true);
-        rt.state.selected_room = Some("Garage".to_owned());
+        rt.state.selected_room = Some("garage".to_owned());
         rt.invalidate();
         rt.frame(1.0 / 60.0);
         // A binary garage door is not a position slider: one badge plus one action button.
@@ -1709,7 +1717,7 @@ mod tests {
             kitchen.count, 4,
             "the fixture Kitchen plus both adapter Kitchens must merge"
         );
-        assert_eq!(kitchen.prefixes.len(), 3, "{:?}", kitchen.prefixes);
+        assert_eq!(kitchen.key, "kitchen", "one room id for every integration's kitchen");
         assert_eq!(
             rooms.iter().filter(|r| r.label == "Kitchen").count(),
             1,
@@ -1731,9 +1739,9 @@ mod tests {
             assert!(s.path_in_room(&thing.primary_path, "Kitchen"));
         }
 
-        // A path prefix is still accepted and normalised to its label.
+        // A path prefix is still accepted and normalised to the room's id.
         let _ = update(&mut s, Msg::SelectRoom(Some("/home/lutron/garage".to_owned())));
-        assert_eq!(s.selected_room.as_deref(), Some("Garage"));
+        assert_eq!(s.selected_room.as_deref(), Some("garage"));
         let groups = s.grouped_things();
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].1.len(), 3, "fixture Garage plus both adapter Garages");
@@ -2050,7 +2058,7 @@ mod tests {
         assert!(!rooms.is_empty());
         let mut total = 0;
         for room in rooms {
-            let _ = update(&mut s, Msg::SelectRoom(Some(room.label.clone())));
+            let _ = update(&mut s, Msg::SelectRoom(Some(room.key.clone())));
             let rows: usize = s.grouped_things().iter().map(|(_, items)| items.len()).sum();
             assert_eq!(room.count, rows, "{} says {} but Home shows {rows}", room.label, room.count);
             total += rows;
@@ -2256,7 +2264,7 @@ mod tests {
     fn offline_rows_keep_their_state_but_their_controls_take_no_input() {
         let mut s = State {
             preview_mode: false,
-            selected_room: Some("Kitchen".to_owned()),
+            selected_room: Some("kitchen".to_owned()),
             ..State::default()
         };
         s.approvals.clear();
@@ -2300,7 +2308,7 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.selected_room.as_deref(), Some("Kitchen"));
+        assert_eq!(rt.state.selected_room.as_deref(), Some("kitchen"));
         assert!(!rt.state.room_picker_open, "choosing a room closes the sheet");
     }
 }

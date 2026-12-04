@@ -14,6 +14,8 @@ use crate::view::{
 };
 
 pub(super) fn system_view(s: &State, k: &Kit, dark: bool, _overlays: &mut Vec<El>) -> El {
+    // Five tabs fit a phone-width window only with tighter padding.
+    let tab_px = if super::is_narrow() { 9.0 } else { 12.0 };
     let tabs = SystemTab::ALL.into_iter().fold(
         row()
             .key("settings-tabs")
@@ -33,7 +35,7 @@ pub(super) fn system_view(s: &State, k: &Kit, dark: bool, _overlays: &mut Vec<El
                     .checked(active)
                     .focusable(true)
                     .h(24.0)
-                    .px(12.0)
+                    .px(tab_px)
                     .center()
                     .radius(12.0)
                     .fill(if active {
@@ -59,6 +61,7 @@ pub(super) fn system_view(s: &State, k: &Kit, dark: bool, _overlays: &mut Vec<El
 
     let content = match s.system_tab {
         SystemTab::Integrations => super::integrations::section(s, k, dark),
+        SystemTab::Rooms => super::rooms::settings_section(s, k, dark),
         SystemTab::General => general_section(s, k),
         SystemTab::About => about_section(s, k),
         SystemTab::Developer => developer_section(s, k),

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Runs the web app against a real hub and walks through adding, changing, turning off and
-# removing integrations in headless Chrome, saving a screenshot of every step.
+# removing integrations, then adding a room, moving a device into it, renaming and removing
+# it, in headless Chrome, saving a screenshot of every step. On a hub without the room routes
+# the rooms steps are skipped with a message saying so.
 #
 # Usage: apps/totem-ui/web/real-hub-check.sh [screenshot-folder]
 #

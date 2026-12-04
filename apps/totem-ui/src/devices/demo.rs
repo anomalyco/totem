@@ -45,6 +45,9 @@ pub mod paths {
     pub const PRINTER: &str = "/home/workshop/printer";
     pub const NOZZLE: &str = "/home/workshop/nozzle-temperature";
     pub const BED: &str = "/home/workshop/bed-temperature";
+    /// Directly under its integration, so it is in no room until the person moves it.
+    pub const GUEST_MODE: &str = "/helpers/guest-mode";
+    pub const PORCH_PLUG: &str = "/shelly/porch-plug";
 }
 
 fn devices() -> Vec<DemoDevice> {
@@ -322,6 +325,20 @@ fn devices() -> Vec<DemoDevice> {
             emitted: &["temperature@1"],
             accepted: &[],
             values: vec![("temperature@1", json!({ "celsius": 60.0, "unit": "C" }))],
+        },
+        DemoDevice {
+            path: GUEST_MODE,
+            owner: "/adapters/helpers",
+            emitted: &["switch@1"],
+            accepted: &["switch@1"],
+            values: vec![("switch@1", json!({ "on": false }))],
+        },
+        DemoDevice {
+            path: PORCH_PLUG,
+            owner: "/adapters/shelly",
+            emitted: &["switch@1"],
+            accepted: &["switch@1"],
+            values: vec![("switch@1", json!({ "on": true }))],
         },
     ]
 }

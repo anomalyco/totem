@@ -26,7 +26,7 @@ fn home(s: &mut State, dark: bool, layout: HomeLayout, room: Option<&str>) {
     s.color_scheme = if dark { ColorScheme::Dark } else { ColorScheme::Light };
     s.section = Section::Home;
     s.home_layout = layout;
-    s.selected_room = room.map(str::to_owned);
+    s.selected_room = room.and_then(|r| s.room_key_for(r));
     // The approval banner has its own scenes; keep device scenes about devices.
     s.approvals.clear();
 }

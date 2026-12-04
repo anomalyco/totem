@@ -10,8 +10,7 @@ use rune_theme_opencode::icons;
 
 use crate::protocol::{human_time_12h, short_digest};
 use crate::state::{
-    Msg, PendingApproval, ResolvedApproval, Section, State, dispatch, human_room_name,
-    parent_prefix,
+    Msg, PendingApproval, ResolvedApproval, Section, State, dispatch,
 };
 use crate::view::controls::pill_action_button;
 use crate::view::{
@@ -21,7 +20,7 @@ use crate::view::{
 
 pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
     let pending = s.filtered_approvals();
-    let active_room = s.selected_room.clone();
+    let active_room = s.selected_room_label();
 
     let trailing = row()
         .key("requests-hdr-controls")
@@ -111,7 +110,7 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
     let req_event_id = item.ask.request_event_id.clone();
     let trace_open = s.expanded_request_traces.contains(&id);
 
-    let room = human_room_name(&parent_prefix(&item.ask.path));
+    let room = s.room_label_of(&item.ask.path);
     let expires = format!("expires at {}", human_time_12h(&item.ask.expires_at));
     let is_tainted = item.provenance.is_tainted_llm();
     let missing_payload = item.payload.is_none();

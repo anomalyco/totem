@@ -141,7 +141,15 @@ fn admin_body(config: &ConnectionConfig, text: &str) -> Result<Value, AdminFailu
 }
 
 fn deliver_admin(handle: &AppHandle<State>, op: AdminOp, result: Result<Value, AdminFailure>) {
-    deliver_msg(handle, Msg::Manage(ManageMsg::Answer { op, result }), false);
+    deliver_msg(handle, admin_answer(op, result), false);
+}
+
+/// The message a hub answer is delivered as: room answers go to the rooms state machine.
+fn admin_answer(op: AdminOp, result: Result<Value, AdminFailure>) -> Msg {
+    match op {
+        AdminOp::Rooms(op) => Msg::Rooms(crate::rooms::RoomsMsg::Answer { op, result }),
+        op => Msg::Manage(ManageMsg::Answer { op, result }),
+    }
 }
 
 fn deliver_msg(handle: &AppHandle<State>, msg: Msg, instant: bool) {

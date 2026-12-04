@@ -72,7 +72,7 @@ pub fn facts_for<'a>(s: &'a State, thing: &'a ThingRecord) -> DeviceFacts<'a> {
 
 /// The view Home draws for `thing`.
 pub fn view_for(s: &State, thing: &ThingRecord) -> DeviceView {
-    let name = crate::state::human_thing_name(&thing.primary_path);
+    let name = s.device_name(&thing.primary_path);
     model::device_view(&facts_for(s, thing), &name)
 }
 

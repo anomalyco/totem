@@ -26,7 +26,7 @@ pub(super) const fn ty_value() -> TextStyle {
     TextStyle::new(12.5, 520.0).features("'tnum' 1").lh(17.0)
 }
 
-const fn ty_label() -> TextStyle {
+pub(super) const fn ty_label() -> TextStyle {
     TextStyle::new(11.5, 500.0).lh(15.0)
 }
 
@@ -265,7 +265,7 @@ impl Segment {
 }
 
 /// One labelled line inside a detail strip (`Mode  [Off Heat Cool Auto]`).
-fn labeled(k: &Kit, label: &str, control: El) -> El {
+pub(super) fn labeled(k: &Kit, label: &str, control: El) -> El {
     row()
         .w_full()
         .center_y()
@@ -281,7 +281,7 @@ fn labeled(k: &Kit, label: &str, control: El) -> El {
         .child(control)
 }
 
-fn strip(key: String, label: &str) -> El {
+pub(super) fn strip(key: String, label: &str) -> El {
     col()
         .key(key)
         .role("group")
@@ -546,8 +546,11 @@ pub(super) fn strips(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, view: 
     if keypad_open && let Some(kp) = s.devices.keypad.as_ref() {
         out.push(keypad(k, dark, path, name, &kp.action, kp.digits.len()));
     }
-    if s.devices.expanded.contains(path) && has_details(view) {
-        out.extend(details(s, k, dark, path, name, view));
+    if s.devices.expanded.contains(path) {
+        if has_details(view) {
+            out.extend(details(s, k, dark, path, name, view));
+        }
+        out.push(super::rooms::device_strip(s, k, dark, thing));
     }
     if let Some(failure) = s.devices.failures.get(path) {
         out.push(failure_line(k, dark, path, failure));
@@ -719,7 +722,7 @@ fn keypad(k: &Kit, dark: bool, path: &str, name: &str, action: &DeviceAction, en
         )
 }
 
-fn failure_line(k: &Kit, dark: bool, path: &str, message: &str) -> El {
+pub(super) fn failure_line(k: &Kit, dark: bool, path: &str, message: &str) -> El {
     row()
         .key(format!("device-failure-{path}"))
         .role("alert")
