@@ -13,6 +13,11 @@ use std::path::{Path, PathBuf};
 use totem_daemon::integrations::INTEGRATION_IDS;
 use totem_daemon::DaemonConfig;
 
+#[path = "../../totem-cli/tests/support/doc_shell.rs"]
+mod doc_shell;
+
+use doc_shell::shell_commands;
+
 /// Hub sections documented in `docs/configuration.md` that are not integrations.
 const HUB_SECTIONS: &[&str] = &["daemon", "vault", "recorder", "clock", "flows"];
 
@@ -554,4 +559,114 @@ fn merge_overlays_tables_and_replaces_values() {
     assert_eq!(base["daemon"]["bus_id"].as_str(), Some("home"));
     assert_eq!(base["daemon"]["log_level"].as_str(), Some("debug"));
     assert_eq!(base["sun"]["enabled"].as_bool(), Some(true));
+}
+
+/// Every Markdown file a person reads: README.md and docs/, contributor docs included.
+fn command_docs() -> Vec<PathBuf> {
+    let root = workspace_root();
+    let mut files = vec![root.join("README.md")];
+    collect_all_markdown(&root.join("docs"), &mut files);
+    files.sort();
+    files
+}
+
+/// Parses a documented `totemd` command with the real `totemd` definitions and nothing else:
+/// `--help` at the end makes the hub's own parser check every subcommand, option and value
+/// before it, then print help instead of running anything.
+fn totemd_parses(words: &[String]) -> Result<(), String> {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_totemd"))
+        .args(&words[1..])
+        .arg("--help")
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|err| format!("cannot run totemd: {err}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).lines().next().unwrap_or("").to_string())
+    }
+}
+
+#[test]
+fn every_documented_totemd_command_parses() {
+    let root = workspace_root();
+    let mut checked = 0;
+    let mut failures = Vec::new();
+    for file in command_docs() {
+        let shown = file.strip_prefix(&root).unwrap_or(&file).display().to_string();
+        for command in shell_commands(&read(&file), "totemd") {
+            checked += 1;
+            if let Err(err) = totemd_parses(&command.words) {
+                failures.push(format!("{shown}:{}: `{}`: {err}", command.line, command.words.join(" ")));
+            }
+        }
+    }
+    assert!(checked >= 20, "expected the docs to show totemd commands, found {checked}");
+    assert!(failures.is_empty(), "documented totemd commands that do not parse:\n{}", failures.join("\n"));
+}
+
+#[test]
+fn a_totemd_command_that_does_not_exist_fails_the_check() {
+    let words = |line: &str| shell_commands(&format!("```sh\n{line}\n```\n"), "totemd").remove(0).words;
+    assert!(totemd_parses(&words("totemd backup create --output x.totembak --passphrase-stdin")).is_ok());
+    assert!(totemd_parses(&words("totemd backup make --output x.totembak")).is_err());
+    assert!(totemd_parses(&words("totemd token --rawest")).is_err());
+    assert!(totemd_parses(&words("totemd access mint --id /principals/x --role wizard")).is_err());
+}
+
+/// Pure: the bodies of heredocs a shell block appends to the hub's configuration file.
+fn config_heredocs(markdown: &str) -> Vec<Block> {
+    let mut found = Vec::new();
+    for block in doc_shell::shell_blocks(markdown) {
+        let mut current: Option<(String, Block)> = None;
+        for (offset, line) in block.text.lines().enumerate() {
+            if let Some((end, body)) = current.as_mut() {
+                if line.trim() == end {
+                    found.push(Block { line: body.line, text: std::mem::take(&mut body.text) });
+                    current = None;
+                } else {
+                    body.text.push_str(line);
+                    body.text.push('\n');
+                }
+                continue;
+            }
+            if line.contains("totem.toml") && line.contains(">>") {
+                if let Some(at) = line.find("<<") {
+                    let end = line[at + 2..].trim().trim_matches(|c| c == '\'' || c == '"').to_string();
+                    current = Some((end, Block { line: block.line + 1 + offset, text: String::new() }));
+                }
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn configuration_the_docs_append_from_the_shell_loads() {
+    let root = workspace_root();
+    // What the hub writes on its first start, which these blocks are appended to.
+    let base: toml::Value = toml::from_str(&DaemonConfig::default_template("totem-data")).expect("starter is TOML");
+    let mut checked = 0;
+    let mut failures = Vec::new();
+    for file in command_docs() {
+        let shown = file.strip_prefix(&root).unwrap_or(&file).display().to_string();
+        for block in config_heredocs(&read(&file)) {
+            checked += 1;
+            let snippet: toml::Value = match toml::from_str(&block.text) {
+                Ok(value) => value,
+                Err(err) => {
+                    failures.push(format!("{shown}:{}: not valid TOML: {err}", block.line));
+                    continue;
+                }
+            };
+            let mut merged = base.clone();
+            merge(&mut merged, snippet);
+            if let Err(err) = load(&merged, placeholder_env) {
+                failures.push(format!("{shown}:{}: {err}", block.line));
+            }
+        }
+    }
+    assert!(checked >= 1, "the README appends a routine and helpers to the configuration");
+    assert!(failures.is_empty(), "configuration appended in the docs that does not load:\n{}", failures.join("\n"));
 }
