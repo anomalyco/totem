@@ -23,6 +23,24 @@
 //! it would make the first reading of the new cycle contribute its whole absolute value as a
 //! delta.
 //!
+//! ```
+//! use chrono::{TimeZone, Utc};
+//! use totem_adapter_helpers::schemas::MeterCycle;
+//! use totem_adapter_helpers::utility_meter::MeterAccumulator;
+//!
+//! let at = |day, hour| Utc.with_ymd_and_hms(2026, 3, day, hour, 0, 0).unwrap();
+//! let mut meter = MeterAccumulator::new(MeterCycle::Daily, at(18, 9));
+//! meter.observe(100.0, at(18, 9));
+//! meter.observe(103.5, at(18, 20));
+//! assert_eq!(meter.state("kWh").total, 3.5);
+//!
+//! assert!(meter.advance(at(19, 0)), "the cycle ends at midnight UTC");
+//! let state = meter.state("kWh");
+//! assert_eq!((state.total, state.samples, state.resets), (0.0, 0, 0));
+//! assert_eq!(state.last_source_value, Some(103.5), "the baseline survives the rollover");
+//! assert_eq!((state.cycle_start, state.cycle_end), (at(19, 0), at(20, 0)));
+//! ```
+//!
 //! # Time is never taken from an untrusted peer
 //!
 //! Both inputs that move the cycle forward are attacker-controllable: a `clock.tick@1` Fact's
@@ -229,6 +247,28 @@ fn add_days(date: NaiveDate, days: i64) -> Option<NaiveDate> {
 /// * [`MeterCycle::Monthly`] — 00:00:00 UTC on the 1st of `now`'s month to the 1st of the
 ///   next month (December rolls into January of the following year).
 ///
+/// ```
+/// use chrono::{TimeZone, Utc};
+/// use totem_adapter_helpers::schemas::MeterCycle;
+/// use totem_adapter_helpers::utility_meter::cycle_bounds;
+///
+/// let midnight = |year, month, day| Utc.with_ymd_and_hms(year, month, day, 0, 0, 0).unwrap();
+/// // Wednesday 30 December 2026, 23:30 UTC.
+/// let now = Utc.with_ymd_and_hms(2026, 12, 30, 23, 30, 0).unwrap();
+/// assert_eq!(
+///     cycle_bounds(MeterCycle::Daily, now),
+///     (midnight(2026, 12, 30), midnight(2026, 12, 31))
+/// );
+/// assert_eq!(
+///     cycle_bounds(MeterCycle::Weekly, now),
+///     (midnight(2026, 12, 28), midnight(2027, 1, 4))
+/// );
+/// assert_eq!(
+///     cycle_bounds(MeterCycle::Monthly, now),
+///     (midnight(2026, 12, 1), midnight(2027, 1, 1))
+/// );
+/// ```
+///
 /// # Fallback
 ///
 /// Every date is built with `NaiveDate::from_ymd_opt` / `and_hms_opt` and every shift with
@@ -423,6 +463,22 @@ impl MeterAccumulator {
     ///   that has already ended, so the bounds are recomputed from `now` and the cycle is
     ///   zeroed exactly like a rollover, again keeping `last_source`. This makes a pinned meter
     ///   self-heal on the next plausible tick or source reading.
+    ///
+    /// ```
+    /// use chrono::{TimeZone, Utc};
+    /// use totem_adapter_helpers::schemas::MeterCycle;
+    /// use totem_adapter_helpers::utility_meter::MeterAccumulator;
+    ///
+    /// let at = |day, hour| Utc.with_ymd_and_hms(2026, 3, day, hour, 0, 0).unwrap();
+    /// let mut meter = MeterAccumulator::new(MeterCycle::Daily, at(18, 9));
+    /// assert!(!meter.advance(at(18, 23)), "inside the cycle nothing changes");
+    /// assert!(meter.advance(at(19, 0)), "at the cycle end it rolls forward");
+    ///
+    /// // A cycle pinned in the future is re-anchored once `now` is a whole cycle behind it.
+    /// let mut pinned = MeterAccumulator::new(MeterCycle::Daily, at(25, 12));
+    /// assert!(pinned.advance(at(19, 12)));
+    /// assert_eq!(pinned.state("kWh").cycle_start, at(19, 0));
+    /// ```
     pub fn advance(&mut self, now: DateTime<Utc>) -> bool {
         if now < self.cycle_start {
             // Only re-anchor when `now` is at least a whole cycle behind the current cycle. A

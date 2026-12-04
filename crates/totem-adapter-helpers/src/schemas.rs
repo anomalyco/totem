@@ -825,6 +825,20 @@ impl TypedSchema for BinarySensorGroupState {
 }
 
 /// Reset cycle a [`UtilityMeterState`] accumulates over.
+///
+/// ```
+/// use chrono::{TimeZone, Utc};
+/// use totem_adapter_helpers::schemas::MeterCycle;
+/// use totem_adapter_helpers::utility_meter::cycle_bounds;
+///
+/// // Wednesday 18 March 2026, 15:00 UTC.
+/// let now = Utc.with_ymd_and_hms(2026, 3, 18, 15, 0, 0).unwrap();
+/// let start = |cycle| cycle_bounds(cycle, now).0;
+/// let midnight = |day| Utc.with_ymd_and_hms(2026, 3, day, 0, 0, 0).unwrap();
+/// assert_eq!(start(MeterCycle::Daily), midnight(18));
+/// assert_eq!(start(MeterCycle::Weekly), midnight(16), "the Monday of that week");
+/// assert_eq!(start(MeterCycle::Monthly), midnight(1));
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MeterCycle {
