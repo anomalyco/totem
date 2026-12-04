@@ -208,7 +208,7 @@ fn every_section_has_a_reference_entry() {
     );
 }
 
-/// How the app titles each catalog category, as the README's integrations table uses them.
+/// How the app titles each catalog category, as the integrations index uses them.
 const CATEGORY_LABELS: &[(&str, &str)] = &[
     ("Lights", "lights"),
     ("Bridges and hubs", "hubs"),
@@ -219,6 +219,15 @@ const CATEGORY_LABELS: &[(&str, &str)] = &[
     ("Media", "media"),
     ("Other", "other"),
 ];
+
+/// How the docs say an integration is added.
+fn how_added(method: totem_protocol::AddMethod) -> &'static str {
+    match method {
+        totem_protocol::AddMethod::Form => "Form",
+        totem_protocol::AddMethod::Pairing => "Button press",
+        totem_protocol::AddMethod::ConfigFile => "Config file",
+    }
+}
 
 /// Pure: the cells of every body row of the first table under the `## <heading>` heading.
 fn table_rows(markdown: &str, heading: &str) -> Vec<Vec<String>> {
@@ -257,68 +266,126 @@ fn table_rows(markdown: &str, heading: &str) -> Vec<Vec<String>> {
     rows
 }
 
-#[test]
-fn readme_integrations_table_matches_the_catalog() {
-    use std::collections::{BTreeMap, BTreeSet};
+/// Pure: the text of `[text](target)`, or the cell itself.
+fn link_text(cell: &str) -> &str {
+    cell.strip_prefix('[')
+        .and_then(|rest| rest.split_once("]("))
+        .map_or(cell, |(text, _)| text)
+}
+
+/// The text under `## <heading>`, up to the next `## ` heading.
+fn section<'a>(markdown: &'a str, heading: &str) -> &'a str {
+    let marker = format!("## {heading}\n");
+    let Some(start) = markdown.find(&marker) else {
+        return "";
+    };
+    let rest = &markdown[start + marker.len()..];
+    rest.find("\n## ").map_or(rest, |end| &rest[..end])
+}
+
+/// Every catalog entry by its display name.
+fn catalog_by_name() -> std::collections::BTreeMap<String, totem_daemon::catalog::Spec> {
     use totem_daemon::catalog::spec;
-    use totem_protocol::AddMethod;
     use totem_daemon::integrations::display_name;
+    INTEGRATION_IDS
+        .iter()
+        .filter_map(|id| spec(id))
+        .map(|entry| (display_name(entry.id).to_string(), entry))
+        .collect()
+}
 
-    let specs: Vec<_> = INTEGRATION_IDS.iter().filter_map(|id| spec(id)).collect();
-    let mut by_category: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
-    for entry in &specs {
-        by_category
-            .entry(entry.category)
-            .or_default()
-            .insert(display_name(entry.id).to_string());
-    }
-
+#[test]
+fn readme_popular_integrations_are_in_the_catalog_and_added_as_it_says() {
+    let catalog = catalog_by_name();
     let readme = read(&workspace_root().join("README.md"));
-    let rows = table_rows(&readme, "Integrations");
-    let mut listed = BTreeSet::new();
-    for row in &rows {
-        let [label, count, names] = row.as_slice() else {
-            panic!("README integrations row should have three cells: {row:?}");
-        };
-        let category = CATEGORY_LABELS
-            .iter()
-            .find(|(shown, _)| shown == label)
-            .map(|(_, category)| *category)
-            .unwrap_or_else(|| panic!("README category {label:?} is not one the app shows"));
-        listed.insert(category);
-        let names: BTreeSet<String> = names.split(", ").map(str::to_string).collect();
-        let expected = by_category.get(category).cloned().unwrap_or_default();
-        assert_eq!(names, expected, "README row {label:?} should list the catalog's integrations");
-        assert_eq!(count, &expected.len().to_string(), "README count for {label:?}");
-    }
-    let categories: BTreeSet<&str> = by_category.keys().copied().collect();
-    assert_eq!(listed, categories, "README should have one row per catalog category");
-
-    let count = |method: AddMethod| specs.iter().filter(|entry| entry.add_method() == method).count();
-    let (forms, pairings, files) = (
-        count(AddMethod::Form),
-        count(AddMethod::Pairing),
-        count(AddMethod::ConfigFile),
+    let rows = table_rows(&readme, "Popular integrations");
+    assert!(
+        (12..=15).contains(&rows.len()),
+        "the README lists 12 to 15 popular integrations, found {}",
+        rows.len()
     );
-    for (file, phrases) in [
-        (
-            "README.md",
-            vec![
-                format!("{} integrations, by the category", specs.len()),
-                format!("{} are added from the app: {forms} with a", forms + pairings),
-                format!("The other {files}"),
-            ],
-        ),
-        (
-            "docs/integrations.md",
-            vec![format!("{forms} are added with a short form"), format!("The other {files} need")],
-        ),
-    ] {
-        let text = read(&workspace_root().join(file)).split_whitespace().collect::<Vec<_>>().join(" ");
-        for phrase in phrases {
-            assert!(text.contains(&phrase), "{file} should say {phrase:?}, to match the catalog");
-        }
+    let mut seen = std::collections::BTreeSet::new();
+    for row in &rows {
+        let [name, connects, added, needs] = row.as_slice() else {
+            panic!("README popular row should have four cells: {row:?}");
+        };
+        let entry = catalog
+            .get(name.as_str())
+            .unwrap_or_else(|| panic!("README names {name:?}, which is not an integration the hub has"));
+        assert_eq!(added, how_added(entry.add_method()), "README says {name} is added by {added:?}");
+        assert!(!connects.is_empty() && !needs.is_empty(), "README row for {name} is missing a cell");
+        assert!(seen.insert(name.clone()), "README lists {name} twice");
     }
+    let flat = readme.split_whitespace().collect::<Vec<_>>().join(" ");
+    let all = format!("All {} integrations", catalog.len());
+    assert!(flat.contains(&all), "the README should say {all:?}, to match the catalog");
+}
+
+#[test]
+fn integrations_index_lists_exactly_the_catalog() {
+    use std::collections::BTreeSet;
+    use totem_daemon::catalog::spec;
+    use totem_daemon::integrations::display_name;
+    use totem_protocol::AddMethod;
+
+    let text = read(&workspace_root().join("docs/integrations.md"));
+    let rows = table_rows(&text, "All integrations");
+    let mut listed = BTreeSet::new();
+    let mut real = Vec::new();
+    for row in &rows {
+        let [name, id, category, added, tested] = row.as_slice() else {
+            panic!("docs/integrations.md index row should have five cells: {row:?}");
+        };
+        let id = id.trim_matches('`');
+        let entry = spec(id).unwrap_or_else(|| panic!("the index lists {id:?}, which the catalog does not have"));
+        assert_eq!(link_text(name), display_name(id), "the index names {id} differently from the app");
+        let label = CATEGORY_LABELS
+            .iter()
+            .find(|(_, key)| *key == entry.category)
+            .map(|(shown, _)| *shown)
+            .expect("every category has a label");
+        assert_eq!(category, label, "the index puts {id} in the wrong category");
+        assert_eq!(added, how_added(entry.add_method()), "the index says {id} is added by {added:?}");
+        match tested.as_str() {
+            "Real equipment" => real.push(display_name(id).to_string()),
+            "Simulated devices" => {}
+            other => panic!("the index says {id} was tested on {other:?}"),
+        }
+        assert!(listed.insert(id.to_string()), "the index lists {id} twice");
+    }
+    let catalog: BTreeSet<String> = INTEGRATION_IDS
+        .iter()
+        .filter(|id| spec(id).is_some())
+        .map(|id| (*id).to_string())
+        .collect();
+    assert_eq!(listed, catalog, "docs/integrations.md's index should list exactly the catalog");
+
+    // The README's status names the same integrations as run on real equipment.
+    let readme = read(&workspace_root().join("README.md"));
+    let status = section(&readme, "Status").split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    for name in &real {
+        assert!(status.contains(&name.to_lowercase()), "the README's Status should name {name} as run on real equipment");
+    }
+
+    let count = |method: AddMethod| {
+        catalog.iter().filter(|id| spec(id).is_some_and(|entry| entry.add_method() == method)).count()
+    };
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for phrase in [
+        format!("{} are added with a short form", count(AddMethod::Form)),
+        format!("The other {} need", count(AddMethod::ConfigFile)),
+    ] {
+        assert!(flat.contains(&phrase), "docs/integrations.md should say {phrase:?}, to match the catalog");
+    }
+}
+
+#[test]
+fn index_checks_read_links_and_sections() {
+    assert_eq!(link_text("[Philips Hue](#philips-hue)"), "Philips Hue");
+    assert_eq!(link_text("MQTT"), "MQTT");
+    assert_eq!(section("## A\none\n## B\ntwo\n## C\n", "B"), "two");
+    assert_eq!(section("## A\none\n", "Z"), "");
+    assert_eq!(how_added(totem_protocol::AddMethod::Pairing), "Button press");
 }
 
 #[test]

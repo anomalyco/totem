@@ -3,22 +3,83 @@
 Every built-in integration, in one place. Each entry says what it connects to, how you add it,
 what you need, a working configuration example and the settings you are most likely to change.
 
-**Two ways to add one.** Most integrations are added from the app: **Settings > Integrations >
-Add an integration**. 36 are added with a short form, and Philips Hue and Lutron Caseta pair
-with a button press on the bridge. The other 13 need choices a form cannot hold, such as rules,
-people or a cloud sign-in, so you set them up in the configuration file. Each entry's **Add it**
-line says which. Any integration can also be written in the configuration file; the steps are in
+**Three ways to add one.** Most integrations are added from the app, under **Settings >
+Integrations > Add an integration**, or from the command line with
+`totem integrations add <id>`. 36 are added with a short form, and Philips Hue and Lutron Caseta
+pair with a button press on the bridge. The other 13 need choices a form cannot hold, such as
+rules, people or a cloud sign-in, so you set them up in the configuration file. The table below
+and each entry's **Add it** line say which. Any integration can also be written in the
+configuration file; the steps are in
 [Add your first devices](adding-devices.md#add-one-in-the-configuration-file).
+`totem integrations available <id>` lists the settings an integration's form takes.
 
 Every example on this page is loaded by the hub's own configuration loader in an automated test,
 so it is valid for this version. Addresses like `192.168.1.11` are placeholders for your own.
 
-**Tested with real equipment.** Philips Hue, Lutron Caseta, Insteon, Genie Aladdin Connect,
-Home Assistant, Weather, and Sunrise and sunset have been run in a real home on real equipment.
-Every other integration has been tested only against simulated devices built from the maker's
-published protocol. If one misbehaves with your hardware, please report it.
+## All integrations
 
-**Common settings.** Most sections have:
+Every integration the hub can add, by the category the app lists it under. **Form** and
+**Button press** integrations are added from the app or with `totem integrations add`; **Config
+file** ones in the configuration file. **Real equipment** means it has run in a real home;
+**Simulated devices** means it has been tested only against devices simulated from the maker's
+published protocol. If one misbehaves with your hardware, please report it. An automated test
+checks this table against the hub's own list.
+
+| Integration | Id | Category | How it is added | Tested on |
+| --- | --- | --- | --- | --- |
+| [Adaptive lighting](#adaptive-lighting) | `adaptive_lighting` | Lights | Config file | Simulated devices |
+| [Govee](#govee) | `govee` | Lights | Form | Simulated devices |
+| [Insteon](#insteon) | `insteon` | Lights | Form | Real equipment |
+| [LIFX](#lifx) | `lifx` | Lights | Form | Simulated devices |
+| [Lutron Caseta](#lutron-caseta) | `lutron` | Lights | Button press | Real equipment |
+| [Meross](#meross) | `meross` | Lights | Form | Simulated devices |
+| [Philips Hue](#philips-hue) | `hue` | Lights | Button press | Real equipment |
+| [Shelly](#shelly) | `shelly` | Lights | Form | Simulated devices |
+| [Sonoff](#sonoff) | `sonoff` | Lights | Form | Simulated devices |
+| [TP-Link Kasa and Tapo](#tp-link-kasa-and-tapo) | `tplink` | Lights | Form | Simulated devices |
+| [Tuya](#tuya) | `tuya` | Lights | Form | Simulated devices |
+| [WLED](#wled) | `wled` | Lights | Form | Simulated devices |
+| [Apple Home](#apple-home) | `homekit` | Bridges and hubs | Form | Simulated devices |
+| [Home Assistant](#home-assistant) | `ha_bridge` | Bridges and hubs | Form | Real equipment |
+| [HomeKit accessories](#homekit-accessories) | `homekit_controller` | Bridges and hubs | Form | Simulated devices |
+| [Linked hubs](configuration.md#linked-hubs) | `federation` | Bridges and hubs | Config file | Simulated devices |
+| [Matter](#matter) | `matter` | Bridges and hubs | Form | Simulated devices |
+| [MQTT](#mqtt) | `mqtt` | Bridges and hubs | Form | Simulated devices |
+| [Z-Wave](#z-wave) | `zwave` | Bridges and hubs | Form | Simulated devices |
+| [Zigbee](#zigbee) | `zigbee` | Bridges and hubs | Form | Simulated devices |
+| [Google Nest](#google-nest) | `nest` | Climate | Config file | Simulated devices |
+| [Heating and cooling](#heating-and-cooling) | `hvac` | Climate | Form | Simulated devices |
+| [Battery backup (UPS)](#battery-backup-ups) | `ups` | Energy | Form | Simulated devices |
+| [Energy](#energy) | `energy` | Energy | Config file | Simulated devices |
+| [EV chargers](#ev-chargers) | `ev` | Energy | Form | Simulated devices |
+| [Power estimates](#power-estimates) | `powercalc` | Energy | Config file | Simulated devices |
+| [Solar and smart meters](#solar-and-smart-meters) | `solar` | Energy | Form | Simulated devices |
+| [Alarm panel](#alarm-panel) | `alarm` | Security | Config file | Simulated devices |
+| [Cameras](#cameras) | `camera` | Security | Form | Simulated devices |
+| [Frigate cameras](#frigate-cameras) | `frigate` | Security | Form | Simulated devices |
+| [Genie Aladdin Connect](#genie-aladdin-connect) | `aladdin` | Security | Config file | Real equipment |
+| [UniFi](#unifi) | `unifi` | Security | Form | Simulated devices |
+| [Bluetooth sensors](#bluetooth-sensors) | `ble` | Sensors | Form | Simulated devices |
+| [ESPHome](#esphome) | `esphome` | Sensors | Form | Simulated devices |
+| [Presence](#presence) | `presence` | Sensors | Config file | Simulated devices |
+| [Room presence](#room-presence) | `room_presence` | Sensors | Config file | Simulated devices |
+| [Weather](#weather) | `weather` | Sensors | Form | Real equipment |
+| [Apple TV](#apple-tv) | `appletv` | Media | Form | Simulated devices |
+| [Google Cast](#google-cast) | `cast` | Media | Form | Simulated devices |
+| [Media players](#media-players) | `media` | Media | Form | Simulated devices |
+| [Smart TVs](#smart-tvs) | `tv` | Media | Form | Simulated devices |
+| [Sonos](#sonos) | `sonos` | Media | Form | Simulated devices |
+| [Bambu Lab printers](#bambu-lab-printers) | `bambu` | Other | Form | Simulated devices |
+| [Calendar](#calendar) | `calendar` | Other | Form | Simulated devices |
+| [Irrigation](#irrigation) | `irrigation` | Other | Form | Simulated devices |
+| [Notifications](#notifications) | `notify` | Other | Config file | Simulated devices |
+| [Robot vacuums](#robot-vacuums) | `vacuum` | Other | Form | Simulated devices |
+| [Schedules](#schedules) | `scheduler` | Other | Config file | Simulated devices |
+| [Sunrise and sunset](#sunrise-and-sunset) | `sun` | Other | Form | Real equipment |
+| [Voice control](#voice-control) | `voice` | Other | Config file | Simulated devices |
+| [Webhooks and web polling](#webhooks-and-web-polling) | `http` | Other | Config file | Simulated devices |
+
+## Settings most sections share
 
 | Setting | What it does |
 | --- | --- |

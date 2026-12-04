@@ -4,9 +4,10 @@ You add devices by adding an **integration**: the part of the hub that talks to 
 equipment, such as a Philips Hue bridge or an MQTT broker. Once an integration is working, its
 devices appear on the app's Home screen.
 
-Most integrations are added from the app. A few, such as the alarm panel or notifications, need
-choices a form cannot hold, and you set them up in the configuration file instead. The
-[integrations reference](integrations.md) says which is which.
+Most integrations are added from the app or from the command line; both use the same form and
+the same checks. A few, such as the alarm panel or notifications, need choices a form cannot
+hold, and you set them up in the configuration file instead. The
+[integrations reference](integrations.md#all-integrations) says which is which.
 
 Give your devices a fixed address in your router, so the hub can always find them.
 
@@ -47,6 +48,42 @@ Changes apply right away. You do not restart the hub.
 
 An integration set up in the configuration file shows **Set in the hub's config file**. Change
 it in the file, then restart the hub.
+
+## Add one from the command line
+
+`totem integrations` does on the hub's computer what **Settings > Integrations** does in the
+app. See [The command line](cli.md#integrations) for every option.
+
+| In the app | On the command line |
+| --- | --- |
+| **Found on your network** | `totem integrations found` |
+| **Add an integration**, then search | `totem integrations available <words>` |
+| Fill in the form, then **Add** | `totem integrations add <integration> --set <key>=<value>` |
+| **Add another device** | Number the devices: `--set devices.2.host=192.168.1.22` |
+| Type a password | `--secret-env <key>=<variable>`, `--secret-stdin <key>`, or leave it out to be asked |
+| Press the bridge's button, then **Continue** | Press it, then press Enter, or run `totem integrations continue <id>` |
+| **Change settings** | `totem integrations change <integration> --set <key>=<value>` |
+| **Turn off**, **Turn on** | `totem integrations off <integration>`, `totem integrations on <integration>` |
+| **Remove** | `totem integrations remove <integration>` |
+
+For example, with a Shelly relay at `192.168.1.21` and another at `192.168.1.22`:
+
+```sh
+totem integrations available shelly
+totem integrations add shelly --set devices.1.name=Kitchen --set devices.1.host=192.168.1.21 --set devices.2.name=Porch --set devices.2.host=192.168.1.22
+totem integrations
+```
+
+For a Philips Hue bridge, the hub tells you when to press its link button:
+
+```sh
+totem integrations add hue --set host=192.168.1.11
+```
+
+```text
+Press the link button: Press the round button on top of the bridge, then press Enter.
+Press Enter when you have done it, or Ctrl-C to stop.
+```
 
 ## Add one in the configuration file
 

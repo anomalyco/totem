@@ -59,6 +59,11 @@ The first version. Totem is built from source; there are no packaged releases.
   `approvals`, `integrations`, `watch` and `completions`. The raw API moved under `totem dev`.
 - On the hub's own computer it needs no flags, and it defaults to port 8787.
 - `--json` for scripts, and documented exit codes.
+- `totem integrations` adds, changes, turns off and removes integrations, the way the app
+  does: `available`, `found`, `add`, `continue` and `cancel` for bridges that pair with a
+  button, `settings`, `change`, `off`, `on`, `remove` and `apple-home`. Passwords come from an
+  environment variable, standard input or a prompt, never from the command line.
+- `totem scenes save` saves how the devices are set now as a new scene.
 - `totem-mcp` gives an assistant tools for devices, rooms, routines, scenes and approvals, with
   its own access token and the same approval rules.
 
@@ -66,6 +71,10 @@ The first version. Totem is built from source; there are no packaged releases.
 
 - A user guide in `docs/`, a starter configuration `totem.example.toml`, and a test that loads
   every configuration example in the docs with the hub's own configuration loader.
+- The README is a set of steps to set up a home from the command line, with a short list of
+  the most used integrations; `docs/integrations.md` opens with an index of all of them.
+  Tests check both lists against the hub's catalog, and parse every `totem` and `totemd`
+  command the docs show with the real command-line definitions.
 - A Docker image and Compose file, and `deploy/install.sh` and `deploy/uninstall.sh` for a
   systemd service.
 - License files, a security policy and a continuous integration workflow.

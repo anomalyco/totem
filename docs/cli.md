@@ -47,9 +47,13 @@ configuration, never to another `--url`. Give other computers their own token wi
 | `totem open <device>`, `totem close <device>` | A garage door, shade, blind or valve. |
 | `totem arm home\|away\|night`, `totem disarm` | The alarm. Name the alarm when you have more than one. |
 | `totem routines`, `totem routines run <routine>` | List routines, or run one now. |
-| `totem scenes`, `totem scenes activate <scene>`, `totem scenes rename <scene> --to <name>` | List, activate or rename scenes. |
+| `totem scenes`, `totem scenes save <name>`, `totem scenes activate <scene>`, `totem scenes rename <scene> --to <name>` | List, save, activate or rename scenes. |
 | `totem approvals`, `totem approvals allow <id>`, `totem approvals deny <id>` | Changes waiting for your approval. |
 | `totem integrations` | Each integration and whether it is working. |
+| `totem integrations available [<words>]`, `totem integrations found` | What the hub can add, and supported devices it found on your network. |
+| `totem integrations add <integration> --set <key>=<value>` | Add an integration. See [Integrations](#integrations). |
+| `totem integrations settings`, `change`, `off`, `on`, `remove <integration>` | See, change, turn off, turn on or remove one. |
+| `totem integrations apple-home` | The code that adds the hub to the Apple Home app. |
 | `totem watch [--room <room>]` | What happens in your home, as it happens. Ctrl-C stops it. |
 | `totem completions <shell>` | Tab completion for bash, zsh, fish, elvish or PowerShell. |
 
@@ -114,8 +118,15 @@ totem approvals allow 3f9c2a1b
 ```sh
 totem routines run "porch light for guests"
 totem routines run "porch light for guests" --check-conditions
+totem scenes save "Movie night"
 totem scenes activate "movie night"
 totem scenes rename "movie night" --to "Film night"
+```
+
+`totem scenes save` keeps how your devices are set right now, like **New scene** in the app:
+
+```text
+Saved Movie night: 4 settings. Bring it back with: totem scenes activate "Movie night"
 ```
 
 `--check-conditions` runs the routine only if its conditions are met, and says which one was
@@ -130,14 +141,132 @@ totem integrations
 ```text
 Integration         State    Detail
 Device discovery    Running
-Helpers             Running
 Sunrise and sunset  Running
+Weather             Running
 ```
 
 The states are explained in
-[Troubleshooting](troubleshooting.md#what-the-integration-states-mean). You add, change and
-remove integrations in the app, or in the configuration file; see
-[Add your first devices](adding-devices.md).
+[Troubleshooting](troubleshooting.md#what-the-integration-states-mean). Only the hub's own
+access token can add, change or remove integrations.
+
+**What you can add.** `totem integrations available` lists every integration the hub can add.
+Add words to search, or name one to see the settings it takes:
+
+```sh
+totem integrations available sunrise
+```
+
+```text
+Integration         Id   Category  How it is added  State
+Sunrise and sunset  sun  Other     Form             Not added
+
+Sunrise and sunset: Sunrise and sunset times for your home, for routines.
+Settings:
+  latitude  Latitude (required, a number): Where your home is, for example 52.37. Your phone's map app shows it.
+  longitude  Longitude (required, a number): Where your home is, for example 4.9.
+Add it with: totem integrations add sun --set latitude=... --set longitude=...
+```
+
+**What the hub found.** `totem integrations found` lists supported devices that announced
+themselves on your network. `--found <id>` adds one with its address filled in:
+
+```text
+Id          Name         Integration  Address     Model   State
+f-3c1a9e20  Hall bridge  Philips Hue  192.0.2.10  BSB002  Not added
+
+Add one with: totem integrations add --found <id>
+```
+
+**Add one.** Name the integration by its id or its name, and give each setting as
+`--set <key>=<value>`:
+
+```sh
+totem integrations add sun --set latitude=52.37 --set longitude=4.90
+```
+
+```text
+Added Sunrise and sunset. It is running.
+```
+
+A setting left out is named, with how to give it:
+
+```text
+Sunrise and sunset needs longitude (Longitude: Where your home is, for example 4.9). Give it with --set longitude=VALUE.
+```
+
+For several devices of one kind, number them from 1: `--set devices.1.name=Kitchen
+--set devices.1.host=192.168.1.21 --set devices.2.name=Porch --set devices.2.host=192.168.1.22`.
+
+**Passwords and keys** are never given with `--set`, where they would stay in your shell
+history. Name an environment variable that holds one with `--secret-env <key>=<variable>`, pipe
+it in with `--secret-stdin <key>`, or leave it out and `totem` asks for it without showing what
+you type. Passwords are kept in the hub's vault and never printed.
+
+```text
+password is a password or key, so totem does not take it with --set, where it would stay in your shell history. Use --secret-env password=VARIABLE to read it from an environment variable, --secret-stdin password to read it from standard input, or leave it out to be asked.
+```
+
+A value the hub refuses is shown against its setting:
+
+```text
+host (Broker address): Enter an address on your home network, like 192.168.1.20.
+```
+
+**Bridges with a button.** Philips Hue and Lutron Caseta pair with a press of the button on the
+bridge. In a terminal, `totem` says what to press and waits for Enter. From a script, it prints
+the step and the command that goes on, then exits:
+
+```text
+Press the link button: Press the round button on top of the bridge, then run the command below.
+When that is done, run: totem integrations continue p_0f1d9964aada
+To stop, run: totem integrations cancel p_0f1d9964aada
+```
+
+If the bridge did not see the press, `totem integrations continue` says so and exits with code
+1; press the button and run it again.
+
+**See and change one.**
+
+```sh
+totem integrations settings sun
+totem integrations change sun --set latitude=48.85
+totem integrations off sun
+totem integrations on sun
+```
+
+```text
+Integration  Sunrise and sunset (sun)
+Set up in    The app or totem
+Turned       On
+
+Settings
+  latitude = 52.37
+  longitude = 4.9
+Changed Sunrise and sunset. It is running.
+Turned off Sunrise and sunset.
+Its settings are kept. Run `totem integrations on sun` to start it again.
+Turned on Sunrise and sunset. It is running.
+```
+
+A change keeps every setting it does not name, and saved passwords unless you give new ones.
+
+**Remove one.** `totem` asks first. Without a person at the terminal, add `--yes`:
+
+```sh
+totem integrations remove sun --yes
+```
+
+```text
+Removed Sunrise and sunset. Its settings, saved passwords and devices are gone.
+```
+
+**Apple Home.** `totem integrations add homekit` turns the Apple Home bridge on.
+`totem integrations apple-home` then prints the pairing code and a QR code to scan in the Home
+app; see [Apple Home](apple-home.md).
+
+Integrations that need rules, people or a cloud sign-in are set up in the configuration file;
+`totem integrations add` says so and names the guide. See
+[Add your first devices](adding-devices.md#add-one-in-the-configuration-file).
 
 ## For scripts
 
@@ -172,6 +301,12 @@ totem --json status
 {"error":{"code":"unknown_device","message":"No device is called \"sofa\". Run `totem devices` to see them all."}}
 ```
 
+An error about one setting of an integration names it in `field`:
+
+```text
+{"error":{"code":"host_not_local","field":"host","message":"Enter an address on your home network, like 192.168.1.20."}}
+```
+
 `totem --json watch` prints one JSON object per line.
 
 Exit codes:
@@ -183,7 +318,7 @@ Exit codes:
 | 2 | Usage: a mistyped command, or a name that fits more than one device. |
 | 3 | Can't reach the hub. |
 | 4 | Not signed in, or not allowed. |
-| 5 | Not found: no such device, routine, scene or approval. |
+| 5 | Not found: no such device, routine, scene, approval or integration. |
 
 ## When something is wrong
 

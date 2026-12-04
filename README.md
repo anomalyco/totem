@@ -2,47 +2,19 @@
 
 # Totem
 
-Totem is a self-hosted home hub: it runs on your own computer, connects your lights, locks,
-sensors and other devices, and gives you an app, a command line and an API to control them.
+Totem is a home hub that runs on your own computer and brings your devices under one app, one command line and one API.
 
 ![The Totem app showing the demo home](docs/images/home-light.png)
 
-*The app on the demo home, a set of sample devices you can explore without any hardware.*
+**Use this to** set up a home hub on your own computer and bring its devices under one app, command line and API. Follow the steps in order. Each says what you should see, and what to do when you do not.
 
-## Why Totem
+**You need** a Mac or Linux computer that stays on, with [Rust](https://rustup.rs), `git`, a C compiler and `python3`, about 5 GB of free disk space, and an internet connection for the build.
 
-- **It runs on your computer and listens only there.** The hub serves the app on
-  `127.0.0.1:8787` until you choose to open it to your home network. It opens no port on your
-  router and keeps no connection to an outside service of its own.
-- **Sensitive actions need a person.** Unlocking a door, moving a garage door or changing the
-  alarm waits for your approval when a routine or a family member asks for it. Assistants are
-  not allowed those actions at all by default.
-- **Integrations are isolated.** Each integration runs on its own and may contact only the
-  addresses it was given. One that fails is marked as not working and retried; the hub and the
-  other integrations keep running.
-- **One API for everything.** The app, the `totem` command line and the agent interface all use
-  the same HTTP API, with the same access rules.
+**A person is needed for** what an agent cannot do: pressing the button on a Philips Hue or Lutron bridge when asked, scanning the Apple Home code with a phone, opening the sign-in link, choosing the backup passphrase, and approving changes to locks, garage doors and the alarm.
 
-## Status
+## Set up a home
 
-Totem is at version 0.1.0. You build it from source; there are no packaged releases yet.
-
-- **Run in a real home on real equipment:** Insteon (USB modem), Philips Hue, Lutron Caseta,
-  Genie Aladdin Connect, Home Assistant (bringing in its devices), weather, and sunrise and
-  sunset.
-- **Tested only against simulated devices:** every other integration. Each simulator is built
-  from the maker's published protocol. Expect rough edges with real hardware, and please report
-  them.
-- **Known limits:** the camera integration takes one camera (use Frigate for more); cloud
-  sign-in integrations such as Google Nest are set up in the configuration file, not the app;
-  the macOS app is signed for the Mac that built it and is not notarized.
-  [Routines and scenes](docs/routines-and-scenes.md#limits-in-this-version) lists the limits
-  of routines.
-
-## Quick start
-
-You need [Rust](https://rustup.rs), `git`, a C compiler and `python3`, on macOS or Linux. See
-[Install from source](docs/install.md) for details.
+**1. Install the hub.** The first build takes several minutes. To use Docker or a Linux service instead, see [Install with Docker](docs/install-docker.md) or [Install as a service](docs/install-systemd.md).
 
 ```sh
 git clone https://github.com/anomalyco/totem.git && cd totem
@@ -51,89 +23,149 @@ cargo install --locked --path crates/totem-cli
 rustup target add wasm32-unknown-unknown
 cargo install --locked wasm-bindgen-cli --version 0.2.130
 apps/totem-ui/web/build.sh "${CARGO_HOME:-$HOME/.cargo}/share/totem/ui"
-totemd
 ```
 
-The first build takes several minutes. The hub writes its own configuration, access token and
-vault key, then prints `Totem 0.1.0 is running`. In a second terminal:
+You should see: `Installed package` three times, then `Built the web app`. If not: install the compiler or `python3` the error names; see [Install from source](docs/install.md).
+
+**2. Start the hub** in the background, with its messages in a log file.
 
 ```sh
+nohup totemd > ~/totemd.log 2>&1 &
+sleep 5
+cat ~/totemd.log
 totem status
-totemd token
 ```
 
-Open the sign-in link that `totemd token` prints. The app opens in your browser, signed in.
-Add your first devices from **Settings > Integrations**.
+You should see: `Totem 0.1.0 is running`, where it put its configuration, token and vault key, then `Status        Running`. If not: the log names the problem, and `totemd check` explains a configuration error.
 
-To run the hub at boot, see [Install with Docker](docs/install-docker.md) or
-[Install as a service](docs/install-systemd.md).
+**3. Sign in to the app.** The person runs `totemd token` in their own terminal and opens the sign-in link it prints in a browser on this computer. An agent does not run it: the token it prints controls the home. If the page says the app is not installed, repeat the last line of step 1.
 
-## What you can do
+**4. See what the hub found on the network, then add integrations.** Use the home's own latitude and longitude.
 
-| Area | What you get |
-| --- | --- |
-| Devices and rooms | See every device by room, with its state in words, and control it from the app on the web or macOS. |
-| Integrations | Add, change, turn off and remove them from the app, or keep them in the configuration file. |
-| Routines and scenes | Triggers on time, sunrise and sunset with offsets, weekdays and device changes; conditions on time, daylight and other devices; actions on devices and scenes. Run any routine now. |
-| Apple Home | Show your devices in the Home app on iPhone, iPad and Mac. Add the bridge from the app and scan its pairing code. |
-| Activity history | What happened in your home over the last 30 days, searchable by room. |
-| Backups | One encrypted file with your configuration, devices, routines and vault. |
-| Remote access | Off. The hub has no remote listener; reach it from away through your own VPN or HTTPS proxy. |
-| Command line | `totem` for status, devices, routines, scenes, approvals and live activity, with `--json` for scripts. |
-| Agents | `totem-mcp` gives an assistant its own access token and only the access you choose. It cannot approve anything. |
+```sh
+totem integrations found
+totem integrations available
+totem integrations add sun --set latitude=52.37 --set longitude=4.90
+totem integrations add weather --set latitude=52.37 --set longitude=4.90
+```
 
-## Integrations
+You should see: the devices found, each with an `Id`, or `Nothing found on your network yet`; then `Added Sunrise and sunset. It is running.`, and the same for Weather. Add a found device with `totem integrations add --found <id>`: its address is filled in for you. If adding fails, the error names the setting and what it takes. `totem integrations available <name>` lists what one integration needs. Give a password with `--secret-env password=VARIABLE` or `--secret-stdin password`, or leave it out to be asked. For Philips Hue or Lutron Caseta, `totem integrations add hue --set host=<bridge address>` says which button to press, and `totem integrations continue <id>` finishes. The app does the same under **Settings > Integrations**. Integrations added with a **Config file** are set up as the [integrations reference](docs/integrations.md) shows.
 
-51 integrations, by the category the app lists them under. 38 are added from the app: 36 with a
-short form, and Philips Hue and Lutron Caseta by pressing a button on the bridge. The other 13
-need choices a form cannot hold, such as rules, people or a cloud sign-in, and are set up in the
-configuration file.
+**5. Check devices and rooms.**
 
-| Category | Count | Integrations |
-| --- | --- | --- |
-| Lights | 12 | Philips Hue, Lutron Caseta, Insteon, Shelly, TP-Link Kasa and Tapo, WLED, LIFX, Govee, Tuya, Sonoff, Meross, Adaptive lighting |
-| Bridges and hubs | 8 | Home Assistant, Zigbee, Z-Wave, Matter, MQTT, HomeKit accessories, Apple Home, Linked hubs |
-| Climate | 2 | Heating and cooling, Google Nest |
-| Energy | 5 | Solar and smart meters, EV chargers, Battery backup (UPS), Energy, Power estimates |
-| Security | 5 | Alarm panel, Cameras, Frigate cameras, UniFi, Genie Aladdin Connect |
-| Sensors | 5 | ESPHome, Bluetooth sensors, Weather, Presence, Room presence |
-| Media | 5 | Sonos, Apple TV, Google Cast, Smart TVs, Media players |
-| Other | 9 | Sunrise and sunset, Calendar, Notifications, Webhooks and web polling, Schedules, Voice control, Irrigation, Robot vacuums, Bambu Lab printers |
+```sh
+totem integrations
+totem devices
+totem rooms
+```
 
-The [integrations reference](docs/integrations.md) says how to add each one, what it needs, and
-gives a configuration example for every one.
+You should see: each integration `Running`, and its devices by room. If not: the `Detail` column says what is wrong; see [Troubleshooting](docs/troubleshooting.md).
 
-## How it is built
+**6. Control something, then make a routine and a scene.** Without hardware, use two switches that live in the hub and a routine that turns on Porch light when Guest mode turns on:
 
-- Written in Rust. `totemd` is the hub; `totem` and `totem-mcp` are clients of its HTTP API,
-  which is described in [docs/openapi/v1.json](docs/openapi/v1.json).
-- A small core routes every message between devices and checks each request against the
-  sender's access rules before it reaches a device. It has no built-in device types.
-- Every integration, built-in or not, uses the same public interface, and any of them can be
-  removed. Integrations can also be packaged as WebAssembly and run in a sandbox.
-- Devices, rooms and routines are stored in SQLite; passwords and sign-ins in an encrypted vault.
-- The app is one Rust codebase that runs natively on macOS and as WebAssembly in the browser.
-- The founding principles are in [PRINCIPLES.md](PRINCIPLES.md), the rules for adding features
-  in [RULES.md](RULES.md), and the design studies behind them in [research/](research/).
+```sh
+sed -i.bak '/^definitions = \[\]$/d' ~/.config/totem/totem.toml
+cat >> ~/.config/totem/totem.toml <<'EOF'
 
-## Documentation
+[helpers]
+enabled = true
+input_booleans = [{ path = "/helpers/guest-mode", name = "Guest mode" }, { path = "/helpers/porch-light", name = "Porch light" }]
 
-- [The user guide](docs/README.md): every topic in one place.
-- [First run and signing in](docs/first-run.md)
-- [Add your first devices](docs/adding-devices.md)
-- [Routines and scenes](docs/routines-and-scenes.md)
-- [The command line](docs/cli.md)
-- [Security in plain words](docs/security.md)
-- [Troubleshooting](docs/troubleshooting.md)
+[[flows.definitions]]
+id = "porch-light-for-guests"
+trigger_route = { filter = { target = { kind = "exact_path", value = "/helpers/guest-mode" }, schema = { kind = "exact", value = "switch@1" } }, delivery = { class = "latest", capacity = 16 } }
+filter_predicates = [{ op = "field_equals", pointer = "/on", value = true }]
+emit_actions = [{ kind = "emit_request", target_path = "/helpers/porch-light", schema = "switch@1", payload_override = { on = true } }]
+EOF
+totemd check
+pkill -x totemd; sleep 2; nohup totemd >> ~/totemd.log 2>&1 &
+sleep 5
+totem on guest mode
+totem scenes save Porch on
+totem off porch light
+totem scenes activate porch on
+totem devices
+```
 
-## Contributing
+You should see: `Guest Mode is on`, then `Activated Porch on`, and `totem devices` shows both switches `On`. If not: `totemd check` names the line to fix. With real devices, use the names `totem devices` shows, and make routines in the app under **Routines**; see [Routines and scenes](docs/routines-and-scenes.md).
 
-Start with [PRINCIPLES.md](PRINCIPLES.md) and [RULES.md](RULES.md). Every
-configuration example in the docs is loaded by the hub's real configuration loader in a test, so
-documentation changes are checked too. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+**7. Pair Apple Home.** Its bridge listens on port 51826 on the home network.
+
+```sh
+totem integrations add homekit
+totem integrations apple-home
+```
+
+You should see: an eight-digit code and a QR code. The person opens the Home app, taps **Add Accessory** and scans it. Afterwards, `totem integrations apple-home` says `This hub is already added to Apple Home.`
+
+**8. Leave locks, garage doors and the alarm to the person.** A change to them from a routine, a family member or an assistant waits for approval.
+
+```sh
+totem approvals
+```
+
+You should see: `Nothing is waiting for approval.`, or the waiting changes. The person allows or denies each in the app, or with `totem approvals allow <id>` in their own terminal.
+
+**9. Make a backup.** The person types a passphrase to keep, then presses Enter and Ctrl+D.
+
+```sh
+totemd backup create --passphrase-stdin --output ~/totem-backups/home.totembak
+```
+
+You should see: the backup's path. If not: see [Backup and restore](docs/backup-and-restore.md).
+
+**10. Start the hub at boot.** On Linux, [install it as a service](docs/install-systemd.md). With Docker, [run it in a container](docs/install-docker.md). On a Mac, keep a terminal running `totemd`.
+
+## Rules while setting up
+
+- The hub listens on this computer only (`127.0.0.1:8787`). Open it to the home network only when the person asks.
+- Never open the hub to the internet. For access from away, see [Remote access](docs/remote-access.md).
+- The access token controls the home. Never paste it into a chat, ticket, issue or log.
+- An assistant never approves a change on the person's behalf.
+- Passwords and keys go in through the prompt, `--secret-env`, `--secret-stdin` or `totemd vault`, never through `--set` or the configuration file.
+
+## Done when
+
+- [ ] `totem status` shows `Status        Running` and no `Problem` line.
+- [ ] `totem integrations` shows every integration you added as `Running`.
+- [ ] `totem devices` lists the devices, each in its room.
+- [ ] `totem routines` and `totem scenes` list the routine and the scene.
+- [ ] `totem integrations apple-home` says `This hub is already added to Apple Home.`
+- [ ] `totemd backup list --dir ~/totem-backups` lists the backup.
+- [ ] `totemd check` shows `Hub        http://127.0.0.1:8787`, unless the person chose otherwise.
+
+## Popular integrations
+
+The most used first, by public counts of installed home hubs.
+
+| Integration | What it connects | How it is added | You need |
+| --- | --- | --- | --- |
+| Sunrise and sunset | Sunrise, sunset and the sun's position, for routines | Form | Latitude and longitude |
+| Weather | The forecast and current weather, from Met.no | Form | Latitude and longitude, internet |
+| Google Cast | Google Cast speakers and screens | Form | Each device's address |
+| MQTT | Devices that report through an MQTT broker | Form | The broker's address, user name and password |
+| Matter | Matter devices through a Matter server | Form | A Matter server with the devices commissioned |
+| Tuya | Tuya plugs, switches and lights on your network | Form | Each device's address, ID and local key |
+| ESPHome | A device running ESPHome | Form | Its address and encryption key |
+| Shelly | Shelly switches, plugs and meters | Form | Each device's address, and its password if set |
+| Zigbee | Zigbee devices through Zigbee2MQTT | Form | Zigbee2MQTT and its MQTT broker |
+| Smart TVs | LG, Samsung, Sony and Roku TVs | Form | Each TV's address and brand |
+| Apple Home | This hub's devices in the Home app | Form | An iPhone, iPad or Mac on the same network |
+| Sonos | Sonos speakers | Form | Each speaker's address and `RINCON_` ID |
+| Apple TV | Apple TV | Form | Each device's address |
+| Philips Hue | Lights and sensors on a Hue bridge | Button press | The bridge's address |
+| HomeKit accessories | A HomeKit accessory on your network | Form | Its address, port and 8-digit code |
+
+All 51 integrations, with what each needs and an example, are in the [integrations reference](docs/integrations.md).
+
+## Status
+
+Totem is at version 0.1.0, built from source; there are no packaged releases yet. Philips Hue, Lutron Caseta, Insteon, Genie Aladdin Connect, Home Assistant import, weather, and sunrise and sunset have run in a real home on real equipment. Every other integration has been tested only against simulated devices built from the maker's published protocol; please report problems with real hardware.
+
+## How it is built and documented
+
+`totemd` is the hub, written in Rust. `totem`, `totem-mcp` and the app are clients of its HTTP API ([docs/openapi/v1.json](docs/openapi/v1.json)). A small core checks every request against the sender's access before it reaches a device. Each integration runs on its own and may contact only the addresses it was given. Devices, rooms and routines are kept in SQLite, passwords in an encrypted vault. The principles are in [PRINCIPLES.md](PRINCIPLES.md), the rules for changes in [RULES.md](RULES.md), and the changes in [CHANGELOG.md](CHANGELOG.md). [The user guide](docs/README.md) covers every topic, including [the command line](docs/cli.md), [adding devices](docs/adding-devices.md), [routines and scenes](docs/routines-and-scenes.md), [security](docs/security.md) and [troubleshooting](docs/troubleshooting.md).
 
 ## License
 
-Totem is available under either the [MIT license](LICENSE-MIT) or the
-[Apache License 2.0](LICENSE-APACHE), at your option. Report security problems as described in
-[SECURITY.md](SECURITY.md).
+Totem is available under either the [MIT license](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), at your option. Report security problems as described in [SECURITY.md](SECURITY.md).
