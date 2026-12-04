@@ -1,6 +1,6 @@
 # 0001, Shared immutable events and per-key retained ordering in the core
 
-Status: proposed (needs both founders' sign-off before merge)
+Status: implemented on `dev` in 03159d7; both founders' sign-off is not recorded
 
 ## Problem
 
