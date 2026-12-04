@@ -100,3 +100,36 @@ fn an_integrations_name_is_never_a_room_in_a_sentence() {
         Some("/helpers/guest-mode")
     );
 }
+
+#[test]
+fn a_routine_follows_its_room_through_a_rename_and_keeps_its_sensor_once_the_room_is_removed() {
+    let mut home = home(study_layout());
+    let outcome = parse_in_home(
+        "When motion is detected in the study, turn on visitors",
+        &home.things,
+        &[],
+        &home.layout,
+    );
+    let spec = overlay_parsed_routine(&RoutineSpec::default(), &outcome.routine);
+    let wire = compile(&home, &spec, "study-motion", true).expect("compiles");
+
+    // Renamed: the saved routine still watches the same sensor and reads back the new name.
+    home.layout.rooms[0].name = "Library".into();
+    let renamed = read_in_home(&wire, &home).expect("reads back");
+    assert_eq!(renamed.room, "Library");
+    assert_eq!(renamed.trigger_summary(), "Motion in Library");
+    let again = compile(&home, &renamed, "study-motion", true).expect("saves again");
+    assert_eq!(again["trigger_route"], wire["trigger_route"]);
+
+    // Removed: the sensor is in no room, so the routine names the sensor, and saving it again
+    // keeps watching that sensor rather than failing.
+    home.layout.rooms.clear();
+    home.layout
+        .device_rooms
+        .insert("/zigbee/hall-motion".into(), None);
+    let removed = read_in_home(&wire, &home).expect("reads back");
+    assert_eq!(removed.room, "Hall Motion");
+    assert_eq!(removed.trigger_summary(), "Motion in Hall Motion");
+    let again = compile(&home, &removed, "study-motion", true).expect("saves again");
+    assert_eq!(again["trigger_route"], wire["trigger_route"]);
+}

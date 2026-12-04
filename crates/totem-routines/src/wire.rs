@@ -255,6 +255,9 @@ fn condition_from_value(value: &Value) -> Option<RoutineCondition> {
     }
 }
 
+/// The first device reporting `schema` in the room named `room`. A device in no room is named
+/// by its own name instead ([`read_in_home`] reads it back that way), so a routine whose room
+/// was removed keeps watching the same sensor when it is saved again.
 fn first_thing_emitting<'a>(home: &'a dyn Home, schema: &str, room: Option<&str>) -> Option<&'a str> {
     home
         .things()
@@ -262,8 +265,10 @@ fn first_thing_emitting<'a>(home: &'a dyn Home, schema: &str, room: Option<&str>
         .find(|thing| {
             thing.schemas_emitted.iter().any(|s| s == schema)
                 && room.is_none_or(|room| {
-                    crate::rooms::room_of(thing, home.layout())
-                        .is_some_and(|name| name.eq_ignore_ascii_case(room))
+                    match crate::rooms::room_of(thing, home.layout()) {
+                        Some(name) => name.eq_ignore_ascii_case(room),
+                        None => crate::rooms::name_of(thing, home.layout()).eq_ignore_ascii_case(room),
+                    }
                 })
         })
         .map(|thing| thing.primary_path.as_str())
