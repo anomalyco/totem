@@ -432,7 +432,6 @@ fn shell_module_is_the_only_feature_gated_surface() {
         "pub mod config;",
         "pub mod error;",
         "pub mod schedule;",
-        "pub mod schemas;",
         "pub mod time;",
         "pub mod waste;",
     ] {

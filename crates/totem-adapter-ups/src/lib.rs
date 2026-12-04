@@ -119,9 +119,11 @@ pub use crate::pure_codec::{
     VAR_BATTERY_CHARGE, VAR_BATTERY_CHARGER_STATUS, VAR_BATTERY_RUNTIME, VAR_INPUT_VOLTAGE,
     VAR_UPS_LOAD, VAR_UPS_REALPOWER, VAR_UPS_STATUS,
 };
+pub use crate::schemas::{BatteryState, PowerState, UpsStatusState};
+#[cfg(feature = "host")]
 pub use crate::schemas::{
     battery, battery_schema, power, power_schema, ups_schema_names, ups_schemas, ups_status,
-    ups_status_schema, BatteryState, PowerState, UpsStatusState, UPS_SAFETY_CLASS,
+    ups_status_schema, UPS_SAFETY_CLASS,
 };
 
 #[cfg(feature = "host")]

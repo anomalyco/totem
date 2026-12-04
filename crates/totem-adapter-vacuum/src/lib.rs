@@ -17,7 +17,7 @@
 //!   [`CommandPlan`](codec::CommandPlan), so the two transports cannot drift. It has no socket,
 //!   no clock, no lock, no random source and no way to abort the process, so a recorded document
 //!   replays to exactly the same facts and commands.
-//! - **The schemas** ([`schemas`], always compiled) declare the two versioned payloads this
+//! - **The schemas** ([`schemas`], feature `host`) declare the two versioned payloads this
 //!   adapter speaks, `vacuum@1` and `battery@1`.
 //! - **The discovery declaration** ([`discovery`], always compiled) ships the mDNS and SSDP
 //!   fingerprints a host may hand to `totem-adapter-discovery`, together with an honest account
@@ -102,6 +102,7 @@
 pub mod discovery;
 #[cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::arithmetic_side_effects))]
 pub mod codec;
+#[cfg(feature = "host")]
 pub mod schemas;
 
 #[cfg(feature = "host")]
@@ -125,6 +126,7 @@ pub use crate::discovery::{
     VALETUDO_STATE_PATH, VACUUM_ADAPTER_ID, VACUUM_DISPLAY_NAME, VACUUM_MDNS_RULE_NAME,
     VACUUM_MDNS_SERVICE_TYPE, VACUUM_SSDP_HEADER, VACUUM_SSDP_NEEDLE, VACUUM_SSDP_RULE_NAME,
 };
+#[cfg(feature = "host")]
 pub use crate::schemas::{
     accepted_schema_names, battery, battery_schema, emitted_schema_names, vacuum, vacuum_schema,
     vacuum_schemas, BatteryReading, VacuumReading, VACUUM_SAFETY_CLASS,

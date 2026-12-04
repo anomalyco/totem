@@ -34,6 +34,7 @@
 pub mod config;
 pub mod curve;
 pub mod reducer;
+#[cfg(feature = "host")]
 pub mod schemas;
 
 #[cfg(feature = "host")]

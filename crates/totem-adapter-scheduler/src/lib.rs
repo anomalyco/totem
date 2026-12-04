@@ -104,6 +104,7 @@ pub mod actions;
 pub mod config;
 pub mod error;
 pub mod schedule;
+#[cfg(feature = "host")]
 pub mod schemas;
 pub mod time;
 pub mod waste;
@@ -129,6 +130,7 @@ pub use schedule::{
     MAX_SLOT_END_ACTIONS, MAX_SLOT_EXCEPTIONS, MAX_SLOT_ID_LEN, MAX_TRANSITIONS_PER_TICK,
     SCAN_HORIZON_DAYS,
 };
+#[cfg(feature = "host")]
 pub use schemas::{
     all_schemas, schedule_command, schedule_command_schema, schedule_state, schedule_state_schema,
     waste_collection, waste_collection_schema, waste_reminder, waste_reminder_schema,

@@ -11,6 +11,7 @@ default = ["host"]
 host = [
     "dep:chrono",
     "dep:parking_lot",
+    "dep:serde_json",
     "dep:tokio",
     "dep:tracing",
 ]
@@ -19,7 +20,7 @@ host = [
 chrono = { workspace = true, optional = true }
 parking_lot = { workspace = true, optional = true }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, optional = true }
 sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true

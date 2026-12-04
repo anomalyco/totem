@@ -116,12 +116,16 @@ pub use reducer::{
     SensorReading, SensorSpec, UserSlot, GLOBAL_THROTTLE_SLOT,
 };
 pub use schemas::{
+    AlarmEvent, AlarmEventKind, AlarmMode, AlarmType, ArmMode, NotifyMessage, NotifyPriority,
+    SecuritySystemState,
+};
+#[cfg(feature = "host")]
+pub use schemas::{
     alarm_control, alarm_control_schema, alarm_event, alarm_event_schema, co, co_schema, contact,
     contact_schema, leak, leak_schema, motion, motion_schema, notify_send_request,
     notify_send_request_schema, occupancy, occupancy_schema, security_system,
     security_system_request, security_system_request_schema, security_system_schema, smoke,
-    smoke_schema, switch, AlarmEvent, AlarmEventKind, AlarmMode, AlarmType, ArmMode, NotifyMessage,
-    NotifyPriority, SecuritySystemState,
+    smoke_schema, switch,
 };
 
 #[cfg(feature = "host")]

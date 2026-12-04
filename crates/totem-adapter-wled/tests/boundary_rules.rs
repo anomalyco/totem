@@ -415,7 +415,7 @@ fn host_modules_are_the_only_feature_gated_surface() {
     let lib = read("src/lib.rs");
     let lines: Vec<&str> = lib.lines().map(str::trim).collect();
 
-    for module in ["pub mod codec;", "pub mod schemas;"] {
+    for module in ["pub mod codec;"] {
         let index = lines
             .iter()
             .position(|line| *line == module)
@@ -427,7 +427,7 @@ fn host_modules_are_the_only_feature_gated_surface() {
         );
     }
 
-    for module in ["pub mod host;", "pub mod transport;"] {
+    for module in ["pub mod host;", "pub mod schemas;", "pub mod transport;"] {
         let index = lines
             .iter()
             .position(|line| *line == module)

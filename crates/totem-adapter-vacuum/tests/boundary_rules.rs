@@ -685,7 +685,7 @@ fn only_the_shell_modules_are_feature_gated() {
     let lib = read("src/lib.rs");
     let lines: Vec<&str> = lib.lines().map(str::trim).collect();
 
-    for module in ["pub mod codec;", "pub mod schemas;", "pub mod discovery;"] {
+    for module in ["pub mod codec;", "pub mod discovery;"] {
         let index = lines
             .iter()
             .position(|line| *line == module)
@@ -697,7 +697,7 @@ fn only_the_shell_modules_are_feature_gated() {
         );
     }
 
-    for module in ["pub mod host;", "pub mod mqtt;"] {
+    for module in ["pub mod host;", "pub mod mqtt;", "pub mod schemas;"] {
         let index = lines
             .iter()
             .position(|line| *line == module)

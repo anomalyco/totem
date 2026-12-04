@@ -14,7 +14,9 @@
 //! This module is pure: no clock, no I/O, no locks and no async.
 
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "host")]
 use serde_json::json;
+#[cfg(feature = "host")]
 use totem_adapter_sdk::totem_core::{SafetyClass, Schema, SchemaName};
 
 /// Maximum accepted `body` length in the notify request, matching the Notify adapter.
@@ -33,66 +35,79 @@ pub const MAX_NOTIFY_TAGS: usize = 16;
 pub const MAX_NOTIFY_TAG_BYTES: usize = 64;
 
 /// Canonical schema name for `security_system@1`.
+#[cfg(feature = "host")]
 pub fn security_system() -> SchemaName {
     SchemaName::parse("security_system@1").expect("static schema valid")
 }
 
 /// Canonical schema name for `security_system.request@1`.
+#[cfg(feature = "host")]
 pub fn security_system_request() -> SchemaName {
     SchemaName::parse("security_system.request@1").expect("static schema valid")
 }
 
 /// Canonical schema name for `alarm.control@1`.
+#[cfg(feature = "host")]
 pub fn alarm_control() -> SchemaName {
     SchemaName::parse("alarm.control@1").expect("static schema valid")
 }
 
 /// Canonical schema name for `alarm.event@1`.
+#[cfg(feature = "host")]
 pub fn alarm_event() -> SchemaName {
     SchemaName::parse("alarm.event@1").expect("static schema valid")
 }
 
 /// Canonical schema name for `contact@1`.
+#[cfg(feature = "host")]
 pub fn contact() -> SchemaName {
     SchemaName::parse("contact@1").expect("static schema valid")
 }
 
 /// Canonical schema name for `motion@1`.
+#[cfg(feature = "host")]
 pub fn motion() -> SchemaName {
     SchemaName::parse("motion@1").expect("static schema valid")
 }
 
 /// Canonical schema name for `occupancy@1`.
+#[cfg(feature = "host")]
 pub fn occupancy() -> SchemaName {
     SchemaName::parse("occupancy@1").expect("static schema valid")
 }
 
 /// Canonical schema name for `smoke@1`.
+#[cfg(feature = "host")]
 pub fn smoke() -> SchemaName {
     SchemaName::parse("smoke@1").expect("static schema valid")
 }
 
 /// Canonical schema name for `leak@1`.
+#[cfg(feature = "host")]
 pub fn leak() -> SchemaName {
     SchemaName::parse("leak@1").expect("static schema valid")
 }
 
 /// Canonical schema name for `co@1`.
+#[cfg(feature = "host")]
 pub fn co() -> SchemaName {
     SchemaName::parse("co@1").expect("static schema valid")
 }
 
 /// Canonical schema name for `notify.send.request@1`.
+#[cfg(feature = "host")]
 pub fn notify_send_request() -> SchemaName {
     SchemaName::parse("notify.send.request@1").expect("static schema valid")
 }
 
 /// Canonical schema name for `switch@1` (re-exported by name for siren targets).
+#[cfg(feature = "host")]
 pub fn switch() -> SchemaName {
     SchemaName::parse("switch@1").expect("static schema valid")
 }
 
 /// Descriptor for `security_system@1` (retained, **`SafetyClass::Critical`**).
+#[cfg(feature = "host")]
 pub fn security_system_schema() -> Schema {
     Schema::new(
         security_system(),
@@ -137,6 +152,7 @@ pub fn security_system_schema() -> Schema {
 }
 
 /// Descriptor for `security_system.request@1` (non-retained, **`SafetyClass::Critical`**).
+#[cfg(feature = "host")]
 pub fn security_system_request_schema() -> Schema {
     Schema::new(
         security_system_request(),
@@ -168,6 +184,7 @@ pub fn security_system_request_schema() -> Schema {
 }
 
 /// Descriptor for `alarm.control@1` (non-retained, **`SafetyClass::Critical`**).
+#[cfg(feature = "host")]
 pub fn alarm_control_schema() -> Schema {
     Schema::new(
         alarm_control(),
@@ -200,6 +217,7 @@ pub fn alarm_control_schema() -> Schema {
 }
 
 /// Descriptor for `alarm.event@1` (non-retained, `SafetyClass::Standard`).
+#[cfg(feature = "host")]
 pub fn alarm_event_schema() -> Schema {
     Schema::new(
         alarm_event(),
@@ -242,6 +260,7 @@ pub fn alarm_event_schema() -> Schema {
 }
 
 /// Descriptor for `contact@1` (retained, `SafetyClass::Standard`, read-only).
+#[cfg(feature = "host")]
 pub fn contact_schema() -> Schema {
     Schema::new(
         contact(),
@@ -260,6 +279,7 @@ pub fn contact_schema() -> Schema {
 }
 
 /// Descriptor for `motion@1` (retained, `SafetyClass::Standard`, read-only).
+#[cfg(feature = "host")]
 pub fn motion_schema() -> Schema {
     Schema::new(
         motion(),
@@ -275,6 +295,7 @@ pub fn motion_schema() -> Schema {
 }
 
 /// Descriptor for `occupancy@1` (retained, `SafetyClass::Standard`, read-only).
+#[cfg(feature = "host")]
 pub fn occupancy_schema() -> Schema {
     Schema::new(
         occupancy(),
@@ -290,6 +311,7 @@ pub fn occupancy_schema() -> Schema {
 }
 
 /// Descriptor for `smoke@1` (retained, `SafetyClass::Standard`, read-only).
+#[cfg(feature = "host")]
 pub fn smoke_schema() -> Schema {
     Schema::new(
         smoke(),
@@ -305,6 +327,7 @@ pub fn smoke_schema() -> Schema {
 }
 
 /// Descriptor for `leak@1` (retained, `SafetyClass::Standard`, read-only).
+#[cfg(feature = "host")]
 pub fn leak_schema() -> Schema {
     Schema::new(
         leak(),
@@ -320,6 +343,7 @@ pub fn leak_schema() -> Schema {
 }
 
 /// Descriptor for `co@1` (retained, `SafetyClass::Standard`, read-only).
+#[cfg(feature = "host")]
 pub fn co_schema() -> Schema {
     Schema::new(
         co(),
@@ -339,6 +363,7 @@ pub fn co_schema() -> Schema {
 
 /// Descriptor for `notify.send.request@1`, byte-identical to the Notify adapter's descriptor so
 /// registration is idempotent whether or not that adapter has already registered it.
+#[cfg(feature = "host")]
 pub fn notify_send_request_schema() -> Schema {
     Schema::new(
         notify_send_request(),
@@ -370,6 +395,7 @@ pub fn notify_send_request_schema() -> Schema {
 }
 
 /// Returns every schema descriptor this adapter registers.
+#[cfg(feature = "host")]
 pub fn all_schemas() -> Vec<Schema> {
     vec![
         security_system_schema(),
@@ -606,6 +632,7 @@ impl Default for SecuritySystemState {
 }
 
 /// `TypedSchema` implementation for the retained panel state.
+#[cfg(feature = "host")]
 impl totem_adapter_sdk::TypedSchema for SecuritySystemState {
     fn schema_name() -> SchemaName {
         security_system()
@@ -682,6 +709,7 @@ pub struct AlarmEvent {
     pub sequence: u64,
 }
 
+#[cfg(feature = "host")]
 impl totem_adapter_sdk::TypedSchema for AlarmEvent {
     fn schema_name() -> SchemaName {
         alarm_event()
@@ -735,6 +763,7 @@ pub struct NotifyMessage {
     pub priority: NotifyPriority,
 }
 
+#[cfg(feature = "host")]
 impl totem_adapter_sdk::TypedSchema for NotifyMessage {
     fn schema_name() -> SchemaName {
         notify_send_request()

@@ -82,6 +82,7 @@
 
 pub mod codec;
 pub mod discovery;
+#[cfg(feature = "host")]
 pub mod schemas;
 
 #[cfg(feature = "host")]
@@ -103,6 +104,7 @@ pub use discovery::{
     DEFAULT_MQTT_TLS_PORT, MDNS_SERVICE_TYPES, MQTT_USERNAME, REPORT_TOPIC_SUFFIX,
     REQUEST_TOPIC_SUFFIX, REQUIRES_MQTT_CONFIRMATION, SSDP_SEARCH_TARGETS,
 };
+#[cfg(feature = "host")]
 pub use schemas::{
     bambu_schemas, command_schema_names, emitted_schema_names, printer3d, printer3d_schema,
     temperature, thing_schema, PRINTER3D_STATE_WORDS, SPEED_LEVEL_WORDS,

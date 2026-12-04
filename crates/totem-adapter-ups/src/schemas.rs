@@ -30,26 +30,33 @@
 //! *Flow* decision made from these facts, and it stays a Flow decision.
 
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "host")]
 use serde_json::json;
+#[cfg(feature = "host")]
 use totem_adapter_sdk::totem_core::{SafetyClass, Schema, SchemaName};
+#[cfg(feature = "host")]
 use totem_adapter_sdk::TypedSchema;
 
 /// Canonical schema name for `ups.status@1`.
+#[cfg(feature = "host")]
 pub fn ups_status() -> SchemaName {
     SchemaName::parse("ups.status@1").expect("static schema valid")
 }
 
 /// Canonical schema name for `battery@1`.
+#[cfg(feature = "host")]
 pub fn battery() -> SchemaName {
     SchemaName::parse("battery@1").expect("static schema valid")
 }
 
 /// Canonical schema name for `power@1`.
+#[cfg(feature = "host")]
 pub fn power() -> SchemaName {
     SchemaName::parse("power@1").expect("static schema valid")
 }
 
 /// Descriptor for `ups.status@1` (retained, `SafetyClass::Standard`).
+#[cfg(feature = "host")]
 pub fn ups_status_schema() -> Schema {
     Schema::new(
         ups_status(),
@@ -92,6 +99,7 @@ pub fn ups_status_schema() -> Schema {
 }
 
 /// Descriptor for `battery@1` (retained, `SafetyClass::Standard`).
+#[cfg(feature = "host")]
 pub fn battery_schema() -> Schema {
     Schema::new(
         battery(),
@@ -113,6 +121,7 @@ pub fn battery_schema() -> Schema {
 }
 
 /// Descriptor for `power@1` (retained, `SafetyClass::Standard`).
+#[cfg(feature = "host")]
 pub fn power_schema() -> Schema {
     Schema::new(
         power(),
@@ -171,6 +180,7 @@ pub struct UpsStatusState {
     pub status: Option<String>,
 }
 
+#[cfg(feature = "host")]
 impl TypedSchema for UpsStatusState {
     fn schema_name() -> SchemaName {
         ups_status()
@@ -199,6 +209,7 @@ pub struct BatteryState {
     pub replace: Option<bool>,
 }
 
+#[cfg(feature = "host")]
 impl TypedSchema for BatteryState {
     fn schema_name() -> SchemaName {
         battery()
@@ -222,6 +233,7 @@ pub struct PowerState {
     pub load_pct: Option<f64>,
 }
 
+#[cfg(feature = "host")]
 impl TypedSchema for PowerState {
     fn schema_name() -> SchemaName {
         power()
@@ -233,6 +245,7 @@ impl TypedSchema for PowerState {
 }
 
 /// Every schema descriptor this adapter registers on startup.
+#[cfg(feature = "host")]
 pub fn ups_schemas() -> Vec<Schema> {
     vec![ups_status_schema(), battery_schema(), power_schema()]
 }
@@ -241,6 +254,7 @@ pub fn ups_schemas() -> Vec<Schema> {
 ///
 /// This adapter is a pure observer, so it declares no accepted schema: it never registers a
 /// Request route and never answers one.
+#[cfg(feature = "host")]
 pub fn ups_schema_names() -> Vec<SchemaName> {
     ups_schemas()
         .into_iter()
@@ -252,6 +266,7 @@ pub fn ups_schema_names() -> Vec<SchemaName> {
 ///
 /// Returned as a value rather than asserted in prose so the shell, the tests and a future
 /// reviewer all read the same answer.
+#[cfg(feature = "host")]
 pub const UPS_SAFETY_CLASS: SafetyClass = SafetyClass::Standard;
 
 #[cfg(test)]

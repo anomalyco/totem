@@ -8,8 +8,8 @@ description = "Totem integration for LED strips running WLED."
 
 [features]
 default = ["host"]
-# The host shell is the only half that needs a runtime: the codec and the schema descriptors
-# compile with serde alone, so a `--no-default-features` build is a pure `A -> B` library.
+# The host shell is the only half that needs a runtime: the codec compiles with serde alone, so
+# a `--no-default-features` build is a pure `A -> B` library.
 host = [
     "totem-adapter-sdk/interpreter",
     "dep:async-trait",

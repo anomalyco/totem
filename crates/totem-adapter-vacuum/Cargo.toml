@@ -8,9 +8,8 @@ description = "Totem integration for robot vacuums running Valetudo."
 
 [features]
 default = ["host"]
-# The shell is the only half that needs a runtime: the codec, the schema descriptors and the
-# discovery declaration compile with serde alone, so a `--no-default-features` build is a pure
-# `A -> B` library.
+# The shell is the only half that needs a runtime: the codec and the discovery declaration
+# compile with serde alone, so a `--no-default-features` build is a pure `A -> B` library.
 host = [
     "totem-adapter-sdk/interpreter",
     "dep:async-trait",

@@ -13,7 +13,7 @@
 //!   the host to apply. It builds every key and path from fixed literals plus a parsed numeric
 //!   segment index, so no device-supplied string ever reaches a key, a URL or a retained
 //!   payload.
-//! - **The schemas** ([`schemas`], always compiled) declare the five versioned payloads this
+//! - **The schemas** ([`schemas`], feature `host`) declare the five versioned payloads this
 //!   adapter speaks, two of which (`color@1`, `wled.effect@1`) Totem does not ship canonically.
 //! - **The host** ([`host`], feature `host`) supplies everything a value cannot: the adapter's
 //!   identity, the prefix it owns, the strictly local egress rule it may use, the HTTP client
@@ -110,6 +110,7 @@
 #![forbid(unsafe_code)]
 
 pub mod codec;
+#[cfg(feature = "host")]
 pub mod schemas;
 
 #[cfg(feature = "host")]
@@ -126,6 +127,7 @@ pub use codec::{
     SWITCH_SCHEMA_TAG,
 };
 
+#[cfg(feature = "host")]
 pub use schemas::{
     accepted_schema_names, color, color_schema, emitted_schema_names, wled_effect,
     wled_effect_schema, wled_schemas,
