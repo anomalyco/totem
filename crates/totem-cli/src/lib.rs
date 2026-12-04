@@ -13,6 +13,7 @@ pub mod everyday;
 pub mod format;
 pub mod home;
 pub mod problem;
+pub mod routines;
 pub mod setup;
 
 use std::io::{BufRead, Write};
@@ -148,7 +149,17 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
         Command::Close(args) => everyday::control(&hub, args, Action::Close, "close", out, err).await,
         Command::Arm(args) => everyday::arm(&hub, args, out, err).await,
         Command::Disarm(args) => everyday::disarm(&hub, args, out, err).await,
-        Command::Routines(args) => everyday::routines(&hub, args.command.as_ref(), out).await,
+        Command::Routines(args) => match &args.command {
+            Some(command @ (cli::RoutinesCommand::Add { .. }
+            | cli::RoutinesCommand::Remove { .. }
+            | cli::RoutinesCommand::On { .. }
+            | cli::RoutinesCommand::Off { .. })) => {
+                use std::io::IsTerminal as _;
+                let interactive = !json && std::io::stdin().is_terminal();
+                routines::run(&hub, command, input, interactive, out, err).await
+            }
+            other => everyday::routines(&hub, other.as_ref(), out).await,
+        },
         Command::Scenes(args) => everyday::scenes(&hub, args.command.as_ref(), out).await,
         Command::Approvals(args) => everyday::approvals(&hub, args.command.as_ref(), out).await,
         Command::Integrations(args) => match &args.command {

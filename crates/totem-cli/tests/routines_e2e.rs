@@ -1,4 +1,4 @@
-//! `totem routines run`, `totem scenes save` and `totem scenes rename` against a real hub API with the routines
+//! `totem routines run`, `add`, `on`, `off` and `remove`, `totem scenes save` and `totem scenes rename` against a real hub API with the routines
 //! engine running: the requests the CLI sends are the ones the app sends.
 
 use std::path::PathBuf;
@@ -317,4 +317,90 @@ async fn scenes_save_captures_the_home_as_it_is_now() {
     assert!(human.status.success(), "{}", text(&human.stderr));
     assert!(text(&human.stdout).starts_with("Saved Film night: "), "{}", text(&human.stdout));
     assert!(text(&human.stdout).contains("totem scenes activate \"Film night\""), "{}", text(&human.stdout));
+}
+
+#[tokio::test]
+async fn routines_add_reads_a_sentence_saves_it_and_on_off_and_remove_change_it() {
+    let hub = start_hub().await;
+
+    // Without --yes and with no one to ask, the reading is shown and nothing is saved.
+    let asked = hub.totem(&["routines", "add", "At 10:30 pm, turn on the den lamp"]).await;
+    assert_eq!(asked.status.code(), Some(2), "{}", text(&asked.stderr));
+    assert_eq!(
+        text(&asked.stdout),
+        "Totem read this as:\n  When     Every day at 10:30 PM\n  Then     Turn on Den Lamp\n"
+    );
+    assert!(text(&asked.stderr).contains("Nothing was saved. To save this routine, run the same command with --yes."));
+
+    let saved = hub.totem(&["routines", "add", "At 10:30 pm, turn on the den lamp", "--yes"]).await;
+    assert!(saved.status.success(), "{}", text(&saved.stderr));
+    let said = text(&saved.stdout);
+    assert!(said.starts_with("Totem read this as:\n"), "{said}");
+    assert!(
+        said.ends_with("Saved the routine At 1030 Pm Turn On The Den Lamp 1. It is on. See it with: totem routines\n"),
+        "{said}"
+    );
+
+    let listed = hub.totem(&["--json", "routines"]).await;
+    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let routines = listed["routines"].as_array().unwrap();
+    assert_eq!(routines.len(), 2, "{listed}");
+    let added = routines.iter().find(|r| r["id"] != json!("flow-evening-lamp-1")).unwrap();
+    let id = added["id"].as_str().unwrap().to_owned();
+    let name = added["name"].as_str().unwrap().to_owned();
+    assert!(id.starts_with("flow-") && id.ends_with("-1"), "{id}");
+    assert_eq!(added["enabled"], json!(true));
+
+    // The hub runs it: run it now and the lamp is asked to turn on.
+    let ran = hub.totem(&["routines", "run", &name]).await;
+    assert!(ran.status.success(), "{}", text(&ran.stderr));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !hub.received.lock().unwrap().iter().any(|e| e.path.as_str() == "/home/den/lamp" && e.payload == json!({ "on": true })) {
+        assert!(std::time::Instant::now() < deadline, "the lamp was never asked to turn on");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let off = hub.totem(&["routines", "off", &name]).await;
+    assert!(off.status.success(), "{}", text(&off.stderr));
+    assert!(text(&off.stdout).starts_with(&format!("Turned off {name}.")), "{}", text(&off.stdout));
+    let listed = hub.totem(&["--json", "routines"]).await;
+    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let state = listed["routines"].as_array().unwrap().iter().find(|r| r["id"] == json!(id.clone())).unwrap()["enabled"].clone();
+    assert_eq!(state, json!(false));
+    let again = hub.totem(&["routines", "off", &name]).await;
+    assert_eq!(text(&again.stdout), format!("{name} is already off.\n"));
+    let on = hub.totem(&["--json", "routines", "on", &name]).await;
+    let on: Value = serde_json::from_slice(&on.stdout).unwrap();
+    assert_eq!(on["enabled"], json!(true));
+
+    let refused = hub.totem(&["routines", "remove", &name]).await;
+    assert_eq!(refused.status.code(), Some(2));
+    let removed = hub.totem(&["routines", "remove", &name, "--yes"]).await;
+    assert!(removed.status.success(), "{}", text(&removed.stderr));
+    assert_eq!(text(&removed.stdout), format!("Removed the routine {name}.\n"));
+    let listed = hub.totem(&["--json", "routines"]).await;
+    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed["routines"].as_array().unwrap().len(), 1, "{listed}");
+}
+
+#[tokio::test]
+async fn routines_add_says_in_one_sentence_what_it_did_not_understand() {
+    let hub = start_hub().await;
+    for (sentence, expected) in [
+        ("At sunset, turn on the patio light", "patio light"),
+        ("make it nice", "Totem couldn't turn that into a routine."),
+        ("turn on the den lamp", "Say when the routine should run"),
+    ] {
+        let out = hub.totem(&["routines", "add", sentence, "--yes"]).await;
+        assert_eq!(out.status.code(), Some(2), "{sentence}: {}", text(&out.stderr));
+        let said = text(&out.stderr);
+        assert!(said.contains(expected) && said.contains("Nothing was saved."), "{sentence}: {said}");
+        assert_eq!(said.trim_end().lines().count(), 1, "{sentence}: {said}");
+        assert!(text(&out.stdout).is_empty());
+    }
+    let json = hub.totem(&["--json", "routines", "add", "make it nice", "--yes"]).await;
+    assert_eq!(json.status.code(), Some(2));
+    let listed = hub.totem(&["--json", "routines"]).await;
+    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed["routines"].as_array().unwrap().len(), 1);
 }

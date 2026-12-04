@@ -1,0 +1,419 @@
+//! `totem routines add`, `remove`, `on` and `off`: make and change routines from a terminal.
+//!
+//! A sentence is read by the same reader and builder the app uses ([`totem_routines`]), against
+//! the devices and scenes the hub lists, so "At sunset, turn on the porch light" means the same
+//! thing in both. [`read_sentence`] is the pure part: it says what was understood, or in one
+//! sentence why the hub can't run it, and never guesses.
+
+use std::io::{BufRead, Write};
+
+use serde_json::{json, Value};
+use totem_routines::build::{overlay_parsed_routine, PARSED_COLOUR_SCHEMA};
+use totem_routines::format::TempUnit;
+use totem_routines::reader::parse_with_scenes;
+use totem_routines::spec::RoutineSpec;
+use totem_routines::{HomeSnapshot, ThingRecord};
+
+use crate::cli::RoutinesCommand;
+use crate::everyday::{display_name, json_out, manage, pick_named, print, Hub, ROUTINE_LIST, SCENE_LIST};
+use crate::problem::Problem;
+
+const ROUTINE_UPSERT: &str = "flow.upsert.request@1";
+const ROUTINE_REMOVE: &str = "flow.remove.request@1";
+
+/// The example every "say it another way" message gives.
+const EXAMPLE: &str = "\"At sunset, turn on the porch light\"";
+
+type Done = Result<(), Problem>;
+
+/// A sentence the hub can run, read into a routine.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reading {
+    /// The routine, as the app's editor would hold it.
+    pub spec: RoutineSpec,
+    /// The name it is saved under.
+    pub name: String,
+    /// The routine the hub runs, with the id `draft`.
+    pub wire: Value,
+}
+
+impl Reading {
+    /// What starts it, in words.
+    pub fn when(&self) -> String {
+        self.spec.trigger_summary_in(TempUnit::Celsius)
+    }
+
+    /// The conditions that must hold, in words.
+    pub fn only_if(&self) -> Vec<String> {
+        self.spec.condition_summaries()
+    }
+
+    /// The actions in order, in words.
+    pub fn then(&self) -> Vec<String> {
+        self.spec
+            .actions()
+            .iter()
+            .map(|action| action.summary_in(TempUnit::Celsius))
+            .collect()
+    }
+}
+
+/// Reads `sentence` against the home's devices and saved scenes (`(id, name)`).
+///
+/// Returns the routine, or the one sentence that says why there is none: something the reader
+/// could not place, a missing trigger or action, or something the hub cannot run.
+pub fn read_sentence(sentence: &str, home: &HomeSnapshot, scenes: &[(String, String)]) -> Result<Reading, String> {
+    let outcome = parse_with_scenes(sentence, &home.things, scenes);
+    if outcome.rejected {
+        return Err(outcome
+            .unresolved
+            .first()
+            .cloned()
+            .unwrap_or_else(|| format!("Say what the routine should do and when, like {EXAMPLE}.")));
+    }
+    let parsed = &outcome.routine;
+    let understood = parsed.trigger.is_some() || !parsed.conditions.is_empty() || !parsed.actions.is_empty();
+    if !understood {
+        return Err(format!("Totem couldn't turn that into a routine. Try a sentence like {EXAMPLE}."));
+    }
+    if let Some(question) = outcome.unresolved.first() {
+        return Err(format!("{question} Say it another way and try again."));
+    }
+    if parsed.trigger.is_none() {
+        return Err(format!("Say when the routine should run, like {EXAMPLE}."));
+    }
+    if parsed.actions.is_empty() {
+        return Err(format!("Say what the routine should do, like {EXAMPLE}."));
+    }
+    let spec = overlay_parsed_routine(&RoutineSpec::default(), parsed);
+    if let Some(action) = spec
+        .actions()
+        .iter()
+        .find(|action| action.request.as_ref().is_some_and(|r| r.schema == PARSED_COLOUR_SCHEMA))
+    {
+        return Err(format!(
+            "Setting {} to a colour is chosen in the app for now. Make this routine in the app under Routines.",
+            action.target
+        ));
+    }
+    let wire = totem_routines::wire::compile(home, &spec, "draft", true)?;
+    let name = parsed
+        .name_hint
+        .clone()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| spec.suggested_name());
+    Ok(Reading { spec, name, wire })
+}
+
+/// The id a new routine is saved under, the way the app picks one: `flow-<name>-<n>`, with the
+/// first `n` no routine has.
+pub fn new_routine_id(name: &str, taken: &[&str]) -> String {
+    let mut slug = String::new();
+    let mut dash = false;
+    for c in name.chars().take(48) {
+        if c.is_ascii_alphanumeric() {
+            if dash && !slug.is_empty() {
+                slug.push('-');
+            }
+            dash = false;
+            slug.push(c.to_ascii_lowercase());
+        } else {
+            dash = true;
+        }
+    }
+    if slug.is_empty() {
+        slug.push_str("routine");
+    }
+    (1u32..)
+        .map(|n| format!("flow-{slug}-{n}"))
+        .find(|id| !taken.contains(&id.as_str()))
+        .expect("some number is free")
+}
+
+/// The reading as lines a person reads.
+pub fn reading_lines(reading: &Reading) -> String {
+    let mut lines = format!("Totem read this as:\n  When     {}\n", reading.when());
+    for condition in reading.only_if() {
+        lines.push_str(&format!("  Only if  {condition}\n"));
+    }
+    for action in reading.then() {
+        lines.push_str(&format!("  Then     {action}\n"));
+    }
+    lines
+}
+
+/// Runs `totem routines add`, `remove`, `on` or `off`.
+pub async fn run<R: BufRead, W: Write, E: Write>(
+    hub: &Hub,
+    command: &RoutinesCommand,
+    input: &mut R,
+    interactive: bool,
+    out: &mut W,
+    err: &mut E,
+) -> Done {
+    let payload = manage(hub, ROUTINE_LIST, json!({}), "Routines").await?;
+    let flows = payload.get("flows").and_then(Value::as_array).cloned().unwrap_or_default();
+    match command {
+        RoutinesCommand::Add { sentence, yes } => {
+            add(hub, &flows, &sentence.join(" "), *yes, input, interactive, out, err).await
+        }
+        RoutinesCommand::Remove { routine, yes } => {
+            remove(hub, &flows, &routine.join(" "), *yes, input, interactive, out, err).await
+        }
+        RoutinesCommand::On { routine } => switch(hub, &flows, &routine.join(" "), true, out).await,
+        RoutinesCommand::Off { routine } => switch(hub, &flows, &routine.join(" "), false, out).await,
+        RoutinesCommand::Run { .. } => Err(Problem::failed("internal", "This command was handled earlier.")),
+    }
+}
+
+async fn home(hub: &Hub) -> Result<(HomeSnapshot, Vec<(String, String)>), Problem> {
+    let paths = hub.client.list_paths().await.map_err(|e| hub.problem(&e))?.paths;
+    let things: Vec<ThingRecord> = paths
+        .iter()
+        .filter_map(|record| serde_json::to_value(record).ok())
+        .filter_map(|value| serde_json::from_value(value).ok())
+        .collect();
+    let listed = manage(hub, SCENE_LIST, json!({}), "Scenes").await?;
+    let scenes: Vec<(String, String)> = listed
+        .get("scenes")
+        .and_then(Value::as_array)
+        .map(|all| {
+            all.iter()
+                .filter_map(|scene| Some((scene.get("id")?.as_str()?.to_owned(), display_name(scene))))
+                .collect()
+        })
+        .unwrap_or_default();
+    let scene_ids = scenes.iter().map(|(id, _)| id.clone()).collect();
+    Ok((HomeSnapshot { things, scene_ids }, scenes))
+}
+
+fn read_answer<R: BufRead>(input: &mut R) -> Result<bool, Problem> {
+    let mut line = String::new();
+    input
+        .read_line(&mut line)
+        .map_err(|e| Problem::failed("input_failed", format!("Couldn't read standard input: {e}.")))?;
+    Ok(line.trim().eq_ignore_ascii_case("yes"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn add<R: BufRead, W: Write, E: Write>(
+    hub: &Hub,
+    flows: &[Value],
+    sentence: &str,
+    yes: bool,
+    input: &mut R,
+    interactive: bool,
+    out: &mut W,
+    err: &mut E,
+) -> Done {
+    let (home, scenes) = home(hub).await?;
+    let reading = read_sentence(sentence, &home, &scenes)
+        .map_err(|reason| Problem::usage("routine_not_understood", format!("{reason} Nothing was saved.")))?;
+    let taken: Vec<&str> = flows.iter().filter_map(|f| f.get("id").and_then(Value::as_str)).collect();
+    let id = new_routine_id(&reading.name, &taken);
+    let name = display_name(&json!({ "id": id }));
+    let summary = json!({
+        "routine": { "id": id, "name": name },
+        "when": reading.when(),
+        "only_if": reading.only_if(),
+        "then": reading.then(),
+    });
+    if hub.json {
+        if !yes {
+            json_out(out, &json!({ "saved": false, "reading": summary }))?;
+            return Err(not_saved());
+        }
+    } else {
+        print(out, &reading_lines(&reading))?;
+        if !yes {
+            if !interactive {
+                return Err(not_saved());
+            }
+            let _ = write!(err, "Save it as {name}? Type yes to save it: ");
+            let _ = err.flush();
+            if !read_answer(input)? {
+                return Err(Problem::failed("cancelled", "Nothing was saved."));
+            }
+        }
+    }
+    let mut wire = reading.wire;
+    wire["id"] = Value::from(id.clone());
+    manage(hub, ROUTINE_UPSERT, json!({ "spec": wire }), "Routines").await?;
+    if hub.json {
+        return json_out(out, &json!({ "ok": true, "saved": true, "reading": summary }));
+    }
+    print(
+        out,
+        &format!("Saved the routine {name}. It is on. See it with: totem routines\n"),
+    )
+}
+
+fn not_saved() -> Problem {
+    Problem::usage(
+        "confirm_routine",
+        "Nothing was saved. To save this routine, run the same command with --yes.",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn remove<R: BufRead, W: Write, E: Write>(
+    hub: &Hub,
+    flows: &[Value],
+    query: &str,
+    yes: bool,
+    input: &mut R,
+    interactive: bool,
+    out: &mut W,
+    err: &mut E,
+) -> Done {
+    let chosen = pick_named(flows, query, "routine")?;
+    let id = chosen.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let name = display_name(chosen);
+    if !yes {
+        if !interactive {
+            return Err(Problem::usage(
+                "confirm_remove",
+                format!("Removing {name} deletes it for good. To remove it, run: totem routines remove \"{name}\" --yes"),
+            ));
+        }
+        let _ = write!(err, "Remove the routine {name}? It is deleted for good. Type yes to remove it: ");
+        let _ = err.flush();
+        if !read_answer(input)? {
+            return Err(Problem::failed("cancelled", "Nothing was removed."));
+        }
+    }
+    manage(hub, ROUTINE_REMOVE, json!({ "id": id }), "Routines").await?;
+    if hub.json {
+        return json_out(out, &json!({ "ok": true, "routine": { "id": id, "name": name }, "removed": true }));
+    }
+    print(out, &format!("Removed the routine {name}.\n"))
+}
+
+async fn switch<W: Write>(hub: &Hub, flows: &[Value], query: &str, on: bool, out: &mut W) -> Done {
+    let chosen = pick_named(flows, query, "routine")?;
+    let id = chosen.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let name = display_name(chosen);
+    let word = if on { "on" } else { "off" };
+    let was_on = chosen.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    if was_on != on {
+        let mut spec = chosen.clone();
+        spec["enabled"] = Value::Bool(on);
+        manage(hub, ROUTINE_UPSERT, json!({ "spec": spec }), "Routines").await?;
+    }
+    if hub.json {
+        return json_out(out, &json!({ "ok": true, "routine": { "id": id, "name": name }, "enabled": on }));
+    }
+    let line = match (was_on == on, on) {
+        (true, _) => format!("{name} is already {word}.\n"),
+        (false, true) => format!("Turned on {name}. It runs when its trigger happens.\n"),
+        (false, false) => format!("Turned off {name}. It is kept; turn it on with: totem routines on \"{name}\"\n"),
+    };
+    print(out, &line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thing(path: &str, emitted: &[&str], accepted: &[&str]) -> ThingRecord {
+        serde_json::from_value(json!({
+            "thing_id": { "id": path, "generation": 1 },
+            "primary_path": path,
+            "schemas_emitted": emitted,
+            "schemas_accepted": accepted,
+        }))
+        .expect("a thing")
+    }
+
+    fn home() -> HomeSnapshot {
+        HomeSnapshot {
+            things: vec![
+                thing("/astronomy/sun", &["sun@1", "sun.transition@1"], &[]),
+                thing("/helpers/porch-light", &["helper.boolean@1", "switch@1"], &["helper.boolean@1", "switch@1"]),
+                thing("/helpers/guest-mode", &["helper.boolean@1", "switch@1"], &["helper.boolean@1", "switch@1"]),
+                thing("/home/living/lamp", &["brightness@1", "color@1"], &["brightness@1", "color@1"]),
+            ],
+            scene_ids: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_sunset_sentence_becomes_a_routine_the_hub_runs() {
+        let reading = read_sentence("At sunset, turn on the porch light", &home(), &[]).expect("understood");
+        assert_eq!(reading.when(), "At sunset");
+        assert_eq!(reading.then().len(), 1);
+        assert!(reading.then()[0].starts_with("Turn on"), "{:?}", reading.then());
+        assert!(reading.then()[0].contains("Porch Light"), "{:?}", reading.then());
+        assert_eq!(reading.wire["trigger_route"]["filter"]["schema"]["value"], "sun.transition@1");
+        assert_eq!(reading.wire["trigger_route"]["filter"]["target"]["value"], "/astronomy/sun");
+        let action = &reading.wire["emit_actions"][0];
+        assert_eq!(action["target_path"], "/helpers/porch-light");
+        assert_eq!(action["payload_override"], json!({ "on": true }));
+        assert_eq!(reading.wire["enabled"], true);
+        let lines = reading_lines(&reading);
+        assert!(lines.starts_with("Totem read this as:\n  When     At sunset\n  Then     Turn on"), "{lines}");
+    }
+
+    #[test]
+    fn a_time_a_condition_and_an_action_are_read_the_way_the_app_reads_them() {
+        let reading = read_sentence(
+            "At 10:30 pm, turn off the porch light only if guest mode is on",
+            &home(),
+            &[],
+        )
+        .expect("understood");
+        assert_eq!(reading.when(), "Every day at 10:30 PM");
+        assert_eq!(reading.only_if(), ["Helpers Guest Mode is on"]);
+        assert_eq!(reading.then(), ["Turn off Helpers Porch Light"]);
+        assert_eq!(reading.wire["conditions"][0]["path"], "/helpers/guest-mode");
+        assert_eq!(reading.wire["emit_actions"][0]["payload_override"], json!({ "on": false }));
+        let lines = reading_lines(&reading);
+        assert!(lines.contains("  Only if  Helpers Guest Mode is on\n"), "{lines}");
+    }
+
+    #[test]
+    fn what_is_not_understood_is_said_in_one_sentence_and_never_guessed() {
+        let unknown = read_sentence("At sunset, turn on the patio light", &home(), &[]).unwrap_err();
+        assert!(unknown.contains("patio light"), "{unknown}");
+        assert!(unknown.ends_with("Say it another way and try again."), "{unknown}");
+
+        let nothing = read_sentence("make it nice", &home(), &[]).unwrap_err();
+        assert!(nothing.starts_with("Totem couldn't turn that into a routine."), "{nothing}");
+
+        let no_trigger = read_sentence("turn on the porch light", &home(), &[]).unwrap_err();
+        assert!(no_trigger.starts_with("Say when the routine should run"), "{no_trigger}");
+
+        let empty = read_sentence("", &home(), &[]).unwrap_err();
+        assert!(empty.ends_with('?') || empty.ends_with('.'), "{empty}");
+
+        for reason in [unknown, nothing, no_trigger] {
+            assert!(!reason.contains('\n'), "one sentence: {reason}");
+        }
+    }
+
+    #[test]
+    fn a_routine_the_hub_cannot_run_is_refused_with_its_reason() {
+        let mut no_sun = home();
+        no_sun.things.retain(|t| t.primary_path != "/home/living/lamp");
+        // Motion in a room with no motion sensor: the hub could not run it.
+        let reason = read_sentence("When there is motion in the kitchen, turn on the porch light", &no_sun, &[])
+            .unwrap_err();
+        assert!(reason.contains("kitchen") || reason.contains("Kitchen"), "{reason}");
+    }
+
+    #[test]
+    fn colours_are_left_to_the_app_for_now() {
+        let reason = read_sentence("At sunset, turn the lamp blue", &home(), &[]).unwrap_err();
+        assert!(reason.contains("colour") && reason.contains("app"), "{reason}");
+    }
+
+    #[test]
+    fn new_routines_take_the_first_free_number_like_the_app() {
+        assert_eq!(new_routine_id("Porch Light at sunset", &[]), "flow-porch-light-at-sunset-1");
+        assert_eq!(
+            new_routine_id("Porch Light at sunset", &["flow-porch-light-at-sunset-1"]),
+            "flow-porch-light-at-sunset-2"
+        );
+        assert_eq!(new_routine_id("!!!", &[]), "flow-routine-1");
+    }
+}

@@ -43,6 +43,9 @@ The first version. Totem is built from source; there are no packaged releases.
 - Actions on devices, including colors and white temperature, scenes, waits and notifications.
 - Run a routine now, with or without checking its conditions.
 - Rename a scene. Routines follow the scene by reference.
+- `totem routines add "<sentence>"` makes a routine from a sentence, read by the same reader as
+  the app, and `totem routines on`, `off` and `remove` change one. The reader is now the shared
+  `totem-routines` crate.
 
 ### The app
 

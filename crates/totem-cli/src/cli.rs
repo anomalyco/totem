@@ -95,7 +95,7 @@ pub enum Command {
     /// Disarm the alarm
     Disarm(OptionalDeviceArgs),
 
-    /// List routines, or run one now
+    /// List routines, make one from a sentence, or run, turn off or remove one
     Routines(RoutinesArgs),
 
     /// List scenes, activate one, or rename one
@@ -211,6 +211,38 @@ pub enum RoutinesCommand {
         /// Only run it if its conditions are met right now
         #[arg(long)]
         check_conditions: bool,
+    },
+    /// Make a routine from a sentence, like "At sunset, turn on the porch light"
+    Add {
+        /// The sentence, in quotes
+        #[arg(required = true, num_args = 1.., value_name = "SENTENCE")]
+        sentence: Vec<String>,
+
+        /// Save it without asking
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Delete a routine
+    Remove {
+        /// The routine's name
+        #[arg(required = true, num_args = 1.., value_name = "ROUTINE")]
+        routine: Vec<String>,
+
+        /// Remove it without asking
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Turn a routine on, so it runs when its trigger happens
+    On {
+        /// The routine's name
+        #[arg(required = true, num_args = 1.., value_name = "ROUTINE")]
+        routine: Vec<String>,
+    },
+    /// Turn a routine off; it is kept, and does not run until it is turned on
+    Off {
+        /// The routine's name
+        #[arg(required = true, num_args = 1.., value_name = "ROUTINE")]
+        routine: Vec<String>,
     },
 }
 

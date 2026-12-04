@@ -47,6 +47,7 @@ configuration, never to another `--url`. Give other computers their own token wi
 | `totem open <device>`, `totem close <device>` | A garage door, shade, blind or valve. |
 | `totem arm home\|away\|night`, `totem disarm` | The alarm. Name the alarm when you have more than one. |
 | `totem routines`, `totem routines run <routine>` | List routines, or run one now. |
+| `totem routines add "<sentence>"`, `totem routines on`, `off`, `remove <routine>` | Make a routine from a sentence; turn one on or off, or delete it. |
 | `totem scenes`, `totem scenes save <name>`, `totem scenes activate <scene>`, `totem scenes rename <scene> --to <name>` | List, save, activate or rename scenes. |
 | `totem approvals`, `totem approvals allow <id>`, `totem approvals deny <id>` | Changes waiting for your approval. |
 | `totem integrations` | Each integration and whether it is working. |
@@ -116,6 +117,10 @@ totem approvals allow 3f9c2a1b
 ### Routines and scenes
 
 ```sh
+totem routines add "At sunset, turn on the porch light"
+totem routines off "at sunset turn on the porch light"
+totem routines on "at sunset turn on the porch light"
+totem routines remove "at sunset turn on the porch light" --yes
 totem routines run "porch light for guests"
 totem routines run "porch light for guests" --check-conditions
 totem scenes save "Movie night"
@@ -128,6 +133,18 @@ keeps what devices can be set to, not readings such as the weather:
 
 ```text
 Saved Porch on: 4 settings. Bring it back with: totem scenes activate "Porch on"
+```
+
+`totem routines add` reads the sentence the way **Fill in** does in the app, against your own
+devices, prints the steps it understood and asks before it saves. `--yes` saves without asking;
+with `--json` it prints the steps as JSON. When it cannot place a word, or the hub cannot run
+what the sentence asks, it says so in one sentence, saves nothing and exits with code 2:
+
+```text
+Totem read this as:
+  When     At sunset
+  Then     Turn on Helpers Porch Light
+Saved the routine At Sunset Turn On The Porch Light 1. It is on. See it with: totem routines
 ```
 
 `--check-conditions` runs the routine only if its conditions are met, and says which one was

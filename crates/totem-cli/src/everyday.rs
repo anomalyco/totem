@@ -31,8 +31,8 @@ use crate::problem::{self, Exit, Problem};
 
 /// Where routines and scenes are managed.
 const ROUTINES_PATH: &str = "/adapters/flow";
-const ROUTINE_LIST: &str = "flow.list.request@1";
-const SCENE_LIST: &str = "scene.list.request@1";
+pub(crate) const ROUTINE_LIST: &str = "flow.list.request@1";
+pub(crate) const SCENE_LIST: &str = "scene.list.request@1";
 const SCENE_ACTIVATE: &str = "scene.activate.request@1";
 const SCENE_RENAME: &str = "scene.rename.request@1";
 const SCENE_CAPTURE: &str = "scene.capture.request@1";
@@ -48,7 +48,7 @@ pub struct Hub {
 type Done = Result<(), Problem>;
 
 impl Hub {
-    fn problem(&self, err: &ClientError) -> Problem {
+    pub(crate) fn problem(&self, err: &ClientError) -> Problem {
         problem::from_client(err, &self.conn.url, self.conn.problem.as_deref())
     }
 
@@ -85,11 +85,11 @@ fn io(err: std::io::Error) -> Problem {
     Problem::failed("output_failed", format!("Couldn't write the output: {err}."))
 }
 
-fn print<W: Write>(out: &mut W, text: &str) -> Done {
+pub(crate) fn print<W: Write>(out: &mut W, text: &str) -> Done {
     out.write_all(text.as_bytes()).map_err(io)
 }
 
-fn json_out<W: Write>(out: &mut W, value: &Value) -> Done {
+pub(crate) fn json_out<W: Write>(out: &mut W, value: &Value) -> Done {
     write_json(out, value).map_err(io)
 }
 
@@ -605,7 +605,7 @@ pub async fn disarm<W: Write, E: Write>(hub: &Hub, args: &OptionalDeviceArgs, ou
 // ---------------------------------------------------------------------------------------
 
 /// Sends one routines-engine request and returns its answer's payload.
-async fn manage(hub: &Hub, schema: &str, payload: Value, what: &str) -> Result<Value, Problem> {
+pub(crate) async fn manage(hub: &Hub, schema: &str, payload: Value, what: &str) -> Result<Value, Problem> {
     let body = SubmitRequestBody {
         path: Path::new(ROUTINES_PATH).expect("static path valid"),
         schema: SchemaName::parse(schema).expect("static schema valid"),
@@ -667,7 +667,7 @@ fn title_from_id(id: &str) -> String {
         .join(" ")
 }
 
-fn display_name(item: &Value) -> String {
+pub(crate) fn display_name(item: &Value) -> String {
     let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
     item.get("name")
         .and_then(Value::as_str)
@@ -679,7 +679,7 @@ fn display_name(item: &Value) -> String {
 
 /// The one item of `items` called `query` (by name, by id, or by name without the number the
 /// app adds to tell two routines apart), or the problem that says why there isn't one.
-fn pick_named<'a>(items: &'a [Value], query: &str, what: &str) -> Result<&'a Value, Problem> {
+pub(crate) fn pick_named<'a>(items: &'a [Value], query: &str, what: &str) -> Result<&'a Value, Problem> {
     let wanted = find::normalize(query);
     let without_number = |name: &str| {
         let trimmed = name.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end();
@@ -796,7 +796,7 @@ pub async fn routines<W: Write>(hub: &Hub, command: Option<&RoutinesCommand>, ou
         return json_out(out, &json!({ "routines": list }));
     }
     if list.is_empty() {
-        return print(out, "No routines yet. Create one in the Totem app under Routines.\n");
+        return print(out, "No routines yet. Make one with: totem routines add \"At sunset, turn on the porch light\"\n");
     }
     let rows: Vec<Vec<String>> = list
         .iter()

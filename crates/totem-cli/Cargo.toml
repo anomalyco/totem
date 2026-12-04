@@ -25,6 +25,7 @@ totem-core = { path = "../totem-core" }
 totem-daemon = { path = "../totem-daemon" }
 totem-protocol = { path = "../totem-protocol" }
 totem-registry = { path = "../totem-registry" }
+totem-routines = { path = "../totem-routines" }
 uuid.workspace = true
 
 [dev-dependencies]

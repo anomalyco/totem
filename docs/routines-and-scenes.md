@@ -19,6 +19,14 @@ You can also type what you want in plain words, such as "At sunset on weekdays, 
 patio lights", and select **Fill in**. The app fills in the steps for you to check before you
 save. It reads the sentence on your own device; no assistant is involved.
 
+From a terminal, `totem routines add` reads a sentence the same way, shows the steps and asks
+before it saves. `totem routines off`, `on` and `remove` change one later. See
+[The command line](cli.md#routines-and-scenes).
+
+```sh
+totem routines add "At sunset on weekdays, turn on the patio lights"
+```
+
 ### When
 
 Pick what starts the routine:
