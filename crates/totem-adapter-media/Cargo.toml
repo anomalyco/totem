@@ -8,13 +8,18 @@ description = "Totem integration for media players with a web control interface.
 
 [features]
 default = ["host"]
-host = ["totem-adapter-sdk/interpreter", "dep:totem-adapter-vault"]
+host = [
+    "totem-adapter-sdk/interpreter",
+    "dep:async-trait",
+    "dep:tokio",
+    "dep:totem-adapter-vault",
+]
 
 [dependencies]
-async-trait.workspace = true
+async-trait = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, optional = true }
 totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }
 totem-adapter-vault = { path = "../totem-adapter-vault", optional = true }
 

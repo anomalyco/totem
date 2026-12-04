@@ -461,11 +461,17 @@ fn host_module_is_the_only_feature_gated_surface() {
         manifest.contains("default = [\"host\"]"),
         "the daemon expects the host surface by default"
     );
-    assert!(
-        manifest
-            .contains("host = [\"totem-adapter-sdk/interpreter\", \"dep:totem-adapter-vault\"]"),
-        "the host feature brings exactly the interpreter and the vault"
-    );
+    for enabled in [
+        "\"totem-adapter-sdk/interpreter\"",
+        "\"dep:async-trait\"",
+        "\"dep:tokio\"",
+        "\"dep:totem-adapter-vault\"",
+    ] {
+        assert!(
+            manifest.contains(enabled),
+            "the host feature brings the interpreter, the runtime and the vault: {enabled}"
+        );
+    }
 }
 
 #[test]
