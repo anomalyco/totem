@@ -12,11 +12,13 @@ One topic per page. Start at the top if this is your first time.
 
 ## Your home
 
-- [Add your first devices](adding-devices.md): turn on an integration in the configuration file.
+- [Add your first devices](adding-devices.md): add an integration from the app, or in the
+  configuration file.
 - [Integrations reference](integrations.md): every built-in integration, what you need and a
   working example.
 - [Apple Home](apple-home.md): show your devices in the Home app on iPhone, iPad and Mac.
 - [Routines and scenes](routines-and-scenes.md): let your home act on its own.
+- [The command line](cli.md): control your home from a terminal with `totem`.
 
 ## Keep it running
 

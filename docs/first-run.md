@@ -84,6 +84,9 @@ Integrations that will start (1):
 `Web app ... not installed` means the hub did not find the app's files; see
 [Install from source](install.md#add-the-web-app).
 
+From a terminal on the same computer, `totem status` shows the hub at a glance. It needs no
+flags there. See [The command line](cli.md).
+
 ## Next
 
 [Add your first devices](adding-devices.md).
