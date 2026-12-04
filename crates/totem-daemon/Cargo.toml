@@ -109,6 +109,7 @@ rustls-pemfile = "2"
 url.workspace = true
 
 [dev-dependencies]
+regex.workspace = true
 reqwest = { workspace = true, features = ["json"] }
 tokio = { workspace = true, features = ["test-util"] }
 
