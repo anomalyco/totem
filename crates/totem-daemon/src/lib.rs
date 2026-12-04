@@ -27,6 +27,7 @@ pub mod integrations;
 pub mod locate;
 pub mod logging;
 pub mod managed;
+pub(crate) mod rooms;
 pub mod runtime;
 pub mod serial_ports;
 pub mod supervise;

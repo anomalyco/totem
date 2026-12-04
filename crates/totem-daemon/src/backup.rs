@@ -80,6 +80,7 @@ const NONCE_LEN: usize = 12;
 const AEAD_TAG_LEN: usize = 16;
 
 const CONFIG_ENTRY: &str = "config/totem.toml";
+const ROOMS_ENTRY: &str = "config/rooms.toml";
 const STATE_DB_ENTRY: &str = "state/state.db";
 const FLOWS_ENTRY: &str = "flows/flows.json";
 const VAULT_ENTRY: &str = "vault/vault.bin";
@@ -213,6 +214,8 @@ impl BackupKdfParams {
 pub struct BackupCreateRequest {
     /// Configuration document to include.
     pub config_path: Option<PathBuf>,
+    /// The home's rooms (`rooms.toml` in the configuration tree) to include.
+    pub rooms_path: Option<PathBuf>,
     /// SQLite state database to snapshot.
     pub state_db_path: Option<PathBuf>,
     /// Active Flow definitions to include.
@@ -237,6 +240,9 @@ pub struct BackupManifest {
     pub created_at: DateTime<Utc>,
     /// Whether a configuration document is bundled.
     pub has_config: bool,
+    /// Whether the home's rooms (`rooms.toml`) are bundled. Older backups have none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_rooms: bool,
     /// Whether a state database snapshot is bundled.
     pub has_state_db: bool,
     /// Number of bundled Flow definitions.
@@ -258,6 +264,8 @@ pub struct BackupManifest {
 pub struct BackupRestoreTargets {
     /// Destination for the configuration document.
     pub config_path: Option<PathBuf>,
+    /// Destination for the home's rooms (`rooms.toml`).
+    pub rooms_path: Option<PathBuf>,
     /// Destination for the restored SQLite state database.
     pub state_db_path: Option<PathBuf>,
     /// Destination for the sealed Vault file.
@@ -297,6 +305,8 @@ struct ArchiveHeader {
 struct BackupBundle {
     manifest: BackupManifest,
     config_toml: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rooms_toml: Option<String>,
     state_db_b64: Option<String>,
     active_flows: Vec<FlowSpec>,
     vault_b64: Option<String>,
@@ -323,6 +333,18 @@ pub fn create_encrypted_backup(
                 entry: CONFIG_ENTRY.to_string(),
             })?;
             entries_sha256.insert(CONFIG_ENTRY.to_string(), sha256_hex(text.as_bytes()));
+            Some(text)
+        }
+        None => None,
+    };
+
+    let rooms_toml = match &req.rooms_path {
+        Some(path) => {
+            let bytes = read_entry(path, &mut budget)?;
+            let text = String::from_utf8(bytes).map_err(|_| BackupError::InvalidUtf8 {
+                entry: ROOMS_ENTRY.to_string(),
+            })?;
+            entries_sha256.insert(ROOMS_ENTRY.to_string(), sha256_hex(text.as_bytes()));
             Some(text)
         }
         None => None,
@@ -385,6 +407,7 @@ pub fn create_encrypted_backup(
         version: BACKUP_ARCHIVE_VERSION,
         created_at,
         has_config: config_toml.is_some(),
+        has_rooms: rooms_toml.is_some(),
         has_state_db: state_db_bytes.is_some(),
         flow_count: req.active_flows.len(),
         has_vault: vault_bytes.is_some(),
@@ -396,6 +419,7 @@ pub fn create_encrypted_backup(
     let bundle = BackupBundle {
         manifest: manifest.clone(),
         config_toml,
+        rooms_toml,
         state_db_b64: state_db_bytes.as_deref().map(|bytes| BASE64.encode(bytes)),
         active_flows: req.active_flows.clone(),
         vault_b64: vault_bytes.as_deref().map(|bytes| BASE64.encode(bytes)),
@@ -585,6 +609,7 @@ fn open_archive(archive_path: &Path, passphrase: &[u8]) -> Result<OpenedArchive,
         ));
     }
     if manifest.has_config != bundle.config_toml.is_some()
+        || manifest.has_rooms != bundle.rooms_toml.is_some()
         || manifest.has_state_db != bundle.state_db_b64.is_some()
         || manifest.has_vault != bundle.vault_b64.is_some()
         || manifest.has_homekit_pairings != bundle.homekit_pairings_b64.is_some()
@@ -600,6 +625,9 @@ fn open_archive(archive_path: &Path, passphrase: &[u8]) -> Result<OpenedArchive,
     let mut computed: BTreeMap<String, String> = BTreeMap::new();
     if let Some(text) = &bundle.config_toml {
         computed.insert(CONFIG_ENTRY.to_string(), sha256_hex(text.as_bytes()));
+    }
+    if let Some(text) = &bundle.rooms_toml {
+        computed.insert(ROOMS_ENTRY.to_string(), sha256_hex(text.as_bytes()));
     }
 
     let state_db_bytes = match &bundle.state_db_b64 {
@@ -672,6 +700,16 @@ pub fn restore_encrypted_backup(
             .config_path
             .as_ref()
             .ok_or_else(|| BackupError::MissingTarget(CONFIG_ENTRY.to_string()))?;
+        ensure_safe_target(path)?;
+        Some(path)
+    } else {
+        None
+    };
+    let rooms_target = if bundle.rooms_toml.is_some() {
+        let path = targets
+            .rooms_path
+            .as_ref()
+            .ok_or_else(|| BackupError::MissingTarget(ROOMS_ENTRY.to_string()))?;
         ensure_safe_target(path)?;
         Some(path)
     } else {
@@ -752,6 +790,11 @@ pub fn restore_encrypted_backup(
     let mut restored_files = Vec::new();
 
     if let (Some(text), Some(path)) = (&bundle.config_toml, config_target) {
+        write_atomic_private(path, text.as_bytes())?;
+        restored_files.push(path.clone());
+    }
+
+    if let (Some(text), Some(path)) = (&bundle.rooms_toml, rooms_target) {
         write_atomic_private(path, text.as_bytes())?;
         restored_files.push(path.clone());
     }
@@ -1225,6 +1268,26 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     const PASSPHRASE: &[u8] = b"correct horse battery staple";
+    const ROOMS_FIXTURE: &str = "[[rooms]]\nid = \"kitchen\"\nname = \"Kitchen\"\nthing_paths = [\"/shelly/plug\"]\n";
+
+    #[test]
+    fn a_manifest_from_before_rooms_were_backed_up_still_reads() {
+        let older = serde_json::json!({
+            "version": BACKUP_ARCHIVE_VERSION,
+            "created_at": "2026-01-01T00:00:00Z",
+            "has_config": true,
+            "has_state_db": false,
+            "flow_count": 0,
+            "has_vault": false,
+            "has_homekit_pairings": false,
+            "extra_key_files": [],
+            "entries_sha256": {}
+        });
+        let manifest: BackupManifest = serde_json::from_value(older.clone()).expect("older manifest");
+        assert!(!manifest.has_rooms);
+        // A backup without rooms is written exactly as before, so older hubs read it too.
+        assert_eq!(serde_json::to_value(&manifest).expect("serialise"), older);
+    }
 
     fn cheap_kdf() -> BackupKdfParams {
         BackupKdfParams::new(1024, 1, 1).expect("valid cheap KDF parameters")
@@ -1302,8 +1365,12 @@ mod tests {
         let key_path = dir.join("lutron-client.pem");
         std::fs::write(&key_path, b"private-key-material").expect("write key");
 
+        let rooms_path = dir.join("rooms.toml");
+        std::fs::write(&rooms_path, ROOMS_FIXTURE).expect("write rooms");
+
         let request = BackupCreateRequest {
             config_path: Some(config_path),
+            rooms_path: Some(rooms_path),
             state_db_path: Some(state_db),
             active_flows: vec![sample_flow()],
             vault_path: Some(vault_path),
@@ -1324,6 +1391,7 @@ mod tests {
             create_encrypted_backup(&request, PASSPHRASE, &archive).expect("create backup");
         assert_eq!(manifest.version, BACKUP_ARCHIVE_VERSION);
         assert!(manifest.has_config);
+        assert!(manifest.has_rooms);
         assert!(manifest.has_state_db);
         assert!(manifest.has_vault);
         assert!(manifest.has_homekit_pairings);
@@ -1332,7 +1400,7 @@ mod tests {
             manifest.extra_key_files,
             vec!["lutron-client.pem".to_string()]
         );
-        assert_eq!(manifest.entries_sha256.len(), 6);
+        assert_eq!(manifest.entries_sha256.len(), 7);
 
         let bytes = std::fs::read(&archive).expect("read archive");
         assert!(bytes.starts_with(BACKUP_ARCHIVE_MAGIC));
@@ -1340,6 +1408,7 @@ mod tests {
         let restore_dir = temp_dir("roundtrip-dst");
         let targets = BackupRestoreTargets {
             config_path: Some(restore_dir.join("totem.toml")),
+            rooms_path: Some(restore_dir.join("rooms.toml")),
             state_db_path: Some(restore_dir.join("state.db")),
             vault_path: Some(restore_dir.join("vault.bin")),
             homekit_pairing_path: Some(restore_dir.join("pairings.bin")),
@@ -1352,11 +1421,15 @@ mod tests {
         assert_eq!(report.manifest, manifest);
         assert_eq!(report.restored_flows.len(), 1);
         assert_eq!(report.restored_flows[0].id, "notify");
-        assert_eq!(report.restored_files.len(), 5);
+        assert_eq!(report.restored_files.len(), 6);
 
         assert_eq!(
             std::fs::read_to_string(restore_dir.join("totem.toml")).expect("config"),
             "[daemon]\nbus_id = \"home\"\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(restore_dir.join("rooms.toml")).expect("rooms"),
+            ROOMS_FIXTURE
         );
         assert_eq!(read_marker(&restore_dir.join("state.db")), "from-backup");
         assert_eq!(
@@ -1411,6 +1484,7 @@ mod tests {
 
         let request = BackupCreateRequest {
             config_path: None,
+            rooms_path: None,
             state_db_path: Some(state_db.clone()),
             active_flows: Vec::new(),
             vault_path: None,
@@ -1530,6 +1604,7 @@ mod tests {
         for bad in ["../escape.pem", "..", ".", "a/b.pem", "a\\b.pem", ""] {
             let request = BackupCreateRequest {
                 config_path: None,
+                rooms_path: None,
                 state_db_path: None,
                 active_flows: Vec::new(),
                 vault_path: None,
@@ -1564,6 +1639,7 @@ mod tests {
             version: BACKUP_ARCHIVE_VERSION,
             created_at: Utc::now(),
             has_config: true,
+            has_rooms: false,
             has_state_db: false,
             flow_count: 0,
             has_vault: false,

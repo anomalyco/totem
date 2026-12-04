@@ -56,7 +56,6 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use totem_adapter_sdk::totem_core::{Path, PathGlob, SchemaName};
-use totem_routines::rooms::{HomeLayout, LayoutRoom};
 
 /// Maximum length, in bytes, of an id slug.
 pub const MAX_ID_LEN: usize = 64;
@@ -468,67 +467,6 @@ pub struct RoomsConfig {
 }
 
 impl RoomsConfig {
-    /// What the person set, as the shared [`HomeLayout`]: rooms in their order, where each
-    /// device was put (`None` for no room) and the names given to devices. A room's
-    /// `friendly_names` count as names given to its devices; `device_names` wins over them.
-    pub fn to_layout(&self) -> HomeLayout {
-        let mut layout = HomeLayout::default();
-        for room in &self.rooms {
-            layout.rooms.push(LayoutRoom {
-                id: room.id.clone(),
-                name: room.name.clone(),
-            });
-            for path in &room.thing_paths {
-                layout
-                    .device_rooms
-                    .insert(path.clone(), Some(room.id.clone()));
-            }
-            for (path, name) in &room.friendly_names {
-                layout.device_names.insert(path.clone(), name.clone());
-            }
-        }
-        for path in &self.no_room {
-            layout.device_rooms.insert(path.clone(), None);
-        }
-        for (path, name) in &self.device_names {
-            layout.device_names.insert(path.clone(), name.clone());
-        }
-        layout
-    }
-
-    /// Replaces the rooms, where devices were put and their names with `layout`.
-    ///
-    /// Zones keep only the rooms that still exist, and a zone left with none is dropped.
-    /// Names move to `device_names`, so a room's `friendly_names` end up empty.
-    pub fn set_layout(&mut self, layout: &HomeLayout) {
-        let mut rooms: Vec<Room> = layout
-            .rooms
-            .iter()
-            .map(|room| Room::new(room.id.clone(), room.name.clone()))
-            .collect();
-        let mut no_room = Vec::new();
-        for (path, room_id) in &layout.device_rooms {
-            match room_id {
-                None => no_room.push(path.clone()),
-                Some(id) => {
-                    if let Some(room) = rooms.iter_mut().find(|room| &room.id == id) {
-                        room.thing_paths.push(path.clone());
-                    }
-                }
-            }
-        }
-        let ids: BTreeSet<&str> = rooms.iter().map(|room| room.id.as_str()).collect();
-        let mut zones = std::mem::take(&mut self.zones);
-        for zone in &mut zones {
-            zone.room_ids.retain(|id| ids.contains(id.as_str()));
-        }
-        zones.retain(|zone| !zone.room_ids.is_empty());
-        self.zones = zones;
-        self.rooms = rooms;
-        self.no_room = no_room;
-        self.device_names = layout.device_names.clone();
-    }
-
     /// Validates every room, every zone and the cross-document invariants.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.rooms.len() > MAX_ROOMS {
@@ -3394,58 +3332,18 @@ token = "${HOME_TOKEN}"
     }
 
     #[test]
-    fn the_rooms_document_carries_the_persons_layout() {
-        use totem_routines::rooms::{HomeLayout, LayoutRoom};
-        let mut layout = HomeLayout {
-            rooms: vec![
-                LayoutRoom { id: "zebra".into(), name: "Zebra".into() },
-                LayoutRoom { id: "kitchen".into(), name: "Kitchen".into() },
-            ],
-            ..HomeLayout::default()
-        };
-        layout.device_rooms.insert("/shelly/kitchen-plug".into(), Some("kitchen".into()));
-        layout.device_rooms.insert("/helpers/guest-mode".into(), None);
-        layout.device_names.insert("/helpers/guest-mode".into(), "Guest mode".into());
-
-        let mut config = RoomsConfig {
-            zones: vec![ZoneConfig::with_rooms(
-                "downstairs",
-                "Downstairs",
-                ["kitchen".to_string(), "gone".to_string()],
-            )],
-            ..RoomsConfig::default()
-        };
-        config.set_layout(&layout);
-        config.validate().expect("valid");
-        assert_eq!(config.to_layout(), layout);
-        assert_eq!(config.zones[0].room_ids, vec!["kitchen".to_string()]);
-        round_trip(&config);
-
-        let text = toml::to_string(&config).expect("serialise");
-        let zebra = text.find("Zebra").expect("zebra");
-        let kitchen = text.find("\"Kitchen\"").expect("kitchen");
-        assert!(zebra < kitchen, "rooms keep the order they were created in:\n{text}");
-
+    fn a_tree_without_devices_set_writes_as_before() {
         let older = RoomsConfig {
             rooms: vec![Room::new("kitchen", "Kitchen")],
             ..RoomsConfig::default()
         };
-        assert!(!toml::to_string(&older).unwrap().contains("no_room"));
-    }
-
-    #[test]
-    fn friendly_names_count_as_device_names() {
-        let mut room = Room::new("kitchen", "Kitchen");
-        room.thing_paths.push("/home/kitchen/kettle".into());
-        room.friendly_names
-            .insert("/home/kitchen/kettle".into(), "Kettle".into());
-        let config = RoomsConfig { rooms: vec![room], ..RoomsConfig::default() };
-        let layout = config.to_layout();
-        assert_eq!(layout.device_names.get("/home/kitchen/kettle").map(String::as_str), Some("Kettle"));
-        let mut rewritten = config.clone();
-        rewritten.set_layout(&layout);
-        assert!(rewritten.rooms[0].friendly_names.is_empty());
-        assert_eq!(rewritten.to_layout(), layout);
+        let text = toml::to_string(&older).unwrap();
+        assert!(!text.contains("no_room") && !text.contains("device_names"), "{text}");
+        let mut set = older.clone();
+        set.no_room.push("/helpers/guest-mode".into());
+        set.device_names.insert("/helpers/guest-mode".into(), "Guest mode".into());
+        set.validate().expect("valid");
+        round_trip(&set);
     }
 
     #[test]

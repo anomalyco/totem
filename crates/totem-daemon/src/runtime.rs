@@ -40,7 +40,7 @@ use totem_adapter_camera::{
 };
 use totem_adapter_cast::{build_cast_adapter, CastConfig, CastDeviceEndpoint};
 use totem_adapter_clock::{build_clock_adapter, ClockConfig, ClockDriver, TickSchedule};
-use totem_adapter_config::{ConfigAdapter, ConfigAdapterConfig};
+use totem_adapter_config::{ConfigAdapter, ConfigAdapterConfig, ConfigStore};
 use totem_adapter_diagnostics::{build_diagnostics_app, DiagnosticsConfig, LivenessPolicy};
 use totem_adapter_discovery::{
     DiscoveryAdapter, DiscoveryAdapterConfig, DiscoveryListener, UdpMdnsListener, UdpSsdpListener,
@@ -151,7 +151,7 @@ use totem_core::{
     SafetyClass, SandboxCapability, SchemaName, SchemaPattern, SubscriberClass, Supervisor,
 };
 use totem_protocol::ApiErrorResponse;
-use totem_server::{build_router_with_ui, hub_view_grants, UiAssets};
+use totem_server::{hub_view_grants, UiAssets};
 use tower::limit::ConcurrencyLimitLayer;
 use url::Url;
 use zeroize::Zeroizing;
@@ -498,6 +498,8 @@ struct IntegrationContext {
     config: std::sync::RwLock<Arc<DaemonConfig>>,
     vault_store: Option<Arc<VaultStore>>,
     ha_bridge: Arc<StdMutex<Option<HaBridgeStartup>>>,
+    /// The one store for the home's configuration tree, shared with the rooms routes.
+    config_store: Option<Arc<ConfigStore>>,
 }
 
 impl IntegrationContext {
@@ -986,8 +988,14 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
         "energy" => start_energy_adapter(supervisor, grants, section!(energy)),
         "weather" => start_weather_adapter(supervisor, grants, section!(weather), vault),
         "config" => {
-            start_config_adapter(supervisor, grants, section!(config), &config.daemon.data_dir)
-                .await
+            start_config_adapter(
+                supervisor,
+                grants,
+                section!(config),
+                &config.daemon.data_dir,
+                ctx.config_store.clone(),
+            )
+            .await
         }
         "backup" => {
             start_backup_adapter(supervisor, grants, section!(backup), &config.daemon.data_dir)
@@ -1373,12 +1381,45 @@ impl DaemonRuntime {
             );
         }
         let ha_bridge: Arc<StdMutex<Option<HaBridgeStartup>>> = Arc::new(StdMutex::new(None));
+        // Rooms live in the home's configuration tree. The hub opens its one store here and
+        // shares it with the configuration integration; a tree that cannot be opened leaves
+        // the hub running with rooms read-only from what devices suggest.
+        let config_root = configuration_root(&config);
+        let config_store = match ConfigStore::open(&config_root) {
+            Ok(store) => Some(Arc::new(store)),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Couldn't open the home's rooms in {}. Rooms can't be changed until the hub can open them.",
+                    config_root.display()
+                );
+                None
+            }
+        };
+        let hub_rooms = match config_store.as_ref() {
+            Some(store) => match crate::rooms::HubRooms::open(Arc::clone(store), Arc::clone(&state_store)) {
+                Ok((rooms, layout)) => {
+                    start_guarded_root_adapter(
+                        &supervisor,
+                        grants.as_ref(),
+                        Arc::new(crate::rooms::HomeLayoutAdapter::new(layout)?) as Arc<dyn Adapter>,
+                    )?;
+                    Some(Arc::new(rooms))
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Couldn't read the home's rooms. Fix or remove rooms.toml, then restart the hub.");
+                    None
+                }
+            },
+            None => None,
+        };
         let context = Arc::new(IntegrationContext {
             supervisor: Arc::clone(&supervisor),
             grants: Arc::clone(&grants),
             config: std::sync::RwLock::new(Arc::new(config.clone())),
             vault_store: vault_store.clone(),
             ha_bridge: Arc::clone(&ha_bridge),
+            config_store: config_store.clone(),
         });
         let started_principals: Arc<
             StdMutex<BTreeMap<&'static str, std::collections::BTreeSet<PrincipalId>>>,
@@ -1442,7 +1483,8 @@ impl DaemonRuntime {
             )
             .map_err(|err| http_failed(bind_addr, err.into()))?
             .with_ui(web_app.assets())
-            .with_integration_admin(Arc::new(admin)),
+            .with_integration_admin(Arc::new(admin))
+            .with_rooms(hub_rooms.map(|rooms| rooms as Arc<dyn totem_server::RoomsStore>)),
         );
         let mut bound_addr = http_adapter.bound_addr_watcher();
         let http_principal = start_guarded_root_adapter(
@@ -2801,19 +2843,33 @@ fn egress_rule_from(allowed_hosts: &[String], allowed_cidrs: &[String]) -> Egres
     }
 }
 
+/// The home's configuration tree: `[config] root`, or `<data_dir>/config`.
+pub fn configuration_root(config: &DaemonConfig) -> std::path::PathBuf {
+    config
+        .config
+        .as_ref()
+        .and_then(|section| section.root.clone())
+        .unwrap_or_else(|| config.daemon.data_dir.join("config"))
+}
+
 async fn start_config_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     section: &crate::config::ConfigAdapterSection,
     data_dir: &FsPath,
+    shared: Option<Arc<ConfigStore>>,
 ) -> Result<(), DaemonError> {
     let root = section
         .root
         .clone()
         .unwrap_or_else(|| data_dir.join("config"));
+    let config = ConfigAdapterConfig::new(root);
     let adapter = Arc::new(
-        ConfigAdapter::new(ConfigAdapterConfig::new(root))
-            .map_err(|err| adapter_failed("config", err))?,
+        match shared {
+            Some(store) => ConfigAdapter::with_store(config, store),
+            None => ConfigAdapter::new(config),
+        }
+        .map_err(|err| adapter_failed("config", err))?,
     );
     let principal =
         start_guarded_root_adapter(supervisor, grants, Arc::clone(&adapter) as Arc<dyn Adapter>)?;
@@ -4551,6 +4607,7 @@ pub struct DaemonHttpAdapter {
     root_token_sha256: [u8; 32],
     ui: UiAssets,
     integration_admin: Option<Arc<dyn totem_server::IntegrationAdmin>>,
+    rooms: Option<Arc<dyn totem_server::RoomsStore>>,
     bound_addr_tx: watch::Sender<Option<SocketAddr>>,
     bound_addr_rx: watch::Receiver<Option<SocketAddr>>,
 }
@@ -4595,6 +4652,7 @@ impl DaemonHttpAdapter {
             root_token_sha256,
             ui: UiAssets::None,
             integration_admin: None,
+            rooms: None,
             bound_addr_tx,
             bound_addr_rx,
         })
@@ -4609,6 +4667,12 @@ impl DaemonHttpAdapter {
     /// Lets the app add, change and remove integrations through `admin`.
     pub fn with_integration_admin(mut self, admin: Arc<dyn totem_server::IntegrationAdmin>) -> Self {
         self.integration_admin = Some(admin);
+        self
+    }
+
+    /// Keeps rooms in `rooms`, when the hub could open them.
+    pub(crate) fn with_rooms(mut self, rooms: Option<Arc<dyn totem_server::RoomsStore>>) -> Self {
+        self.rooms = rooms;
         self
     }
 
@@ -4641,14 +4705,12 @@ impl Adapter for DaemonHttpAdapter {
             store: Arc::clone(&self.store),
             root_token_sha256: self.root_token_sha256,
         };
-        let router = match &self.integration_admin {
-            Some(admin) => totem_server::build_router_with_integration_admin(
-                ctx,
-                self.ui.clone(),
-                Arc::clone(admin),
-            ),
-            None => build_router_with_ui(ctx, self.ui.clone()),
-        }
+        let router = totem_server::build_hub_router(
+            ctx,
+            self.ui.clone(),
+            self.integration_admin.clone(),
+            self.rooms.clone(),
+        )
         .layer(from_fn_with_state(auth_state, authorize_request))
             .layer(ConcurrencyLimitLayer::new(256));
 

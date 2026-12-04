@@ -39,6 +39,7 @@ zeroize = { version = "1", features = ["derive"] }
 totem-core = { path = "../totem-core" }
 totem-protocol = { path = "../totem-protocol" }
 totem-server = { path = "../totem-server" }
+totem-routines = { path = "../totem-routines" }
 totem-adapter-sdk = { path = "../totem-adapter-sdk" }
 totem-adapter-state = { path = "../totem-adapter-state" }
 totem-adapter-recorder = { path = "../totem-adapter-recorder" }

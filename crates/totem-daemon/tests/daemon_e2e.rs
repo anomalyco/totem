@@ -1296,6 +1296,7 @@ async fn encrypted_backup_and_restore_roundtrip_preserves_all_state_and_keys() {
     let kdf = BackupKdfParams::new(4_096, 1, 1).expect("small but valid Argon2id parameters");
     let request = BackupCreateRequest {
         config_path: Some(config_path.clone()),
+        rooms_path: None,
         state_db_path: Some(state_db_path.clone()),
         active_flows: vec![flow.clone()],
         vault_path: Some(vault_path.clone()),
@@ -1319,6 +1320,7 @@ async fn encrypted_backup_and_restore_roundtrip_preserves_all_state_and_keys() {
     std::fs::create_dir_all(&restore_dir).expect("create restore directory");
     let targets = BackupRestoreTargets {
         config_path: Some(restore_dir.join("totem.toml")),
+        rooms_path: Some(restore_dir.join("rooms.toml")),
         state_db_path: Some(restore_dir.join("state.db")),
         vault_path: Some(restore_dir.join("vault.bin")),
         homekit_pairing_path: Some(restore_dir.join("homekit-pairings.json")),

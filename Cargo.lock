@@ -3684,7 +3684,6 @@ dependencies = [
  "toml",
  "totem-adapter-sdk",
  "totem-core",
- "totem-routines",
  "tracing",
  "uuid",
 ]
@@ -4773,6 +4772,7 @@ dependencies = [
  "totem-adapter-zwave",
  "totem-core",
  "totem-protocol",
+ "totem-routines",
  "totem-server",
  "tower",
  "tracing",

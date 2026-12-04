@@ -756,8 +756,11 @@ async fn run_backup_create(flag: Option<&Path>, args: BackupCreateArgs) -> CliRe
     }
 
     let pairing_store = config.homekit_pairing_store();
+    // The home's rooms, kept in the configuration tree.
+    let rooms_file = totem_daemon::runtime::configuration_root(&config).join("rooms.toml");
     let request = BackupCreateRequest {
         config_path: Some(config_path.clone()),
+        rooms_path: rooms_file.exists().then_some(rooms_file),
         state_db_path: config
             .daemon
             .state_db
@@ -815,6 +818,9 @@ fn describe_contents(manifest: &BackupManifest) -> String {
     let mut parts = Vec::new();
     if manifest.has_config {
         parts.push("configuration".to_string());
+    }
+    if manifest.has_rooms {
+        parts.push("rooms".to_string());
     }
     if manifest.has_state_db {
         parts.push("devices and rooms".to_string());
@@ -957,6 +963,7 @@ async fn run_backup_restore(flag: Option<&Path>, args: BackupRestoreArgs) -> Cli
                 .clone()
                 .unwrap_or_else(|| args.target_dir.join("totem.toml")),
         ),
+        rooms_path: Some(args.target_dir.join("rooms.toml")),
         state_db_path: Some(args.target_dir.join("state.db")),
         vault_path: Some(args.target_dir.join("vault.bin")),
         homekit_pairing_path: Some(args.target_dir.join("homekit-pairings.json")),
@@ -1156,6 +1163,7 @@ fn manifest_json(manifest: &BackupManifest) -> serde_json::Value {
         "version": manifest.version,
         "created_at": &manifest.created_at,
         "has_config": manifest.has_config,
+        "has_rooms": manifest.has_rooms,
         "has_state_db": manifest.has_state_db,
         "flow_count": manifest.flow_count,
         "has_vault": manifest.has_vault,
