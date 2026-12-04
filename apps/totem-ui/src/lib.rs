@@ -104,8 +104,8 @@ fn sample_integrations(now_ms: u64) -> Vec<serde_json::Value> {
             "message": "Could not reach the bridge at 192.0.2.10",
             "since_ms": now_ms.saturating_sub(120_000), "retry_at_ms": now_ms + 30_000
         }),
-        serde_json::json!({ "id": "caseta", "name": "Lutron Caséta", "state": "running" }),
-        serde_json::json!({ "id": "homekit", "name": "HomeKit", "state": "running" }),
+        serde_json::json!({ "id": "lutron", "name": "Lutron Caseta", "state": "running" }),
+        serde_json::json!({ "id": "homekit", "name": "Apple Home", "state": "running" }),
         serde_json::json!({ "id": "weather", "name": "Weather", "state": "stopped" }),
     ]
 }
@@ -989,7 +989,7 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("integration-hue").is_some());
         assert!(rt.find("integration-detail-hue").is_some());
-        assert!(rt.find("integration-caseta").is_some());
+        assert!(rt.find("integration-lutron").is_some());
         // No raw tables in the default Settings view.
         assert!(rt.find("adapters-table").is_none());
         assert!(rt.find("grants-table").is_none());
