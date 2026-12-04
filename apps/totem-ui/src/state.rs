@@ -3605,6 +3605,21 @@ fn apply_incoming_event(state: &mut State, event: Event) -> Vec<Effect> {
     if state.events.iter().any(|e| e.id == event.id) {
         return Vec::new();
     }
+    // A device the app has not seen yet (an integration was just added) reports in.
+    let mut refresh = if matches!(event.kind, EventKind::Fact)
+        && !is_management_traffic(&event.path, &event.schema)
+        && !state.things.iter().any(|thing| thing.primary_path == event.path)
+    {
+        crate::rooms::on_unknown_path(state, &event.path)
+    } else {
+        Vec::new()
+    };
+    refresh.extend(apply_known_event(state, event));
+    refresh
+}
+
+/// [`apply_incoming_event`] once the app knows whether the event's device is new.
+fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
     if event.path == crate::rooms::LAYOUT_PATH
         && event.schema == crate::rooms::LAYOUT_SCHEMA
         && matches!(event.kind, EventKind::Fact)

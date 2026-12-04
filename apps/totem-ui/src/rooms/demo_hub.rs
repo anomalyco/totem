@@ -81,7 +81,7 @@ fn device_json(state: &State, home: &HomeLayout, path: &str) -> Value {
 pub fn answer(state: &State, op: &RoomOp, body: Option<&Value>) -> Result<Value, AdminFailure> {
     let (mut home, placements, listed) = hub_view(state);
     match op {
-        RoomOp::Devices | RoomOp::List => Ok(Value::Null),
+        RoomOp::Paths | RoomOp::Devices | RoomOp::List => Ok(Value::Null),
         RoomOp::Create { name, .. } => {
             let room = rooms::create_room(&mut home, &listed, name).map_err(|e| layout_error(e, "room"))?;
             Ok(json!({ "room": { "id": room.id, "name": room.name, "device_count": 0 } }))

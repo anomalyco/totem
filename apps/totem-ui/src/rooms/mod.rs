@@ -152,6 +152,9 @@ pub struct Rooms {
     pub rename: Option<DeviceRename>,
     pub rename_text: TextEdit,
     pub settings: SettingsRooms,
+    /// Paths that reported in before the app knew them as devices; each one asks the hub for
+    /// its devices again once.
+    pub unknown_paths: BTreeSet<String>,
 }
 
 impl Rooms {
@@ -164,6 +167,8 @@ impl Rooms {
 /// One hub call about rooms.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoomOp {
+    /// `GET /v1/paths`, after a device the app did not know reported in.
+    Paths,
     /// `GET /v1/devices`, for each device's room and names.
     Devices,
     /// `GET /v1/rooms`.
@@ -246,6 +251,22 @@ pub fn on_connected(state: &mut State) -> Vec<Effect> {
     vec![
         call(RoomOp::Devices, AdminMethod::Get, "/v1/devices".to_owned(), None),
         call(RoomOp::List, AdminMethod::Get, "/v1/rooms".to_owned(), None),
+    ]
+}
+
+/// A fact arrived for `path`, which is not one of the devices the app knows: an integration
+/// added (here or elsewhere) has brought new devices. Reads the hub's devices again, once per
+/// path, so they show on Home and in their rooms without a reload.
+pub fn on_unknown_path(state: &mut State, path: &str) -> Vec<Effect> {
+    if state.preview_mode
+        || !matches!(state.connection, crate::state::ConnectionStatus::Connected { .. })
+        || !state.rooms.unknown_paths.insert(path.to_owned())
+    {
+        return Vec::new();
+    }
+    vec![
+        call(RoomOp::Paths, AdminMethod::Get, "/v1/paths".to_owned(), None),
+        call(RoomOp::Devices, AdminMethod::Get, "/v1/devices".to_owned(), None),
     ]
 }
 
@@ -834,6 +855,14 @@ fn note_access(state: &mut State, failure: &AdminFailure) -> Option<&'static str
 
 fn answer(state: &mut State, op: RoomOp, result: Result<Value, AdminFailure>) -> Vec<Effect> {
     match op {
+        RoomOp::Paths => {
+            if let Ok(body) = result
+                && let Ok(paths) = serde_json::from_value::<crate::protocol::PathsResponse>(body)
+            {
+                state.things = paths.paths;
+            }
+            Vec::new()
+        }
         RoomOp::Devices => {
             match result {
                 Ok(body) => {

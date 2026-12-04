@@ -540,3 +540,32 @@ fn routines_take_rooms_from_the_hub_never_from_a_path() {
     let again = crate::routine_wire::compile(&s, &spec, "study-motion", true).expect("saves again");
     assert_eq!(again["trigger_route"], wire["trigger_route"]);
 }
+
+#[test]
+fn a_device_added_while_the_app_is_open_shows_without_a_reload() {
+    let mut s = loaded();
+    // The new switch reports its state before the app knows it as a device.
+    let fact = |n: u32| match layout_event(json!({"on": false})) {
+        Msg::EventReceived(mut event) => {
+            event.id = format!("0196a1c2-0000-7000-8000-1000000000{n:02}");
+            event.path = "/helpers/away".to_owned();
+            event.schema = "switch@1".to_owned();
+            Msg::EventReceived(event)
+        }
+        _ => unreachable!(),
+    };
+    let fx = app_update(&mut s, fact(1));
+    let sent: Vec<(RoomOp, String)> = calls(&fx).into_iter().map(|c| (c.0, c.2)).collect();
+    assert_eq!(
+        sent,
+        vec![(RoomOp::Paths, "/v1/paths".to_owned()), (RoomOp::Devices, "/v1/devices".to_owned())]
+    );
+    // Asked once per new path, not on every report.
+    assert!(calls(&app_update(&mut s, fact(2))).is_empty());
+
+    let mut paths: Vec<Value> = s.things.iter().map(|t| serde_json::to_value(t).unwrap()).collect();
+    paths.push(serde_json::to_value(thing("d6", "/helpers/away", "/adapters/helpers")).unwrap());
+    hub(&mut s, RoomOp::Paths, json!({ "paths": paths }));
+    assert!(s.things.iter().any(|t| t.primary_path == "/helpers/away"));
+    assert_eq!(s.room_label_of("/helpers/away"), NO_ROOM);
+}
