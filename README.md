@@ -61,33 +61,19 @@ totem rooms
 
 You should see: each integration `Running`, and its devices by room. A device that has not reported yet shows `No data`. If not: the `Detail` column says what is wrong; see [Troubleshooting](docs/troubleshooting.md).
 
-**6. Control something, then make a routine and a scene.** Without hardware, use two switches that live in the hub and a routine that turns on Porch light when Guest mode turns on:
+**6. Control something, then make a scene and a routine.** Use the names `totem devices` shows. Without hardware, the first line adds two switches that live in the hub, Guest mode and Porch light.
 
 ```sh
-sed -i.bak '/^definitions = \[\]$/d' ~/.config/totem/totem.toml
-cat >> ~/.config/totem/totem.toml <<'EOF'
-
-[helpers]
-enabled = true
-input_booleans = [{ path = "/helpers/guest-mode", name = "Guest mode" }, { path = "/helpers/porch-light", name = "Porch light" }]
-
-[[flows.definitions]]
-id = "porch-light-for-guests"
-trigger_route = { filter = { target = { kind = "exact_path", value = "/helpers/guest-mode" }, schema = { kind = "exact", value = "switch@1" } }, delivery = { class = "latest", capacity = 16 } }
-filter_predicates = [{ op = "field_equals", pointer = "/on", value = true }]
-emit_actions = [{ kind = "emit_request", target_path = "/helpers/porch-light", schema = "switch@1", payload_override = { on = true } }]
-EOF
-totemd check
-pkill -x totemd; sleep 2; nohup totemd >> ~/totemd.log 2>&1 &
-sleep 5
+totem integrations add helpers --set switches.1.name="Guest mode" --set switches.2.name="Porch light"
 totem on guest mode
-totem scenes save Porch on
-totem off porch light
-totem scenes activate porch on
-totem devices
+totem scenes save Guests
+totem off guest mode
+totem scenes activate guests
+totem routines add "At sunset, turn on the porch light only if guest mode is on" --yes
+totem routines
 ```
 
-You should see: `Guest Mode is on`, then `Activated Porch on`, and `totem devices` shows both switches `On`. If not: `totemd check` names the line to fix. With real devices, use the names `totem devices` shows, and make routines in the app under **Routines**; see [Routines and scenes](docs/routines-and-scenes.md).
+You should see: `Guest Mode is on`, `Activated Guests`, then the routine's steps in words (`When     At sunset`, `Only if`, `Then`), `Saved the routine`, and the routine `On`. With real devices, put their names in the same commands: `totem on <device>`, `totem routines add "At sunset, turn on <device>"`. Without `--yes`, it shows the steps and asks first. If not: it says in one sentence which word it could not place or what the hub cannot run, and saves nothing; say it another way. More in [Routines and scenes](docs/routines-and-scenes.md).
 
 **7. Pair Apple Home.** Its bridge listens on port 51826 on the home network.
 
