@@ -21,3 +21,6 @@ tracing.workspace = true
 tokio.workspace = true
 totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }
 totem-core = { path = "../totem-core" }
+
+[lints]
+workspace = true

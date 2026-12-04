@@ -24,3 +24,6 @@ tokio.workspace = true
 # registration of one schema name that disagrees with the first, so a drift here would break
 # a host that mounts both Adapters.
 totem-adapter-camera = { path = "../totem-adapter-camera" }
+
+[lints]
+workspace = true

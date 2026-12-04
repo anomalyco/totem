@@ -8,7 +8,7 @@
 use serde::Deserialize;
 use serde_json::json;
 use totem_wasm_guest_sdk::{
-    export_adapter, host, AdapterError, AdapterResult, EventEnvelope, GuestAdapter, HttpRequest,
+    host, AdapterError, AdapterResult, EventEnvelope, GuestAdapter, HttpRequest,
     LogLevel,
 };
 
@@ -150,4 +150,11 @@ impl GuestAdapter for WeatherAdapter {
     }
 }
 
-export_adapter!(WeatherAdapter);
+// The SDK's export shims expand `unsafe`; the crate denies it everywhere else.
+#[allow(unsafe_code)]
+mod exports {
+    use super::WeatherAdapter;
+    use totem_wasm_guest_sdk::export_adapter;
+
+    export_adapter!(WeatherAdapter);
+}

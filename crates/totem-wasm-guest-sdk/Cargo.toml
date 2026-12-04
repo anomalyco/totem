@@ -10,3 +10,8 @@ description = "Toolkit for writing Totem integrations that run as WebAssembly."
 wit-bindgen = "0.57.1"
 serde.workspace = true
 serde_json.workspace = true
+
+# The one crate that cannot forbid unsafe code: wit-bindgen expands the Component Model
+# export shims as `unsafe`, so the SDK denies it and allows it only on the generated modules.
+[lints.rust]
+unsafe_code = "deny"

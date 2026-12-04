@@ -1,0 +1,14 @@
+[package]
+name = "totem-alloc-counter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "A counting global allocator for Totem's allocation tests."
+
+# Implementing `GlobalAlloc` is unsafe by definition, so this crate denies unsafe code and
+# allows it on the allocator impl alone. It keeps the unsafe out of the crates it measures,
+# which forbid it.
+[lints.rust]
+unsafe_code = "deny"

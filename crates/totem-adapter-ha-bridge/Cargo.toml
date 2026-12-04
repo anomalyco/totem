@@ -24,3 +24,6 @@ totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }
 tracing.workspace = true
 uuid.workspace = true
 webpki-roots.workspace = true
+
+[lints]
+workspace = true

@@ -21,3 +21,6 @@ totem-adapter-vault = { path = "../totem-adapter-vault", optional = true }
 [dev-dependencies]
 axum.workspace = true
 totem-adapter-vault = { path = "../totem-adapter-vault" }
+
+[lints]
+workspace = true

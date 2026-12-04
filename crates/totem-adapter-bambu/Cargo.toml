@@ -28,3 +28,6 @@ tracing = { workspace = true, optional = true }
 [dev-dependencies]
 tokio.workspace = true
 totem-adapter-vault = { path = "../totem-adapter-vault" }
+
+[lints]
+workspace = true

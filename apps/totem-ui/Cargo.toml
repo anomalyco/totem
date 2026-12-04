@@ -1,5 +1,8 @@
 [workspace]
 
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
 [package]
 name = "totem-ui"
 version = "0.1.0"
@@ -52,3 +55,6 @@ accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "bf768248
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "bf7682489c4a43f17a3208f6a2523d1848565ab3" }
 accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "bf7682489c4a43f17a3208f6a2523d1848565ab3" }
 accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "bf7682489c4a43f17a3208f6a2523d1848565ab3" }
+
+[lints]
+workspace = true

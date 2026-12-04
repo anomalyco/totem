@@ -23,3 +23,6 @@ totem-adapter-aladdin = { path = "../totem-adapter-aladdin" }
 totem-adapter-clock = { path = "../totem-adapter-clock" }
 totem-adapter-flow = { path = "../totem-adapter-flow" }
 totem-adapter-vault = { path = "../totem-adapter-vault" }
+
+[lints]
+workspace = true

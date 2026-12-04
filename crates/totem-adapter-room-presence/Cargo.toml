@@ -21,3 +21,6 @@ tokio.workspace = true
 # Only used by the simulated end-to-end tests, to register the real `ble.advertisement@1`
 # descriptor this Adapter consumes. The production crate does not depend on the BLE Adapter.
 totem-adapter-ble = { path = "../totem-adapter-ble" }
+
+[lints]
+workspace = true

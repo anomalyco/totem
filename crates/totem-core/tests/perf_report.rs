@@ -7,72 +7,18 @@
 //! The numbers printed here are the regression signal for hot-path allocation work:
 //! allocations per emitted event must stay O(1) in the number of subscribers.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use serde_json::json;
+use totem_alloc_counter::{measure_allocations, CountingAllocator};
 use totem_core::{
     BusAction, DeliveryClass, Event, EventBus, Grant, GrantEffect, GrantTarget, Origin, Path,
     PathGlob, PrincipalId, PrincipalKind, Route, RouteFilter, Schema, SchemaName, SchemaPattern,
     SubscriberClass,
 };
 
-// ---------------------------------------------------------------------------
-// Lightweight counting global allocator (zero dependencies).
-// ---------------------------------------------------------------------------
-
-struct CountingAllocator;
-
-static ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
-static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
-static COUNTING_ENABLED: AtomicBool = AtomicBool::new(false);
-
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if COUNTING_ENABLED.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-            ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
-        }
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if COUNTING_ENABLED.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-            ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
-        }
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if COUNTING_ENABLED.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-            ALLOC_BYTES.fetch_add(new_size as u64, Ordering::Relaxed);
-        }
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
-
 #[global_allocator]
 static GLOBAL_ALLOCATOR: CountingAllocator = CountingAllocator;
-
-/// Runs `f` with allocation counting enabled and returns `(allocations, bytes)`.
-fn measure_allocations<F: FnOnce()>(f: F) -> (u64, u64) {
-    let allocs_before = ALLOC_COUNT.load(Ordering::Relaxed);
-    let bytes_before = ALLOC_BYTES.load(Ordering::Relaxed);
-    COUNTING_ENABLED.store(true, Ordering::Relaxed);
-    f();
-    COUNTING_ENABLED.store(false, Ordering::Relaxed);
-    (
-        ALLOC_COUNT.load(Ordering::Relaxed) - allocs_before,
-        ALLOC_BYTES.load(Ordering::Relaxed) - bytes_before,
-    )
-}
 
 fn path(raw: &str) -> Path {
     Path::new(raw).unwrap()

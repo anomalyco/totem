@@ -26,3 +26,6 @@ zeroize = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 totem-core = { path = "../totem-core" }
+
+[lints]
+workspace = true

@@ -23,5 +23,9 @@ utoipa.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+totem-alloc-counter = { path = "../totem-alloc-counter" }
 regex.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

@@ -38,3 +38,6 @@ tokio-tungstenite = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
+
+[lints]
+workspace = true

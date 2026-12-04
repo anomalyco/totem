@@ -30,3 +30,6 @@ uuid.workspace = true
 tempfile = "3"
 totem-adapter-flow = { path = "../totem-adapter-flow" }
 totem-server = { path = "../totem-server" }
+
+[lints]
+workspace = true

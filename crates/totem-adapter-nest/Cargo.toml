@@ -33,3 +33,6 @@ axum.workspace = true
 chrono.workspace = true
 tokio.workspace = true
 totem-adapter-vault = { path = "../totem-adapter-vault" }
+
+[lints]
+workspace = true

@@ -111,3 +111,6 @@ url.workspace = true
 [dev-dependencies]
 reqwest = { workspace = true, features = ["json"] }
 tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

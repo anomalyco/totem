@@ -28,3 +28,6 @@ totem-adapter-homekit-controller = { path = "../totem-adapter-homekit-controller
 
 [dev-dependencies]
 axum.workspace = true
+
+[lints]
+workspace = true

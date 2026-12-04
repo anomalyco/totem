@@ -25,3 +25,6 @@ rcgen = { version = "0.13", features = ["x509-parser"] }
 rustls.workspace = true
 rustls-pki-types = "1"
 tokio-rustls.workspace = true
+
+[lints]
+workspace = true

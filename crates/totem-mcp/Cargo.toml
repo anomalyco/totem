@@ -24,3 +24,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 totem-server = { path = "../totem-server" }
+
+[lints]
+workspace = true

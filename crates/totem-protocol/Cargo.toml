@@ -13,3 +13,6 @@ serde_json.workspace = true
 totem-core = { path = "../totem-core" }
 utoipa.workspace = true
 uuid.workspace = true
+
+[lints]
+workspace = true

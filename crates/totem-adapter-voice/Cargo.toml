@@ -29,3 +29,6 @@ reqwest = { workspace = true, features = ["stream"] }
 tokio-stream.workspace = true
 totem-adapter-recorder = { path = "../totem-adapter-recorder" }
 tower.workspace = true
+
+[lints]
+workspace = true

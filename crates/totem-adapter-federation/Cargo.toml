@@ -25,3 +25,6 @@ totem-core = { path = "../totem-core" }
 tracing.workspace = true
 uuid.workspace = true
 webpki-roots.workspace = true
+
+[lints]
+workspace = true

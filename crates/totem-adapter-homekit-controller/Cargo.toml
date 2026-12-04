@@ -23,3 +23,6 @@ tracing.workspace = true
 uuid.workspace = true
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = { version = "1", features = ["derive"] }
+
+[lints]
+workspace = true

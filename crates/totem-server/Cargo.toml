@@ -28,3 +28,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 tower.workspace = true
+
+[lints]
+workspace = true

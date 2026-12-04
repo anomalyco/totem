@@ -38,3 +38,6 @@ semver = "1"
 sha2.workspace = true
 totem-registry = { path = "../totem-registry" }
 wat = "1"
+
+[lints]
+workspace = true

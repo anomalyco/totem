@@ -38,3 +38,6 @@ totem-protocol = { path = "../totem-protocol" }
 totem-server = { path = "../totem-server" }
 # Self-signed certificates for the TLS primitives' tests.
 rcgen = "0.13"
+
+[lints]
+workspace = true

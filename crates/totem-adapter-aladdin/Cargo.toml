@@ -23,3 +23,6 @@ chrono.workspace = true
 reqwest = { workspace = true, features = ["json"] }
 tokio.workspace = true
 totem-adapter-vault = { path = "../totem-adapter-vault" }
+
+[lints]
+workspace = true

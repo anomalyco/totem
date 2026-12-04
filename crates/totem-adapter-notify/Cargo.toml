@@ -26,3 +26,6 @@ zeroize = "1"
 
 [dev-dependencies]
 axum.workspace = true
+
+[lints]
+workspace = true

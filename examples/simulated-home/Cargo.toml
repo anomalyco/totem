@@ -26,3 +26,6 @@ totem-adapter-homekit = { path = "../../crates/totem-adapter-homekit" }
 totem-core = { path = "../../crates/totem-core" }
 totem-server = { path = "../../crates/totem-server" }
 tracing.workspace = true
+
+[lints]
+workspace = true

@@ -17,6 +17,11 @@ totem-wasm-guest-sdk = { path = "../../crates/totem-wasm-guest-sdk" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+# The SDK's export shims expand `unsafe`, so the crate denies it and allows it on the one
+# module that expands them.
+[lints.rust]
+unsafe_code = "deny"
+
 [profile.release]
 opt-level = "s"
 lto = true

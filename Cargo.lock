@@ -4611,6 +4611,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-alloc-counter"
+version = "0.1.0"
+
+[[package]]
 name = "totem-cli"
 version = "0.1.0"
 dependencies = [
@@ -4667,6 +4671,7 @@ dependencies = [
  "subtle",
  "thiserror 2.0.21",
  "tokio",
+ "totem-alloc-counter",
  "utoipa",
  "uuid",
 ]

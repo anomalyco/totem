@@ -25,3 +25,6 @@ tokio.workspace = true
 # crate's `media_player@1` descriptor is identical to the one the media adapter registers. The
 # core refuses a second registration of one schema name that disagrees with the first.
 totem-adapter-media = { path = "../totem-adapter-media", features = ["host"] }
+
+[lints]
+workspace = true

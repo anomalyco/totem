@@ -26,3 +26,6 @@ webpki-roots.workspace = true
 
 [dev-dependencies]
 totem-core = { path = "../totem-core" }
+
+[lints]
+workspace = true
