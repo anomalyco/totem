@@ -3,6 +3,8 @@
 //! 2. ZERO Rule 10 banned vocabulary (`plugin`, `integration`, `entity`, `device`) in `crates/totem-core/src/**`.
 //! 3. ZERO disk I/O (`std::fs`, `tokio::fs`) in `crates/totem-core/src/**`.
 //! 4. ZERO dependencies on any adapter crate in `crates/totem-core/Cargo.toml`.
+//! 5. ZERO storage, HTTP server or UI crate anywhere in the core's normal dependency tree, and
+//!    no other Totem crate in it.
 
 use std::path::{Path, PathBuf};
 
@@ -140,4 +142,51 @@ fn rules_gate_core_stores_nothing_on_disk_and_has_no_adapter_deps() {
             }
         }
     }
+}
+
+/// Crates that store data, serve HTTP or draw a UI. The core stores nothing and has no UI
+/// (RULES.md 6 and 9); persistence, the API server and the apps are adapters around it.
+const FORBIDDEN_IN_CORE_TREE: &[&str] = &[
+    // storage
+    "rusqlite", "libsqlite3-sys", "sqlx", "sled", "redb", "diesel", "rocksdb", "heed", "lmdb",
+    "sea-orm", "postgres", "tokio-postgres", "mysql", "mongodb", "redis", "fjall",
+    // HTTP servers and clients
+    "axum", "hyper", "warp", "actix-web", "rocket", "tide", "tower-http", "poem", "salvo",
+    "tiny_http", "reqwest", "ureq",
+    // UI
+    "rune", "rune-kit", "egui", "eframe", "iced", "slint", "gtk", "tauri", "wry", "winit",
+    "ratatui", "crossterm", "dioxus", "leptos", "yew", "wasm-bindgen",
+];
+
+#[test]
+fn rules_gate_core_pulls_in_no_storage_http_server_or_ui_crate() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let output = std::process::Command::new(cargo)
+        .args(["tree", "--locked", "--offline", "-p", "totem-core", "-e", "normal,build"])
+        .args(["--prefix", "none", "--format", "{p}"])
+        .current_dir(&manifest_dir)
+        .output()
+        .expect("cargo tree runs");
+    assert!(
+        output.status.success(),
+        "cargo tree failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let tree = String::from_utf8(output.stdout).expect("utf-8");
+    let crates: std::collections::BTreeSet<&str> =
+        tree.lines().filter_map(|line| line.split_whitespace().next()).collect();
+    assert!(crates.contains("serde"), "the gate does not see the dependency tree: {crates:?}");
+
+    let forbidden: Vec<&str> = crates
+        .iter()
+        .copied()
+        .filter(|name| {
+            FORBIDDEN_IN_CORE_TREE.contains(name) || (name.starts_with("totem-") && *name != "totem-core")
+        })
+        .collect();
+    assert!(
+        forbidden.is_empty(),
+        "RULES.md 6 and 9: totem-core must not depend, even transitively, on {forbidden:?}"
+    );
 }
