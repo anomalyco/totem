@@ -5,6 +5,7 @@ pub mod approvals;
 pub mod devices;
 pub mod integration_admin;
 pub mod integrations;
+pub mod rooms;
 pub mod ui;
 
 use std::collections::BTreeMap;
@@ -53,6 +54,7 @@ use uuid::Uuid;
 
 use crate::approvals::{ApprovalIndex, InFlightRequests};
 pub use crate::integration_admin::{AdminError, AdminResult, IntegrationAdmin};
+pub use crate::rooms::RoomsStore;
 pub use crate::ui::UiAssets;
 
 /// Largest request body accepted (JSON commands and events are small).
@@ -229,6 +231,9 @@ struct AppState {
     ui: Arc<UiAssets>,
     approvals: Arc<ApprovalTracker>,
     integration_admin: Option<Arc<dyn IntegrationAdmin>>,
+    rooms: Option<Arc<dyn RoomsStore>>,
+    /// Serializes changes to rooms: each reads the layout, changes it and keeps it.
+    rooms_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Remembers announced `grant.ask@1` facts so `GET /v1/approvals` can list them later.
@@ -356,12 +361,12 @@ pub fn hub_view_grants() -> Vec<Grant> {
 
 /// Builds the Axum HTTP + SSE router strictly over a public `AdapterContext`, with no web app.
 pub fn build_router(ctx: AdapterContext) -> Router {
-    build_router_inner(ctx, None, UiAssets::None, None)
+    build_router_inner(ctx, None, UiAssets::None, None, None)
 }
 
 /// Builds the router and serves the web app from `ui` on every non-`/v1` GET.
 pub fn build_router_with_ui(ctx: AdapterContext, ui: UiAssets) -> Router {
-    build_router_inner(ctx, None, ui, None)
+    build_router_inner(ctx, None, ui, None, None)
 }
 
 /// Builds the router with the web app and the routes that add, change and remove
@@ -371,7 +376,18 @@ pub fn build_router_with_integration_admin(
     ui: UiAssets,
     admin: Arc<dyn IntegrationAdmin>,
 ) -> Router {
-    build_router_inner(ctx, None, ui, Some(admin))
+    build_router_inner(ctx, None, ui, Some(admin), None)
+}
+
+/// Builds the router the hub serves: the web app, the integration routes backed by `admin`
+/// and the room routes backed by `rooms`, each when given.
+pub fn build_hub_router(
+    ctx: AdapterContext,
+    ui: UiAssets,
+    admin: Option<Arc<dyn IntegrationAdmin>>,
+    rooms: Option<Arc<dyn RoomsStore>>,
+) -> Router {
+    build_router_inner(ctx, None, ui, admin, rooms)
 }
 
 fn build_router_inner(
@@ -379,6 +395,7 @@ fn build_router_inner(
     root_auth: Option<RootBearerAuth>,
     ui: UiAssets,
     integration_admin: Option<Arc<dyn IntegrationAdmin>>,
+    rooms: Option<Arc<dyn RoomsStore>>,
 ) -> Router {
     let approvals = Arc::new(ApprovalTracker::start(&ctx));
     let state = AppState {
@@ -387,6 +404,8 @@ fn build_router_inner(
         ui: Arc::new(ui),
         approvals,
         integration_admin,
+        rooms,
+        rooms_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
     Router::new()
         .route("/v1/hub", get(handle_hub))
@@ -403,6 +422,7 @@ fn build_router_inner(
         .route("/v1/approvals", get(handle_list_approvals))
         .route("/v1/approvals/{id}", post(handle_submit_approval))
         .merge(integration_admin::routes())
+        .merge(rooms::routes())
         .fallback(handle_fallback)
         .method_not_allowed_fallback(handle_method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
@@ -419,6 +439,7 @@ pub struct ServerAdapter {
     root_auth: Option<RootBearerAuth>,
     ui: UiAssets,
     integration_admin: Option<Arc<dyn IntegrationAdmin>>,
+    rooms: Option<Arc<dyn RoomsStore>>,
 }
 
 impl ServerAdapter {
@@ -434,6 +455,7 @@ impl ServerAdapter {
             root_auth: None,
             ui: UiAssets::None,
             integration_admin: None,
+            rooms: None,
         }
     }
 
@@ -450,6 +472,7 @@ impl ServerAdapter {
             root_auth: None,
             ui: UiAssets::None,
             integration_admin: None,
+            rooms: None,
         })
     }
 
@@ -470,6 +493,12 @@ impl ServerAdapter {
     /// Lets the app add, change and remove integrations through `admin`.
     pub fn with_integration_admin(mut self, admin: Arc<dyn IntegrationAdmin>) -> Self {
         self.integration_admin = Some(admin);
+        self
+    }
+
+    /// Keeps rooms, where devices were put and their names in `rooms`.
+    pub fn with_rooms(mut self, rooms: Arc<dyn RoomsStore>) -> Self {
+        self.rooms = Some(rooms);
         self
     }
 
@@ -525,6 +554,7 @@ impl Adapter for ServerAdapter {
             self.root_auth.clone(),
             self.ui.clone(),
             self.integration_admin.clone(),
+            self.rooms.clone(),
         );
         axum::serve(listener, app)
             .with_graceful_shutdown(async move {
@@ -1080,7 +1110,10 @@ async fn handle_list_integrations(
 }
 
 /// Devices visible to `session`, derived from its visible Things and retained state.
-fn session_devices(session: &PrincipalSession) -> Result<Vec<totem_protocol::Device>, ApiError> {
+fn session_devices(
+    session: &PrincipalSession,
+    layout: &totem_routines::rooms::HomeLayout,
+) -> Result<Vec<totem_protocol::Device>, ApiError> {
     let records = session.list_paths().map_err(ApiError::from_core)?;
     let sub = session
         .subscribe(retained_filter("/**", SchemaPattern::Any), snapshot_delivery())
@@ -1106,7 +1139,7 @@ fn session_devices(session: &PrincipalSession) -> Result<Vec<totem_protocol::Dev
                 .collect()
         })
         .unwrap_or_default();
-    Ok(devices::derive_devices(&records, &retained, &integration_ids))
+    Ok(devices::derive_devices(&records, &retained, &integration_ids, layout))
 }
 
 async fn handle_list_devices(
@@ -1114,8 +1147,9 @@ async fn handle_list_devices(
     headers: HeaderMap,
 ) -> Result<Json<DevicesResponse>, ApiError> {
     let session = authenticate(&state, &headers)?;
+    let layout = rooms::current_layout(&state).await;
     Ok(Json(DevicesResponse {
-        devices: session_devices(&session)?,
+        devices: session_devices(&session, &layout)?,
     }))
 }
 
@@ -1124,8 +1158,9 @@ async fn handle_list_rooms(
     headers: HeaderMap,
 ) -> Result<Json<RoomsResponse>, ApiError> {
     let session = authenticate(&state, &headers)?;
+    let layout = rooms::current_layout(&state).await;
     Ok(Json(RoomsResponse {
-        rooms: devices::derive_rooms(&session_devices(&session)?),
+        rooms: devices::derive_rooms(&session_devices(&session, &layout)?, &layout),
     }))
 }
 

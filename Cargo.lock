@@ -4913,6 +4913,7 @@ dependencies = [
  "tokio-stream",
  "totem-core",
  "totem-protocol",
+ "totem-routines",
  "tower",
  "tracing",
  "tracing-subscriber",

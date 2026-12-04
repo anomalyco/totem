@@ -1,0 +1,380 @@
+//! Routes for rooms: create, rename and delete a room, move a device into a room or out of
+//! every room, and give a device a name or restore its own.
+//!
+//! The server owns the routes, the role check, the error envelope and the rule (shared with the
+//! app, [`totem_routines::rooms`]); where the layout is kept belongs to the host, behind
+//! [`RoomsStore`]. A router built without a store lists rooms its devices suggest and answers
+//! every change with `501 not_available`.
+//!
+//! The hub's own token and members the host allows ([`RoomsStore::may_change`]: the `admin`
+//! and `family` roles) may change rooms; everyone else gets `403 not_allowed`. Changes are
+//! serialized, so two people renaming at once cannot lose each other's change.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{patch, post, put};
+use axum::{Json, Router};
+use totem_core::{PrincipalId, PrincipalSession};
+use totem_protocol::{
+    CreateRoomRequest, Device, DeviceNameRequest, DeviceResponse, DeviceRoomRequest,
+    RemovedRoomResponse, RenameRoomRequest, Room, RoomResponse,
+};
+use totem_routines::rooms::{self, HomeLayout, LayoutError, ListedRoom};
+use uuid::Uuid;
+
+use crate::integration_admin::AdminError;
+use crate::{authenticate, ApiJson, ApiPath, AppState};
+
+/// Where the host keeps what the person set, and who may change it.
+#[async_trait]
+pub trait RoomsStore: Send + Sync {
+    /// What the person set.
+    async fn load(&self) -> Result<HomeLayout, String>;
+    /// Keeps `layout` (and tells clients it changed). `by` is who changed it.
+    async fn save(&self, layout: HomeLayout, by: &PrincipalId) -> Result<(), String>;
+    /// Whether the member `principal` may change rooms. The hub's own token always may.
+    async fn may_change(&self, principal: &PrincipalId) -> bool;
+}
+
+/// The routes, mounted by every router.
+pub(crate) fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/rooms", post(handle_create_room))
+        .route(
+            "/v1/rooms/{id}",
+            patch(handle_rename_room).delete(handle_delete_room),
+        )
+        .route("/v1/devices/{id}/room", put(handle_set_device_room))
+        .route("/v1/devices/{id}", patch(handle_rename_device))
+}
+
+/// What the person set, or nothing when the host keeps no rooms or cannot read them.
+pub(crate) async fn current_layout(state: &AppState) -> HomeLayout {
+    let Some(store) = state.rooms.as_ref() else {
+        return HomeLayout::default();
+    };
+    match store.load().await {
+        Ok(layout) => layout,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not read the home's rooms; listing devices without them");
+            HomeLayout::default()
+        }
+    }
+}
+
+fn not_allowed() -> AdminError {
+    AdminError::new(
+        StatusCode::FORBIDDEN,
+        "not_allowed",
+        "Your access does not allow changing rooms. Ask someone in the household with full access.",
+    )
+}
+
+fn not_available() -> AdminError {
+    AdminError::new(
+        StatusCode::NOT_IMPLEMENTED,
+        "not_available",
+        "This hub keeps no rooms, so they cannot be changed here.",
+    )
+}
+
+fn unknown_room() -> AdminError {
+    AdminError::new(
+        StatusCode::NOT_FOUND,
+        "unknown_room",
+        "That room does not exist. It may have been deleted. Reload the rooms and try again.",
+    )
+}
+
+fn unknown_device() -> AdminError {
+    AdminError::new(
+        StatusCode::NOT_FOUND,
+        "unknown_device",
+        "That device is not known to the hub. It may have been removed.",
+    )
+}
+
+fn saving_failed(detail: &str) -> AdminError {
+    tracing::error!(error = %detail, "could not keep the change to rooms");
+    AdminError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal",
+        "The hub could not keep that change. Try again; if it keeps happening, check the hub's log.",
+    )
+}
+
+fn layout_error(err: LayoutError, what: &str) -> AdminError {
+    match err {
+        LayoutError::InvalidName(problem) => AdminError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_field",
+            problem.message(what),
+        )
+        .with_field("name"),
+        LayoutError::RoomExists(name) => AdminError::new(
+            StatusCode::CONFLICT,
+            "room_exists",
+            format!("There is already a room called {name}. Choose another name."),
+        ),
+        LayoutError::UnknownRoom(_) => unknown_room(),
+    }
+}
+
+/// A caller allowed to change rooms, with the store to change them in.
+struct Changer {
+    session: PrincipalSession,
+    store: Arc<dyn RoomsStore>,
+}
+
+async fn changer(state: &AppState, headers: &HeaderMap) -> Result<Changer, Response> {
+    let session = authenticate(state, headers).map_err(IntoResponse::into_response)?;
+    let Some(store) = state.rooms.clone() else {
+        return Err(not_available().into_response());
+    };
+    let principal = session.principal().clone();
+    if principal != PrincipalId::root() && !store.may_change(&principal).await {
+        tracing::info!("refused a change to rooms from a member without access");
+        return Err(not_allowed().into_response());
+    }
+    Ok(Changer { session, store })
+}
+
+/// The devices the caller sees and the rooms they make, given `layout`.
+fn view(
+    session: &PrincipalSession,
+    layout: &HomeLayout,
+) -> Result<(Vec<Device>, Vec<ListedRoom>), Response> {
+    let devices = crate::session_devices(session, layout).map_err(IntoResponse::into_response)?;
+    let placements: Vec<rooms::Placement> = devices.iter().map(crate::devices::placement_of).collect();
+    let listed = rooms::list_rooms(layout, &placements);
+    Ok((devices, listed))
+}
+
+fn listed_room(session: &PrincipalSession, layout: &HomeLayout, id: &str) -> Result<Room, Response> {
+    let (_, listed) = view(session, layout)?;
+    let room = listed
+        .into_iter()
+        .find(|room| room.id == id)
+        .ok_or_else(|| unknown_room().into_response())?;
+    Ok(Room {
+        id: room.id,
+        name: room.name,
+        device_count: room.device_count,
+    })
+}
+
+async fn handle_create_room(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<CreateRoomRequest>,
+) -> Response {
+    let Changer { session, store } = match changer(&state, &headers).await {
+        Ok(changer) => changer,
+        Err(response) => return response,
+    };
+    let _guard = state.rooms_lock.lock().await;
+    let mut layout = match store.load().await {
+        Ok(layout) => layout,
+        Err(err) => return saving_failed(&err).into_response(),
+    };
+    let listed = match view(&session, &layout) {
+        Ok((_, listed)) => listed,
+        Err(response) => return response,
+    };
+    let room = match rooms::create_room(&mut layout, &listed, &body.name) {
+        Ok(room) => room,
+        Err(err) => return layout_error(err, "room").into_response(),
+    };
+    if let Err(err) = store.save(layout, session.principal()).await {
+        return saving_failed(&err).into_response();
+    }
+    (
+        StatusCode::CREATED,
+        Json(RoomResponse {
+            room: Room {
+                id: room.id,
+                name: room.name,
+                device_count: 0,
+            },
+        }),
+    )
+        .into_response()
+}
+
+async fn handle_rename_room(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(body): ApiJson<RenameRoomRequest>,
+) -> Response {
+    let Changer { session, store } = match changer(&state, &headers).await {
+        Ok(changer) => changer,
+        Err(response) => return response,
+    };
+    let _guard = state.rooms_lock.lock().await;
+    let mut layout = match store.load().await {
+        Ok(layout) => layout,
+        Err(err) => return saving_failed(&err).into_response(),
+    };
+    let listed = match view(&session, &layout) {
+        Ok((_, listed)) => listed,
+        Err(response) => return response,
+    };
+    if let Err(err) = rooms::rename_room(&mut layout, &listed, &id, &body.name) {
+        return layout_error(err, "room").into_response();
+    }
+    if let Err(err) = store.save(layout.clone(), session.principal()).await {
+        return saving_failed(&err).into_response();
+    }
+    match listed_room(&session, &layout, &id) {
+        Ok(room) => (StatusCode::OK, Json(RoomResponse { room })).into_response(),
+        Err(response) => response,
+    }
+}
+
+async fn handle_delete_room(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ApiPath(id): ApiPath<String>,
+) -> Response {
+    let Changer { session, store } = match changer(&state, &headers).await {
+        Ok(changer) => changer,
+        Err(response) => return response,
+    };
+    let _guard = state.rooms_lock.lock().await;
+    let mut layout = match store.load().await {
+        Ok(layout) => layout,
+        Err(err) => return saving_failed(&err).into_response(),
+    };
+    let (devices, listed) = match view(&session, &layout) {
+        Ok(view) => view,
+        Err(response) => return response,
+    };
+    let in_room: Vec<&str> = devices
+        .iter()
+        .filter(|device| device.room_id.as_deref() == Some(id.as_str()))
+        .map(|device| device.path.as_str())
+        .collect();
+    let count = match rooms::delete_room(&mut layout, &listed, &id, &in_room) {
+        Ok(count) => count,
+        Err(err) => return layout_error(err, "room").into_response(),
+    };
+    if let Err(err) = store.save(layout, session.principal()).await {
+        return saving_failed(&err).into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(RemovedRoomResponse {
+            id,
+            removed: true,
+            devices_unassigned: count,
+        }),
+    )
+        .into_response()
+}
+
+/// The device the caller named by id, among those they can see.
+fn find_device(devices: &[Device], id: &str) -> Result<String, Response> {
+    let id = Uuid::parse_str(id).map_err(|_| unknown_device().into_response())?;
+    devices
+        .iter()
+        .find(|device| device.id == id)
+        .map(|device| device.path.as_str().to_owned())
+        .ok_or_else(|| unknown_device().into_response())
+}
+
+fn device_answer(session: &PrincipalSession, layout: &HomeLayout, path: &str) -> Response {
+    match crate::session_devices(session, layout) {
+        Ok(devices) => match devices.into_iter().find(|device| device.path.as_str() == path) {
+            Some(device) => (StatusCode::OK, Json(DeviceResponse { device })).into_response(),
+            None => unknown_device().into_response(),
+        },
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn handle_set_device_room(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(body): ApiJson<DeviceRoomRequest>,
+) -> Response {
+    let Changer { session, store } = match changer(&state, &headers).await {
+        Ok(changer) => changer,
+        Err(response) => return response,
+    };
+    let Some(room) = body.room else {
+        return AdminError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_field",
+            "Say which room, or null for no room.",
+        )
+        .with_field("room")
+        .into_response();
+    };
+    let _guard = state.rooms_lock.lock().await;
+    let mut layout = match store.load().await {
+        Ok(layout) => layout,
+        Err(err) => return saving_failed(&err).into_response(),
+    };
+    let (devices, listed) = match view(&session, &layout) {
+        Ok(view) => view,
+        Err(response) => return response,
+    };
+    let path = match find_device(&devices, &id) {
+        Ok(path) => path,
+        Err(response) => return response,
+    };
+    if let Err(err) = rooms::assign_room(&mut layout, &listed, &path, room.as_deref()) {
+        return layout_error(err, "room").into_response();
+    }
+    if let Err(err) = store.save(layout.clone(), session.principal()).await {
+        return saving_failed(&err).into_response();
+    }
+    device_answer(&session, &layout, &path)
+}
+
+async fn handle_rename_device(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(body): ApiJson<DeviceNameRequest>,
+) -> Response {
+    let Changer { session, store } = match changer(&state, &headers).await {
+        Ok(changer) => changer,
+        Err(response) => return response,
+    };
+    let Some(name) = body.name else {
+        return AdminError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_field",
+            "Give the device a name, or null for its own name.",
+        )
+        .with_field("name")
+        .into_response();
+    };
+    let _guard = state.rooms_lock.lock().await;
+    let mut layout = match store.load().await {
+        Ok(layout) => layout,
+        Err(err) => return saving_failed(&err).into_response(),
+    };
+    let devices = match crate::session_devices(&session, &layout) {
+        Ok(devices) => devices,
+        Err(err) => return err.into_response(),
+    };
+    let path = match find_device(&devices, &id) {
+        Ok(path) => path,
+        Err(response) => return response,
+    };
+    if let Err(err) = rooms::set_device_name(&mut layout, &path, name.as_deref()) {
+        return layout_error(err, "device").into_response();
+    }
+    if let Err(err) = store.save(layout.clone(), session.principal()).await {
+        return saving_failed(&err).into_response();
+    }
+    device_answer(&session, &layout, &path)
+}

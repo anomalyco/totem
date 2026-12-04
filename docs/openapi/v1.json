@@ -475,6 +475,19 @@
         "format": "uuid",
         "type": "string"
       },
+      "CreateRoomRequest": {
+        "description": "Body of `POST /v1/rooms`.",
+        "properties": {
+          "name": {
+            "description": "1 to 40 characters on one line.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
       "DeliveryClass": {
         "description": "Delivery semantics of a Route (Invariant 4).",
         "oneOf": [
@@ -547,7 +560,11 @@
             "$ref": "#/components/schemas/DeviceKind"
           },
           "name": {
-            "description": "Human name.",
+            "description": "The name a person gave the device, or its own name.",
+            "type": "string"
+          },
+          "own_name": {
+            "description": "The device's own name, from its integration.",
             "type": "string"
           },
           "path": {
@@ -555,8 +572,29 @@
             "description": "Current primary path."
           },
           "room": {
-            "description": "Human room name.",
-            "type": "string"
+            "description": "The room's name, or `null` when the device is in no room.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "room_id": {
+            "description": "The room's id (`kitchen`), or `null` when the device is in no room.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "room_source": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RoomSource",
+                "description": "Where the room came from: `assigned` (a person put it there, or took it out of every\nroom), `suggested` (its integration organises devices by room), or `null`."
+              }
+            ]
           },
           "state": {
             "description": "Normalised state values (keys depend on `kind`). Empty when nothing is known.",
@@ -571,7 +609,7 @@
           "id",
           "path",
           "name",
-          "room",
+          "own_name",
           "integration",
           "kind",
           "available",
@@ -602,6 +640,50 @@
           "other"
         ],
         "type": "string"
+      },
+      "DeviceNameRequest": {
+        "description": "Body of `PATCH /v1/devices/{id}`: `{\"name\":\"Porch light\"}`, or `{\"name\":null}` to restore\nthe device's own name.",
+        "properties": {
+          "name": {
+            "description": "1 to 40 characters on one line, or `null` for the device's own name. Required.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "DeviceResponse": {
+        "description": "Response of `PUT /v1/devices/{id}/room` and `PATCH /v1/devices/{id}`.",
+        "properties": {
+          "device": {
+            "$ref": "#/components/schemas/Device"
+          }
+        },
+        "required": [
+          "device"
+        ],
+        "type": "object"
+      },
+      "DeviceRoomRequest": {
+        "description": "Body of `PUT /v1/devices/{id}/room`: `{\"room\":\"kitchen\"}`, or `{\"room\":null}` for no room.",
+        "properties": {
+          "room": {
+            "description": "The room's id, or `null` to take the device out of every room. Required.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "room"
+        ],
+        "type": "object"
       },
       "DevicesResponse": {
         "description": "Response returned by `GET /v1/devices`.",
@@ -2008,6 +2090,41 @@
         ],
         "type": "object"
       },
+      "RemovedRoomResponse": {
+        "description": "Response of `DELETE /v1/rooms/{id}`.",
+        "properties": {
+          "devices_unassigned": {
+            "description": "How many devices were in the room and are now in no room.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "removed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "removed",
+          "devices_unassigned"
+        ],
+        "type": "object"
+      },
+      "RenameRoomRequest": {
+        "description": "Body of `PATCH /v1/rooms/{id}`.",
+        "properties": {
+          "name": {
+            "description": "1 to 40 characters on one line. The room keeps its id.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
       "RequestResponse": {
         "description": "Response body for `POST /v1/requests` containing either the adapter's `Response`\nor the bus's synthetic `Rejection` event.",
         "properties": {
@@ -2046,6 +2163,26 @@
           "device_count"
         ],
         "type": "object"
+      },
+      "RoomResponse": {
+        "description": "Response of `POST /v1/rooms` and `PATCH /v1/rooms/{id}`.",
+        "properties": {
+          "room": {
+            "$ref": "#/components/schemas/Room"
+          }
+        },
+        "required": [
+          "room"
+        ],
+        "type": "object"
+      },
+      "RoomSource": {
+        "description": "Where a device's room came from.",
+        "enum": [
+          "assigned",
+          "suggested"
+        ],
+        "type": "string"
       },
       "RoomsResponse": {
         "description": "Response returned by `GET /v1/rooms`.",
@@ -2765,6 +2902,200 @@
               }
             },
             "description": "Missing, expired or revoked access token"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "home"
+        ]
+      }
+    },
+    "/v1/devices/{id}": {
+      "patch": {
+        "operationId": "rename_device",
+        "parameters": [
+          {
+            "description": "Device id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceNameRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceResponse"
+                }
+              }
+            },
+            "description": "The device with its new name, or its own name again"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, expired or revoked access token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`not_allowed`"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`unknown_device`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_field` with `field: name`: missing, empty, longer than 40 characters, or holding control characters"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`not_available`"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "home"
+        ]
+      }
+    },
+    "/v1/devices/{id}/room": {
+      "put": {
+        "operationId": "set_device_room",
+        "parameters": [
+          {
+            "description": "Device id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceRoomRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceResponse"
+                }
+              }
+            },
+            "description": "The device in its new room, or in no room"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, expired or revoked access token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`not_allowed`"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`unknown_device` or `unknown_room`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_field` with `field: room` when it is missing"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`not_available`"
           }
         },
         "security": [
@@ -4201,7 +4532,7 @@
                 }
               }
             },
-            "description": "Rooms holding at least one visible device"
+            "description": "Every room, empty ones included: the rooms people made in the order they were made, then the rooms devices suggest, by name"
           },
           "401": {
             "content": {
@@ -4212,6 +4543,269 @@
               }
             },
             "description": "Missing, expired or revoked access token"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "home"
+        ]
+      },
+      "post": {
+        "operationId": "create_room",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateRoomRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoomResponse"
+                }
+              }
+            },
+            "description": "The room, with no devices yet"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, expired or revoked access token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`not_allowed`: guests and agents cannot change rooms"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`room_exists`: a room has this name, letter case aside"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_field` with `field: name`: empty, longer than 40 characters, or holding control characters"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`not_available`: this hub keeps no rooms"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "home"
+        ]
+      }
+    },
+    "/v1/rooms/{id}": {
+      "delete": {
+        "operationId": "delete_room",
+        "parameters": [
+          {
+            "description": "Room id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemovedRoomResponse"
+                }
+              }
+            },
+            "description": "Deleted; its devices are in no room"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, expired or revoked access token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`not_allowed`"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`unknown_room`"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`not_available`"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "home"
+        ]
+      },
+      "patch": {
+        "operationId": "rename_room",
+        "parameters": [
+          {
+            "description": "Room id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RenameRoomRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoomResponse"
+                }
+              }
+            },
+            "description": "The room with its new name and the same id"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, expired or revoked access token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`not_allowed`"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`unknown_room`"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`room_exists`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_field` with `field: name`"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`not_available`"
           }
         },
         "security": [

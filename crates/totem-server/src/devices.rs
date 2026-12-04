@@ -4,7 +4,8 @@
 //! retained state facts the caller may read — into devices a person recognises: a name, a
 //! room, a kind, a one-line summary and a small normalised state map.
 //!
-//! No I/O, no clock, no randomness: the HTTP handler gathers the inputs and calls
+//! No I/O, no clock, no randomness: the HTTP handler gathers the inputs (and what the person set,
+//! a [`HomeLayout`]) and calls
 //! [`derive_devices`] / [`derive_rooms`].
 //!
 //! Rules this module keeps:
@@ -15,7 +16,10 @@
 //!   "Closed", a switch with no `on` is never "Off".
 //! - **Names and rooms match the web app.** The name is the title-cased last path segment
 //!   (after a leading domain word such as `light.`), unless a retained `name@1` fact
-//!   (`{"name": "..."}`) supplies one. The room is the title-cased parent segment.
+//!   (`{"name": "..."}`) supplies one; a name the person gave the device wins over both. The
+//!   room comes from the rule shared with the app ([`totem_routines::rooms`]): where the
+//!   person put the device, else the room its integration suggests, else no room. An
+//!   integration's name is never a room.
 //! - **A channel is named for its device.** A path ending in a bare channel number
 //!   (`/shelly/kitchen/switch/0`) takes the name of the device it belongs to (`Kitchen`), and
 //!   adds the channel only when that device has several (`Kitchen 1`, `Kitchen 2`).
@@ -27,7 +31,8 @@
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
-use totem_protocol::{Device, DeviceKind, Room, SchemaName, ThingId, ThingRecord};
+use totem_protocol::{Device, DeviceKind, Room, RoomSource, SchemaName, ThingId, ThingRecord};
+use totem_routines::rooms::{self, HomeLayout, Placement};
 
 /// Summary used whenever nothing is known about a device's state.
 pub const NO_DATA: &str = "No data";
@@ -148,24 +153,6 @@ fn parent_path(path: &str) -> &str {
         Some(0) | None => "/",
         Some(idx) => &path[..idx],
     }
-}
-
-/// Human room name for a device path: the title-cased parent segment, or `Home` at the top.
-pub fn room_name_for_path(path: &str) -> String {
-    let parent = parent_path(path);
-    let leaf = leaf_segment(parent);
-    if leaf.is_empty() {
-        return "Home".to_owned();
-    }
-    human_name_from_segment(leaf)
-}
-
-/// Stable room id: the room name lower-cased with spaces turned into `-`.
-pub fn room_id(name: &str) -> String {
-    name.split_whitespace()
-        .map(str::to_ascii_lowercase)
-        .collect::<Vec<_>>()
-        .join("-")
 }
 
 /// Integration id from a Thing's owner principal (`/adapters/hue/bridge-1` -> `hue`).
@@ -983,7 +970,7 @@ fn display_name(
 
 /// Derives one device. `retained` holds the latest retained payload per schema family.
 pub fn derive_device(record: &ThingRecord, retained: Option<&BTreeMap<String, Value>>) -> Device {
-    derive_listed_device(record, retained, &BTreeMap::new(), &[])
+    derive_listed_device(record, retained, &BTreeMap::new(), &[], &HomeLayout::EMPTY)
 }
 
 /// Derives one device of a listing: `channels` holds every device's channel numbers and
@@ -993,6 +980,7 @@ fn derive_listed_device(
     retained: Option<&BTreeMap<String, Value>>,
     channels: &BTreeMap<String, Vec<u32>>,
     integrations: &[String],
+    layout: &HomeLayout,
 ) -> Device {
     let facts = Facts {
         by_family: retained,
@@ -1038,11 +1026,17 @@ fn derive_listed_device(
     capabilities.dedup();
 
     let path = record.primary_path.as_str();
+    let owner = record.owner.as_ref().map(|o| o.as_str());
+    let own_name = display_name(record, &facts, channels);
+    let placement = rooms::place(path, owner, layout);
     Device {
         id: record.thing_id.id,
         path: record.primary_path.clone(),
-        name: display_name(record, &facts, channels),
-        room: room_name_for_path(path),
+        name: rooms::device_name(path, &own_name, layout).to_owned(),
+        own_name,
+        room: placement.room_name().map(str::to_owned),
+        room_id: placement.room_id().map(str::to_owned),
+        room_source: placement.source.map(wire_source),
         integration: integration_id_for_owner(
             record.owner.as_ref().map(|o| o.as_str()),
             integrations,
@@ -1055,13 +1049,21 @@ fn derive_listed_device(
     }
 }
 
-/// Derives every device among `records`, sorted by room, then name, then path.
-/// `integrations` holds the ids of the integrations the hub runs (see
-/// [`integration_id_for_owner`]).
+fn wire_source(source: rooms::RoomSource) -> RoomSource {
+    match source {
+        rooms::RoomSource::Assigned => RoomSource::Assigned,
+        rooms::RoomSource::Suggested => RoomSource::Suggested,
+    }
+}
+
+/// Derives every device among `records`, sorted by room (devices in no room last), then name,
+/// then path. `integrations` holds the ids of the integrations the hub runs (see
+/// [`integration_id_for_owner`]) and `layout` what the person set.
 pub fn derive_devices(
     records: &[ThingRecord],
     retained: &RetainedState,
     integrations: &[String],
+    layout: &HomeLayout,
 ) -> Vec<Device> {
     let channels = channels_by_device(records);
     let mut devices: Vec<Device> = records
@@ -1073,12 +1075,14 @@ pub fn derive_devices(
                 retained.get(&record.thing_id),
                 &channels,
                 integrations,
+                layout,
             )
         })
         .collect();
     devices.sort_by(|a, b| {
-        (a.room.as_str(), a.name.as_str(), a.path.as_str()).cmp(&(
-            b.room.as_str(),
+        (a.room.is_none(), a.room.as_deref(), a.name.as_str(), a.path.as_str()).cmp(&(
+            b.room.is_none(),
+            b.room.as_deref(),
             b.name.as_str(),
             b.path.as_str(),
         ))
@@ -1086,23 +1090,36 @@ pub fn derive_devices(
     devices
 }
 
-/// Groups devices into rooms by room name, sorted by name.
-pub fn derive_rooms(devices: &[Device]) -> Vec<Room> {
-    let mut rooms: BTreeMap<String, Room> = BTreeMap::new();
-    for device in devices {
-        let id = room_id(&device.room);
-        rooms
-            .entry(id.clone())
-            .or_insert_with(|| Room {
-                id,
-                name: device.room.clone(),
-                device_count: 0,
-            })
-            .device_count += 1;
+/// Where a listed device is, read back from its `room_id`, `room` and `room_source`.
+pub fn placement_of(device: &Device) -> Placement {
+    Placement {
+        room: device
+            .room_id
+            .as_ref()
+            .zip(device.room.as_ref())
+            .map(|(id, name)| rooms::LayoutRoom {
+                id: id.clone(),
+                name: name.clone(),
+            }),
+        source: device.room_source.map(|source| match source {
+            RoomSource::Assigned => rooms::RoomSource::Assigned,
+            RoomSource::Suggested => rooms::RoomSource::Suggested,
+        }),
     }
-    let mut rooms: Vec<Room> = rooms.into_values().collect();
-    rooms.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-    rooms
+}
+
+/// Every room: the person's rooms in the order they were made, empty ones included, then the
+/// rooms only `devices` suggest, by name. Counts are of `devices`.
+pub fn derive_rooms(devices: &[Device], layout: &HomeLayout) -> Vec<Room> {
+    let placements: Vec<Placement> = devices.iter().map(placement_of).collect();
+    rooms::list_rooms(layout, &placements)
+        .into_iter()
+        .map(|room| Room {
+            id: room.id,
+            name: room.name,
+            device_count: room.device_count,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1153,15 +1170,17 @@ mod tests {
         );
         let d = derive_device(&rec, None);
         assert_eq!(d.name, "Ceiling Lamp");
-        assert_eq!(d.room, "Living Room");
-        assert_eq!(room_id(&d.room), "living-room");
+        assert_eq!(d.room.as_deref(), Some("Living Room"));
+        assert_eq!(d.room_id.as_deref(), Some("living-room"));
+        assert_eq!(d.room_source, Some(RoomSource::Suggested));
+        assert_eq!(d.own_name, d.name);
         assert_eq!(d.integration, "hue");
         assert_eq!(
             integration_for_owner(Some("/adapters/zigbee/coordinator")),
             "zigbee"
         );
         assert_eq!(integration_for_owner(None), "");
-        assert_eq!(room_name_for_path("/lamp"), "Home");
+        assert_eq!(derive_device(&record("/lamp", &["switch@1"], &[], None), None).room, None);
     }
 
     #[test]
@@ -1576,16 +1595,65 @@ mod tests {
         let internal = record("/system/bus", &["grant.ask@1"], &[], None);
         let mut retained = RetainedState::new();
         retained.insert(a.thing_id, facts(&[("switch", json!({"on": true}))]));
-        let devices = derive_devices(&[a, b, c, internal], &retained, &[]);
+        let devices = derive_devices(&[a, b, c, internal], &retained, &[], &HomeLayout::EMPTY);
         let names: Vec<&str> = devices.iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(names, ["Lamp", "Kettle", "Pendants"]);
-        let rooms = derive_rooms(&devices);
+        // Devices in no room come last.
+        assert_eq!(names, ["Lamp", "Pendants", "Kettle"]);
+        let rooms = derive_rooms(&devices, &HomeLayout::EMPTY);
         assert_eq!(
             rooms
                 .iter()
                 .map(|r| (r.id.as_str(), r.device_count))
                 .collect::<Vec<_>>(),
-            [("bedroom", 1), ("kitchen", 2)]
+            [("bedroom", 1), ("kitchen", 1)]
+        );
+    }
+
+    #[test]
+    fn an_integrations_own_root_is_never_a_room() {
+        for (path, owner) in [
+            ("/helpers/guest-mode", "/adapters/helpers"),
+            ("/astronomy/sun", "/adapters/sun"),
+            ("/weather/home", "/adapters/weather"),
+        ] {
+            let rec = record(path, &["switch@1"], &[], Some(owner));
+            let d = derive_device(&rec, None);
+            assert_eq!((d.room, d.room_id, d.room_source), (None, None, None), "{path}");
+        }
+    }
+
+    #[test]
+    fn what_the_person_set_wins_and_empty_rooms_are_listed() {
+        use totem_routines::rooms::LayoutRoom;
+        let plug = record("/shelly/kitchen-plug", &["switch@1"], &[], Some("/adapters/shelly"));
+        let helper = record("/helpers/guest-mode", &["switch@1"], &[], Some("/adapters/helpers"));
+        let lamp = record("/ha/den/light.lamp", &["switch@1"], &[], Some("/adapters/ha-bridge"));
+        let mut layout = HomeLayout {
+            rooms: vec![
+                LayoutRoom { id: "kitchen".into(), name: "Kitchen".into() },
+                LayoutRoom { id: "attic".into(), name: "Attic".into() },
+            ],
+            ..HomeLayout::default()
+        };
+        layout.device_rooms.insert("/shelly/kitchen-plug".into(), Some("kitchen".into()));
+        layout.device_rooms.insert("/ha/den/light.lamp".into(), None);
+        layout.device_names.insert("/helpers/guest-mode".into(), "Guest mode".into());
+        let devices = derive_devices(&[plug, helper, lamp], &RetainedState::new(), &[], &layout);
+        let by_path = |path: &str| devices.iter().find(|d| d.path.as_str() == path).unwrap();
+
+        let plug = by_path("/shelly/kitchen-plug");
+        assert_eq!(plug.room.as_deref(), Some("Kitchen"));
+        assert_eq!(plug.room_source, Some(RoomSource::Assigned));
+        let helper = by_path("/helpers/guest-mode");
+        assert_eq!((helper.name.as_str(), helper.own_name.as_str()), ("Guest mode", "Guest Mode"));
+        assert_eq!(helper.room, None);
+        let lamp = by_path("/ha/den/light.lamp");
+        assert_eq!((lamp.room.as_deref(), lamp.room_source), (None, Some(RoomSource::Assigned)));
+
+        let rooms = derive_rooms(&devices, &layout);
+        assert_eq!(
+            rooms.iter().map(|r| (r.name.as_str(), r.device_count)).collect::<Vec<_>>(),
+            [("Kitchen", 1), ("Attic", 0)]
         );
     }
 
@@ -1629,6 +1697,7 @@ mod tests {
             &[one.clone(), two_a.clone(), two_b.clone(), ev.clone(), ev2.clone(), named.clone(), named_b.clone()],
             &retained,
             &known,
+            &HomeLayout::EMPTY,
         );
         let name_of = |rec: &ThingRecord| {
             devices

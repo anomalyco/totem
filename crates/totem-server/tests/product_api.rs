@@ -344,7 +344,7 @@ async fn devices_and_rooms_show_known_state_and_unknown_as_no_data() {
         .map(|d| {
             (
                 d.name.as_str(),
-                d.room.as_str(),
+                d.room.as_deref().unwrap_or("No room"),
                 d.kind,
                 d.available,
                 d.summary.as_str(),

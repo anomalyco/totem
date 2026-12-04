@@ -12,6 +12,8 @@ use uuid::Uuid;
 
 pub mod integration_admin;
 pub use integration_admin::*;
+pub mod rooms;
+pub use rooms::*;
 
 // Re-export core primitives directly so consumers use one canonical vocabulary.
 pub use totem_core::{
@@ -184,10 +186,17 @@ pub struct Device {
     pub id: Uuid,
     /// Current primary path.
     pub path: Path,
-    /// Human name.
+    /// The name a person gave the device, or its own name.
     pub name: String,
-    /// Human room name.
-    pub room: String,
+    /// The device's own name, from its integration.
+    pub own_name: String,
+    /// The room's name, or `null` when the device is in no room.
+    pub room: Option<String>,
+    /// The room's id (`kitchen`), or `null` when the device is in no room.
+    pub room_id: Option<String>,
+    /// Where the room came from: `assigned` (a person put it there, or took it out of every
+    /// room), `suggested` (its integration organises devices by room), or `null`.
+    pub room_source: Option<RoomSource>,
     /// Integration that owns the device (empty when unknown).
     pub integration: String,
     pub kind: DeviceKind,
@@ -480,7 +489,7 @@ mod openapi_paths {
         tag = "home",
         security(("bearer_capability" = [])),
         responses(
-            (status = 200, description = "Rooms holding at least one visible device", body = RoomsResponse),
+            (status = 200, description = "Every room, empty ones included: the rooms people made in the order they were made, then the rooms devices suggest, by name", body = RoomsResponse),
             (status = 401, description = "Missing, expired or revoked access token", body = ApiErrorEnvelope)
         )
     )]
@@ -647,6 +656,11 @@ impl Modify for BearerSecurityAddon {
         openapi_paths::list_integrations,
         openapi_paths::list_devices,
         openapi_paths::list_rooms,
+        rooms::paths::create_room,
+        rooms::paths::rename_room,
+        rooms::paths::delete_room,
+        rooms::paths::set_device_room,
+        rooms::paths::rename_device,
         openapi_paths::list_approvals,
         openapi_paths::get_openapi,
         openapi_paths::stream_events,
@@ -684,6 +698,14 @@ impl Modify for BearerSecurityAddon {
         DevicesResponse,
         Room,
         RoomsResponse,
+        RoomSource,
+        CreateRoomRequest,
+        RenameRoomRequest,
+        RoomResponse,
+        RemovedRoomResponse,
+        DeviceRoomRequest,
+        DeviceNameRequest,
+        DeviceResponse,
         EventFrame,
         StreamControl,
         EventStreamQuery,
