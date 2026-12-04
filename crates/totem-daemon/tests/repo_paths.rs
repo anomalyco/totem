@@ -5,7 +5,7 @@
 //!
 //! - every mention of a path under `docs/`, `research/` or `.github/`;
 //! - every mention of a markdown file that names a folder (`docs/api.md`,
-//!   `../../README.md`) or is an upper-case root document (`RULES.md`);
+//!   `../../README.md`) or is an upper-case root document (`SECURITY.md`);
 //! - every relative link target in a markdown file (`[text](security.md)`).
 //!
 //! A path resolves against the mentioning file's folder or, unless it starts with `./` or
@@ -38,16 +38,10 @@ const NOT_REPO_PATHS: &[(&str, &str, &str)] = &[
 ];
 
 /// Folders whose files are not checked as sources, each with the reason.
-const UNCHECKED_SOURCES: &[(&str, &str)] = &[
-    (
-        "crates/totem-daemon/tests/repo_paths.rs",
-        "this file, which quotes the mentions it lets through",
-    ),
-    (
-        "research/",
-        "the other founder's research notes, removed by the shared prune pull request",
-    ),
-];
+const UNCHECKED_SOURCES: &[(&str, &str)] = &[(
+    "crates/totem-daemon/tests/repo_paths.rs",
+    "this file, which quotes the mentions it lets through",
+)];
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
