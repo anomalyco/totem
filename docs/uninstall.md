@@ -7,7 +7,8 @@ Make a backup first if you might come back ([Backup and restore](backup-and-rest
 
 ## Installed from source
 
-Stop the hub (Ctrl+C), then:
+Stop the hub (Ctrl+C). If it starts at login on a Mac, run `deploy/macos/start-at-login.sh --remove`
+instead. Then:
 
 ```sh
 cargo uninstall totem-daemon

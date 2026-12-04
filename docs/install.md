@@ -56,7 +56,7 @@ To stop the hub, press Ctrl+C. It finishes what it is doing and says `Totem stop
 
 - On Linux, [install it as a service](install-systemd.md).
 - On any machine with Docker, [run it in a container](install-docker.md).
-- On macOS, keep the terminal open. Totem has no Mac installer or login item.
+- On macOS, [start it at login](start-at-login-mac.md).
 
 ## The macOS app
 

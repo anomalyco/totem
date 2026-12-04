@@ -114,7 +114,16 @@ totemd backup create --passphrase-stdin --output ~/totem-backups/home.totembak
 
 You should see: `Backup saved to` and the backup's path, then what it contains. If not: see [Backup and restore](docs/backup-and-restore.md).
 
-**10. Start the hub at boot.** On Linux, [install it as a service](docs/install-systemd.md). With Docker, [run it in a container](docs/install-docker.md). On a Mac, keep a terminal running `totemd`.
+**10. Start the hub at boot.** On Linux, [install it as a service](docs/install-systemd.md). With Docker, [run it in a container](docs/install-docker.md). On a Mac, [start it at login](docs/start-at-login-mac.md):
+
+```sh
+pkill -x totemd
+deploy/macos/start-at-login.sh
+sleep 5
+totem status
+```
+
+You should see: `The hub starts now and at every login`, then `Status        Running`.
 
 ## Rules while setting up
 
