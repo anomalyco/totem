@@ -1609,11 +1609,13 @@ name = "totem-adapter-sdk"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "chrono",
  "futures-util",
  "parking_lot",
  "reqwest",
+ "ring",
  "rustls",
  "rustls-pemfile",
  "rustls-pki-types",
@@ -1660,6 +1662,7 @@ dependencies = [
  "ipnet",
  "parking_lot",
  "rand_core 0.6.4",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
