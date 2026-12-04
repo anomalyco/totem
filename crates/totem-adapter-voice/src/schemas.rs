@@ -12,7 +12,7 @@
 //!
 //! # Why every voice schema except the explicit opt-in is ephemeral
 //!
-//! [Invariant 11 of `research/PRIMITIVES.md`](../../../../research/PRIMITIVES.md) splits
+//! [Invariant 11 of `research/PRIMITIVES.md`](../../../research/PRIMITIVES.md) splits
 //! sensitive data into two labels: `ephemeral` means live only and is never delivered to a
 //! storage subscriber, and `private` means never delivered to an LLM adapter unless a grant
 //! names the schema. `totem-core` enforces the `ephemeral` half as a hard invariant: an
@@ -72,7 +72,7 @@
 //!
 //! # Audio never rides the bus
 //!
-//! [Invariant 10 of `research/PRIMITIVES.md`](../../../../research/PRIMITIVES.md) says an event
+//! [Invariant 10 of `research/PRIMITIVES.md`](../../../research/PRIMITIVES.md) says an event
 //! carries a handle id for an out-of-band stream, never a usable token or URL. [`VoiceWake`] and
 //! [`VoiceReply`] therefore carry an [`AudioStreamHandle`] whose bytes live in the bounded
 //! in-process clip store owned by the satellite adapter; the handle is redeemed, not carried.

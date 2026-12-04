@@ -1098,7 +1098,7 @@ async fn handle_inbound_frame(
                 event.path = mapped_local;
             }
 
-            // 3. Trust Boundary Enforcement (SYNTHESIS.md §4.11).
+            // 3. Trust Boundary Enforcement (research/SYNTHESIS.md §4.11).
             if let Some(allowed_prefix) = &config.trust.allowed_local_prefix {
                 if !event.path.is_under(allowed_prefix) {
                     metrics.inbound_denied.fetch_add(1, Ordering::Relaxed);

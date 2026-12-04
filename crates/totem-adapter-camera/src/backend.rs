@@ -10,7 +10,7 @@
 //!
 //! # Push or pull is hidden
 //!
-//! Principle 5 of [PRINCIPLES.md](../../../../PRINCIPLES.md) says push or pull must not matter:
+//! Principle 5 of [PRINCIPLES.md](../../../PRINCIPLES.md) says push or pull must not matter:
 //! flows never know whether a source pushed or was polled. A backend is therefore *polled*
 //! ([`CameraBackend::poll_events`]) even when the vendor pushes analytics to us: a push is
 //! buffered inside the backend and handed over on the next poll, exactly like a polled source.

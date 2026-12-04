@@ -41,7 +41,7 @@
 //!
 //! # Privacy: `detection@1` and `doorbell.ring@1` are private-class by convention
 //!
-//! Invariant 11 of [research/PRIMITIVES.md](../../../../research/PRIMITIVES.md) names camera
+//! Invariant 11 of [research/PRIMITIVES.md](../../../research/PRIMITIVES.md) names camera
 //! events as `private`: "never delivered to an LLM adapter unless a grant names the schema,
 //! and that grant is the user's consent". **`totem-core`'s [`Schema`] has no `private` flag
 //! today**, so this crate cannot express that label. Two consequences, both of which an

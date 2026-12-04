@@ -16,7 +16,7 @@
 //!
 //! # Video never touches the bus
 //!
-//! Invariant 10 of [research/PRIMITIVES.md](../../../../research/PRIMITIVES.md) says an event
+//! Invariant 10 of [research/PRIMITIVES.md](../../../research/PRIMITIVES.md) says an event
 //! carries a handle id, never a usable token or URL, so a stored event is not a key. This
 //! adapter therefore mints a short-lived, grant-epoch-bound
 //! [`StreamCapabilityToken`](totem_adapter_sdk::totem_core::StreamCapabilityToken) and keeps it in a bounded

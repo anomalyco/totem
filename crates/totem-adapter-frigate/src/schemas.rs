@@ -25,7 +25,7 @@
 //!
 //! **What it carries, and what it must never carry.** A `camera.snapshot@1` payload is a
 //! relative path plus credential-free query pairs — never a host, never a session token, never
-//! a URL. Invariant 10 of [research/PRIMITIVES.md](../../../../research/PRIMITIVES.md) says a
+//! a URL. Invariant 10 of [research/PRIMITIVES.md](../../../research/PRIMITIVES.md) says a
 //! stored event must not be a key, and a snapshot URL with a Reolink `token=` in it would be
 //! exactly that. `requires_auth` says whether the adapter holds a credential for it, so a
 //! subscriber knows a granted proxy is needed without being handed the credential.
