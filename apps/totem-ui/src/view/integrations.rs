@@ -269,14 +269,11 @@ fn integration_row(k: &Kit, status: &IntegrationStatus, now_ms: u64) -> El {
 }
 
 fn found_row(s: &State, k: &Kit, dark: bool, item: &FoundItem) -> El {
-    let kind = s
-        .manage
-        .entry(&item.integration)
-        .map(|e| e.name.clone())
-        .unwrap_or_default();
+    let integration = s.manage.entry(&item.integration).map(|e| e.name.as_str());
+    let (title, what) = item.lines(integration);
     let mut sub = row().center_y().gap(8.0).min_w(0.0);
-    if !kind.is_empty() && kind != item.name {
-        sub = sub.child(text(kind).font(k.ty.text_xsmall).color(k.c.text_muted).nowrap());
+    if let Some(what) = what {
+        sub = sub.child(text(what).font(k.ty.text_xsmall).color(k.c.text_muted).truncate().shrink());
     }
     if !item.address.is_empty() {
         sub = sub.child(
@@ -302,7 +299,7 @@ fn found_row(s: &State, k: &Kit, dark: bool, item: &FoundItem) -> El {
                 .min_w(0.0)
                 .gap(2.0)
                 .child(
-                    text(&item.name)
+                    text(title)
                         .font(k.ty.ui_medium)
                         .color(k.c.text_base)
                         .truncate()

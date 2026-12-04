@@ -240,7 +240,8 @@ impl ManageUi {
     }
 
     /// Found items worth offering: not added, for an integration the catalog lists, and each
-    /// device once (the hub can see one device more than once, under several found ids).
+    /// device once (the hub can see one device more than once, under several found ids and
+    /// with different ports: one address is one device to an integration).
     pub fn offers(&self) -> Vec<&FoundItem> {
         let mut out: Vec<&FoundItem> = Vec::new();
         for item in self
@@ -253,7 +254,8 @@ impl ManageUi {
             })
         {
             let same = |o: &&FoundItem| {
-                o.integration == item.integration && o.address == item.address && o.values == item.values
+                o.integration == item.integration
+                    && if item.address.is_empty() { o.values == item.values } else { o.address == item.address }
             };
             match out.iter().position(same) {
                 // Keep the one seen most recently: its found id is the freshest.

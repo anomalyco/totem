@@ -192,7 +192,14 @@ impl CatalogEntry {
 pub struct FoundItem {
     pub found_id: String,
     pub integration: String,
+    /// What the hub calls the find, like "Philips Hue Bridge".
     pub name: String,
+    /// The name the device gives itself ("Living room bridge"), when it announces one.
+    #[serde(default, alias = "device_name")]
+    pub own_name: Option<String>,
+    /// The device's model ("Hue Bridge v2"), when it announces one.
+    #[serde(default)]
+    pub model: Option<String>,
     #[serde(default)]
     pub address: String,
     /// Prefill for the form. The hub checks these again when they are sent back.
@@ -202,6 +209,24 @@ pub struct FoundItem {
     pub already_added: bool,
     #[serde(default)]
     pub last_seen_ms: Option<u64>,
+}
+
+impl FoundItem {
+    /// The row's first two lines: the device's own name, then what it is. Without an own name
+    /// the hub's name leads and the model (or the integration) says what it is; a line that
+    /// would repeat the one above it is left out.
+    pub fn lines(&self, integration_name: Option<&str>) -> (String, Option<String>) {
+        let clean = |s: Option<&str>| s.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        let own = clean(self.own_name.as_deref());
+        let model = clean(self.model.as_deref());
+        let name = self.name.trim().to_owned();
+        let (title, what) = match own {
+            Some(own) => (own, model.or(Some(name))),
+            None => (name, model.or_else(|| clean(integration_name))),
+        };
+        let what = what.filter(|w| !w.eq_ignore_ascii_case(&title) && !title.to_lowercase().contains(&w.to_lowercase()));
+        (title, what)
+    }
 }
 
 /// Who manages an integration's settings.
@@ -460,6 +485,30 @@ mod tests {
         assert_eq!(mqtt.state, EntryState::Unknown);
         assert!(mqtt.allowed, "allowed defaults to true");
         assert!(catalog_from(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn a_found_device_leads_with_its_own_name_then_what_it_is() {
+        let item = |extra: Value| {
+            let mut base = json!({ "found_id": "f-1", "integration": "hue", "name": "Philips Hue Bridge",
+                "address": "192.0.2.10" });
+            base.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<FoundItem>(base).unwrap()
+        };
+        let full = item(json!({ "device_name": "Upstairs bridge", "model": "Hue Bridge v2" }));
+        assert_eq!(full.lines(Some("Philips Hue")), ("Upstairs bridge".to_owned(), Some("Hue Bridge v2".to_owned())));
+        let no_model = item(json!({ "own_name": "Upstairs bridge" }));
+        assert_eq!(no_model.lines(Some("Philips Hue")).1.as_deref(), Some("Philips Hue Bridge"));
+        let model_only = item(json!({ "model": "Hue Bridge v2", "device_name": "  " }));
+        assert_eq!(model_only.lines(Some("Philips Hue")), ("Philips Hue Bridge".to_owned(), Some("Hue Bridge v2".to_owned())));
+        let bare = item(json!({}));
+        assert_eq!(bare.lines(Some("Philips Hue")), ("Philips Hue Bridge".to_owned(), None), "no line that repeats the name");
+        let shelly = serde_json::from_value::<FoundItem>(json!({ "found_id": "f-2", "integration": "shelly",
+            "name": "Shelly Plus 1", "address": "192.0.2.21" })).unwrap();
+        assert_eq!(shelly.lines(Some("Shelly")).1, None);
+        let other = serde_json::from_value::<FoundItem>(json!({ "found_id": "f-3", "integration": "matter",
+            "name": "Kitchen node", "address": "192.0.2.22" })).unwrap();
+        assert_eq!(other.lines(Some("Matter")).1.as_deref(), Some("Matter"));
     }
 
     #[test]
