@@ -20,7 +20,9 @@ A device is in at most one room. Its room comes from, in this order:
 3. Otherwise the device is in **No room**.
 
 An integration is never a room. Switches from Helpers, the sun and the weather are in No room
-until you move them, not in rooms called Helpers, Astronomy or Weather.
+until you move them, not in rooms called Helpers, Astronomy or Weather. A device kept under
+`/home/<integration>/<room>/` is in that room, and a folder an integration keeps for devices
+without one (Home Assistant's `unassigned`) is never a room.
 
 A room you make stays until you remove it, even with no devices in it. A room an integration
 knows is listed while a device is in it. Renaming such a room, or moving a device into it, keeps
@@ -86,6 +88,10 @@ totem devices --room "No room"
 Routines read rooms the same way. "When motion is detected in the office, turn on visitors"
 watches the motion sensor you put in Office and turns on the switch you renamed Visitors. See
 [Routines and scenes](routines-and-scenes.md).
+
+A routine keeps watching the same sensor whatever happens to its room. Rename Office to Study
+and the routine reads "Motion in Study". Remove the room and the sensor is in No room, so the
+routine names the sensor instead ("Motion in Hall Motion") and still runs on it.
 
 ## Who can change rooms
 
