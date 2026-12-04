@@ -2,7 +2,7 @@
 
 An adapter is a pure `A -> B` function, a thin `wasm32-wasip2` shell around it, a `manifest.json`
 declaring schemas, bus grants and sandbox capabilities, and a `package.json` carrying the artifact
-digest, runtime, trust tier, provenance and signature. Every `totem adapter` command is offline:
+digest, runtime, trust tier, provenance and signature. Every `totem dev adapter` command is offline:
 it reads files, runs the `totem-registry` gates and prints a report.
 
 ## 60-second quickstart
@@ -136,11 +136,11 @@ template's crate root denies `unsafe_code`.
 | `manifest.json` | The `totem-core` adapter manifest: `name`, `version`, `principal`, `principal_kind`, `subscriber_class`, `owned_prefix`, `is_policy_adapter`, `schemas_emitted`, `schemas_accepted`, `bus_grants` (action, target path or glob, schema pattern, effect, constraints, issuer) and `sandbox` (egress rules, hardware handles, secret modes). |
 | `package.json` | The `AdapterPackageManifest`: `id`, `version`, `artifact_sha256`, optional `artifact_size_bytes`, `runtime`, the manifest above, `schema_definitions` (with safety class and `ephemeral`/`retained` flags), `discovery_fingerprints`, `trust_tier`, `provenance`, `description`, `tags`, `license`, `signature`. |
 
-`totem adapter verify` takes the package manifest, not `manifest.json`. The template's `sandbox` is
+`totem dev adapter verify` takes the package manifest, not `manifest.json`. The template's `sandbox` is
 empty: no egress, no hardware, no secrets. Its single emit grant is the exact path
 `/adapters/template/state`, the only path the shell emits on, not a glob over the owned prefix.
 `package.json` ships with a 64-zero placeholder
-`artifact_sha256` and no signature; `totem adapter sign --kind package --artifact <wasm>` overwrites
+`artifact_sha256` and no signature; `totem dev adapter sign --kind package --artifact <wasm>` overwrites
 the digest and byte length with the real values and adds the Ed25519 signature
 ([RFC 8032](https://www.rfc-editor.org/rfc/rfc8032)) over the canonical signing view.
 
@@ -188,9 +188,9 @@ A signed verification runs these, in this order; the names are the ones the repo
 
 | Gate | What it proves | Enforced by |
 | --- | --- | --- |
-| `metadata_and_provenance` | Package id shape, package version equal to manifest version, digest format, provenance (repository URL, commit SHA shape, builder OIDC issuer), discovery fingerprints. | `totem adapter verify` (both modes), `totem-registry verify` |
-| `revocation_list_signature_and_floor` | The list is signed by an active key holding the revocation role, has not expired, and its `list_version` is at or above `--min-list-version`. | `totem adapter verify` (signed), `totem-registry verify` |
-| `revocation_kill_switch` | No entry matches the package id and version, the declared digest, or the digest computed from the bytes on disk. | same; `totem adapter verify` exits 3 when it fires, `totem-registry verify` exits 1 (see the exit codes below) |
+| `metadata_and_provenance` | Package id shape, package version equal to manifest version, digest format, provenance (repository URL, commit SHA shape, builder OIDC issuer), discovery fingerprints. | `totem dev adapter verify` (both modes), `totem-registry verify` |
+| `revocation_list_signature_and_floor` | The list is signed by an active key holding the revocation role, has not expired, and its `list_version` is at or above `--min-list-version`. | `totem dev adapter verify` (signed), `totem-registry verify` |
+| `revocation_kill_switch` | No entry matches the package id and version, the declared digest, or the digest computed from the bytes on disk. | same; `totem dev adapter verify` exits 3 when it fires, `totem-registry verify` exits 1 (see the exit codes below) |
 | `sha256_digest` | The SHA-256 of the bytes on disk equals `artifact_sha256` (constant-time compare) and a declared byte length matches. | both modes |
 | `ed25519_signature` | A domain-separated Ed25519 signature over the canonical package view, by an active key holding the package role and allowed to sign this trust tier. | signed only |
 | `core_manifest_and_exfiltration_triangle` | The core manifest validates; egress host patterns and local-only CIDRs are safe; the Exfiltration Triangle holds. | both modes |
@@ -199,8 +199,8 @@ A signed verification runs these, in this order; the names are the ones the repo
 An unsigned preflight also passes `artifact_non_empty` and `artifact_size`, and prints the two
 revocation gates and `ed25519_signature` as `SKIP`. Exit codes: `0` success, `1` error, `2`
 capability escalation, `3` a revoked package, `64` a usage error. Code `2` is produced only by
-`totem adapter diff --fail-on-escalation` and `totem-registry diff --fail-on-escalation`, and code
-`3` only by `totem adapter verify` and `totem-registry check-revocations`; `totem-registry verify`
+`totem dev adapter diff --fail-on-escalation` and `totem-registry diff --fail-on-escalation`, and code
+`3` only by `totem dev adapter verify` and `totem-registry check-revocations`; `totem-registry verify`
 reports a revoked package as an error and exits `1`. `totem` keeps `2` free for escalation by
 exiting `64` on a malformed command line, while `--help` and `--version` still exit `0`;
 `totem-registry` still lets clap exit `2` on one.
@@ -250,7 +250,7 @@ above the rollback floor; `--min-list-version` defaults to 1 and is clamped to a
 rolled-back list is refused. Entries match by adapter id plus version requirement, or by artifact
 digest, and a pre-release tag cannot slip past a range.
 
-**Capability diff.** `totem adapter diff <old> <new> [--schemas <json>] [--fail-on-escalation]`
+**Capability diff.** `totem dev adapter diff <old> <new> [--schemas <json>] [--fail-on-escalation]`
 classifies a change as `safe_patch` (nothing widened, auto-approvable), `minor_expansion` (additive,
 non-critical) or `escalation_required`. Both inputs must be the same kind: two package manifests or
 two core manifests, never a mix.
@@ -263,7 +263,7 @@ tests; `totem-registry` tests; `totem-cli` tests; clippy with `-D warnings` on b
 build the `totem` and `totem-registry` binaries; generate ephemeral role-separated package and
 revocation keys outside the checkout; assert no key material in the workspace; assert the commit SHA
 shape; fill provenance from the CI context; build and sign a fresh revocation list; sign the package
-with the artifact; the `totem-registry verify` gate; the `totem adapter verify` gate; an independent
+with the artifact; the `totem-registry verify` gate; the `totem dev adapter verify` gate; an independent
 `jq` re-assertion of the Exfiltration Triangle; an independent assertion over the verify report's
 own import list, the report must list `wasm_magic_and_import_allowlist` in `checks_passed` and
 carry a `wasm_format` and a `wasm_imports` array, no import may start with `wasi:filesystem`,
@@ -313,7 +313,7 @@ approve inside the pipeline today.
 
 - `examples/wasm-adapter-template/`, the reference adapter (`src/lib.rs`, `src/guest.rs`,
   `tests/pure.rs`, `tests/bus.rs`, `manifest.json`, `package.json`, `Cargo.toml`, `README.md`).
-- `crates/totem-cli/src/cli.rs`, `crates/totem-cli/src/adapter/`, the `totem adapter` surface.
+- `crates/totem-cli/src/cli.rs`, `crates/totem-cli/src/adapter/`, the `totem dev adapter` surface.
 - `crates/totem-registry/src/`, `verify.rs` (gate order), `wasm.rs` (import allowlist), `diff.rs`
   (capability levels), `manifest.rs` (package, revocation list, index), `crypto.rs` (digest,
   canonical JSON, keyring authorization).
