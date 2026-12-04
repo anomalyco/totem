@@ -681,7 +681,7 @@ impl Shared {
             let guard = self.state.lock();
             self.codec.poll_requests(&guard, unix_timestamp())
         };
-        let mut healthy = true;
+        let mut failure: Option<String> = None;
         for request in requests {
             let input = match self.link.exchange(&request.request, &self.device_key).await {
                 Ok(body) => MerossInput::Poll {
@@ -690,7 +690,7 @@ impl Shared {
                     body,
                 },
                 Err(err) => {
-                    healthy = false;
+                    failure.get_or_insert_with(|| err.to_string());
                     MerossInput::TransportFailed {
                         purpose: request.purpose,
                         message: err.to_string(),
@@ -700,7 +700,16 @@ impl Shared {
             let effects = self.reduce(input);
             self.apply_poll_effects(rt, effects);
         }
-        healthy
+        match failure {
+            None => {
+                rt.connected();
+                true
+            }
+            Some(reason) => {
+                rt.not_connected(reason);
+                false
+            }
+        }
     }
 }
 

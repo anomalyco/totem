@@ -844,7 +844,7 @@ impl Shared {
             let guard = self.state.lock();
             self.codec.poll_requests(&guard)
         };
-        let mut healthy = true;
+        let mut failure: Option<String> = None;
         for request in requests {
             let input = match self.link.exchange(&request).await {
                 Ok(body) => TplinkInput::Poll {
@@ -852,17 +852,27 @@ impl Shared {
                     body,
                 },
                 Err(err) => {
-                    healthy = false;
+                    let message = err.to_string();
+                    failure.get_or_insert_with(|| message.clone());
                     TplinkInput::TransportFailed {
                         purpose: request.purpose,
-                        message: err.to_string(),
+                        message,
                     }
                 }
             };
             let effects = self.reduce(input);
             self.apply_poll_effects(rt, effects);
         }
-        healthy
+        match failure {
+            None => {
+                rt.connected();
+                true
+            }
+            Some(reason) => {
+                rt.not_connected(reason);
+                false
+            }
+        }
     }
 }
 

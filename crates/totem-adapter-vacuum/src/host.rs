@@ -802,7 +802,7 @@ async fn run_loop(rt: AdapterRuntime<VacuumShared>) -> SdkResult<()> {
                 }
             }
             _ = ticker.tick() => {
-                if let Err(err) = poll_state(&rt).await {
+                if let Err(err) = rt.track(poll_state(&rt).await) {
                     warn!(error = %err, "Valetudo poll failed");
                 }
             }

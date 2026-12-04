@@ -534,6 +534,7 @@ where
 
                     match connector.connect().await {
                         Ok(mut transport) => {
+                            rt.connected();
                             let (tx, rx) =
                                 mpsc::channel::<OutboundCommand>(COMMAND_CHANNEL_CAPACITY);
 
@@ -546,6 +547,7 @@ where
                                 }
                                 Err(err) => {
                                     tracing::warn!(error = %err, "ESPHome session failed");
+                                    rt.not_connected(&err);
                                 }
                             }
                             // Belt and braces: a failed session must never leave a
@@ -554,6 +556,7 @@ where
                         }
                         Err(err) => {
                             tracing::warn!(error = %err, "ESPHome connection attempt failed");
+                            rt.not_connected(&err);
                         }
                     }
 

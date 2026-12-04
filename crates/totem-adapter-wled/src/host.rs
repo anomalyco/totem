@@ -742,6 +742,7 @@ async fn run_push(rt: AdapterRuntime<WledShared>) -> SdkResult<()> {
 
         match source.connect().await {
             Ok(mut stream) => {
+                rt.connected();
                 backoff = shared.config.initial_backoff;
                 // Resynchronise once per connection: the device may have changed while the
                 // adapter was away, and a push channel only reports what happens next.
@@ -788,16 +789,21 @@ async fn run_push(rt: AdapterRuntime<WledShared>) -> SdkResult<()> {
                         }
                         Step::Frame(Ok(None)) => {
                             info!("the WLED device closed its push channel; reconnecting");
+                            rt.not_connected("the device closed the connection");
                             break;
                         }
                         Step::Frame(Err(err)) => {
                             warn!(error = %err, "WLED push channel failed; reconnecting");
+                            rt.not_connected(&err);
                             break;
                         }
                     }
                 }
             }
-            Err(err) => warn!(error = %err, "WLED push connect failed; retrying with backoff"),
+            Err(err) => {
+                warn!(error = %err, "WLED push connect failed; retrying with backoff");
+                rt.not_connected(&err);
+            }
         }
 
         if wait_or_shutdown(&mut shutdown, backoff).await {
@@ -831,7 +837,7 @@ async fn run_poll_loop(rt: AdapterRuntime<WledShared>) -> SdkResult<()> {
                 }
             }
             _ = ticker.tick() => {
-                if let Err(err) = poll_state(&rt).await {
+                if let Err(err) = rt.track(poll_state(&rt).await) {
                     warn!(error = %err, "WLED poll failed");
                 }
             }

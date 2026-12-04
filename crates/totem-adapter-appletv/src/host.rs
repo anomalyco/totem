@@ -889,6 +889,7 @@ async fn poll_round(shell: &Arc<Shell>, runtime: &AdapterRuntime<Arc<Shell>>) ->
     let mut inputs: Vec<AppleTvInput> = Vec::new();
     let mut ok = true;
     let mut failed: Option<String> = None;
+    let mut reason: Option<String> = None;
 
     let ids: Vec<String> = shell.devices.keys().cloned().collect();
     for id in &ids {
@@ -911,7 +912,8 @@ async fn poll_round(shell: &Arc<Shell>, runtime: &AdapterRuntime<Arc<Shell>>) ->
         for call in &calls {
             match perform(shell, id, call).await {
                 Ok(mut produced) => inputs.append(&mut produced),
-                Err(_) => {
+                Err(err) => {
+                    reason.get_or_insert_with(|| err.to_string());
                     ok = false;
                     failed = Some(id.clone());
                 }
@@ -924,6 +926,12 @@ async fn poll_round(shell: &Arc<Shell>, runtime: &AdapterRuntime<Arc<Shell>>) ->
     } else {
         AppleTvInput::PollFailed { device: failed }
     });
+
+    if ok {
+        runtime.connected();
+    } else {
+        runtime.not_connected(reason.as_deref().unwrap_or("the device did not answer as expected"));
+    }
 
     fold_and_publish(shell, runtime, inputs).await.is_ok() && ok
 }

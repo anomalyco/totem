@@ -877,6 +877,7 @@ async fn run_controller(runtime: AdapterRuntime, shared: Arc<ControllerShared>) 
 
         match attempt {
             Ok(active) => {
+                runtime.connected();
                 *shared.active.write() = Some(Arc::clone(&active));
                 let _ = shared.synced.send(true);
                 backoff = shared.config.reconnect_initial_delay;
@@ -905,8 +906,10 @@ async fn run_controller(runtime: AdapterRuntime, shared: Arc<ControllerShared>) 
                     // Skip the remaining backoff: the re-verify was asked for now.
                     continue;
                 }
+                runtime.not_connected("the accessory closed the connection");
             }
             Err(error) => {
+                runtime.not_connected(&error);
                 *shared.active.write() = None;
                 if forced {
                     ReverifyChannel::settle(

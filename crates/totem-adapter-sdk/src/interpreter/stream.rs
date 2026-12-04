@@ -51,6 +51,13 @@ pub trait FrameTransport: Send + Sync + 'static {
 
     /// Sends one outbound frame.
     async fn send(&self, frame: Self::Frame) -> Result<(), RuntimeError>;
+
+    /// Hands the transport the adapter's connection report before the first `recv`, so a
+    /// transport that rides out failures on its own (reconnecting, polling again) can say
+    /// whether its device answers. The default ignores it.
+    fn report_connection(&self, report: crate::health::ConnectionReport) {
+        let _ = report;
+    }
 }
 
 #[async_trait]
@@ -66,6 +73,10 @@ where
 
     async fn send(&self, frame: Self::Frame) -> Result<(), RuntimeError> {
         (**self).send(frame).await
+    }
+
+    fn report_connection(&self, report: crate::health::ConnectionReport) {
+        (**self).report_connection(report);
     }
 }
 
@@ -197,6 +208,8 @@ where
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), RuntimeError> {
         self.register_schemas(&ctx)?;
+        self.transport
+            .report_connection(crate::health::connection_report_for(&ctx));
 
         let accepted = self.bindings.command_schema.iter().cloned().collect();
         let allowed_emitted = self.bindings.schemas.iter().map(|s| s.name.clone());

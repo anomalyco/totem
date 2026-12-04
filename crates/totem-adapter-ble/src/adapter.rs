@@ -303,8 +303,10 @@ async fn run_source_feed(rt: &AdapterRuntime, shell: &BleShell) {
             next = shell.source.next() => {
                 let Some(advertisement) = next else {
                     tracing::warn!("BLE advertisement source ended; stopping its feed");
+                    rt.not_connected("the Bluetooth radio stopped reporting");
                     break;
                 };
+                rt.connected();
                 handle_advertisement(shell, rt, advertisement).await;
             }
         }

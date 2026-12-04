@@ -149,6 +149,103 @@ impl HealthTracker {
     }
 }
 
+/// Called by a shared transport helper (SSE, TCP JSON, ...) with the outcome of each attempt to
+/// reach the device: `Ok(())` once connected, `Err(reason)` when it could not connect or the
+/// connection dropped. [`crate::AdapterRuntime::connection_report`] builds one that feeds the
+/// adapter's health.
+pub type ConnectionReport = std::sync::Arc<dyn Fn(Result<(), String>) + Send + Sync>;
+
+/// A [`ConnectionReport`] for an adapter that has only its [`AdapterContext`]: each outcome goes
+/// through one [`HealthTracker`] and only changes are published.
+pub fn connection_report_for(ctx: &AdapterContext) -> ConnectionReport {
+    let ctx = ctx.clone();
+    let tracker = parking_lot::Mutex::new(HealthTracker::new(ctx.manifest().name.clone()));
+    std::sync::Arc::new(move |outcome: Result<(), String>| {
+        let report = match outcome {
+            Ok(()) => tracker.lock().succeeded(),
+            Err(reason) => tracker.lock().failed(reason),
+        };
+        if let Some(report) = report {
+            publish_health_quietly(&ctx, &report);
+        }
+    })
+}
+
+/// Most devices one adapter tracks separately; beyond this a new device is folded into the
+/// adapter as a whole.
+pub const MAX_HEALTH_PARTS: usize = 256;
+
+/// Folds the health of the several devices one adapter talks to into one report.
+///
+/// Every device answering is `running`; some not answering is `degraded`, naming how many and
+/// the first one's cause; none answering is `disconnected` with that cause. A device that has
+/// not been heard from either way does not count yet.
+#[derive(Debug, Clone, Default)]
+pub struct PartsHealth {
+    /// `None` when the part answered, `Some(reason)` when it did not.
+    parts: std::collections::BTreeMap<String, Option<String>>,
+}
+
+impl PartsHealth {
+    /// Records that `part` answered.
+    pub fn connected(&mut self, part: &str) {
+        self.set(part, None);
+    }
+
+    /// Records that `part` did not answer, and why.
+    pub fn not_connected(&mut self, part: &str, reason: impl AsRef<str>) {
+        self.set(part, Some(clip_reason(reason.as_ref())));
+    }
+
+    fn set(&mut self, part: &str, outcome: Option<String>) {
+        if self.parts.len() >= MAX_HEALTH_PARTS && !self.parts.contains_key(part) {
+            return;
+        }
+        self.parts.insert(part.to_string(), outcome);
+    }
+
+    /// The adapter's report for what is known so far, or `None` before any part was heard from.
+    pub fn report(&self, adapter: &str) -> Option<HealthReport> {
+        let total = self.parts.len();
+        let failing: Vec<&String> = self.parts.values().flatten().collect();
+        match (total, failing.first()) {
+            (0, _) => None,
+            (_, None) => Some(HealthReport::running(adapter)),
+            (_, Some(reason)) if failing.len() == total => {
+                Some(HealthReport::disconnected(adapter, reason.as_str()))
+            }
+            (_, Some(reason)) => Some(HealthReport::degraded(
+                adapter,
+                format!("{} of {total} devices not answering: {reason}", failing.len()),
+            )),
+        }
+    }
+}
+
+/// Poll rounds without any answer after which [`QuietPolls`] says no device answers.
+pub const QUIET_POLLS_LIMIT: u32 = 3;
+
+/// For adapters that only hear from their devices when they answer (UDP lights and the like):
+/// counts poll rounds with no answer at all, so silence can be told apart from a slow reply.
+#[derive(Debug, Clone, Default)]
+pub struct QuietPolls {
+    quiet: u32,
+}
+
+impl QuietPolls {
+    /// A device answered.
+    pub fn heard(&mut self) {
+        self.quiet = 0;
+    }
+
+    /// A poll round went out. Returns `true` once [`QUIET_POLLS_LIMIT`] rounds in a row went
+    /// unanswered.
+    pub fn polled(&mut self) -> bool {
+        self.quiet = self.quiet.saturating_add(1);
+        self.quiet > QUIET_POLLS_LIMIT
+    }
+}
+
 /// Where an adapter owning `owned_prefix` publishes its health.
 pub fn health_path(owned_prefix: &Path) -> Result<Path, CoreError> {
     Path::new(format!(
@@ -226,6 +323,39 @@ mod tests {
         assert_eq!(running, serde_json::json!({"adapter": "mqtt", "status": "running"}));
         let back: HealthReport = serde_json::from_value(json).unwrap();
         assert_eq!(back, report);
+    }
+
+    #[test]
+    fn several_devices_fold_into_one_report() {
+        let mut parts = PartsHealth::default();
+        assert_eq!(parts.report("cast"), None);
+        parts.connected("den");
+        assert_eq!(parts.report("cast").map(|r| r.status), Some(HealthStatus::Running));
+        parts.not_connected("kitchen", "connection refused");
+        let some = parts.report("cast").unwrap();
+        assert_eq!(some.status, HealthStatus::Degraded);
+        assert_eq!(
+            some.reason.as_deref(),
+            Some("1 of 2 devices not answering: connection refused")
+        );
+        parts.not_connected("den", "timed out");
+        let none = parts.report("cast").unwrap();
+        assert_eq!(none.status, HealthStatus::Disconnected);
+        assert!(none.reason.is_some());
+        parts.connected("den");
+        parts.connected("kitchen");
+        assert_eq!(parts.report("cast").map(|r| r.status), Some(HealthStatus::Running));
+    }
+
+    #[test]
+    fn silence_is_noticed_after_a_few_unanswered_rounds() {
+        let mut quiet = QuietPolls::default();
+        for _ in 0..QUIET_POLLS_LIMIT {
+            assert!(!quiet.polled());
+        }
+        assert!(quiet.polled());
+        quiet.heard();
+        assert!(!quiet.polled());
     }
 
     #[test]

@@ -973,9 +973,13 @@ async fn run_connection_loop<T>(
         };
 
         let connection = match attempt {
-            Ok(connection) => connection,
+            Ok(connection) => {
+                rt.connected();
+                connection
+            }
             Err(err) => {
                 tracing::warn!(error = %err, "z-wave js connection attempt failed");
+                rt.not_connected(&err);
                 if wait_or_shutdown(backoff, &mut shutdown).await {
                     break;
                 }
@@ -1008,6 +1012,7 @@ async fn run_connection_loop<T>(
             synced = outcome.synced,
             "z-wave session ended; reconnecting"
         );
+        rt.not_connected(&outcome.reason);
         backoff = if outcome.synced {
             cfg.initial_backoff
         } else {

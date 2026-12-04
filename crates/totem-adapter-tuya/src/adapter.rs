@@ -933,11 +933,12 @@ impl Shared {
 
     /// Performs one full poll and reports whether every exchange succeeded.
     async fn poll_once(&self, rt: &AdapterRuntime) -> bool {
-        let mut healthy = true;
+        let mut failure: Option<String> = None;
         let mut slot = self.session.lock().await;
 
         if let Err(err) = self.ensure_session(&mut slot).await {
             self.fold_transport_failure(rt, RequestPurpose::Status, &err);
+            rt.not_connected(&err);
             return false;
         }
 
@@ -970,7 +971,7 @@ impl Shared {
                     self.apply_poll_effects(rt, effects);
                 }
                 Err(err) => {
-                    healthy = false;
+                    failure.get_or_insert_with(|| err.to_string());
                     // Any failure drops the connection: a Tuya session key lives as long as the
                     // socket, so the next poll reconnects and renegotiates.
                     *slot = None;
@@ -979,7 +980,16 @@ impl Shared {
             }
         }
 
-        healthy
+        match failure {
+            None => {
+                rt.connected();
+                true
+            }
+            Some(reason) => {
+                rt.not_connected(reason);
+                false
+            }
+        }
     }
 }
 

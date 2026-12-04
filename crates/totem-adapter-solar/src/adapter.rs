@@ -817,7 +817,7 @@ impl Shared {
 
     /// Performs one full poll cycle and reports whether every exchange succeeded.
     async fn poll_once(&self, rt: &AdapterRuntime) -> bool {
-        let mut healthy = true;
+        let mut failure: Option<String> = None;
         let mut exchanges = 0usize;
         let mut stream: Option<TcpStream> = None;
 
@@ -843,7 +843,7 @@ impl Shared {
                 let input = match self.perform(&request, &mut stream).await {
                     Ok(input) => input,
                     Err(err) => {
-                        healthy = false;
+                        failure.get_or_insert_with(|| err.to_string());
                         SolarInput::TransportFailed {
                             purpose,
                             message: err.to_string(),
@@ -859,7 +859,16 @@ impl Shared {
             }
         }
 
-        healthy
+        match failure {
+            None => {
+                rt.connected();
+                true
+            }
+            Some(reason) => {
+                rt.not_connected(reason);
+                false
+            }
+        }
     }
 
     /// Performs one request, opening the cycle's connection on first use for the stream dialects.

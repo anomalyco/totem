@@ -12,6 +12,7 @@
 //! - Reconciles `id:` -> `uid:` bindings consistently across live `state_changed` events and
 //!   reconnect resyncs while preserving every Thing's immutable [`ThingId`].
 
+use totem_adapter_sdk::health::{publish_health_quietly, HealthReport, HealthTracker};
 use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
@@ -826,6 +827,55 @@ impl HaBridgeAdapter {
     }
 }
 
+/// The connection health a bridge status means: working once synced, not working while it
+/// reconnects or its sign-in is refused, unchanged in between.
+pub fn health_for_status(adapter: &str, status: &BridgeStatus) -> Option<HealthReport> {
+    match status {
+        BridgeStatus::Synced { .. } => Some(HealthReport::running(adapter)),
+        BridgeStatus::Reconnecting { last_error, .. } => {
+            Some(HealthReport::disconnected(adapter, last_error))
+        }
+        BridgeStatus::AuthFailed { message } => Some(HealthReport::disconnected(adapter, message)),
+        BridgeStatus::Idle
+        | BridgeStatus::Connecting
+        | BridgeStatus::Authenticating
+        | BridgeStatus::Syncing
+        | BridgeStatus::Stopped => None,
+    }
+}
+
+/// Follows the bridge's status and publishes its connection health when it changes.
+fn spawn_health_reporter(
+    ctx: AdapterContext,
+    adapter: String,
+    mut status: watch::Receiver<BridgeStatus>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let mut tracker = HealthTracker::new(adapter.clone());
+        loop {
+            let current = status.borrow_and_update().clone();
+            if let Some(report) =
+                health_for_status(&adapter, &current).and_then(|report| tracker.record(report))
+            {
+                publish_health_quietly(&ctx, &report);
+            }
+            tokio::select! {
+                changed = status.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
 #[async_trait]
 impl Adapter for HaBridgeAdapter {
     fn manifest(&self) -> &AdapterManifest {
@@ -844,6 +894,12 @@ impl Adapter for HaBridgeAdapter {
         }
 
         register_standard_schemas(&ctx)?;
+        spawn_health_reporter(
+            ctx.clone(),
+            self.manifest.name.clone(),
+            self.status_tx.subscribe(),
+            shutdown.clone(),
+        );
 
         let prefix_glob = prefix_to_glob(&self.config.owned_prefix);
         let mut registry_state = BridgeRegistryState::default();

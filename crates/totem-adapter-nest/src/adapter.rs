@@ -616,11 +616,13 @@ impl Shared {
         let request = self.codec.devices_request();
         match self.request(rt, &request).await {
             Ok(body) => {
+                rt.connected();
                 let effects = self.reduce(NestInput::Devices { body });
                 self.apply_effects(rt, effects);
                 true
             }
             Err(err) => {
+                rt.not_connected(&err);
                 let effects = self.reduce(NestInput::TransportFailed {
                     purpose: codec::RequestPurpose::Devices,
                     message: err.to_string(),

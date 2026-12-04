@@ -1511,6 +1511,7 @@ async fn run_matter(
                     delay_ms = delay.as_millis(),
                     "Matter sidecar connection or sync failed"
                 );
+                rt.not_connected(&err);
                 publish_status(
                     &command_slot,
                     &command_tx,
@@ -1532,6 +1533,7 @@ async fn run_matter(
                 }
             }
             Ok((mut connection, server_info)) => {
+                rt.connected();
                 attempt = 0;
                 backoff.reset();
                 generation = generation.wrapping_add(1);
@@ -1653,6 +1655,9 @@ async fn run_matter(
                 };
 
                 fail_pending(&mut pending, &disconnect_reason);
+                if !*shutdown.borrow() {
+                    rt.not_connected(&disconnect_reason);
+                }
                 drain_queued(&mut receiver, "Matter sidecar disconnected");
                 let _ = connection.close().await;
 

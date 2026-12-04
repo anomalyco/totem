@@ -667,6 +667,7 @@ async fn pump(rt: AdapterRuntime<BambuShared>) -> SdkResult<()> {
     for filter in shared.codec.subscription_filters() {
         if let Err(err) = shared.transport.subscribe(&filter).await {
             tracing::warn!(filter = %filter, error = %err, "bambu transport refused a subscription");
+            rt.not_connected(&err);
         }
     }
 
@@ -704,9 +705,13 @@ async fn pump(rt: AdapterRuntime<BambuShared>) -> SdkResult<()> {
                     break;
                 };
                 let message = match message {
-                    Ok(message) => message,
+                    Ok(message) => {
+                        rt.connected();
+                        message
+                    }
                     Err(err) => {
                         tracing::warn!(error = %err, "bambu transport reported a failure");
+                        rt.not_connected(&err);
                         continue;
                     }
                 };

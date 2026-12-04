@@ -1162,12 +1162,14 @@ async fn poll_loop(rt: AdapterRuntime<CameraState>, path: String) -> SdkResult<(
                     error = %safe_message(&err),
                     "camera poll failed; retrying on the next tick"
                 );
+                rt.not_connected(safe_message(&err));
                 record_poll_failure(state, &rt, path.as_str());
                 continue;
             }
         };
 
         state.consecutive_poll_failures.store(0, Ordering::Relaxed);
+        rt.connected();
         // The flag is only cleared once the `up` event is on the bus, so a failed emit leaves
         // the flag and the retained state agreeing and the next tick retries.
         if state.availability_down.load(Ordering::Relaxed) {

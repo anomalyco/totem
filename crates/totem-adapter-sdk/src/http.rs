@@ -515,6 +515,11 @@ impl HttpClient {
     {
         let mut backoff = config.initial_backoff;
         let mut last_event_id: Option<String> = None;
+        let report = |outcome: Result<(), String>| {
+            if let Some(report) = config.connection_report.as_ref() {
+                report(outcome);
+            }
+        };
 
         loop {
             if *shutdown.borrow() {
@@ -528,6 +533,7 @@ impl HttpClient {
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "SSE target validation failed; retrying with backoff");
+                    report(Err(err.to_string()));
                     if wait_backoff_or_shutdown(&mut shutdown, backoff).await {
                         return Ok(());
                     }
@@ -561,10 +567,12 @@ impl HttpClient {
                     match res {
                         Ok(resp) if resp.status().is_success() => {
                             backoff = config.initial_backoff;
+                            report(Ok(()));
                             resp
                         }
                         Ok(resp) => {
                             tracing::warn!(status = resp.status().as_u16(), "SSE endpoint returned non-success status; reconnecting");
+                            report(Err(format!("the device answered with HTTP status {}", resp.status().as_u16())));
                             if wait_backoff_or_shutdown(&mut shutdown, backoff).await {
                                 return Ok(());
                             }
@@ -574,6 +582,7 @@ impl HttpClient {
                         Err(err) => {
                             let safe = format_reqwest_error("SSE connect failed", err);
                             tracing::warn!(error = %safe, "SSE connect error; reconnecting");
+                            report(Err(safe.to_string()));
                             if wait_backoff_or_shutdown(&mut shutdown, backoff).await {
                                 return Ok(());
                             }
@@ -621,6 +630,7 @@ impl HttpClient {
                             Some(Err(err)) => {
                                 let safe = format_reqwest_error("SSE stream read error", err);
                                 tracing::warn!(error = %safe, "SSE stream interrupted; reconnecting");
+                                report(Err(safe.to_string()));
                                 break 'stream;
                             }
                             None => {
@@ -630,6 +640,7 @@ impl HttpClient {
                                     }
                                     on_event(ev).await?;
                                 }
+                                report(Err("the device closed the connection".to_string()));
                                 break 'stream;
                             }
                         }
@@ -770,6 +781,8 @@ pub struct SseConfig {
     pub max_line_bytes: usize,
     pub max_event_bytes: usize,
     pub headers: HeaderMap,
+    /// Told whether each connection attempt worked, so the adapter's health follows it.
+    pub connection_report: Option<crate::health::ConnectionReport>,
 }
 
 impl Default for SseConfig {
@@ -781,11 +794,18 @@ impl Default for SseConfig {
             max_line_bytes: DEFAULT_MAX_SSE_LINE_BYTES,
             max_event_bytes: DEFAULT_MAX_SSE_EVENT_BYTES,
             headers: HeaderMap::new(),
+            connection_report: None,
         }
     }
 }
 
 impl SseConfig {
+    /// Reports each connection outcome (see [`crate::health::ConnectionReport`]).
+    pub fn with_connection_report(mut self, report: crate::health::ConnectionReport) -> Self {
+        self.connection_report = Some(report);
+        self
+    }
+
     pub fn with_backoff(mut self, initial: Duration, max: Duration) -> Self {
         self.initial_backoff = initial;
         self.max_backoff = max;

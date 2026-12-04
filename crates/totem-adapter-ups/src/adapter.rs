@@ -544,6 +544,7 @@ async fn run_connection(
         Ok(addr) => addr,
         Err(err) => {
             tracing::warn!(endpoint = %endpoint.key(), error = %err, "refusing to dial");
+            rt.device_not_connected(&endpoint.key(), &err);
             let effects = shell.reduce(UpsInput::ConnectFailed {
                 endpoint: endpoint.clone(),
                 reason: ConnectFailure::Unreachable,
@@ -559,6 +560,7 @@ async fn run_connection(
         Ok(Ok(stream)) => stream,
         Ok(Err(err)) => {
             tracing::warn!(endpoint = %endpoint.key(), error = %err, "dial to upsd failed");
+            rt.device_not_connected(&endpoint.key(), &err);
             let effects = shell.reduce(UpsInput::ConnectFailed {
                 endpoint: endpoint.clone(),
                 reason: ConnectFailure::Refused,
@@ -569,6 +571,7 @@ async fn run_connection(
         }
         Err(_) => {
             tracing::warn!(endpoint = %endpoint.key(), "dial to upsd timed out");
+            rt.device_not_connected(&endpoint.key(), "the server did not answer in time");
             let effects = shell.reduce(UpsInput::ConnectFailed {
                 endpoint: endpoint.clone(),
                 reason: ConnectFailure::Timeout,
@@ -583,6 +586,7 @@ async fn run_connection(
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
+    rt.device_connected(&endpoint.key());
     let effects = shell.reduce(UpsInput::Connected {
         endpoint: endpoint.clone(),
     });
@@ -645,6 +649,9 @@ async fn run_connection(
     }
 
     shell.remove_connection(&endpoint.key());
+    if !rt.is_shutdown() {
+        rt.device_not_connected(&endpoint.key(), "the server closed the connection");
+    }
     let effects = shell.reduce(UpsInput::Disconnected {
         endpoint: endpoint.clone(),
     });
@@ -683,8 +690,10 @@ async fn run_init(rt: AdapterRuntime, shell: Arc<UpsShell>) -> SdkResult<()> {
     let loop_rt = rt.clone();
     let loop_shell = Arc::clone(&shell);
     tokio::spawn(async move {
+        let report_rt = loop_rt.clone();
         if let Err(err) = run_io_loop(loop_rt, loop_shell).await {
             tracing::warn!(error = %err, "UPS poll loop exited with error");
+            report_rt.not_connected(&err);
         }
     });
 

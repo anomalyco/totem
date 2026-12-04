@@ -843,6 +843,7 @@ async fn run_io_loop(rt: AdapterRuntime, shell: Arc<GoveeShell>) -> SdkResult<()
     discovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut shutdown = rt.shutdown();
+    let mut quiet = totem_adapter_sdk::QuietPolls::default();
 
     loop {
         tokio::select! {
@@ -860,6 +861,9 @@ async fn run_io_loop(rt: AdapterRuntime, shell: Arc<GoveeShell>) -> SdkResult<()
                 }
             }
             _ = poll.tick() => {
+                if quiet.polled() {
+                    rt.not_connected("no device answered");
+                }
                 let effects = shell.reduce(GoveeInput::PollTick);
                 if let Err(err) = apply_effects(&shell, &rt, ApplyMode::Loop, effects).await {
                     tracing::warn!(error = %err, "Govee refresh step failed");
@@ -871,9 +875,12 @@ async fn run_io_loop(rt: AdapterRuntime, shell: Arc<GoveeShell>) -> SdkResult<()
                         let Some(bytes) = buffer.get(..len) else {
                             continue;
                         };
+                        quiet.heard();
+                        rt.connected();
                         handle_datagram(&shell, &rt, bytes, from).await;
                     }
                     Err(err) => {
+                        rt.not_connected(&err);
                         tracing::warn!(error = %err, "Govee socket receive failed");
                     }
                 }
@@ -890,8 +897,10 @@ async fn run_init(rt: AdapterRuntime, shell: Arc<GoveeShell>) -> SdkResult<()> {
     let loop_rt = rt.clone();
     let loop_shell = Arc::clone(&shell);
     tokio::spawn(async move {
+        let report_rt = loop_rt.clone();
         if let Err(err) = run_io_loop(loop_rt, loop_shell).await {
             tracing::warn!(error = %err, "Govee transport loop exited with error");
+            report_rt.not_connected(&err);
         }
     });
 

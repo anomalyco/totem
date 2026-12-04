@@ -182,7 +182,19 @@ pub struct AdapterRuntime<S = ()> {
     ctx: Arc<AdapterContext>,
     shutdown: watch::Receiver<bool>,
     things: Arc<RwLock<BTreeMap<Path, ThingHandle>>>,
+    /// Connection health shared by every clone, so a runner and its handlers report into one
+    /// tracker and only changes are published (see [`AdapterRuntime::connected`]).
+    health: Arc<parking_lot::Mutex<RuntimeHealth>>,
     state: Arc<S>,
+}
+
+/// The connection health one adapter reports: its tracker, plus the devices it talks to
+/// separately when it talks to several.
+#[derive(Debug)]
+struct RuntimeHealth {
+    adapter: String,
+    tracker: crate::health::HealthTracker,
+    parts: crate::health::PartsHealth,
 }
 
 impl<S> Clone for AdapterRuntime<S> {
@@ -191,6 +203,7 @@ impl<S> Clone for AdapterRuntime<S> {
             ctx: Arc::clone(&self.ctx),
             shutdown: self.shutdown.clone(),
             things: Arc::clone(&self.things),
+            health: Arc::clone(&self.health),
             state: Arc::clone(&self.state),
         }
     }
@@ -207,10 +220,17 @@ fn unit_state() -> Arc<()> {
 
 impl<S> AdapterRuntime<S> {
     pub(crate) fn new(ctx: AdapterContext, shutdown: watch::Receiver<bool>, state: Arc<S>) -> Self {
+        let adapter = ctx.manifest().name.clone();
+        let health = RuntimeHealth {
+            tracker: crate::health::HealthTracker::new(adapter.clone()),
+            parts: crate::health::PartsHealth::default(),
+            adapter,
+        };
         Self {
             ctx: Arc::new(ctx),
             shutdown,
             things: Arc::new(RwLock::new(BTreeMap::new())),
+            health: Arc::new(parking_lot::Mutex::new(health)),
             state,
         }
     }
@@ -237,6 +257,7 @@ impl<S> AdapterRuntime<S> {
             ctx: Arc::clone(&self.ctx),
             shutdown: self.shutdown.clone(),
             things: Arc::clone(&self.things),
+            health: Arc::clone(&self.health),
             state: unit_state(),
         }
     }
@@ -333,6 +354,82 @@ impl<S> AdapterRuntime<S> {
     pub fn report_health(&self, report: &crate::health::HealthReport) -> SdkResult<()> {
         crate::health::publish_health(&self.ctx, report)?;
         Ok(())
+    }
+
+    /// Says the device or service this adapter talks to answered: its connection works.
+    ///
+    /// Call it wherever a runner (or a handler) hears from its device, and
+    /// [`AdapterRuntime::not_connected`] wherever it cannot reach it. Both go through one
+    /// [`crate::HealthTracker`] shared by every clone of this runtime, so a device that keeps
+    /// answering, or keeps failing the same way, publishes `adapter.health@1` once, and the hub
+    /// shows the integration as working or not working with the reason in plain words.
+    /// Publishing never fails the caller.
+    pub fn connected(&self) {
+        let report = self.health.lock().tracker.succeeded();
+        if let Some(report) = report {
+            crate::health::publish_health_quietly(&self.ctx, &report);
+        }
+    }
+
+    /// Says this adapter cannot reach its device or service, and why (the error as it is: the
+    /// hub rewords it before people see it). It keeps trying on its own. See
+    /// [`AdapterRuntime::connected`].
+    pub fn not_connected(&self, reason: impl std::fmt::Display) {
+        let report = self.health.lock().tracker.failed(reason.to_string());
+        if let Some(report) = report {
+            crate::health::publish_health_quietly(&self.ctx, &report);
+        }
+    }
+
+    /// A [`crate::ConnectionReport`] for a shared transport helper (for example
+    /// [`crate::SseConfig::with_connection_report`]) that feeds this adapter's health exactly
+    /// like [`AdapterRuntime::connected`] and [`AdapterRuntime::not_connected`].
+    pub fn connection_report(&self) -> crate::health::ConnectionReport {
+        let runtime = self.without_state();
+        Arc::new(move |outcome: Result<(), String>| match outcome {
+            Ok(()) => runtime.connected(),
+            Err(reason) => runtime.not_connected(reason),
+        })
+    }
+
+    /// For an adapter that talks to several devices separately: says `device` answered.
+    /// The devices fold into one report (see [`crate::PartsHealth`]): all answering is
+    /// working, some is working with a note, none is not working.
+    pub fn device_connected(&self, device: &str) {
+        let report = {
+            let mut health = self.health.lock();
+            health.parts.connected(device);
+            let folded = health.parts.report(&health.adapter);
+            folded.and_then(|report| health.tracker.record(report))
+        };
+        if let Some(report) = report {
+            crate::health::publish_health_quietly(&self.ctx, &report);
+        }
+    }
+
+    /// For an adapter that talks to several devices separately: says `device` did not answer,
+    /// and why. See [`AdapterRuntime::device_connected`].
+    pub fn device_not_connected(&self, device: &str, reason: impl std::fmt::Display) {
+        let report = {
+            let mut health = self.health.lock();
+            health.parts.not_connected(device, reason.to_string());
+            let folded = health.parts.report(&health.adapter);
+            folded.and_then(|report| health.tracker.record(report))
+        };
+        if let Some(report) = report {
+            crate::health::publish_health_quietly(&self.ctx, &report);
+        }
+    }
+
+    /// Records the outcome of one attempt to reach the device: `Ok` is
+    /// [`AdapterRuntime::connected`], `Err` is [`AdapterRuntime::not_connected`]. Returns the
+    /// outcome unchanged, so it can wrap a call in place.
+    pub fn track<T, E: std::fmt::Display>(&self, outcome: Result<T, E>) -> Result<T, E> {
+        match &outcome {
+            Ok(_) => self.connected(),
+            Err(err) => self.not_connected(err),
+        }
+        outcome
     }
 
     /// Convenience observer subscription for `clock.tick@1` events (Principle 5 polling).

@@ -362,10 +362,12 @@ async fn run_plm_loop<T: ByteTransport>(
     let summary = match discover_and_mount(&rt, &session, &owned_prefix, &device_paths, &state).await
     {
         Ok(summary) => {
+            rt.connected();
             let _ = discovery_tx.send(Some(Ok(summary.clone())));
             summary
         }
         Err(err) => {
+            rt.not_connected(&err);
             let _ = discovery_tx.send(Some(Err(err.to_string())));
             return Err(err);
         }

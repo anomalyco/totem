@@ -417,7 +417,12 @@ impl Shell {
     }
 
     /// Performs one request and returns the input its answer becomes.
-    async fn perform(&self, purpose: RequestPurpose, request: &crate::wire::WireRequest) -> FrigateInput {
+    async fn perform(
+        &self,
+        rt: &AdapterRuntime,
+        purpose: RequestPurpose,
+        request: &crate::wire::WireRequest,
+    ) -> FrigateInput {
         let at_ms = now_ms();
         let outcome = match self.config.backend {
             Backend::Frigate => frigate_exchange(&self.link, &self.secret, request).await,
@@ -431,6 +436,10 @@ impl Shell {
                 outcome
             }
         };
+        match &outcome {
+            Ok(_) => rt.connected(),
+            Err(err) => rt.not_connected(err),
+        }
         match outcome {
             Ok(body) => match purpose {
                 RequestPurpose::FrigateConfig => FrigateInput::FrigateConfigBody { body, at_ms },
@@ -511,7 +520,7 @@ async fn apply_effects(
             },
             FrigateEffect::SendRequest { request } => {
                 let purpose = request.purpose;
-                let input = shell.perform(purpose, &request).await;
+                let input = shell.perform(rt, purpose, &request).await;
                 let next = shell.step(input);
                 // Boxed: this function calls itself, so the cycle needs one level of indirection.
                 Box::pin(apply_effects(shell, rt, next)).await?;
@@ -580,8 +589,10 @@ async fn run_init(rt: AdapterRuntime, shell: Arc<Shell>) -> SdkResult<()> {
     let loop_rt = rt.clone();
     let loop_shell = Arc::clone(&shell);
     tokio::spawn(async move {
+        let report_rt = loop_rt.clone();
         if let Err(err) = run_io_loop(loop_rt, loop_shell, mqtt_rx).await {
             tracing::warn!(error = %err, "camera adapter loop exited with an error");
+            report_rt.not_connected(&err);
         }
     });
 

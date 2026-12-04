@@ -559,7 +559,8 @@ async fn apply_effects(
                 ),
             },
             UnifiEffect::HttpGet { request } => {
-                let input = match shell.transport.fetch(&request).await {
+                let fetched = rt.track(shell.transport.fetch(&request).await);
+                let input = match fetched {
                     Ok(body) => match request.purpose {
                         RequestPurpose::NetworkClients => UnifiInput::NetworkBody {
                             body,
@@ -619,6 +620,7 @@ async fn apply_effects(
                             kind = ?err.failure_kind(),
                             "unifi updates socket could not be opened"
                         );
+                        rt.not_connected(&err);
                         *outbound = None;
                         let next = shell.reduce(UnifiInput::ProtectFailure {
                             at_ms: now_ms(),
@@ -628,6 +630,7 @@ async fn apply_effects(
                     }
                     Err(_) => {
                         tracing::warn!("unifi updates socket handshake timed out");
+                        rt.not_connected("the console did not answer in time");
                         *outbound = None;
                         let next = shell.reduce(UnifiInput::ProtectFailure {
                             at_ms: now_ms(),
@@ -700,8 +703,10 @@ async fn run_init(rt: AdapterRuntime, shell: Arc<UnifiShell>) -> SdkResult<()> {
     let loop_rt = rt.clone();
     let loop_shell = Arc::clone(&shell);
     tokio::spawn(async move {
+        let report_rt = loop_rt.clone();
         if let Err(err) = run_io_loop(loop_rt, loop_shell).await {
             tracing::warn!(error = %err, "unifi transport loop exited with an error");
+            report_rt.not_connected(&err);
         }
     });
 

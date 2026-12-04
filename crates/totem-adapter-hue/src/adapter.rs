@@ -410,11 +410,13 @@ async fn run_hue_session(
     sse_initial_backoff: Duration,
     sse_max_backoff: Duration,
 ) -> SdkResult<()> {
-    discover_initial_resources(&rt, &shell).await?;
+    rt.track(discover_initial_resources(&rt, &shell).await)?;
     let _ = discovered_tx.send(true);
 
     let sse_url = format!("{}/eventstream/clip/v2", shell.base_url);
-    let sse_cfg = SseConfig::default().with_backoff(sse_initial_backoff, sse_max_backoff);
+    let sse_cfg = SseConfig::default()
+        .with_backoff(sse_initial_backoff, sse_max_backoff)
+        .with_connection_report(rt.connection_report());
     let shutdown = rt.shutdown();
     let sse_rt = rt.clone();
     let sse_shell = Arc::clone(&shell);

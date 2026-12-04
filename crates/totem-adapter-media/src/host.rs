@@ -291,6 +291,8 @@ pub struct MediaFrameTransport<T: MediaTransport> {
     /// The error the next `recv` must report, once the bound has been published as a frame.
     pending_fatal: StdMutex<Option<String>>,
     min_failure_window: Duration,
+    /// Told whether each snapshot reached the player service, so the adapter's health follows.
+    connection: OnceLock<totem_adapter_sdk::ConnectionReport>,
 }
 
 impl<T: MediaTransport> MediaFrameTransport<T> {
@@ -318,6 +320,13 @@ impl<T: MediaTransport> MediaFrameTransport<T> {
             first_failure_at: StdMutex::new(None),
             pending_fatal: StdMutex::new(None),
             min_failure_window: DEFAULT_MIN_FAILURE_WINDOW,
+            connection: OnceLock::new(),
+        }
+    }
+
+    fn report(&self, outcome: Result<(), String>) {
+        if let Some(report) = self.connection.get() {
+            report(outcome);
         }
     }
 
@@ -420,6 +429,10 @@ impl<T: MediaTransport> MediaFrameTransport<T> {
     /// [`RuntimeError::Transport`] for a [`MediaTransportError::is_fatal`] failure, which is
     /// reported at once: nothing the adapter can do at runtime will fix it.
     fn classify(&self, outcome: SnapshotOutcome) -> Result<MediaFrame, RuntimeError> {
+        match &outcome {
+            Ok(_) => self.report(Ok(())),
+            Err(err) => self.report(Err(err.to_string())),
+        }
         match outcome {
             Ok(players) => {
                 self.consecutive_failures.store(0, Ordering::SeqCst);
@@ -466,6 +479,10 @@ impl<T: MediaTransport> MediaFrameTransport<T> {
 #[async_trait]
 impl<T: MediaTransport> FrameTransport for MediaFrameTransport<T> {
     type Frame = MediaFrame;
+
+    fn report_connection(&self, report: totem_adapter_sdk::ConnectionReport) {
+        let _ = self.connection.set(report);
+    }
 
     async fn recv(&self) -> Option<Result<Self::Frame, RuntimeError>> {
         // The failure that exhausted the bound was already published as a health frame; the

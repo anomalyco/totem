@@ -640,7 +640,7 @@ impl Shared {
             self.codec.poll_requests(&guard, iv)
         };
 
-        let mut healthy = true;
+        let mut failure: Option<String> = None;
         for request in requests {
             let input = match self.link.exchange(&request).await {
                 Ok(body) => SonoffInput::Poll {
@@ -648,7 +648,7 @@ impl Shared {
                     body,
                 },
                 Err(err) => {
-                    healthy = false;
+                    failure.get_or_insert_with(|| err.to_string());
                     SonoffInput::TransportFailed {
                         endpoint: request.endpoint,
                         message: err.to_string(),
@@ -658,7 +658,16 @@ impl Shared {
             let effects = self.reduce(input);
             self.apply_poll_effects(rt, effects);
         }
-        healthy
+        match failure {
+            None => {
+                rt.connected();
+                true
+            }
+            Some(reason) => {
+                rt.not_connected(reason);
+                false
+            }
+        }
     }
 }
 

@@ -232,6 +232,7 @@ pub fn standard_schemas() -> Vec<Schema> {
 /// Returns the list of [`SchemaName`]s emitted by the bridge Adapter.
 pub fn emitted_schema_names() -> Vec<SchemaName> {
     vec![
+        SchemaName::adapter_health(),
         schema_switch(),
         schema_brightness(),
         schema_temperature(),

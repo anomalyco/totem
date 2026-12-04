@@ -57,7 +57,8 @@ pub use app::{
 };
 pub use error::{SdkError, SdkResult};
 pub use health::{
-    health_path, publish_health, publish_health_quietly, HealthReport, HealthStatus, HealthTracker,
+    connection_report_for, health_path, publish_health, publish_health_quietly, HealthReport, HealthStatus, HealthTracker,
+    ConnectionReport, PartsHealth, QuietPolls, MAX_HEALTH_PARTS, QUIET_POLLS_LIMIT,
 };
 pub use http::{
     run_clock_poller, validate_ca_pem_bundle, EgressPolicy, HttpClient, HttpClientConfig,

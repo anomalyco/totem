@@ -849,6 +849,7 @@ impl Shared {
         let input = match link.exchange(&plan.request).await {
             Ok((_status, body)) => EvInput::OpenEvseStatus { body },
             Err(err) => {
+                rt.not_connected(&err);
                 let effects = self.reduce(EvInput::TransportFailed {
                     message: err.to_string(),
                 });
@@ -856,6 +857,7 @@ impl Shared {
                 return false;
             }
         };
+        rt.connected();
         let effects = self.reduce(input);
         self.apply_message_effects(rt, effects, None);
         true

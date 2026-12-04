@@ -285,7 +285,8 @@ pub fn build_lutron_adapter<C: StreamConnector + Clone>(
                         cfg.keepalive_interval,
                         LeapMessage::ping_request().to_value()?,
                     )
-                    .with_backoff(cfg.initial_backoff, cfg.max_backoff);
+                    .with_backoff(cfg.initial_backoff, cfg.max_backoff)
+                    .with_connection_report(rt.connection_report());
 
                 let (client, notifs) = TcpJsonClient::spawn(observing, tcp_cfg, rt.shutdown());
                 *client_slot.lock() = Some(client.clone());

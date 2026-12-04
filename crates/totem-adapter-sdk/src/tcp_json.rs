@@ -497,6 +497,8 @@ pub struct TcpJsonConfig {
     pub max_backoff: Duration,
     pub notification_buffer: usize,
     on_connect: Option<Arc<ConnectHook>>,
+    /// Told whether each connection attempt worked, so the adapter's health follows it.
+    connection_report: Option<crate::health::ConnectionReport>,
 }
 
 impl fmt::Debug for TcpJsonConfig {
@@ -511,6 +513,7 @@ impl fmt::Debug for TcpJsonConfig {
             .field("max_backoff", &self.max_backoff)
             .field("notification_buffer", &self.notification_buffer)
             .field("on_connect", &self.on_connect.is_some())
+            .field("connection_report", &self.connection_report.is_some())
             .finish()
     }
 }
@@ -527,11 +530,18 @@ impl Default for TcpJsonConfig {
             max_backoff: Duration::from_secs(10),
             notification_buffer: 128,
             on_connect: None,
+            connection_report: None,
         }
     }
 }
 
 impl TcpJsonConfig {
+    /// Reports each connection outcome (see [`crate::health::ConnectionReport`]).
+    pub fn with_connection_report(mut self, report: crate::health::ConnectionReport) -> Self {
+        self.connection_report = Some(report);
+        self
+    }
+
     pub fn with_tag_field(mut self, path: impl Into<String>) -> Self {
         self.tag_field = path.into();
         self
@@ -831,6 +841,9 @@ async fn run_connection_loop<C: StreamConnector>(
                 match res {
                     Ok(s) => {
                         backoff = config.initial_backoff;
+                        if let Some(report) = config.connection_report.as_ref() {
+                            report(Ok(()));
+                        }
                         // Publish connectivity first, then the generation, so a hook observer
                         // woken by the generation always sees `is_connected() == true`.
                         let _ = connected_tx.send(true);
@@ -872,6 +885,9 @@ async fn run_connection_loop<C: StreamConnector>(
                     Err(err) => {
                         let _ = connected_tx.send(false);
                         tracing::warn!(error = %err, "tcp-json connect failed; backing off");
+                        if let Some(report) = config.connection_report.as_ref() {
+                            report(Err(err.to_string()));
+                        }
                         if wait_delay_or_closed(
                             &mut shutdown,
                             &mut handles_closed_rx,
@@ -961,10 +977,16 @@ async fn run_connection_loop<C: StreamConnector>(
                         }
                         Ok(None) => {
                             // Clean EOF -> reconnect.
+                            if let Some(report) = config.connection_report.as_ref() {
+                                report(Err("the device closed the connection".to_string()));
+                            }
                             break;
                         }
                         Err(err) => {
                             tracing::warn!(error = %err, "tcp-json read error; reconnecting");
+                            if let Some(report) = config.connection_report.as_ref() {
+                                report(Err(err.to_string()));
+                            }
                             break;
                         }
                     }

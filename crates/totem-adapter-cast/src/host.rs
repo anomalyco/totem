@@ -1094,13 +1094,16 @@ async fn run_device(
 
         match connected {
             Ok(stream) => {
+                runtime.device_connected(&device);
                 backoff = shell.initial_backoff;
                 if let Err(err) = session(&shell, &runtime, &device, stream).await {
                     tracing::warn!(device = %device, error = %err, "cast session ended");
+                    runtime.device_not_connected(&device, &err);
                 }
             }
             Err(err) => {
                 tracing::warn!(device = %device, error = %err, "cast connection failed; backing off");
+                runtime.device_not_connected(&device, &err);
                 let _ = fold(
                     &shell,
                     &runtime,
