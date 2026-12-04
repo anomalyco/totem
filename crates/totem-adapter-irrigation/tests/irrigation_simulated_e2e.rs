@@ -377,10 +377,16 @@ async fn a_controller_polls_mounts_and_runs_a_zone() {
     pin_critical_surfaces(&harness);
 
     // The integration reports each zone it owns as soon as it mounts it.
-    let idle = harness
-        .next_fact_matching(zone_path(1), schema_name(VALVE_SCHEMA_TAG), FACT_TIMEOUT)
-        .await
-        .expect("a zone fact");
+    // The first report may come before the controller named the zone; wait for the named one.
+    let idle = loop {
+        let fact = harness
+            .next_fact_matching(zone_path(1), schema_name(VALVE_SCHEMA_TAG), FACT_TIMEOUT)
+            .await
+            .expect("a zone fact");
+        if fact.payload["zone_name"].is_string() {
+            break fact;
+        }
+    };
     assert_eq!(idle.payload["active"], json!(false));
     assert_eq!(idle.payload["in_use"], json!(false));
     assert_eq!(idle.payload["valve_type"], json!("irrigation"));
@@ -832,10 +838,16 @@ async fn a_zone_thing_reports_the_controller_state_it_was_asked_for() {
         .await
         .expect("a correlated response");
 
-    let fact = harness
-        .next_fact_matching(zone_path(4), schema_name(VALVE_SCHEMA_TAG), FACT_TIMEOUT)
-        .await
-        .expect("a zone fact");
+    // The zone reported its idle state when it was mounted; wait for the running one.
+    let fact = loop {
+        let fact = harness
+            .next_fact_matching(zone_path(4), schema_name(VALVE_SCHEMA_TAG), FACT_TIMEOUT)
+            .await
+            .expect("a zone fact");
+        if fact.payload["on"] == json!(true) {
+            break fact;
+        }
+    };
     for (field, expected) in [
         ("on", json!(true)),
         ("kind", json!("irrigation")),

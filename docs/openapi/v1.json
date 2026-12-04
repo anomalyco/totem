@@ -1093,7 +1093,7 @@
             "$ref": "#/components/schemas/GrantEffect"
           },
           "follow_new": {
-            "description": "If `false`, a non-`ThingId`-pinned grant does NOT auto-allow Things mounted\nafter `created_at` (even for `SafetyClass::Standard` schemas), downgrading\nhardware replacements to `Ask` (H3).\n\nDefaults identically in [`Grant::new`] and JSON deserialization: `false` for\n[`GrantTarget::ExactPath`] and `true` for [`GrantTarget::PathGlob`] / [`GrantTarget::Thing`].\nFor `SafetyClass::Critical` schemas, newly mounted Things ALWAYS downgrade\nto `Ask` under non-pinned grants regardless of `follow_new`, for every action but\n`Receive`: reading follows `follow_new` like any other schema.",
+            "description": "If `false`, a non-`ThingId`-pinned grant does NOT auto-allow Things mounted\nafter `created_at` (even for `SafetyClass::Standard` schemas), downgrading\nhardware replacements to `Ask` (H3).\n\nDefaults identically in [`Grant::new`] and JSON deserialization: `false` for\n[`GrantTarget::ExactPath`] and `true` for [`GrantTarget::PathGlob`] / [`GrantTarget::Thing`].\nFor `SafetyClass::Critical` schemas, newly mounted Things ALWAYS downgrade\nto `Ask` under non-pinned grants regardless of `follow_new` (except a read by a\nprincipal the host let read new Critical Things, see\n[`GrantTable::allow_reading_new_critical`]).",
             "type": "boolean"
           },
           "id": {

@@ -294,10 +294,18 @@ async fn live_attribute_pushes_emit_normalized_facts() {
             other => panic!("unknown test schema {other}"),
         };
         server.push_attribute(10, raw_path, pushed);
-        let fact = harness
-            .next_fact_matching(format!("/matter/node/10/ep/{endpoint}"), schema, WAIT)
-            .await
-            .unwrap();
+        // A protected device (the lock) may already have reported the state it was mounted
+        // with: its integration owns it. Wait for the pushed state.
+        let wanted = expected.as_object().unwrap();
+        let fact = loop {
+            let fact = harness
+                .next_fact_matching(format!("/matter/node/10/ep/{endpoint}"), schema.clone(), WAIT)
+                .await
+                .unwrap();
+            if schema_name != "lock" || wanted.iter().all(|(key, value)| fact.payload.get(key) == Some(value)) {
+                break fact;
+            }
+        };
         for (key, value) in expected.as_object().unwrap() {
             assert_eq!(
                 fact.payload.get(key),
