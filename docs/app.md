@@ -4,10 +4,10 @@ Totem has one app that runs in two places:
 
 - **In a web browser**, served by the hub at `http://127.0.0.1:8787` (or the hub's address on
   your network). Works on a computer, phone or tablet.
-- **On macOS**, in its own window. Build it from the repository with
-  `cd apps/totem-ui && cargo run --release`.
+- **On macOS**, as `Totem.app` in its own window. See [The macOS app](#the-macos-app) below.
 
-Both look and behave the same.
+Both look and behave the same. The button beside the Totem name switches between light and
+dark, and the app remembers your choice.
 
 ## Connecting
 
@@ -52,8 +52,11 @@ Routines and scenes on your hub. See [Routines and scenes](routines-and-scenes.m
 
 ## Settings
 
-- **Integrations** lists every integration with its state: working, reconnecting with the
-  reason, or turned off.
+- **Integrations** lists every integration with its state, such as **Working** or
+  **Reconnecting** with the reason. **Add an integration** and **Found on your network** add new
+  ones; select one to change its settings, turn it off or remove it. See
+  [Add your first devices](adding-devices.md#add-one-from-the-app) and
+  [Troubleshooting](troubleshooting.md#what-the-integration-states-mean).
 - **General** has the temperature unit (°C or °F), saved on this device.
 - **About** shows which hub you are connected to.
 - **Developer** shows technical details for people writing their own tools.
@@ -66,3 +69,22 @@ Routines and scenes on your hub. See [Routines and scenes](routines-and-scenes.m
 
 If the app loses the hub, it says so, dims the controls so nothing is sent by mistake, and
 offers **Retry**.
+
+## The macOS app
+
+Build `Totem.app` from the repository on a Mac with the Xcode command line tools and Rust:
+
+```sh
+apps/totem-ui/macos/bundle.sh
+open apps/totem-ui/target/macos/Totem.app
+```
+
+The first build takes a few minutes. To put the app somewhere else, name a folder:
+`apps/totem-ui/macos/bundle.sh ~/Applications`.
+
+The app is signed for use on the Mac that built it. It is not notarized, so another Mac refuses
+to open a copy.
+
+The app saves the hub's address and access token in your user settings folder, readable only by
+you. The app itself holds no address or token, so you can rebuild or replace it and stay
+signed in.

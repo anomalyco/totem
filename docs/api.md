@@ -41,20 +41,23 @@ for sending commands and following changes.
 
 ## The command-line tool
 
-`totem` talks to the same API:
-
-```sh
-totem --url http://127.0.0.1:8787 --token "$TOKEN" health
-```
-
-Its commands are being made friendlier. In this version it defaults to port 8080, so always pass
-`--url http://127.0.0.1:8787`, and its help uses technical terms. `totem --help` lists what it
-can do.
+`totem` talks to the same API, in the words the app uses. See [The command line](cli.md).
+`totem dev` reaches the raw API for your own tools; `totem dev --help` lists what it can do.
 
 ## Assistants over MCP
 
 The repository includes `totem-mcp`, which lets an assistant that speaks the Model Context
-Protocol use the hub with an `agent` token. Build it with
-`cargo install --locked --path crates/totem-mcp`; `totem-mcp --help` shows how to connect it. Like
-`totem`, it defaults to port 8080 in this version: pass `--url http://127.0.0.1:8787`.
-An `agent` token can never unlock a door, open the garage, move a cover or change the alarm.
+Protocol see your devices, rooms, routines and scenes, control devices, and list what is waiting
+for your approval. Build it with:
+
+```sh
+cargo install --locked --path crates/totem-mcp
+```
+
+It finds the hub on the same computer by itself, like `totem`. It never uses the hub's own access
+token: give the assistant its own `agent` token, as shown above, and set it as
+`TOTEM_AGENT_TOKEN` (or pass `--token`). `totem-mcp --help` shows the rest.
+
+The assistant acts only as itself, with the access you gave it. A change that needs your
+approval waits for you, and no assistant can approve one. The default `agent` role cannot
+unlock a door, open the garage, move a cover or change the alarm at all.

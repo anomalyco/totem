@@ -1,13 +1,59 @@
 # Add your first devices
 
-You add devices by turning on an **integration**: the part of the hub that talks to one kind of
-equipment, such as a Philips Hue bridge or an MQTT server. Each integration is a section in your
-configuration file. The hub reads that file when it starts.
+You add devices by adding an **integration**: the part of the hub that talks to one kind of
+equipment, such as a Philips Hue bridge or an MQTT broker. Once an integration is working, its
+devices appear on the app's Home screen.
 
-Adding integrations from the app is being built. This version does not have it: the app's
-Settings, Integrations page shows what is set up, and the steps below are how you add one.
+Most integrations are added from the app. A few, such as the alarm panel or notifications, need
+choices a form cannot hold, and you set them up in the configuration file instead. The
+[integrations reference](integrations.md) says which is which.
 
-## 1. Find your configuration file
+Give your devices a fixed address in your router, so the hub can always find them.
+
+## Add one from the app
+
+1. Open **Settings > Integrations**.
+2. If the hub has found the device on your network, it is listed under **Found on your
+   network**. Select **Add** beside it, and the address is filled in for you. Otherwise select
+   **Add an integration**, then pick it from the list. Type in the search box to find it.
+3. Fill in the form: usually the device's address, sometimes a key or password. To add several
+   devices of one kind, such as Shelly relays, select **Add another device** for each.
+4. For Philips Hue and Lutron Caseta, the next step asks you to press the button on the bridge.
+   Press it, then select **Continue**.
+
+![Pairing a Philips Hue bridge, in the app](images/integration-pairing-dark.png)
+
+*Pairing a Philips Hue bridge.*
+
+The app shows **Starting**, then **Working**. The devices appear on Home as the hub finds them.
+
+Passwords and keys you type go into the hub's vault, an encrypted file. The app never shows them
+again. The hub only accepts addresses on your home network, and the integration may contact only
+the address you gave it.
+
+Only the hub's own access token can add, change or remove integrations. Tokens you give to
+family members and apps cannot.
+
+### Change, turn off or remove
+
+Select the integration in **Settings > Integrations**:
+
+- **Change settings** opens the same form with your values. Leave a password field empty to keep
+  the saved one.
+- **Turn off** stops the integration and keeps its settings. **Turn on** starts it again.
+- **Remove** stops it, deletes its settings and saved passwords, and removes its devices.
+
+Changes apply right away. You do not restart the hub.
+
+An integration set up in the configuration file shows **Set in the hub's config file**. Change
+it in the file, then restart the hub.
+
+## Add one in the configuration file
+
+Every integration can be written in the configuration file. The hub reads that file when it
+starts and never changes it.
+
+### 1. Find your configuration file
 
 ```sh
 totemd check
@@ -15,15 +61,12 @@ totemd check
 
 The first line names the file, for example `Configuration OK: ~/.config/totem/totem.toml`.
 
-## 2. Pick the integration
+### 2. Pick the integration
 
 Find yours in the [integrations reference](integrations.md). Each entry says what you need
-(usually the device's address on your network, sometimes a key or password) and gives an example
-you can paste.
+(usually the device's address, sometimes a key or password) and gives an example you can paste.
 
-Give your devices a fixed address in your router, so the hub can always find them.
-
-## 3. Add the section
+### 3. Add the section
 
 Open the file in a text editor and paste the example at the end. For a Philips Hue bridge at
 `192.168.1.11`:
@@ -39,14 +82,13 @@ allowed_cidrs = ["192.168.1.11/32"]
 `allowed_cidrs` lists the only addresses this integration may contact. `192.168.1.11/32` means
 "this one address". The hub refuses to send your devices' data anywhere else.
 
-## 4. Store the key or password
+### 4. Store the key or password
 
 Passwords and keys never go in the configuration file: the hub refuses to start if it finds one
 there. You have two ways to provide them.
 
-**In the vault (recommended).** The vault is an encrypted file in the hub's data folder. For the
-Hue bridge, first get a key: press the round link button on top of the bridge, then within 30
-seconds run
+**In the vault (recommended).** For the Hue bridge, first get a key: press the round link button
+on top of the bridge, then within 30 seconds run
 
 ```sh
 curl -k -X POST https://192.168.1.11/api -d '{"devicetype":"totem#hub"}'
@@ -69,7 +111,7 @@ service install, put `TOTEM_MQTT_PASSWORD=...` in `/etc/totem/totem.env`. A turn
 
 The integrations reference says which form each setting accepts.
 
-## 5. Check, then restart
+### 5. Check, then restart
 
 ```sh
 totemd check
@@ -95,16 +137,20 @@ Problem in totem.toml
 Restart the hub: stop it with Ctrl+C and run `totemd` again, or
 `sudo systemctl restart totem` for the service, or `docker compose restart totem` for Docker.
 
-## 6. See your devices
+## See your devices
 
-The devices appear on the app's Home screen. Settings, Integrations shows
-the integration as working.
+The devices appear on the app's Home screen, and in the terminal:
 
-If the integration cannot reach the device, the hub keeps running, shows the reason in Settings,
-Integrations and in the startup summary, and tries again after 5 seconds, then less often, up to
-every 5 minutes. See [Troubleshooting](troubleshooting.md).
+```sh
+totem devices
+```
+
+If the integration cannot reach the device, the hub keeps running. **Settings > Integrations**
+shows **Reconnecting** with the reason, and the hub tries again after 5 seconds, then less often,
+up to every 5 minutes. See [Troubleshooting](troubleshooting.md#an-integration-is-not-working).
 
 ## Next
 
+- [Routines and scenes](routines-and-scenes.md): let your home act on its own.
 - [Apple Home](apple-home.md): control these devices from the Home app.
-- [Routines and scenes](routines-and-scenes.md)
+- [The command line](cli.md): the same controls from a terminal.

@@ -60,11 +60,11 @@ To stop the hub, press Ctrl+C. It finishes what it is doing and says `Totem stop
 
 ## The macOS app
 
-The macOS app is the same app as the web app, in its own window. Build and open it with:
+The macOS app is the same app as the web app, in its own window. Build `Totem.app` and open it:
 
 ```sh
-cd apps/totem-ui
-cargo run --release
+apps/totem-ui/macos/bundle.sh
+open apps/totem-ui/target/macos/Totem.app
 ```
 
-See [The app](app.md) to connect it to your hub.
+See [The app](app.md#the-macos-app) for where to put it and how to connect it to your hub.

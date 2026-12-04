@@ -5,6 +5,9 @@ Device integrations are in the [integrations reference](integrations.md).
 
 - `totemd check` validates the file and lists what will start. Run it after every edit.
 - The hub never writes to this file. Restart the hub to apply a change.
+- Integrations you add from the app are saved separately, one file each, in
+  `<data_dir>/integrations/`. If `totem.toml` also has a section for the same integration,
+  `totem.toml` wins and the app shows that integration as set in the hub's config file.
 - A setting the hub does not know is an error, and `check` lists the settings that are allowed.
 - Passwords and keys never go in the file. Write `"${VARIABLE}"` to read one from the
   environment, or `"secret://<name>"` for one saved in the vault. A section with
@@ -101,7 +104,7 @@ interval_ms = 60000
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `enabled` | off | The starter configuration turns it on. |
-| `definitions` | none | Routines written in this file. |
+| `definitions` | none | Routines written in this file. The configuration the hub writes on first start has `definitions = []`; delete that line before you add a `[[flows.definitions]]` entry. |
 | `max_concurrent_requests` | `64` | How many actions may be in progress at once. |
 
 ## Device discovery
@@ -125,7 +128,8 @@ ssdp = true
 ## Guided setup
 
 `[setup]`. Step-by-step pairing for some integrations, driven through the API. Off by default.
-The app does not use it in this version.
+The app's add screens do not need it: they pair Philips Hue and Lutron Caseta with this turned
+off.
 
 ```toml
 [setup]
@@ -199,7 +203,8 @@ enabled = true
 
 `[federation]`. Links two Totem hubs, for example one in your house and one in a cabin, so one
 shows the other's devices. One hub listens (`[federation.hub]`), the other connects to it
-(`[federation.edge]`). Both are off by default.
+(`[federation.edge]`). Both are off by default. You set them up in this file, because linking
+needs an access token from the other hub; they are not in the app's list.
 
 On the main hub:
 
