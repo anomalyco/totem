@@ -219,7 +219,7 @@ jobs:
 
           # Role separation: the package signer may only sign adapter packages, and only at
           # the two lowest trust tiers; the revocation signer may only sign revocation lists.
-          "$TOTEM_BIN" adapter keygen \
+          "$TOTEM_BIN" dev adapter keygen \
             --key-id ci-package-signer \
             --description 'ephemeral CI package signer (never leaves the runner)' \
             --out-private "$PKG_KEY" \
@@ -228,7 +228,7 @@ jobs:
             --trust-tier local-unverified \
             --trust-tier sandboxed-community
 
-          "$TOTEM_BIN" adapter keygen \
+          "$TOTEM_BIN" dev adapter keygen \
             --key-id ci-revocation-signer \
             --description 'ephemeral CI revocation signer (never leaves the runner)' \
             --out-private "$REV_KEY" \
@@ -422,7 +422,7 @@ jobs:
                entries: []
              }' > "$OUT_DIR/revocations.json"
 
-          "$TOTEM_BIN" adapter sign \
+          "$TOTEM_BIN" dev adapter sign \
             --key "$REV_KEY" \
             --input "$OUT_DIR/revocations.json" \
             --kind revocation-list \
@@ -437,7 +437,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          "$TOTEM_BIN" adapter sign \
+          "$TOTEM_BIN" dev adapter sign \
             --key "$PKG_KEY" \
             --input "$OUT_DIR/package.provenance.json" \
             --kind package \
@@ -478,13 +478,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          "$TOTEM_BIN" --json adapter verify "$SIGNED_MANIFEST" "$WASM_PATH" \
+          "$TOTEM_BIN" --json dev adapter verify "$SIGNED_MANIFEST" "$WASM_PATH" \
             --trusted-keys "$TRUSTED_KEYS" \
             --revocations "$REVOCATION_LIST" \
             > "$CLI_VERIFY_REPORT"
           test -s "$CLI_VERIFY_REPORT"
           {
-            echo '### totem adapter verify (--json)'
+            echo '### totem dev adapter verify (--json)'
             echo '```json'
             # Manifest-derived text: neutralise triple backticks so it cannot break out of the
             # code fence and inject arbitrary Markdown into the step summary.
@@ -838,7 +838,7 @@ jobs:
             --fail-on-escalation > "$OUT_DIR/registry-diff.txt" 2>&1 || registry_status=$?
 
           cli_status=0
-          "$TOTEM_BIN" adapter diff "$prev" "$SIGNED_MANIFEST" \
+          "$TOTEM_BIN" dev adapter diff "$prev" "$SIGNED_MANIFEST" \
             --fail-on-escalation > "$OUT_DIR/cli-diff.txt" 2>&1 || cli_status=$?
 
           # Tool-derived text: neutralise triple backticks so neither diff can break out of its
