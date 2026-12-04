@@ -3,7 +3,17 @@
 The hub can appear in Apple's Home app as a bridge, so you control your Totem devices from an
 iPhone, iPad, Mac, Apple Watch or with Siri. It is off until you turn it on.
 
-## Turn it on
+## Turn it on from the app
+
+1. Open **Settings > Integrations**, select **Add an integration**, then **Apple Home**.
+2. There is nothing to fill in. Select **Add**. The bridge starts, listening on port 51826 on
+   your home network.
+3. The app shows the pairing code and a QR code. Continue with [Pair](#pair) in the Home app.
+
+To see the code again later, select **Apple Home** in **Settings > Integrations**, then **Show
+pairing code**.
+
+## Or turn it on in the configuration file
 
 Add this to your configuration file:
 
@@ -16,13 +26,21 @@ scope = "/**"
 ```
 
 - `bind_addr` must be `0.0.0.0` so your iPhone can reach the bridge. It uses port 51826.
-- `scope` chooses which devices Apple Home sees. `"/**"` offers every device the bridge knows how
-  to show. To offer only one integration's devices, name it, such as `"/hue/**"`. The default,
-  `"/rooms/**"`, matches no devices from most integrations.
+- `scope` chooses which devices Apple Home sees. The default, `"/**"`, offers every device the
+  bridge knows how to show, so you can leave it out. To offer only one integration's devices,
+  name it, such as `"/hue/**"`.
 
 Run `totemd check`, then restart the hub.
 
+A broad scope never lets Apple Home unlock a door, move a garage door or change the alarm by
+itself: those requests wait for your approval in the Totem app. One exception: when Apple Home
+is on, the hub lets it open and close the
+[Genie Aladdin Connect](integrations.md#genie-aladdin-connect) garage doors named in its
+configuration directly.
+
 ## Pair
+
+The app shows the code when you add Apple Home. From a terminal on the hub's computer:
 
 ```sh
 totemd homekit

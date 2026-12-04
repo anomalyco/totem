@@ -1,17 +1,22 @@
 # Integrations reference
 
-Every built-in integration, in one place. Each entry says what it connects to, what you need, a
-working example and the settings you are most likely to change. To turn one on, paste its example
-into your configuration file, adjust the addresses, run `totemd check` and restart the hub. The
-steps are in [Add your first devices](adding-devices.md).
+Every built-in integration, in one place. Each entry says what it connects to, how you add it,
+what you need, a working configuration example and the settings you are most likely to change.
+
+**Two ways to add one.** Most integrations are added from the app: **Settings > Integrations >
+Add an integration**. 36 are added with a short form, and Philips Hue and Lutron Caseta pair
+with a button press on the bridge. The other 13 need choices a form cannot hold, such as rules,
+people or a cloud sign-in, so you set them up in the configuration file. Each entry's **Add it**
+line says which. Any integration can also be written in the configuration file; the steps are in
+[Add your first devices](adding-devices.md#add-one-in-the-configuration-file).
 
 Every example on this page is loaded by the hub's own configuration loader in an automated test,
 so it is valid for this version. Addresses like `192.168.1.11` are placeholders for your own.
 
-**Tested with real equipment.** Home Assistant and Lutron Caseta have been run against real
-equipment in a home. Every other integration has been tested only against simulated devices
-built from the maker's published protocol. If one misbehaves with your hardware, please report
-it.
+**Tested with real equipment.** Philips Hue, Lutron Caseta, Insteon, Genie Aladdin Connect,
+Home Assistant, Weather, and Sunrise and sunset have been run in a real home on real equipment.
+Every other integration has been tested only against simulated devices built from the maker's
+published protocol. If one misbehaves with your hardware, please report it.
 
 **Common settings.** Most sections have:
 
@@ -44,11 +49,15 @@ Contents: [Lights and switches](#lights-and-switches), [Hubs and bridges](#hubs-
 
 ### Philips Hue
 
-`[hue]`. Connects to a Philips Hue bridge on your home network.
+`[hue]`. Connects to a Philips Hue bridge on your home network. Run in a real home.
 
-**You need:** the bridge's address and an application key from the bridge.
-[Add your first devices](adding-devices.md#4-store-the-key-or-password) shows how to get the key
-by pressing the bridge's link button.
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Philips Hue**.
+Enter the bridge's address, press the round link button on top of the bridge, then select
+**Continue**. The hub gets its own key from the bridge and keeps it in the vault.
+
+**You need:** the bridge's address. In the configuration file you also need an application key
+from the bridge; [Add your first devices](adding-devices.md#4-store-the-key-or-password) shows
+how to get one by pressing the bridge's link button.
 
 **Devices that appear:** every light, grouped by the rooms you set up in the Hue app, with
 on and off, brightness and color temperature. Changes made in the Hue app show up right away.
@@ -73,22 +82,32 @@ totemd vault seal-secret --adapter /adapters/hue --name hue-key --kind api-key -
 
 ### Lutron Caseta
 
-`[lutron]`. Connects to a Lutron Caseta Smart Bridge on your home network. Run against real
-equipment.
+`[lutron]`. Connects to a Lutron Caseta Smart Bridge on your home network. Run in a real home.
 
-**You need:** the bridge's address and three certificate files that let the hub sign in to the
-bridge: the bridge's certificate, and a client certificate and key paired with the bridge.
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Lutron Caseta**.
+Enter the Smart Bridge's address, press the small button on the back of the bridge, then select
+**Continue** within a minute. The hub signs in to the bridge and keeps its certificates in the
+vault. You need no certificate files.
+
+Pairing from the app has so far been tested only against a simulated bridge. If it does not
+work with yours and you already have the bridge's certificate files, the `_path` settings below
+still work.
+
+**You need:** the bridge's address, and to be able to reach the bridge to press its button.
 
 **Devices that appear:** dimmers and switches with on, off and brightness, and occupancy
 sensors.
+
+When you pair from the app, the hub saves these settings for you. The three `secret://` names
+point at the certificates the hub keeps in the vault:
 
 ```toml
 [lutron]
 enabled = true
 host = "192.168.1.12"
-ca_cert_path = "/etc/totem/lutron-ca.pem"
-client_cert_path = "/etc/totem/lutron-client.pem"
-client_key_path = "/etc/totem/lutron-client-key.pem"
+ca_cert_secret = "secret://lutron-ca"
+client_cert_secret = "secret://lutron-client-cert"
+client_key_secret = "secret://lutron-client-key"
 allowed_cidrs = ["192.168.1.12/32"]
 friendly_paths = true
 ```
@@ -96,14 +115,19 @@ friendly_paths = true
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `host` | none | The bridge's address. |
-| `ca_cert_path`, `client_cert_path`, `client_key_path` | `certs/lutron-*.pem` | The three certificate files. The hub must be able to read them. |
+| `ca_cert_secret`, `client_cert_secret`, `client_key_secret` | none | The bridge's certificate and the hub's own certificate and key, saved in the vault. Pairing from the app sets them. |
+| `ca_cert_path`, `client_cert_path`, `client_key_path` | `certs/lutron-*.pem` | Only if you already have the three certificates as files: where they are. The `_secret` settings take their place when set. |
 | `server_name` | `"lutron-processor"` | The name in the bridge's certificate. |
 | `friendly_paths` | `false` | `true` names devices after their Lutron room and name. |
 
 ### Insteon
 
 `[insteon]`. Connects to an Insteon 2413S PowerLinc modem plugged into the hub's computer by USB
-or serial cable.
+or serial cable. Run in a real home.
+
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Insteon**. It
+asks for the modem, chosen from the serial ports the hub can see. The configuration file below is
+the alternative.
 
 **You need:** the modem's serial port, such as `/dev/ttyUSB0` on Linux. With the service
 install, allow the hub to use the port as shown in
@@ -128,6 +152,10 @@ serial_port = "/dev/ttyUSB0"
 
 `[shelly]`. Connects to Shelly Gen2 and Gen3 relays, dimmers and roller shutters over your home
 network. One entry per device.
+
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Shelly**. It asks
+for each device's name, address, type and password (if you set one). Select **Add another device**
+for each one after the first. The configuration file below is the alternative.
 
 **You need:** each device's address, and its password if you set one.
 
@@ -161,6 +189,11 @@ allowed_cidrs = ["192.168.1.21/32"]
 `[tplink]`. Connects to TP-Link Kasa and Tapo plugs, power strips, switches and bulbs on your home
 network, with no cloud account. One entry per device.
 
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **TP-Link Kasa and
+Tapo**. It asks for each device's name, address and model. Tapo devices also need your TP-Link
+account email and password. Select **Add another device** for each one after the first. The
+configuration file below is the alternative.
+
 **You need:** each device's address. Tapo devices also need your TP-Link account email and
 password, saved in the vault.
 
@@ -191,6 +224,10 @@ allowed_cidrs = ["192.168.1.22/32"]
 
 `[wled]`. Connects to LED strips running WLED on your home network. One entry per controller.
 
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **WLED**. It asks
+for each controller's name and address. Select **Add another device** for each one after the
+first. The configuration file below is the alternative.
+
 **You need:** each controller's address.
 
 **Devices that appear:** the whole strip and each segment, with on and off, brightness, color,
@@ -217,6 +254,10 @@ allowed_cidrs = ["192.168.1.91/32"]
 
 `[lifx]`. Finds and controls LIFX bulbs on your home network, with no cloud account.
 
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **LIFX**. It asks
+for nothing; bulbs are found on their own. You can list bulbs to ask directly by address. The
+configuration file below is the alternative.
+
 **You need:** nothing. The bulbs must be on the same network as the hub.
 
 **Devices that appear:** every LIFX bulb, with on and off, brightness, color and color
@@ -238,6 +279,10 @@ enabled = true
 
 `[govee]`. Finds and controls Govee lights on your home network, with no cloud account.
 
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Govee**. It asks
+for nothing; lights are found on their own. You can list lights to ask directly by address. The
+configuration file below is the alternative.
+
 **You need:** "LAN Control" turned on for each light in the Govee app.
 
 **Devices that appear:** every Govee light with local control, with on and off, brightness,
@@ -258,6 +303,11 @@ enabled = true
 
 `[sonoff]`. Connects to Sonoff switches and plugs in DIY (LAN) mode, with no cloud account. One
 entry per device.
+
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Sonoff**. It asks
+for each device's name, address, device ID, whether it is a dimmer, and its device key. Select
+**Add another device** for each one after the first. The configuration file below is the
+alternative.
 
 **You need:** each device's address and device ID. Devices that encrypt their messages also
 need their device key, saved in the vault.
@@ -290,6 +340,10 @@ allowed_cidrs = ["192.168.1.101/32"]
 `[meross]`. Connects to Meross plugs, power strips, bulbs and garage door openers on your home
 network. One entry per device.
 
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Meross**. It asks
+for each device's name, address, type and device key. Select **Add another device** for each one
+after the first. The configuration file below is the alternative.
+
 **You need:** each device's address and its device key, saved in the vault.
 
 **Devices that appear:** switches and outlets, bulbs with brightness and color, power
@@ -319,6 +373,10 @@ allowed_cidrs = ["192.168.1.102/32"]
 
 `[tuya]`. Connects to Tuya-based Wi-Fi plugs, bulbs, fans and blinds on your home network, without
 the Tuya cloud. One entry per device.
+
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Tuya**. It asks
+for each device's name, address, device ID, local key and protocol version. Select **Add another
+device** for each one after the first. The configuration file below is the alternative.
 
 **You need:** each device's address, device ID and local key (saved in the vault), and which of
 the device's numbered data points does what. The local key and data points come from the Tuya
@@ -356,6 +414,9 @@ allowed_cidrs = ["192.168.1.95/32"]
 and cool at midday, dim and warm in the evening. Needs [Sunrise and sunset](#sunrise-and-sunset)
 turned on.
 
+**Add it:** in the configuration file, as below. Adaptive lighting needs the lights and the daily
+curve for each group.
+
 **You need:** lights that support brightness or color temperature, grouped into zones.
 
 **Devices that appear:** one switch per zone, so you can turn the adjustment on and off.
@@ -387,7 +448,11 @@ path = "/hue/rooms/living-room/floor-lamp"
 ### Home Assistant
 
 `[ha_bridge]`. Connects to a Home Assistant server on your home network and brings its devices
-into Totem. Run against real equipment.
+into Totem. Run in a real home.
+
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Home Assistant**.
+It asks for the Home Assistant address, its port if it is not 8123, and the access token. Leave
+**Watch only** on to only read. The configuration file below is the alternative.
 
 **You need:** the server's address and a long-lived access token, created in Home Assistant
 under your profile, Security, Long-lived access tokens.
@@ -419,6 +484,10 @@ Set `TOTEM_HOME_ASSISTANT_TOKEN` where the hub runs, or save the token in the va
 `[mqtt]`. Connects to an MQTT server on your home network and brings in the devices that announce
 themselves there, from tools such as Tasmota or ESPHome set up for MQTT.
 
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **MQTT**. It asks
+for the broker's address, and its port, user name and password if it needs them. The configuration
+file below is the alternative.
+
 **You need:** the MQTT server's address, and a user name and password if it requires them.
 
 **Devices that appear:** devices that publish discovery messages under the `discovery_prefix`
@@ -449,6 +518,10 @@ log says `MQTT transport disconnected` once a minute.
 
 `[zigbee]`. Connects to Zigbee devices through a Zigbee2MQTT bridge and its MQTT server.
 
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Zigbee**. It asks
+for the address of the MQTT broker Zigbee2MQTT uses, and its user name and password if it needs
+them. The configuration file below is the alternative.
+
 **You need:** Zigbee2MQTT running with your Zigbee stick, and its MQTT server's address, user
 name and password.
 
@@ -476,6 +549,9 @@ allowed_cidrs = ["192.168.1.20/32"]
 `[zwave]`. Connects to Z-Wave devices through a Z-Wave JS server, which runs with your Z-Wave
 stick.
 
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Z-Wave**. It asks
+for the Z-Wave JS server's address and port. The configuration file below is the alternative.
+
 **You need:** Z-Wave JS server (or Z-Wave JS UI with its server turned on) and its address.
 
 **Devices that appear:** switches, dimmers, locks, thermostats, covers and sensors on your
@@ -497,6 +573,9 @@ allowed_cidrs = ["127.0.0.1/32"]
 `[matter]`. Connects to Matter devices through a Matter server (python-matter-server or
 matterjs-server) running next to the hub.
 
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Matter**. It asks
+for the Matter server's address and port. The configuration file below is the alternative.
+
 **You need:** the Matter server running, with your devices already commissioned to it.
 
 **Devices that appear:** lights with on and off, brightness and color temperature, locks,
@@ -516,6 +595,10 @@ allowed_cidrs = ["127.0.0.1/32"]
 ### ESPHome
 
 `[esphome]`. Connects to one ESPHome device directly over its native connection.
+
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **ESPHome**. It
+asks for the device's address, and its encryption key if it uses one. The configuration file below
+is the alternative.
 
 **You need:** the device's address, and its encryption key if the device uses one (it is in the
 device's ESPHome configuration under `api: encryption: key`).
@@ -543,6 +626,10 @@ allowed_cidrs = ["192.168.1.41/32"]
 `[homekit_controller]`. Pairs the hub with a HomeKit accessory on your network, so you control
 it from Totem. The accessory must not be paired with the Home app at the same time.
 
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **HomeKit
+accessories**. It asks for the accessory's address, port and setup code. The configuration file
+below is the alternative.
+
 **You need:** the accessory's address and port, and the 8-digit setup code on its label.
 
 **Devices that appear:** the accessory's lights, switches, sensors and other services.
@@ -568,9 +655,16 @@ only. To add more accessories, use `[[homekit_controllers]]` entries with the sa
 `[homekit]`. The reverse of HomeKit accessories: makes your Totem devices appear in Apple's Home
 app. See [Apple Home](apple-home.md) for the whole setup.
 
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Apple Home**. It
+asks for nothing. The app then shows the pairing code and a QR code to scan in the Home app. The
+configuration file below is the alternative.
+
 **You need:** an iPhone, iPad or Mac on the same network.
 
-**Devices that appear:** in Apple Home, the Totem devices you choose with `scope`.
+**Devices that appear:** in Apple Home, every Totem device the bridge knows how to show. Set
+`scope` to offer fewer. Unlocking a door, moving a garage door or changing the alarm from Apple
+Home waits for your approval in the Totem app, except for Genie Aladdin Connect garage doors;
+see [Apple Home](apple-home.md).
 
 ```toml
 [homekit]
@@ -582,7 +676,10 @@ bridge_name = "Totem"
 ### Genie Aladdin Connect
 
 `[aladdin]`. Connects to Genie garage door openers through the Aladdin Connect cloud service.
-It has not been run against a live account.
+Run in a real home.
+
+**Add it:** in the configuration file, as below. Genie Aladdin Connect needs a sign-in with your
+Genie account, which the app can't do.
 
 **You need:** an Aladdin Connect account and its sign-in saved in the vault.
 
@@ -612,6 +709,9 @@ initial_doors = ["main"]
 
 `[nest]`. Connects to Nest thermostats, cameras and doorbells through Google's Smart Device
 Management service. This is a cloud integration.
+
+**Add it:** in the configuration file, as below. Google Nest needs a sign-in with your Google
+account, which the app can't do.
 
 **You need:** a Google Device Access project, its project ID,
 and a Google sign-in for it saved in the vault with `totemd vault seal-oauth`.
@@ -643,6 +743,10 @@ totemd vault seal-oauth --help
 
 `[hvac]`. Connects to Midea-family air conditioners (also sold as MrCool and Carrier) and Venstar
 ColorTouch thermostats on your home network. One entry per unit.
+
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Heating and
+cooling**. It asks for each unit's name, address and type. Select **Add another device** for each
+one after the first. The configuration file below is the alternative.
 
 **You need:** each unit's address. Older Midea units (protocol 2) also need their token and key,
 saved in the vault.
@@ -676,6 +780,11 @@ allowed_cidrs = ["192.168.1.104/32"]
 inverters and meters that speak SunSpec over Modbus, and smart meters with a P1 port. One entry
 per device. It only reads.
 
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Solar and smart
+meters**. It asks for each device's name, address and type, and an access token for an Enphase
+gateway. Select **Add another device** for each one after the first. The configuration file below
+is the alternative.
+
 **You need:** each device's address. An Enphase gateway also needs its access token, saved in
 the vault.
 
@@ -707,6 +816,10 @@ allowed_cidrs = ["192.168.1.97/32"]
 
 `[ev]`. Controls electric car chargers on your home network: OpenEVSE chargers, and chargers that
 speak OCPP 1.6, which connect to the hub. One entry per charger.
+
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **EV chargers**. It
+asks for each charger's name, address and password. Select **Add another device** for each one
+after the first. The configuration file below is the alternative.
 
 **You need:** an OpenEVSE charger's address, or for OCPP, to point the charger at the hub's
 address and port.
@@ -740,6 +853,8 @@ allowed_cidrs = ["192.168.1.98/32"]
 `[energy]`. Adds up power and energy readings from your meters and works out cost with your
 prices. It reads what other integrations report and talks to no device.
 
+**Add it:** in the configuration file, as below. Energy needs to know which devices measure what.
+
 **You need:** at least one integration that reports power or energy, and your electricity
 prices.
 
@@ -770,6 +885,8 @@ role = "solar"
 `[powercalc]`. Estimates the power use of devices that cannot measure it, like a lamp without a
 smart plug, from whether they are on and how bright.
 
+**Add it:** in the configuration file, as below. Power estimates need a model for each device.
+
 **You need:** the device to estimate and its wattage.
 
 **Devices that appear:** an estimated power and energy reading per device.
@@ -795,6 +912,10 @@ model = { kind = "fixed", on_watts = 9.0, standby_watts = 0.4 }
 
 `[ups]`. Reads uninterruptible power supplies through a Network UPS Tools server. It only reads.
 
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Battery backup
+(UPS)**. It asks for each Network UPS Tools server's address and port. Select **Add another
+device** for each one after the first. The configuration file below is the alternative.
+
 **You need:** Network UPS Tools running with your UPS, and its address.
 
 **Devices that appear:** each UPS with its status (on mains or on battery), battery level and
@@ -818,6 +939,9 @@ allowed_cidrs = ["192.168.1.50/32"]
 
 `[alarm]`. A security alarm run by the hub: it watches your door, window and motion sensors and
 sounds sirens when it is armed and something opens.
+
+**Add it:** in the configuration file, as below. An alarm needs its sensors, codes and sirens
+chosen one by one.
 
 **You need:** sensors from another integration, and a PIN for each person, saved in the vault.
 
@@ -862,6 +986,10 @@ totemd vault seal-secret --adapter /adapters/alarm --name alarm-pin-sam --kind p
 `[camera]`. Connects to one ONVIF camera on your home network
 for live view, motion and person alerts and pan and tilt.
 
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Cameras**. It
+asks for the camera's name, address, user name and password. One camera. The configuration file
+below is the alternative.
+
 **You need:** the camera's ONVIF address, and the media proxy (`totem-media-proxy`, built from
 this repository) running on the same machine as the hub to carry the video.
 
@@ -894,6 +1022,11 @@ or [UniFi](#unifi).
 `[frigate]`. Reads motion, people, cars and doorbell presses from a Frigate video recorder or from
 Reolink cameras on your home network. One entry per recorder or camera. It only reads.
 
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Frigate
+cameras**. It asks for each source's name, address and type, and a user name and password for
+Reolink. Select **Add another device** for each one after the first. The configuration file below
+is the alternative.
+
 **You need:** the Frigate server's or camera's address. Reolink needs a password, saved in the
 vault.
 
@@ -923,6 +1056,9 @@ allowed_cidrs = ["192.168.1.96/32"]
 
 `[unifi]`. Reads a UniFi console on your home network: who is home from the Wi-Fi client list, and
 motion, people and doorbell presses from UniFi Protect cameras. It only reads.
+
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **UniFi**. It asks
+for the console's address and an API key. The configuration file below is the alternative.
 
 **You need:** the console's address and an API key created on the console, saved in the vault.
 
@@ -954,6 +1090,10 @@ person = "sam"
 
 `[sonos]`. Controls Sonos speakers on your home network.
 
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Sonos**. It asks
+for each speaker's address and speaker ID. Select **Add another device** for each one after the
+first. The configuration file below is the alternative.
+
 **You need:** each speaker's address and its ID, which starts with `RINCON_` and is shown in the
 Sonos app under the speaker's details.
 
@@ -980,6 +1120,10 @@ host = "192.168.1.90"
 
 `[appletv]`. Controls Apple TVs and AirPlay 2 devices on your home network.
 
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Apple TV**. It
+asks for each Apple TV's name and address. Select **Add another device** for each one after the
+first. The configuration file below is the alternative.
+
 **You need:** each device's address.
 
 **Devices that appear:** each Apple TV as a media player with play, pause and what is playing,
@@ -1004,6 +1148,10 @@ host = "192.168.1.92"
 
 `[cast]`. Controls Chromecasts and Google Nest speakers and displays on your home network.
 
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Google Cast**. It
+asks for each device's name and address. Select **Add another device** for each one after the
+first. The configuration file below is the alternative.
+
 **You need:** each device's address.
 
 **Devices that appear:** each device as a media player with play, pause, volume and
@@ -1027,6 +1175,10 @@ host = "192.168.1.93"
 
 `[tv]`. Controls LG webOS, Samsung Tizen, Sony Bravia and Roku televisions on your home network,
 and turns them on with Wake-on-LAN.
+
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Smart TVs**. It
+asks for each TV's name, address and brand, and the pre-shared key for Sony. Select **Add another
+device** for each one after the first. The configuration file below is the alternative.
 
 **You need:** each TV's address and brand. LG and Samsung TVs ask you to accept the hub on the TV
 screen the first time; Sony needs a pre-shared key.
@@ -1055,6 +1207,10 @@ host = "192.168.1.94"
 
 `[media]`. Controls a media server or player that offers a simple web control interface.
 
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Media players**.
+It asks for the server's address, and its port and access token if it needs them. The
+configuration file below is the alternative.
+
 **You need:** the server's address, and its password if it has one.
 
 **Devices that appear:** each player you list, with play, pause, volume and what is playing.
@@ -1078,6 +1234,9 @@ initial_players = ["living-room"]
 ### Presence
 
 `[presence]`. Works out who is home from phone locations and other presence readings.
+
+**Add it:** in the configuration file, as below. Presence needs the people in your home and the
+places to watch.
 
 **You need:** the people to track and your home's location. Phones can report their location
 to the hub through a signed web address (`webhook_bind` and one secret per person).
@@ -1108,6 +1267,9 @@ radius_m = 150.0
 `[room_presence]`. Works out which room a phone or tag is in from Bluetooth signal strength
 measured by scanners in each room.
 
+**Add it:** in the configuration file, as below. Room presence needs each Bluetooth scanner placed
+and measured in its room.
+
 **You need:** a Bluetooth scanner in each room that reports to the hub (see
 [Bluetooth sensors](#bluetooth-sensors)) and the Bluetooth address of each device to track.
 
@@ -1137,6 +1299,9 @@ address = "AA:BB:CC:DD:EE:01"
 `[ble]`. Reads Bluetooth thermometers and sensors that broadcast their readings: BTHome,
 RuuviTag, SwitchBot and Xiaomi. It never connects to them.
 
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Bluetooth
+sensors**. It asks for nothing. The configuration file below is the alternative.
+
 **You need:** a source of Bluetooth readings. The hub reads them from other integrations, such as
 an ESPHome Bluetooth proxy.
 
@@ -1154,6 +1319,10 @@ enabled = true
 
 `[irrigation]`. Controls OpenSprinkler irrigation controllers on your home network. One entry per
 controller.
+
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Irrigation**. It
+asks for each controller's name, address and password. Select **Add another device** for each one
+after the first. The configuration file below is the alternative.
 
 **You need:** the controller's address and its password, saved in the vault.
 
@@ -1183,6 +1352,10 @@ allowed_cidrs = ["192.168.1.99/32"]
 
 `[vacuum]`. Controls robot vacuums running Valetudo on your home network. One entry per robot.
 
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Robot vacuums**.
+It asks for each robot's name and address. Select **Add another device** for each one after the
+first. The configuration file below is the alternative.
+
 **You need:** the robot's address.
 
 **Devices that appear:** the vacuum with start, pause, return to dock, and battery.
@@ -1201,6 +1374,10 @@ allowed_cidrs = ["192.168.1.100/32"]
 ### Bambu Lab printers
 
 `[bambu]`. Reads and controls Bambu Lab 3D printers in LAN mode. One entry per printer.
+
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Bambu Lab
+printers**. It asks for each printer's name, address, serial number and access code. Select **Add
+another device** for each one after the first. The configuration file below is the alternative.
 
 **You need:** the printer's address, serial number and LAN access code (on the printer's screen
 under network settings), saved in the vault.
@@ -1231,7 +1408,10 @@ allowed_cidrs = ["192.168.1.103/32"]
 ### Weather
 
 `[weather]`. Fetches the forecast for your location from Met.no, or from the US National Weather
-Service. Needs internet access.
+Service. Needs internet access. Run in a real home.
+
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Weather**. It
+asks for your latitude and longitude. The configuration file below is the alternative.
 
 **You need:** your latitude and longitude.
 
@@ -1254,6 +1434,11 @@ longitude = 4.90
 ### Sunrise and sunset
 
 `[sun]`. Works out sunrise, sunset and the sun's position for your location. Needs no internet.
+Run in a real home.
+
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Sunrise and
+sunset**. It asks for your latitude and longitude. The configuration file below is the
+alternative.
 
 **You need:** your latitude and longitude.
 
@@ -1274,6 +1459,9 @@ longitude = 4.90
 `[helpers]`. Makes devices that exist only in the hub: on and off switches, numbers, choice
 lists, counters and timers, groups of lights or switches that act as one, and meters that add up
 or average other readings.
+
+**Add it:** in the configuration file, as below. Helpers are part of the hub, and you define each
+one there.
 
 **You need:** nothing.
 
@@ -1301,6 +1489,8 @@ Each helper's `path` must start with `/helpers/`.
 ### Schedules
 
 `[scheduler]`. Runs actions on a weekly timetable, and tracks waste collection days.
+
+**Add it:** in the configuration file, as below. Schedules are made of your own times and days.
 
 **You need:** your time zone offset and the devices to act on.
 
@@ -1344,6 +1534,10 @@ payload = { on = false }
 `[calendar]`. Reads a calendar feed (an `.ics` address or CalDAV), so routines can follow your
 calendar. It only reads.
 
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Calendar**. It
+asks for the server's address, the calendar's address on that server, and an access token if it
+needs one. The configuration file below is the alternative.
+
 **You need:** the calendar's address, and its password if it has one, saved in the vault.
 
 **Devices that appear:** one calendar with its upcoming events.
@@ -1367,6 +1561,9 @@ allowed_hosts = ["calendar.example.com"]
 
 `[health]`. Keeps track of what needs attention: batteries running low, devices that have gone
 quiet, and devices not in any room.
+
+**Add it:** in the configuration file, as below. Home health is part of the hub and has no form in
+the app.
 
 **You need:** nothing. Listing your batteries adds them to a shopping list.
 
@@ -1395,6 +1592,9 @@ quantity = 1
 `[voice]`. A voice pipeline that runs in your home: speech to text and text to speech through
 servers on this machine, and a matcher that turns phrases into actions. This version includes no
 microphone input, so nothing wakes it. The example shows the settings, turned off.
+
+**Add it:** in the configuration file, as below. Voice control needs speech services and a list of
+what it may control.
 
 ```toml
 [voice]
@@ -1430,6 +1630,9 @@ allowed_cidrs = ["127.0.0.1/32"]
 
 `[notify]`. Sends notifications to your phone through ntfy, Pushover or a signed web request.
 
+**Add it:** in the configuration file, as below. Notifications need a service and its sign-in
+chosen for each channel.
+
 **You need:** an ntfy server and topic (your own, or a public one), or a Pushover account.
 
 **Devices that appear:** a notification target per channel, for routines and the alarm.
@@ -1462,6 +1665,9 @@ local ntfy server instead.
 
 `[http]`. Brings readings in from anything that speaks plain web requests: it can fetch a JSON
 address on a timer, and receive signed messages from other systems.
+
+**Add it:** in the configuration file, as below. Webhooks and web polling are built from your own
+rules for each address.
 
 **You need:** the address to read, and which fields of its answer you want.
 

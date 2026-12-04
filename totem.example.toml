@@ -46,7 +46,8 @@ enabled = true
 mdns = true
 ssdp = false
 
-# Add your first devices below. docs/adding-devices.md walks through it, and
+# Most integrations are added from the app, under Settings > Integrations. To keep one in
+# this file instead, add its section below. docs/adding-devices.md walks through it, and
 # docs/integrations.md has a ready example for every integration. For example:
 #
 # [hue]
