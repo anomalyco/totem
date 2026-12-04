@@ -244,23 +244,38 @@ pub fn suggests(id: &str) -> Suggests {
 
 /// The room name a device's integration suggests for it, from its path, or `None`.
 ///
-/// The name is the room's path segment in words (`living_room` -> `Living Room`).
+/// The name is the room's path segment in words (`living_room` -> `Living Room`). An
+/// integration's own name is never a room: under `/home/<integration>/<room>/<device>` the room
+/// is the segment after it. A folder the integration keeps for devices without a room
+/// (`unassigned`) is no room, whichever convention finds it.
 pub fn suggested_room(integration: Option<&str>, path: &str) -> Option<String> {
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    let segment = match integration.map(suggests).unwrap_or(Suggests::NoRoom) {
-        Suggests::RoomAfterRoot { except } => (segments.len() >= 3
-            && !except.contains(&segments[1].to_ascii_lowercase().as_str()))
+    let layout = integration.map(suggests).unwrap_or(Suggests::NoRoom);
+    let not_a_room: &[&str] = match layout {
+        Suggests::RoomAfterRoot { except } => except,
+        Suggests::RoomsFolder | Suggests::NoRoom => &[],
+    };
+    let segment = match layout {
+        Suggests::RoomAfterRoot { .. } => (segments.len() >= 3
+            && !integration.is_some_and(|id| is_integration_segment(segments[1], id)))
         .then(|| segments[1]),
         Suggests::RoomsFolder | Suggests::NoRoom => None,
     }
-    .or_else(|| convention_room(&segments));
+    .or_else(|| convention_room(&segments, integration));
     segment
+        .filter(|segment| !not_a_room.contains(&segment.to_ascii_lowercase().as_str()))
         .map(words_from_segment)
         .filter(|name| !name.is_empty())
 }
 
+/// Whether a path segment names the integration `id` (`homekit-controller` is
+/// `homekit_controller`).
+fn is_integration_segment(segment: &str, id: &str) -> bool {
+    segment.to_ascii_lowercase().replace('-', "_") == id
+}
+
 /// The two conventions read for every device: `/home/<room>/<device>` and `rooms/<room>`.
-fn convention_room<'a>(segments: &[&'a str]) -> Option<&'a str> {
+fn convention_room<'a>(segments: &[&'a str], integration: Option<&str>) -> Option<&'a str> {
     if let Some(index) = segments
         .iter()
         .position(|segment| segment.eq_ignore_ascii_case("rooms"))
@@ -268,6 +283,9 @@ fn convention_room<'a>(segments: &[&'a str]) -> Option<&'a str> {
         return segments.get(index + 1).copied();
     }
     if segments.len() >= 3 && segments[0].eq_ignore_ascii_case("home") {
+        if integration.is_some_and(|id| is_integration_segment(segments[1], id)) {
+            return (segments.len() >= 4).then(|| segments[2]);
+        }
         return Some(segments[1]);
     }
     None
@@ -786,6 +804,42 @@ mod tests {
         );
         assert_eq!(suggested_room(None, "/home/lamp"), None);
         assert_eq!(suggested_room(None, "/lamp"), None);
+    }
+
+    #[test]
+    fn an_integrations_own_folder_under_home_is_never_a_room() {
+        // Two integrations that keep devices under `/home/<integration>/<room>/` suggest the
+        // same room, never one named after either integration.
+        for (integration, path) in [
+            ("insteon", "/home/insteon/kitchen/pendants"),
+            ("lutron", "/home/lutron/kitchen/pendants"),
+            ("homekit_controller", "/home/homekit-controller/kitchen/blind"),
+        ] {
+            assert_eq!(
+                suggested_room(Some(integration), path).as_deref(),
+                Some("Kitchen"),
+                "{path}"
+            );
+        }
+        assert_eq!(suggested_room(Some("helpers"), "/home/helpers/guest-mode"), None);
+        // Without knowing the owner, the folder after `/home` is the room.
+        assert_eq!(
+            suggested_room(None, "/home/insteon/kitchen/pendants").as_deref(),
+            Some("Insteon")
+        );
+    }
+
+    #[test]
+    fn a_folder_for_devices_without_a_room_is_no_room_by_any_convention() {
+        assert_eq!(
+            suggested_room(Some("ha_bridge"), "/home/unassigned/porch_plug"),
+            None
+        );
+        assert_eq!(suggested_room(Some("ha_bridge"), "/ha/unassigned/x"), None);
+        assert_eq!(
+            suggested_room(Some("ha_bridge"), "/ha/kitchen/light.lamp").as_deref(),
+            Some("Kitchen")
+        );
     }
 
     #[test]
