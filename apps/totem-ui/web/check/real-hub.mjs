@@ -65,6 +65,87 @@ async function waitRow(name, state, timeoutMs = 20000) {
   throw new Error(`${name} should read "${state}" in the list; it reads ${JSON.stringify(seen)}`);
 }
 
+// A hub with the room routes answers a rename of a room it doesn't have with unknown_room;
+// one without them has no such route at all. Nothing is changed either way.
+async function hubHasRoomRoutes() {
+  const res = await fetch(`${base}/v1/rooms/totem-check-probe`, {
+    method: 'PATCH',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'Probe' }),
+  });
+  const body = await res.text();
+  let code = null;
+  try { code = JSON.parse(body)?.error?.code ?? null; } catch { code = null; }
+  return res.status === 404 && code === 'unknown_room';
+}
+
+// Waits for the hub to report what the app just did.
+async function hubSays(what, check, timeoutMs = 20000) {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    if (await check()) return;
+    await p.frame();
+  }
+  throw new Error(`the hub does not report ${what}`);
+}
+
+async function roomsFlow() {
+  await p.click('Settings', { role: 'tab' });
+  await p.click('Rooms', { role: 'tab' });
+  await p.fill('New room name', 'Kitchen');
+  await p.click('Add room');
+  await p.find('Rename Kitchen', { role: 'button', timeoutMs: 20000 });
+  await hubSays('the new room Kitchen', async () =>
+    ((await hub('/v1/rooms')).json.rooms ?? []).some((r) => r.id === 'kitchen' && r.name === 'Kitchen'));
+  await snap('rooms-added');
+
+  // Move the first device Home shows a row for into Kitchen, from the row's details.
+  let moved = null;
+  for (const device of (await hub('/v1/devices')).json.devices ?? []) {
+    await p.click('Home', { role: 'tab' });
+    await p.fill('Search home', device.name);
+    const disclosure = (await p.mirror()).find((i) => i.role === 'button' && i.name.startsWith('Show ') && i.name.includes('room'));
+    if (!disclosure) continue;
+    await p.clickAt(disclosure.x + disclosure.w / 2, disclosure.y + disclosure.h / 2);
+    await p.click('Move to room, now in', { exact: false });
+    await p.click('Kitchen', { role: 'radio' });
+    moved = device;
+    break;
+  }
+  if (moved) {
+    await hubSays(`${moved.name} in Kitchen`, async () =>
+      ((await hub('/v1/devices')).json.devices ?? []).some((d) => d.id === moved.id && d.room_id === 'kitchen'));
+    await p.waitText(`Move to room, now in Kitchen`, 20000);
+    await snap('rooms-device-moved');
+    await p.fill('Search home', '');
+  } else {
+    console.log('skip move: no device on this hub has a row on Home to move');
+  }
+
+  // Rename in place, then remove with the two-step confirm.
+  await p.click('Settings', { role: 'tab' });
+  await p.click('Rooms', { role: 'tab' });
+  await p.click('Rename Kitchen');
+  await p.fill('New name for Kitchen', 'Dining room');
+  await p.click('Save');
+  await p.find('Rename Dining room', { role: 'button', timeoutMs: 20000 });
+  await hubSays('the room renamed to Dining room', async () =>
+    ((await hub('/v1/rooms')).json.rooms ?? []).some((r) => r.id === 'kitchen' && r.name === 'Dining room'));
+  await snap('rooms-renamed');
+  await p.click('Remove Dining room');
+  if (moved) await p.waitText('back to No room.', 5000);
+  await snap('rooms-remove-confirm');
+  await p.clickLast('Remove');
+  await hubSays('the room removed', async () =>
+    !((await hub('/v1/rooms')).json.rooms ?? []).some((r) => r.id === 'kitchen'));
+  if (moved) {
+    await hubSays(`${moved.name} back in no room`, async () =>
+      ((await hub('/v1/devices')).json.devices ?? []).some((d) => d.id === moved.id && d.room_id === null));
+  }
+  expect(!(await p.text()).includes('Rename Dining room'), 'the app still lists the removed room');
+  await snap('rooms-removed');
+}
+
 try {
   // 1. Sign in with the one-click link totemd token prints. The loading cover is dark.
   await p.goto(`${base}/#token=${encodeURIComponent(token)}`);
@@ -276,7 +357,17 @@ try {
   await snap('lutron-press-button');
   await p.click('Cancel');
 
-  // 18. Light appearance: saved, and the next load's cover is light from its first paint.
+  // 18. Rooms: add a room, move a device into it, rename the room, remove it. A hub without
+  //     the room routes skips this step with a message, so the check passes on it today and
+  //     proves the flow once the hub has them.
+  await p.click('Back to Add an integration').catch(() => {});
+  if (await hubHasRoomRoutes()) {
+    await roomsFlow();
+  } else {
+    console.log('skip rooms: this hub has no room routes yet (PATCH /v1/rooms/{id} is not served), so adding, moving, renaming and removing rooms is not checked');
+  }
+
+  // 19. Light appearance: saved, and the next load's cover is light from its first paint.
   await p.click('Back to Add an integration').catch(() => {});
   await p.click('Switch to light theme');
   await p.find('Switch to dark theme', { role: 'button' });
