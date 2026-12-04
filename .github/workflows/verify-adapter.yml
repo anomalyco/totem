@@ -639,11 +639,9 @@ jobs:
             exit 1
           fi
 
-          # Independent assertion on the report's own import list. Re-reading the report's
-          # warnings can never fail here: a forbidden or undeclared import is a hard error in
-          # the registry, so it never reaches this step as a warning. These interfaces are the
-          # ones the host never links (or that widen authority beyond the sandbox), so an
-          # artifact importing them would pass every other gate and still fail to instantiate.
+          # Independent assertion on the report's own import list, a second line behind the
+          # registry, which refuses any import the host does not link
+          # (crates/totem-wasm-host/tests/registry_host_parity.rs keeps the two in step).
           forbidden="$(jq -r '
             def forbidden_prefixes:
               [ "wasi:filesystem", "wasi:sockets", "wasi:http", "wasi:random",
@@ -666,10 +664,8 @@ jobs:
             exit 1
           fi
 
-          # Allowlist, on top of the denylist above. The registry permits interfaces the host
-          # never links (for example wasi:logging/logging), so a prefix denylist alone would let
-          # such an artifact pass every gate and still fail to instantiate. Fail unless EVERY
-          # import module starts with one of the prefixes the host actually links.
+          # Allowlist, on top of the denylist above: fail unless EVERY import module starts
+          # with one of the prefixes the host links.
           not_allowed="$(jq -r '
             def allowed_prefixes:
               [ "totem:adapter/host", "totem:adapter/types", "wasi:cli/", "wasi:io/",
