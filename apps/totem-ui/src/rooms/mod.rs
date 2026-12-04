@@ -1,0 +1,1014 @@
+//! Rooms: which room each device is in, moving devices between rooms, naming devices, and
+//! Settings > Rooms.
+//!
+//! - [`rule`] decides a device's room from what the person set and its integration's layout
+//!   (pure, the one place to swap in the hub's shared rule).
+//! - [`wire`] reads the hub's room answers and the `home.layout@1` fact (pure).
+//! - [`demo_hub`] answers room calls in memory for the demo home, exactly as the hub would.
+//! - [`scenes`] holds the snapshot scenes for every room state.
+//!
+//! Like Settings > Integrations, this is a pure state machine: [`update`] takes one
+//! [`RoomsMsg`] and returns the hub calls to make, and every answer comes back as
+//! [`RoomsMsg::Answer`], so tests and scenes play the hub by feeding the documented JSON in.
+
+pub mod demo_hub;
+pub mod rule;
+pub mod scenes;
+pub mod wire;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rune::TextEdit;
+use serde_json::{Value, json};
+
+use crate::manage::wire::AdminFailure;
+use crate::manage::{AdminCall, AdminMethod, AdminOp};
+use crate::protocol::ThingRecord;
+use crate::state::{Effect, Section, State, SystemTab};
+use rule::{Placement, Source};
+use wire::{DeviceLayout, Hint, LayoutFact, RoomRef};
+
+/// The label for devices in no room.
+pub const NO_ROOM: &str = "No room";
+/// What [`State::selected_room`] holds when "No room" is selected. Never a room id: ids are
+/// slugs and have no `:`.
+pub const NO_ROOM_KEY: &str = ":none";
+/// The retained fact the hub keeps the person's room choices in.
+pub const LAYOUT_PATH: &str = "/system/home/layout";
+pub const LAYOUT_SCHEMA: &str = "home.layout@1";
+
+/// A token the hub refuses room changes for.
+pub const NOT_ALLOWED: &str = "This access token can't change rooms. Ask the person who runs the hub.";
+/// A hub without the room routes.
+pub const NOT_AVAILABLE: &str = "This hub can't change rooms. Update the hub to change them here.";
+
+/// Whether this app may change rooms on this hub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Access {
+    /// Not refused yet: the controls are offered.
+    #[default]
+    Unknown,
+    /// The hub refused this token (`403 not_allowed`).
+    NotAllowed,
+    /// The hub has no room routes.
+    NotAvailable,
+}
+
+impl Access {
+    /// The sentence that replaces the controls, when they are not offered.
+    pub fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Unknown => None,
+            Self::NotAllowed => Some(NOT_ALLOWED),
+            Self::NotAvailable => Some(NOT_AVAILABLE),
+        }
+    }
+}
+
+/// What the hub says about one device's room and name.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HubDevice {
+    /// The id the device routes take.
+    pub id: String,
+    /// The device's own name, restored when the person clears theirs.
+    pub own_name: String,
+    /// The hub's own suggestion, when it gave one.
+    pub hint: Hint,
+}
+
+/// The rooms of the home and where each device is, as the hub last said.
+#[derive(Debug, Clone, Default)]
+pub struct Layout {
+    /// Rooms the hub keeps, in the person's order.
+    pub stored: Vec<RoomRef>,
+    /// What the person set, by device path: a room id, or `None` for an explicit no room.
+    pub assigned: BTreeMap<String, Option<String>>,
+    /// Names the person gave devices, by path.
+    pub names: BTreeMap<String, String>,
+    /// What `GET /v1/devices` said, by path.
+    pub devices: BTreeMap<String, HubDevice>,
+}
+
+/// One room in the order the app shows rooms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomEntry {
+    pub id: String,
+    pub name: String,
+    /// Home rows in it.
+    pub count: usize,
+}
+
+/// Which step of the room picker on a device row is open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Picker {
+    pub path: String,
+    /// "New room..." was chosen: the name field shows.
+    pub typing: bool,
+    pub error: Option<String>,
+    pub busy: bool,
+}
+
+/// Renaming a device from its row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceRename {
+    pub path: String,
+    pub error: Option<String>,
+    pub busy: bool,
+}
+
+/// Settings > Rooms.
+#[derive(Debug, Clone, Default)]
+pub struct SettingsRooms {
+    pub add: TextEdit,
+    pub add_error: Option<String>,
+    pub adding: bool,
+    /// The room being renamed in place, its error, and whether the hub is answering.
+    pub editing: Option<String>,
+    pub edit: TextEdit,
+    pub edit_error: Option<String>,
+    pub saving: bool,
+    /// The room whose Remove was pressed once.
+    pub remove_armed: Option<String>,
+    pub removing: bool,
+    /// Rooms whose device list is open.
+    pub open: BTreeSet<String>,
+    /// One sentence about the last change that did not go through.
+    pub notice: Option<String>,
+}
+
+/// Everything about rooms that lives beside the rest of [`State`].
+#[derive(Debug, Clone, Default)]
+pub struct Rooms {
+    pub layout: Layout,
+    pub access: Access,
+    /// Moves sent and not answered yet: the device shows in its new room at once.
+    pub pending: BTreeMap<String, Option<String>>,
+    /// A room created on the way to moving a device into it, until the hub confirms it.
+    pub provisional: Option<RoomRef>,
+    pub picker: Option<Picker>,
+    pub new_room: TextEdit,
+    pub rename: Option<DeviceRename>,
+    pub rename_text: TextEdit,
+    pub settings: SettingsRooms,
+}
+
+impl Rooms {
+    /// Forgets everything that came from one hub.
+    pub fn clear_hub_state(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// One hub call about rooms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoomOp {
+    /// `GET /v1/devices`, for each device's room and names.
+    Devices,
+    /// `GET /v1/rooms`.
+    List,
+    /// `POST /v1/rooms`, then move `then_move` into it.
+    Create { name: String, then_move: Option<String> },
+    /// `PATCH /v1/rooms/{id}`.
+    Rename(String),
+    /// `DELETE /v1/rooms/{id}`.
+    Remove(String),
+    /// `PUT /v1/devices/{id}/room` for the device at this path.
+    Move(String),
+    /// `PATCH /v1/devices/{id}` for the device at this path.
+    Name(String),
+}
+
+/// Every press and every hub answer about rooms.
+#[derive(Debug, Clone)]
+pub enum RoomsMsg {
+    /// Opens or closes the room picker on a device row.
+    TogglePicker(String),
+    /// Puts a device in a room (`None`: no room).
+    Move { path: String, room: Option<String> },
+    /// "New room...": the name field in the picker.
+    StartNewRoom,
+    CancelNewRoom,
+    /// Creates the typed room and moves the picker's device into it.
+    SubmitNewRoom,
+    /// A name field changed: its old error no longer applies.
+    Edited,
+    StartRenameDevice(String),
+    CancelRenameDevice,
+    SubmitRenameDevice,
+    /// Gives the device its own name back.
+    RestoreName(String),
+    /// Settings > Rooms.
+    ShowSettings,
+    SubmitAdd,
+    StartRenameRoom(String),
+    CancelRenameRoom,
+    SubmitRenameRoom,
+    ArmRemove(String),
+    CancelRemove,
+    ConfirmRemove,
+    ToggleOpen(String),
+    DismissNotice,
+    /// The hub answered one call.
+    Answer {
+        op: RoomOp,
+        result: Result<Value, AdminFailure>,
+    },
+}
+
+/// Turns a room id into one path segment (ids are slugs, but a name can hold any letter).
+fn segment(id: &str) -> String {
+    let mut out = String::with_capacity(id.len());
+    for byte in id.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn call(op: RoomOp, method: AdminMethod, path: String, body: Option<Value>) -> Effect {
+    Effect::Admin(AdminCall {
+        op: AdminOp::Rooms(op),
+        method,
+        path,
+        body,
+        delay_ms: 0,
+    })
+}
+
+/// The calls that load rooms after a hub answers its snapshot.
+pub fn on_connected(state: &mut State) -> Vec<Effect> {
+    state.rooms.clear_hub_state();
+    vec![
+        call(RoomOp::Devices, AdminMethod::Get, "/v1/devices".to_owned(), None),
+        call(RoomOp::List, AdminMethod::Get, "/v1/rooms".to_owned(), None),
+    ]
+}
+
+/// Applies the hub's retained `home.layout@1` fact.
+pub fn apply_layout(state: &mut State, payload: &Value) {
+    if let Some(fact) = wire::layout_from(payload) {
+        apply_fact(&mut state.rooms.layout, fact);
+        if let Some(p) = &state.rooms.provisional
+            && state.rooms.layout.stored.iter().any(|r| r.id == p.id)
+        {
+            state.rooms.provisional = None;
+        }
+    }
+}
+
+fn apply_fact(layout: &mut Layout, fact: LayoutFact) {
+    layout.stored = fact.rooms;
+    layout.assigned = fact.device_rooms;
+    layout.names = fact.device_names;
+}
+
+fn apply_device(layout: &mut Layout, device: DeviceLayout) {
+    match device.assigned {
+        Some(room) => {
+            layout.assigned.insert(device.path.clone(), room);
+        }
+        None if device.has_rooms => {
+            layout.assigned.remove(&device.path);
+        }
+        None => {}
+    }
+    match device.person_name {
+        Some(name) => {
+            layout.names.insert(device.path.clone(), name);
+        }
+        None if device.has_rooms => {
+            layout.names.remove(&device.path);
+        }
+        None => {}
+    }
+    let entry = layout.devices.entry(device.path).or_default();
+    if !device.id.is_empty() {
+        entry.id = device.id;
+    }
+    if !device.own_name.is_empty() {
+        entry.own_name = device.own_name;
+    }
+    if device.hint != Hint::Unknown || !device.has_rooms {
+        entry.hint = device.hint;
+    }
+}
+
+fn add_stored(layout: &mut Layout, room: RoomRef) {
+    match layout.stored.iter_mut().find(|r| r.id == room.id) {
+        Some(existing) => existing.name = room.name,
+        None => layout.stored.push(room),
+    }
+}
+
+impl State {
+    /// Where `thing` is, by the rule, with a move in flight winning.
+    pub fn placement_of(&self, thing: &ThingRecord) -> Placement {
+        let path = thing.primary_path.as_str();
+        if let Some(target) = self.rooms.pending.get(path) {
+            return Placement {
+                room: target.clone(),
+                source: Some(Source::Assigned),
+            };
+        }
+        let assigned = self.rooms.layout.assigned.get(path).map(Option::as_deref);
+        let suggested = self.suggested_room(thing);
+        rule::place(assigned, suggested.as_ref().map(|s| s.id.as_str()))
+    }
+
+    /// The room the hub (or, when it did not say, the rule) suggests for `thing`.
+    fn suggested_room(&self, thing: &ThingRecord) -> Option<RoomRef> {
+        match self.rooms.layout.devices.get(&thing.primary_path).map(|d| &d.hint) {
+            Some(Hint::Room(room)) => Some(room.clone()),
+            Some(Hint::NoRoom) => None,
+            Some(Hint::Unknown) | None => {
+                rule::suggestion(&thing.primary_path, rule::integration_of(thing.owner.as_deref()))
+                    .map(|s| RoomRef { id: s.id, name: s.name })
+            }
+        }
+    }
+
+    /// The id of the room the device at `path` is in, or `None` for no room. A path that is not
+    /// a device (an event's) goes by the rule alone.
+    pub fn room_id_of(&self, path: &str) -> Option<String> {
+        match self.things.iter().find(|t| t.primary_path == path) {
+            Some(thing) => self.placement_of(thing).room,
+            None => rule::suggestion(path, None).map(|s| s.id),
+        }
+    }
+
+    /// The name of the room with this id.
+    pub fn room_name(&self, id: &str) -> String {
+        if let Some(room) = self.rooms.layout.stored.iter().find(|r| r.id == id) {
+            return room.name.clone();
+        }
+        if let Some(room) = self.rooms.provisional.as_ref().filter(|r| r.id == id) {
+            return room.name.clone();
+        }
+        self.things
+            .iter()
+            .filter_map(|t| self.suggested_room(t))
+            .find(|r| r.id == id)
+            .map(|r| r.name)
+            .unwrap_or_else(|| rule::name_from_segment(id))
+    }
+
+    /// The room `path` is in, in words: its name, or "No room".
+    pub fn room_label_of(&self, path: &str) -> String {
+        self.room_id_of(path)
+            .map_or_else(|| NO_ROOM.to_owned(), |id| self.room_name(&id))
+    }
+
+    /// Every room in the order the app shows them: the hub's stored rooms in the person's
+    /// order (empty ones included), then rooms only a device's layout suggests, by name. Each
+    /// with the number of rows Home shows in it.
+    pub fn room_list(&self) -> Vec<RoomEntry> {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut suggested: BTreeMap<String, String> = BTreeMap::new();
+        for thing in self.things.iter().filter(|t| self.is_home_row(t)) {
+            if let Some(id) = self.placement_of(thing).room {
+                *counts.entry(id.clone()).or_default() += 1;
+                suggested.entry(id).or_default();
+            }
+        }
+        let mut out: Vec<RoomEntry> = Vec::new();
+        let stored = self.rooms.layout.stored.iter().chain(self.rooms.provisional.iter());
+        for room in stored {
+            if out.iter().any(|r| r.id == room.id) {
+                continue;
+            }
+            out.push(RoomEntry {
+                id: room.id.clone(),
+                name: room.name.clone(),
+                count: counts.get(&room.id).copied().unwrap_or(0),
+            });
+        }
+        let mut rest: Vec<RoomEntry> = suggested
+            .into_keys()
+            .filter(|id| !out.iter().any(|r| &r.id == id))
+            .map(|id| RoomEntry {
+                name: self.room_name(&id),
+                count: counts.get(&id).copied().unwrap_or(0),
+                id,
+            })
+            .collect();
+        rest.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+        out.extend(rest);
+        out
+    }
+
+    /// Home rows in no room.
+    pub fn no_room_count(&self) -> usize {
+        self.things
+            .iter()
+            .filter(|t| self.is_home_row(t))
+            .filter(|t| self.placement_of(t).room.is_none())
+            .count()
+    }
+
+    /// `true` when the home has devices and every one of them is in no room.
+    pub fn every_device_in_no_room(&self) -> bool {
+        let rows = self.home_things_count();
+        rows > 0 && self.no_room_count() == rows
+    }
+
+    /// `true` when `path` is in the room `key` names: a room id, [`NO_ROOM_KEY`], or a room's
+    /// name in any case.
+    pub fn path_in_room(&self, path: &str, key: &str) -> bool {
+        let room = self.room_id_of(path);
+        if key == NO_ROOM_KEY {
+            return room.is_none();
+        }
+        match room {
+            Some(id) => id == key || self.room_name(&id).eq_ignore_ascii_case(key),
+            None => false,
+        }
+    }
+
+    /// The selected room's name, for titles.
+    pub fn selected_room_label(&self) -> Option<String> {
+        let key = self.selected_room.as_deref()?;
+        if key == NO_ROOM_KEY {
+            return Some(NO_ROOM.to_owned());
+        }
+        Some(
+            self.room_list()
+                .into_iter()
+                .find(|r| r.id == key || r.name.eq_ignore_ascii_case(key))
+                .map_or_else(|| self.room_name(key), |r| r.name),
+        )
+    }
+
+    /// Resolves what a caller holds (a room id, a name, a path prefix, or "No room") to the
+    /// key [`State::selected_room`] keeps, or `None` when no room matches.
+    pub fn room_key_for(&self, value: &str) -> Option<String> {
+        if value == NO_ROOM_KEY || value.eq_ignore_ascii_case(NO_ROOM) {
+            return Some(NO_ROOM_KEY.to_owned());
+        }
+        let list = self.room_list();
+        if let Some(room) = list.iter().find(|r| r.id == value) {
+            return Some(room.id.clone());
+        }
+        let name = if value.starts_with('/') {
+            rule::name_from_segment(value.rsplit('/').next().unwrap_or(value))
+        } else {
+            value.to_owned()
+        };
+        list.iter()
+            .find(|r| r.name.eq_ignore_ascii_case(&name) || r.id == rule::slug(&name))
+            .map(|r| r.id.clone())
+    }
+
+    /// The name a device shows: the person's, else its own.
+    pub fn device_name(&self, path: &str) -> String {
+        if let Some(name) = self.rooms.layout.names.get(path) {
+            return name.clone();
+        }
+        self.own_device_name(path)
+    }
+
+    /// The device's own name, as its integration gives it.
+    pub fn own_device_name(&self, path: &str) -> String {
+        self.rooms
+            .layout
+            .devices
+            .get(path)
+            .map(|d| d.own_name.clone())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| crate::state::human_thing_name(path))
+    }
+
+    /// `true` when the person named this device.
+    pub fn device_renamed(&self, path: &str) -> bool {
+        self.rooms.layout.names.contains_key(path)
+    }
+
+    /// Home rows in the room `id` (or in no room), sorted by name.
+    pub fn devices_in_room(&self, id: Option<&str>) -> Vec<&ThingRecord> {
+        let mut rows: Vec<&ThingRecord> = self
+            .things
+            .iter()
+            .filter(|t| self.is_home_row(t))
+            .filter(|t| self.placement_of(t).room.as_deref() == id)
+            .collect();
+        rows.sort_by_key(|t| self.device_name(&t.primary_path).to_lowercase());
+        rows
+    }
+
+    /// `true` when the room controls are offered: a hub that has not refused them, and one in
+    /// reach (or the demo home).
+    pub fn rooms_editable(&self) -> bool {
+        self.rooms.access == Access::Unknown && !self.showing_stale_state()
+    }
+
+    /// The id the hub's device routes take for the device at `path`.
+    fn device_route_id(&self, path: &str) -> Option<String> {
+        self.rooms
+            .layout
+            .devices
+            .get(path)
+            .map(|d| d.id.clone())
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                self.things
+                    .iter()
+                    .find(|t| t.primary_path == path)
+                    .map(|t| t.thing_id.id.clone())
+            })
+            .filter(|id| crate::protocol::is_safe_path_segment(id))
+    }
+}
+
+/// Sends `op` to the hub, or to the in-memory hub of the demo home.
+fn send(state: &mut State, op: RoomOp, method: AdminMethod, path: String, body: Option<Value>) -> Vec<Effect> {
+    if state.preview_mode {
+        let result = demo_hub::answer(state, &op, body.as_ref());
+        return update(state, RoomsMsg::Answer { op, result });
+    }
+    vec![call(op, method, path, body)]
+}
+
+/// The single transition function for [`RoomsMsg`].
+pub fn update(state: &mut State, msg: RoomsMsg) -> Vec<Effect> {
+    match msg {
+        RoomsMsg::TogglePicker(path) => {
+            let open = state.rooms.picker.as_ref().is_some_and(|p| p.path == path);
+            state.rooms.picker = (!open).then(|| Picker {
+                path: path.clone(),
+                typing: false,
+                error: None,
+                busy: false,
+            });
+            state.rooms.new_room = TextEdit::new("");
+            state.devices.failures.remove(&path);
+            Vec::new()
+        }
+        RoomsMsg::Move { path, room } => move_device(state, &path, room, true),
+        RoomsMsg::StartNewRoom => {
+            if let Some(p) = state.rooms.picker.as_mut() {
+                p.typing = true;
+                p.error = None;
+            }
+            state.rooms.new_room = TextEdit::new("");
+            Vec::new()
+        }
+        RoomsMsg::CancelNewRoom => {
+            if let Some(p) = state.rooms.picker.as_mut() {
+                p.typing = false;
+                p.error = None;
+            }
+            Vec::new()
+        }
+        RoomsMsg::SubmitNewRoom => submit_new_room(state),
+        RoomsMsg::Edited => {
+            if let Some(p) = state.rooms.picker.as_mut() {
+                p.error = None;
+            }
+            if let Some(r) = state.rooms.rename.as_mut() {
+                r.error = None;
+            }
+            state.rooms.settings.add_error = None;
+            state.rooms.settings.edit_error = None;
+            Vec::new()
+        }
+        RoomsMsg::StartRenameDevice(path) => {
+            state.rooms.rename_text = TextEdit::new(state.device_name(&path));
+            state.rooms.rename = Some(DeviceRename { path, error: None, busy: false });
+            Vec::new()
+        }
+        RoomsMsg::CancelRenameDevice => {
+            state.rooms.rename = None;
+            Vec::new()
+        }
+        RoomsMsg::SubmitRenameDevice => submit_device_name(state),
+        RoomsMsg::RestoreName(path) => {
+            state.rooms.rename = None;
+            name_device(state, &path, None)
+        }
+        RoomsMsg::ShowSettings => {
+            state.section = Section::System;
+            state.system_tab = SystemTab::Rooms;
+            Vec::new()
+        }
+        RoomsMsg::SubmitAdd => {
+            let name = state.rooms.settings.add.text.trim().to_owned();
+            if let Some(problem) = local_name_problem(state, &name, None) {
+                state.rooms.settings.add_error = Some(problem);
+                return Vec::new();
+            }
+            state.rooms.settings.adding = true;
+            state.rooms.settings.notice = None;
+            create(state, name, None)
+        }
+        RoomsMsg::StartRenameRoom(id) => {
+            state.rooms.settings.edit = TextEdit::new(state.room_name(&id));
+            state.rooms.settings.editing = Some(id);
+            state.rooms.settings.edit_error = None;
+            state.rooms.settings.remove_armed = None;
+            Vec::new()
+        }
+        RoomsMsg::CancelRenameRoom => {
+            state.rooms.settings.editing = None;
+            state.rooms.settings.edit_error = None;
+            Vec::new()
+        }
+        RoomsMsg::SubmitRenameRoom => {
+            let Some(id) = state.rooms.settings.editing.clone() else {
+                return Vec::new();
+            };
+            let name = state.rooms.settings.edit.text.trim().to_owned();
+            if name == state.room_name(&id) {
+                state.rooms.settings.editing = None;
+                return Vec::new();
+            }
+            if let Some(problem) = local_name_problem(state, &name, Some(&id)) {
+                state.rooms.settings.edit_error = Some(problem);
+                return Vec::new();
+            }
+            state.rooms.settings.saving = true;
+            state.rooms.settings.notice = None;
+            send(
+                state,
+                RoomOp::Rename(id.clone()),
+                AdminMethod::Patch,
+                format!("/v1/rooms/{}", segment(&id)),
+                Some(json!({ "name": name })),
+            )
+        }
+        RoomsMsg::ArmRemove(id) => {
+            state.rooms.settings.remove_armed = Some(id);
+            state.rooms.settings.editing = None;
+            Vec::new()
+        }
+        RoomsMsg::CancelRemove => {
+            state.rooms.settings.remove_armed = None;
+            Vec::new()
+        }
+        RoomsMsg::ConfirmRemove => {
+            let Some(id) = state.rooms.settings.remove_armed.clone() else {
+                return Vec::new();
+            };
+            state.rooms.settings.removing = true;
+            state.rooms.settings.notice = None;
+            send(
+                state,
+                RoomOp::Remove(id.clone()),
+                AdminMethod::Delete,
+                format!("/v1/rooms/{}", segment(&id)),
+                None,
+            )
+        }
+        RoomsMsg::ToggleOpen(id) => {
+            if !state.rooms.settings.open.remove(&id) {
+                state.rooms.settings.open.insert(id);
+            }
+            Vec::new()
+        }
+        RoomsMsg::DismissNotice => {
+            state.rooms.settings.notice = None;
+            Vec::new()
+        }
+        RoomsMsg::Answer { op, result } => answer(state, op, result),
+    }
+}
+
+/// A name the hub would turn down, said before asking it: empty, too long, or already a room.
+fn local_name_problem(state: &State, name: &str, renaming: Option<&str>) -> Option<String> {
+    if let Some(problem) = rule::name_problem(name) {
+        return Some(problem.to_owned());
+    }
+    state
+        .room_list()
+        .into_iter()
+        .find(|r| Some(r.id.as_str()) != renaming && r.name.eq_ignore_ascii_case(name.trim()))
+        .map(|r| format!("There is already a room called {}.", r.name))
+}
+
+fn create(state: &mut State, name: String, then_move: Option<String>) -> Vec<Effect> {
+    let body = json!({ "name": name });
+    send(
+        state,
+        RoomOp::Create { name, then_move },
+        AdminMethod::Post,
+        "/v1/rooms".to_owned(),
+        Some(body),
+    )
+}
+
+fn submit_new_room(state: &mut State) -> Vec<Effect> {
+    let Some(path) = state.rooms.picker.as_ref().map(|p| p.path.clone()) else {
+        return Vec::new();
+    };
+    let name = state.rooms.new_room.text.trim().to_owned();
+    if let Some(problem) = local_name_problem(state, &name, None) {
+        if let Some(p) = state.rooms.picker.as_mut() {
+            p.error = Some(problem);
+        }
+        return Vec::new();
+    }
+    // The row moves at once into the room being made; it goes back if the hub refuses.
+    let room = RoomRef { id: rule::slug(&name), name: name.clone() };
+    state.rooms.provisional = Some(room.clone());
+    state.rooms.pending.insert(path.clone(), Some(room.id));
+    if let Some(p) = state.rooms.picker.as_mut() {
+        p.busy = true;
+    }
+    create(state, name, Some(path))
+}
+
+/// Moves a device: the row moves at once, and the hub is asked.
+fn move_device(state: &mut State, path: &str, room: Option<String>, close_picker: bool) -> Vec<Effect> {
+    if close_picker {
+        state.rooms.picker = None;
+    }
+    state.devices.failures.remove(path);
+    let current = state.room_id_of(path);
+    if current == room && !state.rooms.pending.contains_key(path) {
+        return Vec::new();
+    }
+    let Some(id) = state.device_route_id(path) else {
+        state
+            .devices
+            .failures
+            .insert(path.to_owned(), format!("{} can't be moved from here.", state.device_name(path)));
+        return Vec::new();
+    };
+    state.rooms.pending.insert(path.to_owned(), room.clone());
+    send(
+        state,
+        RoomOp::Move(path.to_owned()),
+        AdminMethod::Put,
+        format!("/v1/devices/{id}/room"),
+        Some(json!({ "room": room })),
+    )
+}
+
+fn submit_device_name(state: &mut State) -> Vec<Effect> {
+    let Some(path) = state.rooms.rename.as_ref().map(|r| r.path.clone()) else {
+        return Vec::new();
+    };
+    let name = state.rooms.rename_text.text.trim().to_owned();
+    if let Some(problem) = rule::name_problem(&name) {
+        if let Some(r) = state.rooms.rename.as_mut() {
+            r.error = Some(problem.to_owned());
+        }
+        return Vec::new();
+    }
+    if name == state.device_name(&path) {
+        state.rooms.rename = None;
+        return Vec::new();
+    }
+    // Typing the device's own name back is the same as restoring it.
+    let name = (name != state.own_device_name(&path)).then_some(name);
+    if let Some(r) = state.rooms.rename.as_mut() {
+        r.busy = true;
+    }
+    name_device(state, &path, name)
+}
+
+fn name_device(state: &mut State, path: &str, name: Option<String>) -> Vec<Effect> {
+    let Some(id) = state.device_route_id(path) else {
+        return Vec::new();
+    };
+    state.devices.failures.remove(path);
+    send(
+        state,
+        RoomOp::Name(path.to_owned()),
+        AdminMethod::Patch,
+        format!("/v1/devices/{id}"),
+        Some(json!({ "name": name })),
+    )
+}
+
+/// A refusal that says something about access rather than about this one change.
+fn note_access(state: &mut State, failure: &AdminFailure) -> Option<&'static str> {
+    let access = if failure.status == 403 || failure.code == "not_allowed" {
+        Access::NotAllowed
+    } else if failure.status == 405
+        || failure.status == 501
+        || failure.code == "not_available"
+        || (failure.status == 404 && failure.code.is_empty())
+    {
+        Access::NotAvailable
+    } else {
+        return None;
+    };
+    state.rooms.access = access;
+    state.rooms.picker = None;
+    state.rooms.rename = None;
+    state.rooms.settings.editing = None;
+    state.rooms.settings.remove_armed = None;
+    access.reason()
+}
+
+fn answer(state: &mut State, op: RoomOp, result: Result<Value, AdminFailure>) -> Vec<Effect> {
+    match op {
+        RoomOp::Devices => {
+            match result {
+                Ok(body) => {
+                    let (devices, has_rooms) = wire::devices_from(&body);
+                    if !devices.is_empty() && !has_rooms {
+                        state.rooms.access = Access::NotAvailable;
+                    }
+                    for device in devices {
+                        apply_device(&mut state.rooms.layout, device);
+                    }
+                }
+                // Without the list the rule places every device; nothing can be moved.
+                Err(_) => state.rooms.access = Access::NotAvailable,
+            }
+            Vec::new()
+        }
+        RoomOp::List => {
+            if let Ok(body) = result {
+                for room in wire::rooms_from(&body) {
+                    add_stored(&mut state.rooms.layout, room);
+                }
+            }
+            Vec::new()
+        }
+        RoomOp::Create { then_move, .. } => {
+            state.rooms.settings.adding = false;
+            match result {
+                Ok(body) => {
+                    let created = wire::room_from(&body);
+                    let provisional = state.rooms.provisional.take();
+                    if let Some(room) = created.clone() {
+                        add_stored(&mut state.rooms.layout, room);
+                    }
+                    if then_move.is_none() {
+                        state.rooms.settings.add = TextEdit::new("");
+                        state.rooms.settings.add_error = None;
+                        return Vec::new();
+                    }
+                    let Some(path) = then_move else { return Vec::new() };
+                    state.rooms.pending.remove(&path);
+                    state.rooms.picker = None;
+                    let target = created.or(provisional).map(|r| r.id);
+                    move_device(state, &path, target, true)
+                }
+                Err(failure) => {
+                    state.rooms.provisional = None;
+                    if let Some(path) = &then_move {
+                        state.rooms.pending.remove(path);
+                    }
+                    let reason = note_access(state, &failure);
+                    let field_error = reason.is_none()
+                        && (failure.field.as_deref() == Some("name") || failure.code == "room_exists");
+                    let message = reason.map_or(failure.message, str::to_owned);
+                    match then_move {
+                        Some(path) => {
+                            if field_error && let Some(p) = state.rooms.picker.as_mut() {
+                                p.error = Some(message);
+                                p.busy = false;
+                            } else {
+                                state.rooms.picker = None;
+                                let name = state.device_name(&path);
+                                let sentence = match reason {
+                                    Some(_) => format!("{name} wasn't moved."),
+                                    None => format!("{name} wasn't moved. {message}"),
+                                };
+                                state.devices.failures.insert(path, sentence);
+                            }
+                        }
+                        None if field_error => state.rooms.settings.add_error = Some(message),
+                        None => state.rooms.settings.notice = Some(message),
+                    }
+                    Vec::new()
+                }
+            }
+        }
+        RoomOp::Rename(id) => {
+            state.rooms.settings.saving = false;
+            match result {
+                Ok(body) => {
+                    if let Some(room) = wire::room_from(&body) {
+                        add_stored(&mut state.rooms.layout, room);
+                    } else {
+                        let name = state.rooms.settings.edit.text.trim().to_owned();
+                        add_stored(&mut state.rooms.layout, RoomRef { id: id.clone(), name });
+                    }
+                    if state.rooms.settings.editing.as_deref() == Some(id.as_str()) {
+                        state.rooms.settings.editing = None;
+                    }
+                }
+                Err(failure) => {
+                    let reason = note_access(state, &failure);
+                    let field = reason.is_none()
+                        && (failure.field.as_deref() == Some("name") || failure.code == "room_exists");
+                    let message = reason.map_or(failure.message, str::to_owned);
+                    if field {
+                        state.rooms.settings.edit_error = Some(message);
+                    } else {
+                        state.rooms.settings.editing = None;
+                        state.rooms.settings.notice = Some(message);
+                    }
+                }
+            }
+            Vec::new()
+        }
+        RoomOp::Remove(id) => {
+            state.rooms.settings.removing = false;
+            state.rooms.settings.remove_armed = None;
+            match result {
+                Ok(_) => {
+                    // Its devices go to no room, explicitly, so a suggestion can't bring it back.
+                    let paths: Vec<String> = state
+                        .things
+                        .iter()
+                        .filter(|t| state.placement_of(t).room.as_deref() == Some(id.as_str()))
+                        .map(|t| t.primary_path.clone())
+                        .collect();
+                    for path in paths {
+                        state.rooms.layout.assigned.insert(path, None);
+                    }
+                    state.rooms.layout.stored.retain(|r| r.id != id);
+                    state.rooms.settings.open.remove(&id);
+                    if state.selected_room.as_deref() == Some(id.as_str()) {
+                        state.selected_room = None;
+                    }
+                }
+                Err(failure) if failure.code == "unknown_room" => {
+                    state.rooms.layout.stored.retain(|r| r.id != id);
+                }
+                Err(failure) => {
+                    let reason = note_access(state, &failure);
+                    state.rooms.settings.notice = Some(reason.map_or(failure.message, str::to_owned));
+                }
+            }
+            Vec::new()
+        }
+        RoomOp::Move(path) => {
+            let target = state.rooms.pending.remove(&path);
+            match result {
+                Ok(body) => match wire::device_from(&body) {
+                    Some(device) => apply_device(&mut state.rooms.layout, device),
+                    None => {
+                        if let Some(target) = target {
+                            state.rooms.layout.assigned.insert(path, target);
+                        }
+                    }
+                },
+                Err(failure) => {
+                    let reason = note_access(state, &failure);
+                    let name = state.device_name(&path);
+                    // An access refusal is said once, where the controls were; the row only
+                    // says where the device stayed.
+                    let message = match reason {
+                        Some(_) => String::new(),
+                        None if failure.code == "unknown_room" => {
+                            " That room was removed. Pick another.".to_owned()
+                        }
+                        None => format!(" {}", failure.message),
+                    };
+                    let stayed = state.room_label_of(&path);
+                    let sentence = if stayed == NO_ROOM {
+                        format!("{name} wasn't moved.{message}")
+                    } else {
+                        format!("{name} stayed in {stayed}.{message}")
+                    };
+                    state.devices.failures.insert(path, sentence);
+                }
+            }
+            Vec::new()
+        }
+        RoomOp::Name(path) => {
+            match result {
+                Ok(body) => {
+                    state.rooms.rename = None;
+                    match wire::device_from(&body) {
+                        Some(device) => apply_device(&mut state.rooms.layout, device),
+                        None => {
+                            state.rooms.layout.names.remove(&path);
+                        }
+                    }
+                }
+                Err(failure) => {
+                    let reason = note_access(state, &failure);
+                    let message = reason.map_or(failure.message, str::to_owned);
+                    match state.rooms.rename.as_mut().filter(|r| r.path == path) {
+                        Some(r) if reason.is_none() && failure.field.as_deref() == Some("name") => {
+                            r.error = Some(message);
+                            r.busy = false;
+                        }
+                        _ => {
+                            state.rooms.rename = None;
+                            let name = state.device_name(&path);
+                            let sentence = match reason {
+                                Some(_) => format!("{name} kept its name."),
+                                None => format!("{name} kept its name. {message}"),
+                            };
+                            state.devices.failures.insert(path, sentence);
+                        }
+                    }
+                }
+            }
+            Vec::new()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

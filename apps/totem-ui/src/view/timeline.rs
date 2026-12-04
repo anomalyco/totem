@@ -11,7 +11,7 @@ use crate::protocol::{
 };
 use crate::state::{
     EventFilter, Msg, State, dispatch, human_actor_name, human_event_context, human_event_headline,
-    human_room_name, human_thing_name, parent_prefix,
+    human_thing_name,
 };
 use crate::view::{
     GUTTER, HEADER_HEIGHT, INSPECTOR_WIDTH, TITLEBAR_INSET, error_banner, signal_danger,
@@ -28,7 +28,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         .selected_event_id
         .as_deref()
         .and_then(|id| s.find_event(id));
-    let active_room = s.selected_room.clone();
+    let active_room = s.selected_room_label();
 
     let filter_pills = EventFilter::ALL.into_iter().fold(
         row()
@@ -142,6 +142,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
             let prev_same_day = idx > 0
                 && crate::activity::local_day(&filtered[idx - 1].timestamp, offset) == day;
             rail_list = rail_list.child(timeline_node_row(
+                s,
                 k,
                 dark,
                 ev,
@@ -292,6 +293,7 @@ fn node_color(k: &Kit, dark: bool, ev: &Event) -> Color {
 }
 
 fn timeline_node_row(
+    s: &State,
     k: &Kit,
     dark: bool,
     ev: &Event,
@@ -303,9 +305,9 @@ fn timeline_node_row(
     let dot_col = node_color(k, dark, ev);
     let narrow = super::is_narrow();
     let time_label = human_time_12h(&ev.timestamp);
-    let subject = human_thing_name(&ev.path);
+    let subject = s.device_name(&ev.path);
     let action = human_event_headline(ev);
-    let context = human_event_context(ev);
+    let context = human_event_context(s, ev);
 
     // Continuous hairline spine with subtle horizontal tick (no generic colored dots).
     let spine = col()
@@ -453,8 +455,8 @@ fn timeline_node_row(
 
 fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
     let chain = s.causal_chain(&ev.id);
-    let subject = human_thing_name(&ev.path);
-    let room = human_room_name(&parent_prefix(&ev.path));
+    let subject = s.device_name(&ev.path);
+    let room = s.room_label_of(&ev.path);
     let headline = human_event_headline(ev);
     let actor = human_actor_name(&ev.emitter);
     let time = human_time_12h_secs(&ev.timestamp);

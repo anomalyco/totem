@@ -12,6 +12,7 @@ mod home;
 mod integrations;
 mod integrations_add;
 mod requests;
+mod rooms;
 mod routines;
 mod routines_dryrun;
 mod routines_scenes;
@@ -237,14 +238,14 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
 
     for room in s.rooms() {
         let selected =
-            room_filter_active && s.selected_room.as_deref() == Some(room.label.as_str());
+            room_filter_active && s.selected_room.as_deref() == Some(room.key.as_str());
         rooms = rooms.child(room_row(
             k,
             &format!("room-{}", room.label),
             &room.label,
             room.count,
             selected,
-            Some(room.label.clone()),
+            Some(room.key.clone()),
         ));
     }
 
@@ -444,14 +445,14 @@ fn build_room_picker_dialog(s: &State, k: &Kit, window_w: f32, overlays: &mut Ve
         None,
     ));
     for room in s.rooms() {
-        let selected = s.selected_room.as_deref() == Some(room.label.as_str());
+        let selected = s.selected_room.as_deref() == Some(room.key.as_str());
         list = list.child(room_row(
             k,
             &format!("picker-room-{}", room.label),
             &room.label,
             room.count,
             selected,
-            Some(room.label.clone()),
+            Some(room.key.clone()),
         ));
     }
     Dialog::new("room-picker", "Rooms")

@@ -1,0 +1,467 @@
+//! Rooms against a fake hub: every answer is the JSON the rooms wire contract documents, fed in
+//! the way the transport delivers it.
+
+use serde_json::{Value, json};
+
+use super::*;
+use crate::manage::wire::failure_from;
+use crate::protocol::{Causality, Event, EventKind, Origin, Provenance, ThingId};
+use crate::state::{ConnectionStatus, Msg, update as app_update};
+
+fn thing(id: &str, path: &str, owner: &str) -> ThingRecord {
+    ThingRecord {
+        thing_id: ThingId { id: id.to_owned(), generation: 1 },
+        primary_path: path.to_owned(),
+        aliases: Vec::new(),
+        schemas_emitted: vec!["switch@1".to_owned()],
+        schemas_accepted: vec!["switch@1".to_owned()],
+        owner: Some(owner.to_owned()),
+        created_at: String::new(),
+        mount_timestamps: BTreeMap::new(),
+    }
+}
+
+/// A connected hub with four devices: two the integration places in a kitchen, one directly
+/// under its integration (Helpers), and one plug the person will move.
+fn hub_state() -> State {
+    let mut s = State {
+        connection: ConnectionStatus::Connected {
+            bus_id: "bus-1".to_owned(),
+            principal: "/principals/root".to_owned(),
+            grant_epoch: 1,
+        },
+        preview_mode: false,
+        ..State::default()
+    };
+    s.things = vec![
+        thing("d1", "/home/kitchen/pendants", "/adapters/insteon"),
+        thing("d2", "/home/kitchen/kettle", "/adapters/insteon"),
+        thing("d3", "/helpers/guest-mode", "/adapters/helpers"),
+        thing("d4", "/shelly/porch-plug", "/adapters/shelly"),
+    ];
+    s.approvals.clear();
+    s.events.clear();
+    s.values.clear();
+    s
+}
+
+fn hub(s: &mut State, op: RoomOp, body: Value) -> Vec<Effect> {
+    app_update(s, Msg::Rooms(RoomsMsg::Answer { op, result: Ok(body) }))
+}
+
+fn refuse(s: &mut State, op: RoomOp, status: u16, body: &str) -> Vec<Effect> {
+    let failure = failure_from(status, body, || "The hub turned down that request.".to_owned());
+    app_update(s, Msg::Rooms(RoomsMsg::Answer { op, result: Err(failure) }))
+}
+
+fn r(s: &mut State, msg: RoomsMsg) -> Vec<Effect> {
+    app_update(s, Msg::Rooms(msg))
+}
+
+fn calls(effects: &[Effect]) -> Vec<(RoomOp, &'static str, String, Option<Value>)> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Admin(AdminCall { op: AdminOp::Rooms(op), method, path, body, .. }) => {
+                Some((op.clone(), method.as_str(), path.clone(), body.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn devices_json() -> Value {
+    json!({"devices":[
+        {"id":"d1","path":"/home/kitchen/pendants","name":"Pendants","own_name":"Pendants",
+         "room":"Kitchen","room_id":"kitchen","room_source":"suggested"},
+        {"id":"d2","path":"/home/kitchen/kettle","name":"Kettle","own_name":"Kettle",
+         "room":"Kitchen","room_id":"kitchen","room_source":"suggested"},
+        {"id":"d3","path":"/helpers/guest-mode","name":"Guest Mode","own_name":"Guest Mode",
+         "room":null,"room_id":null,"room_source":null},
+        {"id":"d4","path":"/shelly/porch-plug","name":"Porch Plug","own_name":"Porch Plug",
+         "room":null,"room_id":null,"room_source":null}
+    ]})
+}
+
+fn loaded() -> State {
+    let mut s = hub_state();
+    hub(&mut s, RoomOp::Devices, devices_json());
+    hub(&mut s, RoomOp::List, json!({"rooms":[
+        {"id":"kitchen","name":"Kitchen","device_count":2},
+        {"id":"hallway","name":"Hallway","device_count":0}
+    ]}));
+    s
+}
+
+/// The hub's retained `home.layout@1` fact, as the event stream delivers it.
+fn layout_event(payload: Value) -> Msg {
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Msg::EventReceived(Box::new(Event {
+        id: format!("0196a1c2-0000-7000-8000-{n:012}"),
+        thing_id: ThingId { id: "layout".to_owned(), generation: 1 },
+        path: LAYOUT_PATH.to_owned(),
+        schema: LAYOUT_SCHEMA.to_owned(),
+        timestamp: "2026-12-04T10:00:00Z".to_owned(),
+        payload,
+        kind: EventKind::Fact,
+        causality: Causality {
+            trace_id: "0196a1dd-0000-7000-8000-0000000000f1".to_owned(),
+            caused_by: None,
+            hop_count: 0,
+            visited_buses: Vec::new(),
+        },
+        provenance: Provenance { origin: Origin::Adapter, tainted_by_external: false, llm_derived: false },
+        emitter: "/system".to_owned(),
+        idempotency_key: None,
+    }))
+}
+
+#[test]
+fn connecting_asks_the_hub_for_devices_and_rooms() {
+    let mut s = hub_state();
+    let fx = app_update(&mut s, Msg::SnapshotLoaded(Box::new(crate::empty_snapshot())));
+    let sent: Vec<(RoomOp, &str, String)> = calls(&fx).into_iter().map(|c| (c.0, c.1, c.2)).collect();
+    assert_eq!(
+        sent,
+        vec![
+            (RoomOp::Devices, "GET", "/v1/devices".to_owned()),
+            (RoomOp::List, "GET", "/v1/rooms".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn rooms_come_from_the_hub_with_no_room_last_and_no_integration_named_as_a_room() {
+    let s = loaded();
+    let rail: Vec<(String, usize)> = s.rooms().into_iter().map(|r| (r.label, r.count)).collect();
+    assert_eq!(
+        rail,
+        vec![("Kitchen".to_owned(), 2), ("Hallway".to_owned(), 0), (NO_ROOM.to_owned(), 2)],
+        "the hub's rooms in its order, the empty one included, then No room"
+    );
+    assert!(!s.rooms().iter().any(|r| r.label == "Helpers" || r.label == "Shelly"));
+    let groups: Vec<String> = s.grouped_things().into_iter().map(|(label, _)| label).collect();
+    assert_eq!(groups, vec!["Kitchen".to_owned(), NO_ROOM.to_owned()], "Home sections");
+    assert_eq!(s.room_label_of("/helpers/guest-mode"), NO_ROOM);
+}
+
+#[test]
+fn every_room_count_equals_the_rows_home_shows_including_no_room() {
+    let mut s = loaded();
+    let mut total = 0;
+    for room in s.rooms() {
+        let _ = app_update(&mut s, Msg::SelectRoom(Some(room.key.clone())));
+        let rows: usize = s.grouped_things().iter().map(|(_, items)| items.len()).sum();
+        assert_eq!(room.count, rows, "{}", room.label);
+        total += rows;
+    }
+    assert_eq!(total, s.home_things_count());
+    let _ = app_update(&mut s, Msg::SelectRoom(Some("no room".to_owned())));
+    assert_eq!(s.selected_room.as_deref(), Some(NO_ROOM_KEY));
+    assert_eq!(s.selected_room_label().as_deref(), Some(NO_ROOM));
+}
+
+#[test]
+fn the_layout_fact_keeps_rooms_live() {
+    let mut s = loaded();
+    let _ = app_update(
+        &mut s,
+        layout_event(json!({
+            "rooms": [{"id": "kitchen", "name": "Cook room"}, {"id": "porch", "name": "Porch"}],
+            "device_rooms": {"/shelly/porch-plug": "porch", "/home/kitchen/kettle": null},
+            "device_names": {"/helpers/guest-mode": "Visitors"}
+        })),
+    );
+    assert_eq!(s.room_label_of("/shelly/porch-plug"), "Porch");
+    assert_eq!(s.room_label_of("/home/kitchen/pendants"), "Cook room", "renamed live");
+    assert_eq!(s.room_label_of("/home/kitchen/kettle"), NO_ROOM, "explicitly taken out");
+    assert_eq!(s.device_name("/helpers/guest-mode"), "Visitors");
+    assert!(!s.rooms().iter().any(|r| r.label == "Hallway"), "a room the hub no longer keeps goes");
+    // Search finds a device by its room's name and by the person's name for it.
+    s.thing_search = rune::TextEdit::new("porch");
+    assert_eq!(s.grouped_things()[0].0, "Porch");
+    s.thing_search = rune::TextEdit::new("visitors");
+    assert_eq!(s.grouped_things()[0].1[0].primary_path, "/helpers/guest-mode");
+}
+
+#[test]
+fn a_move_shows_at_once_is_sent_as_documented_and_kept_when_the_hub_agrees() {
+    let mut s = loaded();
+    let fx = r(&mut s, RoomsMsg::Move { path: "/shelly/porch-plug".into(), room: Some("kitchen".into()) });
+    assert_eq!(
+        calls(&fx),
+        vec![(
+            RoomOp::Move("/shelly/porch-plug".into()),
+            "PUT",
+            "/v1/devices/d4/room".to_owned(),
+            Some(json!({"room": "kitchen"}))
+        )]
+    );
+    assert_eq!(s.room_label_of("/shelly/porch-plug"), "Kitchen", "the row moves at once");
+    hub(&mut s, RoomOp::Move("/shelly/porch-plug".into()), json!({"device": {
+        "id":"d4","path":"/shelly/porch-plug","name":"Porch Plug","own_name":"Porch Plug",
+        "room":"Kitchen","room_id":"kitchen","room_source":"assigned"
+    }}));
+    assert!(s.rooms.pending.is_empty());
+    assert_eq!(s.room_label_of("/shelly/porch-plug"), "Kitchen");
+
+    let fx = r(&mut s, RoomsMsg::Move { path: "/home/kitchen/kettle".into(), room: None });
+    assert_eq!(calls(&fx)[0].3, Some(json!({"room": null})), "no room is sent as null");
+}
+
+#[test]
+fn a_refused_move_goes_back_with_a_plain_sentence_on_the_row() {
+    let mut s = loaded();
+    r(&mut s, RoomsMsg::Move { path: "/home/kitchen/kettle".into(), room: Some("hallway".into()) });
+    refuse(
+        &mut s,
+        RoomOp::Move("/home/kitchen/kettle".into()),
+        404,
+        r#"{"error":{"code":"unknown_room","message":"No room with that id."}}"#,
+    );
+    assert_eq!(s.room_label_of("/home/kitchen/kettle"), "Kitchen", "it goes back");
+    assert_eq!(
+        s.devices.failures.get("/home/kitchen/kettle").map(String::as_str),
+        Some("Kettle stayed in Kitchen. That room was removed. Pick another.")
+    );
+    assert_eq!(s.rooms.access, Access::Unknown, "one missing room does not lock the controls");
+}
+
+#[test]
+fn a_token_that_may_not_change_rooms_gets_no_controls_and_is_told_so() {
+    let mut s = loaded();
+    assert!(s.rooms_editable());
+    r(&mut s, RoomsMsg::TogglePicker("/shelly/porch-plug".into()));
+    r(&mut s, RoomsMsg::Move { path: "/shelly/porch-plug".into(), room: Some("kitchen".into()) });
+    refuse(
+        &mut s,
+        RoomOp::Move("/shelly/porch-plug".into()),
+        403,
+        r#"{"error":{"code":"not_allowed","message":"Guests can't change rooms."}}"#,
+    );
+    assert_eq!(s.rooms.access, Access::NotAllowed);
+    assert!(!s.rooms_editable(), "the controls are no longer offered");
+    assert_eq!(s.room_label_of("/shelly/porch-plug"), NO_ROOM);
+    let said = s.devices.failures.get("/shelly/porch-plug").unwrap();
+    assert_eq!(said, "Porch Plug wasn't moved.", "the reason shows once, where the controls were");
+    assert_eq!(s.rooms.access.reason(), Some(NOT_ALLOWED));
+}
+
+#[test]
+fn a_hub_without_room_routes_places_devices_by_the_rule_and_says_rooms_cant_change() {
+    let mut s = hub_state();
+    hub(&mut s, RoomOp::Devices, json!({"devices":[
+        {"id":"d1","path":"/home/kitchen/pendants","name":"Pendants","room":"Kitchen"},
+        {"id":"d3","path":"/helpers/guest-mode","name":"Guest Mode","room":"Helpers"}
+    ]}));
+    refuse(&mut s, RoomOp::List, 404, "");
+    assert_eq!(s.rooms.access, Access::NotAvailable);
+    assert_eq!(s.room_label_of("/home/kitchen/pendants"), "Kitchen");
+    assert_eq!(s.room_label_of("/helpers/guest-mode"), NO_ROOM, "never Helpers");
+    assert_eq!(s.rooms.access.reason(), Some(NOT_AVAILABLE));
+}
+
+#[test]
+fn new_room_is_created_and_the_device_moved_in_one_step() {
+    let mut s = loaded();
+    r(&mut s, RoomsMsg::TogglePicker("/shelly/porch-plug".into()));
+    r(&mut s, RoomsMsg::StartNewRoom);
+    s.rooms.new_room = rune::TextEdit::new("Porch");
+    let fx = r(&mut s, RoomsMsg::SubmitNewRoom);
+    assert_eq!(
+        calls(&fx),
+        vec![(
+            RoomOp::Create { name: "Porch".into(), then_move: Some("/shelly/porch-plug".into()) },
+            "POST",
+            "/v1/rooms".to_owned(),
+            Some(json!({"name": "Porch"}))
+        )]
+    );
+    assert_eq!(s.room_label_of("/shelly/porch-plug"), "Porch", "moves at once");
+    let fx = hub(
+        &mut s,
+        RoomOp::Create { name: "Porch".into(), then_move: Some("/shelly/porch-plug".into()) },
+        json!({"room":{"id":"porch","name":"Porch","device_count":0}}),
+    );
+    assert_eq!(
+        calls(&fx),
+        vec![(
+            RoomOp::Move("/shelly/porch-plug".into()),
+            "PUT",
+            "/v1/devices/d4/room".to_owned(),
+            Some(json!({"room": "porch"}))
+        )]
+    );
+    assert!(s.rooms.picker.is_none());
+    assert_eq!(s.room_label_of("/shelly/porch-plug"), "Porch");
+}
+
+#[test]
+fn the_hubs_name_errors_show_on_the_name_field() {
+    let mut s = loaded();
+    r(&mut s, RoomsMsg::TogglePicker("/shelly/porch-plug".into()));
+    r(&mut s, RoomsMsg::StartNewRoom);
+    s.rooms.new_room = rune::TextEdit::new("Garage");
+    let op = RoomOp::Create { name: "Garage".into(), then_move: Some("/shelly/porch-plug".into()) };
+    r(&mut s, RoomsMsg::SubmitNewRoom);
+    refuse(&mut s, op, 409, r#"{"error":{"code":"room_exists","message":"There is already a room called Garage."}}"#);
+    let picker = s.rooms.picker.as_ref().expect("the picker stays open");
+    assert_eq!(picker.error.as_deref(), Some("There is already a room called Garage."));
+    assert_eq!(s.room_label_of("/shelly/porch-plug"), NO_ROOM, "it goes back");
+    assert!(s.rooms.provisional.is_none());
+
+    // The app says so itself for a name it already knows is taken, without asking.
+    s.rooms.new_room = rune::TextEdit::new("kitchen");
+    assert!(r(&mut s, RoomsMsg::SubmitNewRoom).is_empty());
+    assert_eq!(
+        s.rooms.picker.as_ref().unwrap().error.as_deref(),
+        Some("There is already a room called Kitchen.")
+    );
+
+    // Settings > Rooms: the hub's field error on the add field.
+    s.rooms.settings.add = rune::TextEdit::new("Loft");
+    r(&mut s, RoomsMsg::SubmitAdd);
+    refuse(
+        &mut s,
+        RoomOp::Create { name: "Loft".into(), then_move: None },
+        422,
+        r#"{"error":{"code":"invalid_field","message":"Use 40 characters or fewer.","field":"name"}}"#,
+    );
+    assert_eq!(s.rooms.settings.add_error.as_deref(), Some("Use 40 characters or fewer."));
+}
+
+#[test]
+fn settings_add_rename_and_remove_follow_the_contract() {
+    let mut s = loaded();
+    s.rooms.settings.add = rune::TextEdit::new("Loft");
+    let fx = r(&mut s, RoomsMsg::SubmitAdd);
+    assert_eq!(calls(&fx)[0].2, "/v1/rooms");
+    hub(&mut s, RoomOp::Create { name: "Loft".into(), then_move: None }, json!({"room":{"id":"loft","name":"Loft","device_count":0}}));
+    assert!(s.rooms().iter().any(|r| r.label == "Loft" && r.count == 0), "empty rooms show");
+    assert!(s.rooms.settings.add.text.is_empty());
+
+    r(&mut s, RoomsMsg::StartRenameRoom("kitchen".into()));
+    assert_eq!(s.rooms.settings.edit.text, "Kitchen");
+    s.rooms.settings.edit = rune::TextEdit::new("Dining room");
+    let fx = r(&mut s, RoomsMsg::SubmitRenameRoom);
+    assert_eq!(
+        calls(&fx),
+        vec![(RoomOp::Rename("kitchen".into()), "PATCH", "/v1/rooms/kitchen".to_owned(), Some(json!({"name":"Dining room"})))]
+    );
+    hub(&mut s, RoomOp::Rename("kitchen".into()), json!({"room":{"id":"kitchen","name":"Dining room","device_count":2}}));
+    assert_eq!(s.room_label_of("/home/kitchen/pendants"), "Dining room");
+    assert!(s.rooms.settings.editing.is_none());
+
+    r(&mut s, RoomsMsg::ArmRemove("kitchen".into()));
+    let fx = r(&mut s, RoomsMsg::ConfirmRemove);
+    assert_eq!(calls(&fx)[0].1, "DELETE");
+    assert_eq!(calls(&fx)[0].2, "/v1/rooms/kitchen");
+    hub(&mut s, RoomOp::Remove("kitchen".into()), json!({"id":"kitchen","removed":true,"devices_unassigned":2}));
+    assert_eq!(s.room_label_of("/home/kitchen/pendants"), NO_ROOM, "its devices go to no room");
+    assert!(!s.rooms().iter().any(|r| r.key == "kitchen"), "and the suggestion does not bring it back");
+    assert!(s.every_device_in_no_room());
+}
+
+#[test]
+fn renaming_a_device_and_restoring_its_own_name() {
+    let mut s = loaded();
+    r(&mut s, RoomsMsg::StartRenameDevice("/shelly/porch-plug".into()));
+    assert_eq!(s.rooms.rename_text.text, "Porch Plug");
+    s.rooms.rename_text = rune::TextEdit::new("Porch light");
+    let fx = r(&mut s, RoomsMsg::SubmitRenameDevice);
+    assert_eq!(
+        calls(&fx),
+        vec![(RoomOp::Name("/shelly/porch-plug".into()), "PATCH", "/v1/devices/d4".to_owned(), Some(json!({"name":"Porch light"})))]
+    );
+    hub(&mut s, RoomOp::Name("/shelly/porch-plug".into()), json!({"device":{
+        "id":"d4","path":"/shelly/porch-plug","name":"Porch light","own_name":"Porch Plug",
+        "room":null,"room_id":null,"room_source":null
+    }}));
+    assert_eq!(s.device_name("/shelly/porch-plug"), "Porch light");
+    assert!(s.device_renamed("/shelly/porch-plug"));
+
+    let fx = r(&mut s, RoomsMsg::RestoreName("/shelly/porch-plug".into()));
+    assert_eq!(calls(&fx)[0].3, Some(json!({"name": null})));
+    hub(&mut s, RoomOp::Name("/shelly/porch-plug".into()), json!({"device":{
+        "id":"d4","path":"/shelly/porch-plug","name":"Porch Plug","own_name":"Porch Plug",
+        "room":null,"room_id":null,"room_source":null
+    }}));
+    assert_eq!(s.device_name("/shelly/porch-plug"), "Porch Plug");
+    assert!(!s.device_renamed("/shelly/porch-plug"));
+}
+
+#[test]
+fn home_offers_rooms_only_while_every_device_is_in_no_room() {
+    let mut s = hub_state();
+    s.things = vec![
+        thing("d3", "/helpers/guest-mode", "/adapters/helpers"),
+        thing("d4", "/shelly/porch-plug", "/adapters/shelly"),
+    ];
+    assert!(s.every_device_in_no_room());
+    let _ = app_update(&mut s, layout_event(json!({
+        "rooms": [{"id": "porch", "name": "Porch"}],
+        "device_rooms": {"/shelly/porch-plug": "porch"},
+        "device_names": {}
+    })));
+    assert!(!s.every_device_in_no_room(), "one device with a room ends it");
+    s.things.clear();
+    assert!(!s.every_device_in_no_room(), "a home without devices has other help");
+}
+
+#[test]
+fn routines_name_the_hubs_rooms() {
+    let mut s = loaded();
+    let _ = app_update(&mut s, layout_event(json!({
+        "rooms": [{"id": "kitchen", "name": "Kitchen"}, {"id": "porch", "name": "Porch"}],
+        "device_rooms": {"/shelly/porch-plug": "porch"},
+        "device_names": {}
+    })));
+    assert_eq!(s.routine_room_options(), vec!["Kitchen".to_owned(), "Porch".to_owned()]);
+    assert!(s.path_in_room("/shelly/porch-plug", "Porch"));
+    assert!(s.path_in_room("/shelly/porch-plug", "porch"));
+    assert!(!s.path_in_room("/helpers/guest-mode", "Helpers"));
+}
+
+#[test]
+fn the_demo_home_changes_rooms_in_memory() {
+    let mut s = State::default();
+    assert!(s.preview_mode);
+    let lamp = crate::devices::demo::paths::FLOOR_LAMP;
+    assert!(s.rooms().iter().any(|r| r.label == "Den"));
+    assert!(r(&mut s, RoomsMsg::Move { path: lamp.into(), room: Some("bedroom".into()) }).is_empty());
+    assert_eq!(s.room_label_of(lamp), "Bedroom");
+    assert!(s.rooms.pending.is_empty());
+
+    r(&mut s, RoomsMsg::TogglePicker(lamp.into()));
+    r(&mut s, RoomsMsg::StartNewRoom);
+    s.rooms.new_room = rune::TextEdit::new("Reading nook");
+    assert!(r(&mut s, RoomsMsg::SubmitNewRoom).is_empty());
+    assert_eq!(s.room_label_of(lamp), "Reading nook");
+
+    r(&mut s, RoomsMsg::StartRenameRoom("reading-nook".into()));
+    s.rooms.settings.edit = rune::TextEdit::new("Den");
+    r(&mut s, RoomsMsg::SubmitRenameRoom);
+    assert_eq!(s.rooms.settings.edit_error.as_deref(), Some("There is already a room called Den."));
+    s.rooms.settings.edit = rune::TextEdit::new("Library");
+    r(&mut s, RoomsMsg::SubmitRenameRoom);
+    assert_eq!(s.room_label_of(lamp), "Library");
+
+    r(&mut s, RoomsMsg::ArmRemove("reading-nook".into()));
+    r(&mut s, RoomsMsg::ConfirmRemove);
+    assert_eq!(s.room_label_of(lamp), NO_ROOM);
+
+    r(&mut s, RoomsMsg::StartRenameDevice(lamp.into()));
+    s.rooms.rename_text = rune::TextEdit::new("Reading lamp");
+    r(&mut s, RoomsMsg::SubmitRenameDevice);
+    assert_eq!(s.device_name(lamp), "Reading lamp");
+    r(&mut s, RoomsMsg::RestoreName(lamp.into()));
+    assert_eq!(s.device_name(lamp), "Floor Lamp");
+}
+
+#[test]
+fn room_ids_become_one_path_segment() {
+    assert_eq!(segment("dining-room"), "dining-room");
+    assert_eq!(segment("kids'-room"), "kids%27-room");
+    assert_eq!(segment("caf\u{e9}"), "caf%C3%A9");
+}

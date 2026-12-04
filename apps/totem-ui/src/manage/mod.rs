@@ -51,6 +51,7 @@ pub const CONFIG_FILE_ONLY: &str =
 pub enum AdminMethod {
     Get,
     Post,
+    Put,
     Patch,
     Delete,
 }
@@ -60,6 +61,7 @@ impl AdminMethod {
         match self {
             Self::Get => "GET",
             Self::Post => "POST",
+            Self::Put => "PUT",
             Self::Patch => "PATCH",
             Self::Delete => "DELETE",
         }
@@ -84,6 +86,8 @@ pub enum AdminOp {
     /// The catalog again, for the selects on one form whose choices the hub lists as it sees
     /// them now (the serial ports plugged into it).
     Options(FormTarget),
+    /// A room call; its answer goes to [`crate::rooms`].
+    Rooms(crate::rooms::RoomOp),
 }
 
 /// One call to `/v1/integrations/...`.
@@ -1121,6 +1125,11 @@ fn answer(state: &mut State, op: AdminOp, result: Result<Value, AdminFailure>) -
             }
             Vec::new()
         }
+        // Room answers are delivered to the rooms state machine, never here.
+        AdminOp::Rooms(op) => crate::rooms::update(
+            state,
+            crate::rooms::RoomsMsg::Answer { op, result },
+        ),
         AdminOp::Homekit => {
             state.manage.homekit = match result {
                 Ok(body) => wire::homekit_from(&body).map_or_else(
