@@ -1,0 +1,203 @@
+# Lints and tests the hub workspace and the app on the Rust version pinned in
+# rust-toolchain.toml, builds the web app, and proves the two ways of installing the hub:
+# the Docker image and the systemd service.
+
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches:
+      - dev
+      - main
+      - 'ci/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: '1'
+  # The workspace is large and hosted runners have little disk: no incremental state and no
+  # debug info in CI builds.
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_NET_RETRY: '10'
+
+jobs:
+  workspace:
+    name: Hub workspace (clippy and tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: .github/scripts/free-disk-space.sh
+
+      - name: Install the pinned Rust toolchain
+        # Reads rust-toolchain.toml: the channel, clippy, rustfmt and both wasm targets
+        # (wasm32-wasip2 is needed by the WebAssembly host end-to-end tests).
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+          rustup target list --installed
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          shared-key: workspace
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace --locked --no-fail-fast
+
+      - name: Disk left
+        if: always()
+        run: df -h /
+
+  app:
+    name: App (clippy, tests and wasm check)
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          shared-key: app
+          workspaces: apps/totem-ui
+
+      - name: Clippy
+        run: cargo clippy --manifest-path apps/totem-ui/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --manifest-path apps/totem-ui/Cargo.toml --locked
+
+      - name: Web build compiles
+        run: cargo check --manifest-path apps/totem-ui/Cargo.toml --lib --target wasm32-unknown-unknown --locked
+
+  web:
+    name: Web app bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          shared-key: web
+          workspaces: apps/totem-ui -> target/web
+
+      - name: Install wasm-bindgen at the version in the app's Cargo.lock
+        run: |
+          version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/"/, "", $3); print $3; exit }' apps/totem-ui/Cargo.lock)
+          if [ "$(wasm-bindgen --version 2>/dev/null)" != "wasm-bindgen $version" ]; then
+            cargo install wasm-bindgen-cli --version "$version" --locked --force
+          fi
+          wasm-bindgen --version
+
+      - name: Build the web app
+        run: apps/totem-ui/web/build.sh "$RUNNER_TEMP/totem-web"
+
+      - name: Check the bundle
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/totem-web"
+          for f in index.html app.js app_bg.wasm icon.png; do
+            test -s "$out/$f" || { echo "::error::missing $f in the web bundle"; exit 1; }
+          done
+          grep -q '<title>Totem</title>' "$out/index.html"
+          ls -la "$out"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: totem-web
+          path: ${{ runner.temp }}/totem-web/
+          if-no-files-found: error
+          retention-days: 14
+
+  docker:
+    name: Docker image (build and run)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: .github/scripts/free-disk-space.sh
+
+      - name: Compose file is valid
+        run: docker compose -f compose.yaml config --quiet
+
+      - name: Build the image
+        run: docker build --progress=plain -t totem:ci .
+
+      - name: Start the container
+        run: docker run -d --name totem -p 127.0.0.1:8787:8787 -v totem-data:/var/lib/totem totem:ci
+
+      - name: Prove the container works
+        run: .github/scripts/check-docker.sh totem
+
+      - name: Container logs
+        if: always()
+        run: |
+          docker ps -a
+          docker logs totem 2>&1 | tail -n 200 || true
+
+  systemd:
+    name: systemd service (install, run, uninstall)
+    needs: web
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: .github/scripts/free-disk-space.sh
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          shared-key: release
+
+      - name: Build the hub and the command-line tool
+        run: cargo build --release --locked -p totem-daemon -p totem-cli
+
+      - name: Fetch the web app built by the web job
+        uses: actions/download-artifact@v4
+        with:
+          name: totem-web
+          path: apps/totem-ui/dist
+
+      - name: Install, run and uninstall the service
+        run: .github/scripts/check-systemd.sh
+
+      - name: Service logs
+        if: always()
+        run: sudo journalctl -u totem --no-pager -n 200 || true
