@@ -1,20 +1,8 @@
 //! Boundary audits for the OpenSprinkler irrigation adapter.
 //!
-//! These tests walk `src/` (and `tests/`, for the privacy and address audits) recursively and
-//! verify:
-//!
-//! - an **allowlist** over `use` imports in every pure module;
-//! - a **denylist** over effectful tokens in the pure modules and a smaller one across the whole
-//!   crate;
-//! - a manifest audit over `Cargo.toml` (no hidden dependency tables, no HTTP client or server,
-//!   `totem-adapter-sdk` with `default-features = false`, the exact `host` feature);
-//! - a **privacy audit**: no personal absolute path anywhere in `src/` or `tests/`, and no
-//!   hard-coded non-documentation IPv4 literal in `src/` or `tests/`.
-//!
-//! The pure modules are the security boundary: they turn an untrusted controller document into
-//! validated keys, request targets and effects, so they must be functions from values to values
-//! and nothing else. The shell (`src/adapter.rs`) is deliberately allowed to hold sockets, tasks,
-//! clocks and locks — and nothing else in `src/` is.
+//! What every integration shares is checked for all of them by
+//! `crates/totem-daemon/tests/integration_boundaries.rs`; the tests here pin what is particular
+//! to this crate.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -27,91 +15,6 @@ const PURE_MODULES: &[&str] = &[
     "src/md5.rs",
     "src/net_policy.rs",
     "src/opensprinkler.rs",
-];
-
-/// The complete set of `use` roots permitted in the pure modules.
-///
-/// `std` is allowed as a root because a pure function may still use `std::collections`,
-/// `std::fmt` and `std::error`; the denylist below removes every `std` module that could reach a
-/// clock, a socket, a lock, a task or the environment. `serde_json` is the only serialization
-/// crate the pure core needs, and `totem_adapter_sdk::pure` is the only door to Totem's algebra.
-const PURE_ALLOWED_USE_ROOTS: &[&str] = &[
-    "super",
-    "self",
-    "crate",
-    "std",
-    "serde_json",
-    "totem_adapter_sdk::pure",
-];
-
-/// Tokens forbidden anywhere in a pure module.
-///
-/// The second half closes the gap the `use` allowlist leaves open: a fully qualified inline path
-/// (`std::cell::Cell::new(..)`, `core::sync::atomic::AtomicUsize::new(0)`) never appears in a
-/// `use` statement, so the allowlist cannot see it. These tokens are therefore denied outright,
-/// together with the printing macros and the crates that would give a pure function a clock, a
-/// random source or a logger.
-const PURE_FORBIDDEN: &[&str] = &[
-    "secret://",
-    "EgressRule",
-    "EgressPolicy",
-    "HttpClient",
-    "clock_glob",
-    "subscribe_clock_ticks",
-    "run_clock_poller",
-    "tokio",
-    "parking_lot",
-    "reqwest",
-    "hyper",
-    "tracing",
-    "getrandom",
-    "Arc<",
-    "Arc::",
-    "Mutex<",
-    "RwLock<",
-    "RefCell",
-    "Cell<",
-    "Cell::",
-    "OnceLock",
-    "OnceCell",
-    "LazyLock",
-    "static mut",
-    "thread_local!",
-    "SystemTime",
-    "Instant",
-    "totem_core",
-    "totem_adapter_vault",
-    "totem_adapter_sdk::interpreter",
-    "totem_adapter_sdk::app",
-    "totem_adapter_sdk::http",
-    "totem_adapter_sdk::tcp_json",
-    "totem_adapter_sdk::serial",
-    "AdapterApp",
-    "mount_thing",
-    "register_thing",
-    "Event::response_to",
-    "Event::derived_from",
-    "std::net",
-    "std::fs",
-    "std::io",
-    "std::env",
-    "std::process",
-    "std::thread",
-    "std::time",
-    "std::sync",
-    "std::cell",
-    "#[path",
-    "include!",
-    "async fn",
-    "await",
-    "unsafe",
-    "core::",
-    "Atomic",
-    "println!",
-    "eprintln!",
-    "dbg!",
-    "chrono",
-    "rand",
 ];
 
 /// Tokens forbidden anywhere in `src/**`, whatever the module.
@@ -141,11 +44,6 @@ const ALLOWED_DEPENDENCIES: &[&str] = &[
     "totem-adapter-vault",
     "tracing",
 ];
-
-/// Personal absolute path prefixes that must never appear in this public repository.
-///
-/// Built from fragments so this audit file does not itself contain the literal it forbids.
-const PERSONAL_PATH_PREFIXES: &[&str] = &[concat!("/", "Users", "/"), concat!("/", "home", "/")];
 
 fn crate_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -231,62 +129,6 @@ fn dependencies_block(manifest: &str) -> String {
     rest[..end].to_string()
 }
 
-fn use_statements(source: &str) -> Vec<(usize, String)> {
-    let mut out = Vec::new();
-    let mut current: Option<(usize, String)> = None;
-    for (index, raw) in source.lines().enumerate() {
-        let line_no = index + 1;
-        let trimmed = raw.trim();
-        if trimmed == "#[cfg(test)]" {
-            break;
-        }
-        if trimmed.starts_with("//") {
-            continue;
-        }
-        if let Some((start_line, ref mut buf)) = current {
-            buf.push(' ');
-            buf.push_str(trimmed);
-            if trimmed.contains(';') {
-                out.push((start_line, buf.clone()));
-                current = None;
-            }
-        } else if let Some(rest) = trimmed
-            .strip_prefix("pub use ")
-            .or_else(|| trimmed.strip_prefix("use "))
-        {
-            if rest.contains(';') {
-                out.push((line_no, rest.to_string()));
-            } else {
-                current = Some((line_no, rest.to_string()));
-            }
-        }
-    }
-    out
-}
-
-fn root_allowed(path: &str, allowed: &[&str]) -> bool {
-    let path = path.trim().trim_end_matches(';').trim();
-    allowed.iter().any(|root| {
-        path == *root
-            || path.starts_with(&format!("{root}::"))
-            || path.starts_with(&format!("{root} "))
-    })
-}
-
-/// The nearest preceding line that is neither blank nor a comment.
-fn attribute_before<'a>(lines: &[&'a str], index: usize) -> Option<&'a str> {
-    let mut cursor = index;
-    while cursor > 0 {
-        cursor -= 1;
-        let line = lines[cursor];
-        if line.is_empty() || line.starts_with("//") {
-            continue;
-        }
-        return Some(line);
-    }
-    None
-}
-
 /// Bytes that make a dotted-quad candidate part of a longer token (so `1.2.3.4.5` and
 /// `v1.2.3.4` are not mistaken for an address).
 fn is_context_byte(byte: u8) -> bool {
@@ -369,104 +211,10 @@ fn is_safe_ipv4(literal: &str) -> bool {
 }
 
 #[test]
-fn every_pure_module_is_a_function_of_values_and_imports_only_from_the_allowlist() {
-    let mut audited_imports = 0usize;
-    for module in PURE_MODULES {
-        let source = read(module);
-        assert_absent(module, &source, PURE_FORBIDDEN);
-
-        for (line, stmt) in use_statements(&source) {
-            audited_imports += 1;
-            assert!(
-                root_allowed(&stmt, PURE_ALLOWED_USE_ROOTS),
-                "{module}:{line} imports `{stmt}`, which is outside the pure allowlist {PURE_ALLOWED_USE_ROOTS:?}"
-            );
-        }
-    }
-    assert!(
-        audited_imports >= PURE_MODULES.len(),
-        "the import audit must see real `use` statements, saw {audited_imports}"
-    );
-}
-
-#[test]
-fn the_shell_is_the_only_module_that_may_hold_effects() {
-    let files = src_files();
-    for module in PURE_MODULES {
-        assert!(
-            files.iter().any(|(name, _)| name == module),
-            "expected {module}"
-        );
-    }
-    for (label, _) in &files {
-        let allowed = label == "src/lib.rs"
-            || label == "src/adapter.rs"
-            || PURE_MODULES.contains(&label.as_str());
-        assert!(
-            allowed,
-            "{label} is neither the crate root, the shell nor a declared pure module; \
-             a new module must be added to PURE_MODULES or justified here"
-        );
-    }
-
-    // The crate root may name the runtime in its documentation and re-exports; every other
-    // non-pure file is the shell.
-    let shell = read("src/adapter.rs");
-    assert!(
-        shell.contains("tokio::net"),
-        "the shell is expected to own the sockets"
-    );
-}
-
-#[test]
 fn no_source_file_carries_the_legacy_adapter_stack() {
     for (label, source) in src_files() {
         assert_absent(&label, &source, CRATE_FORBIDDEN);
     }
-}
-
-#[test]
-fn crate_forbids_unsafe_code() {
-    let lib = read("src/lib.rs");
-    assert!(
-        lib.contains("#![forbid(unsafe_code)]"),
-        "src/lib.rs must retain #![forbid(unsafe_code)]"
-    );
-}
-
-#[test]
-fn shell_module_is_the_only_feature_gated_surface() {
-    let lib = read("src/lib.rs");
-    let lines: Vec<&str> = lib.lines().map(str::trim).collect();
-
-    for module in [
-        "pub mod codec;",
-        "pub mod discovery;",
-        "pub mod http;",
-        "pub mod md5;",
-        "pub mod net_policy;",
-        "pub mod opensprinkler;",
-    ] {
-        let index = lines
-            .iter()
-            .position(|line| *line == module)
-            .unwrap_or_else(|| panic!("{module} must always be declared"));
-        let attribute = attribute_before(&lines, index);
-        assert!(
-            attribute.is_none_or(|attr| !attr.starts_with("#[cfg")),
-            "{module} must be unconditional, found attribute {attribute:?}"
-        );
-    }
-
-    let host_index = lines
-        .iter()
-        .position(|line| *line == "pub mod adapter;")
-        .expect("the shell module must be declared");
-    assert_eq!(
-        attribute_before(&lines, host_index),
-        Some("#[cfg(feature = \"host\")]"),
-        "the shell module must be gated behind the host feature"
-    );
 }
 
 #[test]
@@ -509,75 +257,6 @@ fn dependencies_hold_no_http_client_server_or_core() {
         sdk_line.contains("default-features = false"),
         "totem-adapter-sdk must be declared with default-features = false: {sdk_line}"
     );
-}
-
-#[test]
-fn host_feature_brings_exactly_the_shell_dependencies() {
-    let manifest = read("Cargo.toml");
-    assert!(
-        manifest.contains("default = [\"host\"]"),
-        "the daemon expects the host surface by default"
-    );
-    for needle in [
-        "dep:parking_lot",
-        "dep:tokio",
-        "dep:totem-adapter-vault",
-        "dep:tracing",
-    ] {
-        assert!(
-            manifest.contains(needle),
-            "the host feature must bring {needle}"
-        );
-    }
-    assert!(
-        !manifest.contains("totem-adapter-sdk/interpreter"),
-        "this adapter runs its own shell and must not need the HTTP interpreter"
-    );
-}
-
-#[test]
-fn audit_actually_sees_source_lines() {
-    for module in PURE_MODULES {
-        let source = read(module);
-        assert!(
-            code_lines(&source).len() > 20,
-            "the audit of {module} must see real code, not only comments"
-        );
-    }
-}
-
-#[test]
-fn no_personal_absolute_path_anywhere_in_the_crate() {
-    for relative_dir in ["src", "tests"] {
-        for (label, source) in rust_sources_in(relative_dir) {
-            for (number, line) in source.lines().enumerate() {
-                for needle in PERSONAL_PATH_PREFIXES {
-                    assert!(
-                        !line.contains(needle),
-                        "{label}:{} leaks a personal absolute path:\n    {}",
-                        number + 1,
-                        line.trim()
-                    );
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn source_hard_codes_no_non_documentation_ipv4_literal() {
-    for (label, source) in src_files() {
-        for (number, line) in code_lines(&source) {
-            for literal in dotted_quads(&line) {
-                assert!(
-                    is_safe_ipv4(&literal),
-                    "{label}:{number} hard-codes the IPv4 literal {literal:?}, which is neither \
-                     loopback, RFC 1918 private nor an RFC 5737 documentation address:\n    {}",
-                    line.trim()
-                );
-            }
-        }
-    }
 }
 
 #[test]

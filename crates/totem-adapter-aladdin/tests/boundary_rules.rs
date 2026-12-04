@@ -1,70 +1,11 @@
 //! Boundary audits for the Aladdin adapter.
 //!
-//! These tests walk `src/` recursively and verify both an **allowlist** over `use` imports in
-//! the pure codec (`src/codec.rs`) and a **denylist** over legacy/effectful tokens across the
-//! crate, plus a manifest audit over `Cargo.toml`.
+//! What every integration shares is checked for all of them by
+//! `crates/totem-daemon/tests/integration_boundaries.rs`; the tests here pin what is particular
+//! to this crate.
 
 use std::fs;
 use std::path::{Path, PathBuf};
-
-/// The complete set of `use` roots permitted in `src/codec.rs` production code.
-const CODEC_ALLOWED_USE_ROOTS: &[&str] = &[
-    "super",
-    "self",
-    "serde",
-    "serde_json",
-    "totem_adapter_sdk::pure",
-];
-
-/// Tokens forbidden anywhere in `src/codec.rs`.
-const CODEC_FORBIDDEN: &[&str] = &[
-    "secret://",
-    "SECRET_HANDLE_HEADER",
-    "SecretMode",
-    "EgressRule",
-    "EgressPolicy",
-    "HttpClient",
-    "clock_glob",
-    "subscribe_clock_ticks",
-    "run_clock_poller",
-    "tokio",
-    "parking_lot",
-    "Arc<",
-    "Arc::",
-    "Mutex<",
-    "RwLock<",
-    "RefCell",
-    "Cell<",
-    "OnceLock",
-    "static mut",
-    "thread_local!",
-    "SystemTime",
-    "Instant",
-    "totem_core",
-    "totem_adapter_vault",
-    "totem_adapter_sdk::interpreter",
-    "totem_adapter_sdk::app",
-    "totem_adapter_sdk::http",
-    "totem_adapter_sdk::tcp_json",
-    "totem_adapter_sdk::serial",
-    "AdapterApp",
-    "mount_thing",
-    "register_thing",
-    "Event::response_to",
-    "Event::derived_from",
-    "std::net",
-    "std::fs",
-    "std::io",
-    "std::env",
-    "std::process",
-    "std::thread",
-    "std::time",
-    "std::sync",
-    "#[path",
-    "include!",
-    "async fn",
-    "unsafe",
-];
 
 /// Tokens forbidden anywhere in `src/**`, whatever the module.
 const LEGACY_FORBIDDEN: &[&str] = &[
@@ -182,63 +123,6 @@ fn dependencies_block(manifest: &str) -> String {
     rest[..end].to_string()
 }
 
-fn use_statements(source: &str) -> Vec<(usize, String)> {
-    let mut out = Vec::new();
-    let mut current: Option<(usize, String)> = None;
-    for (index, raw) in source.lines().enumerate() {
-        let line_no = index + 1;
-        let trimmed = raw.trim();
-        if trimmed == "#[cfg(test)]" {
-            break;
-        }
-        if trimmed.starts_with("//") {
-            continue;
-        }
-        if let Some((start_line, ref mut buf)) = current {
-            buf.push(' ');
-            buf.push_str(trimmed);
-            if trimmed.contains(';') {
-                out.push((start_line, buf.clone()));
-                current = None;
-            }
-        } else if let Some(rest) = trimmed
-            .strip_prefix("pub use ")
-            .or_else(|| trimmed.strip_prefix("use "))
-        {
-            if rest.contains(';') {
-                out.push((line_no, rest.to_string()));
-            } else {
-                current = Some((line_no, rest.to_string()));
-            }
-        }
-    }
-    out
-}
-
-fn root_allowed(path: &str, allowed: &[&str]) -> bool {
-    let path = path.trim().trim_end_matches(';').trim();
-    allowed.iter().any(|root| {
-        path == *root
-            || path.starts_with(&format!("{root}::"))
-            || path.starts_with(&format!("{root} "))
-    })
-}
-
-#[test]
-fn codec_is_pure_a_to_b_and_imports_only_from_allowlist() {
-    let source = read("src/codec.rs");
-    assert_absent("src/codec.rs", &source, CODEC_FORBIDDEN);
-
-    let imports = use_statements(&source);
-    assert!(!imports.is_empty(), "codec must have explicit imports");
-    for (line, stmt) in imports {
-        assert!(
-            root_allowed(&stmt, CODEC_ALLOWED_USE_ROOTS),
-            "src/codec.rs:{line} imports `{stmt}`, which is outside the pure allowlist {CODEC_ALLOWED_USE_ROOTS:?}"
-        );
-    }
-}
-
 #[test]
 fn no_source_file_carries_the_legacy_adapter_stack() {
     let files = src_files();
@@ -249,15 +133,6 @@ fn no_source_file_carries_the_legacy_adapter_stack() {
     for (label, source) in files {
         assert_absent(&label, &source, LEGACY_FORBIDDEN);
     }
-}
-
-#[test]
-fn crate_forbids_unsafe_code() {
-    let lib = read("src/lib.rs");
-    assert!(
-        lib.contains("#![forbid(unsafe_code)]"),
-        "src/lib.rs must retain #![forbid(unsafe_code)]"
-    );
 }
 
 #[test]
@@ -284,38 +159,5 @@ fn dependencies_hold_no_runtime_client_server_or_core() {
     assert!(
         sdk_line.contains("default-features = false"),
         "totem-adapter-sdk must be declared with default-features = false: {sdk_line}"
-    );
-}
-
-#[test]
-fn host_module_is_the_only_feature_gated_surface() {
-    let lib = read("src/lib.rs");
-    assert!(
-        lib.contains("#[cfg(feature = \"host\")]"),
-        "host must be optional"
-    );
-    assert!(
-        lib.contains("pub mod codec;"),
-        "the codec is always available"
-    );
-
-    let manifest = read("Cargo.toml");
-    assert!(
-        manifest.contains("default = [\"host\"]"),
-        "the daemon expects the host surface by default"
-    );
-    assert!(
-        manifest
-            .contains("host = [\"totem-adapter-sdk/interpreter\", \"dep:totem-adapter-vault\"]"),
-        "the host feature brings exactly the interpreter and the vault"
-    );
-}
-
-#[test]
-fn audit_actually_sees_source_lines() {
-    let source = read("src/codec.rs");
-    assert!(
-        code_lines(&source).len() > 50,
-        "the codec audit must see real code, not only comments"
     );
 }

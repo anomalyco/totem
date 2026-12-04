@@ -1,14 +1,8 @@
 //! Boundary audits for the UPS adapter's pure functional core and imperative shell.
 //!
-//! `src/nut.rs` and `src/pure_codec.rs` are the security and reasoning boundary: they turn
-//! untrusted text from a NUT data server into Totem paths, schemas, facts and outbound command
-//! lines. They must therefore be functions from values to values and nothing else.
-//! `src/adapter.rs` is the only place effects happen, and it must not hold a second copy of the
-//! NUT model or decide what a protocol line looks like.
-//!
-//! These tests are textual (so a future edit cannot quietly reintroduce an effect, a second
-//! encoder or a credential), manifest-level (so no new external crate can appear) and behavioural
-//! (replay, determinism and adversarial input).
+//! What every integration shares is checked for all of them by
+//! `crates/totem-daemon/tests/integration_boundaries.rs`; the tests here pin what is particular
+//! to this crate.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,72 +18,6 @@ use totem_adapter_ups::schemas::{battery, power, ups_status};
 
 /// Every module that must stay a pure function of its arguments.
 const PURE_MODULES: &[&str] = &["src/nut.rs", "src/pure_codec.rs"];
-
-/// The complete set of `use` roots permitted in `src/nut.rs` production code.
-const CODEC_ALLOWED_USE_ROOTS: &[&str] = &["std::fmt", "thiserror"];
-
-/// The complete set of `use` roots permitted in `src/pure_codec.rs` production code.
-///
-/// Note what is *absent*: no SDK import at all. Every payload type this adapter publishes lives in
-/// `crate::schemas`, so the reducer has no reason to name a bus type.
-const PURE_ALLOWED_USE_ROOTS: &[&str] = &["crate::nut", "crate::schemas", "std::collections"];
-
-/// Tokens forbidden on **every** line of the two pure modules, comments and doc comments
-/// included, so a comment can never quietly advertise an effect the code is not allowed to have.
-const PURE_FORBIDDEN: &[&str] = &[
-    "tokio",
-    "reqwest",
-    "parking_lot",
-    "tracing",
-    "chrono",
-    "Utc::now",
-    "std::fs",
-    "std::net",
-    "std::io",
-    "std::env",
-    "std::process",
-    "std::thread",
-    "std::time",
-    "std::sync",
-    "std::cell",
-    "Mutex",
-    "RwLock",
-    "RefCell",
-    "Cell<",
-    "Cell::",
-    "OnceLock",
-    "OnceCell",
-    "LazyLock",
-    "Atomic",
-    "static mut",
-    "thread_local!",
-    "async",
-    "await",
-    "unsafe",
-    "HashMap",
-    "HashSet",
-    "RandomState",
-    "rand::",
-    "uuid::",
-    "url::",
-    "Instant",
-    "SystemTime",
-    "sleep",
-    "println!",
-    "eprintln!",
-    "print!",
-    "eprint!",
-    "dbg!",
-    "include!",
-    "#[path",
-    "std::path",
-    "std::os",
-    "std::backtrace",
-    "std::panic",
-    "todo!",
-    "unimplemented!",
-    "unreachable!",
-];
 
 /// Tokens that would let the pure modules abort the process.
 const PURE_PANIC_FORBIDDEN: &[&str] = &[
@@ -295,45 +223,6 @@ fn assert_absent(source_name: &str, lines: &[(usize, &str)], forbidden: &[&str])
     }
 }
 
-fn use_statements(source: &str) -> Vec<(usize, String)> {
-    let mut out = Vec::new();
-    let mut current: Option<(usize, String)> = None;
-    for (index, raw) in production_region(source) {
-        let trimmed = raw.trim();
-        if trimmed.starts_with("//") {
-            continue;
-        }
-        if let Some((start_line, buf)) = current.as_mut() {
-            buf.push(' ');
-            buf.push_str(trimmed);
-            if trimmed.contains(';') {
-                out.push((*start_line, buf.clone()));
-                current = None;
-            }
-        } else if let Some(rest) = trimmed
-            .strip_prefix("pub use ")
-            .or_else(|| trimmed.strip_prefix("use "))
-        {
-            if rest.contains(';') {
-                out.push((index, rest.to_string()));
-            } else {
-                current = Some((index, rest.to_string()));
-            }
-        }
-    }
-    out
-}
-
-fn root_allowed(path: &str, allowed: &[&str]) -> bool {
-    let path = path.trim().trim_end_matches(';').trim();
-    allowed.iter().any(|root| {
-        path == *root
-            || path.starts_with(&format!("{root}::"))
-            || path.starts_with(&format!("{root} "))
-            || path.starts_with(&format!("{root}{{"))
-    })
-}
-
 fn walk_rust_sources(dir: &Path, root: &Path, out: &mut Vec<(String, String)>) {
     let entries =
         fs::read_dir(dir).unwrap_or_else(|err| panic!("read_dir {}: {err}", dir.display()));
@@ -370,87 +259,6 @@ fn dependencies_block(manifest: &str) -> String {
     let rest = &manifest[start + "[dependencies]".len()..];
     let end = rest.find("\n[").unwrap_or(rest.len());
     rest[..end].to_string()
-}
-
-/// Bytes that make a dotted-quad candidate part of a longer token (so `1.2.3.4.5` and
-/// `v1.2.3.4` are not mistaken for an address).
-fn is_context_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
-}
-
-/// Parses a dotted-quad IPv4 literal starting at `start`, returning it with its length.
-fn parse_quad_at(bytes: &[u8], start: usize) -> Option<(String, usize)> {
-    if start > 0 && is_context_byte(bytes[start - 1]) {
-        return None;
-    }
-
-    let mut cursor = start;
-    for position in 0..4 {
-        let group_start = cursor;
-        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
-            cursor += 1;
-        }
-        let digits = cursor - group_start;
-        if digits == 0 || digits > 3 {
-            return None;
-        }
-        let group = std::str::from_utf8(&bytes[group_start..cursor]).ok()?;
-        if group.parse::<u16>().ok()? > 255 {
-            return None;
-        }
-        if position < 3 {
-            if cursor >= bytes.len() || bytes[cursor] != b'.' {
-                return None;
-            }
-            cursor += 1;
-        }
-    }
-
-    if cursor < bytes.len() && is_context_byte(bytes[cursor]) {
-        return None;
-    }
-    let text = std::str::from_utf8(&bytes[start..cursor]).ok()?.to_string();
-    Some((text, cursor - start))
-}
-
-/// Every dotted-quad IPv4 literal on one line.
-fn dotted_quads(line: &str) -> Vec<String> {
-    let bytes = line.as_bytes();
-    let mut found = Vec::new();
-    let mut index = 0usize;
-    while index < bytes.len() {
-        match parse_quad_at(bytes, index) {
-            Some((text, len)) => {
-                found.push(text);
-                index += len;
-            }
-            None => index += 1,
-        }
-    }
-    found
-}
-
-/// Returns `true` for an address that cannot identify a person or a real public host.
-///
-/// Accepted: loopback, RFC 1918 private ranges, RFC 3927 link-local (a LAN adapter must be able to
-/// name its own default egress list) and the RFC 5737 documentation ranges.
-fn is_safe_ipv4(literal: &str) -> bool {
-    let octets: Vec<u16> = literal
-        .split('.')
-        .filter_map(|part| part.parse::<u16>().ok())
-        .collect();
-    let [a, b, c, _] = octets.as_slice() else {
-        return false;
-    };
-
-    let loopback = *a == 127;
-    let rfc1918 = *a == 10 || (*a == 172 && (16..=31).contains(b)) || (*a == 192 && *b == 168);
-    let link_local = *a == 169 && *b == 254;
-    let documentation = (*a == 192 && *b == 0 && *c == 2)
-        || (*a == 198 && *b == 51 && *c == 100)
-        || (*a == 203 && *b == 0 && *c == 113);
-
-    loopback || rfc1918 || link_local || documentation
 }
 
 fn endpoint() -> UpsEndpoint {
@@ -491,51 +299,6 @@ fn mounted_state() -> UpsState {
         });
     }
     reducer.state().clone()
-}
-
-#[test]
-fn codec_module_imports_nothing_effectful() {
-    let source = read("src/nut.rs");
-    let statements = use_statements(&source);
-    assert!(
-        !statements.is_empty(),
-        "the audit must see real `use` statements in src/nut.rs"
-    );
-    for (line, statement) in statements {
-        assert!(
-            root_allowed(&statement, CODEC_ALLOWED_USE_ROOTS),
-            "src/nut.rs:{line} imports {statement:?}, which is outside the allowed roots"
-        );
-    }
-}
-
-#[test]
-fn pure_codec_imports_nothing_effectful_and_names_no_bus_type() {
-    let source = read("src/pure_codec.rs");
-    let statements = use_statements(&source);
-    assert!(
-        !statements.is_empty(),
-        "the audit must see real `use` statements in src/pure_codec.rs"
-    );
-    for (line, statement) in &statements {
-        assert!(
-            root_allowed(statement, PURE_ALLOWED_USE_ROOTS),
-            "src/pure_codec.rs:{line} imports {statement:?}, which is outside the allowed roots"
-        );
-    }
-    assert!(
-        !statements
-            .iter()
-            .any(|(_, statement)| statement.contains("totem_adapter_sdk")),
-        "the reducer owns no payload type of its own, so it must import nothing from the SDK"
-    );
-}
-
-#[test]
-fn pure_modules_contain_no_effects_anywhere() {
-    for module in PURE_MODULES {
-        assert_absent(module, &all_lines(&read(module)), PURE_FORBIDDEN);
-    }
 }
 
 #[test]
@@ -589,35 +352,6 @@ fn lib_denies_the_panicking_and_indexing_lints_on_the_pure_core() {
 }
 
 #[test]
-fn the_shell_is_the_only_module_that_may_hold_effects() {
-    let files = rust_sources_in("src");
-    for module in PURE_MODULES {
-        assert!(
-            files.iter().any(|(name, _)| name == module),
-            "expected {module}"
-        );
-    }
-    for (label, _) in &files {
-        let allowed = label == "src/lib.rs"
-            || label == "src/adapter.rs"
-            || label == "src/schemas.rs"
-            || label == "src/discovery.rs"
-            || PURE_MODULES.contains(&label.as_str());
-        assert!(
-            allowed,
-            "{label} is neither the crate root, the shell, a declarative module nor a declared \
-             pure module; a new module must be added to PURE_MODULES or justified here"
-        );
-    }
-
-    let shell = read("src/adapter.rs");
-    assert!(
-        shell.contains("tokio::net"),
-        "the shell is expected to own the sockets"
-    );
-}
-
-#[test]
 fn shell_does_not_encode_or_interpret_a_protocol_line_itself() {
     let source = read("src/adapter.rs");
     assert_absent(
@@ -651,44 +385,6 @@ fn shell_actually_drives_the_pure_reducer() {
             "src/adapter.rs must drive the pure core through `{needle}`"
         );
     }
-}
-
-#[test]
-fn the_shell_module_is_the_only_feature_gated_surface() {
-    let lib = read("src/lib.rs");
-    let lines: Vec<&str> = lib.lines().map(str::trim).collect();
-
-    for module in ["pub mod nut;", "pub mod pure_codec;", "pub mod schemas;"] {
-        let index = lines
-            .iter()
-            .position(|line| *line == module)
-            .unwrap_or_else(|| panic!("{module} must always be declared"));
-        let mut cursor = index;
-        let mut attribute = None;
-        while cursor > 0 {
-            cursor -= 1;
-            let candidate = lines[cursor];
-            if candidate.is_empty() || candidate.starts_with("//") {
-                continue;
-            }
-            attribute = Some(candidate);
-            break;
-        }
-        assert!(
-            attribute.is_none_or(|attr| !attr.starts_with("#[cfg")),
-            "{module} must be unconditional, found attribute {attribute:?}"
-        );
-    }
-
-    let host_index = lines
-        .iter()
-        .position(|line| *line == "pub mod adapter;")
-        .expect("the shell module must be declared");
-    assert_eq!(
-        lines[host_index - 1],
-        "#[cfg(feature = \"host\")]",
-        "the shell module must be gated behind the host feature"
-    );
 }
 
 #[test]
@@ -782,23 +478,6 @@ fn no_source_file_contains_a_personal_path_or_a_hard_coded_secret() {
                 !source.contains(prefix),
                 "{name} must not contain a personal path prefix"
             );
-        }
-    }
-}
-
-#[test]
-fn production_code_hard_codes_no_non_documentation_ipv4_literal() {
-    for (label, source) in rust_sources_in("src") {
-        for (number, line) in production_code_lines(&source) {
-            for literal in dotted_quads(line) {
-                assert!(
-                    is_safe_ipv4(&literal),
-                    "{label}:{number} hard-codes the IPv4 literal {literal:?}, which is neither \
-                     loopback, RFC 1918 private, RFC 3927 link-local nor an RFC 5737 \
-                     documentation address:\n    {}",
-                    line.trim()
-                );
-            }
         }
     }
 }

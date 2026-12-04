@@ -1,72 +1,13 @@
 //! Boundary audits for the Circadian Adaptive Lighting adapter.
 //!
-//! The audit walks `src/` and enforces an allowlist over `use` imports in the pure modules,
-//! a denylist over runtime, network, clock and interior-mutability constructs across the crate,
-//! and a manifest audit over `Cargo.toml`. The host module is the only place allowed to own a
-//! runtime, a lock or the bus.
+//! What every adapter in `crates/` shares is checked for all of them by the daemon's boundary
+//! tests; the tests here pin what is particular to this crate.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 /// The modules that must stay pure.
 const PURE_FILES: &[&str] = &["src/config.rs", "src/curve.rs", "src/reducer.rs"];
-
-/// The complete set of `use` roots permitted in the pure modules' production code.
-const PURE_ALLOWED_USE_ROOTS: &[&str] = &[
-    "super",
-    "self",
-    "std",
-    "serde",
-    "serde_json",
-    "crate::config",
-    "crate::curve",
-    "totem_adapter_sdk::pure",
-];
-
-/// Tokens forbidden anywhere in the pure modules, production code and tests alike.
-const PURE_FORBIDDEN: &[&str] = &[
-    "tokio",
-    "parking_lot",
-    "Arc<",
-    "Arc::",
-    "Mutex<",
-    "RwLock<",
-    "RefCell",
-    "Cell<",
-    "OnceLock",
-    "static mut",
-    "thread_local!",
-    "std::sync",
-    "std::thread",
-    "std::time",
-    "std::fs",
-    "std::net",
-    "std::io",
-    "std::env",
-    "std::process",
-    "async fn",
-    "totem_core",
-    "totem_adapter_sdk::interpreter",
-    "totem_adapter_sdk::app",
-    "totem_adapter_sdk::http",
-    "totem_adapter_sdk::testing",
-    "AdapterApp",
-    "mount_thing",
-    "register_thing",
-    "Event::response_to",
-    "Event::derived_from",
-    "EgressRule",
-    "HttpClient",
-    "secret://",
-    "chrono",
-    "Utc::now",
-    "SystemTime",
-    "Instant",
-    "tracing",
-    "unsafe",
-    "#[path",
-    "include!",
-];
 
 /// Tokens forbidden anywhere in `src/**`, whatever the module.
 const CRATE_FORBIDDEN: &[&str] = &[
@@ -163,72 +104,6 @@ fn dependencies_block(manifest: &str) -> String {
     rest[..end].to_string()
 }
 
-fn use_statements(source: &str) -> Vec<(usize, String)> {
-    let mut out = Vec::new();
-    let mut current: Option<(usize, String)> = None;
-    for (index, raw) in source.lines().enumerate() {
-        let line_no = index + 1;
-        let trimmed = raw.trim();
-        if trimmed == "#[cfg(test)]" {
-            break;
-        }
-        if trimmed.starts_with("//") {
-            continue;
-        }
-        if let Some((start_line, ref mut buf)) = current {
-            buf.push(' ');
-            buf.push_str(trimmed);
-            if trimmed.contains(';') {
-                out.push((start_line, buf.clone()));
-                current = None;
-            }
-        } else if let Some(rest) = trimmed
-            .strip_prefix("pub use ")
-            .or_else(|| trimmed.strip_prefix("use "))
-        {
-            if rest.contains(';') {
-                out.push((line_no, rest.to_string()));
-            } else {
-                current = Some((line_no, rest.to_string()));
-            }
-        }
-    }
-    out
-}
-
-fn root_allowed(path: &str, allowed: &[&str]) -> bool {
-    let path = path.trim().trim_end_matches(';').trim();
-    allowed.iter().any(|root| {
-        path == *root
-            || path.starts_with(&format!("{root}::"))
-            || path.starts_with(&format!("{root} "))
-    })
-}
-
-#[test]
-fn the_pure_modules_import_only_from_the_allowlist() {
-    for relative in PURE_FILES {
-        let source = read(relative);
-        let imports = use_statements(&source);
-        assert!(!imports.is_empty(), "{relative} must have explicit imports");
-        for (line, stmt) in imports {
-            assert!(
-                root_allowed(&stmt, PURE_ALLOWED_USE_ROOTS),
-                "{relative}:{line} imports `{stmt}`, which is outside the pure allowlist \
-                 {PURE_ALLOWED_USE_ROOTS:?}"
-            );
-        }
-    }
-}
-
-#[test]
-fn the_pure_modules_hold_no_clock_network_filesystem_lock_or_runtime() {
-    for relative in PURE_FILES {
-        let source = read(relative);
-        assert_absent(relative, &source, PURE_FORBIDDEN);
-    }
-}
-
 #[test]
 fn the_pure_modules_carry_their_own_tests() {
     for relative in PURE_FILES {
@@ -266,28 +141,6 @@ fn every_source_file_is_present_and_carries_no_network_or_escape_hatch() {
 }
 
 #[test]
-fn the_only_effectful_module_is_the_host_adapter() {
-    let mut offenders = Vec::new();
-    for (label, source) in src_files() {
-        for (number, line) in code_lines(&source) {
-            if (line.contains("tokio::") || line.contains("parking_lot"))
-                && label != "src/adapter.rs"
-            {
-                offenders.push(format!("{label}:{number}: {}", line.trim()));
-            }
-        }
-    }
-    assert!(
-        offenders.is_empty(),
-        "only src/adapter.rs may own a runtime or a lock: {offenders:#?}"
-    );
-    assert!(
-        read("src/adapter.rs").contains("tokio::spawn"),
-        "the shell is expected to own the observer tasks"
-    );
-}
-
-#[test]
 fn crate_forbids_unsafe_code_and_documents_its_public_surface() {
     let lib = read("src/lib.rs");
     assert!(
@@ -297,32 +150,6 @@ fn crate_forbids_unsafe_code_and_documents_its_public_surface() {
     assert!(
         lib.contains("#![deny(missing_docs)]"),
         "src/lib.rs must deny undocumented public items"
-    );
-}
-
-#[test]
-fn host_is_the_only_feature_gated_module() {
-    let lib = read("src/lib.rs");
-    assert!(
-        lib.contains("#[cfg(feature = \"host\")]"),
-        "host must be optional"
-    );
-    for always in [
-        "pub mod config;",
-        "pub mod curve;",
-        "pub mod reducer;",
-        "pub mod schemas;",
-    ] {
-        assert!(
-            lib.contains(always),
-            "the pure surface is always available: {always}"
-        );
-    }
-
-    let manifest = read("Cargo.toml");
-    assert!(
-        manifest.contains("default = [\"host\"]"),
-        "the daemon expects the host surface by default"
     );
 }
 
@@ -351,21 +178,6 @@ fn dependencies_hold_no_http_client_or_core_crate() {
         sdk_line.contains("default-features = false"),
         "totem-adapter-sdk must be declared with default-features = false: {sdk_line}"
     );
-}
-
-#[test]
-fn no_source_file_names_a_local_absolute_path() {
-    for (label, source) in src_files() {
-        for (number, line) in code_lines(&source) {
-            for needle in ["/Users/", "/home/", "/private/", "C:\\"] {
-                assert!(
-                    !line.contains(needle),
-                    "{label}:{number} must not name a local path ({needle:?}): {}",
-                    line.trim()
-                );
-            }
-        }
-    }
 }
 
 /// The words RULES.md rule 10 forbids, built from fragments so this audit file does not itself

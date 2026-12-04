@@ -321,84 +321,6 @@ const ALLOWED_DEPENDENCIES: &[&str] = &[
 /// Crates that must never appear in `[dependencies]`.
 const FORBIDDEN_DEPENDENCIES: &[&str] = &["axum", "reqwest", "hyper", "totem-adapter-vault"];
 
-/// Bytes that make a dotted-quad candidate part of a longer token.
-fn is_context_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
-}
-
-/// Parses a dotted-quad IPv4 literal starting at `start`, returning it with its length.
-fn parse_quad_at(bytes: &[u8], start: usize) -> Option<(String, usize)> {
-    if start > 0 && is_context_byte(bytes[start - 1]) {
-        return None;
-    }
-    let mut cursor = start;
-    for position in 0..4 {
-        let group_start = cursor;
-        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
-            cursor += 1;
-        }
-        let digits = cursor - group_start;
-        if digits == 0 || digits > 3 {
-            return None;
-        }
-        let group = std::str::from_utf8(&bytes[group_start..cursor]).ok()?;
-        if group.parse::<u16>().ok()? > 255 {
-            return None;
-        }
-        if position < 3 {
-            if cursor >= bytes.len() || bytes[cursor] != b'.' {
-                return None;
-            }
-            cursor += 1;
-        }
-    }
-    if cursor < bytes.len() && is_context_byte(bytes[cursor]) {
-        return None;
-    }
-    let text = std::str::from_utf8(&bytes[start..cursor]).ok()?.to_string();
-    Some((text, cursor - start))
-}
-
-fn dotted_quads(line: &str) -> Vec<String> {
-    let bytes = line.as_bytes();
-    let mut found = Vec::new();
-    let mut index = 0usize;
-    while index < bytes.len() {
-        match parse_quad_at(bytes, index) {
-            Some((text, len)) => {
-                found.push(text);
-                index += len;
-            }
-            None => index += 1,
-        }
-    }
-    found
-}
-
-/// Returns `true` for an address that cannot identify a person or a real public host.
-///
-/// Accepted: loopback, RFC 1918 private ranges, the RFC 5737 documentation ranges, link-local,
-/// the unspecified bind address and the IPv4 multicast range. Everything globally routable is
-/// rejected.
-fn is_safe_ipv4(literal: &str) -> bool {
-    let octets: Vec<u16> = literal
-        .split('.')
-        .filter_map(|part| part.parse::<u16>().ok())
-        .collect();
-    let [a, b, c, _] = octets.as_slice() else {
-        return false;
-    };
-    let loopback = *a == 127;
-    let rfc1918 = *a == 10 || (*a == 172 && (16..=31).contains(b)) || (*a == 192 && *b == 168);
-    let documentation = (*a == 192 && *b == 0 && *c == 2)
-        || (*a == 198 && *b == 51 && *c == 100)
-        || (*a == 203 && *b == 0 && *c == 113);
-    let link_local = *a == 169 && *b == 254;
-    let multicast = (224..=239).contains(a);
-    let unspecified = *a == 0 && *b == 0 && *c == 0;
-    loopback || rfc1918 || documentation || link_local || multicast || unspecified
-}
-
 const DEVICE: &str = "AA:BB:CC:DD:EE:FF";
 
 fn endpoint() -> GoveeEndpoint {
@@ -627,23 +549,6 @@ fn no_source_file_contains_a_personal_path_or_a_hard_coded_secret() {
                 !source.contains(prefix),
                 "{name} must not contain a personal path prefix"
             );
-        }
-    }
-}
-
-#[test]
-fn source_hard_codes_no_public_ipv4_literal() {
-    for (label, source) in rust_sources_in("src") {
-        for (number, line) in all_lines(&source) {
-            for literal in dotted_quads(line) {
-                assert!(
-                    is_safe_ipv4(&literal),
-                    "{label}:{number} hard-codes the IPv4 literal {literal:?}, which is neither \
-                     loopback, RFC 1918 private, RFC 5737 documentation, link-local, unspecified \
-                     nor multicast:\n    {}",
-                    line.trim()
-                );
-            }
         }
     }
 }

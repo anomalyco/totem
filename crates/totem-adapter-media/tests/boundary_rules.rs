@@ -1,95 +1,13 @@
 //! Boundary audits for the media adapter.
 //!
-//! These tests walk `src/` recursively and verify both an **allowlist** over `use` imports in the
-//! pure modules and a **denylist** over effectful tokens across the crate, plus a manifest audit
-//! over `Cargo.toml`.
-//!
-//! The pure surface of this crate is two files: `src/schema.rs` (the normalized `media_player@1`
-//! vocabulary, the text/volume sanitizers and the command validator) and `src/codec.rs` (the
-//! [`StreamAdapter`](totem_adapter_sdk::pure::StreamAdapter) that folds a frame into deltas).
-//! Neither may reach for a clock, a socket, a file, a lock, a task, a credential or the core:
-//! they are functions from values to values, and this audit is what keeps that true when
-//! someone is in a hurry.
-//!
-//! Everything else — the [`MediaTransport`](totem_adapter_media::transport::MediaTransport)
-//! seam, the interval, the egress broker and the interpreter wiring — lives behind the `host`
-//! feature in `src/transport.rs` and `src/host.rs`, which legitimately own a runtime, a lock and
-//! a credential *handle*. The crate-wide denylist therefore forbids the legacy adapter stack and
-//! the escape hatches rather than the host's own runtime primitives.
+//! What every adapter in `crates/` shares is checked for all of them by the daemon's boundary
+//! tests; the tests here pin what is particular to this crate.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 /// The modules that must stay pure.
 const PURE_FILES: &[&str] = &["src/schema.rs", "src/codec.rs"];
-
-/// The complete set of `use` roots permitted in the pure modules' production code.
-const PURE_ALLOWED_USE_ROOTS: &[&str] = &[
-    "super",
-    "self",
-    "serde",
-    "serde_json",
-    "totem_adapter_sdk::pure",
-];
-
-/// Tokens forbidden anywhere in the pure modules, production code and tests alike.
-const PURE_FORBIDDEN: &[&str] = &[
-    // Credentials and host policy.
-    "secret://",
-    "SECRET_HANDLE_HEADER",
-    "SecretMode",
-    "EgressRule",
-    "EgressPolicy",
-    "HttpClient",
-    // Time: the codec must read the frame, never a clock.
-    "clock",
-    "clock_glob",
-    "subscribe_clock_ticks",
-    "run_clock_poller",
-    "SystemTime",
-    "Instant",
-    "chrono",
-    "std::time",
-    // Concurrency and runtime.
-    "tokio",
-    "async fn",
-    "parking_lot",
-    "Arc<",
-    "Arc::",
-    "Mutex<",
-    "RwLock<",
-    "RefCell",
-    "Cell<",
-    "OnceLock",
-    "static mut",
-    "thread_local!",
-    "std::sync",
-    "std::thread",
-    // Network, filesystem and process.
-    "reqwest",
-    "std::net",
-    "std::fs",
-    "std::io",
-    "std::env",
-    "std::process",
-    // The host side of the SDK and the core.
-    "totem_core",
-    "totem_adapter_vault",
-    "totem_adapter_sdk::interpreter",
-    "totem_adapter_sdk::app",
-    "totem_adapter_sdk::http",
-    "totem_adapter_sdk::tcp_json",
-    "totem_adapter_sdk::serial",
-    "AdapterApp",
-    "mount_thing",
-    "register_thing",
-    "Event::response_to",
-    "Event::derived_from",
-    // Escape hatches.
-    "#[path",
-    "include!",
-    "unsafe",
-];
 
 /// Tokens forbidden anywhere in `src/**`, whatever the module.
 ///
@@ -218,72 +136,6 @@ fn dependencies_block(manifest: &str) -> String {
     let rest = &manifest[start + "[dependencies]".len()..];
     let end = rest.find("\n[").unwrap_or(rest.len());
     rest[..end].to_string()
-}
-
-fn use_statements(source: &str) -> Vec<(usize, String)> {
-    let mut out = Vec::new();
-    let mut current: Option<(usize, String)> = None;
-    for (index, raw) in source.lines().enumerate() {
-        let line_no = index + 1;
-        let trimmed = raw.trim();
-        if trimmed == "#[cfg(test)]" {
-            break;
-        }
-        if trimmed.starts_with("//") {
-            continue;
-        }
-        if let Some((start_line, ref mut buf)) = current {
-            buf.push(' ');
-            buf.push_str(trimmed);
-            if trimmed.contains(';') {
-                out.push((start_line, buf.clone()));
-                current = None;
-            }
-        } else if let Some(rest) = trimmed
-            .strip_prefix("pub use ")
-            .or_else(|| trimmed.strip_prefix("use "))
-        {
-            if rest.contains(';') {
-                out.push((line_no, rest.to_string()));
-            } else {
-                current = Some((line_no, rest.to_string()));
-            }
-        }
-    }
-    out
-}
-
-fn root_allowed(path: &str, allowed: &[&str]) -> bool {
-    let path = path.trim().trim_end_matches(';').trim();
-    allowed.iter().any(|root| {
-        path == *root
-            || path.starts_with(&format!("{root}::"))
-            || path.starts_with(&format!("{root} "))
-    })
-}
-
-#[test]
-fn the_pure_modules_import_only_from_the_allowlist() {
-    for relative in PURE_FILES {
-        let source = read(relative);
-        let imports = use_statements(&source);
-        assert!(!imports.is_empty(), "{relative} must have explicit imports");
-        for (line, stmt) in imports {
-            assert!(
-                root_allowed(&stmt, PURE_ALLOWED_USE_ROOTS),
-                "{relative}:{line} imports `{stmt}`, which is outside the pure allowlist \
-                 {PURE_ALLOWED_USE_ROOTS:?}"
-            );
-        }
-    }
-}
-
-#[test]
-fn the_pure_modules_hold_no_clock_network_filesystem_or_lock() {
-    for relative in PURE_FILES {
-        let source = read(relative);
-        assert_absent(relative, &source, PURE_FORBIDDEN);
-    }
 }
 
 #[test]
@@ -440,38 +292,6 @@ fn crate_forbids_unsafe_code_and_documents_its_public_surface() {
         lib.contains("#![deny(missing_docs)]"),
         "src/lib.rs must deny undocumented public items"
     );
-}
-
-#[test]
-fn host_module_is_the_only_feature_gated_surface() {
-    let lib = read("src/lib.rs");
-    assert!(
-        lib.contains("#[cfg(feature = \"host\")]"),
-        "host must be optional"
-    );
-    for always in ["pub mod codec;", "pub mod schema;"] {
-        assert!(
-            lib.contains(always),
-            "the pure surface is always available: {always}"
-        );
-    }
-
-    let manifest = read("Cargo.toml");
-    assert!(
-        manifest.contains("default = [\"host\"]"),
-        "the daemon expects the host surface by default"
-    );
-    for enabled in [
-        "\"totem-adapter-sdk/interpreter\"",
-        "\"dep:async-trait\"",
-        "\"dep:tokio\"",
-        "\"dep:totem-adapter-vault\"",
-    ] {
-        assert!(
-            manifest.contains(enabled),
-            "the host feature brings the interpreter, the runtime and the vault: {enabled}"
-        );
-    }
 }
 
 #[test]

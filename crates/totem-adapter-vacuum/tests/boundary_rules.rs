@@ -1,22 +1,8 @@
 //! Boundary audits for the vacuum adapter.
 //!
-//! These tests walk `src/` (and `tests/`, for the privacy audit) recursively and verify:
-//!
-//! - an **allowlist** over `use` imports in every pure module (`src/codec.rs`, `src/schemas.rs`
-//!   and `src/discovery.rs`);
-//! - a **denylist** over effectful tokens in those modules, a narrower one over the whole crate
-//!   for what must never appear anywhere, and a protocol-vocabulary denylist over the shell so
-//!   it cannot grow a second copy of the Valetudo model;
-//! - a **manifest audit** over `Cargo.toml` (no hidden dependency tables, no direct `totem-core`
-//!   dependency, `totem-adapter-sdk` with `default-features = false`, the exact `host` feature);
-//! - a **privacy audit**: no personal absolute path anywhere in `src/` or `tests/`, and no
-//!   hard-coded non-documentation IPv4 literal in `src/`;
-//! - **behavioural** properties of the pure core: hostile and fuzzed input never panics, never
-//!   produces a key outside the two this adapter owns, and never publishes a device-supplied
-//!   name.
-//!
-//! The codec is the security boundary: it turns an untrusted robot document into validated keys
-//! and outbound requests, so it must be a function from values to values and nothing else.
+//! What every integration shares is checked for all of them by
+//! `crates/totem-daemon/tests/integration_boundaries.rs`; the tests here pin what is particular
+//! to this crate.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -26,132 +12,6 @@ use totem_adapter_vacuum::codec::{
     looks_like_valetudo_state, MqttTopicBase, VacuumCodec, VacuumCommand, VacuumState,
     BATTERY_KEY, ROBOT_KEY,
 };
-
-/// Every module that must stay a pure function of its arguments.
-const PURE_MODULES: &[&str] = &["src/codec.rs", "src/schemas.rs", "src/discovery.rs"];
-
-/// The complete set of `use` roots permitted in `src/codec.rs` production code.
-const CODEC_ALLOWED_USE_ROOTS: &[&str] = &[
-    "super",
-    "self",
-    "serde",
-    "serde_json",
-    "std::collections",
-    "totem_adapter_sdk::pure",
-];
-
-/// The complete set of `use` roots permitted in `src/schemas.rs` production code.
-const SCHEMAS_ALLOWED_USE_ROOTS: &[&str] = &[
-    "super",
-    "self",
-    "crate",
-    "serde",
-    "serde_json",
-    "totem_adapter_sdk",
-];
-
-/// The complete set of `use` roots permitted in `src/discovery.rs` production code.
-const DISCOVERY_ALLOWED_USE_ROOTS: &[&str] = &[
-    "super",
-    "self",
-    "crate",
-    "std::collections",
-    "serde",
-    "serde_json",
-];
-
-/// Tokens that would give a pure module a clock, a socket, a lock, a task, a logger, a random
-/// source or a way to abort the process.
-///
-/// The second half closes the gap the `use` allowlist leaves open: a fully qualified inline path
-/// (`std::cell::Cell::new(..)`, `core::sync::atomic::AtomicUsize::new(0)`) never appears in a
-/// `use` statement, so the allowlist cannot see it. These tokens are therefore denied outright,
-/// together with the printing macros.
-const EFFECT_FORBIDDEN: &[&str] = &[
-    "secret://",
-    "Authorization",
-    "EgressRule",
-    "EgressPolicy",
-    "HttpClient",
-    "clock_glob",
-    "subscribe_clock_ticks",
-    "run_clock_poller",
-    "tokio",
-    "parking_lot",
-    "reqwest",
-    "hyper",
-    "tracing",
-    "chrono",
-    "rand",
-    "std::net",
-    "std::fs",
-    "std::io",
-    "std::env",
-    "std::process",
-    "std::thread",
-    "std::time",
-    "std::sync",
-    "std::cell",
-    "std::path",
-    "std::os",
-    "Mutex",
-    "RwLock",
-    "RefCell",
-    "Cell<",
-    "Cell::",
-    "OnceLock",
-    "OnceCell",
-    "LazyLock",
-    "Atomic",
-    "static mut",
-    "thread_local!",
-    "SystemTime",
-    "Instant",
-    "sleep",
-    "Arc<",
-    "Arc::",
-    "async",
-    "await",
-    "unsafe",
-    "#[path",
-    "include!",
-    "println!",
-    "eprintln!",
-    "print!",
-    "eprint!",
-    "dbg!",
-    "totem_adapter_vault",
-    "totem_adapter_sdk::interpreter",
-    "totem_adapter_sdk::http",
-    "totem_adapter_sdk::tcp_json",
-    "totem_adapter_sdk::serial",
-    "AdapterApp",
-    "mount_thing",
-    "register_thing",
-    "Event::response_to",
-    "Event::derived_from",
-    "HandlerResponse",
-    "RequestContext",
-    "ThingHandle",
-    "emit_typed",
-    "HashMap",
-    "HashSet",
-    "RandomState",
-    "uuid::",
-    "url::",
-];
-
-/// Tokens that mean `src/codec.rs` reached past the pure core into the bus or the host runtime.
-///
-/// `src/schemas.rs` legitimately names `SchemaName` and `Schema::new` - that is what a schema
-/// module is for - so those two tokens are denied in the codec only.
-const CODEC_EXTRA_FORBIDDEN: &[&str] = &[
-    "core::",
-    "totem_core",
-    "SchemaName",
-    "Schema::new",
-    "totem_adapter_sdk::app",
-];
 
 /// Tokens that would let the pure codec abort the process.
 ///
@@ -252,24 +112,6 @@ const CODEC_DENIED_LINTS: &[&str] = &[
     "clippy::arithmetic_side_effects",
 ];
 
-/// Dependency names the `host` feature must bring, all optional.
-const HOST_DEPENDENCIES: &[&str] = &[
-    "async-trait",
-    "parking_lot",
-    "reqwest",
-    "tokio",
-    "tracing",
-    "url",
-];
-
-/// Dependencies the pure half needs, which must therefore not be optional.
-const ALWAYS_DEPENDENCIES: &[&str] = &["serde", "serde_json", "totem-adapter-sdk"];
-
-/// Personal absolute path prefixes that must never appear in this public repository.
-///
-/// Built from fragments so this audit file does not itself contain the literal it forbids.
-const PERSONAL_PATH_PREFIXES: &[&str] = &[concat!("/", "Users", "/"), concat!("/", "home", "/")];
-
 /// Every key the codec is allowed to produce.
 const CANONICAL_KEYS: &[&str] = &[ROBOT_KEY, BATTERY_KEY];
 
@@ -285,20 +127,6 @@ fn read(relative: &str) -> String {
 fn scrub(line: &str) -> String {
     line.replace("#![forbid(unsafe_code)]", "")
         .replace("#![deny(unsafe_code)]", "")
-}
-
-fn code_lines(source: &str) -> Vec<(usize, String)> {
-    source
-        .lines()
-        .enumerate()
-        .filter_map(|(index, line)| {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("//") {
-                return None;
-            }
-            Some((index + 1, scrub(line)))
-        })
-        .collect()
 }
 
 /// The production region: everything before the first `#[cfg(test)]` line.
@@ -373,147 +201,6 @@ fn dependencies_block(manifest: &str) -> String {
     rest[..end].to_string()
 }
 
-fn use_statements(source: &str) -> Vec<(usize, String)> {
-    let mut out = Vec::new();
-    let mut current: Option<(usize, String)> = None;
-    for (index, raw) in source.lines().enumerate() {
-        let line_no = index + 1;
-        let trimmed = raw.trim();
-        if trimmed == "#[cfg(test)]" {
-            break;
-        }
-        if trimmed.starts_with("//") {
-            continue;
-        }
-        if let Some((start_line, ref mut buf)) = current {
-            buf.push(' ');
-            buf.push_str(trimmed);
-            if trimmed.contains(';') {
-                out.push((start_line, buf.clone()));
-                current = None;
-            }
-        } else if let Some(rest) = trimmed
-            .strip_prefix("pub use ")
-            .or_else(|| trimmed.strip_prefix("use "))
-        {
-            if rest.contains(';') {
-                out.push((line_no, rest.to_string()));
-            } else {
-                current = Some((line_no, rest.to_string()));
-            }
-        }
-    }
-    out
-}
-
-fn root_allowed(path: &str, allowed: &[&str]) -> bool {
-    let path = path.trim().trim_end_matches(';').trim();
-    allowed.iter().any(|root| {
-        path == *root
-            || path.starts_with(&format!("{root}::"))
-            || path.starts_with(&format!("{root} "))
-            || path.starts_with(&format!("{root}{{"))
-    })
-}
-
-/// The nearest preceding line that is neither blank nor a comment.
-fn attribute_before<'a>(lines: &[&'a str], index: usize) -> Option<&'a str> {
-    let mut cursor = index;
-    while cursor > 0 {
-        cursor -= 1;
-        let line = lines[cursor];
-        if line.is_empty() || line.starts_with("//") {
-            continue;
-        }
-        return Some(line);
-    }
-    None
-}
-
-/// Bytes that make a dotted-quad candidate part of a longer token (so `1.2.3.4.5` and
-/// `v1.2.3.4` are not mistaken for an address).
-fn is_context_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
-}
-
-/// Parses a dotted-quad IPv4 literal starting at `start`, returning it with its length.
-fn parse_quad_at(bytes: &[u8], start: usize) -> Option<(String, usize)> {
-    if start > 0 && is_context_byte(bytes[start - 1]) {
-        return None;
-    }
-
-    let mut cursor = start;
-    for position in 0..4 {
-        let group_start = cursor;
-        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
-            cursor += 1;
-        }
-        let digits = cursor - group_start;
-        if digits == 0 || digits > 3 {
-            return None;
-        }
-        let group = std::str::from_utf8(&bytes[group_start..cursor]).ok()?;
-        if group.parse::<u16>().ok()? > 255 {
-            return None;
-        }
-        if position < 3 {
-            if cursor >= bytes.len() || bytes[cursor] != b'.' {
-                return None;
-            }
-            cursor += 1;
-        }
-    }
-
-    if cursor < bytes.len() && is_context_byte(bytes[cursor]) {
-        return None;
-    }
-    let text = std::str::from_utf8(&bytes[start..cursor]).ok()?.to_string();
-    Some((text, cursor - start))
-}
-
-/// Every dotted-quad IPv4 literal on one line.
-fn dotted_quads(line: &str) -> Vec<String> {
-    let bytes = line.as_bytes();
-    let mut found = Vec::new();
-    let mut index = 0usize;
-    while index < bytes.len() {
-        match parse_quad_at(bytes, index) {
-            Some((text, len)) => {
-                found.push(text);
-                index += len;
-            }
-            None => index += 1,
-        }
-    }
-    found
-}
-
-/// Returns `true` for an address that cannot identify a person or a real public host.
-///
-/// Accepted: loopback (`127.0.0.0/8`), RFC 1918 private ranges (a local-device adapter must be
-/// able to name a LAN default), RFC 5737 documentation ranges, and the link-local block
-/// `169.254.0.0/16` - an SSRF guard's own tests must be able to name a cloud metadata address
-/// in order to prove it is refused. Everything else - in particular any globally routable
-/// address - is rejected.
-fn is_safe_ipv4(literal: &str) -> bool {
-    let octets: Vec<u16> = literal
-        .split('.')
-        .filter_map(|part| part.parse::<u16>().ok())
-        .collect();
-    let [a, b, c, _] = octets.as_slice() else {
-        return false;
-    };
-
-    let loopback = *a == 127;
-    let rfc1918 = *a == 10 || (*a == 172 && (16..=31).contains(b)) || (*a == 192 && *b == 168);
-    let link_local = *a == 169 && *b == 254;
-    let documentation = (*a == 192 && *b == 0 && *c == 2)
-        || (*a == 198 && *b == 51 && *c == 100)
-        || (*a == 203 && *b == 0 && *c == 113);
-
-    loopback || rfc1918 || link_local || documentation
-}
-
 fn key(raw: &str) -> ThingKey {
     ThingKey::new(raw).expect("a canonical key is valid")
 }
@@ -560,38 +247,6 @@ fn hostile_documents() -> Vec<Vec<u8>> {
 }
 
 #[test]
-fn every_pure_module_imports_only_from_its_allowlist() {
-    for (module, allowed) in [
-        ("src/codec.rs", CODEC_ALLOWED_USE_ROOTS),
-        ("src/schemas.rs", SCHEMAS_ALLOWED_USE_ROOTS),
-        ("src/discovery.rs", DISCOVERY_ALLOWED_USE_ROOTS),
-    ] {
-        let source = read(module);
-        let imports = use_statements(&source);
-        assert!(
-            !imports.is_empty(),
-            "{module} must declare explicit imports so the audit can see them"
-        );
-        for (line, statement) in imports {
-            assert!(
-                root_allowed(&statement, allowed),
-                "{module}:{line} imports `{statement}`, which is outside the allowlist {allowed:?}"
-            );
-        }
-    }
-}
-
-#[test]
-fn the_pure_modules_contain_no_effects_anywhere() {
-    for module in PURE_MODULES {
-        let source = read(module);
-        assert_absent(module, &code_lines(&source), EFFECT_FORBIDDEN);
-    }
-    let codec = read("src/codec.rs");
-    assert_absent("src/codec.rs", &code_lines(&codec), CODEC_EXTRA_FORBIDDEN);
-}
-
-#[test]
 fn the_pure_codec_cannot_abort_the_process() {
     let codec = read("src/codec.rs");
     assert_absent(
@@ -608,17 +263,6 @@ fn the_pure_codec_defines_the_functions_the_audit_expects() {
         assert!(
             codec.contains(needle),
             "src/codec.rs must define `{needle}`"
-        );
-    }
-}
-
-#[test]
-fn the_audit_actually_sees_source_lines() {
-    for module in PURE_MODULES {
-        let source = read(module);
-        assert!(
-            code_lines(&source).len() > 40,
-            "the audit of {module} must see real code, not only comments"
         );
     }
 }
@@ -664,49 +308,10 @@ fn the_shell_actually_drives_the_pure_codec() {
 }
 
 #[test]
-fn crate_forbids_unsafe_code() {
-    let lib = read("src/lib.rs");
-    assert!(
-        lib.contains("#![forbid(unsafe_code)]"),
-        "src/lib.rs must retain #![forbid(unsafe_code)]"
-    );
-}
-
-#[test]
 fn lib_denies_the_panicking_and_indexing_lints_on_the_pure_codec() {
     let lib = read("src/lib.rs");
     for lint in CODEC_DENIED_LINTS {
         assert!(lib.contains(lint), "src/lib.rs must deny {lint}");
-    }
-}
-
-#[test]
-fn only_the_shell_modules_are_feature_gated() {
-    let lib = read("src/lib.rs");
-    let lines: Vec<&str> = lib.lines().map(str::trim).collect();
-
-    for module in ["pub mod codec;", "pub mod discovery;"] {
-        let index = lines
-            .iter()
-            .position(|line| *line == module)
-            .unwrap_or_else(|| panic!("{module} must always be declared"));
-        let attribute = attribute_before(&lines, index);
-        assert!(
-            attribute.is_none_or(|attr| !attr.starts_with("#[cfg(")),
-            "{module} must be unconditional, found attribute {attribute:?}"
-        );
-    }
-
-    for module in ["pub mod host;", "pub mod mqtt;", "pub mod schemas;"] {
-        let index = lines
-            .iter()
-            .position(|line| *line == module)
-            .unwrap_or_else(|| panic!("{module} must be declared"));
-        assert_eq!(
-            attribute_before(&lines, index),
-            Some("#[cfg(feature = \"host\")]"),
-            "{module} must be gated behind the host feature"
-        );
     }
 }
 
@@ -738,88 +343,6 @@ fn dependencies_hold_no_hidden_table_and_no_direct_core() {
 }
 
 #[test]
-fn host_feature_brings_exactly_the_runtime_the_shell_needs() {
-    let manifest = read("Cargo.toml");
-    assert!(
-        manifest.contains("default = [\"host\"]"),
-        "the daemon expects the host surface by default"
-    );
-    assert!(
-        manifest.contains("\"totem-adapter-sdk/interpreter\""),
-        "the host feature must bring the SDK interpreter (it owns `adapter.ack@1`)"
-    );
-
-    let block = dependencies_block(&manifest);
-    for dependency in HOST_DEPENDENCIES {
-        let line = block
-            .lines()
-            .find(|line| line.trim_start().starts_with(dependency))
-            .unwrap_or_else(|| panic!("{dependency} must be declared"));
-        assert!(
-            line.contains("optional = true"),
-            "{dependency} is host-only and must be optional: {line}"
-        );
-        assert!(
-            manifest.contains(&format!("\"dep:{dependency}\"")),
-            "the host feature must enable {dependency}"
-        );
-    }
-
-    for always in ALWAYS_DEPENDENCIES {
-        let line = block
-            .lines()
-            .find(|line| line.trim_start().starts_with(always))
-            .unwrap_or_else(|| panic!("{always} must be declared"));
-        assert!(
-            !line.contains("optional = true"),
-            "{always} is needed by the pure half and must not be optional: {line}"
-        );
-    }
-}
-
-#[test]
-fn no_personal_absolute_path_anywhere_in_the_crate() {
-    for relative_dir in ["src", "tests"] {
-        for (label, source) in rust_sources_in(relative_dir) {
-            for (number, line) in source.lines().enumerate() {
-                for needle in PERSONAL_PATH_PREFIXES {
-                    for start in occurrences(line, needle) {
-                        // A personal path leaks at the start of a path, not in the middle of a
-                        // word: an MQTT topic whose segments are a capability name, then
-                        // `home`, then `set` is not a filesystem path, so a preceding
-                        // identifier byte exempts the match.
-                        let preceded_by_identifier = start
-                            .checked_sub(1)
-                            .and_then(|index| line.as_bytes().get(index))
-                            .is_some_and(|byte| {
-                                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
-                            });
-                        assert!(
-                            !preceded_by_identifier,
-                            "{label}:{} leaks a personal absolute path:\n    {}",
-                            number + 1,
-                            line.trim()
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Every byte offset at which `needle` starts in `haystack`.
-fn occurrences(haystack: &str, needle: &str) -> Vec<usize> {
-    let mut found = Vec::new();
-    let mut cursor = 0usize;
-    while let Some(offset) = haystack[cursor..].find(needle) {
-        let start = cursor + offset;
-        found.push(start);
-        cursor = start + needle.len();
-    }
-    found
-}
-
-#[test]
 fn no_source_file_hard_codes_a_credential_shaped_literal() {
     for (label, source) in src_files() {
         for needle in ["api_key", "Authorization", "Bearer ", "secret://"] {
@@ -827,23 +350,6 @@ fn no_source_file_hard_codes_a_credential_shaped_literal() {
                 !source.contains(needle),
                 "{label} must not contain {needle:?}: the Valetudo local API has no credential"
             );
-        }
-    }
-}
-
-#[test]
-fn source_hard_codes_no_non_documentation_ipv4_literal() {
-    for (label, source) in src_files() {
-        for (number, line) in code_lines(&source) {
-            for literal in dotted_quads(&line) {
-                assert!(
-                    is_safe_ipv4(&literal),
-                    "{label}:{number} hard-codes the IPv4 literal {literal:?}, which is neither \
-                     loopback, RFC 1918 private, link-local nor an RFC 5737 documentation \
-                     address:\n    {}",
-                    line.trim()
-                );
-            }
         }
     }
 }

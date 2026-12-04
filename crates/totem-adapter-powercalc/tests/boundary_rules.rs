@@ -2,15 +2,13 @@
 //!
 //! The pure modules are the trust boundary: they turn an untrusted bus payload and a configured
 //! model into wattages and kWh, so they must be functions from values to values. This file
-//! walks `src/` (and `tests/`, for the privacy audit) and verifies:
+//! walks `src/` and verifies:
 //!
 //! - an **allowlist** over `use` imports in every pure module;
 //! - a **denylist** over effectful tokens (sockets, tasks, locks, clocks, logging) in the pure
 //!   modules, plus a smaller one across the whole crate;
 //! - a **manifest audit**: no hidden dependency tables, no HTTP client/server, no direct
 //!   `totem-core` dependency, and `totem-adapter-sdk` with `default-features = false`;
-//! - a **privacy audit**: no personal absolute path anywhere in `src/` or `tests/`, and no
-//!   globally routable IPv4 literal in `src/`.
 //!
 //! The shell (`src/adapter.rs`) is deliberately allowed to hold the bus, the lock and the
 //! async tasks — and nothing else in `src/` is.
@@ -137,12 +135,6 @@ const ALLOWED_DEPENDENCIES: &[&str] = &[
     "tracing",
     "totem-adapter-sdk",
 ];
-
-/// Personal absolute path prefixes that must never appear in this public repository.
-///
-/// `/home` is deliberately absent: Totem uses it as a *bus* path root (`/home/living/lamp`),
-/// not as a filesystem location, and the whole workspace documents it that way.
-const PERSONAL_PATH_PREFIXES: &[&str] = &[concat!("/", "Users", "/"), concat!("/", "root", "/")];
 
 fn crate_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -285,82 +277,6 @@ fn attribute_before<'a>(lines: &[&'a str], index: usize) -> Option<&'a str> {
     None
 }
 
-/// Bytes that make a dotted-quad candidate part of a longer token.
-fn is_context_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
-}
-
-/// Parses a dotted-quad IPv4 literal starting at `start`, returning it with its length.
-fn parse_quad_at(bytes: &[u8], start: usize) -> Option<(String, usize)> {
-    if start > 0 && is_context_byte(bytes[start - 1]) {
-        return None;
-    }
-
-    let mut cursor = start;
-    for position in 0..4 {
-        let group_start = cursor;
-        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
-            cursor += 1;
-        }
-        let digits = cursor - group_start;
-        if digits == 0 || digits > 3 {
-            return None;
-        }
-        let group = std::str::from_utf8(&bytes[group_start..cursor]).ok()?;
-        if group.parse::<u16>().ok()? > 255 {
-            return None;
-        }
-        if position < 3 {
-            if cursor >= bytes.len() || bytes[cursor] != b'.' {
-                return None;
-            }
-            cursor += 1;
-        }
-    }
-
-    if cursor < bytes.len() && is_context_byte(bytes[cursor]) {
-        return None;
-    }
-    let text = std::str::from_utf8(&bytes[start..cursor]).ok()?.to_string();
-    Some((text, cursor - start))
-}
-
-/// Every dotted-quad IPv4 literal on one line.
-fn dotted_quads(line: &str) -> Vec<String> {
-    let bytes = line.as_bytes();
-    let mut found = Vec::new();
-    let mut index = 0usize;
-    while index < bytes.len() {
-        match parse_quad_at(bytes, index) {
-            Some((text, len)) => {
-                found.push(text);
-                index += len;
-            }
-            None => index += 1,
-        }
-    }
-    found
-}
-
-/// Returns `true` for an address that cannot identify a person or a real public host.
-fn is_safe_ipv4(literal: &str) -> bool {
-    let octets: Vec<u16> = literal
-        .split('.')
-        .filter_map(|part| part.parse::<u16>().ok())
-        .collect();
-    let [a, b, c, _] = octets.as_slice() else {
-        return false;
-    };
-
-    let loopback = *a == 127;
-    let rfc1918 = *a == 10 || (*a == 172 && (16..=31).contains(b)) || (*a == 192 && *b == 168);
-    let documentation = (*a == 192 && *b == 0 && *c == 2)
-        || (*a == 198 && *b == 51 && *c == 100)
-        || (*a == 203 && *b == 0 && *c == 113);
-
-    loopback || rfc1918 || documentation
-}
-
 #[test]
 fn every_pure_module_is_a_function_of_values_and_imports_only_from_the_allowlist() {
     let mut audited_imports = 0usize;
@@ -426,15 +342,6 @@ fn no_source_file_carries_the_legacy_adapter_stack() {
     for (label, source) in src_files() {
         assert_absent(&label, &source, CRATE_FORBIDDEN);
     }
-}
-
-#[test]
-fn crate_forbids_unsafe_code() {
-    let lib = read("src/lib.rs");
-    assert!(
-        lib.contains("#![forbid(unsafe_code)]"),
-        "src/lib.rs must retain #![forbid(unsafe_code)]"
-    );
 }
 
 #[test]
@@ -526,39 +433,5 @@ fn audit_actually_sees_source_lines() {
             code_lines(&source).len() > 20,
             "the audit of {module} must see real code, not only comments"
         );
-    }
-}
-
-#[test]
-fn no_personal_absolute_path_anywhere_in_the_crate() {
-    for relative_dir in ["src", "tests"] {
-        for (label, source) in rust_sources_in(relative_dir) {
-            for (number, line) in source.lines().enumerate() {
-                for needle in PERSONAL_PATH_PREFIXES {
-                    assert!(
-                        !line.contains(needle),
-                        "{label}:{} leaks a personal absolute path:\n    {}",
-                        number + 1,
-                        line.trim()
-                    );
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn source_hard_codes_no_non_documentation_ipv4_literal() {
-    for (label, source) in src_files() {
-        for (number, line) in code_lines(&source) {
-            for literal in dotted_quads(&line) {
-                assert!(
-                    is_safe_ipv4(&literal),
-                    "{label}:{number} hard-codes the IPv4 literal {literal:?}, which is neither \
-                     loopback, RFC 1918 private nor an RFC 5737 documentation address:\n    {}",
-                    line.trim()
-                );
-            }
-        }
     }
 }

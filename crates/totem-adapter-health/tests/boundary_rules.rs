@@ -235,15 +235,6 @@ fn no_src_file_embeds_a_runtime_path_or_network_literal() {
 }
 
 #[test]
-fn crate_forbids_unsafe_code() {
-    let lib = read(&manifest_dir().join("src/lib.rs"));
-    assert!(
-        lib.contains("#![forbid(unsafe_code)]"),
-        "src/lib.rs must retain #![forbid(unsafe_code)]"
-    );
-}
-
-#[test]
 fn dependencies_stay_bus_native_and_clean() {
     let cargo = read(&manifest_dir().join("Cargo.toml"));
     assert!(

@@ -1,81 +1,11 @@
 //! Boundary audits for the calendar adapter.
 //!
-//! These tests walk `src/` and verify both an **allowlist** over `use` imports in the pure
-//! modules (`src/ics.rs` and `src/codec.rs`) and a **denylist** over effectful tokens across the
-//! crate, plus a manifest audit over `Cargo.toml`.
-//!
-//! The point is that the pure half of this adapter cannot quietly grow a clock, a socket or a
-//! lock. A reviewer can change the codec freely; the audit fails the moment it stops being a
-//! function from values to values.
+//! What every integration shares is checked for all of them by
+//! `crates/totem-daemon/tests/integration_boundaries.rs`; the tests here pin what is particular
+//! to this crate.
 
 use std::fs;
 use std::path::{Path, PathBuf};
-
-/// The complete set of `use` roots permitted in the pure modules' production code.
-///
-/// `std::collections::BTreeSet` is deliberately *not* imported in `src/codec.rs`; it is spelled
-/// out inline so the only imports in a pure module are the ones below.
-const PURE_ALLOWED_USE_ROOTS: &[&str] = &[
-    "super",
-    "self",
-    "serde",
-    "serde_json",
-    "totem_adapter_sdk::pure",
-];
-
-/// Tokens forbidden anywhere in `src/ics.rs` or `src/codec.rs`.
-const PURE_FORBIDDEN: &[&str] = &[
-    "secret://",
-    "SecretMode",
-    "EgressRule",
-    "EgressPolicy",
-    "HttpClient",
-    "clock_glob",
-    "subscribe_clock_ticks",
-    "run_clock_poller",
-    "tokio",
-    "parking_lot",
-    "Arc<",
-    "Arc::",
-    "Mutex<",
-    "RwLock<",
-    "RefCell",
-    "Cell<",
-    "OnceLock",
-    "static mut",
-    "thread_local!",
-    "SystemTime",
-    "Instant",
-    "chrono",
-    "reqwest",
-    "axum",
-    "tracing",
-    "totem_core",
-    "totem_adapter_vault",
-    "totem_adapter_sdk::interpreter",
-    "totem_adapter_sdk::app",
-    "totem_adapter_sdk::http",
-    "totem_adapter_sdk::tcp_json",
-    "totem_adapter_sdk::serial",
-    "AdapterApp",
-    "mount_thing",
-    "register_thing",
-    "Event::response_to",
-    "Event::derived_from",
-    "std::net",
-    "std::fs",
-    "std::io",
-    "std::env",
-    "std::process",
-    "std::thread",
-    "std::time",
-    "std::sync",
-    "#[path",
-    "include!",
-    "async fn",
-    "await",
-    "unsafe",
-];
 
 /// Tokens forbidden anywhere in `src/**`, whatever the module.
 const CRATE_FORBIDDEN: &[&str] = &[
@@ -114,9 +44,6 @@ const FORBIDDEN_DEPENDENCIES: &[&str] = &[
     "axum",
     "totem-core",
 ];
-
-/// The pure modules, audited against [`PURE_ALLOWED_USE_ROOTS`] and [`PURE_FORBIDDEN`].
-const PURE_MODULES: &[&str] = &["src/ics.rs", "src/codec.rs"];
 
 fn crate_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -196,75 +123,6 @@ fn dependencies_block(manifest: &str) -> String {
     rest[..end].to_string()
 }
 
-/// Collects `use` statements, stopping at the `#[cfg(test)]` module so test-only imports are
-/// not audited as production surface.
-fn use_statements(source: &str) -> Vec<(usize, String)> {
-    let mut out = Vec::new();
-    let mut current: Option<(usize, String)> = None;
-    for (index, raw) in source.lines().enumerate() {
-        let line_no = index + 1;
-        let trimmed = raw.trim();
-        if trimmed == "#[cfg(test)]" {
-            break;
-        }
-        if trimmed.starts_with("//") {
-            continue;
-        }
-        if let Some((start_line, ref mut buf)) = current {
-            buf.push(' ');
-            buf.push_str(trimmed);
-            if trimmed.contains(';') {
-                out.push((start_line, buf.clone()));
-                current = None;
-            }
-        } else if let Some(rest) = trimmed
-            .strip_prefix("pub use ")
-            .or_else(|| trimmed.strip_prefix("use "))
-        {
-            if rest.contains(';') {
-                out.push((line_no, rest.to_string()));
-            } else {
-                current = Some((line_no, rest.to_string()));
-            }
-        }
-    }
-    out
-}
-
-fn root_allowed(path: &str, allowed: &[&str]) -> bool {
-    let path = path.trim().trim_end_matches(';').trim();
-    allowed.iter().any(|root| {
-        path == *root
-            || path.starts_with(&format!("{root}::"))
-            || path.starts_with(&format!("{root} "))
-    })
-}
-
-#[test]
-fn pure_modules_are_functions_and_import_only_from_the_allowlist() {
-    for module in PURE_MODULES {
-        let source = read(module);
-        assert_absent(module, &source, PURE_FORBIDDEN);
-
-        for (line, stmt) in use_statements(&source) {
-            assert!(
-                root_allowed(&stmt, PURE_ALLOWED_USE_ROOTS),
-                "{module}:{line} imports `{stmt}`, which is outside the pure allowlist \
-                 {PURE_ALLOWED_USE_ROOTS:?}"
-            );
-        }
-    }
-}
-
-#[test]
-fn the_codec_declares_its_imports_explicitly() {
-    let imports = use_statements(&read("src/codec.rs"));
-    assert!(
-        !imports.is_empty(),
-        "the codec must declare its imports so the audit can see them"
-    );
-}
-
 #[test]
 fn no_source_file_carries_an_effectful_or_legacy_adapter_stack() {
     let files = src_files();
@@ -320,34 +178,6 @@ fn dependencies_hold_no_runtime_client_server_or_core() {
 }
 
 #[test]
-fn host_module_is_the_only_feature_gated_surface() {
-    let lib = read("src/lib.rs");
-    assert!(
-        lib.contains("#[cfg(feature = \"host\")]"),
-        "host must be optional"
-    );
-    assert!(
-        lib.contains("pub mod codec;"),
-        "the codec is always available"
-    );
-    assert!(
-        lib.contains("pub mod ics;"),
-        "the reader is always available"
-    );
-
-    let manifest = read("Cargo.toml");
-    assert!(
-        manifest.contains("default = [\"host\"]"),
-        "the daemon expects the host surface by default"
-    );
-    assert!(
-        manifest
-            .contains("host = [\"totem-adapter-sdk/interpreter\", \"dep:totem-adapter-vault\"]"),
-        "the host feature brings exactly the interpreter and the vault"
-    );
-}
-
-#[test]
 fn the_adapter_declares_no_command_surface() {
     let source = read("src/host.rs");
     assert!(
@@ -358,15 +188,4 @@ fn the_adapter_declares_no_command_surface() {
         source.contains("Origin::ExternalUntrusted"),
         "the host builder must pin the untrusted origin"
     );
-}
-
-#[test]
-fn audit_actually_sees_source_lines() {
-    for module in PURE_MODULES {
-        let source = read(module);
-        assert!(
-            code_lines(&source).len() > 50,
-            "the audit of {module} must see real code, not only comments"
-        );
-    }
 }
