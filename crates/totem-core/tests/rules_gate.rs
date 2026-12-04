@@ -190,3 +190,49 @@ fn rules_gate_core_pulls_in_no_storage_http_server_or_ui_crate() {
         "RULES.md 6 and 9: totem-core must not depend, even transitively, on {forbidden:?}"
     );
 }
+
+/// The core's decision structures exist once, in the core: no other crate (apps and examples
+/// included) defines its own grant evaluator, grant table, path tree or event bus, so there is
+/// never a second model of who may do what to drift from the kernel.
+#[test]
+fn rules_gate_no_crate_outside_the_core_reimplements_its_decision_structures() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("repository root");
+    let mirror = Regex::new(
+        r"\b(impl(<[^>]*>)?\s+GrantEvaluator\s+for|(struct|enum|trait)\s+(GrantTable|GrantEvaluator|PathTree|EventBus)\b)",
+    )
+    .unwrap();
+    let mut files = Vec::new();
+    for group in ["crates", "apps", "examples"] {
+        for entry in std::fs::read_dir(root.join(group)).expect("read_dir failed").flatten() {
+            let crate_dir = entry.path();
+            if crate_dir.ends_with("totem-core") {
+                continue;
+            }
+            for sub in ["src", "tests"] {
+                let dir = crate_dir.join(sub);
+                if dir.is_dir() {
+                    collect_rs_files(&dir, &mut files);
+                }
+            }
+        }
+    }
+    assert!(files.len() > 500, "the gate sees only {} files", files.len());
+    let mut mirrors = Vec::new();
+    for file in &files {
+        let content = std::fs::read_to_string(file).expect("read file failed");
+        for (line_idx, line) in content.lines().enumerate() {
+            if !line.trim_start().starts_with("//") && mirror.is_match(line) {
+                let shown = file.strip_prefix(&root).unwrap_or(file).display().to_string();
+                mirrors.push(format!("{shown}:{}: {}", line_idx + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        mirrors.is_empty(),
+        "a second model of the core's decisions outside crates/totem-core:\n{}",
+        mirrors.join("\n")
+    );
+}
