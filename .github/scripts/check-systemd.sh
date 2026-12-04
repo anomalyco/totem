@@ -86,4 +86,7 @@ sudo deploy/uninstall.sh --purge
 [[ ! -e /etc/totem && ! -e /var/lib/totem ]] || fail "purge left /etc/totem or /var/lib/totem"
 ! id -u totem >/dev/null 2>&1 || fail "purge left the totem user"
 ! getent group totem >/dev/null || fail "purge left the totem group"
+leftovers=$(sudo find /etc/systemd/system /usr/local/bin /usr/local/share -name 'totem*' -print)
+[[ -z $leftovers ]] || fail "purge left files behind: $leftovers"
+[[ -z $(systemctl list-unit-files --no-legend totem.service || true) ]] || fail "systemd still knows the totem unit"
 echo "purge removed everything"
