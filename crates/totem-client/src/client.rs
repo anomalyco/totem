@@ -17,6 +17,8 @@
 
 mod integrations_admin;
 
+pub use integrations_admin::AdminCallError;
+
 use std::collections::VecDeque;
 use std::fmt;
 use std::pin::Pin;
