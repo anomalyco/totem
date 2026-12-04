@@ -16,6 +16,11 @@
 //! - **Names and rooms match the web app.** The name is the title-cased last path segment
 //!   (after a leading domain word such as `light.`), unless a retained `name@1` fact
 //!   (`{"name": "..."}`) supplies one. The room is the title-cased parent segment.
+//! - **A channel is named for its device.** A path ending in a bare channel number
+//!   (`/shelly/kitchen/switch/0`) takes the name of the device it belongs to (`Kitchen`), and
+//!   adds the channel only when that device has several (`Kitchen 1`, `Kitchen 2`).
+//! - **The integration is the integration's id** (`shelly`), not the name of one of its
+//!   instances (`shelly-kitchen`): an owner is matched against the integrations the hub runs.
 //! - **Payload keys come from the integrations' own schemas**, including the older numeric
 //!   forms some of them still emit (`current_state`, `target_mode`, `level` in 0..100).
 
@@ -174,6 +179,72 @@ pub fn integration_for_owner(owner: Option<&str>) -> String {
         (Some(first), None) => first.to_owned(),
         _ => leaf_segment(owner).to_owned(),
     }
+}
+
+/// Integration id for a Thing's owner, matched against the ids of the integrations the hub
+/// runs: one instance of an integration (`/adapters/shelly-kitchen`) belongs to its integration
+/// (`shelly`), and the longest matching id wins (`homekit_controller` over `homekit`). An id's
+/// `_` matches the `-` a principal uses. Without a match the owner's own segment is used.
+pub fn integration_id_for_owner(owner: Option<&str>, known: &[String]) -> String {
+    let segment = integration_for_owner(owner);
+    known
+        .iter()
+        .filter(|id| {
+            let id = id.replace('_', "-");
+            !id.is_empty()
+                && (segment == id
+                    || segment
+                        .strip_prefix(id.as_str())
+                        .is_some_and(|rest| rest.starts_with('-')))
+        })
+        .max_by_key(|id| id.len())
+        .cloned()
+        .unwrap_or(segment)
+}
+
+/// Path segments that name a kind of channel rather than a device (`switch` in
+/// `/shelly/kitchen/switch/0`).
+const CHANNEL_WORDS: &[&str] = &[
+    "switch", "switches", "light", "lights", "cover", "covers", "relay", "relays", "channel",
+    "channels", "outlet", "outlets", "plug", "plugs", "socket", "sockets", "input", "inputs",
+    "output", "outputs", "port", "ports", "charger", "chargers", "connector", "connectors",
+    "zone", "zones", "dimmer", "dimmers",
+];
+
+/// Longest channel number read from a path (a channel is never a long run of digits).
+const MAX_CHANNEL_DIGITS: usize = 4;
+
+/// A channel of a device: the path of the device it belongs to, that device's name segment
+/// and the channel number. `None` unless the path ends in a bare channel number.
+fn channel_of(path: &str) -> Option<(&str, &str, u32)> {
+    let leaf = leaf_segment(path);
+    if leaf.is_empty() || leaf.len() > MAX_CHANNEL_DIGITS || !leaf.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let index: u32 = leaf.parse().ok()?;
+    let mut base = parent_path(path);
+    loop {
+        let segment = leaf_segment(base);
+        if segment.is_empty() {
+            return None;
+        }
+        if !CHANNEL_WORDS.contains(&segment.to_ascii_lowercase().as_str()) {
+            return Some((base, segment, index));
+        }
+        base = parent_path(base);
+    }
+}
+
+/// The channel numbers each device has among `records`, keyed by the device's path.
+fn channels_by_device(records: &[ThingRecord]) -> BTreeMap<String, Vec<u32>> {
+    let mut channels: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    for record in records.iter().filter(|record| is_device(record)) {
+        if let Some((base, _, index)) = channel_of(record.primary_path.as_str()) {
+            channels.entry(base.to_owned()).or_default().push(index);
+        }
+    }
+    channels
 }
 
 /// Whether a registered Thing should be listed as a device at all.
@@ -859,14 +930,29 @@ fn reports_offline(facts: &Facts<'_>) -> bool {
             .is_some_and(|status| status.eq_ignore_ascii_case("down"))
 }
 
-/// The display name: a retained `name@1` fact wins, else the title-cased leaf.
-fn display_name(record: &ThingRecord, facts: &Facts<'_>) -> String {
+/// The display name: a retained `name@1` fact wins, then the name of the device a channel
+/// belongs to (with the channel when it has several, counted from 1), else the title-cased leaf.
+fn display_name(
+    record: &ThingRecord,
+    facts: &Facts<'_>,
+    channels: &BTreeMap<String, Vec<u32>>,
+) -> String {
     if let Some(name) = facts
         .str("name", "name")
         .map(str::trim)
         .filter(|n| !n.is_empty())
     {
         return name.to_owned();
+    }
+    if let Some((base, segment, index)) = channel_of(record.primary_path.as_str()) {
+        let device = human_name_from_segment(segment);
+        let siblings = channels.get(base).map(Vec::as_slice).unwrap_or(&[]);
+        if siblings.len() <= 1 {
+            return device;
+        }
+        let from_zero = siblings.contains(&0);
+        let number = if from_zero { index.saturating_add(1) } else { index };
+        return format!("{device} {number}");
     }
     let name = human_name_from_segment(leaf_segment(record.primary_path.as_str()));
     if name.is_empty() {
@@ -878,6 +964,17 @@ fn display_name(record: &ThingRecord, facts: &Facts<'_>) -> String {
 
 /// Derives one device. `retained` holds the latest retained payload per schema family.
 pub fn derive_device(record: &ThingRecord, retained: Option<&BTreeMap<String, Value>>) -> Device {
+    derive_listed_device(record, retained, &BTreeMap::new(), &[])
+}
+
+/// Derives one device of a listing: `channels` holds every device's channel numbers and
+/// `integrations` the ids of the integrations the hub runs.
+fn derive_listed_device(
+    record: &ThingRecord,
+    retained: Option<&BTreeMap<String, Value>>,
+    channels: &BTreeMap<String, Vec<u32>>,
+    integrations: &[String],
+) -> Device {
     let facts = Facts {
         by_family: retained,
     };
@@ -925,9 +1022,12 @@ pub fn derive_device(record: &ThingRecord, retained: Option<&BTreeMap<String, Va
     Device {
         id: record.thing_id.id,
         path: record.primary_path.clone(),
-        name: display_name(record, &facts),
+        name: display_name(record, &facts, channels),
         room: room_name_for_path(path),
-        integration: integration_for_owner(record.owner.as_ref().map(|o| o.as_str())),
+        integration: integration_id_for_owner(
+            record.owner.as_ref().map(|o| o.as_str()),
+            integrations,
+        ),
         kind,
         available,
         summary,
@@ -937,11 +1037,25 @@ pub fn derive_device(record: &ThingRecord, retained: Option<&BTreeMap<String, Va
 }
 
 /// Derives every device among `records`, sorted by room, then name, then path.
-pub fn derive_devices(records: &[ThingRecord], retained: &RetainedState) -> Vec<Device> {
+/// `integrations` holds the ids of the integrations the hub runs (see
+/// [`integration_id_for_owner`]).
+pub fn derive_devices(
+    records: &[ThingRecord],
+    retained: &RetainedState,
+    integrations: &[String],
+) -> Vec<Device> {
+    let channels = channels_by_device(records);
     let mut devices: Vec<Device> = records
         .iter()
         .filter(|record| is_device(record))
-        .map(|record| derive_device(record, retained.get(&record.thing_id)))
+        .map(|record| {
+            derive_listed_device(
+                record,
+                retained.get(&record.thing_id),
+                &channels,
+                integrations,
+            )
+        })
         .collect();
     devices.sort_by(|a, b| {
         (a.room.as_str(), a.name.as_str(), a.path.as_str()).cmp(&(
@@ -1393,7 +1507,7 @@ mod tests {
         let internal = record("/system/bus", &["grant.ask@1"], &[], None);
         let mut retained = RetainedState::new();
         retained.insert(a.thing_id, facts(&[("switch", json!({"on": true}))]));
-        let devices = derive_devices(&[a, b, c, internal], &retained);
+        let devices = derive_devices(&[a, b, c, internal], &retained, &[]);
         let names: Vec<&str> = devices.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, ["Lamp", "Kettle", "Pendants"]);
         let rooms = derive_rooms(&devices);
@@ -1405,4 +1519,69 @@ mod tests {
             [("bedroom", 1), ("kitchen", 2)]
         );
     }
+
+    #[test]
+    fn an_instance_of_an_integration_lists_the_integration_id() {
+        let known: Vec<String> = ["shelly", "homekit", "homekit_controller", "ha_bridge", "hue"]
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+        for (owner, expected) in [
+            ("/adapters/shelly-kitchen", "shelly"),
+            ("/adapters/shelly", "shelly"),
+            ("/adapters/homekit-controller-door", "homekit_controller"),
+            ("/adapters/homekit", "homekit"),
+            ("/adapters/ha-bridge", "ha_bridge"),
+            ("/adapters/hue/bridge-1", "hue"),
+            ("/adapters/shellyx", "shellyx"),
+            ("/adapters/sonos-den", "sonos-den"),
+        ] {
+            assert_eq!(integration_id_for_owner(Some(owner), &known), expected, "{owner}");
+        }
+        assert_eq!(integration_id_for_owner(None, &known), "");
+    }
+
+    #[test]
+    fn a_channel_takes_its_device_name_and_the_channel_only_when_there_are_several() {
+        let one = record("/shelly/kitchen/switch/0", &["switch@1"], &["switch@1"], Some("/adapters/shelly-kitchen"));
+        let two_a = record("/shelly/porch/switch/0", &["switch@1"], &["switch@1"], Some("/adapters/shelly-porch"));
+        let two_b = record("/shelly/porch/switch/1", &["switch@1"], &["switch@1"], Some("/adapters/shelly-porch"));
+        let ev = record("/ev/garage-charger/charger/1", &["ev.status@1"], &[], Some("/adapters/ev-garage-charger"));
+        let ev2 = record("/ev/garage-charger/charger/2", &["ev.status@1"], &[], Some("/adapters/ev-garage-charger"));
+        let named = record("/shelly/hall/light/0", &["switch@1"], &["switch@1"], Some("/adapters/shelly-hall"));
+        let named_b = record("/shelly/hall/light/1", &["switch@1"], &["switch@1"], Some("/adapters/shelly-hall"));
+        let mut retained: RetainedState = BTreeMap::new();
+        retained
+            .entry(named.thing_id)
+            .or_default()
+            .insert("name".to_owned(), json!({ "name": "Stair light" }));
+        let known = vec!["shelly".to_string(), "ev".to_string()];
+        let devices = derive_devices(
+            &[one.clone(), two_a.clone(), two_b.clone(), ev.clone(), ev2.clone(), named.clone(), named_b.clone()],
+            &retained,
+            &known,
+        );
+        let name_of = |rec: &ThingRecord| {
+            devices
+                .iter()
+                .find(|device| device.path == rec.primary_path)
+                .map(|device| (device.name.clone(), device.integration.clone()))
+                .unwrap()
+        };
+        assert_eq!(name_of(&one), ("Kitchen".to_string(), "shelly".to_string()));
+        assert_eq!(name_of(&two_a).0, "Porch 1");
+        assert_eq!(name_of(&two_b).0, "Porch 2");
+        // Channels already counted from 1 keep their numbers.
+        assert_eq!(name_of(&ev), ("Garage Charger 1".to_string(), "ev".to_string()));
+        assert_eq!(name_of(&ev2).0, "Garage Charger 2");
+        // A name the device reports still wins.
+        assert_eq!(name_of(&named).0, "Stair light");
+        assert_eq!(name_of(&named_b).0, "Hall 2");
+        // Paths that do not end in a channel number keep their own name.
+        let lamp = record("/home/den/lamp", &["switch@1"], &["switch@1"], None);
+        assert_eq!(derive_device(&lamp, None).name, "Lamp");
+        assert_eq!(channel_of("/home/den/12345"), None);
+        assert_eq!(channel_of("/switch/0"), None);
+    }
+
 }

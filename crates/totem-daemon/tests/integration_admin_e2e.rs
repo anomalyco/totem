@@ -628,6 +628,28 @@ async fn devices_added_together_that_do_not_answer_read_as_not_working_and_leave
     let porch = PrincipalId::new("/adapters/shelly-porch-light").unwrap();
     assert_eq!(vault.list_metadata(Some(&porch)).expect("list").len(), 1);
 
+    // Each device is listed under the integration's id with the name it was added with.
+    let mut listed: Vec<(String, String)> = api
+        .devices()
+        .await
+        .into_iter()
+        .filter(|device| device["path"].as_str().is_some_and(|p| p.starts_with("/shelly/")))
+        .map(|device| {
+            (
+                device["name"].as_str().unwrap_or_default().to_string(),
+                device["integration"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    listed.sort();
+    assert_eq!(
+        listed,
+        vec![
+            ("Kitchen".to_string(), "shelly".to_string()),
+            ("Porch Light".to_string(), "shelly".to_string()),
+        ]
+    );
+
     let (status, removed) = api.call(reqwest::Method::DELETE, "/v1/integrations/shelly", None).await;
     assert_eq!(status, StatusCode::OK, "{removed}");
     assert!(api.status_of("shelly").await.is_none());

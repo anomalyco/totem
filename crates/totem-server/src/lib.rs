@@ -1092,7 +1092,21 @@ fn session_devices(session: &PrincipalSession) -> Result<Vec<totem_protocol::Dev
             event.payload,
         );
     }
-    Ok(devices::derive_devices(&records, &retained))
+    // The integrations the hub runs, so a device lists its integration's id rather than the
+    // name of one instance. A caller who may not read them sees the owner's own name.
+    let integration_ids: Vec<String> = session
+        .subscribe(
+            retained_filter(integrations::INTEGRATIONS_GLOB, integration_status_pattern()),
+            snapshot_delivery(),
+        )
+        .map(|sub| {
+            integrations_from_events(&drain_retained(sub))
+                .into_iter()
+                .map(|status| status.id)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(devices::derive_devices(&records, &retained, &integration_ids))
 }
 
 async fn handle_list_devices(
