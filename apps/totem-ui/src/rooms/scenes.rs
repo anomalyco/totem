@@ -131,7 +131,7 @@ fn all_unplaced(s: &mut State, dark: bool) {
     s.home_layout = HomeLayout::Grid;
     let paths: Vec<String> = s.things.iter().map(|t| t.primary_path.clone()).collect();
     for path in paths {
-        s.rooms.layout.assigned.insert(path, None);
+        s.rooms.layout.home.device_rooms.insert(path, None);
     }
 }
 

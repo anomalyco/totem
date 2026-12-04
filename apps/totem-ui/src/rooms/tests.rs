@@ -310,9 +310,9 @@ fn the_hubs_name_errors_show_on_the_name_field() {
     s.rooms.new_room = rune::TextEdit::new("Garage");
     let op = RoomOp::Create { name: "Garage".into(), then_move: Some("/shelly/porch-plug".into()) };
     r(&mut s, RoomsMsg::SubmitNewRoom);
-    refuse(&mut s, op, 409, r#"{"error":{"code":"room_exists","message":"There is already a room called Garage."}}"#);
+    refuse(&mut s, op, 409, r#"{"error":{"code":"room_exists","message":"There is already a room called Garage. Choose another name."}}"#);
     let picker = s.rooms.picker.as_ref().expect("the picker stays open");
-    assert_eq!(picker.error.as_deref(), Some("There is already a room called Garage."));
+    assert_eq!(picker.error.as_deref(), Some("There is already a room called Garage. Choose another name."));
     assert_eq!(s.room_label_of("/shelly/porch-plug"), NO_ROOM, "it goes back");
     assert!(s.rooms.provisional.is_none());
 
@@ -321,7 +321,7 @@ fn the_hubs_name_errors_show_on_the_name_field() {
     assert!(r(&mut s, RoomsMsg::SubmitNewRoom).is_empty());
     assert_eq!(
         s.rooms.picker.as_ref().unwrap().error.as_deref(),
-        Some("There is already a room called Kitchen.")
+        Some("There is already a room called Kitchen. Choose another name.")
     );
 
     // Settings > Rooms: the hub's field error on the add field.
@@ -331,9 +331,9 @@ fn the_hubs_name_errors_show_on_the_name_field() {
         &mut s,
         RoomOp::Create { name: "Loft".into(), then_move: None },
         422,
-        r#"{"error":{"code":"invalid_field","message":"Use 40 characters or fewer.","field":"name"}}"#,
+        r#"{"error":{"code":"invalid_field","message":"Use a room name of 40 characters or fewer.","field":"name"}}"#,
     );
-    assert_eq!(s.rooms.settings.add_error.as_deref(), Some("Use 40 characters or fewer."));
+    assert_eq!(s.rooms.settings.add_error.as_deref(), Some("Use a room name of 40 characters or fewer."));
 }
 
 #[test]
@@ -447,7 +447,7 @@ fn the_demo_home_changes_rooms_in_memory() {
     r(&mut s, RoomsMsg::StartRenameRoom("reading-nook".into()));
     s.rooms.settings.edit = rune::TextEdit::new("Den");
     r(&mut s, RoomsMsg::SubmitRenameRoom);
-    assert_eq!(s.rooms.settings.edit_error.as_deref(), Some("There is already a room called Den."));
+    assert_eq!(s.rooms.settings.edit_error.as_deref(), Some("There is already a room called Den. Choose another name."));
     s.rooms.settings.edit = rune::TextEdit::new("Library");
     r(&mut s, RoomsMsg::SubmitRenameRoom);
     assert_eq!(s.room_label_of(lamp), "Library");
@@ -470,3 +470,4 @@ fn room_ids_become_one_path_segment() {
     assert_eq!(segment("kids'-room"), "kids%27-room");
     assert_eq!(segment("caf\u{e9}"), "caf%C3%A9");
 }
+

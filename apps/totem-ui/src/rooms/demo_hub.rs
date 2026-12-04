@@ -5,9 +5,9 @@
 //! demo and a real hub can't drift apart in what the app does with them.
 
 use serde_json::{Value, json};
+use totem_routines::rooms::{self, HomeLayout, LayoutError, ListedRoom, Placement, RoomSource};
 
 use super::RoomOp;
-use super::rule;
 use crate::manage::wire::AdminFailure;
 use crate::state::State;
 
@@ -20,95 +20,96 @@ fn refuse(status: u16, code: &str, message: String, field: Option<&str>) -> Admi
     }
 }
 
-/// `422 invalid_field` or `409 room_exists` for a name the hub would turn down.
-fn check_name(state: &State, name: &str, renaming: Option<&str>) -> Result<(), AdminFailure> {
-    if let Some(problem) = rule::name_problem(name) {
-        return Err(refuse(422, "invalid_field", problem.to_owned(), Some("name")));
+fn unknown_room() -> AdminFailure {
+    refuse(
+        404,
+        "unknown_room",
+        "That room does not exist. It may have been deleted. Reload the rooms and try again.".to_owned(),
+        None,
+    )
+}
+
+/// The refusal the hub gives for a [`LayoutError`], word for word.
+fn layout_error(err: LayoutError, what: &str) -> AdminFailure {
+    match err {
+        LayoutError::InvalidName(problem) => refuse(422, "invalid_field", problem.message(what), Some("name")),
+        LayoutError::RoomExists(name) => refuse(
+            409,
+            "room_exists",
+            format!("There is already a room called {name}. Choose another name."),
+            None,
+        ),
+        LayoutError::UnknownRoom(_) => unknown_room(),
     }
-    // The room being made on the way to a move is not in the hub yet.
-    let making = state.rooms.provisional.as_ref().map(|r| r.id.as_str());
-    let taken = state.room_list().into_iter().find(|r| {
-        Some(r.id.as_str()) != renaming
-            && Some(r.id.as_str()) != making
-            && r.name.eq_ignore_ascii_case(name.trim())
-    });
-    if let Some(room) = taken {
-        return Err(refuse(409, "room_exists", format!("There is already a room called {}.", room.name), None));
-    }
-    Ok(())
 }
 
 fn body_name(body: Option<&Value>) -> Option<String> {
     body?.get("name")?.as_str().map(str::to_owned)
 }
 
-fn device_json(state: &State, path: &str, room: Option<String>, source: Option<&str>, name: Option<String>) -> Value {
-    let own = state.own_device_name(path);
-    let id = state
+/// What the person set, as the hub keeps it (a move still in flight is not kept yet), and every
+/// device's place by the shared rule.
+fn hub_view(state: &State) -> (HomeLayout, Vec<(String, Placement)>, Vec<ListedRoom>) {
+    let home = state.rooms.layout.home.clone();
+    let placements: Vec<(String, Placement)> = state
         .things
         .iter()
-        .find(|t| t.primary_path == path)
-        .map(|t| t.thing_id.id.clone())
-        .unwrap_or_default();
+        .filter(|t| state.is_home_row(t))
+        .map(|t| (t.primary_path.clone(), rooms::place(&t.primary_path, t.owner.as_deref(), &home)))
+        .collect();
+    let listed = rooms::list_rooms(&home, placements.iter().map(|(_, p)| p));
+    (home, placements, listed)
+}
+
+fn device_json(state: &State, home: &HomeLayout, path: &str) -> Value {
+    let own = state.own_device_name(path);
+    let thing = state.things.iter().find(|t| t.primary_path == path);
+    let id = thing.map(|t| t.thing_id.id.clone()).unwrap_or_default();
+    let placement = rooms::place(path, thing.and_then(|t| t.owner.as_deref()), home);
     json!({
         "id": id,
         "path": path,
-        "name": name.unwrap_or_else(|| own.clone()),
+        "name": rooms::device_name(path, &own, home),
         "own_name": own,
-        "room": room.as_deref().map(|id| state.room_name(id)),
-        "room_id": room,
-        "room_source": source,
+        "room": placement.room_name(),
+        "room_id": placement.room_id(),
+        "room_source": placement.source.map(RoomSource::as_str),
     })
 }
 
-/// What the hub would answer to `op`.
+/// What the hub would answer to `op`, worked out with the hub's own change functions.
 pub fn answer(state: &State, op: &RoomOp, body: Option<&Value>) -> Result<Value, AdminFailure> {
-    let unknown_room = || refuse(404, "unknown_room", "That room was removed.".to_owned(), None);
+    let (mut home, placements, listed) = hub_view(state);
     match op {
         RoomOp::Devices | RoomOp::List => Ok(Value::Null),
         RoomOp::Create { name, .. } => {
-            check_name(state, name, None)?;
-            let name = name.trim();
-            Ok(json!({ "room": { "id": rule::slug(name), "name": name, "device_count": 0 } }))
+            let room = rooms::create_room(&mut home, &listed, name).map_err(|e| layout_error(e, "room"))?;
+            Ok(json!({ "room": { "id": room.id, "name": room.name, "device_count": 0 } }))
         }
         RoomOp::Rename(id) => {
-            let room = state.room_list().into_iter().find(|r| &r.id == id).ok_or_else(unknown_room)?;
             let name = body_name(body).unwrap_or_default();
-            check_name(state, &name, Some(id))?;
-            Ok(json!({ "room": { "id": id, "name": name.trim(), "device_count": room.count } }))
+            let room = rooms::rename_room(&mut home, &listed, id, &name).map_err(|e| layout_error(e, "room"))?;
+            let count = listed.iter().find(|r| &r.id == id).map_or(0, |r| r.device_count);
+            Ok(json!({ "room": { "id": room.id, "name": room.name, "device_count": count } }))
         }
         RoomOp::Remove(id) => {
-            let room = state.room_list().into_iter().find(|r| &r.id == id).ok_or_else(unknown_room)?;
-            Ok(json!({ "id": id, "removed": true, "devices_unassigned": room.count }))
+            let in_room: Vec<&str> = placements
+                .iter()
+                .filter(|(_, p)| p.room_id() == Some(id.as_str()))
+                .map(|(path, _)| path.as_str())
+                .collect();
+            let count = rooms::delete_room(&mut home, &listed, id, &in_room).map_err(|e| layout_error(e, "room"))?;
+            Ok(json!({ "id": id, "removed": true, "devices_unassigned": count }))
         }
         RoomOp::Move(path) => {
-            let target = body
-                .and_then(|b| b.get("room"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            if let Some(id) = &target
-                && !state.room_list().iter().any(|r| &r.id == id)
-            {
-                return Err(unknown_room());
-            }
-            let name = state.rooms.layout.names.get(path).cloned();
-            Ok(json!({ "device": device_json(state, path, target, Some("assigned"), name) }))
+            let target = body.and_then(|b| b.get("room")).and_then(Value::as_str);
+            rooms::assign_room(&mut home, &listed, path, target).map_err(|e| layout_error(e, "room"))?;
+            Ok(json!({ "device": device_json(state, &home, path) }))
         }
         RoomOp::Name(path) => {
             let name = body_name(body);
-            if let Some(name) = &name
-                && let Some(problem) = rule::name_problem(name)
-            {
-                return Err(refuse(422, "invalid_field", problem.to_owned(), Some("name")));
-            }
-            let placement = state.things.iter().find(|t| t.primary_path == *path).map(|t| state.placement_of(t));
-            let room = placement.as_ref().and_then(|p| p.room.clone());
-            let source = match placement.and_then(|p| p.source) {
-                Some(rule::Source::Assigned) => Some("assigned"),
-                Some(rule::Source::Suggested) => Some("suggested"),
-                None => None,
-            };
-            Ok(json!({ "device": device_json(state, path, room, source, name.map(|n| n.trim().to_owned())) }))
+            rooms::set_device_name(&mut home, path, name.as_deref()).map_err(|e| layout_error(e, "device"))?;
+            Ok(json!({ "device": device_json(state, &home, path) }))
         }
     }
 }

@@ -1379,7 +1379,7 @@ impl State {
             if !self.is_home_row(thing) {
                 continue;
             }
-            let room = self.placement_of(thing).room;
+            let room = self.room_id_for(thing);
             if let Some(key) = &self.selected_room {
                 let in_room = match room.as_deref() {
                     None => key == crate::rooms::NO_ROOM_KEY,

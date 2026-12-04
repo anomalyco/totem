@@ -1,31 +1,11 @@
 //! Reads the hub's room answers and its `home.layout@1` fact, leniently: anything the app can't
 //! use is skipped rather than failing the whole answer.
 
-use std::collections::BTreeMap;
-
 use serde_json::Value;
+use totem_routines::rooms::{HomeLayout, LayoutRoom, words_from_segment};
 
-use super::rule::{self, Source};
-
-/// A room's id and name.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RoomRef {
-    pub id: String,
-    pub name: String,
-}
-
-/// What the hub said about a device's suggested room.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum Hint {
-    /// The hub did not say (an older hub, or the person's choice hides the suggestion): the
-    /// app's own rule decides.
-    #[default]
-    Unknown,
-    /// Nothing places it in a room.
-    NoRoom,
-    /// The integration's layout places it here.
-    Room(RoomRef),
-}
+/// A room's id and name: the shared rule's [`LayoutRoom`].
+pub type RoomRef = LayoutRoom;
 
 /// One device as `GET /v1/devices` and the device routes describe it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,19 +15,10 @@ pub struct DeviceLayout {
     pub own_name: String,
     /// The person's name for it, when they gave one.
     pub person_name: Option<String>,
-    /// What the person set: `Some(None)` for an explicit no room.
-    pub assigned: Option<Option<String>>,
-    pub hint: Hint,
+    /// What the person set: `Some(None)` for an explicit no room, `Some(Some(room))` for a room.
+    pub assigned: Option<Option<RoomRef>>,
     /// `false` for a hub that does not report `room_id` (no room routes).
     pub has_rooms: bool,
-}
-
-/// The `home.layout@1` payload.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct LayoutFact {
-    pub rooms: Vec<RoomRef>,
-    pub device_rooms: BTreeMap<String, Option<String>>,
-    pub device_names: BTreeMap<String, String>,
 }
 
 fn text(value: &Value, key: &str) -> Option<String> {
@@ -61,7 +32,7 @@ fn text(value: &Value, key: &str) -> Option<String> {
 
 fn room_ref(value: &Value) -> Option<RoomRef> {
     let id = text(value, "id")?;
-    let name = text(value, "name").unwrap_or_else(|| rule::name_from_segment(&id));
+    let name = text(value, "name").unwrap_or_else(|| words_from_segment(&id));
     Some(RoomRef { id, name })
 }
 
@@ -80,35 +51,25 @@ pub fn room_from(value: &Value) -> Option<RoomRef> {
 }
 
 /// One device object.
+///
+/// The hub always sends `own_name`, and reports an explicit "no room" as `room_source:
+/// "assigned"` with `room_id: null`. A suggested room is not kept: the app places the device by
+/// the same shared rule ([`totem_routines::rooms::place`]) from its path and owner.
 pub fn device_layout(value: &Value) -> Option<DeviceLayout> {
     let path = text(value, "path")?;
     let id = text(value, "id").unwrap_or_default();
     let name = text(value, "name").unwrap_or_default();
     let own = text(value, "own_name");
     let has_rooms = value.get("room_id").is_some();
-    if !has_rooms {
-        return Some(DeviceLayout {
-            path,
-            id,
-            own_name: own.unwrap_or(name),
-            person_name: None,
-            assigned: None,
-            hint: Hint::Unknown,
-            has_rooms,
-        });
-    }
-    let room_id = text(value, "room_id");
-    let source = value.get("room_source").and_then(Value::as_str).and_then(Source::from_wire);
-    let (assigned, hint) = match (source, room_id) {
-        (Some(Source::Assigned), room) => (Some(room), Hint::Unknown),
-        (Some(Source::Suggested), Some(id)) => {
-            let name = text(value, "room").unwrap_or_else(|| rule::name_from_segment(&id));
-            (None, Hint::Room(RoomRef { id, name }))
-        }
-        _ => (None, Hint::NoRoom),
+    let assigned = match value.get("room_source").and_then(Value::as_str) {
+        Some("assigned") if has_rooms => Some(text(value, "room_id").map(|id| {
+            let name = text(value, "room").unwrap_or_else(|| words_from_segment(&id));
+            RoomRef { id, name }
+        })),
+        _ => None,
     };
     let person_name = match &own {
-        Some(own) if *own != name && !name.is_empty() => Some(name.clone()),
+        Some(own) if has_rooms && *own != name && !name.is_empty() => Some(name.clone()),
         _ => None,
     };
     Some(DeviceLayout {
@@ -117,7 +78,6 @@ pub fn device_layout(value: &Value) -> Option<DeviceLayout> {
         own_name: own.unwrap_or(name),
         person_name,
         assigned,
-        hint,
         has_rooms,
     })
 }
@@ -138,8 +98,9 @@ pub fn device_from(value: &Value) -> Option<DeviceLayout> {
     device_layout(value.get("device")?)
 }
 
-/// Reads the `home.layout@1` payload, or `None` when it is not one.
-pub fn layout_from(payload: &Value) -> Option<LayoutFact> {
+/// Reads the `home.layout@1` payload, or `None` when it is not one. Lenient: an entry the app
+/// can't use is skipped rather than failing the whole fact.
+pub fn layout_from(payload: &Value) -> Option<HomeLayout> {
     let obj = payload.as_object()?;
     let rooms = rooms_from(payload);
     let device_rooms = obj
@@ -167,7 +128,7 @@ pub fn layout_from(payload: &Value) -> Option<LayoutFact> {
                 .collect()
         })
         .unwrap_or_default();
-    Some(LayoutFact { rooms, device_rooms, device_names })
+    Some(HomeLayout { rooms, device_rooms, device_names })
 }
 
 #[cfg(test)]
@@ -208,13 +169,12 @@ mod tests {
         ]}));
         assert!(has_rooms);
         assert_eq!(devices.len(), 4);
-        assert_eq!(devices[0].assigned, Some(Some("kitchen".into())));
+        assert_eq!(devices[0].assigned, Some(Some(RoomRef { id: "kitchen".into(), name: "Kitchen".into() })));
         assert_eq!(devices[0].person_name.as_deref(), Some("Kettle"));
         assert_eq!(devices[0].own_name, "Kitchen Plug");
         assert_eq!(devices[1].assigned, None);
-        assert_eq!(devices[1].hint, Hint::Room(RoomRef { id: "den".into(), name: "Den".into() }));
         assert_eq!(devices[1].person_name, None);
-        assert_eq!(devices[2].hint, Hint::NoRoom);
+        assert_eq!(devices[2].assigned, None, "nothing placed it");
         assert_eq!(devices[2].own_name, "Guest Mode");
         assert_eq!(devices[3].assigned, Some(None), "an explicit no room");
     }
@@ -225,7 +185,6 @@ mod tests {
             {"id":"a1","path":"/home/den/lamp","name":"Lamp","room":"Den"}
         ]}));
         assert!(!has_rooms);
-        assert_eq!(devices[0].hint, Hint::Unknown);
         assert_eq!(devices[0].assigned, None);
     }
 

@@ -1,8 +1,10 @@
 //! Rooms: which room each device is in, moving devices between rooms, naming devices, and
 //! Settings > Rooms.
 //!
-//! - [`rule`] decides a device's room from what the person set and its integration's layout
-//!   (pure, the one place to swap in the hub's shared rule).
+//! - The rule that decides a device's room and name is the hub's own, shared in
+//!   [`totem_routines::rooms`]: the app keeps what the person set as the same
+//!   [`HomeLayout`](totem_routines::rooms::HomeLayout) the hub publishes, and places every
+//!   device with [`rooms::place`].
 //! - [`wire`] reads the hub's room answers and the `home.layout@1` fact (pure).
 //! - [`demo_hub`] answers room calls in memory for the demo home, exactly as the hub would.
 //! - [`scenes`] holds the snapshot scenes for every room state.
@@ -12,7 +14,6 @@
 //! [`RoomsMsg::Answer`], so tests and scenes play the hub by feeding the documented JSON in.
 
 pub mod demo_hub;
-pub mod rule;
 pub mod scenes;
 pub mod wire;
 
@@ -25,17 +26,17 @@ use crate::manage::wire::AdminFailure;
 use crate::manage::{AdminCall, AdminMethod, AdminOp};
 use crate::protocol::ThingRecord;
 use crate::state::{Effect, Section, State, SystemTab};
-use rule::{Placement, Source};
-use wire::{DeviceLayout, Hint, LayoutFact, RoomRef};
+use totem_routines::rooms::{self, HomeLayout, Placement, RoomSource};
+use wire::{DeviceLayout, RoomRef};
 
 /// The label for devices in no room.
-pub const NO_ROOM: &str = "No room";
+pub const NO_ROOM: &str = rooms::NO_ROOM_LABEL;
 /// What [`State::selected_room`] holds when "No room" is selected. Never a room id: ids are
 /// slugs and have no `:`.
 pub const NO_ROOM_KEY: &str = ":none";
 /// The retained fact the hub keeps the person's room choices in.
-pub const LAYOUT_PATH: &str = "/system/home/layout";
-pub const LAYOUT_SCHEMA: &str = "home.layout@1";
+pub const LAYOUT_PATH: &str = rooms::LAYOUT_PATH;
+pub const LAYOUT_SCHEMA: &str = rooms::LAYOUT_SCHEMA;
 
 /// A token the hub refuses room changes for.
 pub const NOT_ALLOWED: &str = "This access token can't change rooms. Ask the person who runs the hub.";
@@ -65,26 +66,21 @@ impl Access {
     }
 }
 
-/// What the hub says about one device's room and name.
+/// What the hub says about one device's ids and own name.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HubDevice {
     /// The id the device routes take.
     pub id: String,
     /// The device's own name, restored when the person clears theirs.
     pub own_name: String,
-    /// The hub's own suggestion, when it gave one.
-    pub hint: Hint,
 }
 
 /// The rooms of the home and where each device is, as the hub last said.
 #[derive(Debug, Clone, Default)]
 pub struct Layout {
-    /// Rooms the hub keeps, in the person's order.
-    pub stored: Vec<RoomRef>,
-    /// What the person set, by device path: a room id, or `None` for an explicit no room.
-    pub assigned: BTreeMap<String, Option<String>>,
-    /// Names the person gave devices, by path.
-    pub names: BTreeMap<String, String>,
+    /// What the person set, exactly as the hub keeps and publishes it (`home.layout@1`): their
+    /// rooms in their order, where they put devices (`None`: no room) and names they gave.
+    pub home: HomeLayout,
     /// What `GET /v1/devices` said, by path.
     pub devices: BTreeMap<String, HubDevice>,
     /// What `GET /v1/rooms` listed, until the first layout fact says which rooms are stored.
@@ -258,37 +254,43 @@ pub fn apply_layout(state: &mut State, payload: &Value) {
     if let Some(fact) = wire::layout_from(payload) {
         apply_fact(&mut state.rooms.layout, fact);
         if let Some(p) = &state.rooms.provisional
-            && state.rooms.layout.stored.iter().any(|r| r.id == p.id)
+            && state.rooms.layout.home.room(&p.id).is_some()
         {
             state.rooms.provisional = None;
         }
     }
 }
 
-fn apply_fact(layout: &mut Layout, fact: LayoutFact) {
+fn apply_fact(layout: &mut Layout, fact: HomeLayout) {
     layout.hub_rooms = true;
     layout.listed.clear();
-    layout.stored = fact.rooms;
-    layout.assigned = fact.device_rooms;
-    layout.names = fact.device_names;
+    layout.home = fact;
 }
 
 fn apply_device(layout: &mut Layout, device: DeviceLayout) {
+    let home = &mut layout.home;
     match device.assigned {
         Some(room) => {
-            layout.assigned.insert(device.path.clone(), room);
+            let id = room.as_ref().map(|r| r.id.clone());
+            // A room a device was put in is one the hub keeps, even before its layout arrives.
+            if let Some(room) = room
+                && home.room(&room.id).is_none()
+            {
+                home.rooms.push(room);
+            }
+            home.device_rooms.insert(device.path.clone(), id);
         }
         None if device.has_rooms => {
-            layout.assigned.remove(&device.path);
+            home.device_rooms.remove(&device.path);
         }
         None => {}
     }
     match device.person_name {
         Some(name) => {
-            layout.names.insert(device.path.clone(), name);
+            home.device_names.insert(device.path.clone(), name);
         }
         None if device.has_rooms => {
-            layout.names.remove(&device.path);
+            home.device_names.remove(&device.path);
         }
         None => {}
     }
@@ -299,57 +301,46 @@ fn apply_device(layout: &mut Layout, device: DeviceLayout) {
     if !device.own_name.is_empty() {
         entry.own_name = device.own_name;
     }
-    if device.hint != Hint::Unknown || !device.has_rooms {
-        entry.hint = device.hint;
-    }
 }
 
 fn add_stored(layout: &mut Layout, room: RoomRef) {
-    match layout.stored.iter_mut().find(|r| r.id == room.id) {
+    match layout.home.rooms.iter_mut().find(|r| r.id == room.id) {
         Some(existing) => existing.name = room.name,
-        None => layout.stored.push(room),
+        None => layout.home.rooms.push(room),
     }
 }
 
 impl State {
-    /// Where `thing` is, by the rule, with a move in flight winning.
+    /// Where `thing` is, by the hub's shared rule ([`rooms::place`]) over what the person set,
+    /// with a move in flight winning.
     pub fn placement_of(&self, thing: &ThingRecord) -> Placement {
         let path = thing.primary_path.as_str();
         if let Some(target) = self.rooms.pending.get(path) {
             return Placement {
-                room: target.clone(),
-                source: Some(Source::Assigned),
+                room: target.as_ref().map(|id| RoomRef { id: id.clone(), name: self.room_name(id) }),
+                source: Some(RoomSource::Assigned),
             };
         }
-        let assigned = self.rooms.layout.assigned.get(path).map(Option::as_deref);
-        let suggested = self.suggested_room(thing);
-        rule::place(assigned, suggested.as_ref().map(|s| s.id.as_str()))
+        rooms::place(path, thing.owner.as_deref(), &self.rooms.layout.home)
     }
 
-    /// The room the hub (or, when it did not say, the rule) suggests for `thing`.
-    fn suggested_room(&self, thing: &ThingRecord) -> Option<RoomRef> {
-        match self.rooms.layout.devices.get(&thing.primary_path).map(|d| &d.hint) {
-            Some(Hint::Room(room)) => Some(room.clone()),
-            Some(Hint::NoRoom) => None,
-            Some(Hint::Unknown) | None => {
-                rule::suggestion(&thing.primary_path, rule::integration_of(thing.owner.as_deref()))
-                    .map(|s| RoomRef { id: s.id, name: s.name })
-            }
-        }
+    /// The id of the room `thing` is in, or `None` for no room.
+    pub fn room_id_for(&self, thing: &ThingRecord) -> Option<String> {
+        self.placement_of(thing).room.map(|room| room.id)
     }
 
     /// The id of the room the device at `path` is in, or `None` for no room. A path that is not
     /// a device (an event's) goes by the rule alone.
     pub fn room_id_of(&self, path: &str) -> Option<String> {
         match self.things.iter().find(|t| t.primary_path == path) {
-            Some(thing) => self.placement_of(thing).room,
-            None => rule::suggestion(path, None).map(|s| s.id),
+            Some(thing) => self.room_id_for(thing),
+            None => rooms::place(path, None, &self.rooms.layout.home).room.map(|room| room.id),
         }
     }
 
     /// The name of the room with this id.
     pub fn room_name(&self, id: &str) -> String {
-        if let Some(room) = self.rooms.layout.stored.iter().find(|r| r.id == id) {
+        if let Some(room) = self.rooms.layout.home.room(id) {
             return room.name.clone();
         }
         if let Some(room) = self.listed_rooms().find(|r| r.id == id) {
@@ -360,10 +351,10 @@ impl State {
         }
         self.things
             .iter()
-            .filter_map(|t| self.suggested_room(t))
+            .filter_map(|t| rooms::place(&t.primary_path, t.owner.as_deref(), &self.rooms.layout.home).room)
             .find(|r| r.id == id)
             .map(|r| r.name)
-            .unwrap_or_else(|| rule::name_from_segment(id))
+            .unwrap_or_else(|| rooms::words_from_segment(id))
     }
 
     /// The room `path` is in, in words: its name, or "No room".
@@ -376,40 +367,34 @@ impl State {
     /// order (empty ones included), then rooms only a device's layout suggests, by name. Each
     /// with the number of rows Home shows in it.
     pub fn room_list(&self) -> Vec<RoomEntry> {
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        let mut suggested: BTreeMap<String, String> = BTreeMap::new();
-        for thing in self.things.iter().filter(|t| self.is_home_row(t)) {
-            if let Some(id) = self.placement_of(thing).room {
-                *counts.entry(id.clone()).or_default() += 1;
-                suggested.entry(id).or_default();
-            }
-        }
-        let mut out: Vec<RoomEntry> = Vec::new();
-        let stored = self
-            .rooms
-            .layout
-            .stored
+        let placements: Vec<Placement> = self
+            .things
             .iter()
-            .chain(self.listed_rooms())
-            .chain(self.rooms.provisional.iter());
-        for room in stored {
-            if out.iter().any(|r| r.id == room.id) {
+            .filter(|t| self.is_home_row(t))
+            .map(|t| self.placement_of(t))
+            .collect();
+        let listed = rooms::list_rooms(&self.rooms.layout.home, &placements);
+        let count_of = |id: &str| listed.iter().find(|r| r.id == id).map_or(0, |r| r.device_count);
+        let mut out: Vec<RoomEntry> = Vec::new();
+        // The person's rooms in their order; then, until the layout fact says which rooms are
+        // kept, the hub's list, and a room being made on the way to a move.
+        let kept = listed
+            .iter()
+            .filter(|r| r.stored)
+            .map(|r| (r.id.as_str(), r.name.as_str()))
+            .chain(self.listed_rooms().map(|r| (r.id.as_str(), r.name.as_str())))
+            .chain(self.rooms.provisional.iter().map(|r| (r.id.as_str(), r.name.as_str())));
+        for (id, name) in kept {
+            if out.iter().any(|r| r.id == id) {
                 continue;
             }
-            out.push(RoomEntry {
-                id: room.id.clone(),
-                name: room.name.clone(),
-                count: counts.get(&room.id).copied().unwrap_or(0),
-            });
+            out.push(RoomEntry { id: id.to_owned(), name: name.to_owned(), count: count_of(id) });
         }
-        let mut rest: Vec<RoomEntry> = suggested
-            .into_keys()
-            .filter(|id| !out.iter().any(|r| &r.id == id))
-            .map(|id| RoomEntry {
-                name: self.room_name(&id),
-                count: counts.get(&id).copied().unwrap_or(0),
-                id,
-            })
+        // Then the rooms only a device's integration suggests, by name.
+        let mut rest: Vec<RoomEntry> = listed
+            .iter()
+            .filter(|r| !r.stored && !out.iter().any(|o| o.id == r.id))
+            .map(|r| RoomEntry { id: r.id.clone(), name: r.name.clone(), count: r.device_count })
             .collect();
         rest.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
         out.extend(rest);
@@ -475,21 +460,29 @@ impl State {
             return Some(room.id.clone());
         }
         let name = if value.starts_with('/') {
-            rule::name_from_segment(value.rsplit('/').next().unwrap_or(value))
+            rooms::words_from_segment(value.rsplit('/').next().unwrap_or(value))
         } else {
             value.to_owned()
         };
         list.iter()
-            .find(|r| r.name.eq_ignore_ascii_case(&name) || r.id == rule::slug(&name))
+            .find(|r| r.name.eq_ignore_ascii_case(&name) || r.id == rooms::room_slug(&name))
             .map(|r| r.id.clone())
     }
 
-    /// The name a device shows: the person's, else its own.
+    /// The name a device shows: the person's, else its own ([`rooms::device_name`]).
     pub fn device_name(&self, path: &str) -> String {
-        if let Some(name) = self.rooms.layout.names.get(path) {
-            return name.clone();
+        let own = self.own_device_name(path);
+        rooms::device_name(path, &own, &self.rooms.layout.home).to_owned()
+    }
+
+    /// `"{Room} {Name}"` for the device at `path`, with the room it is really in and the name
+    /// the person gave it, or its name alone when it is in no room.
+    pub fn device_label(&self, path: &str) -> String {
+        let name = self.device_name(path);
+        match self.room_id_of(path) {
+            Some(id) => format!("{} {name}", self.room_name(&id)),
+            None => name,
         }
-        self.own_device_name(path)
     }
 
     /// The device's own name, as its integration gives it.
@@ -505,7 +498,7 @@ impl State {
 
     /// `true` when the person named this device.
     pub fn device_renamed(&self, path: &str) -> bool {
-        self.rooms.layout.names.contains_key(path)
+        self.rooms.layout.home.device_names.contains_key(path)
     }
 
     /// Home rows in the room `id` (or in no room), sorted by name.
@@ -514,7 +507,7 @@ impl State {
             .things
             .iter()
             .filter(|t| self.is_home_row(t))
-            .filter(|t| self.placement_of(t).room.as_deref() == id)
+            .filter(|t| self.room_id_for(t).as_deref() == id)
             .collect();
         rows.sort_by_key(|t| self.device_name(&t.primary_path).to_lowercase());
         rows
@@ -697,16 +690,21 @@ pub fn update(state: &mut State, msg: RoomsMsg) -> Vec<Effect> {
     }
 }
 
+/// Why the hub would turn down `name` for a room or a device (`what`), in the hub's own words.
+pub fn name_problem(name: &str, what: &str) -> Option<String> {
+    rooms::check_name(name).err().map(|problem| problem.message(what))
+}
+
 /// A name the hub would turn down, said before asking it: empty, too long, or already a room.
 fn local_name_problem(state: &State, name: &str, renaming: Option<&str>) -> Option<String> {
-    if let Some(problem) = rule::name_problem(name) {
-        return Some(problem.to_owned());
+    if let Some(problem) = name_problem(name, "room") {
+        return Some(problem);
     }
     state
         .room_list()
         .into_iter()
         .find(|r| Some(r.id.as_str()) != renaming && r.name.eq_ignore_ascii_case(name.trim()))
-        .map(|r| format!("There is already a room called {}.", r.name))
+        .map(|r| format!("There is already a room called {}. Choose another name.", r.name))
 }
 
 fn create(state: &mut State, name: String, then_move: Option<String>) -> Vec<Effect> {
@@ -732,7 +730,7 @@ fn submit_new_room(state: &mut State) -> Vec<Effect> {
         return Vec::new();
     }
     // The row moves at once into the room being made; it goes back if the hub refuses.
-    let room = RoomRef { id: rule::slug(&name), name: name.clone() };
+    let room = RoomRef { id: rooms::room_slug(&name), name: name.clone() };
     state.rooms.provisional = Some(room.clone());
     state.rooms.pending.insert(path.clone(), Some(room.id));
     if let Some(p) = state.rooms.picker.as_mut() {
@@ -773,9 +771,9 @@ fn submit_device_name(state: &mut State) -> Vec<Effect> {
         return Vec::new();
     };
     let name = state.rooms.rename_text.text.trim().to_owned();
-    if let Some(problem) = rule::name_problem(&name) {
+    if let Some(problem) = name_problem(&name, "device") {
         if let Some(r) = state.rooms.rename.as_mut() {
-            r.error = Some(problem.to_owned());
+            r.error = Some(problem);
         }
         return Vec::new();
     }
@@ -940,13 +938,19 @@ fn answer(state: &mut State, op: RoomOp, result: Result<Value, AdminFailure>) ->
                     let paths: Vec<String> = state
                         .things
                         .iter()
-                        .filter(|t| state.placement_of(t).room.as_deref() == Some(id.as_str()))
+                        .filter(|t| state.room_id_for(t).as_deref() == Some(id.as_str()))
                         .map(|t| t.primary_path.clone())
                         .collect();
+                    let home = &mut state.rooms.layout.home;
                     for path in paths {
-                        state.rooms.layout.assigned.insert(path, None);
+                        home.device_rooms.insert(path, None);
                     }
-                    state.rooms.layout.stored.retain(|r| r.id != id);
+                    for room in home.device_rooms.values_mut() {
+                        if room.as_deref() == Some(id.as_str()) {
+                            *room = None;
+                        }
+                    }
+                    home.rooms.retain(|r| r.id != id);
                     state.rooms.layout.listed.retain(|r| r.id != id);
                     state.rooms.settings.open.remove(&id);
                     if state.selected_room.as_deref() == Some(id.as_str()) {
@@ -954,7 +958,7 @@ fn answer(state: &mut State, op: RoomOp, result: Result<Value, AdminFailure>) ->
                     }
                 }
                 Err(failure) if failure.code == "unknown_room" => {
-                    state.rooms.layout.stored.retain(|r| r.id != id);
+                    state.rooms.layout.home.rooms.retain(|r| r.id != id);
                     state.rooms.layout.listed.retain(|r| r.id != id);
                 }
                 Err(failure) => {
@@ -971,7 +975,7 @@ fn answer(state: &mut State, op: RoomOp, result: Result<Value, AdminFailure>) ->
                     Some(device) => apply_device(&mut state.rooms.layout, device),
                     None => {
                         if let Some(target) = target {
-                            state.rooms.layout.assigned.insert(path, target);
+                            state.rooms.layout.home.device_rooms.insert(path, target);
                         }
                     }
                 },
@@ -1005,7 +1009,7 @@ fn answer(state: &mut State, op: RoomOp, result: Result<Value, AdminFailure>) ->
                     match wire::device_from(&body) {
                         Some(device) => apply_device(&mut state.rooms.layout, device),
                         None => {
-                            state.rooms.layout.names.remove(&path);
+                            state.rooms.layout.home.device_names.remove(&path);
                         }
                     }
                 }

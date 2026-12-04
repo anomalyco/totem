@@ -100,7 +100,7 @@ fn text_button(k: &Kit, key: String, label: &str, a11y: String, on_press: impl F
 pub(super) fn device_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) -> El {
     let path = thing.primary_path.as_str();
     let name = s.device_name(path);
-    let room_id = s.placement_of(thing).room;
+    let room_id = s.room_id_for(thing);
     let room_label = room_id.as_deref().map_or_else(|| NO_ROOM.to_owned(), |id| s.room_name(id));
     let editable = s.rooms_editable();
     let picker = s.rooms.picker.as_ref().filter(|p| p.path == path);
