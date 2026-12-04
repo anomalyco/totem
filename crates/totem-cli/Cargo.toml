@@ -14,6 +14,7 @@ path = "src/main.rs"
 chrono.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
+qrcode = { version = "=0.14.1", default-features = false }
 semver = { version = "1", features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -27,6 +28,9 @@ totem-registry = { path = "../totem-registry" }
 uuid.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
+totem-adapter-hue = { path = "../totem-adapter-hue" }
+totem-adapter-setup = { path = "../totem-adapter-setup" }
 tempfile = "3"
 totem-adapter-flow = { path = "../totem-adapter-flow" }
 totem-server = { path = "../totem-server" }

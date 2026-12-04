@@ -13,6 +13,7 @@ pub mod everyday;
 pub mod format;
 pub mod home;
 pub mod problem;
+pub mod setup;
 
 use std::io::{BufRead, Write};
 
@@ -100,7 +101,8 @@ fn client_for(conn: &Connection) -> Result<TotemClient, ClientError> {
     TotemClient::new(&conn.url, conn.token.clone())
 }
 
-/// Runs a parsed command. `input` answers interactive prompts (only `totem dev approve`).
+/// Runs a parsed command. `input` answers interactive prompts (`totem dev approve`, and the
+/// passwords, pairing steps and confirmations of `totem integrations`).
 pub async fn run<R: BufRead, W: Write, E: Write>(
     cli: Cli,
     input: &mut R,
@@ -149,7 +151,19 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
         Command::Routines(args) => everyday::routines(&hub, args.command.as_ref(), out).await,
         Command::Scenes(args) => everyday::scenes(&hub, args.command.as_ref(), out).await,
         Command::Approvals(args) => everyday::approvals(&hub, args.command.as_ref(), out).await,
-        Command::Integrations => everyday::integrations(&hub, out).await,
+        Command::Integrations(args) => match &args.command {
+            None => everyday::integrations(&hub, out).await,
+            Some(command) => {
+                use std::io::IsTerminal as _;
+                let env = |name: &str| std::env::var(name).ok();
+                let mut console = setup::Console {
+                    input,
+                    interactive: !json && std::io::stdin().is_terminal(),
+                    env: &env,
+                };
+                setup::run(&hub, command, &mut console, out, err).await
+            }
+        },
         Command::Watch(args) => everyday::watch(&hub, args, out, err).await,
         Command::Completions(_) | Command::Dev(_) => Err(Problem::new(
             Exit::Failed,

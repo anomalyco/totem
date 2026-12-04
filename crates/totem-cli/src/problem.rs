@@ -9,7 +9,8 @@
 //! | 4 | Not signed in, or not allowed |
 //! | 5 | Not found (an unknown device, room, routine, scene or approval) |
 //!
-//! With `--json` a problem is printed as `{"error":{"code","message"}}`.
+//! With `--json` a problem is printed as `{"error":{"code","message"}}`, plus `"field"` when
+//! the problem is about one setting of an integration.
 
 use serde_json::{json, Value};
 use totem_client::ClientError;
@@ -44,6 +45,8 @@ pub struct Problem {
     pub message: String,
     /// Exit code override for `totem dev adapter` gate outcomes (2 escalation, 3 revoked).
     pub raw_exit: Option<u8>,
+    /// The integration setting the problem is about, for example `host` or `devices.2.host`.
+    pub field: Option<String>,
 }
 
 impl Problem {
@@ -53,7 +56,15 @@ impl Problem {
             code: code.into(),
             message: message.into(),
             raw_exit: None,
+            field: None,
         }
+    }
+
+    /// Names the integration setting the problem is about.
+    #[must_use]
+    pub fn with_field(mut self, field: Option<String>) -> Self {
+        self.field = field;
+        self
     }
 
     pub fn usage(code: &str, message: impl Into<String>) -> Self {
@@ -73,7 +84,10 @@ impl Problem {
     }
 
     pub fn to_json(&self) -> Value {
-        json!({ "error": { "code": self.code, "message": self.message } })
+        match &self.field {
+            Some(field) => json!({ "error": { "code": self.code, "message": self.message, "field": field } }),
+            None => json!({ "error": { "code": self.code, "message": self.message } }),
+        }
     }
 }
 

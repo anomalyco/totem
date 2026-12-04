@@ -104,8 +104,8 @@ pub enum Command {
     /// List changes waiting for your approval, or allow or deny one
     Approvals(ApprovalsArgs),
 
-    /// List integrations and whether they are working
-    Integrations,
+    /// List integrations and whether they are working; add, change, turn off or remove one
+    Integrations(IntegrationsArgs),
 
     /// Follow what happens in the home as it happens (Ctrl-C to stop)
     Watch(HomeWatchArgs),
@@ -240,6 +240,114 @@ pub enum ScenesCommand {
         #[arg(long, value_name = "NAME")]
         to: String,
     },
+}
+
+/// Arguments for `totem integrations`.
+#[derive(Debug, Args)]
+pub struct IntegrationsArgs {
+    #[command(subcommand)]
+    pub command: Option<IntegrationsCommand>,
+}
+
+/// Settings for an integration's form, given on the command line.
+#[derive(Debug, Clone, Default, Args)]
+pub struct SettingArgs {
+    /// A setting, as KEY=VALUE (repeatable). For one of several devices, number it:
+    /// devices.1.host=192.168.1.21
+    #[arg(long = "set", value_name = "KEY=VALUE")]
+    pub set: Vec<String>,
+
+    /// A password or key read from an environment variable, as KEY=VARIABLE (repeatable)
+    #[arg(long = "secret-env", value_name = "KEY=VARIABLE")]
+    pub secret_env: Vec<String>,
+
+    /// A password or key read from standard input, one line
+    #[arg(long = "secret-stdin", value_name = "KEY")]
+    pub secret_stdin: Option<String>,
+}
+
+/// The integration a command is about.
+#[derive(Debug, Clone, Args)]
+pub struct IntegrationName {
+    /// The integration: its name or id, for example "Philips Hue" or hue
+    #[arg(required = true, num_args = 1.., value_name = "INTEGRATION")]
+    pub integration: Vec<String>,
+}
+
+/// `totem integrations` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum IntegrationsCommand {
+    /// List what this hub can add, or search it: totem integrations available lights
+    Available {
+        /// Words to search for in names, categories and descriptions
+        #[arg(value_name = "WORDS")]
+        words: Vec<String>,
+    },
+
+    /// List supported devices the hub found on your network
+    Found,
+
+    /// Add an integration, for example: totem integrations add sun --set latitude=52.37 --set longitude=4.90
+    #[command(after_help = "Passwords and keys are never given with --set. Give them with \
+--secret-env KEY=VARIABLE or --secret-stdin KEY, or leave them out and totem asks for them. \
+Run totem integrations available <name> to see an integration's settings.")]
+    Add {
+        /// The integration: its name or id. Leave it out with --found.
+        #[arg(value_name = "INTEGRATION")]
+        integration: Vec<String>,
+
+        /// Start from a device the hub found, by the id `totem integrations found` shows
+        #[arg(long, value_name = "ID")]
+        found: Option<String>,
+
+        #[command(flatten)]
+        settings: SettingArgs,
+    },
+
+    /// Go on with a pairing after doing what it asked, such as pressing a button on the bridge
+    Continue {
+        /// The pairing id that `totem integrations add` printed
+        #[arg(value_name = "PAIRING")]
+        pairing: String,
+    },
+
+    /// Stop a pairing that has not finished
+    Cancel {
+        /// The pairing id that `totem integrations add` printed
+        #[arg(value_name = "PAIRING")]
+        pairing: String,
+    },
+
+    /// Show an integration's settings (passwords and keys are never shown)
+    Settings(IntegrationName),
+
+    /// Change an integration's settings: totem integrations change weather --set latitude=48.85
+    Change {
+        #[command(flatten)]
+        name: IntegrationName,
+
+        #[command(flatten)]
+        settings: SettingArgs,
+    },
+
+    /// Turn an integration off, keeping its settings
+    Off(IntegrationName),
+
+    /// Turn an integration that was turned off back on
+    On(IntegrationName),
+
+    /// Remove an integration, its settings, saved passwords and devices
+    Remove {
+        #[command(flatten)]
+        name: IntegrationName,
+
+        /// Remove it without asking first
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+
+    /// Show the code that adds this hub to the Apple Home app
+    AppleHome,
 }
 
 /// Arguments for `totem approvals`.

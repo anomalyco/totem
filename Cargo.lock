@@ -4618,9 +4618,11 @@ version = "0.1.0"
 name = "totem-cli"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "chrono",
  "clap",
  "clap_complete",
+ "qrcode",
  "semver",
  "serde",
  "serde_json",
@@ -4628,6 +4630,8 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "totem-adapter-flow",
+ "totem-adapter-hue",
+ "totem-adapter-setup",
  "totem-client",
  "totem-core",
  "totem-daemon",

@@ -1,0 +1,745 @@
+//! Pure helpers for `totem integrations`: finding an integration in the hub's catalog,
+//! turning `--set KEY=VALUE` words into the values its form takes, and the words shown for
+//! each part of the catalog.
+//!
+//! Group items are numbered from 1 on the command line (`devices.1.host` is the first device)
+//! and from 0 on the wire; [`cli_field`] turns the hub's names back into the command line's.
+
+use serde_json::{Map, Number, Value};
+use totem_protocol::{AddMethod, CatalogEntry, FieldKind, FormField};
+
+use crate::home::find;
+use crate::problem::Problem;
+
+/// Form values keyed by field key.
+pub type Values = Map<String, Value>;
+
+/// How the person adds an integration, in the words the docs use.
+pub fn how_added(add: AddMethod) -> &'static str {
+    match add {
+        AddMethod::Form => "Form",
+        AddMethod::Pairing => "Button press",
+        AddMethod::ConfigFile => "Config file",
+    }
+}
+
+/// The app's title for a catalog category.
+pub fn category_label(category: &str) -> &str {
+    match category {
+        "lights" => "Lights",
+        "hubs" => "Bridges and hubs",
+        "climate" => "Climate",
+        "energy" => "Energy",
+        "security" => "Security",
+        "sensors" => "Sensors",
+        "media" => "Media",
+        "other" => "Other",
+        other => other,
+    }
+}
+
+/// The catalog entries whose name, id, category or summary hold every word.
+pub fn search<'a>(catalog: &'a [CatalogEntry], words: &[String]) -> Vec<&'a CatalogEntry> {
+    let wanted: Vec<String> = words
+        .iter()
+        .flat_map(|w| find::normalize(w).split(' ').map(str::to_owned).collect::<Vec<_>>())
+        .filter(|w| !w.is_empty())
+        .collect();
+    catalog
+        .iter()
+        .filter(|entry| {
+            let text = find::normalize(&format!(
+                "{} {} {} {}",
+                entry.name,
+                entry.id,
+                category_label(&entry.category),
+                entry.summary
+            ));
+            wanted.iter().all(|word| text.split(' ').any(|t| t.starts_with(word.as_str())))
+        })
+        .collect()
+}
+
+/// The one integration `words` names, by id or by name, in any case.
+pub fn find_entry<'a>(catalog: &'a [CatalogEntry], words: &[String]) -> Result<&'a CatalogEntry, Problem> {
+    let query = words.join(" ");
+    let wanted = find::normalize(&query);
+    let exact: Vec<&CatalogEntry> = catalog
+        .iter()
+        .filter(|e| find::normalize(&e.id) == wanted || find::normalize(&e.name) == wanted || e.id == query)
+        .collect();
+    if let [one] = exact.as_slice() {
+        return Ok(one);
+    }
+    let close = search(catalog, words);
+    match close.as_slice() {
+        [one] => Ok(one),
+        [] => Err(Problem::not_found(
+            "unknown_integration",
+            format!(
+                "No integration is called \"{query}\". Run `totem integrations available` to see \
+                 what this hub can add."
+            ),
+        )),
+        many => {
+            let names: Vec<String> = many.iter().take(6).map(|e| format!("{} ({})", e.name, e.id)).collect();
+            Err(Problem::usage(
+                "ambiguous_integration",
+                format!("\"{query}\" could be {}. Say which one by its id.", names.join(", ")),
+            ))
+        }
+    }
+}
+
+/// One `KEY=VALUE` word.
+pub fn assignment(raw: &str, flag: &str) -> Result<(String, String), Problem> {
+    match raw.split_once('=') {
+        Some((key, value)) if !key.trim().is_empty() => Ok((key.trim().to_owned(), value.to_owned())),
+        _ => Err(Problem::usage(
+            "invalid_argument",
+            format!("{flag} takes KEY=VALUE, for example {flag} host=192.168.1.20. \"{raw}\" has no KEY=."),
+        )),
+    }
+}
+
+/// Where a setting goes: a field of the form, or a field of one item of a group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Slot {
+    Top(String),
+    /// `group`, item number counted from 1, sub-field key.
+    Item(String, usize, String),
+}
+
+impl Slot {
+    /// Reads `host` or `devices.2.host`.
+    pub fn parse(key: &str) -> Result<Self, Problem> {
+        let parts: Vec<&str> = key.split('.').collect();
+        match parts.as_slice() {
+            [one] => Ok(Self::Top((*one).to_owned())),
+            [group, number, sub] => match number.parse::<usize>() {
+                Ok(n) if n >= 1 => Ok(Self::Item((*group).to_owned(), n, (*sub).to_owned())),
+                _ => Err(Problem::usage(
+                    "invalid_argument",
+                    format!("In {key}, {number} is not a device number. Count devices from 1, like {group}.1.{sub}."),
+                )),
+            },
+            _ => Err(Problem::usage(
+                "invalid_argument",
+                format!("{key} is not a setting name. Use a name like host, or devices.1.host for the first device of a list."),
+            )),
+        }
+    }
+
+    /// How the command line writes it.
+    pub fn shown(&self) -> String {
+        match self {
+            Self::Top(key) => key.clone(),
+            Self::Item(group, n, sub) => format!("{group}.{n}.{sub}"),
+        }
+    }
+}
+
+/// `host (Bridge address)` lines for an error.
+fn field_list(fields: &[FormField], prefix: &str) -> String {
+    fields
+        .iter()
+        .map(|f| match f.kind {
+            FieldKind::Group => format!("{prefix}{}.N.<{}>", f.key, sub_keys(f)),
+            _ => format!("{prefix}{} ({})", f.key, f.label),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn sub_keys(group: &FormField) -> String {
+    group
+        .fields
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|f| f.key.as_str())
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+/// The form field a slot names.
+pub fn field_for<'a>(entry: &'a CatalogEntry, slot: &Slot) -> Result<&'a FormField, Problem> {
+    let unknown = |what: String| {
+        let list = if entry.fields.is_empty() {
+            format!("{} has no settings.", entry.name)
+        } else {
+            format!("Its settings are: {}.", field_list(&entry.fields, ""))
+        };
+        Problem::usage("unknown_setting", format!("{what} {list}"))
+    };
+    match slot {
+        Slot::Top(key) => {
+            let field = entry
+                .fields
+                .iter()
+                .find(|f| &f.key == key)
+                .ok_or_else(|| unknown(format!("{} has no setting called {key}.", entry.name)))?;
+            if field.kind == FieldKind::Group {
+                return Err(Problem::usage(
+                    "invalid_argument",
+                    format!(
+                        "{key} is a list of devices. Set each device's settings by number, like \
+                         {key}.1.<{}>.",
+                        sub_keys(field)
+                    ),
+                ));
+            }
+            Ok(field)
+        }
+        Slot::Item(group, _, sub) => {
+            let field = entry
+                .fields
+                .iter()
+                .find(|f| &f.key == group && f.kind == FieldKind::Group)
+                .ok_or_else(|| unknown(format!("{} has no list called {group}.", entry.name)))?;
+            if let Some(max) = field.max_items {
+                if let Slot::Item(_, n, _) = slot {
+                    if *n > max as usize {
+                        return Err(Problem::usage(
+                            "invalid_argument",
+                            format!("{} takes at most {max} in {group}.", entry.name),
+                        ));
+                    }
+                }
+            }
+            field
+                .fields
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .find(|f| &f.key == sub)
+                .ok_or_else(|| {
+                    Problem::usage(
+                        "unknown_setting",
+                        format!(
+                            "Each item of {group} has no setting called {sub}. Its settings are: {}.",
+                            field_list(field.fields.as_deref().unwrap_or_default(), "")
+                        ),
+                    )
+                })
+        }
+    }
+}
+
+/// A command-line word as the JSON value a field takes.
+pub fn typed_value(field: &FormField, slot: &Slot, raw: &str) -> Result<Value, Problem> {
+    let shown = slot.shown();
+    match field.kind {
+        FieldKind::Number => {
+            let number: f64 = raw.trim().parse().map_err(|_| {
+                Problem::usage("invalid_value", format!("{shown} takes a number, like {shown}=52.37. \"{raw}\" is not one."))
+            })?;
+            if !number.is_finite() {
+                return Err(Problem::usage("invalid_value", format!("{shown} takes a number.")));
+            }
+            if number.fract() == 0.0 && number.abs() < 9.0e15 {
+                Ok(Value::Number(Number::from(number as i64)))
+            } else {
+                Ok(Number::from_f64(number).map(Value::Number).unwrap_or(Value::Null))
+            }
+        }
+        FieldKind::Toggle => match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" | "on" | "1" => Ok(Value::Bool(true)),
+            "false" | "no" | "off" | "0" => Ok(Value::Bool(false)),
+            _ => Err(Problem::usage("invalid_value", format!("{shown} is on or off: use {shown}=on or {shown}=off."))),
+        },
+        FieldKind::Select => {
+            let options = field.options.as_deref().unwrap_or_default();
+            if options.is_empty() {
+                return Ok(Value::String(raw.to_owned()));
+            }
+            let wanted = find::normalize(raw);
+            options
+                .iter()
+                .find(|o| o.value == raw || find::normalize(&o.value) == wanted || find::normalize(&o.label) == wanted)
+                .map(|o| Value::String(o.value.clone()))
+                .ok_or_else(|| {
+                    let list: Vec<&str> = options.iter().map(|o| o.value.as_str()).collect();
+                    Problem::usage("invalid_value", format!("{shown} is one of: {}.", list.join(", ")))
+                })
+        }
+        FieldKind::Secret => Err(secret_on_command_line(&shown)),
+        FieldKind::Group => Err(Problem::usage("invalid_argument", format!("{shown} is a list of devices."))),
+        FieldKind::Text | FieldKind::Host => Ok(Value::String(raw.to_owned())),
+    }
+}
+
+/// Why a password is refused on the command line, and the three ways to give it.
+pub fn secret_on_command_line(shown: &str) -> Problem {
+    Problem::usage(
+        "secret_on_command_line",
+        format!(
+            "{shown} is a password or key, so totem does not take it with --set, where it would \
+             stay in your shell history. Use --secret-env {shown}=VARIABLE to read it from an \
+             environment variable, --secret-stdin {shown} to read it from standard input, or \
+             leave it out to be asked."
+        ),
+    )
+}
+
+/// Puts `value` in its slot. A group item that does not exist yet is added; numbers must not
+/// skip one.
+pub fn place(values: &mut Values, slot: &Slot, value: Value) -> Result<(), Problem> {
+    match slot {
+        Slot::Top(key) => {
+            values.insert(key.clone(), value);
+            Ok(())
+        }
+        Slot::Item(group, n, sub) => {
+            let list = values
+                .entry(group.clone())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if !list.is_array() {
+                *list = Value::Array(Vec::new());
+            }
+            let items = list.as_array_mut().expect("made an array above");
+            let index = n - 1;
+            if index > items.len() {
+                return Err(Problem::usage(
+                    "invalid_argument",
+                    format!(
+                        "{} is set but {group}.{}.<setting> is not. Number devices 1, 2, 3 without a gap.",
+                        slot.shown(),
+                        items.len() + 1
+                    ),
+                ));
+            }
+            if index == items.len() {
+                items.push(Value::Object(Map::new()));
+            }
+            if let Value::Object(item) = &mut items[index] {
+                item.insert(sub.clone(), value);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Applies every `--set` word to `values`.
+pub fn apply_settings(entry: &CatalogEntry, values: &mut Values, sets: &[String]) -> Result<(), Problem> {
+    for raw in sets {
+        let (key, text) = assignment(raw, "--set")?;
+        let slot = Slot::parse(&key)?;
+        let field = field_for(entry, &slot)?;
+        let value = typed_value(field, &slot, &text)?;
+        place(values, &slot, value)?;
+    }
+    Ok(())
+}
+
+/// Puts a secret in its slot, after checking the slot is a secret field.
+pub fn apply_secret(entry: &CatalogEntry, values: &mut Values, key: &str, secret: String) -> Result<(), Problem> {
+    let slot = Slot::parse(key)?;
+    let field = field_for(entry, &slot)?;
+    if field.kind != FieldKind::Secret {
+        return Err(Problem::usage(
+            "invalid_argument",
+            format!("{key} is not a password or key. Give it with --set {key}=VALUE."),
+        ));
+    }
+    if secret.trim().is_empty() {
+        return Err(Problem::usage("empty_secret", format!("The value given for {key} is empty.")));
+    }
+    place(values, &slot, Value::String(secret))
+}
+
+/// Fills in each field's default where nothing was given: the form's own prefill.
+pub fn fill_defaults(entry: &CatalogEntry, values: &mut Values) {
+    for field in &entry.fields {
+        if field.kind == FieldKind::Group {
+            let subs = field.fields.as_deref().unwrap_or_default();
+            if let Some(Value::Array(items)) = values.get_mut(&field.key) {
+                for item in items.iter_mut() {
+                    if let Value::Object(item) = item {
+                        for sub in subs {
+                            if let Some(default) = sub.default.clone().filter(|d| !d.is_null()) {
+                                item.entry(sub.key.clone()).or_insert(default);
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(default) = field.default.clone().filter(|d| !d.is_null()) {
+            values.entry(field.key.clone()).or_insert(default);
+        }
+    }
+}
+
+/// A required field still missing from `values`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Missing {
+    /// As the command line writes it.
+    pub key: String,
+    pub label: String,
+    pub help: String,
+    pub secret: bool,
+}
+
+/// The required fields `values` lacks, group items included.
+pub fn missing(entry: &CatalogEntry, values: &Values) -> Vec<Missing> {
+    let mut out = Vec::new();
+    let empty = |v: Option<&Value>| match v {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.trim().is_empty(),
+        Some(Value::Array(a)) => a.is_empty(),
+        _ => false,
+    };
+    for field in &entry.fields {
+        if field.kind == FieldKind::Group {
+            let subs = field.fields.as_deref().unwrap_or_default();
+            match values.get(&field.key) {
+                Some(Value::Array(items)) if !items.is_empty() => {
+                    for (index, item) in items.iter().enumerate() {
+                        for sub in subs.iter().filter(|s| s.required) {
+                            if empty(item.get(&sub.key)) {
+                                out.push(Missing {
+                                    key: format!("{}.{}.{}", field.key, index + 1, sub.key),
+                                    label: sub.label.clone(),
+                                    help: sub.help.clone(),
+                                    secret: sub.kind == FieldKind::Secret,
+                                });
+                            }
+                        }
+                    }
+                }
+                _ if field.required => {
+                    let filled = |s: &FormField| s.default.as_ref().is_some_and(|d| !d.is_null());
+                    for sub in subs.iter().filter(|s| s.required && s.kind != FieldKind::Secret && !filled(s)) {
+                        out.push(Missing {
+                            key: format!("{}.1.{}", field.key, sub.key),
+                            label: sub.label.clone(),
+                            help: sub.help.clone(),
+                            secret: false,
+                        });
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if field.required && empty(values.get(&field.key)) {
+            out.push(Missing {
+                key: field.key.clone(),
+                label: field.label.clone(),
+                help: field.help.clone(),
+                secret: field.kind == FieldKind::Secret,
+            });
+        }
+    }
+    out
+}
+
+/// The hub names a group item's field `devices.0.host`; the command line counts from 1.
+pub fn cli_field(field: &str) -> String {
+    let parts: Vec<&str> = field.split('.').collect();
+    match parts.as_slice() {
+        [group, index, sub] => match index.parse::<usize>() {
+            Ok(i) => format!("{group}.{}.{sub}", i + 1),
+            Err(_) => field.to_owned(),
+        },
+        _ => field.to_owned(),
+    }
+}
+
+/// A pairing step's message for the terminal: the app says "select Continue".
+pub fn step_message(message: &str, next: &str) -> String {
+    message.replace("select Continue", next)
+}
+
+/// One line per field, for `totem integrations available <name>`.
+pub fn describe_fields(fields: &[FormField]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for field in fields {
+        let need = if field.required { "required" } else { "optional" };
+        match field.kind {
+            FieldKind::Group => {
+                let most = field.max_items.map(|m| format!(", at most {m}")).unwrap_or_default();
+                lines.push(format!("{}.N  {} ({need}{most}): {}", field.key, field.label, field.help));
+                for sub in field.fields.as_deref().unwrap_or_default() {
+                    lines.push(format!("  {}.N.{}", field.key, describe_one(sub)));
+                }
+            }
+            _ => lines.push(describe_one(field)),
+        }
+    }
+    lines
+}
+
+fn describe_one(field: &FormField) -> String {
+    let need = if field.required { "required" } else { "optional" };
+    let kind = match field.kind {
+        FieldKind::Secret => ", a secret: use --secret-env or --secret-stdin".to_owned(),
+        FieldKind::Number => ", a number".to_owned(),
+        FieldKind::Toggle => ", on or off".to_owned(),
+        FieldKind::Select => {
+            let options: Vec<&str> = field.options.as_deref().unwrap_or_default().iter().map(|o| o.value.as_str()).collect();
+            if options.is_empty() {
+                String::new()
+            } else {
+                format!(", one of {}", options.join(", "))
+            }
+        }
+        _ => String::new(),
+    };
+    let default = field
+        .default
+        .as_ref()
+        .filter(|d| !d.is_null())
+        .map(|d| format!(", default {}", plain(d)))
+        .unwrap_or_default();
+    let help = if field.help.is_empty() { String::new() } else { format!(": {}", field.help) };
+    format!("{}  {} ({need}{kind}{default}){help}", field.key, field.label)
+}
+
+/// A JSON value as plain words.
+pub fn plain(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Bool(true) => "on".to_owned(),
+        Value::Bool(false) => "off".to_owned(),
+        Value::Null => "No data".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+/// `key = value` lines for saved settings, groups numbered from 1.
+pub fn settings_lines(values: &Values) -> Vec<(String, String)> {
+    let mut lines = Vec::new();
+    for (key, value) in values {
+        match value {
+            Value::Array(items) if items.iter().all(Value::is_object) => {
+                for (index, item) in items.iter().enumerate() {
+                    if let Value::Object(item) = item {
+                        for (sub, v) in item {
+                            lines.push((format!("{key}.{}.{sub}", index + 1), plain(v)));
+                        }
+                    }
+                }
+            }
+            other => lines.push((key.clone(), plain(other))),
+        }
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use totem_protocol::{CatalogState, IntegrationConnection, SelectOption};
+
+    fn field(key: &str, kind: FieldKind, required: bool) -> FormField {
+        FormField {
+            key: key.into(),
+            label: key.to_uppercase(),
+            kind,
+            required,
+            help: String::new(),
+            default: None,
+            options: None,
+            fields: None,
+            max_items: None,
+            add_label: None,
+        }
+    }
+
+    fn entry(id: &str, name: &str, fields: Vec<FormField>) -> CatalogEntry {
+        CatalogEntry {
+            id: id.into(),
+            name: name.into(),
+            category: "lights".into(),
+            summary: format!("{name} on your network."),
+            connection: IntegrationConnection::Local,
+            add: AddMethod::Form,
+            state: CatalogState::NotAdded,
+            allowed: true,
+            blocked_reason: None,
+            fields,
+            steps: Vec::new(),
+        }
+    }
+
+    fn shelly() -> CatalogEntry {
+        let mut devices = field("devices", FieldKind::Group, true);
+        devices.fields = Some(vec![
+            field("name", FieldKind::Text, true),
+            field("host", FieldKind::Host, true),
+            field("password", FieldKind::Secret, false),
+        ]);
+        devices.max_items = Some(5);
+        entry("shelly", "Shelly", vec![devices])
+    }
+
+    fn mqtt() -> CatalogEntry {
+        let mut port = field("port", FieldKind::Number, true);
+        port.default = Some(json!(1883));
+        let mut tls = field("tls", FieldKind::Toggle, false);
+        tls.default = Some(json!(false));
+        let mut family = field("family", FieldKind::Select, false);
+        family.options = Some(vec![SelectOption { value: "switch".into(), label: "Switch".into() }]);
+        entry(
+            "mqtt",
+            "MQTT",
+            vec![
+                field("host", FieldKind::Host, true),
+                port,
+                tls,
+                family,
+                field("password", FieldKind::Secret, false),
+            ],
+        )
+    }
+
+    #[test]
+    fn settings_become_typed_values() {
+        let mqtt = mqtt();
+        let mut values = Values::new();
+        apply_settings(
+            &mqtt,
+            &mut values,
+            &["host=192.168.1.20".into(), "port=1884".into(), "tls=on".into(), "family=Switch".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            Value::Object(values),
+            json!({"host": "192.168.1.20", "port": 1884, "tls": true, "family": "switch"})
+        );
+        let mut location = Values::new();
+        let sun = entry("sun", "Sunrise and sunset", vec![field("latitude", FieldKind::Number, true)]);
+        apply_settings(&sun, &mut location, &["latitude=52.37".into()]).unwrap();
+        assert_eq!(location["latitude"], json!(52.37));
+    }
+
+    #[test]
+    fn wrong_settings_are_refused_with_what_would_work() {
+        let mqtt = mqtt();
+        let mut values = Values::new();
+        let unknown = apply_settings(&mqtt, &mut values, &["hots=1".into()]).unwrap_err();
+        assert_eq!(unknown.code, "unknown_setting");
+        assert!(unknown.message.contains("host (HOST)"), "{}", unknown.message);
+        let number = apply_settings(&mqtt, &mut values, &["port=many".into()]).unwrap_err();
+        assert_eq!(number.code, "invalid_value");
+        let toggle = apply_settings(&mqtt, &mut values, &["tls=maybe".into()]).unwrap_err();
+        assert!(toggle.message.contains("tls=on"), "{}", toggle.message);
+        let select = apply_settings(&mqtt, &mut values, &["family=fan".into()]).unwrap_err();
+        assert!(select.message.contains("one of: switch"), "{}", select.message);
+        let no_equals = apply_settings(&mqtt, &mut values, &["host".into()]).unwrap_err();
+        assert_eq!(no_equals.exit_code(), 2);
+    }
+
+    #[test]
+    fn a_secret_is_never_taken_from_set() {
+        let mqtt = mqtt();
+        let mut values = Values::new();
+        let refused = apply_settings(&mqtt, &mut values, &["password=hunter2".into()]).unwrap_err();
+        assert_eq!(refused.code, "secret_on_command_line");
+        assert!(!refused.message.contains("hunter2"), "the secret is never echoed: {}", refused.message);
+        assert!(refused.message.contains("--secret-env password=VARIABLE"));
+        assert!(values.is_empty());
+        apply_secret(&mqtt, &mut values, "password", "hunter2".into()).unwrap();
+        assert_eq!(values["password"], json!("hunter2"));
+        let not_secret = apply_secret(&mqtt, &mut values, "host", "x".into()).unwrap_err();
+        assert!(not_secret.message.contains("--set host=VALUE"));
+        assert_eq!(apply_secret(&mqtt, &mut values, "password", " ".into()).unwrap_err().code, "empty_secret");
+    }
+
+    #[test]
+    fn group_items_are_numbered_from_one_without_gaps() {
+        let shelly = shelly();
+        let mut values = Values::new();
+        apply_settings(
+            &shelly,
+            &mut values,
+            &[
+                "devices.1.name=Kitchen".into(),
+                "devices.1.host=192.168.1.21".into(),
+                "devices.2.name=Porch".into(),
+                "devices.2.host=192.168.1.22".into(),
+            ],
+        )
+        .unwrap();
+        apply_secret(&shelly, &mut values, "devices.2.password", "pw".into()).unwrap();
+        assert_eq!(
+            Value::Object(values.clone()),
+            json!({"devices": [
+                {"name": "Kitchen", "host": "192.168.1.21"},
+                {"name": "Porch", "host": "192.168.1.22", "password": "pw"}
+            ]})
+        );
+        let gap = apply_settings(&shelly, &mut values, &["devices.4.name=Shed".into()]).unwrap_err();
+        assert!(gap.message.contains("without a gap"), "{}", gap.message);
+        let many = apply_settings(&shelly, &mut Values::new(), &["devices.9.name=x".into()]).unwrap_err();
+        assert!(many.message.contains("at most 5"), "{}", many.message);
+        let zero = apply_settings(&shelly, &mut Values::new(), &["devices.0.name=x".into()]).unwrap_err();
+        assert!(zero.message.contains("Count devices from 1"), "{}", zero.message);
+        let whole = apply_settings(&shelly, &mut Values::new(), &["devices=x".into()]).unwrap_err();
+        assert!(whole.message.contains("devices.1.<name|host|password>"), "{}", whole.message);
+    }
+
+    #[test]
+    fn missing_required_fields_are_listed_after_defaults() {
+        let mqtt = mqtt();
+        let mut values = Values::new();
+        fill_defaults(&mqtt, &mut values);
+        assert_eq!(values["port"], json!(1883));
+        let gaps = missing(&mqtt, &values);
+        assert_eq!(gaps.iter().map(|m| m.key.as_str()).collect::<Vec<_>>(), vec!["host"]);
+
+        let shelly = shelly();
+        let none = missing(&shelly, &Values::new());
+        assert_eq!(none.iter().map(|m| m.key.as_str()).collect::<Vec<_>>(), vec!["devices.1.name", "devices.1.host"]);
+        let mut one = Values::new();
+        apply_settings(&shelly, &mut one, &["devices.1.name=Kitchen".into()]).unwrap();
+        assert_eq!(missing(&shelly, &one)[0].key, "devices.1.host");
+    }
+
+    #[test]
+    fn hub_field_names_are_counted_from_one() {
+        assert_eq!(cli_field("devices.1.host"), "devices.2.host");
+        assert_eq!(cli_field("host"), "host");
+        assert_eq!(cli_field("devices.porch.password"), "devices.porch.password");
+    }
+
+    #[test]
+    fn integrations_are_found_by_id_or_name() {
+        let catalog = vec![
+            entry("hue", "Philips Hue", Vec::new()),
+            entry("homekit", "Apple Home", Vec::new()),
+            entry("homekit_controller", "HomeKit accessories", Vec::new()),
+        ];
+        assert_eq!(find_entry(&catalog, &["hue".into()]).unwrap().id, "hue");
+        assert_eq!(find_entry(&catalog, &["philips".into(), "HUE".into()]).unwrap().id, "hue");
+        assert_eq!(find_entry(&catalog, &["apple home".into()]).unwrap().id, "homekit");
+        assert_eq!(find_entry(&catalog, &["homekit".into()]).unwrap().id, "homekit");
+        assert_eq!(find_entry(&catalog, &["homekit_controller".into()]).unwrap().id, "homekit_controller");
+        assert_eq!(find_entry(&catalog, &["toaster".into()]).unwrap_err().exit_code(), 5);
+        assert_eq!(search(&catalog, &["lights".into()]).len(), 3);
+        assert_eq!(search(&catalog, &["accessories".into()]).len(), 1);
+    }
+
+    #[test]
+    fn the_apps_continue_button_becomes_the_terminals_next_step() {
+        assert_eq!(
+            step_message("Press the round button on top of the bridge, then select Continue.", "press Enter"),
+            "Press the round button on top of the bridge, then press Enter."
+        );
+        assert_eq!(how_added(AddMethod::Pairing), "Button press");
+    }
+
+    #[test]
+    fn saved_settings_read_as_numbered_lines() {
+        let values = json!({"latitude": 52.37, "devices": [{"name": "kitchen"}, {"name": "porch"}], "tls": false});
+        let Value::Object(values) = values else { unreachable!() };
+        let lines = settings_lines(&values);
+        assert!(lines.contains(&("devices.2.name".to_owned(), "porch".to_owned())));
+        assert!(lines.contains(&("latitude".to_owned(), "52.37".to_owned())));
+        assert!(lines.contains(&("tls".to_owned(), "off".to_owned())));
+    }
+}
