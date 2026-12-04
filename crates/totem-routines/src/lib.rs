@@ -17,6 +17,7 @@ pub mod model;
 pub mod names;
 pub mod payload;
 pub mod reader;
+pub mod rooms;
 pub mod spec;
 pub mod thing;
 pub mod wire;

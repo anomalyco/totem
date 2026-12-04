@@ -1,0 +1,1027 @@
+//! Which room each device is in and what it is called: one rule, shared by the hub, the app and
+//! the `totem` command, so every place that names rooms gives the same answer.
+//!
+//! A device's room comes from, in order:
+//!
+//! 1. **assigned**: the person put it in a room, or took it out of every room;
+//! 2. **suggested**: its integration already organises devices by room (a bridge that reports
+//!    rooms, or devices kept under a per-room path), see [`INTEGRATION_ROOMS`];
+//! 3. otherwise it is in no room.
+//!
+//! A device that sits directly under its integration's own root (`/helpers/guest-mode`,
+//! `/astronomy/sun`, `/weather/home`) is in no room: an integration's name is never a room.
+//!
+//! What the person set is a [`HomeLayout`], the payload of the retained `home.layout@1` fact the
+//! hub publishes at [`LAYOUT_PATH`]. Suggestions are not stored in it: every reader derives them
+//! with [`place`], the same way. The changes a person can make are pure functions over a
+//! [`HomeLayout`] ([`create_room`], [`rename_room`], [`delete_room`], [`assign_room`],
+//! [`set_device_name`]); the hub stores the result.
+//!
+//! Everything here is pure: no network, no clock, no files.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+/// Path of the retained fact that carries the [`HomeLayout`].
+pub const LAYOUT_PATH: &str = "/system/home/layout";
+
+/// Schema of the retained fact that carries the [`HomeLayout`].
+pub const LAYOUT_SCHEMA: &str = "home.layout@1";
+
+/// Longest room or device name a person can set, in characters.
+pub const MAX_NAME_CHARS: usize = 40;
+
+/// The label for devices that are in no room.
+pub const NO_ROOM_LABEL: &str = "No room";
+
+/// A room the person created or changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutRoom {
+    /// Stable slug, made once from the room's first name (`dining-room`).
+    pub id: String,
+    /// The name the person sees and can change.
+    pub name: String,
+}
+
+/// What the person set: their rooms, where they put devices and the names they gave them.
+///
+/// This is the `home.layout@1` payload. Keys of `device_rooms` and `device_names` are device
+/// paths. `None` in `device_rooms` means the person took the device out of every room.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomeLayout {
+    /// The person's rooms, in the order they were created.
+    #[serde(default)]
+    pub rooms: Vec<LayoutRoom>,
+    /// Where the person put a device: a room id, or `None` for no room.
+    #[serde(default)]
+    pub device_rooms: BTreeMap<String, Option<String>>,
+    /// Names the person gave devices.
+    #[serde(default)]
+    pub device_names: BTreeMap<String, String>,
+}
+
+impl HomeLayout {
+    /// A layout with nothing set.
+    pub const EMPTY: HomeLayout = HomeLayout {
+        rooms: Vec::new(),
+        device_rooms: BTreeMap::new(),
+        device_names: BTreeMap::new(),
+    };
+
+    /// The stored room with `id`.
+    pub fn room(&self, id: &str) -> Option<&LayoutRoom> {
+        self.rooms.iter().find(|room| room.id == id)
+    }
+}
+
+/// Where a device's room came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomSource {
+    /// The person put the device in this room, or took it out of every room.
+    Assigned,
+    /// The device's integration organises its devices by room.
+    Suggested,
+}
+
+impl RoomSource {
+    /// The word used on the wire: `assigned` or `suggested`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Assigned => "assigned",
+            Self::Suggested => "suggested",
+        }
+    }
+}
+
+/// Where one device is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placement {
+    /// The room, or `None` for no room.
+    pub room: Option<LayoutRoom>,
+    /// Where the answer came from; `None` when nothing placed the device.
+    pub source: Option<RoomSource>,
+}
+
+impl Placement {
+    /// The room's id, if the device is in one.
+    pub fn room_id(&self) -> Option<&str> {
+        self.room.as_ref().map(|room| room.id.as_str())
+    }
+
+    /// The room's name, if the device is in one.
+    pub fn room_name(&self) -> Option<&str> {
+        self.room.as_ref().map(|room| room.name.as_str())
+    }
+}
+
+/// How an integration lays out its devices' paths, and so whether it suggests rooms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Suggests {
+    /// Devices sit under the integration's own root and say nothing about rooms.
+    NoRoom,
+    /// `/<root>/<room>/<device>`: the segment after the root names the room, unless it is one
+    /// of `except` (folders the integration uses for devices without a room).
+    RoomAfterRoot {
+        /// Segments that are not rooms.
+        except: &'static [&'static str],
+    },
+    /// `/<root>/rooms/<room>` and everything below it.
+    RoomsFolder,
+}
+
+/// Every integration in the hub's catalog and whether it organises its devices by room.
+///
+/// Ids are the catalog's (`ha_bridge`, `homekit_controller`). Whatever an integration says,
+/// two path conventions people use for their own devices are also read for every device:
+/// `/home/<room>/<device>` and a `rooms/<room>` folder anywhere in a path (see
+/// [`suggested_room`]).
+pub const INTEGRATION_ROOMS: &[(&str, Suggests)] = &[
+    ("adaptive_lighting", Suggests::NoRoom),
+    ("aladdin", Suggests::NoRoom),
+    ("alarm", Suggests::NoRoom),
+    ("appletv", Suggests::NoRoom),
+    ("bambu", Suggests::NoRoom),
+    ("ble", Suggests::NoRoom),
+    ("calendar", Suggests::NoRoom),
+    ("camera", Suggests::NoRoom),
+    ("cast", Suggests::NoRoom),
+    ("energy", Suggests::NoRoom),
+    ("esphome", Suggests::NoRoom),
+    ("ev", Suggests::NoRoom),
+    ("federation", Suggests::NoRoom),
+    ("frigate", Suggests::NoRoom),
+    ("govee", Suggests::NoRoom),
+    // Home Assistant areas: `/ha/<area>/<entity>`, with `unassigned` for entities in no area.
+    (
+        "ha_bridge",
+        Suggests::RoomAfterRoot {
+            except: &["unassigned"],
+        },
+    ),
+    ("helpers", Suggests::NoRoom),
+    ("homekit", Suggests::NoRoom),
+    ("homekit_controller", Suggests::NoRoom),
+    ("http", Suggests::NoRoom),
+    // Hue rooms: `/hue/rooms/<room>` is the room's lights together, lights in a room sit below
+    // it, and lights in no room are under `/hue/lights`.
+    ("hue", Suggests::RoomsFolder),
+    ("hvac", Suggests::NoRoom),
+    ("insteon", Suggests::NoRoom),
+    ("irrigation", Suggests::NoRoom),
+    ("lifx", Suggests::NoRoom),
+    // Lutron areas: `/lutron/<area>/<name>`; `zone` and `occupancy` hold devices without one.
+    (
+        "lutron",
+        Suggests::RoomAfterRoot {
+            except: &["zone", "occupancy"],
+        },
+    ),
+    ("matter", Suggests::NoRoom),
+    ("media", Suggests::NoRoom),
+    ("meross", Suggests::NoRoom),
+    ("mqtt", Suggests::NoRoom),
+    ("nest", Suggests::NoRoom),
+    ("notify", Suggests::NoRoom),
+    ("powercalc", Suggests::NoRoom),
+    ("presence", Suggests::NoRoom),
+    // One occupancy sensor per room: `/room-presence/rooms/<room>`.
+    ("room_presence", Suggests::RoomsFolder),
+    ("scheduler", Suggests::NoRoom),
+    ("shelly", Suggests::NoRoom),
+    ("solar", Suggests::NoRoom),
+    ("sonoff", Suggests::NoRoom),
+    ("sonos", Suggests::NoRoom),
+    ("sun", Suggests::NoRoom),
+    ("tplink", Suggests::NoRoom),
+    ("tuya", Suggests::NoRoom),
+    ("tv", Suggests::NoRoom),
+    ("unifi", Suggests::NoRoom),
+    ("ups", Suggests::NoRoom),
+    ("vacuum", Suggests::NoRoom),
+    ("voice", Suggests::NoRoom),
+    ("weather", Suggests::NoRoom),
+    ("wled", Suggests::NoRoom),
+    ("zigbee", Suggests::NoRoom),
+    ("zwave", Suggests::NoRoom),
+];
+
+/// The catalog id of the integration that owns a device, from its owner
+/// (`/adapters/ha-bridge` -> `ha_bridge`, `/adapters/shelly-kitchen` -> `shelly`).
+///
+/// One instance of an integration belongs to its integration, and the longest matching id wins
+/// (`homekit_controller` over `homekit`). `None` when no catalog integration matches.
+pub fn integration_of(owner: Option<&str>) -> Option<&'static str> {
+    let owner = owner?;
+    let mut segments = owner.split('/').filter(|segment| !segment.is_empty());
+    let segment = match (segments.next(), segments.next()) {
+        (Some("adapters"), Some(id)) => id,
+        (Some(first), None) => first,
+        _ => return None,
+    };
+    let key = segment.to_ascii_lowercase().replace('-', "_");
+    let key = key.strip_prefix("totem_adapter_").unwrap_or(&key);
+    INTEGRATION_ROOMS
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| {
+            key == *id
+                || key
+                    .strip_prefix(id)
+                    .is_some_and(|rest| rest.starts_with('_'))
+        })
+        .max_by_key(|id| id.len())
+}
+
+/// How the integration `id` lays out its devices; [`Suggests::NoRoom`] for an unknown id.
+pub fn suggests(id: &str) -> Suggests {
+    INTEGRATION_ROOMS
+        .iter()
+        .find(|(known, _)| *known == id)
+        .map_or(Suggests::NoRoom, |(_, suggests)| *suggests)
+}
+
+/// The room name a device's integration suggests for it, from its path, or `None`.
+///
+/// The name is the room's path segment in words (`living_room` -> `Living Room`).
+pub fn suggested_room(integration: Option<&str>, path: &str) -> Option<String> {
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let segment = match integration.map(suggests).unwrap_or(Suggests::NoRoom) {
+        Suggests::RoomAfterRoot { except } => (segments.len() >= 3
+            && !except.contains(&segments[1].to_ascii_lowercase().as_str()))
+        .then(|| segments[1]),
+        Suggests::RoomsFolder | Suggests::NoRoom => None,
+    }
+    .or_else(|| convention_room(&segments));
+    segment
+        .map(words_from_segment)
+        .filter(|name| !name.is_empty())
+}
+
+/// The two conventions read for every device: `/home/<room>/<device>` and `rooms/<room>`.
+fn convention_room<'a>(segments: &[&'a str]) -> Option<&'a str> {
+    if let Some(index) = segments
+        .iter()
+        .position(|segment| segment.eq_ignore_ascii_case("rooms"))
+    {
+        return segments.get(index + 1).copied();
+    }
+    if segments.len() >= 3 && segments[0].eq_ignore_ascii_case("home") {
+        return Some(segments[1]);
+    }
+    None
+}
+
+/// A path segment in words: `living_room` -> `Living Room`, `den` -> `Den`.
+pub fn words_from_segment(segment: &str) -> String {
+    segment
+        .split(['-', '_', '.', ' '])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A room's id from its name: lower case, words joined by `-` (`Dining room` -> `dining-room`).
+///
+/// A name with no letters or digits gets the id `room`.
+pub fn room_slug(name: &str) -> String {
+    let slug = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join("-");
+    if slug.is_empty() {
+        "room".to_owned()
+    } else {
+        slug
+    }
+}
+
+/// Where the device at `path`, owned by `owner`, is.
+pub fn place(path: &str, owner: Option<&str>, layout: &HomeLayout) -> Placement {
+    place_with(
+        path,
+        suggested_room(integration_of(owner), path).as_deref(),
+        layout,
+    )
+}
+
+/// Where the device at `path` is, given the room its integration suggests.
+pub fn place_with(path: &str, suggestion: Option<&str>, layout: &HomeLayout) -> Placement {
+    match layout.device_rooms.get(path) {
+        Some(None) => {
+            return Placement {
+                room: None,
+                source: Some(RoomSource::Assigned),
+            };
+        }
+        Some(Some(id)) => {
+            if let Some(room) = layout.room(id) {
+                return Placement {
+                    room: Some(room.clone()),
+                    source: Some(RoomSource::Assigned),
+                };
+            }
+        }
+        None => {}
+    }
+    match suggestion.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => {
+            let id = room_slug(name);
+            let name = layout
+                .room(&id)
+                .map_or_else(|| name.to_owned(), |room| room.name.clone());
+            Placement {
+                room: Some(LayoutRoom { id, name }),
+                source: Some(RoomSource::Suggested),
+            }
+        }
+        None => Placement {
+            room: None,
+            source: None,
+        },
+    }
+}
+
+/// The name a device shows: the person's name for it, or its own.
+pub fn device_name<'a>(path: &str, own_name: &'a str, layout: &'a HomeLayout) -> &'a str {
+    layout
+        .device_names
+        .get(path)
+        .map_or(own_name, String::as_str)
+}
+
+/// One room as listed: the person's rooms and the rooms devices suggest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedRoom {
+    /// The room's id.
+    pub id: String,
+    /// The room's name.
+    pub name: String,
+    /// How many of the given devices are in it.
+    pub device_count: usize,
+    /// Whether the person created or changed it (it exists even when empty).
+    pub stored: bool,
+}
+
+/// Every room: the person's rooms in the order they were created, empty ones included, then the
+/// rooms only devices suggest, by name. `placements` are the devices' current places.
+pub fn list_rooms<'a>(
+    layout: &HomeLayout,
+    placements: impl IntoIterator<Item = &'a Placement>,
+) -> Vec<ListedRoom> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut suggested: BTreeMap<String, String> = BTreeMap::new();
+    for placement in placements {
+        if let Some(room) = &placement.room {
+            *counts.entry(room.id.clone()).or_default() += 1;
+            if layout.room(&room.id).is_none() {
+                suggested
+                    .entry(room.id.clone())
+                    .or_insert_with(|| room.name.clone());
+            }
+        }
+    }
+    let mut listed: Vec<ListedRoom> = layout
+        .rooms
+        .iter()
+        .map(|room| ListedRoom {
+            id: room.id.clone(),
+            name: room.name.clone(),
+            device_count: counts.get(&room.id).copied().unwrap_or(0),
+            stored: true,
+        })
+        .collect();
+    let mut rest: Vec<ListedRoom> = suggested
+        .into_iter()
+        .map(|(id, name)| ListedRoom {
+            device_count: counts.get(&id).copied().unwrap_or(0),
+            id,
+            name,
+            stored: false,
+        })
+        .collect();
+    rest.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    listed.extend(rest);
+    listed
+}
+
+/// Why a name was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameProblem {
+    /// Nothing but spaces.
+    Empty,
+    /// Longer than [`MAX_NAME_CHARS`].
+    TooLong,
+    /// Holds a control character (a tab, a line break).
+    ControlCharacters,
+}
+
+impl NameProblem {
+    /// One plain sentence about the problem, for a room or a device (`what`).
+    pub fn message(self, what: &str) -> String {
+        match self {
+            Self::Empty => format!("Give the {what} a name."),
+            Self::TooLong => format!("Use a {what} name of {MAX_NAME_CHARS} characters or fewer."),
+            Self::ControlCharacters => {
+                format!("Use a {what} name on one line, without tabs or line breaks.")
+            }
+        }
+    }
+}
+
+/// Checks a room or device name and returns it without surrounding spaces.
+pub fn check_name(name: &str) -> Result<String, NameProblem> {
+    if name.chars().any(char::is_control) {
+        return Err(NameProblem::ControlCharacters);
+    }
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(NameProblem::Empty);
+    }
+    if trimmed.chars().count() > MAX_NAME_CHARS {
+        return Err(NameProblem::TooLong);
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Why a change to the layout was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayoutError {
+    /// The name is not usable.
+    InvalidName(NameProblem),
+    /// Another room already has this name (letter case aside).
+    RoomExists(String),
+    /// No room has this id.
+    UnknownRoom(String),
+}
+
+fn name_taken(listed: &[ListedRoom], name: &str, except_id: Option<&str>) -> Option<String> {
+    let wanted = name.to_lowercase();
+    listed
+        .iter()
+        .filter(|room| Some(room.id.as_str()) != except_id)
+        .find(|room| room.name.to_lowercase() == wanted)
+        .map(|room| room.name.clone())
+}
+
+/// Creates a room named `name`. `listed` is [`list_rooms`] for the current devices.
+pub fn create_room(
+    layout: &mut HomeLayout,
+    listed: &[ListedRoom],
+    name: &str,
+) -> Result<LayoutRoom, LayoutError> {
+    let name = check_name(name).map_err(LayoutError::InvalidName)?;
+    if let Some(existing) = name_taken(listed, &name, None) {
+        return Err(LayoutError::RoomExists(existing));
+    }
+    let taken: BTreeSet<&str> = listed
+        .iter()
+        .map(|room| room.id.as_str())
+        .chain(layout.rooms.iter().map(|room| room.id.as_str()))
+        .chain(layout.device_rooms.values().filter_map(Option::as_deref))
+        .collect();
+    let base = room_slug(&name);
+    let mut id = base.clone();
+    let mut n = 2;
+    while taken.contains(id.as_str()) {
+        id = format!("{base}-{n}");
+        n += 1;
+    }
+    let room = LayoutRoom { id, name };
+    layout.rooms.push(room.clone());
+    Ok(room)
+}
+
+/// Renames the room `id`. A suggested room is stored with its new name.
+pub fn rename_room(
+    layout: &mut HomeLayout,
+    listed: &[ListedRoom],
+    id: &str,
+    name: &str,
+) -> Result<LayoutRoom, LayoutError> {
+    if !listed.iter().any(|room| room.id == id) && layout.room(id).is_none() {
+        return Err(LayoutError::UnknownRoom(id.to_owned()));
+    }
+    let name = check_name(name).map_err(LayoutError::InvalidName)?;
+    if let Some(existing) = name_taken(listed, &name, Some(id)) {
+        return Err(LayoutError::RoomExists(existing));
+    }
+    match layout.rooms.iter_mut().find(|room| room.id == id) {
+        Some(room) => room.name = name,
+        None => layout.rooms.push(LayoutRoom {
+            id: id.to_owned(),
+            name,
+        }),
+    }
+    Ok(layout.room(id).cloned().expect("the room was just stored"))
+}
+
+/// Deletes the room `id`. Every device in it (`in_room`, plus any the person put there) is put in
+/// no room explicitly, so a suggestion does not bring the room back. Returns how many devices
+/// were taken out.
+pub fn delete_room(
+    layout: &mut HomeLayout,
+    listed: &[ListedRoom],
+    id: &str,
+    in_room: &[&str],
+) -> Result<usize, LayoutError> {
+    if !listed.iter().any(|room| room.id == id) && layout.room(id).is_none() {
+        return Err(LayoutError::UnknownRoom(id.to_owned()));
+    }
+    layout.rooms.retain(|room| room.id != id);
+    let mut moved: BTreeSet<String> = in_room.iter().map(|path| (*path).to_owned()).collect();
+    for (path, room) in &layout.device_rooms {
+        if room.as_deref() == Some(id) {
+            moved.insert(path.clone());
+        }
+    }
+    for path in &moved {
+        layout.device_rooms.insert(path.clone(), None);
+    }
+    Ok(moved.len())
+}
+
+/// Puts the device at `path` in the room `room`, or in no room for `None`. Moving a device into a
+/// suggested room stores that room.
+pub fn assign_room(
+    layout: &mut HomeLayout,
+    listed: &[ListedRoom],
+    path: &str,
+    room: Option<&str>,
+) -> Result<(), LayoutError> {
+    let Some(id) = room else {
+        layout.device_rooms.insert(path.to_owned(), None);
+        return Ok(());
+    };
+    if layout.room(id).is_none() {
+        let suggested = listed
+            .iter()
+            .find(|listed| listed.id == id)
+            .ok_or_else(|| LayoutError::UnknownRoom(id.to_owned()))?;
+        layout.rooms.push(LayoutRoom {
+            id: suggested.id.clone(),
+            name: suggested.name.clone(),
+        });
+    }
+    layout
+        .device_rooms
+        .insert(path.to_owned(), Some(id.to_owned()));
+    Ok(())
+}
+
+/// Gives the device at `path` a name, or restores its own name for `None`.
+pub fn set_device_name(
+    layout: &mut HomeLayout,
+    path: &str,
+    name: Option<&str>,
+) -> Result<(), LayoutError> {
+    match name {
+        Some(name) => {
+            let name = check_name(name).map_err(LayoutError::InvalidName)?;
+            layout.device_names.insert(path.to_owned(), name);
+        }
+        None => {
+            layout.device_names.remove(path);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout_with(rooms: &[(&str, &str)]) -> HomeLayout {
+        HomeLayout {
+            rooms: rooms
+                .iter()
+                .map(|(id, name)| LayoutRoom {
+                    id: (*id).to_owned(),
+                    name: (*name).to_owned(),
+                })
+                .collect(),
+            ..HomeLayout::default()
+        }
+    }
+
+    /// One device each integration in the catalog mounts, and the room it suggests.
+    const EVERY_INTEGRATION: &[(&str, &str, Option<&str>)] = &[
+        ("adaptive_lighting", "/adaptive_lighting/evening", None),
+        ("aladdin", "/aladdin/garage/door-1", None),
+        ("alarm", "/security/alarm", None),
+        ("appletv", "/appletv/lounge-tv", None),
+        ("bambu", "/bambu/01s00c123456789/printer", None),
+        ("ble", "/ble/kitchen-sensor", None),
+        ("calendar", "/calendar/family", None),
+        ("camera", "/cameras/porch", None),
+        ("cast", "/cast/devices/abc123", None),
+        ("energy", "/adapters/energy/grid", None),
+        ("esphome", "/esphome/sensor/garage-temp", None),
+        ("ev", "/ev/garage/charger/1", None),
+        ("federation", "/peers/cabin/porch-light", None),
+        ("frigate", "/frigate/cameras/front-door", None),
+        ("govee", "/govee/h6159-aa-bb-cc-dd-ee-ff", None),
+        (
+            "ha_bridge",
+            "/ha/living_room/light.main_lamp",
+            Some("Living Room"),
+        ),
+        ("helpers", "/helpers/guest-mode", None),
+        ("homekit", "/homekit/bridge", None),
+        ("homekit_controller", "/homekit/patio-blind", None),
+        ("http", "/webhooks/doorbell", None),
+        ("hue", "/hue/rooms/den/reading-lamp", Some("Den")),
+        ("hvac", "/hvac/bench/climate/0", None),
+        ("insteon", "/insteon/porch-light", None),
+        ("irrigation", "/irrigation/bench/zones/0", None),
+        ("lifx", "/lifx/kitchen-lamp", None),
+        (
+            "lutron",
+            "/lutron/dining_room/chandelier",
+            Some("Dining Room"),
+        ),
+        ("matter", "/matter/node-4", None),
+        ("media", "/media/lounge", None),
+        ("meross", "/meross/bench/cover/0", None),
+        ("mqtt", "/mqtt/garage-door", None),
+        ("nest", "/nest/thermostat", None),
+        ("notify", "/notify/phone", None),
+        ("powercalc", "/powercalc/kettle", None),
+        ("presence", "/presence/alex", None),
+        (
+            "room_presence",
+            "/room-presence/rooms/office",
+            Some("Office"),
+        ),
+        ("scheduler", "/schedules/morning", None),
+        ("shelly", "/shelly/kitchen-plug", None),
+        ("solar", "/solar/roof/production", None),
+        ("sonoff", "/sonoff/plug-1", None),
+        ("sonos", "/sonos/speakers/RINCON_A", None),
+        ("sun", "/astronomy/sun", None),
+        ("tplink", "/tplink/bench/switch/0", None),
+        ("tuya", "/tuya/bench/channel/0", None),
+        ("tv", "/tv/lounge", None),
+        ("unifi", "/unifi/cameras/front-door", None),
+        ("ups", "/ups/su700", None),
+        ("vacuum", "/vacuum/robot/battery", None),
+        ("voice", "/voice/kitchen-satellite", None),
+        ("weather", "/weather/home", None),
+        ("wled", "/wled/desk", None),
+        ("zigbee", "/zigbee/front-door/lock", None),
+        ("zwave", "/zwave/node/4", None),
+    ];
+
+    #[test]
+    fn every_integration_in_the_catalog_has_a_decision() {
+        let table: Vec<&str> = INTEGRATION_ROOMS.iter().map(|(id, _)| *id).collect();
+        let cases: Vec<&str> = EVERY_INTEGRATION.iter().map(|(id, _, _)| *id).collect();
+        assert_eq!(
+            table, cases,
+            "the test table and INTEGRATION_ROOMS list the same ids"
+        );
+        let mut sorted = table.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted, table, "ids are sorted and listed once");
+    }
+
+    #[test]
+    fn only_integrations_that_organise_devices_by_room_suggest_one() {
+        for (id, path, expected) in EVERY_INTEGRATION {
+            assert_eq!(
+                suggested_room(Some(id), path).as_deref(),
+                *expected,
+                "{id}: {path}"
+            );
+            let room_aware = !matches!(suggests(id), Suggests::NoRoom);
+            assert_eq!(room_aware, expected.is_some(), "{id}");
+        }
+    }
+
+    #[test]
+    fn room_aware_integrations_keep_devices_without_a_room_in_no_room() {
+        assert_eq!(
+            suggested_room(Some("ha_bridge"), "/ha/unassigned/sensor.outdoor_temp"),
+            None
+        );
+        assert_eq!(suggested_room(Some("ha_bridge"), "/ha/kitchen"), None);
+        assert_eq!(suggested_room(Some("hue"), "/hue/lights/lamp"), None);
+        assert_eq!(
+            suggested_room(Some("hue"), "/hue/rooms/den").as_deref(),
+            Some("Den")
+        );
+        assert_eq!(suggested_room(Some("lutron"), "/lutron/zone/1"), None);
+        assert_eq!(suggested_room(Some("lutron"), "/lutron/occupancy/2"), None);
+        assert_eq!(suggested_room(Some("lutron"), "/lutron/porch_light"), None);
+    }
+
+    #[test]
+    fn an_integrations_name_is_never_a_room() {
+        for path in [
+            "/helpers/guest-mode",
+            "/astronomy/sun",
+            "/weather/home",
+            "/shelly/plug/switch/0",
+        ] {
+            let owner = format!("/adapters/{}", path.split('/').nth(1).unwrap());
+            let placed = place(path, Some(&owner), &HomeLayout::EMPTY);
+            assert_eq!(placed.room, None, "{path}");
+            assert_eq!(placed.source, None, "{path}");
+        }
+    }
+
+    #[test]
+    fn per_room_paths_suggest_a_room_whoever_owns_them() {
+        assert_eq!(
+            suggested_room(None, "/home/kitchen/pendants").as_deref(),
+            Some("Kitchen")
+        );
+        assert_eq!(
+            suggested_room(Some("mqtt"), "/home/living_room/lamp").as_deref(),
+            Some("Living Room")
+        );
+        assert_eq!(
+            suggested_room(None, "/simulated/rooms/living-room/ceiling-lamp").as_deref(),
+            Some("Living Room")
+        );
+        assert_eq!(suggested_room(None, "/home/lamp"), None);
+        assert_eq!(suggested_room(None, "/lamp"), None);
+    }
+
+    #[test]
+    fn owners_map_to_catalog_integrations() {
+        assert_eq!(
+            integration_of(Some("/adapters/ha-bridge")),
+            Some("ha_bridge")
+        );
+        assert_eq!(
+            integration_of(Some("/adapters/shelly-kitchen")),
+            Some("shelly")
+        );
+        assert_eq!(
+            integration_of(Some("/adapters/homekit-controller")),
+            Some("homekit_controller")
+        );
+        assert_eq!(integration_of(Some("/adapters/homekit")), Some("homekit"));
+        assert_eq!(
+            integration_of(Some("/adapters/totem-adapter-camera")),
+            Some("camera")
+        );
+        assert_eq!(integration_of(Some("/adapters/simulated-home")), None);
+        assert_eq!(integration_of(None), None);
+    }
+
+    #[test]
+    fn slugs_are_lower_case_words_joined_by_dashes() {
+        assert_eq!(room_slug("Dining room"), "dining-room");
+        assert_eq!(room_slug("  Kid's   Room "), "kid-s-room");
+        assert_eq!(room_slug("Büro"), "büro");
+        assert_eq!(room_slug("!!!"), "room");
+        assert_eq!(words_from_segment("living_room"), "Living Room");
+    }
+
+    #[test]
+    fn assigned_wins_over_suggested_and_explicit_no_room_wins_over_both() {
+        let mut layout = layout_with(&[("garage", "Garage")]);
+        let path = "/ha/kitchen/light.lamp";
+        let owner = Some("/adapters/ha-bridge");
+        let suggested = place(path, owner, &layout);
+        assert_eq!(suggested.room_id(), Some("kitchen"));
+        assert_eq!(suggested.room_name(), Some("Kitchen"));
+        assert_eq!(suggested.source, Some(RoomSource::Suggested));
+
+        layout
+            .device_rooms
+            .insert(path.into(), Some("garage".into()));
+        let assigned = place(path, owner, &layout);
+        assert_eq!(assigned.room_name(), Some("Garage"));
+        assert_eq!(assigned.source, Some(RoomSource::Assigned));
+
+        layout.device_rooms.insert(path.into(), None);
+        let out = place(path, owner, &layout);
+        assert_eq!(out.room, None);
+        assert_eq!(out.source, Some(RoomSource::Assigned));
+    }
+
+    #[test]
+    fn a_suggestion_maps_to_a_stored_room_by_slug_and_takes_its_name() {
+        let layout = layout_with(&[("living-room", "Lounge")]);
+        let placed = place("/ha/living_room/lamp", Some("/adapters/ha-bridge"), &layout);
+        assert_eq!(placed.room_id(), Some("living-room"));
+        assert_eq!(placed.room_name(), Some("Lounge"));
+        assert_eq!(placed.source, Some(RoomSource::Suggested));
+    }
+
+    #[test]
+    fn an_assignment_to_a_room_that_is_gone_falls_back_to_the_suggestion() {
+        let mut layout = HomeLayout::default();
+        layout
+            .device_rooms
+            .insert("/home/den/lamp".into(), Some("attic".into()));
+        let placed = place("/home/den/lamp", None, &layout);
+        assert_eq!(placed.room_name(), Some("Den"));
+        assert_eq!(placed.source, Some(RoomSource::Suggested));
+    }
+
+    #[test]
+    fn rooms_list_the_persons_in_creation_order_then_suggested_by_name() {
+        let layout = layout_with(&[("zebra", "Zebra"), ("attic", "Attic")]);
+        let placements = [
+            place("/home/kitchen/a", None, &layout),
+            place("/home/bath/b", None, &layout),
+            place("/home/kitchen/c", None, &layout),
+            place("/helpers/x", None, &layout),
+        ];
+        let listed = list_rooms(&layout, &placements);
+        let names: Vec<(&str, usize, bool)> = listed
+            .iter()
+            .map(|room| (room.name.as_str(), room.device_count, room.stored))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("Zebra", 0, true),
+                ("Attic", 0, true),
+                ("Bath", 1, false),
+                ("Kitchen", 2, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn names_are_checked() {
+        assert_eq!(check_name("  Porch light "), Ok("Porch light".into()));
+        assert_eq!(check_name("   "), Err(NameProblem::Empty));
+        assert_eq!(check_name(&"a".repeat(41)), Err(NameProblem::TooLong));
+        assert_eq!(
+            check_name(&"é".repeat(40)).map(|n| n.chars().count()),
+            Ok(40)
+        );
+        assert_eq!(check_name("Hall\nway"), Err(NameProblem::ControlCharacters));
+        for problem in [
+            NameProblem::Empty,
+            NameProblem::TooLong,
+            NameProblem::ControlCharacters,
+        ] {
+            let message = problem.message("room");
+            assert!(!message.contains('\u{2014}') && !message.contains('\u{00b7}'));
+        }
+    }
+
+    #[test]
+    fn creating_a_room_refuses_a_taken_name_and_never_reuses_an_id() {
+        let mut layout = HomeLayout::default();
+        let placements = [place("/home/kitchen/a", None, &layout)];
+        let listed = list_rooms(&layout, &placements);
+        assert_eq!(
+            create_room(&mut layout, &listed, "KITCHEN"),
+            Err(LayoutError::RoomExists("Kitchen".into()))
+        );
+        assert_eq!(
+            create_room(&mut layout, &listed, ""),
+            Err(LayoutError::InvalidName(NameProblem::Empty))
+        );
+        let room = create_room(&mut layout, &listed, "Dining room").unwrap();
+        assert_eq!(room.id, "dining-room");
+        let listed = list_rooms(&layout, &placements);
+        let other = create_room(&mut layout, &listed, "DINING ROOM").unwrap_err();
+        assert_eq!(other, LayoutError::RoomExists("Dining room".into()));
+        let listed = list_rooms(&layout, &placements);
+        let twin = create_room(&mut layout, &listed, "Dining: room").unwrap();
+        assert_eq!(twin.id, "dining-room-2");
+    }
+
+    #[test]
+    fn renaming_keeps_the_id_and_stores_a_suggested_room() {
+        let mut layout = HomeLayout::default();
+        let placements = [place("/home/kitchen/a", None, &layout)];
+        let listed = list_rooms(&layout, &placements);
+        let renamed = rename_room(&mut layout, &listed, "kitchen", "Cook room").unwrap();
+        assert_eq!(
+            renamed,
+            LayoutRoom {
+                id: "kitchen".into(),
+                name: "Cook room".into()
+            }
+        );
+        let placed = place("/home/kitchen/a", None, &layout);
+        assert_eq!(placed.room_name(), Some("Cook room"));
+        assert_eq!(placed.source, Some(RoomSource::Suggested));
+        assert_eq!(
+            rename_room(&mut layout, &listed, "attic", "Loft"),
+            Err(LayoutError::UnknownRoom("attic".into()))
+        );
+        let listed = list_rooms(&layout, &[placed]);
+        assert!(rename_room(&mut layout, &listed, "kitchen", "COOK ROOM").is_ok());
+    }
+
+    #[test]
+    fn deleting_a_room_puts_its_devices_in_no_room_for_good() {
+        let mut layout = HomeLayout::default();
+        let placements = [
+            place("/home/kitchen/a", None, &layout),
+            place("/home/kitchen/b", None, &layout),
+        ];
+        let listed = list_rooms(&layout, &placements);
+        let count = delete_room(
+            &mut layout,
+            &listed,
+            "kitchen",
+            &["/home/kitchen/a", "/home/kitchen/b"],
+        )
+        .unwrap();
+        assert_eq!(count, 2);
+        let after = place("/home/kitchen/a", None, &layout);
+        assert_eq!(after.room, None);
+        assert_eq!(after.source, Some(RoomSource::Assigned));
+        assert!(list_rooms(&layout, &[after]).is_empty());
+        assert_eq!(
+            delete_room(&mut layout, &[], "kitchen", &[]),
+            Err(LayoutError::UnknownRoom("kitchen".into()))
+        );
+    }
+
+    #[test]
+    fn deleting_also_frees_devices_put_there_that_the_caller_cannot_see() {
+        let mut layout = layout_with(&[("office", "Office")]);
+        layout
+            .device_rooms
+            .insert("/shelly/desk".into(), Some("office".into()));
+        let listed = list_rooms(&layout, &[]);
+        assert_eq!(delete_room(&mut layout, &listed, "office", &[]), Ok(1));
+        assert_eq!(layout.device_rooms.get("/shelly/desk"), Some(&None));
+        assert!(layout.rooms.is_empty());
+    }
+
+    #[test]
+    fn moving_a_device_into_a_suggested_room_stores_that_room() {
+        let mut layout = HomeLayout::default();
+        let placements = [place("/home/kitchen/a", None, &layout)];
+        let listed = list_rooms(&layout, &placements);
+        assign_room(&mut layout, &listed, "/shelly/kettle", Some("kitchen")).unwrap();
+        assert_eq!(
+            layout.rooms,
+            vec![LayoutRoom {
+                id: "kitchen".into(),
+                name: "Kitchen".into()
+            }]
+        );
+        let placed = place("/shelly/kettle", Some("/adapters/shelly"), &layout);
+        assert_eq!(placed.room_name(), Some("Kitchen"));
+        assert_eq!(placed.source, Some(RoomSource::Assigned));
+        assert_eq!(
+            assign_room(&mut layout, &listed, "/shelly/kettle", Some("attic")),
+            Err(LayoutError::UnknownRoom("attic".into()))
+        );
+        assign_room(&mut layout, &listed, "/shelly/kettle", None).unwrap();
+        assert_eq!(layout.device_rooms.get("/shelly/kettle"), Some(&None));
+    }
+
+    #[test]
+    fn a_device_name_is_set_and_restored() {
+        let mut layout = HomeLayout::default();
+        assert_eq!(
+            device_name("/helpers/guest-mode", "Guest-mode", &layout),
+            "Guest-mode"
+        );
+        set_device_name(&mut layout, "/helpers/guest-mode", Some(" Guest mode ")).unwrap();
+        assert_eq!(
+            device_name("/helpers/guest-mode", "Guest-mode", &layout),
+            "Guest mode"
+        );
+        assert_eq!(
+            set_device_name(&mut layout, "/helpers/guest-mode", Some(&"x".repeat(41))),
+            Err(LayoutError::InvalidName(NameProblem::TooLong))
+        );
+        set_device_name(&mut layout, "/helpers/guest-mode", None).unwrap();
+        assert_eq!(
+            device_name("/helpers/guest-mode", "Guest-mode", &layout),
+            "Guest-mode"
+        );
+    }
+
+    #[test]
+    fn the_layout_reads_and_writes_the_wire_shape() {
+        let wire = serde_json::json!({
+            "rooms": [{"id": "kitchen", "name": "Kitchen"}],
+            "device_rooms": {"/shelly/kitchen-plug": "kitchen", "/helpers/guest-mode": null},
+            "device_names": {"/helpers/guest-mode": "Guest mode"}
+        });
+        let layout: HomeLayout = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(layout.device_rooms.get("/helpers/guest-mode"), Some(&None));
+        assert_eq!(serde_json::to_value(&layout).unwrap(), wire);
+        let empty: HomeLayout = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(empty, HomeLayout::EMPTY);
+    }
+}
