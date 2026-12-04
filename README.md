@@ -33,10 +33,11 @@ Totem is at version 0.1.0. You build it from source; there are no packaged relea
 - **Tested only against simulated devices:** every other integration. Each simulator is built
   from the maker's published protocol. Expect rough edges with real hardware, and please report
   them.
-- **Known limits:** scenes are kept only while the hub runs; routines cannot yet use a lock's,
-  garage door's or alarm's state as a trigger or condition; the macOS app is signed for the Mac
-  that built it and is not notarized. [Routines and scenes](docs/routines-and-scenes.md#limits-in-this-version)
-  has the details.
+- **Known limits:** the camera integration takes one camera (use Frigate for more); cloud
+  sign-in integrations such as Google Nest are set up in the configuration file, not the app;
+  the macOS app is signed for the Mac that built it and is not notarized.
+  [Routines and scenes](docs/routines-and-scenes.md#limits-in-this-version) lists the limits
+  of routines.
 
 ## Quick start
 

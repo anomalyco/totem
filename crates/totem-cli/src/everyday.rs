@@ -268,8 +268,8 @@ pub async fn devices<W: Write>(hub: &Hub, args: &DevicesArgs, out: &mut W) -> Do
     if devices.is_empty() {
         return print(
             out,
-            "No devices yet. Turn on an integration in the hub's configuration, then run \
-             `totem integrations` to check it is working.\n",
+            "No devices yet. Add an integration in the app under Settings > Integrations, then \
+             run `totem integrations` to check it is working.\n",
         );
     }
     let rows: Vec<Vec<String>> = devices

@@ -111,11 +111,6 @@ totem scenes rename "movie night" --to "Film night"
 
 ## Limits in this version
 
-- **Scenes are kept while the hub runs.** After the hub restarts, save your scenes again. A
-  routine that sets a scene that is gone does nothing for that step.
-- **Conditions and triggers on locks, garage doors, covers, valves and the alarm do not work on
-  a hub yet.** A routine can save one, but the hub cannot read those devices for routines, so
-  the condition is never met and the trigger never fires. Actions on them work, with approval.
 - A routine that starts before sunrise or sunset could run twice if the hub restarts in the two
   minutes before it.
 - **Fill in** understands day names written in full ("Monday", "weekdays", "Monday to
