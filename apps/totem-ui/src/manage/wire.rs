@@ -81,44 +81,33 @@ pub struct FieldSpec {
     pub help: Option<String>,
     #[serde(default)]
     pub default: Option<Value>,
-    #[serde(default)]
+    /// `select`: the choices, filled in by the hub when it lists the catalog. A select of the
+    /// serial ports the hub sees (Insteon's modem) can be empty: nothing is plugged in.
+    #[serde(default, deserialize_with = "usable_options")]
     pub options: Vec<SelectOption>,
-    /// `select`: a hub route (`/v1/integrations/...`) that lists the options as they are now,
-    /// such as the serial ports plugged into the hub. Answers `{"options":[{value,label}]}`.
-    #[serde(default)]
-    pub options_from: Option<String>,
-    /// `group`: the fields of one copy.
+    /// `group`: the sub-form every item takes.
     #[serde(default)]
     pub fields: Vec<FieldSpec>,
-    /// `group`: fewest and most copies.
+    /// `group`: the most items it takes. A required group needs at least one.
     #[serde(default)]
-    pub min: Option<u32>,
-    #[serde(default)]
-    pub max: Option<u32>,
+    pub max_items: Option<u32>,
     /// `group`: the add button's words, like "Add another device".
     #[serde(default)]
     pub add_label: Option<String>,
-    /// `group`: what one copy is called, like "Device" (numbered on screen).
-    #[serde(default)]
-    pub item_label: Option<String>,
 }
 
-impl FieldSpec {
-    /// `options_from` when it is a hub route the app may call.
-    pub fn options_route(&self) -> Option<&str> {
-        self.options_from
-            .as_deref()
-            .filter(|r| r.starts_with("/v1/integrations/") && !r.contains("..") && !r.contains("//"))
-            .filter(|r| r.chars().all(|c| c.is_ascii_alphanumeric() || "/_-.".contains(c)))
-    }
-}
-
-/// `GET <options_from>`: the options of a select, as the hub sees them now.
-pub fn options_from(value: &Value) -> Vec<SelectOption> {
-    list(value, "options")
-        .filter_map(|o| serde_json::from_value::<SelectOption>(o.clone()).ok())
+/// A select's options without the ones the app could not show (no value or no label).
+fn usable_options<'de, D>(deserializer: D) -> Result<Vec<SelectOption>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<Vec<Value>> = Option::deserialize(deserializer)?;
+    Ok(raw
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|o| serde_json::from_value::<SelectOption>(o).ok())
         .filter(|o| !o.value.is_empty() && !o.label.trim().is_empty())
-        .collect()
+        .collect())
 }
 
 /// One step of a pairing, such as pressing the button on a bridge.
@@ -488,6 +477,20 @@ mod tests {
     }
 
     #[test]
+    fn cloud_and_config_file_entries_are_not_addable_here() {
+        let entry = |connection: &str, add: &str, allowed: bool| {
+            serde_json::from_value::<CatalogEntry>(json!({
+                "id": "x", "name": "X", "connection": connection, "add": add, "allowed": allowed
+            }))
+            .unwrap()
+        };
+        assert!(!entry("cloud", "form", true).addable_here());
+        assert!(!entry("local", "config_file", true).addable_here());
+        assert!(!entry("local", "form", false).addable_here());
+        assert!(entry("local", "form", true).addable_here());
+    }
+
+    #[test]
     fn a_found_device_leads_with_its_own_name_then_what_it_is() {
         let item = |extra: Value| {
             let mut base = json!({ "found_id": "f-1", "integration": "hue", "name": "Philips Hue Bridge",
@@ -509,20 +512,6 @@ mod tests {
         let other = serde_json::from_value::<FoundItem>(json!({ "found_id": "f-3", "integration": "matter",
             "name": "Kitchen node", "address": "192.0.2.22" })).unwrap();
         assert_eq!(other.lines(Some("Matter")).1.as_deref(), Some("Matter"));
-    }
-
-    #[test]
-    fn cloud_and_config_file_entries_are_not_addable_here() {
-        let entry = |connection: &str, add: &str, allowed: bool| {
-            serde_json::from_value::<CatalogEntry>(json!({
-                "id": "x", "name": "X", "connection": connection, "add": add, "allowed": allowed
-            }))
-            .unwrap()
-        };
-        assert!(!entry("cloud", "form", true).addable_here());
-        assert!(!entry("local", "config_file", true).addable_here());
-        assert!(!entry("local", "form", false).addable_here());
-        assert!(entry("local", "form", true).addable_here());
     }
 
     #[test]

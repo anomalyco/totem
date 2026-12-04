@@ -1,6 +1,8 @@
-//! Hub answers in the documented shapes, for the demo home, tests and snapshot scenes.
+//! Hub answers in the hub's real shapes, for the demo home, tests and snapshot scenes.
 //!
-//! Names are invented and addresses come from the documentation range 192.0.2.0/24.
+//! The catalog is the hub's own `GET /v1/integrations/catalog` answer (`hub_catalog.json`, from
+//! a fresh hub that sees no serial ports), with three entries marked as added. Names are
+//! invented and addresses come from the documentation range 192.0.2.0/24.
 
 use serde_json::{Value, json};
 
@@ -9,131 +11,55 @@ use crate::manage::wire::{
     homekit_from, settings_from,
 };
 
-/// `GET /v1/integrations/catalog`.
+/// The hub's catalog as a fresh hub lists it.
+const HUB_CATALOG: &str = include_str!("hub_catalog.json");
+
+/// `GET /v1/integrations/catalog`, with MQTT and Sun added from the app and Lutron set in
+/// the hub's config file.
 pub fn catalog_json() -> Value {
-    json!({ "integrations": [
-        { "id": "hue", "name": "Philips Hue", "category": "lights",
-          "summary": "Lights and sensors on a Hue bridge.", "connection": "local",
-          "add": "pairing", "state": "not_added", "allowed": true,
-          "fields": [{ "key": "host", "label": "Bridge address", "kind": "host", "required": true,
-            "help": "Shown in the Hue app under Settings, Bridges.", "default": null }],
-          "steps": [{ "id": "press_link_button", "title": "Press the link button",
-            "message": "Press the round button on top of the bridge, then select Continue.",
-            "physical": true }] },
-        { "id": "lutron", "name": "Lutron Caséta", "category": "lights",
-          "summary": "Dimmers, switches and shades on a Caséta bridge.", "connection": "local",
-          "add": "pairing", "state": "added_in_config_file", "allowed": true,
-          "fields": [{ "key": "host", "label": "Bridge address", "kind": "host", "required": true }],
-          "steps": [{ "id": "press_pairing_button", "title": "Press the pairing button",
-            "message": "Press the small button on the back of the bridge, then select Continue.",
-            "physical": true }] },
-        { "id": "lifx", "name": "LIFX", "category": "lights",
-          "summary": "Wi-Fi bulbs and strips on your network.", "connection": "local",
-          "add": "form", "state": "not_added", "allowed": true, "fields": [] },
-        { "id": "insteon", "name": "Insteon", "category": "lights",
-          "summary": "Switches and dimmers through a USB modem.", "connection": "local",
-          "add": "form", "state": "not_added", "allowed": true,
-          "fields": [{ "key": "port", "label": "Modem", "kind": "select", "required": true,
-            "options_from": "/v1/integrations/insteon/options/port",
-            "help": "The Insteon modem plugged into the hub." }] },
-        { "id": "shelly", "name": "Shelly", "category": "lights",
-          "summary": "Shelly switches and plugs on your network.", "connection": "local",
-          "add": "form", "state": "not_added", "allowed": true,
-          "fields": [{ "key": "devices", "label": "Devices", "kind": "group", "required": true,
-            "min": 1, "max": 16, "add_label": "Add another device", "item_label": "Device",
-            "fields": [
-              { "key": "host", "label": "Address", "kind": "host", "required": true },
-              { "key": "name", "label": "Name", "kind": "text",
-                "help": "Shown on Home. Leave it empty to use the device's own name." }
-            ] }] },
-        { "id": "tuya", "name": "Tuya", "category": "lights",
-          "summary": "Tuya plugs, switches and lights on your network.", "connection": "local",
-          "add": "config_file", "state": "not_added", "allowed": false,
-          "blocked_reason": "This integration is set up in the hub's config file. Its guide shows how." },
-        { "id": "nest", "name": "Google Nest", "category": "climate",
-          "summary": "Thermostats and cameras in your Google account.", "connection": "cloud",
-          "add": "form", "state": "not_added", "allowed": true },
-        { "id": "homekit_controller", "name": "HomeKit accessories", "category": "bridges",
-          "summary": "Accessories that pair with a setup code.", "connection": "local",
-          "add": "pairing", "state": "not_added", "allowed": true,
-          "fields": [
-            { "key": "host", "label": "Accessory address", "kind": "host", "required": true },
-            { "key": "setup_code", "label": "Setup code", "kind": "text", "required": true,
-              "help": "The 8 digits on the accessory's label." }
-          ],
-          "steps": [] },
-        { "id": "ha_bridge", "name": "Home Assistant", "category": "bridges",
-          "summary": "Bring in the devices of a Home Assistant server.", "connection": "local",
-          "add": "form", "state": "not_added", "allowed": true,
-          "fields": [
-            { "key": "host", "label": "Server address", "kind": "host", "required": true },
-            { "key": "port", "label": "Port", "kind": "number", "default": 8123 },
-            { "key": "token", "label": "Access token", "kind": "secret", "required": true,
-              "help": "A long-lived token from your Home Assistant profile page." },
-            { "key": "https", "label": "Use HTTPS", "kind": "toggle", "default": false }
-          ] },
-        { "id": "esphome", "name": "ESPHome", "category": "sensors",
-          "summary": "Sensors and switches running ESPHome firmware.", "connection": "local",
-          "add": "form", "state": "not_added", "allowed": true,
-          "fields": [
-            { "key": "host", "label": "Device address", "kind": "host", "required": true },
-            { "key": "key", "label": "Encryption key", "kind": "secret",
-              "help": "Only if the device's configuration sets one." }
-          ] },
-        { "id": "mqtt", "name": "MQTT", "category": "network",
-          "summary": "Devices that talk through an MQTT broker.", "connection": "local",
-          "add": "form", "state": "added", "allowed": true,
-          "fields": [
-            { "key": "host", "label": "Broker address", "kind": "host", "required": true,
-              "help": "The computer the broker runs on, like 192.168.1.20." },
-            { "key": "port", "label": "Port", "kind": "number", "default": 1883 },
-            { "key": "username", "label": "User name", "kind": "text" },
-            { "key": "password", "label": "Password", "kind": "secret", "required": true },
-            { "key": "tls", "label": "Encrypt the connection", "kind": "toggle", "default": false }
-          ] },
-        { "id": "zigbee", "name": "Zigbee", "category": "radios",
-          "summary": "Zigbee devices through a coordinator on your network.", "connection": "local",
-          "add": "form", "state": "not_added", "allowed": true,
-          "fields": [
-            { "key": "host", "label": "Coordinator address", "kind": "host", "required": true },
-            { "key": "radio", "label": "Radio type", "kind": "select", "required": true,
-              "options": [{ "value": "ezsp", "label": "Silicon Labs" },
-                          { "value": "znp", "label": "Texas Instruments" }] }
-          ] },
-        { "id": "zwave", "name": "Z-Wave", "category": "radios",
-          "summary": "Z-Wave devices through a Z-Wave server.", "connection": "local",
-          "add": "form", "state": "not_added", "allowed": true,
-          "fields": [{ "key": "host", "label": "Server address", "kind": "host", "required": true }] },
-        { "id": "matter", "name": "Matter", "category": "radios",
-          "summary": "Matter devices through a Matter server.", "connection": "local",
-          "add": "form", "state": "not_added", "allowed": true,
-          "fields": [{ "key": "host", "label": "Server address", "kind": "host", "required": true }] },
-        { "id": "homekit", "name": "Apple Home", "category": "apple",
-          "summary": "Show this hub's devices in the Home app on iPhone, iPad and Mac.",
-          "connection": "local", "add": "form", "state": "not_added", "allowed": true,
-          "fields": [] },
-        { "id": "weather", "name": "Weather", "category": "weather",
-          "summary": "Forecast and conditions for your location.", "connection": "local",
-          "add": "form", "state": "not_added", "allowed": true,
-          "fields": [
-            { "key": "latitude", "label": "Latitude", "kind": "number", "required": true },
-            { "key": "longitude", "label": "Longitude", "kind": "number", "required": true }
-          ] },
-        { "id": "sun", "name": "Sun", "category": "weather",
-          "summary": "Sunrise and sunset times for routines.", "connection": "local",
-          "add": "form", "state": "added", "allowed": true, "fields": [] }
-    ]})
+    let mut body: Value = serde_json::from_str(HUB_CATALOG).unwrap_or_else(|_| json!({ "integrations": [] }));
+    if let Some(list) = body.get_mut("integrations").and_then(Value::as_array_mut) {
+        for entry in list.iter_mut() {
+            let state = match entry.get("id").and_then(Value::as_str) {
+                Some("mqtt" | "sun") => "added",
+                Some("lutron") => "added_in_config_file",
+                _ => continue,
+            };
+            entry["state"] = json!(state);
+        }
+    }
+    body
 }
 
 pub fn catalog() -> Vec<CatalogEntry> {
     catalog_from(&catalog_json())
 }
 
-/// `GET /v1/integrations/found`: one bridge to offer, one device that is already added.
+/// The catalog once a serial port is plugged into the hub: Insteon's modem select lists it.
+pub fn catalog_with_serial_port_json() -> Value {
+    let mut body = catalog_json();
+    if let Some(list) = body.get_mut("integrations").and_then(Value::as_array_mut) {
+        for entry in list.iter_mut().filter(|e| e["id"] == "insteon") {
+            entry["fields"][0]["options"] = json!([
+                { "value": "/dev/ttyUSB0", "label": "/dev/ttyUSB0" },
+                { "value": "/dev/ttyACM0", "label": "/dev/ttyACM0" }
+            ]);
+            entry["fields"][0]["default"] = json!("/dev/ttyUSB0");
+        }
+    }
+    body
+}
+
+/// `GET /v1/integrations/found`: a bridge that announces its own name and model, a plug that
+/// announces only what it is, and a sensor that is already added.
 pub fn found_json() -> Value {
     json!({ "found": [
         { "found_id": "f-3c1a9e20", "integration": "hue", "name": "Philips Hue Bridge",
+          "device_name": "Upstairs bridge", "model": "Hue Bridge v2",
           "address": "192.0.2.10", "values": { "host": "192.0.2.10" },
+          "already_added": false, "last_seen_ms": 1_796_300_000_000_u64 },
+        { "found_id": "f-5b2e7c11", "integration": "shelly", "name": "Shelly Plus 1PM",
+          "address": "192.0.2.21", "values": { "devices": [{ "host": "192.0.2.21" }] },
           "already_added": false, "last_seen_ms": 1_796_300_000_000_u64 },
         { "found_id": "f-77d02b41", "integration": "esphome", "name": "Garage Sensor",
           "address": "192.0.2.31", "values": { "host": "192.0.2.31" },
@@ -145,7 +71,8 @@ pub fn found() -> Vec<FoundItem> {
     found_from(&found_json())
 }
 
-/// `GET /v1/integrations/{id}/settings` for the sample integrations that are added.
+/// `GET /v1/integrations/{id}/settings` for the sample integrations that are added, and for
+/// Shelly with two devices, one with a saved password.
 pub fn settings_json(id: &str) -> Option<Value> {
     match id {
         "mqtt" => Some(json!({
@@ -157,21 +84,24 @@ pub fn settings_json(id: &str) -> Option<Value> {
             "id": "lutron", "source": "config_file", "enabled": true,
             "values": { "host": "192.0.2.12" }, "secrets": {}
         })),
-        "sun" => Some(json!({ "id": "sun", "source": "app", "enabled": true, "values": {} })),
+        "sun" => Some(json!({
+            "id": "sun", "source": "app", "enabled": true,
+            "values": { "latitude": 52.37, "longitude": 4.9 }, "secrets": {}
+        })),
+        "shelly" => Some(json!({
+            "id": "shelly", "source": "app", "enabled": true,
+            "values": { "devices": [
+                { "family": "switch", "host": "192.0.2.40", "name": "kitchen" },
+                { "family": "light", "host": "192.0.2.41", "name": "porch-light" } ] },
+            "secrets": { "devices.kitchen.password": { "saved": false },
+                         "devices.porch-light.password": { "saved": true } }
+        })),
         _ => None,
     }
 }
 
 pub fn settings(id: &str) -> Option<IntegrationSettings> {
     settings_from(&settings_json(id)?)
-}
-
-/// `GET /v1/integrations/insteon/options/port`: the serial ports plugged into the hub.
-pub fn serial_ports_json() -> Value {
-    json!({ "options": [
-        { "value": "/dev/ttyUSB0", "label": "USB serial port (ttyUSB0)" },
-        { "value": "/dev/ttyACM0", "label": "USB modem (ttyACM0)" }
-    ]})
 }
 
 /// `GET /v1/integrations/homekit/pairing`.
@@ -199,6 +129,18 @@ pub fn pairing_waiting() -> Value {
     })
 }
 
+/// The answer to starting the Lutron pairing: waiting for the pairing button.
+pub fn lutron_waiting() -> Value {
+    json!({
+        "pairing_id": "p_Lu7e", "integration": "lutron", "status": "waiting",
+        "expires_ms": 1_796_300_900_000_u64,
+        "step": { "id": "press_pairing_button", "title": "Press the pairing button",
+          "message": "Press and release the small button on the back of the Smart Bridge, then select Continue within a minute.",
+          "physical": true, "fields": [] },
+        "error": null
+    })
+}
+
 /// A poll after the bridge stopped answering.
 pub fn pairing_failed() -> Value {
     json!({
@@ -208,19 +150,27 @@ pub fn pairing_failed() -> Value {
     })
 }
 
-/// `integration.status@1` payloads for the sample integrations that are added.
+/// `integration.status@1` payloads for the sample integrations that are added, as the hub
+/// reports them: MQTT's broker does not answer, so it retries with the reason.
 pub fn statuses(now_ms: u64) -> Vec<Value> {
     vec![
         json!({
             "id": "mqtt", "name": "MQTT", "state": "retrying",
-            "message": "Could not reach the broker at 192.0.2.20",
+            "message": "Could not connect: nothing is answering at that address",
             "since_ms": now_ms.saturating_sub(120_000), "retry_at_ms": now_ms + 30_000
         }),
-        json!({ "id": "lutron", "name": "Lutron Caséta", "state": "running",
+        json!({ "id": "lutron", "name": "Lutron Caseta", "state": "running",
             "since_ms": now_ms.saturating_sub(86_400_000) }),
-        json!({ "id": "sun", "name": "Sun", "state": "running",
+        json!({ "id": "sun", "name": "Sunrise and sunset", "state": "running",
             "since_ms": now_ms.saturating_sub(86_400_000) }),
     ]
+}
+
+/// Shelly with one of its two devices not answering: running, with the hub's message.
+pub fn shelly_partly(now_ms: u64) -> Value {
+    json!({ "id": "shelly", "name": "Shelly", "state": "running",
+        "message": "1 of 2 devices is not answering: Could not connect: the device did not answer in time",
+        "since_ms": now_ms.saturating_sub(60_000) })
 }
 
 #[cfg(test)]
@@ -229,12 +179,20 @@ mod tests {
 
     #[test]
     fn every_sample_reads_back() {
-        assert_eq!(catalog().len(), 17);
-        assert_eq!(crate::manage::wire::options_from(&serial_ports_json()).len(), 2);
-        assert_eq!(found().len(), 2);
+        let catalog = catalog();
+        assert_eq!(catalog.len(), 51, "the hub's whole catalog");
+        assert!(catalog.iter().find(|e| e.id == "mqtt").unwrap().is_added());
+        let insteon = |body: Value| {
+            catalog_from(&body).into_iter().find(|e| e.id == "insteon").unwrap().fields[0].options.len()
+        };
+        assert_eq!(insteon(catalog_json()), 0, "a fresh hub sees no serial port");
+        assert_eq!(insteon(catalog_with_serial_port_json()), 2);
+        assert_eq!(found().len(), 3);
         assert!(settings("mqtt").is_some() && settings("lutron").unwrap().read_only());
+        assert!(settings("shelly").unwrap().secrets["devices.porch-light.password"].saved);
         assert_eq!(homekit().setup_code, "482-91-375");
         assert!(crate::manage::wire::pairing_from(&pairing_waiting()).is_some());
+        assert!(crate::manage::wire::pairing_from(&lutron_waiting()).is_some());
         assert!(crate::manage::wire::pairing_from(&pairing_failed()).is_some());
     }
 }

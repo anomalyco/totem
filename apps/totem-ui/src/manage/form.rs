@@ -29,9 +29,9 @@ pub struct FormField {
     pub choice: Option<String>,
     /// The hub already keeps a value for this secret; leaving it empty keeps that value.
     pub secret_saved: bool,
-    /// Group fields: one form per copy.
+    /// Group fields: one form per item.
     pub items: Vec<Form>,
-    /// Select fields with `options_from`: `true` while the hub is asked for them.
+    /// Select fields: `true` while the hub is asked again for what it sees (serial ports).
     pub options_loading: bool,
     /// Why the last attempt did not accept this field.
     pub error: Option<String>,
@@ -69,8 +69,8 @@ impl FormField {
                             .collect()
                     })
                     .unwrap_or_default();
-                // A group starts with as many empty copies as it needs, and at least one.
-                while field.items.len() < field.min_items().max(1) && field.can_add() {
+                // A required group starts with one empty item; an optional one with none.
+                while field.items.len() < field.min_items() && field.can_add() {
                     field.items.push(Form::for_add(&spec.fields, &Map::new()));
                 }
             }
@@ -95,23 +95,28 @@ impl FormField {
         self.spec.options.iter().find(|o| o.value == choice)
     }
 
-    /// Group fields: fewest copies the hub accepts.
+    /// Group fields: fewest items the hub accepts (one when the group is required).
     pub fn min_items(&self) -> usize {
-        self.spec.min.map_or(usize::from(self.spec.required), |m| m as usize)
+        usize::from(self.spec.required)
     }
 
-    /// Group fields: `true` while another copy may be added.
+    /// Group fields: `true` while another item may be added.
     pub fn can_add(&self) -> bool {
-        self.spec.max.is_none_or(|m| self.items.len() < m as usize)
+        self.spec.max_items.is_none_or(|m| self.items.len() < m as usize)
     }
 
-    /// Group fields: `true` while a copy may be removed.
+    /// Group fields: `true` while an item may be removed.
     pub fn can_remove(&self) -> bool {
-        self.items.len() > self.min_items().max(1)
+        self.items.len() > self.min_items()
+    }
+
+    /// Group fields: `true` when its items are told apart by a `name` sub-field.
+    pub fn named_items(&self) -> bool {
+        self.spec.fields.iter().any(|f| f.key == "name")
     }
 
     /// Reads the input as a JSON value; `Ok(None)` when it is empty and may be left out.
-    /// A group checks each copy; its copies' problems are marked on their own fields.
+    /// A group checks each item; its items' problems are marked on their own fields.
     fn value(&mut self) -> Result<Option<Value>, Option<&'static str>> {
         let text = self.text.text.trim();
         match self.spec.kind {
@@ -125,6 +130,7 @@ impl FormField {
                 let mut out = Vec::with_capacity(self.items.len());
                 let mut ok = true;
                 for item in &mut self.items {
+                    item.refresh_saved_secrets();
                     match item.values() {
                         Some(values) => out.push(Value::Object(values)),
                         None => ok = false,
@@ -134,9 +140,8 @@ impl FormField {
                     Err(None)
                 } else if out.len() < self.min_items() {
                     Err(Some(TOO_FEW))
-                } else if out.is_empty() {
-                    Ok(None)
                 } else {
+                    // Sent even when empty, so a change can take the last item away.
                     Ok(Some(Value::Array(out)))
                 }
             }
@@ -167,20 +172,58 @@ pub fn parse_number(text: &str) -> Option<Value> {
     Number::from_f64(f).map(Value::Number)
 }
 
-/// Splits `devices.1.host` (or `devices[1].host`) into the group key, the copy and the rest.
+/// Splits `devices.1.host`, the hub's name for a field inside a group's second item, into the
+/// group key, the item and the rest.
 fn split_path(path: &str) -> Option<(&str, usize, &str)> {
-    let i = path.find(['.', '['])?;
-    let (head, rest) = (&path[..i], path[i..].trim_start_matches(['.', '[']));
-    let end = rest.find(|c: char| !c.is_ascii_digit())?;
-    let index = rest[..end].parse().ok()?;
-    let tail = rest[end..].trim_start_matches(']').trim_start_matches('.');
+    let (head, rest) = path.split_once('.')?;
+    let (index, tail) = rest.split_once('.')?;
+    let index = index.parse().ok().filter(|_| index.bytes().all(|b| b.is_ascii_digit()))?;
     (!tail.is_empty()).then_some((head, index, tail))
+}
+
+/// Turns a device name into the lowercase word the hub names it by (`Porch light` becomes
+/// `porch-light`), the same way the hub does: letters and digits kept and lowercased, every run
+/// of anything else one dash, no dash at either end, at most 40 characters.
+pub fn slug(name: &str) -> Option<String> {
+    let mut out = String::new();
+    for c in name.trim().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    let out: String = out.trim_end_matches('-').chars().take(40).collect();
+    let out = out.trim_end_matches('-').to_owned();
+    (!out.is_empty()).then_some(out)
+}
+
+/// `porch-light` as "Porch light": a name the hub keeps, read back for a person.
+pub fn readable_name(kept: &str) -> String {
+    let spaced = kept.trim().replace('-', " ");
+    let mut chars = spaced.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+/// What the hub kept for one item of a group, read from its settings.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SavedItem {
+    /// The item's name as the hub keeps it (`porch-light`); `None` for a group without names.
+    pub name: Option<String>,
+    /// Keys of the item's secrets that have a saved value.
+    pub secrets: Vec<String>,
 }
 
 /// The inputs of one form, in the order the hub listed them.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Form {
     pub fields: Vec<FormField>,
+    /// A group item read back from the hub: which of its secrets the hub keeps. They stay kept
+    /// while the item keeps its name; the hub drops them with a renamed item.
+    pub saved: Option<SavedItem>,
 }
 
 impl Form {
@@ -192,29 +235,87 @@ impl Form {
                 .iter()
                 .map(|spec| FormField::new(spec, prefill.get(&spec.key).or(spec.default.as_ref())))
                 .collect(),
+            saved: None,
         }
     }
 
     /// The form for changing an integration that is already added: its current values, and
-    /// every saved secret marked as kept (`devices.1.password` for one inside a group).
+    /// every saved secret marked as kept. The hub names a secret inside a group by the item's
+    /// name (`devices.porch-light.password`), or by its place for a group without names.
     pub fn for_change(entry: &CatalogEntry, settings: &IntegrationSettings) -> Self {
+        let saved = |path: &str| settings.secrets.get(path).is_some_and(|s| s.saved);
         let mut form = Self::for_add(&entry.fields, &settings.values);
-        form.mark_saved_secrets("", &|path| settings.secrets.get(path).is_some_and(|s| s.saved));
-        form
-    }
-
-    fn mark_saved_secrets(&mut self, prefix: &str, saved: &dyn Fn(&str) -> bool) {
-        for field in &mut self.fields {
-            let path = format!("{prefix}{}", field.spec.key);
+        for field in &mut form.fields {
+            let key = field.spec.key.clone();
             match field.spec.kind {
-                FieldKind::Secret => field.secret_saved = saved(&path),
+                FieldKind::Secret => field.secret_saved = saved(&key),
                 FieldKind::Group => {
+                    let named = field.named_items();
                     for (i, item) in field.items.iter_mut().enumerate() {
-                        item.mark_saved_secrets(&format!("{path}.{i}."), saved);
+                        let name = named.then(|| item.text_of("name")).flatten();
+                        // The hub keeps `porch-light`; the form shows "Porch light", which the
+                        // hub turns back into the same name.
+                        if let Some(input) = name.as_deref().and_then(|_| item.fields.iter_mut().find(|f| f.spec.key == "name")) {
+                            input.text = TextEdit::new(readable_name(&input.text.text));
+                        }
+                        let label = name.clone().unwrap_or_else(|| i.to_string());
+                        let secrets = item
+                            .fields
+                            .iter()
+                            .filter(|f| f.spec.kind == FieldKind::Secret)
+                            .map(|f| f.spec.key.clone())
+                            .filter(|k| saved(&format!("{key}.{label}.{k}")))
+                            .collect();
+                        item.saved = Some(SavedItem { name, secrets });
+                        item.refresh_saved_secrets();
                     }
                 }
                 _ => {}
             }
+        }
+        form
+    }
+
+    /// The trimmed text of one input, when it holds any.
+    fn text_of(&self, key: &str) -> Option<String> {
+        self.fields
+            .iter()
+            .find(|f| f.spec.key == key)
+            .map(|f| f.text.text.trim().to_owned())
+            .filter(|t| !t.is_empty())
+    }
+
+    /// A group item: its secrets count as saved only while it keeps the name the hub knows.
+    pub fn refresh_saved_secrets(&mut self) {
+        let Some(saved) = &self.saved else {
+            return;
+        };
+        let same_item = match &saved.name {
+            Some(name) => self.text_of("name").and_then(|n| slug(&n)).as_deref() == Some(name.as_str()),
+            None => true,
+        };
+        let kept: Vec<String> = if same_item { saved.secrets.clone() } else { Vec::new() };
+        for field in self.fields.iter_mut().filter(|f| f.spec.kind == FieldKind::Secret) {
+            field.secret_saved = kept.contains(&field.spec.key);
+        }
+    }
+
+    /// After an edit: every group item checks again whether it still has the hub's name.
+    pub fn refresh_all_saved_secrets(&mut self) {
+        for field in &mut self.fields {
+            for item in &mut field.items {
+                item.refresh_saved_secrets();
+            }
+        }
+    }
+
+    /// The title of a group's item `index` (0-based) of `count`: its name once one is typed,
+    /// else "Device", numbered when there are several.
+    pub fn item_title(&self, index: usize, count: usize) -> String {
+        match self.text_of("name") {
+            Some(name) => name,
+            None if count > 1 => format!("Device {}", index + 1),
+            None => "Device".to_owned(),
         }
     }
 
@@ -300,61 +401,56 @@ impl Form {
         }
     }
 
-    /// Every select on the form (inside groups too) whose options the hub lists on request:
-    /// `(path, route)`, one per distinct route and key.
-    pub fn option_routes(&self) -> Vec<(String, String)> {
-        let mut out: Vec<(String, String)> = Vec::new();
-        for field in &self.fields {
-            if let Some(route) = field.spec.options_route()
-                && !out.iter().any(|(k, r)| *k == field.spec.key && r == route)
-            {
-                out.push((field.spec.key.clone(), route.to_owned()));
-            }
-            for spec in &field.spec.fields {
-                if let Some(route) = spec.options_route()
-                    && !out.iter().any(|(k, r)| *k == spec.key && r == route)
-                {
-                    out.push((spec.key.clone(), route.to_owned()));
-                }
-            }
-        }
-        out
-    }
-
-    /// Marks every select keyed `key` (inside groups too) as waiting for its options.
-    pub fn options_loading(&mut self, key: &str) {
-        self.each_select(key, &mut |field| field.options_loading = true);
-    }
-
-    /// Puts the hub's options on every select keyed `key`, and on the copies a group adds
-    /// later. A required select with nothing chosen takes the first option.
-    pub fn set_options(&mut self, key: &str, options: &[SelectOption]) {
-        self.each_select(key, &mut |field| {
-            field.options_loading = false;
-            field.spec.options = options.to_vec();
-            if field.choice.as_ref().is_some_and(|c| !options.iter().any(|o| o.value == *c)) {
-                field.choice = None;
-            }
-            if field.choice.is_none() && field.spec.required {
-                field.choice = options.first().map(|o| o.value.clone());
-            }
-        });
+    /// Marks every select with nothing to choose (inside groups too) as being asked again.
+    pub fn empty_selects_loading(&mut self) {
         for field in &mut self.fields {
-            for spec in field.spec.fields.iter_mut().filter(|s| s.key == key) {
-                spec.options = options.to_vec();
-            }
-        }
-    }
-
-    fn each_select(&mut self, key: &str, apply: &mut dyn FnMut(&mut FormField)) {
-        for field in &mut self.fields {
-            if field.spec.key == key && field.spec.kind == FieldKind::Select {
-                apply(field);
+            if field.spec.kind == FieldKind::Select && field.spec.options.is_empty() {
+                field.options_loading = true;
             }
             for item in &mut field.items {
-                item.each_select(key, apply);
+                item.empty_selects_loading();
             }
         }
+    }
+
+    /// Puts a fresh catalog's options on every select (inside groups too, and on the items a
+    /// group adds later): the serial ports the hub sees now, say. A choice that is gone is
+    /// cleared; a required select with nothing chosen takes the first option.
+    pub fn refresh_options(&mut self, specs: &[FieldSpec]) {
+        for field in &mut self.fields {
+            let Some(spec) = specs.iter().find(|s| s.key == field.spec.key && s.kind == field.spec.kind) else {
+                field.options_loading = false;
+                continue;
+            };
+            field.options_loading = false;
+            match field.spec.kind {
+                FieldKind::Select => {
+                    let options = &spec.options;
+                    field.spec.options.clone_from(options);
+                    if field.choice.as_ref().is_some_and(|c| !options.iter().any(|o| o.value == *c)) {
+                        field.choice = None;
+                    }
+                    if field.choice.is_none() && field.spec.required {
+                        field.choice = options.first().map(|o| o.value.clone());
+                    }
+                }
+                FieldKind::Group => {
+                    field.spec.fields.clone_from(&spec.fields);
+                    for item in &mut field.items {
+                        item.refresh_options(&spec.fields);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// `true` when a select on the form (inside groups too) has nothing to choose.
+    pub fn has_empty_select(&self) -> bool {
+        self.fields.iter().any(|f| {
+            (f.spec.kind == FieldKind::Select && f.spec.options.is_empty())
+                || f.items.iter().any(Form::has_empty_select)
+        })
     }
 
     /// Secret inputs are wiped as soon as they are sent or abandoned.
@@ -639,55 +735,121 @@ mod tests {
         assert!(form.fields[1].text.text.is_empty());
     }
 
-    #[test]
-    fn a_group_keeps_its_limits_and_reads_back_saved_copies() {
-        let devices_json = json!({ "key": "devices", "label": "Devices", "kind": "group", "min": 1, "max": 2,
-            "fields": [{ "key": "host", "label": "Address", "kind": "host", "required": true },
-                       { "key": "password", "label": "Password", "kind": "secret" }] });
-        let devices = spec(devices_json.clone());
-        let mut form = Form::for_add(std::slice::from_ref(&devices), &Map::new());
-        assert_eq!(form.fields[0].items.len(), 1, "starts with one copy");
-        assert!(!form.remove_item("devices", 0), "never fewer than the hub needs");
-        assert!(form.add_item("devices"));
-        assert!(!form.add_item("devices"), "never more than the hub takes");
-        assert!(form.values().is_none(), "empty required addresses");
-        assert_eq!(form.fields[0].items[1].fields[0].error.as_deref(), Some(REQUIRED));
-        assert_eq!(form.fields[0].error, None, "the copy says what is wrong, not the group");
-        assert!(form.set_error("devices[0].host", "x") && form.set_error("devices.1.host", "y"));
-        assert!(!form.set_error("devices.5.host", "z"));
-
-        let entry = entry(json!({ "id": "shelly", "name": "Shelly", "fields": [devices_json] }));
-        let settings: IntegrationSettings = serde_json::from_value(json!({
-            "id": "shelly", "values": { "devices": [{ "host": "192.0.2.40" }, { "host": "192.0.2.41" }] },
-            "secrets": { "devices.1.password": { "saved": true } }
-        })).unwrap();
-        let mut change = Form::for_change(&entry, &settings);
-        assert_eq!(change.fields[0].items.len(), 2);
-        assert!(!change.fields[0].items[0].fields[1].secret_saved);
-        assert!(change.fields[0].items[1].fields[1].secret_saved);
-        assert_eq!(
-            Value::Object(change.values().unwrap()),
-            json!({ "devices": [{ "host": "192.0.2.40" }, { "host": "192.0.2.41" }] })
-        );
+    /// Shelly's group exactly as the hub's catalog lists it.
+    fn shelly_devices() -> Value {
+        json!({ "key": "devices", "label": "Devices", "kind": "group", "required": true,
+            "help": "One entry per Shelly device.", "default": null,
+            "fields": [
+                { "key": "name", "label": "Name", "kind": "text", "required": true, "default": null },
+                { "key": "host", "label": "Address", "kind": "host", "required": true, "default": null },
+                { "key": "family", "label": "Type", "kind": "select", "required": true, "default": "switch",
+                  "options": [{ "value": "switch", "label": "Switch or plug" }, { "value": "light", "label": "Dimmer" },
+                              { "value": "cover", "label": "Shutter or blind" }] },
+                { "key": "password", "label": "Password", "kind": "secret", "required": false, "default": null }
+            ],
+            "max_items": 2, "add_label": "Add another device" })
     }
 
     #[test]
-    fn hub_listed_options_reach_every_copy_and_only_hub_routes_are_called() {
-        let port = json!({ "key": "port", "label": "Port", "kind": "select", "required": true,
-            "options_from": "/v1/integrations/x/options/port" });
-        let group = spec(json!({ "key": "radios", "label": "Radios", "kind": "group", "fields": [port] }));
-        let mut form = Form::for_add(&[group], &Map::new());
-        assert_eq!(form.option_routes(), [("port".to_owned(), "/v1/integrations/x/options/port".to_owned())]);
-        let options = vec![SelectOption { value: "/dev/ttyUSB0".into(), label: "USB".into() }];
-        form.set_options("port", &options);
-        assert_eq!(form.fields[0].items[0].fields[0].choice.as_deref(), Some("/dev/ttyUSB0"));
-        assert!(form.add_item("radios"));
-        assert_eq!(form.fields[0].items[1].fields[0].spec.options.len(), 1, "a new copy has them too");
+    fn a_group_keeps_the_hubs_limit_and_names_its_errors_by_item() {
+        let mut form = Form::for_add(&[spec(shelly_devices())], &Map::new());
+        assert_eq!(form.fields[0].items.len(), 1, "a required group starts with one item");
+        assert_eq!(form.fields[0].items[0].fields[2].choice.as_deref(), Some("switch"), "the hub's default");
+        assert!(!form.remove_item("devices", 0), "never fewer than one");
+        assert!(form.add_item("devices"));
+        assert!(!form.add_item("devices"), "never more than max_items");
+        assert!(form.values().is_none(), "empty required names and addresses");
+        assert_eq!(form.fields[0].items[1].fields[1].error.as_deref(), Some(REQUIRED));
+        assert_eq!(form.fields[0].error, None, "the item says what is wrong, not the group");
+        assert!(form.set_error("devices.1.host", "y"));
+        assert_eq!(form.fields[0].items[1].fields[1].error.as_deref(), Some("y"));
+        assert!(!form.set_error("devices.5.host", "z"));
+        assert!(!form.set_error("devices.x.host", "z"));
+        assert_eq!(form.fields[0].items[0].item_title(0, 2), "Device 1");
+        form.field_mut("devices.0.name").unwrap().text = TextEdit::new("Kitchen");
+        assert_eq!(form.fields[0].items[0].item_title(0, 2), "Kitchen");
+    }
 
-        for bad in ["https://example.org/ports", "/v1/integrations/../grants", "/v1/devices", "/v1/integrations/x?y=1"] {
-            let s = spec(json!({ "key": "p", "label": "P", "kind": "select", "options_from": bad }));
-            assert_eq!(s.options_route(), None, "{bad}");
-        }
+    #[test]
+    fn an_optional_group_starts_empty_and_can_be_emptied() {
+        let lights = spec(json!({ "key": "lights", "label": "Bulbs to ask directly", "kind": "group",
+            "required": false, "fields": [{ "key": "host", "label": "Address", "kind": "host", "required": true }],
+            "max_items": 32, "add_label": "Add another device" }));
+        let mut form = Form::for_add(std::slice::from_ref(&lights), &Map::new());
+        assert!(form.fields[0].items.is_empty());
+        assert_eq!(Value::Object(form.values().unwrap()), json!({ "lights": [] }));
+        assert!(form.add_item("lights"));
+        assert!(form.remove_item("lights", 0), "an optional group may be emptied again");
+    }
+
+    #[test]
+    fn saved_secrets_in_a_group_are_found_by_the_items_name_and_go_with_a_rename() {
+        let entry = entry(json!({ "id": "shelly", "name": "Shelly", "fields": [shelly_devices()] }));
+        // The settings exactly as the hub answers them.
+        let settings: IntegrationSettings = serde_json::from_value(json!({
+            "id": "shelly", "source": "app", "enabled": true,
+            "values": { "devices": [
+                { "family": "switch", "host": "192.0.2.40", "name": "kitchen" },
+                { "family": "light", "host": "192.0.2.41", "name": "porch-light" } ] },
+            "secrets": { "devices.kitchen.password": { "saved": false },
+                         "devices.porch-light.password": { "saved": true } }
+        })).unwrap();
+        let mut change = Form::for_change(&entry, &settings);
+        let items = &change.fields[0].items;
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1].fields[0].text.text, "Porch light", "the kept name reads as words");
+        assert!(!items[0].fields[3].secret_saved);
+        assert!(items[1].fields[3].secret_saved);
+        assert_eq!(
+            Value::Object(change.values().unwrap()),
+            json!({ "devices": [
+                { "name": "Kitchen", "host": "192.0.2.40", "family": "switch" },
+                { "name": "Porch light", "host": "192.0.2.41", "family": "light" } ] }),
+            "a kept password is not sent"
+        );
+        change.field_mut("devices.1.name").unwrap().text = TextEdit::new("Back porch");
+        change.refresh_all_saved_secrets();
+        assert!(!change.fields[0].items[1].fields[3].secret_saved, "the hub drops a renamed item's password");
+        change.field_mut("devices.1.name").unwrap().text = TextEdit::new("porch light");
+        change.refresh_all_saved_secrets();
+        assert!(change.fields[0].items[1].fields[3].secret_saved, "the same name again keeps it");
+    }
+
+    #[test]
+    fn names_become_the_hubs_lowercase_words() {
+        assert_eq!(slug("Porch light").as_deref(), Some("porch-light"));
+        assert_eq!(slug("  Kitchen relay #2 ").as_deref(), Some("kitchen-relay-2"));
+        assert_eq!(slug("Café").as_deref(), Some("caf"));
+        assert_eq!(slug("--"), None);
+        assert_eq!(slug(&"a".repeat(50)).map(|s| s.len()), Some(40));
+        assert_eq!(slug(&readable_name("porch-light")).as_deref(), Some("porch-light"));
+    }
+
+    #[test]
+    fn a_fresh_catalog_refreshes_a_select_of_serial_ports() {
+        let insteon = spec(json!({ "key": "serial_port", "label": "Modem", "kind": "select", "required": true,
+            "help": "The serial port the Insteon modem is plugged into.", "default": null, "options": [] }));
+        let mut form = Form::for_add(std::slice::from_ref(&insteon), &Map::new());
+        assert!(form.has_empty_select());
+        assert_eq!(form.values(), None, "a port must be chosen");
+        form.empty_selects_loading();
+        assert!(form.fields[0].options_loading);
+        let plugged = spec(json!({ "key": "serial_port", "label": "Modem", "kind": "select", "required": true,
+            "options": [{ "value": "/dev/ttyUSB0", "label": "/dev/ttyUSB0" }, { "value": "", "label": "No value" }] }));
+        form.refresh_options(std::slice::from_ref(&plugged));
+        assert!(!form.fields[0].options_loading);
+        assert_eq!(form.fields[0].spec.options.len(), 1, "an option without a value is dropped");
+        assert_eq!(form.fields[0].choice.as_deref(), Some("/dev/ttyUSB0"));
+        form.refresh_options(std::slice::from_ref(&insteon));
+        assert_eq!(form.fields[0].choice, None, "an unplugged port is no longer chosen");
+
+        let mut group = Form::for_add(&[spec(shelly_devices())], &Map::new());
+        let mut fewer = shelly_devices();
+        fewer["fields"][2]["options"] = json!([{ "value": "cover", "label": "Shutter or blind" }]);
+        group.refresh_options(&[spec(fewer)]);
+        assert_eq!(group.fields[0].items[0].fields[2].choice.as_deref(), Some("cover"));
+        assert!(group.add_item("devices"));
+        assert_eq!(group.fields[0].items[1].fields[2].spec.options.len(), 1, "a new item has them too");
     }
 
     #[test]
