@@ -17,15 +17,15 @@ pub mod integrations;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod local_hub;
 pub mod manage;
-pub mod nl_parser;
+pub use totem_routines::reader as nl_parser;
 pub mod protocol;
 pub mod routine_choices;
 pub mod routine_edit;
 #[cfg(test)]
 mod routine_flow_tests;
-pub mod routine_model;
+pub use totem_routines::model as routine_model;
 pub mod routine_snaps;
-pub mod routine_wire;
+pub use totem_routines::wire as routine_wire;
 pub mod sse;
 pub mod state;
 pub mod store;

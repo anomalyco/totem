@@ -3652,6 +3652,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-routines"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "totem-ui"
 version = "0.1.0"
 dependencies = [
@@ -3662,6 +3670,7 @@ dependencies = [
  "serde",
  "serde_json",
  "toml_edit",
+ "totem-routines",
  "ureq",
  "wasm-bindgen",
  "wasm-bindgen-futures",

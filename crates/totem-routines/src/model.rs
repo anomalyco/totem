@@ -15,7 +15,7 @@
 
 use serde_json::{Value, json};
 
-use crate::devices::format::{TempUnit, temp};
+use crate::format::{TempUnit, temp};
 
 /// Longest offset after sunrise or sunset, in minutes. The engine waits at most one hour.
 pub const MAX_SUN_OFFSET_MIN: i16 = 60;
@@ -472,7 +472,7 @@ pub fn request_summary(target: &str, request: &ActionRequest, unit: TempUnit) ->
             _ => format!("Set {target} to neutral white"),
         },
         schema => {
-            let state = crate::protocol::summarize_payload(schema, payload);
+            let state = crate::payload::summarize_payload(schema, payload);
             if state.trim().is_empty() {
                 format!("Change {target}")
             } else {
@@ -701,7 +701,7 @@ fn plain_predicate(detail: &str) -> Option<String> {
                 split_top_level(inner).into_iter().map(plain_predicate).collect();
             let mut parts: Vec<String> = parts?
                 .into_iter()
-                .map(|part| crate::state::lowercase_first(&part))
+                .map(|part| crate::names::lowercase_first(&part))
                 .collect();
             // Two spellings of one state (a contact sensor's `open` and `contact`) read once.
             parts.dedup();
@@ -728,7 +728,7 @@ fn plain_predicate(detail: &str) -> Option<String> {
         let (start, end) = rest.split_once(" until ")?;
         let clock = |hm: &str| -> Option<String> {
             let (h, m) = hm.split_once(':')?;
-            Some(crate::state::format_time_12h(h.parse().ok()?, m.parse().ok()?))
+            Some(crate::names::format_time_12h(h.parse().ok()?, m.parse().ok()?))
         };
         let from = clock(start)?;
         if end == "None:None" {

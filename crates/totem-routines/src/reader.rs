@@ -23,8 +23,8 @@
 
 use serde_json::{Value, json};
 
-use crate::protocol::ThingRecord;
-use crate::state::{
+use crate::thing::ThingRecord;
+use crate::names::{
     format_time_12h, human_room_name, human_thing_name, is_home_thing, parent_prefix,
 };
 
@@ -3321,10 +3321,10 @@ impl Parser<'_> {
             _ => return None,
         };
         // The colour is the last word or two: `blue`, `warm white`.
-        let (colour, take) = crate::routine_model::NAMED_WHITES
+        let (colour, take) = crate::model::NAMED_WHITES
             .iter()
             .map(|(name, _)| ((*name).to_owned(), 2))
-            .chain(crate::routine_model::NAMED_COLOURS.iter().map(|(name, _)| ((*name).to_owned(), 1)))
+            .chain(crate::model::NAMED_COLOURS.iter().map(|(name, _)| ((*name).to_owned(), 1)))
             .find(|(name, n)| {
                 words.len() > lead + n && words[words.len() - n..].join(" ") == *name
             })?;
@@ -3338,7 +3338,7 @@ impl Parser<'_> {
             return None;
         }
         let target = self.lex.text(&toks[lead..end]);
-        let white = crate::routine_model::NAMED_WHITES.iter().any(|(name, _)| *name == colour);
+        let white = crate::model::NAMED_WHITES.iter().any(|(name, _)| *name == colour);
         let schemas: &[&str] = if white {
             &["color_temp@1", "color_temp.request@1"]
         } else {
@@ -3849,7 +3849,7 @@ fn title_word(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::ThingId;
+    use crate::thing::ThingId;
     use std::collections::BTreeMap;
 
     fn thing(n: u32, path: &str, emitted: &[&str], accepted: &[&str]) -> ThingRecord {

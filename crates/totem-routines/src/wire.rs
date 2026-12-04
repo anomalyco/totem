@@ -2,22 +2,24 @@
 //!
 //! [`compile`] writes a complete routine for the hub's routine engine, or says in plain words
 //! what stops it. [`read`] reads one back only when every part of it is something the editor
-//! can show and save again unchanged; anything else is left to the merge in `state.rs`, which
+//! can show and save again unchanged; anything else is left to the app's merge in `state.rs`, which
 //! keeps what the editor cannot show.
 
 use serde_json::{Value, json};
 
-use crate::routine_model::{
+use crate::model::{
     ActionRequest, CHANGE_HOLD_MS, DEFAULT_SUN_PATH, DeviceChange, MAX_SUN_OFFSET_MIN,
     MAX_WAIT_SECONDS, MIN_SUN_OFFSET_MIN, SUN_STATE_SCHEMA, SUN_TRANSITION_SCHEMA, TriggerSubject,
     change_hold, compose_transform, days_from_predicate, days_predicate,
     decompose_transform, script_delay, split_all, sun_before_from_predicate, sun_before_guard,
     sun_before_predicate,
 };
-use crate::state::{
-    ActionKind, DEFAULT_REQUEST_DEADLINE_MS, RoutineAction, RoutineCondition, RoutineSpec, State,
-    TriggerKind, human_thing_name, room_clause, routine_action_from_emit, resolve_action,
-    thing_label_for_path,
+use crate::Home;
+use crate::build::{resolve_action, routine_action_from_emit};
+use crate::names::{human_thing_name, room_clause, thing_label_for_path};
+use crate::spec::{
+    ActionKind, DEFAULT_REQUEST_DEADLINE_MS, RoutineAction, RoutineCondition, RoutineSpec,
+    TriggerKind,
 };
 
 /// Where a routine listens and what it checks before running.
@@ -45,7 +47,7 @@ enum Step {
 }
 
 /// The complete routine the hub runs for `spec`, or the sentence that says what stops it.
-pub fn compile(state: &State, spec: &RoutineSpec, id: &str, enabled: bool) -> Result<Value, String> {
+pub fn compile(home: &dyn Home, spec: &RoutineSpec, id: &str, enabled: bool) -> Result<Value, String> {
     let mut conditions = Vec::with_capacity(spec.conditions.len());
     for condition in &spec.conditions {
         if let Some(reason) = condition.unsupported_reason() {
@@ -56,8 +58,8 @@ pub fn compile(state: &State, spec: &RoutineSpec, id: &str, enabled: bool) -> Re
         })?);
     }
 
-    let trigger = trigger(state, spec)?;
-    let steps = steps(state, spec)?;
+    let trigger = trigger(home, spec)?;
+    let steps = steps(home, spec)?;
 
     // Everything up to the last wait or scene runs in the script; the rest after it.
     let last_scripted = steps
@@ -107,8 +109,8 @@ pub fn compile(state: &State, spec: &RoutineSpec, id: &str, enabled: bool) -> Re
 }
 
 /// What stops `spec` from being saved, as one sentence; `None` when it can be.
-pub fn save_blocker(state: &State, spec: &RoutineSpec) -> Option<String> {
-    compile(state, spec, "draft", true).err()
+pub fn save_blocker(home: &dyn Home, spec: &RoutineSpec) -> Option<String> {
+    compile(home, spec, "draft", true).err()
 }
 
 fn window_predicate(from_hour: u8, from_minute: u8, to_hour: u8, to_minute: u8) -> Value {
@@ -253,21 +255,21 @@ fn condition_from_value(value: &Value) -> Option<RoutineCondition> {
     }
 }
 
-fn first_thing_emitting<'a>(state: &'a State, schema: &str, room: Option<&str>) -> Option<&'a str> {
-    state
-        .things
+fn first_thing_emitting<'a>(home: &'a dyn Home, schema: &str, room: Option<&str>) -> Option<&'a str> {
+    home
+        .things()
         .iter()
         .find(|thing| {
             thing.schemas_emitted.iter().any(|s| s == schema)
                 && room.is_none_or(|room| {
-                    crate::state::human_room_name(&crate::state::parent_prefix(&thing.primary_path))
+                    crate::names::human_room_name(&crate::names::parent_prefix(&thing.primary_path))
                         .eq_ignore_ascii_case(room)
                 })
         })
         .map(|thing| thing.primary_path.as_str())
 }
 
-fn trigger(state: &State, spec: &RoutineSpec) -> Result<Trigger, String> {
+fn trigger(home: &dyn Home, spec: &RoutineSpec) -> Result<Trigger, String> {
     match spec.trigger_kind {
         TriggerKind::Sunset | TriggerKind::Sunrise => {
             let event = if spec.trigger_kind == TriggerKind::Sunset {
@@ -281,7 +283,7 @@ fn trigger(state: &State, spec: &RoutineSpec) -> Result<Trigger, String> {
             if spec.sunset_offset_min < MIN_SUN_OFFSET_MIN {
                 return Err(format!("Totem can start up to two hours before {event}."));
             }
-            let path = first_thing_emitting(state, SUN_STATE_SCHEMA, None).unwrap_or(DEFAULT_SUN_PATH);
+            let path = first_thing_emitting(home, SUN_STATE_SCHEMA, None).unwrap_or(DEFAULT_SUN_PATH);
             let days = days_predicate(spec.days);
             if spec.sunset_offset_min < 0 {
                 // Before the sun crosses the horizon: the sun's own report says when it will.
@@ -315,7 +317,7 @@ fn trigger(state: &State, spec: &RoutineSpec) -> Result<Trigger, String> {
             })
         }
         TriggerKind::TimeOfDay => {
-            let (target_kind, target_value) = match first_thing_emitting(state, "clock.tick@1", None) {
+            let (target_kind, target_value) = match first_thing_emitting(home, "clock.tick@1", None) {
                 Some(path) => ("exact_path", path.to_owned()),
                 None => ("path_glob", "/adapters/clock/**".to_owned()),
             };
@@ -338,7 +340,7 @@ fn trigger(state: &State, spec: &RoutineSpec) -> Result<Trigger, String> {
             })
         }
         TriggerKind::Motion => {
-            let path = first_thing_emitting(state, "motion@1", Some(&spec.room))
+            let path = first_thing_emitting(home, "motion@1", Some(&spec.room))
                 .ok_or_else(|| no_sensor("motion sensor", &spec.room))?;
             Ok(Trigger {
                 target_kind: "exact_path",
@@ -352,7 +354,7 @@ fn trigger(state: &State, spec: &RoutineSpec) -> Result<Trigger, String> {
             })
         }
         TriggerKind::VacantFor => {
-            let path = first_thing_emitting(state, "occupancy@1", Some(&spec.room))
+            let path = first_thing_emitting(home, "occupancy@1", Some(&spec.room))
                 .ok_or_else(|| no_sensor("presence sensor", &spec.room))?;
             Ok(Trigger {
                 target_kind: "exact_path",
@@ -376,7 +378,7 @@ fn trigger(state: &State, spec: &RoutineSpec) -> Result<Trigger, String> {
                     "Choose the person this routine listens to.".to_owned()
                 });
             };
-            if !state.things.iter().any(|thing| thing.primary_path == subject.path) {
+            if !home.things().iter().any(|thing| thing.primary_path == subject.path) {
                 return Err(format!("{} isn't on your hub any more. Choose another.", subject.label));
             }
             Ok(Trigger {
@@ -401,7 +403,7 @@ fn no_sensor(kind: &str, room: &str) -> String {
     }
 }
 
-fn steps(state: &State, spec: &RoutineSpec) -> Result<Vec<Step>, String> {
+fn steps(home: &dyn Home, spec: &RoutineSpec) -> Result<Vec<Step>, String> {
     let actions = spec.actions();
     let mut steps = Vec::with_capacity(actions.len());
     for (index, action) in actions.iter().enumerate() {
@@ -417,7 +419,7 @@ fn steps(state: &State, spec: &RoutineSpec) -> Result<Vec<Step>, String> {
             let Some(id) = action.target_path.as_deref().filter(|id| !id.trim().is_empty()) else {
                 return Err(format!("Choose a scene for action {}.", index + 1));
             };
-            if !state.scenes.is_empty() && !state.scenes.iter().any(|scene| scene.id == id) {
+            if home.knows_scenes() && !home.has_scene(id) {
                 return Err(format!(
                     "Choose a scene for action {}. {} isn't a scene on your hub any more.",
                     index + 1,
@@ -430,7 +432,7 @@ fn steps(state: &State, spec: &RoutineSpec) -> Result<Vec<Step>, String> {
                 "deadline_ms": DEFAULT_REQUEST_DEADLINE_MS
             })));
         } else {
-            steps.push(Step::Request(action_request(state, index, action)?));
+            steps.push(Step::Request(action_request(home, index, action)?));
         }
     }
     if !steps.iter().any(|step| matches!(step, Step::Request(_) | Step::Scene(_))) {
@@ -445,7 +447,7 @@ fn steps(state: &State, spec: &RoutineSpec) -> Result<Vec<Step>, String> {
 }
 
 /// The request for one action, or the sentence that names the action and what it is missing.
-fn action_request(state: &State, index: usize, action: &RoutineAction) -> Result<Value, String> {
+fn action_request(home: &dyn Home, index: usize, action: &RoutineAction) -> Result<Value, String> {
     let number = index + 1;
     let missing_device = || {
         let target = action.target.trim();
@@ -460,7 +462,7 @@ fn action_request(state: &State, index: usize, action: &RoutineAction) -> Result
             if action.notify_message.trim().is_empty() {
                 return Err(format!("Write the message for action {number}."));
             }
-            resolve_action(state, action).ok_or_else(|| {
+            resolve_action(home, action).ok_or_else(|| {
                 format!("Nothing on your hub can send notifications, so action {number} can't run.")
             })
         }
@@ -477,7 +479,7 @@ fn action_request(state: &State, index: usize, action: &RoutineAction) -> Result
             let path = action
                 .target_path
                 .as_deref()
-                .filter(|path| state.things.iter().any(|thing| thing.primary_path == *path))
+                .filter(|path| home.things().iter().any(|thing| thing.primary_path == *path))
                 .ok_or_else(missing_device)?;
             Ok(json!({
                 "kind": "emit_request",
@@ -490,7 +492,7 @@ fn action_request(state: &State, index: usize, action: &RoutineAction) -> Result
         ActionKind::Wait => Err(format!("Action {number} is a wait, not a request.")),
         ActionKind::Scene => Err(format!("Action {number} sets a scene, not one device.")),
         ActionKind::Light | ActionKind::Lock | ActionKind::Cover => {
-            resolve_action(state, action).ok_or_else(missing_device)
+            resolve_action(home, action).ok_or_else(missing_device)
         }
     }
 }

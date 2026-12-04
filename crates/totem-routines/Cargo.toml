@@ -1,0 +1,14 @@
+[package]
+name = "totem-routines"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+description = "Totem's routine sentences: reads a plain sentence against the home's devices and turns it into the routine the hub runs. Shared by the app and the totem command."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

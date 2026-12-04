@@ -8,7 +8,7 @@
 
 pub mod command;
 pub mod demo;
-pub mod format;
+pub use totem_routines::format;
 pub mod model;
 pub mod scenes;
 pub mod ui;
