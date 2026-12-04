@@ -51,7 +51,7 @@ use totem_adapter_voice::guard::{
     REPLY_ASK, REPLY_BLOCKED, REPLY_DONE, REPLY_NO_MATCH, REPLY_READ_ACCESS, REPLY_UNKNOWN,
 };
 use totem_adapter_voice::{
-    adapter_principal, voice_intent, voice_reply, voice_transcript, AgentFallbackConfig,
+    adapter_principal, voice_intent, voice_reply, voice_transcript, voice_wake, AgentFallbackConfig,
     AgentFallbackResponse, AudioClipStore, CapturedWake, CoverCommand, CriticalVoicePolicy,
     IntentAction, IntentAdapter, IntentConfig, IntentRoute, IntentTarget, MockSttBackend,
     MockTtsBackend, SpeakerClaim, SttAdapter, SttBackend, SttConfig, TargetKind, TtsAdapter,
@@ -184,9 +184,16 @@ fn register_request_schemas(harness: &TestHarness) {
 /// with wakes would fire before the downstream stages have subscribed. This source instead
 /// blocks until [`GatedWakeSource::push`] is called, which makes every test independent of
 /// adapter start-up ordering.
+///
+/// It also reports when the satellite has come back for another wake after taking every queued
+/// one ([`GatedWakeSource::wait_until_drained`]). The satellite only asks for the next wake once
+/// it has finished with the previous one, emitting it or dropping it, so from then on no wake
+/// already pushed can still reach the bus.
 struct GatedWakeSource {
     queue: Mutex<VecDeque<CapturedWake>>,
     notify: Notify,
+    /// `true` while the satellite is waiting on an empty queue. Written under the queue lock.
+    drained: watch::Sender<bool>,
 }
 
 impl GatedWakeSource {
@@ -194,13 +201,27 @@ impl GatedWakeSource {
         Self {
             queue: Mutex::new(VecDeque::new()),
             notify: Notify::new(),
+            drained: watch::Sender::new(false),
         }
     }
 
     /// Queues one wake and wakes the satellite loop.
     fn push(&self, wake: CapturedWake) {
-        self.queue.lock().push_back(wake);
+        {
+            let mut queue = self.queue.lock();
+            queue.push_back(wake);
+            self.drained.send_replace(false);
+        }
         self.notify.notify_one();
+    }
+
+    /// Waits until the satellite has taken every pushed wake and asked for another.
+    async fn wait_until_drained(&self) {
+        let mut drained = self.drained.subscribe();
+        tokio::time::timeout(BUS_TIMEOUT, drained.wait_for(|drained| *drained))
+            .await
+            .expect("the satellite finishes with every pushed wake")
+            .expect("the wake source outlives the test");
     }
 }
 
@@ -211,7 +232,14 @@ impl WakeSource for GatedWakeSource {
         mut shutdown: watch::Receiver<bool>,
     ) -> totem_adapter_voice::VoiceResult<Option<CapturedWake>> {
         loop {
-            let next = { self.queue.lock().pop_front() };
+            let next = {
+                let mut queue = self.queue.lock();
+                let next = queue.pop_front();
+                if next.is_none() {
+                    self.drained.send_replace(true);
+                }
+                next
+            };
             if let Some(wake) = next {
                 return Ok(Some(wake));
             }
@@ -2312,8 +2340,25 @@ async fn a_burst_of_wakes_drives_only_one_transcript() {
     }
 
     next_intent_with_route(harness, IntentRoute::LocalFast, BUS_TIMEOUT).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
 
+    // Once the satellite asks for a fourth wake it has emitted or dropped all three, so the
+    // number of `voice.wake@1` on the bus is final. The bus hands an emitted event to every
+    // subscriber's queue inside `emit`, so the harness already holds each one: a zero budget
+    // only drains what is queued and never waits for more.
+    pipeline.source.wait_until_drained().await;
+    harness
+        .next_fact_matching(SATELLITE_PATH, voice_wake(), BUS_TIMEOUT)
+        .await
+        .expect("the accepted wake reached the bus");
+    assert!(
+        harness
+            .next_fact_matching(SATELLITE_PATH, voice_wake(), Duration::ZERO)
+            .await
+            .is_err(),
+        "a burst of wakes inside the minimum interval must put exactly one wake on the bus"
+    );
+
+    // With one wake on the bus and its intent already answered, nothing is left in flight.
     assert_eq!(
         pipeline.stt.calls(),
         1,
