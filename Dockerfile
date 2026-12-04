@@ -44,8 +44,10 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
-COPY rust-toolchain.toml ./
+COPY rust-toolchain.toml Cargo.toml ./
 COPY apps/totem-ui ./apps/totem-ui
+# The app's path dependencies outside its own folder, and the root manifest they inherit from.
+COPY crates/totem-routines ./crates/totem-routines
 
 # The web build needs the wasm target and wasm-bindgen at the version in the app's Cargo.lock.
 RUN rustup target add wasm32-unknown-unknown \
