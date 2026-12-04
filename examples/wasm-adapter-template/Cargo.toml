@@ -33,6 +33,11 @@ totem-adapter-sdk = { path = "../../crates/totem-adapter-sdk" }
 totem-registry = { path = "../../crates/totem-registry" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
+# The SDK's export shims expand `unsafe`, so the crate denies it and allows it only on the
+# module in `src/guest.rs` that expands them.
+[lints.rust]
+unsafe_code = "deny"
+
 [profile.release]
 opt-level = "s"
 lto = true

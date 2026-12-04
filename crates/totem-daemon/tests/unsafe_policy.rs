@@ -26,7 +26,7 @@ const DENY_INSTEAD_OF_FORBID: &[(&str, &str)] = &[
     ),
     (
         "examples/wasm-adapter-template/Cargo.toml",
-        "a guest adapter expands the SDK's export shims, which are unsafe; `totem dev adapter new` writes this manifest byte for byte, so the template denies in src/lib.rs",
+        "a guest adapter expands the SDK's export shims, which are unsafe",
     ),
 ];
 
@@ -103,24 +103,15 @@ fn verdict(root: &Path, relative: &str) -> Result<(), String> {
         };
     }
 
-    if let Some((_, _reason)) = DENY_INSTEAD_OF_FORBID
+    if DENY_INSTEAD_OF_FORBID
         .iter()
-        .find(|(path, _)| *path == relative)
+        .any(|(path, _)| *path == relative)
     {
-        if unsafe_level(lookup(&manifest, &["lints", "rust", "unsafe_code"])).as_deref()
-            == Some("deny")
-        {
-            return Ok(());
-        }
-        let lib = root.join(relative).with_file_name("src").join("lib.rs");
-        let source = std::fs::read_to_string(&lib).unwrap_or_default();
-        return if source.contains("#![deny(unsafe_code)]") {
+        let level = unsafe_level(lookup(&manifest, &["lints", "rust", "unsafe_code"]));
+        return if level.as_deref() == Some("deny") {
             Ok(())
         } else {
-            Err(
-                "a named exception must still deny unsafe code, in [lints.rust] or src/lib.rs"
-                    .into(),
-            )
+            Err("a named exception must still deny unsafe code in [lints.rust]".into())
         };
     }
 
