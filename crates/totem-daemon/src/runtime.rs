@@ -1161,6 +1161,10 @@ impl DaemonRuntime {
         // root grants so root's grants cover all restored mounts cleanly (H2).
         let restore_report = restore_state_into_bus(state_store.as_ref(), bus.as_ref())?;
         bootstrap_root_grants(&bus)?;
+        // The owner sees every device the moment it appears, locks and alarms included: asking
+        // the owner to approve their own look would only ever hide it. Acting on a new lock
+        // still asks; members and agents keep needing an approval even to read one.
+        bus.grants().allow_reading_new_critical(PrincipalId::root());
 
         // S1-01: every principal restored from durable state must be unable to passively
         // observe ephemeral setup steps, exactly like root and freshly authenticated callers.
@@ -1803,6 +1807,12 @@ async fn start_flow_adapter(
         .with_manager(PrincipalId::root());
     let adapter =
         Arc::new(FlowEngineAdapter::new(config).map_err(|err| adapter_failed("flow", err))?);
+    // The routines engine starts before the integrations mount their devices, so every lock,
+    // garage door, cover, valve and alarm is newly mounted to its grants. It must still read
+    // their state for triggers and conditions ("when the front door unlocks", "only if the
+    // garage is closed"). Reading is all this allows: its requests to act on them keep the
+    // newly-mounted protection, so an unlock still waits for a person's approval.
+    grants.allow_reading_new_critical(adapter.manifest().principal.clone());
     let principal =
         start_guarded_root_adapter(supervisor, grants, Arc::clone(&adapter) as Arc<dyn Adapter>)?;
     wait_adapter_ready(supervisor, &principal, adapter.wait_ready(), "flow").await?;

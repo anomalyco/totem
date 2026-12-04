@@ -165,6 +165,10 @@ impl TestHarness {
         // when specifically testing fail-closed policy-absent behavior.
         bus.grants().set_policy_active(true);
 
+        // As on a hub, the owner (root) reads every Thing the moment it is mounted, protected
+        // ones included; acting on a new protected Thing still asks.
+        bus.grants().allow_reading_new_critical(root.clone());
+
         // Passive observer capturing every event on the bus without interfering with routing.
         let observer_route = Route::observer(
             root,

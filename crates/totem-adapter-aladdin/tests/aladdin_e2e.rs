@@ -474,14 +474,21 @@ async fn a_dynamically_discovered_door_emits_and_accepts_a_root_command_once_pin
         .emit_clock_tick("/adapters/clock/aladdin-poll", "aladdin-poll", 2)
         .expect("clock tick 2");
 
-    let fact = harness
-        .next_fact_matching(
-            "/aladdin/doors/bay-2",
-            schemas::cover(),
-            Duration::from_secs(5),
-        )
-        .await
-        .expect("pinned critical door must emit a cover fact");
+    // The integration owns the door, so it already reported the closed state it found when it
+    // mounted it; the change it observes next is the open one.
+    let fact = loop {
+        let fact = harness
+            .next_fact_matching(
+                "/aladdin/doors/bay-2",
+                schemas::cover(),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("pinned critical door must emit a cover fact");
+        if fact.payload["state"] == "open" {
+            break fact;
+        }
+    };
     assert_eq!(fact.payload["state"], "open");
     assert_eq!(fact.payload["position"], 1.0);
 

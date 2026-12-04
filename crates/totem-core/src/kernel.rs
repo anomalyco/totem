@@ -822,6 +822,9 @@ pub struct KernelGrantState {
     child_principals: HashMap<PrincipalId, Vec<PrincipalId>>,
     /// Maps child principal -> parent principal for runtime full-ancestry evaluation (H1).
     parent_of: HashMap<PrincipalId, PrincipalId>,
+    /// Principals the host trusts to read newly mounted Critical Things (see
+    /// [`critical_protects`]). Only the host adds to it; no grant or manifest can.
+    new_critical_readers: std::collections::BTreeSet<PrincipalId>,
 }
 
 impl Default for KernelGrantState {
@@ -853,6 +856,7 @@ impl KernelGrantState {
             derived_grants: HashMap::new(),
             child_principals: HashMap::new(),
             parent_of: HashMap::new(),
+            new_critical_readers: std::collections::BTreeSet::new(),
         }
     }
 
@@ -993,6 +997,18 @@ impl KernelGrantState {
     /// Marks whether a policy adapter / approval handler is currently active.
     pub fn set_policy_active(&mut self, active: bool) {
         self.policy_active = active;
+    }
+
+    /// Lets `principal` read (only read) Critical Things mounted after its grants were written,
+    /// under those grants (see [`critical_protects`]). For the host's own parts that must see every
+    /// Thing, never for people, agents or other adapters.
+    pub fn allow_reading_new_critical(&mut self, principal: PrincipalId) {
+        self.new_critical_readers.insert(principal);
+    }
+
+    /// Whether `principal` was let read newly mounted Critical Things.
+    pub fn reads_new_critical(&self, principal: &PrincipalId) -> bool {
+        self.new_critical_readers.contains(principal)
     }
 
     /// Returns `true` if `principal` is a registered policy adapter.
@@ -1610,7 +1626,8 @@ impl KernelGrantState {
             && winner.effect == GrantEffect::Allow
             && !winner.target.is_thing_pinned()
             && is_newly_mounted
-            && (critical_protects_action(req.action, req.schema_safety) || !winner.follow_new);
+            && (critical_protects(req.action, req.schema_safety, self.reads_new_critical(req.principal))
+                || !winner.follow_new);
 
         if winner.effect == GrantEffect::Ask || downgraded_to_ask {
             if !self.policy_active {
@@ -2364,17 +2381,18 @@ pub fn prepare_dispatched_copy(bus_id: &BusId, event: &Event) -> Event {
 }
 
 /// Whether the newly-mounted-Thing protection on a `SafetyClass::Critical` schema applies to
-/// `action` (C1, H3).
+/// `action` by a principal (C1, H3).
 ///
 /// The protection exists so that a broad grant written before a Critical Thing existed never
-/// lets anyone *act* on it, or speak for it, without a human deciding first: an unpinned
-/// `Allow` becomes an `Ask` that a human approves. A `Receive` is a delivery, and a delivery
-/// cannot wait on an approval, so an `Ask` there would only ever mean a silent `Deny`: an
-/// observer allowed to read everything would see every Thing except the Critical ones.
-/// Reading is therefore left to the grant itself (its own `follow_new` still applies), while
-/// `Request`, `Emit`, `Mount`, `Approve` and `RegisterSchema` keep the downgrade as before.
-pub fn critical_protects_action(action: BusAction, safety: SafetyClass) -> bool {
-    safety == SafetyClass::Critical && action != BusAction::Receive
+/// lets anyone read it, act on it or speak for it without a person deciding first: an
+/// unpinned `Allow` becomes an `Ask`. It applies to every principal and every action, with one
+/// exception the host opts into by name ([`KernelGrantState::allow_reading_new_critical`]): a
+/// principal the host trusts to *read* every Thing, such as the hub's own routines engine,
+/// may `Receive` a newly mounted Critical Thing under its grant (whose own `follow_new` still
+/// applies). Acting on it (`Request`), speaking for it (`Emit`), `Mount`, `Approve` and
+/// `RegisterSchema` keep the protection for everyone.
+pub fn critical_protects(action: BusAction, safety: SafetyClass, reads_new_critical: bool) -> bool {
+    safety == SafetyClass::Critical && !(action == BusAction::Receive && reads_new_critical)
 }
 
 // ---------------------------------------------------------------------------
@@ -3732,6 +3750,8 @@ pub enum KernelInput {
     UnregisterPolicyPrincipal { principal: PrincipalId },
     /// Mark whether an approval handler is currently active.
     SetPolicyActive { active: bool },
+    /// Let the host's own `principal` read newly mounted Critical Things (only read).
+    AllowReadingNewCritical { principal: PrincipalId },
     /// Add a grant, deriving authority from `grant.issued_by`.
     AddGrant { grant: Grant },
     /// Add a grant, deriving `issued_by` strictly from `actor` (M2).
@@ -4846,6 +4866,9 @@ fn apply_input(
         }
         KernelInput::SetPolicyActive { active } => {
             state.grants.set_policy_active(active);
+        }
+        KernelInput::AllowReadingNewCritical { principal } => {
+            state.grants.allow_reading_new_critical(principal);
         }
         KernelInput::AddGrant { grant } => {
             // The stamp advances the virtual clock past the grant, so a mount in the same

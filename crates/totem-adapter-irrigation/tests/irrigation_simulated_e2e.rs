@@ -376,11 +376,11 @@ async fn a_controller_polls_mounts_and_runs_a_zone() {
     let _handle = harness.mount_app(app).await.expect("mount the adapter");
     pin_critical_surfaces(&harness);
 
-    // The first poll could not publish (nothing was pinned yet); the next poll republishes.
+    // The integration reports each zone it owns as soon as it mounts it.
     let idle = harness
         .next_fact_matching(zone_path(1), schema_name(VALVE_SCHEMA_TAG), FACT_TIMEOUT)
         .await
-        .expect("a republished zone fact");
+        .expect("a zone fact");
     assert_eq!(idle.payload["active"], json!(false));
     assert_eq!(idle.payload["in_use"], json!(false));
     assert_eq!(idle.payload["valve_type"], json!("irrigation"));

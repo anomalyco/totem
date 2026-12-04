@@ -424,7 +424,7 @@ fn path_glob_grant_downgrades_newly_mounted_critical_thing_to_ask() {
 }
 
 #[test]
-fn reading_a_newly_mounted_critical_thing_follows_the_grant_while_acting_still_asks() {
+fn only_a_reader_the_host_names_reads_a_newly_mounted_critical_thing_and_acting_still_asks() {
     let bus = EventBus::new("bus-critical-read");
     bus.grants().set_policy_active(true);
     let reader = principal("/adapters/routines");
@@ -444,6 +444,17 @@ fn reading_a_newly_mounted_critical_thing_follows_the_grant_while_acting_still_a
             ))
             .unwrap();
     }
+    let member = principal("/principals/member");
+    bus.grants()
+        .add_grant(Grant::new(
+            member.clone(),
+            BusAction::Receive,
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Any,
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ))
+        .unwrap();
     // The lock appears after every grant above was written.
     let lock = bus
         .paths()
@@ -470,7 +481,16 @@ fn reading_a_newly_mounted_critical_thing_follows_the_grant_while_acting_still_a
         })
     };
 
-    // Reading the lock's state is a delivery: it follows the grant.
+    // By default even reading a lock that appeared after the grant needs a person first.
+    assert!(matches!(
+        check(&reader, BusAction::Receive),
+        GrantDecision::Ask {
+            reason: AskReason::NewThingOnProtectedGrant,
+            ..
+        }
+    ));
+    // The host lets its own routines engine read every device; only reading changes.
+    bus.grants().allow_reading_new_critical(reader.clone());
     assert!(matches!(
         check(&reader, BusAction::Receive),
         GrantDecision::Allow { .. }
@@ -486,8 +506,15 @@ fn reading_a_newly_mounted_critical_thing_follows_the_grant_while_acting_still_a
         ));
     }
 
-    // A reader whose grant opts out of following new things still does not see it.
+    // A principal the host did not name still needs a person to read it.
+    assert!(!matches!(
+        check(&member, BusAction::Receive),
+        GrantDecision::Allow { .. }
+    ));
+
+    // A named reader whose grant opts out of following new things still does not see it.
     let strict = principal("/agents/strict-reader");
+    bus.grants().allow_reading_new_critical(strict.clone());
     bus.grants()
         .add_grant(
             Grant::new(
@@ -633,9 +660,10 @@ fn an_owner_reports_its_own_new_critical_thing_and_no_one_else_can() {
 }
 
 #[test]
-fn only_receive_is_exempt_from_the_critical_new_thing_rule() {
-    use totem_core::critical_protects_action;
+fn only_reading_by_a_named_reader_is_exempt_from_the_critical_new_thing_rule() {
+    use totem_core::critical_protects;
     for action in [
+        BusAction::Receive,
         BusAction::Emit,
         BusAction::Request,
         BusAction::Spawn,
@@ -643,19 +671,14 @@ fn only_receive_is_exempt_from_the_critical_new_thing_rule() {
         BusAction::Approve,
         BusAction::RegisterSchema,
     ] {
-        assert!(
-            critical_protects_action(action, SafetyClass::Critical),
+        assert!(critical_protects(action, SafetyClass::Critical, false), "{action:?}");
+        assert_eq!(
+            critical_protects(action, SafetyClass::Critical, true),
+            action != BusAction::Receive,
             "{action:?}"
         );
     }
-    assert!(!critical_protects_action(
-        BusAction::Receive,
-        SafetyClass::Critical
-    ));
-    assert!(!critical_protects_action(
-        BusAction::Request,
-        SafetyClass::Standard
-    ));
+    assert!(!critical_protects(BusAction::Request, SafetyClass::Standard, false));
 }
 
 // ============================================================================
