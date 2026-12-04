@@ -849,6 +849,7 @@ fn project_readings(facts: &Facts<'_>, p: &mut Projection, lead: bool) {
     }
     let temperature = facts
         .num("temperature", "celsius")
+        .or_else(|| facts.num("weather", "temperature_c"))
         .or_else(|| facts.num("weather", "temperature_celsius"));
     if let Some(celsius) = temperature {
         p.set("temperature_celsius", celsius);
@@ -858,6 +859,7 @@ fn project_readings(facts: &Facts<'_>, p: &mut Projection, lead: bool) {
     }
     let humidity = facts
         .num("humidity", "percent")
+        .or_else(|| facts.num("weather", "humidity_pct"))
         .or_else(|| facts.num("weather", "humidity_percent"));
     if let Some(percent) = humidity {
         p.set("humidity_percent", percent);
@@ -869,6 +871,23 @@ fn project_readings(facts: &Facts<'_>, p: &mut Projection, lead: bool) {
         p.set("condition", condition);
         if lead {
             p.part(sentence_word(condition));
+        }
+    }
+    if let Some(above) = facts.bool("sun", "above_horizon") {
+        p.set("above_horizon", above);
+        if lead {
+            p.part(if above {
+                "Above the horizon"
+            } else {
+                "Below the horizon"
+            });
+        }
+        if let Some(elevation) = facts.num("sun", "elevation") {
+            let degrees = elevation.round();
+            p.set("elevation_degrees", degrees);
+            if lead {
+                p.part(format!("{}°", number_text(degrees)));
+            }
         }
     }
     if let Some(lux) = facts.num("illuminance", "lux") {
@@ -1352,6 +1371,56 @@ mod tests {
         );
         assert_eq!(numbers.summary, "Cool, 23.5 °C");
         assert_eq!(numbers.state["mode"], json!("cool"));
+    }
+
+    #[test]
+    fn the_sun_reports_where_it_is() {
+        let sun = record("/astronomy/sun", &["sun@1", "sun.transition@1"], &[], None);
+        let up = device(
+            &sun,
+            &[(
+                "sun",
+                json!({"elevation": 34.27, "azimuth": 181.5, "above_horizon": true}),
+            )],
+        );
+        assert_eq!(up.summary, "Above the horizon, 34°");
+        assert_eq!(up.state.get("above_horizon"), Some(&json!(true)));
+        assert_eq!(up.state.get("elevation_degrees"), Some(&json!(34.0)));
+        assert!(up.available);
+
+        let down = device(
+            &sun,
+            &[(
+                "sun",
+                json!({"elevation": -12.6, "azimuth": 290.0, "above_horizon": false}),
+            )],
+        );
+        assert_eq!(down.summary, "Below the horizon, -13°");
+
+        assert_eq!(device(&sun, &[]).summary, NO_DATA);
+    }
+
+    #[test]
+    fn weather_reports_the_fields_the_weather_integration_sends() {
+        let weather = record("/weather/home", &["weather@1"], &[], None);
+        assert_eq!(derive_kind(&weather), DeviceKind::Sensor);
+        let w = device(
+            &weather,
+            &[(
+                "weather",
+                json!({
+                    "condition": "cloudy",
+                    "temperature_c": 7.3,
+                    "humidity_pct": 81.0,
+                    "wind_mps": 4.1,
+                    "hourly_forecast": []
+                }),
+            )],
+        );
+        assert_eq!(w.summary, "7.3 °C, 81%, Cloudy");
+        assert_eq!(w.state.get("temperature_celsius"), Some(&json!(7.3)));
+        assert_eq!(w.state.get("humidity_percent"), Some(&json!(81.0)));
+        assert_eq!(w.state.get("condition"), Some(&json!("cloudy")));
     }
 
     #[test]
