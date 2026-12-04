@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "Totem integration for Google Nest thermostats, cameras and doorbells."
 
+[package.metadata.totem]
+stacks-on = ["totem-adapter-camera"]
+
 [features]
 default = ["host"]
 host = [

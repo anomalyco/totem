@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "Totem integration for Sonos speakers on your home network."
 
+[package.metadata.totem]
+stacks-on = ["totem-adapter-media"]
+
 [features]
 default = ["host"]
 host = ["dep:async-trait", "dep:axum", "dep:reqwest", "dep:tokio"]

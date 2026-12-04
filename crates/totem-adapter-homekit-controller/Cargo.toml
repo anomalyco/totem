@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "Totem integration that pairs with HomeKit accessories and controls them."
 
+[package.metadata.totem]
+stacks-on = ["totem-adapter-homekit"]
+
 [dependencies]
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 parking_lot.workspace = true

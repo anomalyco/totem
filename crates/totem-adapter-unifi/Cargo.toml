@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "Totem integration that reads UniFi Wi-Fi presence and UniFi Protect cameras."
 
+[package.metadata.totem]
+stacks-on = ["totem-adapter-camera", "totem-adapter-presence"]
+
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true

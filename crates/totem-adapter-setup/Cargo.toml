@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "Step-by-step pairing for Totem integrations, with passwords saved straight to the vault."
 
+[package.metadata.totem]
+stacks-on = ["totem-adapter-discovery", "totem-adapter-homekit-controller", "totem-adapter-hue", "totem-adapter-lutron"]
+
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true

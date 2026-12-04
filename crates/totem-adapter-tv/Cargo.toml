@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "Totem integration for LG, Samsung, Sony and Roku televisions on your home network."
 
+[package.metadata.totem]
+stacks-on = ["totem-adapter-media"]
+
 [features]
 default = ["host"]
 host = [

@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "Totem integration that reads motion and detections from Frigate and Reolink cameras."
 
+[package.metadata.totem]
+stacks-on = ["totem-adapter-camera"]
+
 [dependencies]
 chrono.workspace = true
 parking_lot.workspace = true

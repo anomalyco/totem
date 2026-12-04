@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "Totem integration for Apple TV and AirPlay 2 devices on your home network."
 
+[package.metadata.totem]
+stacks-on = ["totem-adapter-media"]
+
 [features]
 default = ["host"]
 host = ["dep:async-trait", "dep:reqwest", "dep:tokio"]
