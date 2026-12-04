@@ -240,6 +240,14 @@ impl AladdinConfig {
     /// Defaults: name `aladdin`, owned prefix `/aladdin`, clock glob `/adapters/clock/**`, no
     /// initial doors, a ten second request timeout, and [`AladdinApiMode::LegacyRest`].
     ///
+    /// `secret_handle` names the credential the vault seals for this adapter's principal under
+    /// the handle's bare name: `secret://aladdin_oauth` is the secret `aladdin_oauth`. A `/` is
+    /// not a legal secret-name byte, so a path-shaped name such as `adapters/aladdin/oauth` is
+    /// refused by the egress broker. In [`AladdinApiMode::GenieOAuth2`] the handle names a
+    /// vault-brokered OAuth2 credential, which the host refreshes and injects as
+    /// `Authorization: Bearer`; with no credential registered for it a poll fails closed with
+    /// `auth_unavailable` and no request is made.
+    ///
     /// # Errors
     ///
     /// [`RuntimeError::InvalidBinding`] when the base URL is not an `http`/`https` origin the
