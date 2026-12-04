@@ -23,13 +23,46 @@
      Problem   hue: could not connect: nothing is answering at that address (retrying in 5s)
    ```
 
-3. **Look at Settings, Integrations in the app.** Each integration shows Working, Reconnecting
-   with the reason, or Turned off.
+3. **Look at Settings > Integrations in the app**, or run `totem integrations`. Each
+   integration says how it is doing, with the reason when something is wrong. The words are
+   explained [below](#what-the-integration-states-mean).
+
+   ```sh
+   totem integrations
+   ```
+
+   ```text
+   Integration       State     Detail
+   Device discovery  Running
+   MQTT              Retrying  Could not connect: the device did not answer in time
+   ```
+
+## What the integration states mean
+
+| In the app | In `totem` | What it means |
+| --- | --- | --- |
+| Starting | Starting | The integration was added a moment ago, or the hub is starting. |
+| Working | Running | Connected, and its devices report. |
+| Reconnecting | Retrying | It cannot reach its device or service. The reason is shown beside it. The hub tries again after 5 seconds, then 10, 20 and so on, up to every 5 minutes. |
+| Not working | Not working | It could not start, or stopped with an error. The reason is shown beside it, and the hub tries again. |
+| Turned off | Stopped | You turned it off. Its settings are kept. |
+
+An integration that is not working never stops the hub or the other integrations. `totem status`
+and the app's Home screen tell you when one needs attention:
+
+```text
+Hub           Totem 0.1.0 at http://127.0.0.1:8787
+Status        Running, something needs attention
+Integrations  2 integrations, 1 not working
+Devices       0 devices in 0 rooms
+Approvals     Nothing waiting
+Problem       MQTT: Could not connect: the device did not answer in time
+```
 
 ## Logs
 
 - Run from a terminal: the hub writes to the terminal, one line per message:
-  `13:35:00 WARN  Philips Hue stopped working: ...`
+  `15:18:40 WARN  MQTT is not working: Could not connect: the device did not answer in time. It keeps trying on its own`
 - Service install: `journalctl -u totem -f`
 - Docker: `docker compose logs -f totem`
 
@@ -87,25 +120,27 @@ Problem in totem.toml
   Fix: move the value into an environment variable and write ${NAME} here, or save it with `totemd vault seal-secret` and write its secret:// handle here
 ```
 
-### An integration keeps retrying
+### An integration is not working
 
 The hub keeps running and tries again after 5 seconds, then 10, 20 and so on, up to every 5
-minutes. Common reasons:
+minutes. Fix the cause, and it recovers on its own. For an integration added from the app,
+select it in **Settings > Integrations** and choose **Change settings** to correct its address.
+Common reasons:
 
 - **Could not connect: nothing is answering at that address.** The device is off, or the address
-  in your configuration is wrong. Give the device a fixed address in your router.
+  you gave is wrong. Give the device a fixed address in your router.
 - **Could not connect: the device did not answer in time.** Wrong address, or a firewall between
   the hub and the device.
 - **A saved sign-in it needs is missing from the vault.** Save it with `totemd vault seal-secret`,
   using the name after `secret://` and the integration's `/adapters/<name>`, then restart.
 - **The device refused the saved sign-in.** The key or password is wrong or was reset. Save it
   again.
-- **Cannot read ... (set in [lutron] ca_cert_path): it does not exist.** A file the integration
-  needs is missing, or the hub's user cannot read it.
-- **An error that mentions "exfiltration triangle" or "internet egress".** The integration's
-  address is not on your home network. Device integrations accept only home network addresses
-  (such as `192.168.x.x`, `10.x.x.x` or `172.16.x.x` to `172.31.x.x`). Fix `allowed_cidrs` and the
-  device address.
+- **Its address is not on your home network, so the hub will not send its saved key there.**
+  Device integrations accept only home network addresses (such as `192.168.x.x`, `10.x.x.x` or
+  `172.16.x.x` to `172.31.x.x`). Fix the device address, and `allowed_cidrs` if you set it in the
+  configuration file.
+- **The bridge did not see the button press.** While pairing Philips Hue or Lutron Caseta, press
+  the button on the bridge, then select **Continue** within the time the app gives.
 
 ### The browser shows "Totem is running" and "The web app is not installed"
 
@@ -133,10 +168,11 @@ Docker, also publish the port on all interfaces (see [Install with Docker](insta
 `systemctl status totem` shows the exit code. Code 2 is a configuration problem and systemd does
 not retry it: run `sudo -u totem totemd check --config /etc/totem/totem.toml`.
 
-### MQTT shows as working while the server is down
+### Some devices of an integration do not answer
 
-The MQTT integration reconnects on its own and does not report itself as failed. The log says
-`MQTT transport disconnected` once a minute while it is down.
+When one device of several stops answering, the integration stays **Working** in the app and
+says how many are not answering, such as "1 of 2 devices is not answering". Check that device's
+power and address.
 
 ## Still stuck
 
