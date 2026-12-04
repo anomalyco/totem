@@ -370,43 +370,67 @@ impl Form {
     }
 }
 
-/// How a catalog category reads as a heading.
-pub fn category_label(category: &str) -> String {
-    match category {
-        "" | "other" => "Other".to_owned(),
-        "lights" => "Lights".to_owned(),
-        "climate" => "Climate".to_owned(),
-        "security" => "Security".to_owned(),
-        "sensors" => "Sensors".to_owned(),
-        "media" => "Media".to_owned(),
-        "energy" => "Energy".to_owned(),
-        "weather" => "Weather".to_owned(),
-        "bridges" | "hubs" => "Bridges and hubs".to_owned(),
-        "radios" | "protocols" => "Radios".to_owned(),
-        "network" => "Network".to_owned(),
-        "apple" | "homekit" => "Apple Home".to_owned(),
-        other => {
-            let spaced = other.replace(['_', '-'], " ");
-            let mut chars = spaced.chars();
-            chars
-                .next()
-                .map(|c| c.to_uppercase().chain(chars).collect())
-                .unwrap_or_default()
-        }
+/// The picker's categories, in the order they are shown, with their headings. Anything the
+/// app does not place lands in "Other", last.
+pub const CATEGORIES: &[(&str, &str)] = &[
+    ("lights", "Lights and switches"),
+    ("climate", "Climate"),
+    ("doors", "Locks and doors"),
+    ("security", "Security"),
+    ("cameras", "Cameras"),
+    ("media", "Media"),
+    ("energy", "Energy"),
+    ("sensors", "Sensors"),
+    ("hubs", "Bridges and hubs"),
+    ("appliances", "Appliances"),
+    ("system", "System"),
+];
+
+/// Where an integration sits in the picker. The hub's own categories are broad (a camera is
+/// "security", a robot vacuum "other"), so every integration the hub lists is placed by id;
+/// one the app does not know yet falls back to the hub's category.
+pub fn category_of(entry: &CatalogEntry) -> &'static str {
+    match entry.id.as_str() {
+        "hue" | "lutron" | "insteon" | "shelly" | "tplink" | "wled" | "lifx" | "tuya" | "sonoff"
+        | "meross" | "govee" | "adaptive_lighting" => "lights",
+        "hvac" | "nest" => "climate",
+        "aladdin" => "doors",
+        "alarm" | "unifi" => "security",
+        "camera" | "frigate" => "cameras",
+        "media" | "sonos" | "appletv" | "cast" | "tv" => "media",
+        "energy" | "solar" | "ev" | "ups" | "powercalc" => "energy",
+        "weather" | "esphome" | "ble" | "presence" | "room_presence" => "sensors",
+        "ha_bridge" | "homekit" | "homekit_controller" | "mqtt" | "zwave" | "zigbee" | "matter"
+        | "federation" => "hubs",
+        "vacuum" | "bambu" | "irrigation" => "appliances",
+        "sun" | "http" | "notify" | "calendar" | "voice" | "scheduler" => "system",
+        _ => match entry.category.as_str() {
+            "lights" => "lights",
+            "climate" => "climate",
+            "security" => "security",
+            "media" => "media",
+            "energy" => "energy",
+            "sensors" => "sensors",
+            "hubs" | "bridges" => "hubs",
+            _ => "other",
+        },
     }
 }
 
-/// Where a category sorts: the common ones first, then the rest by name, "Other" last.
-fn category_rank(category: &str) -> (u8, String) {
-    const ORDER: &[&str] = &[
-        "lights", "climate", "security", "sensors", "media", "energy", "bridges", "hubs",
-        "radios", "protocols", "network", "apple", "homekit", "weather",
-    ];
-    match ORDER.iter().position(|c| *c == category) {
-        Some(i) => (i as u8, String::new()),
-        None if category.is_empty() || category == "other" => (u8::MAX, String::new()),
-        None => (ORDER.len() as u8, category.to_owned()),
-    }
+/// How a category reads as a heading.
+pub fn category_label(category: &str) -> &'static str {
+    CATEGORIES
+        .iter()
+        .find(|(id, _)| *id == category)
+        .map_or("Other", |(_, label)| label)
+}
+
+/// Where a category sorts: in [`CATEGORIES`] order, "Other" last.
+fn category_rank(category: &str) -> usize {
+    CATEGORIES
+        .iter()
+        .position(|(id, _)| *id == category)
+        .unwrap_or(CATEGORIES.len())
 }
 
 /// `true` when every word of `query` appears in the entry's name, summary or category.
@@ -415,7 +439,7 @@ pub fn matches(entry: &CatalogEntry, query: &str) -> bool {
         "{} {} {} {}",
         entry.name,
         entry.summary,
-        category_label(&entry.category),
+        category_label(category_of(entry)),
         entry.id
     )
     .to_lowercase();
@@ -437,7 +461,7 @@ pub struct PickerList<'a> {
     pub groups: Vec<(String, Vec<&'a CatalogEntry>)>,
     /// Not added, and set up only in the hub's config file, sorted by name.
     pub file_only: Vec<&'a CatalogEntry>,
-    /// The hub's reason shared by most of `file_only`, said once above them.
+    /// The hub's reason shared by several of `file_only`, said once above them.
     pub file_only_reason: Option<String>,
 }
 
@@ -474,8 +498,11 @@ pub fn picker_list<'a>(entries: &'a [CatalogEntry], query: &str) -> PickerList<'
             None => counts.push((reason, 1)),
         }
     }
+    // Said once above the list only when several entries share it; the hub gives most of them
+    // a reason of their own.
     let file_only_reason = counts
         .into_iter()
+        .filter(|(_, n)| *n > 1)
         .max_by_key(|(_, n)| *n)
         .map(|(reason, _)| reason);
     PickerList {
@@ -488,9 +515,10 @@ pub fn picker_list<'a>(entries: &'a [CatalogEntry], query: &str) -> PickerList<'
 fn grouped_refs<'a>(entries: &[&'a CatalogEntry], query: &str) -> Vec<(String, Vec<&'a CatalogEntry>)> {
     let mut groups: Vec<(&str, Vec<&CatalogEntry>)> = Vec::new();
     for entry in entries.iter().copied().filter(|e| matches(e, query)) {
-        match groups.iter_mut().find(|(c, _)| *c == entry.category) {
+        let category = category_of(entry);
+        match groups.iter_mut().find(|(c, _)| *c == category) {
             Some((_, list)) => list.push(entry),
-            None => groups.push((&entry.category, vec![entry])),
+            None => groups.push((category, vec![entry])),
         }
     }
     groups.sort_by_key(|(c, _)| category_rank(c));
@@ -498,7 +526,7 @@ fn grouped_refs<'a>(entries: &[&'a CatalogEntry], query: &str) -> Vec<(String, V
         .into_iter()
         .map(|(c, mut list)| {
             list.sort_by_key(|e| e.name.to_lowercase());
-            (category_label(c), list)
+            (category_label(c).to_owned(), list)
         })
         .collect()
 }
@@ -529,6 +557,7 @@ mod tests {
         let nest = list.file_only.iter().find(|e| e.id == "nest").unwrap();
         assert!(list.own_reason(nest).unwrap().starts_with("Google Nest needs"));
         assert_eq!(picker_list(&catalog, "nest").file_only.len(), 1);
+        assert_eq!(picker_list(&catalog, "nest").file_only_reason, None, "one entry's reason is not a shared one");
         assert!(picker_list(&catalog, "zzz").is_empty());
     }
 
@@ -674,22 +703,60 @@ mod tests {
     #[test]
     fn the_picker_groups_by_category_and_searches_every_word() {
         let catalog = vec![
-            entry(json!({ "id": "weather", "name": "Weather", "category": "weather", "summary": "Forecast for your location." })),
+            entry(json!({ "id": "weather", "name": "Weather", "category": "sensors", "summary": "Forecast for your location." })),
             entry(json!({ "id": "lifx", "name": "LIFX", "category": "lights", "summary": "Wi-Fi bulbs." })),
             entry(json!({ "id": "hue", "name": "Philips Hue", "category": "lights", "summary": "Lights and sensors on a Hue bridge." })),
-            entry(json!({ "id": "odd", "name": "Odd", "category": "garden_tools" })),
+            entry(json!({ "id": "vacuum", "name": "Robot vacuums", "category": "other" })),
+            entry(json!({ "id": "newthing", "name": "New thing", "category": "climate" })),
             entry(json!({ "id": "misc", "name": "Misc" })),
         ];
         let groups = grouped(&catalog, "");
         let heads: Vec<&str> = groups.iter().map(|(h, _)| h.as_str()).collect();
-        assert_eq!(heads, ["Lights", "Weather", "Garden tools", "Other"]);
+        assert_eq!(heads, ["Lights and switches", "Climate", "Sensors", "Appliances", "Other"]);
         let lights: Vec<&str> = groups[0].1.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(lights, ["LIFX", "Philips Hue"]);
 
         let hits = grouped(&catalog, "HUE bridge");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].1[0].id, "hue");
-        assert_eq!(grouped(&catalog, "lights").iter().map(|(_, l)| l.len()).sum::<usize>(), 2);
+        assert_eq!(grouped(&catalog, "switches").iter().map(|(_, l)| l.len()).sum::<usize>(), 2);
         assert!(grouped(&catalog, "zzz").is_empty());
+    }
+
+    /// Every id the hub's catalog lists today, with the hub's own category.
+    const HUB_CATALOG: &[(&str, &str)] = &[
+        ("sun", "other"), ("ha_bridge", "hubs"), ("hue", "lights"), ("lutron", "lights"), ("insteon", "lights"),
+        ("homekit", "hubs"), ("homekit_controller", "hubs"), ("http", "other"), ("mqtt", "hubs"),
+        ("esphome", "sensors"), ("zwave", "hubs"), ("matter", "hubs"), ("aladdin", "security"),
+        ("notify", "other"), ("presence", "sensors"), ("energy", "energy"), ("weather", "sensors"),
+        ("shelly", "lights"), ("media", "media"), ("calendar", "other"), ("camera", "security"),
+        ("voice", "other"), ("zigbee", "hubs"), ("sonos", "media"), ("tplink", "lights"), ("wled", "lights"),
+        ("lifx", "lights"), ("appletv", "media"), ("cast", "media"), ("unifi", "security"), ("ble", "sensors"),
+        ("tv", "media"), ("tuya", "lights"), ("frigate", "security"), ("solar", "energy"), ("ev", "energy"),
+        ("irrigation", "other"), ("vacuum", "other"), ("ups", "energy"), ("alarm", "security"),
+        ("adaptive_lighting", "lights"), ("powercalc", "energy"), ("scheduler", "other"),
+        ("room_presence", "sensors"), ("nest", "climate"), ("sonoff", "lights"), ("meross", "lights"),
+        ("govee", "lights"), ("bambu", "other"), ("hvac", "climate"), ("federation", "hubs"),
+    ];
+
+    #[test]
+    fn every_integration_the_hub_lists_has_a_real_category() {
+        assert_eq!(HUB_CATALOG.len(), 51);
+        let mut used = std::collections::BTreeSet::new();
+        for (id, hub_category) in HUB_CATALOG {
+            let e = entry(json!({ "id": id, "name": id, "category": hub_category }));
+            let category = category_of(&e);
+            assert_ne!(category, "other", "{id} sits in the catch-all");
+            assert!(CATEGORIES.iter().any(|(c, _)| *c == category), "{id}: {category}");
+            used.insert(category);
+        }
+        assert_eq!(used.len(), CATEGORIES.len(), "every heading has at least one integration");
+        // Sensors now holds what senses, not every hub category the hub calls "other".
+        let sensors: Vec<&str> = HUB_CATALOG
+            .iter()
+            .filter(|(id, c)| category_of(&entry(json!({ "id": id, "name": id, "category": c }))) == "sensors")
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(sensors, ["esphome", "presence", "weather", "ble", "room_presence"]);
     }
 }
