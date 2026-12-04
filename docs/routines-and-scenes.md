@@ -36,7 +36,8 @@ Pick what starts the routine:
 - **Time of day**.
 - **A device changes**: a door or window sensor opens, a switch turns on, a leak or smoke sensor
   goes off, a temperature crosses a value, or a person or everyone comes home.
-- **Motion** in a room, or **When vacant** after a room has been empty for a while.
+- **Motion** in a room, or **When vacant** after a room has been empty for a while. Rooms are
+  the ones you set (see [Rooms and device names](rooms.md)).
 
 For sun and time routines, choose the days: **Every day**, **Weekdays**, **Weekends**, or any
 days you pick.

@@ -18,7 +18,27 @@ The first version. Totem is built from source; there are no packaged releases.
 - Integrations report their own connection. When some of an integration's devices stop
   answering, its status says how many.
 - Error messages and log lines are written in plain words.
-- Encrypted backups, which include the integrations added from the app.
+- Encrypted backups, which include the integrations added from the app and your rooms.
+
+### Rooms
+
+- Make, rename and remove rooms, move a device into a room or out of every room, and give a
+  device your own name or its own name back: from `totem` and the HTTP API
+  (`POST /v1/rooms`, `PATCH` and `DELETE /v1/rooms/{id}`, `PUT /v1/devices/{id}/room`,
+  `PATCH /v1/devices/{id}`). The hub's own token and `admin` and `family` members may change
+  rooms; `guest` and `agent` tokens may not.
+- A device is in the room you put it in, else the room its integration knows (Home Assistant
+  areas, Hue rooms, Lutron areas, room presence, `/home/<room>/` devices), else in no room. An
+  integration's name is never a room: Helpers, Astronomy and Weather are no longer rooms.
+- Rooms you make stay when they are empty, in the order you made them. Removing a room puts its
+  devices in no room for good.
+- Rooms and names are kept in `rooms.toml` in the data folder's `config` folder, survive a
+  restart and are backed up and restored. The hub publishes them as the retained
+  `home.layout@1` event at `/system/home/layout` when it starts and after every change.
+- `GET /v1/devices` gives each device `room_id`, `room_source` and `own_name`; `room` is `null`
+  for a device in no room. `GET /v1/rooms` lists empty rooms too.
+- One rule decides a device's room and name everywhere: the hub, `totem`, routines ("Motion in
+  the office"), assistants, and the app through the shared `totem-routines` crate.
 
 ### Integrations
 
@@ -68,6 +88,9 @@ The first version. Totem is built from source; there are no packaged releases.
   button, `settings`, `change`, `off`, `on`, `remove` and `apple-home`. Passwords come from an
   environment variable, standard input or a prompt, never from the command line.
 - `totem scenes save` saves how the devices are set now as a new scene.
+- `totem rooms add`, `rename` and `remove` (it asks before removing a room with devices;
+  `--yes` skips the question), and `totem devices move` (`--to <room>` or `--no-room`) and
+  `rename` (`--to <name>` or `--own-name`). `totem rooms` and `totem devices` show No room.
 - `totem-mcp` gives an assistant tools for devices, rooms, routines, scenes and approvals, with
   its own access token and the same approval rules.
 

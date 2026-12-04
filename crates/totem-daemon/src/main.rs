@@ -823,7 +823,7 @@ fn describe_contents(manifest: &BackupManifest) -> String {
         parts.push("rooms".to_string());
     }
     if manifest.has_state_db {
-        parts.push("devices and rooms".to_string());
+        parts.push("devices".to_string());
     }
     parts.push(match manifest.flow_count {
         1 => "1 routine".to_string(),

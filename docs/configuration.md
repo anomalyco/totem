@@ -145,7 +145,8 @@ enabled = true
 
 `[config]`. Keeps your home's name, rooms and routines as plain files in `<data_dir>/config`
 (`home.toml`, `rooms.toml` and one file per routine), which tools and assistants can edit through
-the API.
+the API. The hub keeps your rooms, where you put devices and their names in `rooms.toml` in this
+folder whether or not `[config]` is turned on (see [Rooms and device names](rooms.md)).
 
 ```toml
 [config]

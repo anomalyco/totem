@@ -39,8 +39,11 @@ configuration, never to another `--url`. Give other computers their own token wi
 | Command | What it does |
 | --- | --- |
 | `totem status` | The hub, its version, its integrations and anything that needs attention. |
-| `totem devices [--room <room>]` | Every device and its state. |
-| `totem rooms` | Rooms and how many devices each has. |
+| `totem devices [--room <room>]` | Every device and its state. `--room "No room"` lists the devices in no room. |
+| `totem devices move <device> --to <room>`, `totem devices move <device> --no-room` | Move a device to a room, or out of every room. |
+| `totem devices rename <device> --to <name>`, `totem devices rename <device> --own-name` | Give a device a name, or its own name back. |
+| `totem rooms` | Rooms and how many devices each has, and how many are in no room. |
+| `totem rooms add <name>`, `totem rooms rename <room> --to <name>`, `totem rooms remove <room> [--yes]` | Make, rename or remove a room. Removing a room with devices asks first. |
 | `totem on <device>`, `totem off <device>`, `totem toggle <device>` | Turn a device on or off. |
 | `totem set <device> <setting> <value>` | Change brightness, temperature, position, volume, speed or color-temp. |
 | `totem lock <device>`, `totem unlock <device>` | Lock or unlock. |
@@ -67,13 +70,14 @@ totem devices
 ```
 
 ```text
-Room       Device      State
-Astronomy  Sun         No data
-Helpers    Guest Mode  Off
+Room     Device      State
+Office   Lamp        On
+No room  Guest Mode  Off
+No room  Sun         No data
 ```
 
 Name a device the way the app does: by its name, or as `Room/Name`, in any case. A shorter name
-works when only one device matches it.
+works when only one device matches it. A device in no room is named by its name alone.
 
 ```sh
 totem on guest mode
@@ -97,6 +101,28 @@ When a name fits more than one device, `totem` lists them and changes nothing:
 "light" could be Kitchen/Counter Light, Patio/Patio Light. Say which one, for example: totem on "Kitchen/Counter Light"
 ```
 
+### Rooms
+
+```sh
+totem rooms add Office
+totem devices move guest mode --to Office
+totem devices rename guest mode --to Visitors
+totem rooms rename office --to Study
+totem rooms remove study --yes
+```
+
+```text
+Added the room Office.
+Moved Guest Mode to Office.
+Renamed Guest Mode to Visitors.
+Renamed Office to Study.
+Removed the room Study. 1 device is now in no room.
+```
+
+`totem rooms remove` asks before it removes a room that has devices in it; `--yes` skips the
+question, and without a terminal to ask in it stops with exit code 2 and says how to confirm.
+See [Rooms and device names](rooms.md) for where rooms come from.
+
 ### Approvals
 
 Unlocking a door, moving a garage door or changing the alarm may need your approval, depending
@@ -118,9 +144,9 @@ totem approvals allow 3f9c2a1b
 
 ```sh
 totem routines add "At sunset, turn on the porch light"
-totem routines off "helpers porch light at sunset"
-totem routines on "helpers porch light at sunset"
-totem routines remove "helpers porch light at sunset" --yes
+totem routines off "porch light at sunset"
+totem routines on "porch light at sunset"
+totem routines remove "porch light at sunset" --yes
 totem routines run "porch light for guests"
 totem routines run "porch light for guests" --check-conditions
 totem scenes save "Movie night"
@@ -143,8 +169,8 @@ what the sentence asks, it says so in one sentence, saves nothing and exits with
 ```text
 Totem read this as:
   When     At sunset
-  Then     Turn on Helpers Porch Light
-Saved the routine Helpers Porch Light At Sunset 1. It is on. See it with: totem routines
+  Then     Turn on Porch Light
+Saved the routine Porch Light At Sunset 1. It is on. See it with: totem routines
 ```
 
 `--check-conditions` runs the routine only if its conditions are met, and says which one was

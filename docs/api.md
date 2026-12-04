@@ -32,12 +32,45 @@ Errors always come back the same way, with a plain sentence:
 | `GET /v1/hub` | The hub's name, version and ID. No token needed. |
 | `GET /v1/health` | `ok` or `degraded`, and how many integrations are working. No token needed. |
 | `GET /v1/devices` | Every device with its name, room, kind, state in words and full name (`path`). |
-| `GET /v1/rooms` | Rooms and how many devices each has. |
+| `GET /v1/rooms` | Every room, empty ones included, and how many devices each has. |
 | `GET /v1/integrations` | Each integration's state and, when something is wrong, why. |
 | `GET /v1/approvals` | Requests waiting for your approval. |
 
 Live changes stream from the hub as server-sent events; the OpenAPI file describes the addresses
 for sending commands and following changes.
+
+## Rooms
+
+| Address | What it does |
+| --- | --- |
+| `POST /v1/rooms` `{"name":"Kitchen"}` | Makes a room. `201` with the room; `409 room_exists` when a room has that name, whatever the letter case; `422 invalid_field` (`field: "name"`) for an empty name, one over 40 characters or one with control characters. |
+| `PATCH /v1/rooms/{id}` `{"name":"Dining room"}` | Renames a room. Its `id` never changes. Same errors, and `404 unknown_room`. |
+| `DELETE /v1/rooms/{id}` | Removes a room: `{"id","removed":true,"devices_unassigned":3}`. Its devices are then in no room. |
+| `PUT /v1/devices/{id}/room` `{"room":"kitchen"}` or `{"room":null}` | Moves a device to a room, or out of every room. `404 unknown_device` or `unknown_room`. |
+| `PATCH /v1/devices/{id}` `{"name":"Porch light"}` or `{"name":null}` | Gives a device a name, or its own name back. |
+
+The hub's own token and `admin` and `family` members may make these changes; `guest` and
+`agent` tokens get `403 not_allowed`.
+
+In `GET /v1/devices`, each device has `room` (the room's name, or `null` for no room),
+`room_id` and `room_source`: `assigned` when a person put it there or took it out of every room,
+`suggested` when its integration keeps devices by room, `null` otherwise. `name` is the name a
+person gave it, and `own_name` the name from its integration. See
+[Rooms and device names](rooms.md).
+
+What people set is also a retained event at `/system/home/layout`, schema `home.layout@1`, sent
+when the hub starts and after every change:
+
+```json
+{
+  "rooms": [{"id": "kitchen", "name": "Kitchen"}],
+  "device_rooms": {"/shelly/kitchen-plug": "kitchen", "/helpers/guest-mode": null},
+  "device_names": {"/helpers/guest-mode": "Guest mode"}
+}
+```
+
+It holds only what people set; rooms that integrations suggest are worked out by the rule in the
+`totem-routines` crate (`totem_routines::rooms`), or read from `GET /v1/devices`.
 
 ## The command-line tool
 

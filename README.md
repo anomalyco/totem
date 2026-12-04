@@ -149,6 +149,7 @@ Totem is at version 0.1.0. These integrations have run in a real home on real eq
 | --- | --- |
 | `totem status` | Hub version, integration health and anything needing attention |
 | `totem devices [--room <room>]`, `totem rooms` | Devices with their state, and rooms with device counts |
+| `totem rooms add`, `rename`, `remove`; `totem devices move`, `rename` | Make rooms, move devices into them and name devices your way ([docs/rooms.md](docs/rooms.md)) |
 | `totem on`, `off`, `toggle <device>` | Switch a device on, off or toggle it |
 | `totem set <device> <setting> <value>` | Set brightness, temperature, position, volume, speed or color-temp |
 | `totem lock`, `unlock`, `open`, `close <device>` | Locks, garage doors, shades, blinds and valves |
@@ -180,7 +181,7 @@ Totem is at version 0.1.0. These integrations have run in a real home on real eq
 
 `totemd` is one Rust binary containing the hub core, the integrations and the HTTP API ([docs/openapi/v1.json](docs/openapi/v1.json)). The web app, `Totem.app`, `totem` and `totem-mcp` are all clients of that same API (with live updates over server-sent events), so every interface goes through the same access and approval checks.
 
-A small core checks each request against the caller's role before it reaches a device. Each integration runs on its own: when a device stops answering, the integration marks itself retrying and backs off from 5 seconds up to 5 minutes without stopping the hub or other integrations. Devices, rooms, routines and scenes are stored in SQLite (`state.db`), 30 days of activity history in `recorder.db`, and device passwords in an encrypted vault (`vault.bin`).
+A small core checks each request against the caller's role before it reaches a device. Each integration runs on its own: when a device stops answering, the integration marks itself retrying and backs off from 5 seconds up to 5 minutes without stopping the hub or other integrations. Devices, routines and scenes are stored in SQLite (`state.db`), your rooms and device names in `config/rooms.toml`, 30 days of activity history in `recorder.db`, and device passwords in an encrypted vault (`vault.bin`).
 
 ## Security
 

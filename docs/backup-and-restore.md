@@ -25,7 +25,7 @@ Type the passphrase (at least 12 characters), press Enter, then Ctrl+D.
 
 ```text
 Backup saved to ~/totem-backups/home-2026-12-03.totembak
-  Contains: configuration, devices and rooms, 3 routines, vault, 2 key files
+  Contains: configuration, rooms, devices, 3 routines, vault, 2 key files
 ```
 
 You can make a backup while the hub runs. To use a passphrase from the environment instead,
@@ -70,8 +70,8 @@ must be stopped: `restore` refuses while a hub is running with the same data fol
    totemd backup restore --passphrase-stdin --archive ~/totem-backups/home-2026-12-03.totembak --target-dir ~/totem-restore
    ```
 
-   The folder then holds `totem.toml`, `state.db`, `vault.bin`, the Apple Home pairing if there
-   was one, and `keys/` with `vault.key`, `access-token` and one `integration-<name>.toml` for
+   The folder then holds `totem.toml`, `state.db`, `vault.bin`, `rooms.toml` with your rooms
+   and device names, the Apple Home pairing if there was one, and `keys/` with `vault.key`, `access-token` and one `integration-<name>.toml` for
    each integration you added from the app.
 
 3. Move your current data folder aside and put the restored files in a fresh one. With the
@@ -79,14 +79,16 @@ must be stopped: `restore` refuses while a hub is running with the same data fol
 
    ```sh
    mv ~/.local/share/totem ~/.local/share/totem.before-restore
-   mkdir -m 700 ~/.local/share/totem ~/.local/share/totem/integrations
+   mkdir -m 700 ~/.local/share/totem ~/.local/share/totem/integrations ~/.local/share/totem/config
+   [ -e ~/totem-restore/rooms.toml ] && cp ~/totem-restore/rooms.toml ~/.local/share/totem/config/
    cp ~/totem-restore/state.db ~/totem-restore/vault.bin ~/totem-restore/keys/vault.key ~/totem-restore/keys/access-token ~/.local/share/totem/
    for f in ~/totem-restore/keys/integration-*.toml; do [ -e "$f" ] && cp "$f" ~/.local/share/totem/integrations/"${f#*/keys/integration-}"; done
    cp ~/totem-restore/totem.toml ~/.config/totem/totem.toml
    ```
 
    The loop puts each integration you added from the app back in the data folder's
-   `integrations/` folder, as `<name>.toml`.
+   `integrations/` folder, as `<name>.toml`. `rooms.toml` goes in the data folder's `config/`
+   folder, or in the folder set in `[config] root`.
 
    If there is a `homekit-pairings.json`, copy it into the data folder too. On a different
    computer, check that `data_dir` and the other file names in the restored `totem.toml` match
