@@ -128,8 +128,7 @@ gives a configuration example for every one.
 
 ## Contributing
 
-Start with [PRINCIPLES.md](PRINCIPLES.md), [RULES.md](RULES.md) and
-[docs/contributing/](docs/contributing/), which covers writing a new integration. Every
+Start with [PRINCIPLES.md](PRINCIPLES.md) and [RULES.md](RULES.md). Every
 configuration example in the docs is loaded by the hub's real configuration loader in a test, so
 documentation changes are checked too. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 

@@ -32,7 +32,7 @@
 //! adapter's behalf. The refresh token never leaves the vault and the access token never enters
 //! the adapter: the codec only ever sees the opaque `secret://` handle. The wire shape of this
 //! mode — paths, request body field and status words — follows the vendor's published partner
-//! documentation; see the crate README's "Sources" section.
+//! documentation.
 //!
 //! # The API mode is not carried by the bindings
 //!
@@ -70,8 +70,7 @@ pub const DEFAULT_CLOUD_HOST_PATTERN: &str = "*.aladdinconnect.example.com";
 ///
 /// `*.aladdinconnect.example.com` matches nothing, because `example.com` is reserved for
 /// documentation; no deployment can reach a real origin through it. A deployment must replace
-/// this value with the real API origin. The real Genie base URL is documented by the vendor —
-/// see the crate README's "Sources" section.
+/// this value with the real API origin. The real Genie base URL is documented by the vendor.
 pub const GENIE_API_HOST_PATTERN: &str = "*.aladdinconnect.example.com";
 
 /// NON-MATCHING PLACEHOLDER host pattern for the OAuth2 token endpoint (the vault broker refreshes
@@ -80,7 +79,7 @@ pub const GENIE_API_HOST_PATTERN: &str = "*.aladdinconnect.example.com";
 /// `*.auth.example.com` matches nothing, because `example.com` is reserved for documentation; no
 /// deployment can reach a real token endpoint through it. A deployment must replace this value
 /// with the real token origin. The real Genie base URL, and the token endpoint it implies, are
-/// documented by the vendor — see the crate README's "Sources" section.
+/// documented by the vendor.
 pub const GENIE_TOKEN_HOST_PATTERN: &str = "*.auth.example.com";
 
 /// Runs the pure codec with host-owned bindings and egress, in the legacy REST mode.

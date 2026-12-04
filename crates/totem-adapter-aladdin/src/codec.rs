@@ -33,9 +33,9 @@
 //! not a verified vendor path. The two Genie modes describe the vendor surfaces this crate was
 //! pointed at: the Genie Partner API (`x-api-key` plus an OAuth2 bearer token) and the Aladdin
 //! Connect mobile API Gateway (`x-api-key` plus a bearer token, integer door status and a
-//! numeric fault code). Field names and status vocabularies of those two modes are recorded in
-//! the crate README's "Sources" and "Inferred" sections, which also say which parts are
-//! documented vendor behaviour and which are this crate's own normalisation.
+//! numeric fault code). The Partner API's paths, door fields and status words follow the
+//! vendor's partner documentation (<https://partners.dev.smartgarage.systems/>); the mobile
+//! mode's body, integer door status and fault code are not from any vendor document.
 //!
 //! # A command is accepted, then confirmed
 //!
@@ -94,7 +94,7 @@ impl AladdinApiMode {
 /// surface.
 ///
 /// This path is a placeholder chosen by this crate to exercise the mode; it is explicitly not a
-/// verified vendor path. See the crate README's "Inferred" section.
+/// verified vendor path.
 pub const LEGACY_DOORS_PATH: &str = "/v1/doors";
 
 /// Device-list poll path of the Genie Partner API ([`GenieOAuth2`](AladdinApiMode::GenieOAuth2)).
@@ -158,7 +158,7 @@ pub struct CloudDoorListResponse {
 /// Body of a door command request, in this crate's placeholder shape.
 ///
 /// The `action` field name is this crate's own choice and is explicitly not a verified vendor
-/// field; see the crate README's "Sources" and "Inferred" sections.
+/// field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudDoorCommandRequest {
     /// Command verb this crate's placeholder surface accepts (`open`, `close`, `stop`).
@@ -167,9 +167,8 @@ pub struct CloudDoorCommandRequest {
 
 /// One door as the Genie Partner API reports it.
 ///
-/// The field names follow the vendor's published door resource; see the crate README's
-/// "Sources" section. `status` and `link_status` are decoded from the vendor vocabulary and
-/// normalised by this crate.
+/// The field names follow the vendor's published door resource. `status` and `link_status` are
+/// decoded from the vendor vocabulary and normalised by this crate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenieDoor {
     /// Cloud-side device identifier.

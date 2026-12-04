@@ -34,7 +34,3 @@ One topic per page. Start at the top if this is your first time.
   approvals.
 - [Remote access](remote-access.md): reaching your hub from outside your home.
 - [The HTTP API and assistants](api.md): for scripts and other apps.
-
-## Contributing
-
-Material for people working on Totem itself is in [contributing/](contributing/).

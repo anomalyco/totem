@@ -31,8 +31,7 @@
 //! # What was verified and what was inferred
 //!
 //! The shapes below were checked against the public Shelly RPC documentation
-//! (<https://shelly-api-docs.shelly.cloud/gen2/>; the individual pages are listed under
-//! "Sources" in the crate README). Verified there:
+//! (<https://shelly-api-docs.shelly.cloud/gen2/>). Verified there:
 //!
 //! - `Shelly.GetStatus` answers with one object whose keys are `<component>:<id>` (for example
 //!   `switch:0`, `input:0`) next to bare service keys such as `sys`, `wifi`, `cloud`, `mqtt`
