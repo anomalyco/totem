@@ -8870,9 +8870,14 @@ pub struct BambuPrinter {
     pub access_code_handle: Option<String>,
     /// Absolute path to the printer's CA certificate in PEM format.
     ///
-    /// When set, the broker certificate is pinned to this CA. Exactly one of this and
-    /// `tls_insecure = true` is required for an enabled printer.
+    /// When set, the broker certificate is pinned to this CA. Exactly one of this,
+    /// `pinned_cert_sha256` and `tls_insecure = true` is required for an enabled printer.
     pub pinned_ca_pem_path: Option<String>,
+    /// SHA-256 of the certificate the printer showed the first time the hub reached it (trust
+    /// on first use, saved when the printer is added from the app). Only that certificate is
+    /// accepted afterwards. To trust a reset or replaced printer, remove it and add it again,
+    /// or delete this line and restart.
+    pub pinned_cert_sha256: Option<String>,
     /// Whether to accept any TLS certificate the printer presents.
     ///
     /// This is an explicit, fail-closed opt-out: the daemon refuses an enabled printer that
@@ -8894,6 +8899,7 @@ impl Default for BambuPrinter {
             serial: String::new(),
             access_code_handle: None,
             pinned_ca_pem_path: None,
+            pinned_cert_sha256: None,
             tls_insecure: false,
             publish_timeout_secs: totem_adapter_bambu::DEFAULT_PUBLISH_TIMEOUT.as_secs(),
             allowed_cidrs: totem_adapter_bambu::DEFAULT_LOCAL_CIDRS
@@ -8917,6 +8923,7 @@ impl fmt::Debug for BambuPrinter {
                 &self.access_code_handle.as_ref().map(|_| REDACTED),
             )
             .field("pinned_ca_pem_path", &self.pinned_ca_pem_path)
+            .field("pinned_cert_sha256", &self.pinned_cert_sha256)
             .field("tls_insecure", &self.tls_insecure)
             .field("publish_timeout_secs", &self.publish_timeout_secs)
             .field("allowed_cidrs", &self.allowed_cidrs)
@@ -9318,16 +9325,32 @@ fn validate_bambu_section(
                 "{field}.access_code_handle must be set when the Bambu Adapter is enabled"
             )));
         }
-        match (pinned_ca, printer.tls_insecure) {
-            (Some(_), false) | (None, true) => {}
-            (Some(_), true) => {
+        let pinned_cert = printer
+            .pinned_cert_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|pin| !pin.is_empty());
+        if let Some(pin) = pinned_cert {
+            if !totem_adapter_sdk::tls_pin::is_certificate_fingerprint(pin) {
                 return Err(ConfigError::Validation(format!(
-                    "{field} sets both pinned_ca_pem_path and tls_insecure = true; choose certificate pinning or the explicit insecure opt-out"
+                    "{field}.pinned_cert_sha256 must be 64 lower-case hexadecimal characters; remove the printer and add it again to save a new one"
                 )));
             }
-            (None, false) => {
+        }
+        let chosen = [pinned_ca.is_some(), pinned_cert.is_some(), printer.tls_insecure]
+            .iter()
+            .filter(|set| **set)
+            .count();
+        match chosen {
+            1 => {}
+            0 => {
                 return Err(ConfigError::Validation(format!(
-                    "{field} must set pinned_ca_pem_path or explicitly opt out with tls_insecure = true"
+                    "{field} must set pinned_ca_pem_path or pinned_cert_sha256, or explicitly opt out with tls_insecure = true"
+                )));
+            }
+            _ => {
+                return Err(ConfigError::Validation(format!(
+                    "{field} sets more than one of pinned_ca_pem_path, pinned_cert_sha256 and tls_insecure = true; choose one"
                 )));
             }
         }
@@ -12622,7 +12645,27 @@ owned_prefix = "/homekit/three"
             secret_env_lookup,
         )
         .expect_err("pinning and the insecure opt-out must not both be set");
-        assert!(conflicting.to_string().contains("both"));
+        assert!(conflicting.to_string().contains("more than one"));
+
+        // A certificate saved on first use is a pin of its own.
+        let pin = "ab".repeat(32);
+        let pinned = DaemonConfig::from_toml_str_with_env(
+            &wave_five_bambu(&format!("pinned_cert_sha256 = \"{pin}\"\n")),
+            secret_env_lookup,
+        )
+        .expect("a saved certificate pin must validate");
+        assert_eq!(
+            pinned.bambu.expect("bambu section").printers[0]
+                .pinned_cert_sha256
+                .as_deref(),
+            Some(pin.as_str())
+        );
+        for bad in ["pinned_cert_sha256 = \"not-a-pin\"\n".to_string(), format!("pinned_cert_sha256 = \"{pin}\"\ntls_insecure = true\n")] {
+            assert!(
+                DaemonConfig::from_toml_str_with_env(&wave_five_bambu(&bad), secret_env_lookup).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     fn wave_two_alarm(users: &str) -> String {

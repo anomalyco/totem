@@ -2032,3 +2032,71 @@ async fn a_presented_certificate_is_learned_once_and_then_pinned() {
     outside.egress = Some(EgressPolicy::local_only(["10.0.0.0/8"]));
     assert!(capture_presented_certificate(&outside).await.is_err(), "never outside its policy");
 }
+
+/// A certificate saved on first use as a fingerprint: the same device is accepted, any other
+/// certificate is refused with a plain reason, and the verifier says it saw a different one.
+#[tokio::test]
+async fn a_saved_fingerprint_accepts_only_that_certificate() {
+    use tokio::io::AsyncWriteExt as _;
+    use totem_adapter_sdk::tls_pin::{certificate_fingerprint, FingerprintPinVerifier, CERTIFICATE_CHANGED};
+
+    let key_pair = rcgen::KeyPair::generate().expect("key");
+    let cert = rcgen::CertificateParams::new(vec!["printer.local".to_string()])
+        .expect("params")
+        .self_signed(&key_pair)
+        .expect("self-signed");
+    let der = cert.der().to_vec();
+    let key = rustls::pki_types::PrivateKeyDer::try_from(key_pair.serialize_der()).expect("key der");
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_config = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![rustls::pki_types::CertificateDer::from(der.clone())], key)
+        .expect("server config");
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                if let Ok(mut tls) = acceptor.accept(tcp).await {
+                    let _ = tls.write_all(b"ok\n").await;
+                    let _ = tls.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let connect = |pin: String| {
+        let provider = Arc::clone(&provider);
+        async move {
+            let verifier = FingerprintPinVerifier::new(&pin, Arc::clone(&provider)).expect("pin");
+            let changed = verifier.mismatch_seen();
+            let config = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("versions")
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(verifier))
+                .with_no_client_auth();
+            let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+            let name = rustls::pki_types::ServerName::try_from("printer.local").expect("name");
+            let outcome = tokio_rustls::TlsConnector::from(Arc::new(config))
+                .connect(name, tcp)
+                .await
+                .map(|_| ())
+                .map_err(|err| err.to_string());
+            (outcome, changed.load(std::sync::atomic::Ordering::SeqCst))
+        }
+    };
+
+    let (same, changed) = connect(certificate_fingerprint(&der)).await;
+    assert!(same.is_ok(), "{same:?}");
+    assert!(!changed);
+
+    let (other, changed) = connect(certificate_fingerprint(b"another printer")).await;
+    let refused = other.expect_err("another certificate is refused");
+    assert!(refused.contains(CERTIFICATE_CHANGED), "{refused}");
+    assert!(changed);
+}

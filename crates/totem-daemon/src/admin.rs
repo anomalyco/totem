@@ -429,6 +429,8 @@ struct Inner {
     books: tokio::sync::Mutex<Books>,
     registry: StdMutex<FlowRegistry>,
     pairings: StdMutex<BTreeMap<String, PairingSession>>,
+    /// Learns a printer's certificate the first time it is added (trust on first use).
+    certificates: Arc<dyn crate::cert_pin::CertificateLearner>,
 }
 
 /// Feeds the found-on-network table.
@@ -464,6 +466,7 @@ impl HubIntegrationAdmin {
         managed: BTreeMap<String, ManagedEntry>,
         hue_pairer: Option<Arc<dyn HuePairer>>,
         lutron_pairer: Option<Arc<dyn LutronPairer>>,
+        certificates: Option<Arc<dyn crate::cert_pin::CertificateLearner>>,
     ) -> Self {
         let flows = FlowsConfig {
             allowed_cidrs: local_cidrs(&runtime.config()),
@@ -481,6 +484,8 @@ impl HubIntegrationAdmin {
                 books: tokio::sync::Mutex::new(Books { base, managed }),
                 registry: StdMutex::new(registry),
                 pairings: StdMutex::new(BTreeMap::new()),
+                certificates: certificates
+                    .unwrap_or_else(|| Arc::new(crate::cert_pin::RealCertificateLearner)),
             }),
         }
     }
@@ -758,6 +763,65 @@ impl Inner {
     }
 
     /// Writes the saved file, swaps the configuration and (re)starts or stops the integration.
+    /// Saves, for every Bambu printer, the certificate it showed the first time the hub reached
+    /// it: kept from the current settings for the same printer at the same address, learned
+    /// with one connection otherwise. A printer the hub cannot reach is not added.
+    async fn pin_certificates(
+        &self,
+        id: &str,
+        mut section: toml::Table,
+        current: &DaemonConfig,
+    ) -> AdminResult<toml::Table> {
+        if id != "bambu" {
+            return Ok(section);
+        }
+        let saved: Vec<crate::cert_pin::SavedPin> = current
+            .bambu
+            .iter()
+            .flat_map(|section| section.printers.iter())
+            .filter_map(|printer| {
+                let pin = printer.pinned_cert_sha256.as_deref()?.trim();
+                (!pin.is_empty()).then(|| (printer.host.clone(), printer.serial.clone(), pin.to_string()))
+            })
+            .collect();
+        let Some(toml::Value::Array(printers)) = section.get_mut("printers") else {
+            return Ok(section);
+        };
+        for printer in printers.iter_mut() {
+            let Some(table) = printer.as_table_mut() else {
+                continue;
+            };
+            let field = |key: &str| table.get(key).and_then(toml::Value::as_str).unwrap_or_default().to_string();
+            let (host, serial) = (field("host"), field("serial"));
+            let port = table
+                .get("port")
+                .and_then(toml::Value::as_integer)
+                .and_then(|port| u16::try_from(port).ok())
+                .unwrap_or(totem_adapter_bambu::DEFAULT_MQTT_TLS_PORT);
+            let cidrs: Vec<String> = table
+                .get("allowed_cidrs")
+                .and_then(toml::Value::as_array)
+                .map(|list| list.iter().filter_map(|cidr| cidr.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            let pin = match crate::cert_pin::saved_pin(&saved, &host, &serial) {
+                Some(pin) => pin.to_string(),
+                None => self.certificates.learn(&host, port, &cidrs).await.map_err(|problem| {
+                    tracing::debug!(host = %host, error = %problem, "could not learn the printer's certificate");
+                    err(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "device_unreachable",
+                        format!(
+                            "The hub could not reach the printer at {host} to save its certificate. Check that it is on, in LAN mode and on this network, then try again."
+                        ),
+                    )
+                })?,
+            };
+            table.remove("tls_insecure");
+            table.insert("pinned_cert_sha256".into(), toml::Value::String(pin));
+        }
+        Ok(section)
+    }
+
     async fn apply(
         &self,
         books: &mut Books,
@@ -772,6 +836,7 @@ impl Inner {
         let ctx = Self::section_context(&current, &cidrs);
         let section = catalog::build_section(id, values, handles, enabled, &ctx)
             .ok_or_else(|| internal("missing value for the section"))?;
+        let section = self.pin_certificates(id, section, &current).await?;
         let contents = catalog::render_managed_file(id, section);
         let fragment = managed::parse_managed(id, &contents, |_| None).map_err(internal)?;
         let candidate = managed::with_section(&managed::without_section(&current, id), id, fragment)

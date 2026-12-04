@@ -664,3 +664,82 @@ async fn devices_added_together_that_do_not_answer_read_as_not_working_and_leave
     assert!(vault.list_metadata(Some(&porch)).expect("list").is_empty());
     daemon.shutdown().await.expect("clean shutdown");
 }
+
+/// Stands in for one connection to each printer: answers with a fixed certificate fingerprint
+/// for the addresses it knows and fails for the rest, counting what it was asked.
+struct FixedCertificates {
+    asked: std::sync::Mutex<Vec<String>>,
+}
+
+const PRINTER_PIN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+#[async_trait]
+impl totem_daemon::cert_pin::CertificateLearner for FixedCertificates {
+    async fn learn(&self, host: &str, port: u16, allowed_cidrs: &[String]) -> Result<String, String> {
+        self.asked.lock().unwrap().push(format!("{host}:{port}"));
+        assert_eq!(allowed_cidrs, [format!("{host}/32")], "learning stays on the printer's address");
+        if host == "127.0.0.9" {
+            Ok(PRINTER_PIN.to_string())
+        } else {
+            Err("connection refused".to_string())
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_printer_added_from_the_app_is_pinned_to_the_certificate_it_shows_first() {
+    let dir = TempDir::new();
+    let learner = Arc::new(FixedCertificates { asked: std::sync::Mutex::new(Vec::new()) });
+    let daemon = DaemonRuntime::start_with_options(
+        load(&dir.0),
+        DaemonOptions {
+            certificate_learner: Some(Arc::clone(&learner) as Arc<dyn totem_daemon::cert_pin::CertificateLearner>),
+            ..DaemonOptions::default()
+        },
+    )
+    .await
+    .expect("hub starts");
+    let api = Api::new(&daemon, ROOT_TOKEN);
+
+    // The form says what happens to the certificate.
+    let (_, catalog) = api.get("/v1/integrations/catalog").await;
+    let help = catalog_entry(&catalog, "bambu")["fields"][0]["help"].as_str().unwrap_or_default().to_string();
+    assert!(help.contains("saves the certificate"), "{help}");
+
+    // A printer the hub cannot reach is not added, and nothing is saved.
+    let (status, refused) = api
+        .post(
+            "/v1/integrations/bambu",
+            json!({"values":{"devices":[{"name":"P1","host":"127.0.0.8","serial":"01S00A000000002","access_code":"e2e-bambu-code"}]}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(refused["error"]["code"], "device_unreachable");
+    assert!(refused["error"]["message"].as_str().unwrap_or_default().starts_with("The hub could not reach the printer at 127.0.0.8"));
+    assert!(!dir.0.join("integrations/bambu.toml").exists());
+
+    // A printer it reaches is saved with the certificate it showed, never with checks skipped.
+    let (status, added) = api
+        .post(
+            "/v1/integrations/bambu",
+            json!({"values":{"devices":[{"name":"X1","host":"127.0.0.9","serial":"01S00A000000001","access_code":"e2e-bambu-code"}]}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{added}");
+    let saved = std::fs::read_to_string(dir.0.join("integrations/bambu.toml")).expect("saved file");
+    assert!(saved.contains(&format!("pinned_cert_sha256 = \"{PRINTER_PIN}\"")), "{saved}");
+    assert!(!saved.contains("tls_insecure"), "{saved}");
+    assert!(!saved.contains("e2e-bambu-code"), "the access code stays in the vault");
+
+    // Changing the same printer keeps its pin without connecting again.
+    let asked_before = learner.asked.lock().unwrap().len();
+    let (status, changed) = api
+        .call(reqwest::Method::PATCH, "/v1/integrations/bambu", Some(json!({"enabled": false})))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(learner.asked.lock().unwrap().len(), asked_before);
+    let saved = std::fs::read_to_string(dir.0.join("integrations/bambu.toml")).expect("saved file");
+    assert!(saved.contains(PRINTER_PIN), "{saved}");
+
+    daemon.shutdown().await.expect("clean shutdown");
+}

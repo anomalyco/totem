@@ -17,6 +17,7 @@ pub mod admin;
 pub mod backup;
 pub mod banner;
 pub mod catalog;
+pub mod cert_pin;
 pub mod closed_pipe;
 pub mod config;
 pub mod config_report;

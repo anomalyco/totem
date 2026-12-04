@@ -164,6 +164,141 @@ impl ServerCertVerifier for PinnedBridgeCertVerifier {
     }
 }
 
+/// What a connection refused by [`FingerprintPinVerifier`] says, in plain words.
+pub const CERTIFICATE_CHANGED: &str =
+    "the device presented a different certificate from the one the hub saved when it was added";
+
+/// Lower-case hexadecimal SHA-256 of a DER certificate: the pin a hub saves on first use.
+pub fn certificate_fingerprint(der: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, der)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Whether `text` is a certificate fingerprint as [`certificate_fingerprint`] writes it.
+pub fn is_certificate_fingerprint(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Accepts only the one certificate whose fingerprint was saved on first use, and still checks
+/// that the device proves it holds that certificate's key. Anything else is refused with
+/// [`CERTIFICATE_CHANGED`], and [`FingerprintPinVerifier::mismatch_seen`] turns true so the
+/// caller can say so plainly.
+#[derive(Debug)]
+pub struct FingerprintPinVerifier {
+    fingerprint: String,
+    provider: Arc<CryptoProvider>,
+    mismatch: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl FingerprintPinVerifier {
+    /// A verifier pinned to `fingerprint` (see [`certificate_fingerprint`]).
+    ///
+    /// # Errors
+    ///
+    /// [`SdkError::Tls`] when `fingerprint` is not one.
+    pub fn new(fingerprint: &str, provider: Arc<CryptoProvider>) -> SdkResult<Self> {
+        let fingerprint = fingerprint.trim().to_ascii_lowercase();
+        if !is_certificate_fingerprint(&fingerprint) {
+            return Err(SdkError::Tls(
+                "a saved certificate pin must be 64 hexadecimal characters".to_string(),
+            ));
+        }
+        Ok(Self {
+            fingerprint,
+            provider,
+            mismatch: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        })
+    }
+
+    /// Set once a device presented any other certificate.
+    pub fn mismatch_seen(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.mismatch)
+    }
+
+    fn matches(&self, der: &[u8]) -> bool {
+        let seen = certificate_fingerprint(der);
+        let mut diff = 0u8;
+        for (a, b) in seen.bytes().zip(self.fingerprint.bytes()) {
+            diff |= a ^ b;
+        }
+        diff == 0 && seen.len() == self.fingerprint.len()
+    }
+}
+
+impl ServerCertVerifier for FingerprintPinVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        if self.matches(end_entity.as_ref()) {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            self.mismatch
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Err(TlsError::General(CERTIFICATE_CHANGED.to_string()))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        match verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        ) {
+            Ok(ok) => Ok(ok),
+            Err(err) if self.matches(cert.as_ref()) => {
+                verify_pinned_spki_signature(cert.as_ref(), dss.scheme, message, dss.signature())
+                    .map_err(|_| err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        match verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        ) {
+            Ok(ok) => Ok(ok),
+            Err(err) if self.matches(cert.as_ref()) => {
+                let mut content = Vec::with_capacity(64 + 34 + message.len());
+                content.extend_from_slice(&[0x20u8; 64]);
+                content.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
+                content.extend_from_slice(message);
+                verify_pinned_spki_signature(cert.as_ref(), dss.scheme, &content, dss.signature())
+                    .map_err(|_| err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
 fn verify_pinned_spki_signature(
     cert_der: &[u8],
     scheme: SignatureScheme,
@@ -250,6 +385,36 @@ fn extract_spki_public_key_bytes(cert_der: &[u8]) -> Option<&[u8]> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_fingerprint_is_the_lowercase_sha256_of_the_certificate() {
+        let fingerprint = certificate_fingerprint(b"abc");
+        assert_eq!(
+            fingerprint,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(is_certificate_fingerprint(&fingerprint));
+        assert!(!is_certificate_fingerprint(&fingerprint.to_ascii_uppercase()));
+        assert!(!is_certificate_fingerprint("abc"));
+    }
+
+    #[test]
+    fn only_the_saved_certificate_is_accepted() {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier =
+            FingerprintPinVerifier::new(&certificate_fingerprint(b"printer-one"), provider).unwrap();
+        let name = ServerName::try_from("printer.local").unwrap();
+        let now = UnixTime::now();
+        let one = CertificateDer::from(b"printer-one".to_vec());
+        let other = CertificateDer::from(b"printer-two".to_vec());
+        assert!(verifier.verify_server_cert(&one, &[], &name, &[], now).is_ok());
+        assert!(!verifier.mismatch_seen().load(std::sync::atomic::Ordering::SeqCst));
+        let refused = verifier.verify_server_cert(&other, &[], &name, &[], now).unwrap_err();
+        assert_eq!(refused, TlsError::General(CERTIFICATE_CHANGED.to_string()));
+        assert!(verifier.mismatch_seen().load(std::sync::atomic::Ordering::SeqCst));
+        assert!(FingerprintPinVerifier::new("not-a-pin", Arc::new(rustls::crypto::ring::default_provider())).is_err());
+    }
+
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

@@ -766,7 +766,10 @@ const SONOS_FIELDS: &[FieldSpec] = device_group!(SONOS_ITEMS, "One entry per spe
 const MEROSS_FIELDS: &[FieldSpec] = device_group!(MEROSS_ITEMS, "One entry per Meross device.");
 const SONOFF_FIELDS: &[FieldSpec] = device_group!(SONOFF_ITEMS, "One entry per Sonoff device in DIY mode.");
 const TUYA_FIELDS: &[FieldSpec] = device_group!(TUYA_ITEMS, "One entry per plug or switch.");
-const BAMBU_FIELDS: &[FieldSpec] = device_group!(BAMBU_ITEMS, "One entry per printer, with LAN mode turned on.");
+const BAMBU_FIELDS: &[FieldSpec] = device_group!(
+    BAMBU_ITEMS,
+    "One entry per printer, with LAN mode turned on. When you add a printer, the hub saves the certificate it shows and from then on connects only to a printer showing that certificate."
+);
 const APPLETV_FIELDS: &[FieldSpec] = device_group!(APPLETV_ITEMS, "One entry per Apple TV.");
 const CAST_FIELDS: &[FieldSpec] = device_group!(CAST_ITEMS, "One entry per speaker or screen.");
 const TV_FIELDS: &[FieldSpec] = device_group!(TV_ITEMS, "One entry per TV.");
@@ -2090,8 +2093,8 @@ fn device_entry(
             put("serial", text(get("serial")?));
             put("access_code_handle", text(secret("access_code")?));
             // Bambu printers present a certificate from the maker's own authority, which the
-            // hub has no copy of; the connection stays encrypted and limited to this address.
-            put("tls_insecure", toml::Value::Boolean(true));
+            // hub has no copy of: the add flow saves the certificate the printer shows the first
+            // time (`pinned_cert_sha256`, see `cert_pin`) and only that one is accepted after.
         }
         "frigate" => {
             put("host", text(host.to_string()));
@@ -2711,8 +2714,20 @@ mod tests {
         for id in addable_ids() {
             let checked = check(id, sample(id)).unwrap_or_else(|err| panic!("{id}: {err:?}"));
             let handles = handles_for(id, &checked);
-            let section = build_section(id, &checked, &handles, true, &ctx(false))
+            let mut section = build_section(id, &checked, &handles, true, &ctx(false))
                 .unwrap_or_else(|| panic!("{id}: no section"));
+            if id == "bambu" {
+                // The add flow saves the certificate each printer shows (`cert_pin`); a printer
+                // added from the app never skips certificate checking.
+                let Some(toml::Value::Array(printers)) = section.get_mut("printers") else {
+                    panic!("bambu: no printers");
+                };
+                for printer in printers.iter_mut() {
+                    let table = printer.as_table_mut().expect("printer table");
+                    assert!(!table.contains_key("tls_insecure"), "bambu skips certificate checks");
+                    table.insert("pinned_cert_sha256".into(), toml::Value::String("ab".repeat(32)));
+                }
+            }
             let file = render_managed_file(id, section);
             assert!(!file.contains("pw\"") && !file.contains("\"k\"") && !file.contains("opendoor"), "{id} holds a secret: {file}");
             let config = crate::config::DaemonConfig::from_toml_str(&format!("{}{file}", base(dir, false)))

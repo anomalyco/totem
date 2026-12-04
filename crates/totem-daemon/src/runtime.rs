@@ -669,6 +669,8 @@ pub struct DaemonOptions {
     pub hue_pairer: Option<Arc<dyn totem_adapter_setup::HuePairer>>,
     /// Replaces the Lutron Caseta pairing (tests use a simulated Smart Bridge).
     pub lutron_pairer: Option<Arc<dyn totem_adapter_setup::LutronPairer>>,
+    /// Replaces how the hub learns a printer's certificate on first use (tests use a fixed one).
+    pub certificate_learner: Option<Arc<dyn crate::cert_pin::CertificateLearner>>,
 }
 
 /// Builds a hub-part failure that names the part, the config key and the fix.
@@ -1418,6 +1420,7 @@ impl DaemonRuntime {
             merge.managed.clone(),
             options.hue_pairer.clone(),
             options.lutron_pairer.clone(),
+            options.certificate_learner.clone(),
         );
         let found_watcher = Arc::new(crate::admin::FoundWatcher::new(admin.found_sink())?);
         start_guarded_root_adapter(
@@ -5716,6 +5719,12 @@ async fn start_bambu_adapters(
                 serial: printer.serial.trim().to_string(),
                 access_code,
                 tls_insecure: printer.tls_insecure,
+                pinned_cert_sha256: printer
+                    .pinned_cert_sha256
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|pin| !pin.is_empty())
+                    .map(str::to_string),
                 pinned_ca_pem_path: printer
                     .pinned_ca_pem_path
                     .as_deref()
@@ -5957,9 +5966,13 @@ struct BambuMqttOptions {
     serial: String,
     access_code: String,
     tls_insecure: bool,
+    pinned_cert_sha256: Option<String>,
     pinned_ca_pem_path: Option<std::path::PathBuf>,
     allowed_cidrs: Vec<String>,
 }
+
+/// What a printer whose certificate no longer matches the saved one reads as, and how to fix it.
+pub const BAMBU_CERTIFICATE_CHANGED: &str = "The printer showed a different certificate from the one saved when it was added, so the hub will not connect to it. If you reset or replaced the printer, remove it from Bambu Lab printers in the app and add it again.";
 
 /// A [`BambuTransport`] over a real MQTT-over-TLS connection to the printer.
 struct BambuMqttTransport {
@@ -5978,8 +5991,12 @@ impl BambuMqttTransport {
     async fn connect(options: BambuMqttOptions) -> Result<Self, DaemonError> {
         let address =
             resolve_bambu_addr(&options.host, options.port, &options.allowed_cidrs).await?;
-        let tls = bambu_tls_config(options.tls_insecure, options.pinned_ca_pem_path.as_deref())
-            .map_err(|err| adapter_failed("bambu", format!("TLS setup failed: {err}")))?;
+        let (tls, certificate_changed) = bambu_tls_config(
+            options.tls_insecure,
+            options.pinned_ca_pem_path.as_deref(),
+            options.pinned_cert_sha256.as_deref(),
+        )
+        .map_err(|err| adapter_failed("bambu", format!("TLS setup failed: {err}")))?;
         let mut mqtt = rumqttc::MqttOptions::new(
             format!("totem-{}", options.serial),
             address.ip().to_string(),
@@ -6009,8 +6026,16 @@ impl BambuMqttTransport {
                     }
                     Ok(_) => {}
                     Err(err) => {
+                        let changed = certificate_changed
+                            .as_ref()
+                            .is_some_and(|seen| seen.load(std::sync::atomic::Ordering::SeqCst));
+                        let message = if changed {
+                            BAMBU_CERTIFICATE_CHANGED.to_string()
+                        } else {
+                            err.to_string()
+                        };
                         if tx
-                            .send(Err(BambuTransportError::Io(err.to_string())))
+                            .send(Err(BambuTransportError::Io(message)))
                             .await
                             .is_err()
                         {
@@ -6103,14 +6128,33 @@ async fn resolve_bambu_addr(
 /// A pinned certificate uses [`PinnedBridgeCertVerifier`], which runs standard WebPKI against
 /// the pinned root and falls back only to an exact DER match for the printer's self-signed
 /// certificate. Accepting any certificate is reachable only through `tls_insecure = true`.
+/// The printer's TLS settings, and for a certificate pinned on first use, the flag its
+/// verifier raises when the printer shows any other certificate.
+type BambuTls = (
+    Arc<rustls::ClientConfig>,
+    Option<Arc<std::sync::atomic::AtomicBool>>,
+);
+
 fn bambu_tls_config(
     insecure: bool,
     pinned_ca_pem_path: Option<&FsPath>,
-) -> Result<Arc<rustls::ClientConfig>, String> {
+    pinned_cert_sha256: Option<&str>,
+) -> Result<BambuTls, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|err| err.to_string())?;
+    if let Some(pin) = pinned_cert_sha256 {
+        let verifier =
+            totem_adapter_sdk::tls_pin::FingerprintPinVerifier::new(pin, Arc::clone(&provider))
+                .map_err(|err| err.to_string())?;
+        let changed = verifier.mismatch_seen();
+        let config = builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth();
+        return Ok((Arc::new(config), Some(changed)));
+    }
     let config = if let Some(path) = pinned_ca_pem_path {
         let pem = std::fs::read(path)
             .map_err(|err| format!("could not read pinned CA PEM '{}': {err}", path.display()))?;
@@ -6145,7 +6189,7 @@ fn bambu_tls_config(
                 .to_string(),
         );
     };
-    Ok(Arc::new(config))
+    Ok((Arc::new(config), None))
 }
 
 /// A certificate verifier that accepts the printer's self-signed certificate.
