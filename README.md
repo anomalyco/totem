@@ -136,12 +136,10 @@ You should see: `Backup saved to` and the backup's path, then what it contains. 
 
 ## Popular integrations
 
-The most used first, by public counts of installed home hubs.
+The most used first, by public counts of installed home hubs. Sunrise and sunset and Weather are left out: every home adds them in step 4.
 
 | Integration | What it connects | How it is added | You need |
 | --- | --- | --- | --- |
-| Sunrise and sunset | Sunrise, sunset and the sun's position, for routines | Form | Latitude and longitude |
-| Weather | The forecast and current weather, from Met.no | Form | Latitude and longitude, internet |
 | Google Cast | Google Cast speakers and screens | Form | Each device's address |
 | MQTT | Devices that report through an MQTT broker | Form | The broker's address, user name and password |
 | Matter | Matter devices through a Matter server | Form | A Matter server with the devices commissioned |
@@ -155,6 +153,8 @@ The most used first, by public counts of installed home hubs.
 | Apple TV | Apple TV | Form | Each device's address |
 | Philips Hue | Lights and sensors on a Hue bridge | Button press | The bridge's address |
 | HomeKit accessories | A HomeKit accessory on your network | Form | Its address, port and 8-digit code |
+| TP-Link Kasa and Tapo | TP-Link plugs, power strips, switches and bulbs | Form | Each device's address; for Tapo, the TP-Link account |
+| Z-Wave | Z-Wave devices through a Z-Wave JS server | Form | Z-Wave JS server and its address |
 
 All 51 integrations, with what each needs and an example, are in the [integrations reference](docs/integrations.md).
 

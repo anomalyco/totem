@@ -299,6 +299,10 @@ fn catalog_by_name() -> std::collections::BTreeMap<String, totem_daemon::catalog
         .collect()
 }
 
+/// Integrations the README's setup steps add for every home. Public counts rank them first only
+/// because other hubs turn them on by default, so the popular table leaves them out.
+const SET_UP_BY_THE_STEPS: &[&str] = &["Sunrise and sunset", "Weather"];
+
 #[test]
 fn readme_popular_integrations_are_in_the_catalog_and_added_as_it_says() {
     let catalog = catalog_by_name();
@@ -320,6 +324,10 @@ fn readme_popular_integrations_are_in_the_catalog_and_added_as_it_says() {
         assert_eq!(added, how_added(entry.add_method()), "README says {name} is added by {added:?}");
         assert!(!connects.is_empty() && !needs.is_empty(), "README row for {name} is missing a cell");
         assert!(seen.insert(name.clone()), "README lists {name} twice");
+        assert!(
+            !SET_UP_BY_THE_STEPS.contains(&name.as_str()),
+            "README ranks {name}, which the setup steps add for everyone; the table is for what people own"
+        );
     }
     let flat = readme.split_whitespace().collect::<Vec<_>>().join(" ");
     let all = format!("All {} integrations", catalog.len());
