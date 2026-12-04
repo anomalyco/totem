@@ -262,8 +262,8 @@ fn first_thing_emitting<'a>(home: &'a dyn Home, schema: &str, room: Option<&str>
         .find(|thing| {
             thing.schemas_emitted.iter().any(|s| s == schema)
                 && room.is_none_or(|room| {
-                    crate::names::human_room_name(&crate::names::parent_prefix(&thing.primary_path))
-                        .eq_ignore_ascii_case(room)
+                    crate::rooms::room_of(thing, home.layout())
+                        .is_some_and(|name| name.eq_ignore_ascii_case(room))
                 })
         })
         .map(|thing| thing.primary_path.as_str())
@@ -495,6 +495,26 @@ fn action_request(home: &dyn Home, index: usize, action: &RoutineAction) -> Resu
             resolve_action(home, action).ok_or_else(missing_device)
         }
     }
+}
+
+/// [`read`], naming the room of a motion or vacancy trigger the way the rest of `home` does:
+/// the room its sensor is in ([`crate::rooms`]), or the sensor's name when it is in no room.
+pub fn read_in_home(raw: &Value, home: &dyn Home) -> Option<RoutineSpec> {
+    let mut spec = read(raw)?;
+    if matches!(spec.trigger_kind, TriggerKind::Motion | TriggerKind::VacantFor) {
+        let target = raw
+            .get("trigger_route")
+            .and_then(|route| route.get("filter"))
+            .and_then(|filter| filter.get("target"))
+            .and_then(|target| target.get("value"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if let Some(thing) = home.things().iter().find(|thing| thing.primary_path == target) {
+            spec.room = crate::rooms::room_of(thing, home.layout())
+                .unwrap_or_else(|| crate::rooms::name_of(thing, home.layout()));
+        }
+    }
+    Some(spec)
 }
 
 /// Reads a routine back into the editor, only when every part of it is something the editor

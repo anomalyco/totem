@@ -10,7 +10,8 @@ use std::io::{BufRead, Write};
 use serde_json::{json, Value};
 use totem_routines::build::{overlay_parsed_routine, PARSED_COLOUR_SCHEMA};
 use totem_routines::format::TempUnit;
-use totem_routines::reader::parse_with_scenes;
+use totem_routines::reader::parse_in_home;
+use totem_routines::rooms::{HomeLayout, LayoutRoom};
 use totem_routines::spec::RoutineSpec;
 use totem_routines::{HomeSnapshot, ThingRecord};
 
@@ -63,7 +64,7 @@ impl Reading {
 /// Returns the routine, or the one sentence that says why there is none: something the reader
 /// could not place, a missing trigger or action, or something the hub cannot run.
 pub fn read_sentence(sentence: &str, home: &HomeSnapshot, scenes: &[(String, String)]) -> Result<Reading, String> {
-    let outcome = parse_with_scenes(sentence, &home.things, scenes);
+    let outcome = parse_in_home(sentence, &home.things, scenes, &home.layout);
     if outcome.rejected {
         return Err(outcome
             .unresolved
@@ -184,7 +185,41 @@ async fn home(hub: &Hub) -> Result<(HomeSnapshot, Vec<(String, String)>), Proble
         })
         .unwrap_or_default();
     let scene_ids = scenes.iter().map(|(id, _)| id.clone()).collect();
-    Ok((HomeSnapshot { things, scene_ids }, scenes))
+    let devices = hub.client.list_devices().await.map_err(|e| hub.problem(&e))?.devices;
+    let rooms = hub.client.list_rooms().await.map_err(|e| hub.problem(&e))?.rooms;
+    let layout = layout_from_hub(&devices, &rooms);
+    Ok((HomeSnapshot { things, scene_ids, layout }, scenes))
+}
+
+/// The rooms and names the hub lists, as a layout the routine reader places devices with: every
+/// device in the room the hub says, and the name the hub shows when a person gave it one.
+pub fn layout_from_hub(devices: &[totem_protocol::Device], rooms: &[totem_protocol::Room]) -> HomeLayout {
+    let mut layout = HomeLayout {
+        rooms: rooms
+            .iter()
+            .map(|room| LayoutRoom {
+                id: room.id.clone(),
+                name: room.name.clone(),
+            })
+            .collect(),
+        ..HomeLayout::default()
+    };
+    for device in devices {
+        let path = device.path.as_str().to_owned();
+        match (&device.room_id, device.room_source) {
+            (Some(id), _) => {
+                layout.device_rooms.insert(path.clone(), Some(id.clone()));
+            }
+            (None, Some(totem_protocol::RoomSource::Assigned)) => {
+                layout.device_rooms.insert(path.clone(), None);
+            }
+            (None, _) => {}
+        }
+        if !device.own_name.is_empty() && device.name != device.own_name {
+            layout.device_names.insert(path, device.name.clone());
+        }
+    }
+    layout
 }
 
 fn read_answer<R: BufRead>(input: &mut R) -> Result<bool, Problem> {
@@ -327,6 +362,7 @@ mod tests {
 
     fn home() -> HomeSnapshot {
         HomeSnapshot {
+            layout: HomeLayout::default(),
             things: vec![
                 thing("/astronomy/sun", &["sun@1", "sun.transition@1"], &[]),
                 thing("/helpers/porch-light", &["helper.boolean@1", "switch@1"], &["helper.boolean@1", "switch@1"]),
@@ -363,12 +399,12 @@ mod tests {
         )
         .expect("understood");
         assert_eq!(reading.when(), "Every day at 10:30 PM");
-        assert_eq!(reading.only_if(), ["Helpers Guest Mode is on"]);
-        assert_eq!(reading.then(), ["Turn off Helpers Porch Light"]);
+        assert_eq!(reading.only_if(), ["Guest Mode is on"]);
+        assert_eq!(reading.then(), ["Turn off Porch Light"]);
         assert_eq!(reading.wire["conditions"][0]["path"], "/helpers/guest-mode");
         assert_eq!(reading.wire["emit_actions"][0]["payload_override"], json!({ "on": false }));
         let lines = reading_lines(&reading);
-        assert!(lines.contains("  Only if  Helpers Guest Mode is on\n"), "{lines}");
+        assert!(lines.contains("  Only if  Guest Mode is on\n"), "{lines}");
     }
 
     #[test]
@@ -415,5 +451,34 @@ mod tests {
             "flow-porch-light-at-sunset-2"
         );
         assert_eq!(new_routine_id("!!!", &[]), "flow-routine-1");
+    }
+
+    #[test]
+    fn the_reader_places_devices_where_the_hub_lists_them() {
+        let device = |path: &str, name: &str, own: &str, room: Option<(&str, &str)>, source: Option<&str>| {
+            serde_json::from_value::<totem_protocol::Device>(json!({
+                "id": "0190a5c4-7d1e-7b3a-9f00-2c5e8d1a4b6f", "path": path, "name": name,
+                "own_name": own, "room": room.map(|r| r.1), "room_id": room.map(|r| r.0),
+                "room_source": source, "integration": "helpers", "kind": "switch",
+                "available": true, "summary": "Off", "state": {}, "capabilities": []
+            }))
+            .expect("a device")
+        };
+        let devices = vec![
+            device("/helpers/guest-mode", "Visitors", "Guest Mode", Some(("office", "Study")), Some("assigned")),
+            device("/helpers/porch-light", "Porch Light", "Porch Light", None, Some("assigned")),
+            device("/home/living/lamp", "Lamp", "Lamp", Some(("living", "Living")), Some("suggested")),
+        ];
+        let rooms: Vec<totem_protocol::Room> = serde_json::from_value(json!([
+            {"id": "office", "name": "Study", "device_count": 1},
+            {"id": "living", "name": "Living", "device_count": 1}
+        ]))
+        .unwrap();
+        let mut home = home();
+        home.layout = layout_from_hub(&devices, &rooms);
+        let reading = read_sentence("At 7 pm, turn off study visitors", &home, &[]).expect("a routine");
+        assert_eq!(reading.then(), ["Turn off Study Visitors"]);
+        assert_eq!(home.layout.device_rooms.get("/helpers/porch-light"), Some(&None));
+        assert!(!home.layout.device_names.contains_key("/home/living/lamp"));
     }
 }

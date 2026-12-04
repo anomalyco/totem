@@ -24,6 +24,11 @@ pub mod wire;
 
 pub use thing::{ThingId, ThingRecord};
 
+use rooms::HomeLayout;
+
+/// A layout with nothing set, for homes that do not know what the person set.
+static NOTHING_SET: HomeLayout = HomeLayout::EMPTY;
+
 /// What the routine builder needs to know about a home: its devices and its saved scenes.
 pub trait Home {
     /// Every device the hub lists.
@@ -32,20 +37,32 @@ pub trait Home {
     fn knows_scenes(&self) -> bool;
     /// Whether a saved scene has `id`.
     fn has_scene(&self, id: &str) -> bool;
+    /// What the person set: their rooms, where they put devices and names they gave them
+    /// (the `home.layout@1` fact). Rooms are read through [`rooms::place`]; without a layout,
+    /// devices are in the rooms their integrations suggest, or in none.
+    fn layout(&self) -> &HomeLayout {
+        &NOTHING_SET
+    }
 }
 
-/// A home read from the hub: its devices and the ids of its saved scenes.
+/// A home read from the hub: its devices, the ids of its saved scenes and what the person set.
 #[derive(Debug, Clone, Default)]
 pub struct HomeSnapshot {
     /// Every device the hub lists.
     pub things: Vec<ThingRecord>,
     /// The ids of the saved scenes.
     pub scene_ids: Vec<String>,
+    /// What the person set (see [`Home::layout`]).
+    pub layout: HomeLayout,
 }
 
 impl Home for HomeSnapshot {
     fn things(&self) -> &[ThingRecord] {
         &self.things
+    }
+
+    fn layout(&self) -> &HomeLayout {
+        &self.layout
     }
 
     fn knows_scenes(&self) -> bool {

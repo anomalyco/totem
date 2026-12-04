@@ -376,6 +376,19 @@ pub fn device_name<'a>(path: &str, own_name: &'a str, layout: &'a HomeLayout) ->
         .map_or(own_name, String::as_str)
 }
 
+/// The room a listed Thing is in, by name, or `None` for no room.
+pub fn room_of(thing: &crate::ThingRecord, layout: &HomeLayout) -> Option<String> {
+    place(&thing.primary_path, thing.owner.as_deref(), layout)
+        .room
+        .map(|room| room.name)
+}
+
+/// The name a listed Thing shows: the person's name for it, or the one its path gives it.
+pub fn name_of(thing: &crate::ThingRecord, layout: &HomeLayout) -> String {
+    let own = crate::names::human_thing_name(&thing.primary_path);
+    device_name(&thing.primary_path, &own, layout).to_owned()
+}
+
 /// One room as listed: the person's rooms and the rooms devices suggest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedRoom {

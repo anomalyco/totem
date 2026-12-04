@@ -422,7 +422,9 @@ pub fn find_target_thing<'a>(
             .schemas_accepted
             .iter()
             .any(|schema| accepted.contains(&schema.as_str()))
-            && (thing_label(thing).eq_ignore_ascii_case(wanted)
+            && (thing_label_in(thing, home.layout()).eq_ignore_ascii_case(wanted)
+                || crate::rooms::name_of(thing, home.layout()).eq_ignore_ascii_case(wanted)
+                || thing_label(thing).eq_ignore_ascii_case(wanted)
                 || human_thing_name(&thing.primary_path).eq_ignore_ascii_case(wanted)
                 || thing.primary_path.eq_ignore_ascii_case(wanted))
     })
@@ -435,5 +437,15 @@ pub fn thing_label(thing: &ThingRecord) -> String {
         human_room_name(&parent_prefix(&thing.primary_path)),
         human_thing_name(&thing.primary_path)
     )
+}
+
+/// `"{Room} {Name}"` with the room and name every other place shows ([`crate::rooms`]), or the
+/// name alone for a device in no room.
+pub fn thing_label_in(thing: &ThingRecord, layout: &crate::rooms::HomeLayout) -> String {
+    let name = crate::rooms::name_of(thing, layout);
+    match crate::rooms::room_of(thing, layout) {
+        Some(room) => format!("{room} {name}"),
+        None => name,
+    }
 }
 

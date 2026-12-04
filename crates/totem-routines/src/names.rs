@@ -24,6 +24,9 @@ pub fn humanise_id(id: &str) -> String {
 }
 
 /// Resolves the household room a trigger target belongs to, skipping infrastructure roots.
+///
+/// Without the home, only the path is known: the room a per-room path shows, or the device's
+/// name. [`crate::wire::read_in_home`] uses the room the device is really in.
 pub fn room_clause(target: &str) -> Option<String> {
     const INFRA_ROOTS: &[&str] = &[
         "adapters",
@@ -54,12 +57,10 @@ pub fn room_clause(target: &str) -> Option<String> {
     if INFRA_ROOTS.contains(&root.as_str()) {
         return None;
     }
-    let parent = parent_prefix(cleaned);
-    let label = if parent == "/" || parent == "/home" {
-        human_thing_name(cleaned.rsplit('/').next().unwrap_or(cleaned))
-    } else {
-        human_room_name(&parent)
-    };
+    // The room the path itself shows (`/home/<room>/...`, `.../rooms/<room>`), never the name of
+    // the integration a device sits under; otherwise the device's own name.
+    let label = crate::rooms::suggested_room(None, cleaned)
+        .unwrap_or_else(|| human_thing_name(cleaned.rsplit('/').next().unwrap_or(cleaned)));
     if label.is_empty() || label == "Home" {
         None
     } else {
@@ -321,14 +322,17 @@ pub fn lowercase_first(input: &str) -> String {
     }
 }
 
-/// `"{Room} {Name}"` label for a raw Thing path.
+/// `"{Room} {Name}"` label for a raw Thing path, or the name alone when the path shows no room.
+///
+/// Only the path is known here, so the room is the one a per-room path shows
+/// ([`crate::rooms::suggested_room`]); the folder of the integration a device sits under is
+/// never a room. With the home at hand, [`crate::build::thing_label_in`] gives the room the
+/// device is really in.
 pub fn thing_label_for_path(path: &str) -> String {
-    let room = human_room_name(&parent_prefix(path));
     let name = human_thing_name(path);
-    if room.is_empty() || room == "Home" {
-        name
-    } else {
-        format!("{room} {name}")
+    match crate::rooms::suggested_room(None, path) {
+        Some(room) => format!("{room} {name}"),
+        None => name,
     }
 }
 

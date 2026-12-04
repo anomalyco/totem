@@ -24,9 +24,8 @@
 use serde_json::{Value, json};
 
 use crate::thing::ThingRecord;
-use crate::names::{
-    format_time_12h, human_room_name, human_thing_name, is_home_thing, parent_prefix,
-};
+use crate::names::{format_time_12h, human_room_name, human_thing_name, is_home_thing};
+use crate::rooms::{self, HomeLayout};
 
 /// Longest sentence accepted, in characters. Longer input is rejected, never truncated silently.
 pub const MAX_SENTENCE_CHARS: usize = 280;
@@ -273,6 +272,18 @@ pub fn parse_with_scenes(
     things: &[ThingRecord],
     scenes: &[(String, String)],
 ) -> ParseOutcome {
+    parse_in_home(sentence, things, scenes, &HomeLayout::EMPTY)
+}
+
+/// [`parse_with_scenes`] in a home whose person set `layout`: devices are in the rooms and have
+/// the names [`crate::rooms`] gives them, so "motion in the study" finds the sensor the person
+/// moved there and "turn on visitors" the switch they renamed.
+pub fn parse_in_home(
+    sentence: &str,
+    things: &[ThingRecord],
+    scenes: &[(String, String)],
+    layout: &HomeLayout,
+) -> ParseOutcome {
     let count = sentence.chars().count();
     if count > MAX_SENTENCE_CHARS {
         let text = clip(
@@ -314,11 +325,12 @@ pub fn parse_with_scenes(
     let cleaned = clean_chars(&cleaned);
     let cleaned_text: String = cleaned.iter().collect();
     let lex = Lex::new(cleaned);
-    let index = Index::build(things);
+    let index = Index::build(things, layout);
     let mut parser = Parser {
         lex: &lex,
         index: &index,
         things,
+        layout,
         trigger: None,
         trigger_detail: None,
         conditions: Vec::new(),
@@ -410,6 +422,15 @@ pub fn describe_trigger(trigger: &ParsedTrigger) -> String {
 
 /// Plain-English label for one condition, matching the wording `parse` emits.
 pub fn describe_condition(condition: &ParsedCondition, things: &[ThingRecord]) -> String {
+    describe_condition_in(condition, things, &HomeLayout::EMPTY)
+}
+
+/// [`describe_condition`] in a home whose person set `layout`.
+pub fn describe_condition_in(
+    condition: &ParsedCondition,
+    things: &[ThingRecord],
+    layout: &HomeLayout,
+) -> String {
     match condition {
         ParsedCondition::TimeWindow {
             from_hour,
@@ -440,7 +461,7 @@ pub fn describe_condition(condition: &ParsedCondition, things: &[ThingRecord]) -
             value,
             ..
         } => {
-            let label = label_for_path(target, things);
+            let label = label_for_path(target, things, layout);
             format!("{label} is {}", describe_state(field, value))
         }
     }
@@ -834,16 +855,14 @@ fn room_display(room: &str) -> String {
     }
 }
 
-fn label_for_path(path: &str, things: &[ThingRecord]) -> String {
-    let name = human_thing_name(path);
-    if !things.iter().any(|t| t.primary_path == path) {
-        return name;
-    }
-    let room = human_room_name(&parent_prefix(path));
-    if room.is_empty() {
-        name
-    } else {
-        format!("{room} {name}")
+fn label_for_path(path: &str, things: &[ThingRecord], layout: &HomeLayout) -> String {
+    let Some(thing) = things.iter().find(|t| t.primary_path == path) else {
+        return human_thing_name(path);
+    };
+    let name = rooms::name_of(thing, layout);
+    match rooms::room_of(thing, layout) {
+        Some(room) => format!("{room} {name}"),
+        None => name,
     }
 }
 
@@ -1368,7 +1387,7 @@ fn root_room_of(things: &[Indexed]) -> Option<String> {
 }
 
 impl Index {
-    fn build(things: &[ThingRecord]) -> Self {
+    fn build(things: &[ThingRecord], layout: &HomeLayout) -> Self {
         let mut out: Vec<Indexed> = Vec::new();
         let mut rooms: Vec<String> = Vec::new();
         for thing in things {
@@ -1378,16 +1397,22 @@ impl Index {
             if is_namespace_noise(&thing.primary_path) {
                 continue;
             }
-            let room = human_room_name(&parent_prefix(&thing.primary_path));
-            if room.is_empty() || is_noise_room(&room) {
+            // The room and name every other place shows (see `crate::rooms`): a device in
+            // no room is named by its name alone.
+            let room = rooms::room_of(thing, layout).unwrap_or_default();
+            if is_noise_room(&room) {
                 continue;
             }
-            let name = human_thing_name(&thing.primary_path);
+            let name = rooms::name_of(thing, layout);
             if name.is_empty() {
                 continue;
             }
-            let label = format!("{room} {name}");
-            if !rooms.contains(&room) {
+            let label = if room.is_empty() {
+                name.clone()
+            } else {
+                format!("{room} {name}")
+            };
+            if !room.is_empty() && !rooms.contains(&room) {
                 rooms.push(room.clone());
             }
             out.push(Indexed {
@@ -1669,6 +1694,8 @@ struct Parser<'a> {
     lex: &'a Lex,
     index: &'a Index,
     things: &'a [ThingRecord],
+    /// What the person set: rooms and names.
+    layout: &'a HomeLayout,
     trigger: Option<ParsedTrigger>,
     trigger_detail: Option<String>,
     conditions: Vec<ParsedCondition>,
@@ -1770,7 +1797,7 @@ impl Parser<'_> {
         for (condition, detail) in self.conditions.iter().zip(self.cond_details.iter()) {
             out.push(ParsedClause {
                 kind: ClauseKind::OnlyIf,
-                label: describe_condition(condition, self.things),
+                label: describe_condition_in(condition, self.things, self.layout),
                 detail: detail.clone(),
             });
         }
@@ -2351,7 +2378,7 @@ impl Parser<'_> {
             .things
             .iter()
             .filter(|thing| thing.schemas_emitted.iter().any(|s| s == schema))
-            .map(|thing| human_room_name(&parent_prefix(&thing.primary_path)))
+            .filter_map(|thing| rooms::room_of(thing, self.layout))
             .filter(|room| !room.is_empty() && !is_noise_room(room))
             .collect();
         rooms.sort();
