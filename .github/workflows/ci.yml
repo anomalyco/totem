@@ -150,11 +150,28 @@ jobs:
       - name: Compose file is valid
         run: docker compose -f compose.yaml config --quiet
 
-      - name: Build the image
-        run: docker build --progress=plain -t totem:ci .
+      # The two ways docs/install-docker.md starts the hub, with its exact commands.
+      - name: Build and start with Compose
+        run: docker compose --progress plain up -d --build
 
-      - name: Start the container
-        run: docker run -d --name totem -p 127.0.0.1:8787:8787 -v totem-data:/var/lib/totem totem:ci
+      - name: Prove the Compose container works
+        run: |
+          .github/scripts/check-docker.sh totem
+          docker compose exec -T totem totemd check
+
+      - name: Compose logs
+        if: always()
+        run: |
+          docker compose ps -a
+          docker compose logs --no-color totem 2>&1 | tail -n 200 || true
+
+      - name: Stop Compose
+        run: docker compose down
+
+      - name: Build and start without Compose
+        run: |
+          docker build --progress=plain -t totem .
+          docker run -d --name totem --restart unless-stopped -p 127.0.0.1:8787:8787 -v totem-data:/var/lib/totem totem
 
       - name: Prove the container works
         run: .github/scripts/check-docker.sh totem
