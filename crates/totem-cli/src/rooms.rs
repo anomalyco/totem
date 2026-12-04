@@ -152,7 +152,8 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
                     return Err(Problem::usage(
                         "confirm_remove",
                         format!(
-                            "{name} has {devices} in it; removing it puts them in no room. To remove it, run: totem rooms remove \"{name}\" --yes"
+                            "{name} has {devices} in it; removing the room puts {} in no room. To remove it, run: totem rooms remove \"{name}\" --yes",
+                            if chosen.device_count == 1 { "it" } else { "them" }
                         ),
                     ));
                 }
