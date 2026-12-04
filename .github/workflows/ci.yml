@@ -1,6 +1,7 @@
 # Lints and tests the hub workspace and the app on the Rust version pinned in
 # rust-toolchain.toml, builds the web app, and proves the two ways of installing the hub:
-# the Docker image and the systemd service.
+# the Docker image and the systemd service. A change to the core's kernel or grant model
+# must carry a decision record (.github/scripts/check-decision-record.sh).
 
 name: ci
 
@@ -31,6 +32,25 @@ env:
   CARGO_NET_RETRY: '10'
 
 jobs:
+  decision-record:
+    name: Core changes carry a decision record
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # The whole history, so the pushed range and origin/dev are both present.
+          fetch-depth: 0
+
+      - name: Test the check
+        run: .github/scripts/check-decision-record.test.sh
+
+      - name: Check the pushed range
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: .github/scripts/check-decision-record.sh "$BASE" "$HEAD"
+
   workspace:
     name: Hub workspace (clippy and tests)
     runs-on: ubuntu-latest
