@@ -1,4 +1,4 @@
-//! `totem routines run` and `totem scenes rename` against a real hub API with the routines
+//! `totem routines run`, `totem scenes save` and `totem scenes rename` against a real hub API with the routines
 //! engine running: the requests the CLI sends are the ones the app sends.
 
 use std::path::PathBuf;
@@ -283,4 +283,38 @@ async fn scenes_rename_keeps_the_settings() {
 
     let empty = hub.totem(&["scenes", "rename", "film night", "--to", "  "]).await;
     assert_eq!(empty.status.code(), Some(2));
+}
+
+#[tokio::test]
+async fn scenes_save_captures_the_home_as_it_is_now() {
+    let hub = start_hub().await;
+    // The engine learns device states as they arrive; wait until it knows the lamp.
+    let mut saved = None;
+    for attempt in 0..100 {
+        let name = format!("Evening {attempt}");
+        let out = hub.totem(&["--json", "scenes", "save", &name]).await;
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if answer["devices"].as_u64().unwrap_or(0) >= 1 {
+            saved = Some((name, answer));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (name, answer) = saved.expect("the scene captured the lamp");
+    assert_eq!(answer["ok"], json!(true));
+    assert!(answer["scene"]["id"].as_str().unwrap().starts_with("scene-"));
+
+    let listed = hub.totem(&["--json", "scenes"]).await;
+    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert!(listed["scenes"].as_array().unwrap().iter().any(|s| s["name"] == json!(name.clone())), "{listed}");
+
+    let again = hub.totem(&["scenes", "save", &name.to_lowercase()]).await;
+    assert_eq!(again.status.code(), Some(2));
+    assert!(text(&again.stderr).contains("already called"), "{}", text(&again.stderr));
+
+    let human = hub.totem(&["scenes", "save", "Film", "night"]).await;
+    assert!(human.status.success(), "{}", text(&human.stderr));
+    assert!(text(&human.stdout).starts_with("Saved Film night: "), "{}", text(&human.stdout));
+    assert!(text(&human.stdout).contains("totem scenes activate \"Film night\""), "{}", text(&human.stdout));
 }

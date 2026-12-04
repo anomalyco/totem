@@ -35,6 +35,7 @@ const ROUTINE_LIST: &str = "flow.list.request@1";
 const SCENE_LIST: &str = "scene.list.request@1";
 const SCENE_ACTIVATE: &str = "scene.activate.request@1";
 const SCENE_RENAME: &str = "scene.rename.request@1";
+const SCENE_CAPTURE: &str = "scene.capture.request@1";
 const ROUTINE_RUN: &str = "flow.run.request@1";
 
 /// A command's connection to the hub.
@@ -874,6 +875,9 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
     if let Some(ScenesCommand::Rename { scene, to }) = command {
         return rename_scene(hub, &scenes, &scene.join(" "), to, out).await;
     }
+    if let Some(ScenesCommand::Save { name }) = command {
+        return save_scene(hub, &scenes, &name.join(" "), out).await;
+    }
     let Some(ScenesCommand::Activate { scene }) = command else {
         let list: Vec<Value> = scenes
             .iter()
@@ -1211,22 +1215,7 @@ async fn rename_scene<W: Write>(hub: &Hub, scenes: &[Value], query: &str, to: &s
     let id = chosen.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
     let old = display_name(chosen);
     let new = to.trim();
-    if new.is_empty() {
-        return Err(Problem::usage("empty_name", "Give the scene a name, for example: --to \"Film night\"."));
-    }
-    if new.chars().count() > 96 {
-        return Err(Problem::usage("name_too_long", "That name is too long. Use 96 characters or fewer."));
-    }
-    let taken = scenes.iter().any(|s| {
-        s.get("id").and_then(Value::as_str) != Some(id.as_str())
-            && find::normalize(&display_name(s)) == find::normalize(new)
-    });
-    if taken {
-        return Err(Problem::usage(
-            "name_taken",
-            format!("Another scene is already called \"{new}\". Choose a different name."),
-        ));
-    }
+    check_scene_name(scenes, new, Some(id.as_str()))?;
     manage(hub, SCENE_RENAME, json!({ "id": id, "name": new }), "Scenes").await?;
     if hub.json {
         return json_out(out, &json!({ "ok": true, "scene": { "id": id, "name": new, "previous_name": old } }));
@@ -1234,9 +1223,119 @@ async fn rename_scene<W: Write>(hub: &Hub, scenes: &[Value], query: &str, to: &s
     print(out, &format!("Renamed {old} to {new}. Its settings are unchanged.\n"))
 }
 
+/// The first `scene-<n>` id no scene has, the way the app picks one.
+fn free_scene_id(scenes: &[Value]) -> String {
+    let taken: Vec<&str> = scenes.iter().filter_map(|s| s.get("id").and_then(Value::as_str)).collect();
+    (1..)
+        .map(|n| format!("scene-{n}"))
+        .find(|id| !taken.contains(&id.as_str()))
+        .expect("an unused number exists")
+}
+
+/// Checks a scene name: not empty, not too long, not taken by another scene.
+fn check_scene_name(scenes: &[Value], name: &str, except_id: Option<&str>) -> Result<(), Problem> {
+    if name.is_empty() {
+        return Err(Problem::usage("empty_name", "Give the scene a name, for example: \"Film night\"."));
+    }
+    if name.chars().count() > 96 {
+        return Err(Problem::usage("name_too_long", "That name is too long. Use 96 characters or fewer."));
+    }
+    let taken = scenes.iter().any(|s| {
+        s.get("id").and_then(Value::as_str) != except_id && find::normalize(&display_name(s)) == find::normalize(name)
+    });
+    if taken {
+        return Err(Problem::usage(
+            "name_taken",
+            format!("Another scene is already called \"{name}\". Choose a different name."),
+        ));
+    }
+    Ok(())
+}
+
+/// The kinds of setting a scene keeps: what the home's devices can be asked to change, the
+/// most common first, as many as the routines engine takes. Readings such as the weather are
+/// left out, because a scene could not set them back.
+fn settable_kinds(accepted: &[Vec<String>]) -> Vec<String> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for schemas in accepted {
+        for schema in schemas {
+            *counts.entry(schema.as_str()).or_default() += 1;
+        }
+    }
+    let mut kinds: Vec<(&str, usize)> = counts.into_iter().collect();
+    kinds.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    kinds.into_iter().take(MAX_SCENE_KINDS).map(|(k, _)| k.to_owned()).collect()
+}
+
+/// The most kinds of setting one scene capture may name.
+const MAX_SCENE_KINDS: usize = 8;
+
+async fn save_scene<W: Write>(hub: &Hub, scenes: &[Value], name: &str, out: &mut W) -> Done {
+    let name = name.trim();
+    check_scene_name(scenes, name, None)?;
+    let devices = hub.devices().await?;
+    let paths = hub.client.list_paths().await.map_err(|e| hub.problem(&e))?.paths;
+    let accepted: Vec<Vec<String>> = paths
+        .iter()
+        .filter(|record| devices.iter().any(|d| d.id == record.thing_id.id))
+        .map(|record| record.schemas_accepted.iter().map(|s| s.as_str().to_owned()).collect())
+        .collect();
+    let kinds = settable_kinds(&accepted);
+    if kinds.is_empty() {
+        return Err(Problem::failed(
+            "nothing_to_save",
+            "No device in this home can be set yet, so the scene would be empty. Add an \
+             integration with lights or switches first.",
+        ));
+    }
+    let id = free_scene_id(scenes);
+    let patterns: Vec<Value> = kinds.iter().map(|k| json!({ "kind": "exact", "value": k })).collect();
+    let result = manage(
+        hub,
+        SCENE_CAPTURE,
+        json!({ "id": id, "name": name, "schemas": patterns }),
+        "Scenes",
+    )
+    .await?;
+    let entries = result.get("entries").and_then(Value::as_u64).unwrap_or(0);
+    if hub.json {
+        return json_out(out, &json!({ "ok": true, "scene": { "id": id, "name": name }, "devices": entries }));
+    }
+    print(
+        out,
+        &format!(
+            "Saved {name}: {}. Bring it back with: totem scenes activate \"{name}\"\n",
+            text::count(entries as usize, "setting", "settings")
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scene_keeps_what_devices_can_be_set_to() {
+        let accepted = vec![
+            vec!["switch@1".to_owned()],
+            vec!["switch@1".to_owned(), "brightness@1".to_owned()],
+            vec![],
+        ];
+        assert_eq!(settable_kinds(&accepted), vec!["switch@1", "brightness@1"]);
+        let many: Vec<Vec<String>> = (0..12).map(|i| vec![format!("kind{i:02}@1")]).collect();
+        assert_eq!(settable_kinds(&many).len(), MAX_SCENE_KINDS);
+        assert!(settable_kinds(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_new_scene_takes_the_first_free_number() {
+        assert_eq!(free_scene_id(&[]), "scene-1");
+        let scenes = vec![json!({"id": "scene-1", "name": "Evening"}), json!({"id": "scene-3"})];
+        assert_eq!(free_scene_id(&scenes), "scene-2");
+        assert_eq!(check_scene_name(&scenes, "evening", None).unwrap_err().code, "name_taken");
+        assert!(check_scene_name(&scenes, "Evening", Some("scene-1")).is_ok());
+        assert_eq!(check_scene_name(&scenes, "", None).unwrap_err().code, "empty_name");
+    }
 
     #[test]
     fn routine_and_scene_titles_read_as_words() {

@@ -224,6 +224,12 @@ pub struct ScenesArgs {
 /// `totem scenes` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum ScenesCommand {
+    /// Save how the devices are set right now as a new scene
+    Save {
+        /// The new scene's name
+        #[arg(required = true, num_args = 1.., value_name = "NAME")]
+        name: Vec<String>,
+    },
     /// Activate a scene
     Activate {
         /// The scene's name
