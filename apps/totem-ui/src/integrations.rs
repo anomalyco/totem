@@ -14,7 +14,11 @@ pub const INTEGRATION_PATH_PREFIX: &str = "/system/integrations/";
 /// Schema of one integration status fact.
 pub const INTEGRATION_STATUS_SCHEMA: &str = "integration.status@1";
 
-/// Lifecycle of one integration, as reported by the hub.
+/// Lifecycle of one integration, as reported by the hub: its five states.
+///
+/// While an integration runs, the hub folds what its devices report into these: every device
+/// unreachable reads `retrying` with the reason in `message`; some unreachable reads `running`
+/// with a `message` such as "1 of 2 devices is not answering".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IntegrationState {
@@ -23,44 +27,39 @@ pub enum IntegrationState {
     Failed,
     Retrying,
     Stopped,
-    /// Running, but not doing all of its job (some devices unreachable, say).
-    Degraded,
-    /// Lost its connection to the bridge or service and is trying to get it back.
-    Disconnected,
     #[serde(other)]
     Unknown,
 }
 
-impl IntegrationState {
+/// How an integration is doing, as the app says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Health {
+    Starting,
+    Working,
+    /// Running, with some of its devices not answering.
+    PartlyWorking,
+    /// Failed, or none of its devices answer. The hub keeps trying on its own.
+    NotWorking,
+    TurnedOff,
+    NoData,
+}
+
+impl Health {
     /// The state in words.
     pub fn label(self) -> &'static str {
         match self {
             Self::Starting => "Starting",
-            Self::Running => "Working",
-            Self::Failed | Self::Degraded => "Not working",
-            Self::Retrying | Self::Disconnected => "Reconnecting",
-            Self::Stopped => "Turned off",
-            Self::Unknown => "No data",
+            Self::Working => "Working",
+            Self::PartlyWorking => "Partly working",
+            Self::NotWorking => "Not working",
+            Self::TurnedOff => "Turned off",
+            Self::NoData => "No data",
         }
     }
 
     /// `true` when the integration needs the person's attention.
     pub fn is_problem(self) -> bool {
-        matches!(self, Self::Failed | Self::Retrying | Self::Degraded | Self::Disconnected)
-    }
-
-    /// `true` while the hub is trying to get the connection back by itself.
-    pub fn is_reconnecting(self) -> bool {
-        matches!(self, Self::Retrying | Self::Disconnected)
-    }
-
-    /// A reason code the hub may send beside a `running` state.
-    fn from_reason(reason: &str) -> Option<Self> {
-        match reason {
-            "degraded" => Some(Self::Degraded),
-            "disconnected" => Some(Self::Disconnected),
-            _ => None,
-        }
+        matches!(self, Self::PartlyWorking | Self::NotWorking)
     }
 }
 
@@ -76,10 +75,6 @@ pub struct IntegrationStatus {
     pub since_ms: Option<u64>,
     #[serde(default)]
     pub retry_at_ms: Option<u64>,
-    /// Why a running integration is not fully working (`degraded`, `disconnected`), when the
-    /// hub says so beside the state rather than in it.
-    #[serde(default)]
-    pub reason: Option<String>,
 }
 
 impl IntegrationStatus {
@@ -102,34 +97,53 @@ impl IntegrationStatus {
         status.message = status
             .message
             .and_then(|m| crate::hub_error::plain_server_message(&m));
-        if status.state == IntegrationState::Running
-            && let Some(state) = status.reason.as_deref().and_then(IntegrationState::from_reason)
-        {
-            status.state = state;
-        }
         Some(status)
     }
 
-    /// `true` when a device whose owner is `owner` (`/adapters/hue`) comes from this one.
-    pub fn owns(&self, owner: &str) -> bool {
-        owner
-            .strip_prefix("/adapters/")
-            .is_some_and(|rest| rest == self.id || rest.starts_with(&format!("{}/", self.id)))
+    /// How it is doing, from its state and, while it runs, whether the hub said why not all
+    /// of it works.
+    pub fn health(&self) -> Health {
+        match self.state {
+            IntegrationState::Starting => Health::Starting,
+            IntegrationState::Running if self.message.is_some() => Health::PartlyWorking,
+            IntegrationState::Running => Health::Working,
+            IntegrationState::Failed | IntegrationState::Retrying => Health::NotWorking,
+            IntegrationState::Stopped => Health::TurnedOff,
+            IntegrationState::Unknown => Health::NoData,
+        }
     }
 
-    /// The one line under the name: the problem when there is one, else nothing.
+    /// `true` when a device whose owner is `owner` comes from this one: `/adapters/hue`, or
+    /// `/adapters/shelly-kitchen` for an integration that runs one adapter per device.
+    pub fn owns(&self, owner: &str) -> bool {
+        owner.strip_prefix("/adapters/").is_some_and(|rest| {
+            rest == self.id
+                || rest
+                    .strip_prefix(self.id.as_str())
+                    .is_some_and(|tail| tail.starts_with(['/', '-']))
+        })
+    }
+
+    /// The one line under the name: the hub's reason when not all of it works, and when it
+    /// tries again. Nothing while it works.
     pub fn detail(&self, now_ms: u64) -> Option<String> {
-        let retry = self.retry_at_ms.map(|at| retry_phrase(at, now_ms));
+        let health = self.health();
+        let retry = match (self.retry_at_ms, self.state) {
+            (Some(at), _) if health == Health::NotWorking => Some(retry_phrase(at, now_ms)),
+            (None, IntegrationState::Retrying) => Some(KEEPS_TRYING.to_owned()),
+            _ => None,
+        };
         match (&self.message, retry) {
-            (Some(message), Some(retry)) if self.state.is_problem() => {
-                Some(format!("{message} {retry}"))
-            }
-            (Some(message), _) if self.state != IntegrationState::Running => Some(message.clone()),
-            (None, Some(retry)) if self.state.is_problem() => Some(retry),
+            (Some(message), Some(retry)) => Some(format!("{message} {retry}")),
+            (Some(message), None) if health != Health::Working => Some(message.clone()),
+            (None, Some(retry)) => Some(retry),
             _ => None,
         }
     }
 }
+
+/// Said when the hub retries on its own but gave no time.
+pub const KEEPS_TRYING: &str = "It keeps trying on its own.";
 
 /// "Trying again in 45 seconds." relative to `now_ms`.
 pub fn retry_phrase(retry_at_ms: u64, now_ms: u64) -> String {
@@ -155,9 +169,9 @@ pub fn collect(values: &BTreeMap<(String, String), Value>) -> Vec<IntegrationSta
         .filter_map(|((path, _), payload)| IntegrationStatus::from_fact(path, payload))
         .collect();
     list.sort_by(|a, b| {
-        b.state
+        b.health()
             .is_problem()
-            .cmp(&a.state.is_problem())
+            .cmp(&a.health().is_problem())
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     list
@@ -171,12 +185,12 @@ pub fn home_notice<'a>(statuses: &[IntegrationStatus], owners: impl IntoIterator
     let owners: Vec<&str> = owners.into_iter().collect();
     let hit: Vec<&IntegrationStatus> = statuses
         .iter()
-        .filter(|s| s.state.is_problem() && owners.iter().any(|o| s.owns(o)))
+        .filter(|s| s.health().is_problem() && owners.iter().any(|o| s.owns(o)))
         .collect();
     match hit.as_slice() {
         [] => None,
-        [one] if one.state.is_reconnecting() => Some(format!(
-            "{} is reconnecting. Its devices may not update until it is back.",
+        [one] if one.health() == Health::PartlyWorking => Some(format!(
+            "Some of {}'s devices are not answering. They may not update.",
             one.name
         )),
         [one] => Some(format!("{} is not working. Its devices may not update.", one.name)),
@@ -300,7 +314,7 @@ mod tests {
         assert_eq!(names, ["Philips Hue", "Lutron Caséta", "odd"]);
         assert_eq!(list[1].id, "caseta", "a missing id falls back to the path");
         assert_eq!(list[2].state, IntegrationState::Unknown);
-        assert_eq!(list[2].state.label(), "No data");
+        assert_eq!(list[2].health().label(), "No data");
         assert_eq!(
             list[0].detail(1_000).as_deref(),
             Some("Could not reach the bridge at 192.0.2.10. Trying again in 30 seconds.")
@@ -313,22 +327,30 @@ mod tests {
     }
 
     #[test]
-    fn degraded_and_disconnected_read_as_problems_in_words() {
-        let read = |payload: Value| IntegrationStatus::from_fact("/system/integrations/hue", &payload).unwrap();
-        let degraded = read(json!({ "name": "Philips Hue", "state": "degraded", "message": "2 lights are not answering." }));
-        assert_eq!(degraded.state.label(), "Not working");
-        assert!(degraded.state.is_problem());
-        assert_eq!(degraded.detail(0).as_deref(), Some("2 lights are not answering."));
-        let lost = read(json!({ "name": "Philips Hue", "state": "disconnected", "retry_at_ms": 30_000 }));
-        assert_eq!(lost.state.label(), "Reconnecting");
-        assert_eq!(lost.detail(0).as_deref(), Some("Trying again in 30 seconds."));
-        let by_reason = read(json!({ "name": "Philips Hue", "state": "running", "reason": "disconnected" }));
-        assert_eq!(by_reason.state, IntegrationState::Disconnected);
-        let fine = read(json!({ "name": "Philips Hue", "state": "running", "reason": "something_new" }));
-        assert_eq!(fine.state.label(), "Working");
+    fn the_hubs_device_health_reads_in_words() {
+        let read = |payload: Value| IntegrationStatus::from_fact("/system/integrations/shelly", &payload).unwrap();
+        // Every device unreachable: the hub reports retrying with the reason (as it does for Shelly).
+        let down = read(json!({ "id": "shelly", "name": "Shelly", "state": "retrying",
+            "message": "Could not connect: the device did not answer in time" }));
+        assert_eq!(down.health().label(), "Not working");
+        assert!(down.health().is_problem());
+        assert_eq!(
+            down.detail(0).as_deref(),
+            Some("Could not connect: the device did not answer in time. It keeps trying on its own.")
+        );
+        let timed = read(json!({ "state": "retrying", "retry_at_ms": 30_000 }));
+        assert_eq!(timed.detail(0).as_deref(), Some("Trying again in 30 seconds."));
+        // Some devices unreachable: running, with a message.
+        let partly = read(json!({ "name": "Shelly", "state": "running",
+            "message": "1 of 2 devices is not answering: Could not connect" }));
+        assert_eq!(partly.health(), Health::PartlyWorking);
+        assert_eq!(partly.health().label(), "Partly working");
+        assert_eq!(partly.detail(0).as_deref(), Some("1 of 2 devices is not answering: Could not connect."));
+        let fine = read(json!({ "state": "running", "retry_at_ms": 30_000 }));
+        assert_eq!(fine.detail(0), None, "working says nothing more");
         for (state, word) in [("starting", "Starting"), ("running", "Working"), ("failed", "Not working"),
-            ("retrying", "Reconnecting"), ("stopped", "Turned off")] {
-            assert_eq!(read(json!({ "state": state })).state.label(), word);
+            ("retrying", "Not working"), ("stopped", "Turned off"), ("degraded", "No data")] {
+            assert_eq!(read(json!({ "state": state })).health().label(), word);
         }
     }
 
@@ -337,6 +359,16 @@ mod tests {
         let status = |id: &str, name: &str, state: &str| {
             IntegrationStatus::from_fact(&format!("{INTEGRATION_PATH_PREFIX}{id}"), &json!({ "name": name, "state": state })).unwrap()
         };
+        let partly = IntegrationStatus::from_fact(
+            "/system/integrations/shelly",
+            &json!({ "name": "Shelly", "state": "running", "message": "1 of 2 devices is not answering" }),
+        )
+        .unwrap();
+        assert_eq!(
+            home_notice(&[partly], ["/adapters/shelly-porch-light"]).as_deref(),
+            Some("Some of Shelly's devices are not answering. They may not update."),
+            "one adapter per device is named <integration>-<device>"
+        );
         let list = [status("hue", "Philips Hue", "failed"), status("zigbee", "Zigbee", "retrying"), status("sun", "Sun", "stopped")];
         assert_eq!(home_notice(&list, ["/adapters/weather"]), None, "no device of a broken one on Home");
         assert_eq!(
@@ -345,14 +377,15 @@ mod tests {
         );
         assert_eq!(
             home_notice(&list, ["/adapters/zigbee/bridge"]).as_deref(),
-            Some("Zigbee is reconnecting. Its devices may not update until it is back.")
+            Some("Zigbee is not working. Its devices may not update.")
         );
         assert_eq!(
             home_notice(&list, ["/adapters/hue", "/adapters/zigbee"]).as_deref(),
             Some("2 integrations are not working. Some devices may not update.")
         );
         assert_eq!(home_notice(&list, ["/adapters/sun"]), None, "turned off is the person's choice");
-        assert!(!list[0].owns("/adapters/hue-extra"));
+        assert!(list[0].owns("/adapters/hue-upstairs"));
+        assert!(!list[0].owns("/adapters/huecloud"));
     }
 
     #[test]

@@ -48,7 +48,7 @@ own in the Playwright cache or the usual install places when `CHROME` is unset).
 a numbered screenshot and checks what the app says, and the hub's own answers beside it:
 
 1. The loading cover is dark; signing in with the `#token=` link works and leaves the address bar.
-2. Settings > Integrations lists what the hub runs, in words (Working, Turned off).
+2. Settings > Integrations lists what the hub runs, in words (Working, Not working, Turned off).
 3. The picker comes from the hub's catalog; entries only the hub's config file can set up sit
    together under the hub's reason, with no file names as labels.
 4. Sunrise and sunset, then Weather, are added by form and show as Working.
@@ -57,12 +57,20 @@ a numbered screenshot and checks what the app says, and the hub's own answers be
 6. Apple Home is added with no form and shows the hub's pairing code and QR.
 7. MQTT with an address outside the home network shows the hub's sentence under that field.
 8. A Hue pairing with no bridge shows the step, then the hub's failure sentence and Try again.
-9. Choosing the light appearance is kept: the next load's cover is light from its first paint.
-10. An approval known only from `GET /v1/approvals` (as after a reconnect) says what will change
+9. Shelly is added with two devices through the group form (Add another device). The second
+   address is outside the home network, so the hub's sentence lands under that device's address;
+   once fixed it is added. Neither device answers, so the row reads Not working with the hub's
+   own reason. Changing one device's address keeps the other's saved password (read back from
+   the hub), and Remove takes Shelly's settings with it.
+10. Insteon's modem select lists the serial ports the hub sees, or says it sees none, with Look
+    again.
+11. A Lutron pairing reaches its "Press the pairing button" step, then is cancelled.
+12. Choosing the light appearance is kept: the next load's cover is light from its first paint.
+13. An approval known only from `GET /v1/approvals` (as after a reconnect) says what will change
     on Home and on its card, and Allow sends the hub's correlation and fingerprint. A fresh hub
     has no device a member's request would need approval for, so this step (`check/approvals.mjs`)
     plays the hub with the documented answers, against the same build.
 
 The script exits non-zero at the first step that does not look right, with the app's text, the
 browser console and the end of the hub log. The pieces are `check/cdp.mjs` (a small DevTools
-Protocol driver), `check/real-hub.mjs` (steps 1 to 9) and `check/approvals.mjs` (step 10).
+Protocol driver), `check/real-hub.mjs` (steps 1 to 12) and `check/approvals.mjs` (step 13).

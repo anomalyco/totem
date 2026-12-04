@@ -27,6 +27,8 @@ serde_json = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ureq = { version = "2.12", features = ["json"] }
+# Reads the hub's own configuration to find its access token on the same computer.
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3"

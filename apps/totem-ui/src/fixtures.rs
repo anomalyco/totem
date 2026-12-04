@@ -826,7 +826,7 @@ pub fn build_preview_bundle() -> FixtureBundle {
 fn demo_integrations() -> Vec<((String, String), Value)> {
     use crate::integrations::{INTEGRATION_PATH_PREFIX, INTEGRATION_STATUS_SCHEMA};
     [
-        json!({ "id": "homekit", "name": "HomeKit", "state": "running" }),
+        json!({ "id": "homekit", "name": "Apple Home", "state": "running" }),
         json!({ "id": "weather", "name": "Weather", "state": "running" }),
         json!({
             "id": "hue", "name": "Philips Hue", "state": "failed",

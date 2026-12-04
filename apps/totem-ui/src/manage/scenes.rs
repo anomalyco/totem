@@ -126,34 +126,58 @@ fn group_form(s: &mut State, dark: bool) {
     connected(s, dark);
     manage(s, ManageMsg::OpenPicker);
     manage(s, ManageMsg::Choose("shelly".to_owned()));
+    type_in(s, "devices.0.name", "Kitchen");
     type_in(s, "devices.0.host", "192.0.2.40");
-    type_in(s, "devices.0.name", "Porch");
     manage(s, ManageMsg::AddItem { target: FormTarget::Add, key: "devices".to_owned() });
-    type_in(s, "devices.1.host", "192.0.2.41");
+    type_in(s, "devices.1.name", "Porch light");
+    type_in(s, "devices.1.host", "203.0.113.9");
+    manage(s, ManageMsg::Submit);
+    refuse(
+        s,
+        AdminOp::Add("shelly".to_owned()),
+        422,
+        r#"{"error":{"code":"host_not_local","message":"Enter an address on your home network, like 192.168.1.20.","field":"devices.1.host"}}"#,
+    );
+}
+
+/// Shelly's two saved devices, open for a change: the second keeps its saved password.
+fn group_change(s: &mut State, dark: bool) {
+    details(s, dark, "shelly");
+    let _ = update(s, Msg::IntegrationsLoaded(vec![samples::shelly_partly(crate::store::now_ms())]));
+    manage(s, ManageMsg::StartChange);
 }
 
 fn serial_ports(s: &mut State, dark: bool, found: bool) {
     connected(s, dark);
+    if found {
+        hub(s, AdminOp::Catalog, samples::catalog_with_serial_port_json());
+    }
     manage(s, ManageMsg::OpenPicker);
     manage(s, ManageMsg::Choose("insteon".to_owned()));
-    let body = if found { samples::serial_ports_json() } else { serde_json::json!({ "options": [] }) };
-    hub(s, AdminOp::Options { target: FormTarget::Add, key: "port".to_owned() }, body);
 }
 
-/// The list with every health word the hub can send.
+fn lutron_pairing(s: &mut State, dark: bool) {
+    connected(s, dark);
+    manage(s, ManageMsg::OpenPicker);
+    manage(s, ManageMsg::Choose("lutron".to_owned()));
+    type_in(s, "host", "192.0.2.12");
+    manage(s, ManageMsg::Submit);
+    hub(s, AdminOp::StartPairing("lutron".to_owned()), samples::lutron_waiting());
+}
+
+/// The list with every health word, from the states and messages the hub sends.
 fn health(s: &mut State, dark: bool) {
     connected(s, dark);
     let now = crate::store::now_ms();
     let _ = update(
         s,
         Msg::IntegrationsLoaded(vec![
-            serde_json::json!({ "id": "zigbee", "name": "Zigbee", "state": "disconnected",
-                "message": "Lost the connection to the coordinator.", "retry_at_ms": now + 45_000 }),
-            serde_json::json!({ "id": "shelly", "name": "Shelly", "state": "degraded",
-                "message": "2 of 5 devices are not answering." }),
+            serde_json::json!({ "id": "zigbee", "name": "Zigbee", "state": "retrying",
+                "message": "Could not connect: nothing is answering at that address", "retry_at_ms": now + 45_000 }),
+            samples::shelly_partly(now),
             serde_json::json!({ "id": "hue", "name": "Philips Hue", "state": "starting" }),
-            serde_json::json!({ "id": "sun", "name": "Sun", "state": "stopped" }),
-            serde_json::json!({ "id": "lutron", "name": "Lutron Caséta", "state": "running" }),
+            serde_json::json!({ "id": "sun", "name": "Sunrise and sunset", "state": "stopped" }),
+            serde_json::json!({ "id": "lutron", "name": "Lutron Caseta", "state": "running" }),
         ]),
     );
 }
@@ -180,7 +204,7 @@ pub const SCENES: &[ManageScene] = &[
     ("narrow-integrations-picker-dark", true, PHONE, |s| picker(s, true)),
     ("integrations-search-empty-dark", true, WIDE, |s| {
         picker(s, true);
-        s.manage.search = TextEdit::new("sprinkler");
+        s.manage.search = TextEdit::new("doorbell");
     }),
     ("integrations-form-error-dark", true, WIDE, |s| form_error(s, true)),
     ("integrations-form-error-light", false, WIDE, |s| form_error(s, false)),
@@ -204,13 +228,25 @@ pub const SCENES: &[ManageScene] = &[
     ("integrations-health-light", false, WIDE, |s| health(s, false)),
     ("integrations-picker-file-only-dark", true, WIDE, |s| {
         picker(s, true);
-        s.manage.search = TextEdit::new("plugs");
+        s.manage.search = TextEdit::new("presence");
     }),
     ("integrations-group-dark", true, WIDE, |s| group_form(s, true)),
     ("integrations-group-light", false, WIDE, |s| group_form(s, false)),
     ("narrow-integrations-group-dark", true, PHONE, |s| group_form(s, true)),
+    ("integrations-group-change-dark", true, WIDE, |s| group_change(s, true)),
+    ("integrations-lutron-pairing-dark", true, WIDE, |s| lutron_pairing(s, true)),
     ("integrations-serial-ports-dark", true, WIDE, |s| serial_ports(s, true, true)),
     ("integrations-serial-none-dark", true, WIDE, |s| serial_ports(s, true, false)),
+    ("connect-local-hub-dark", true, WIDE, |s| {
+        *s = State::new(None, None);
+        s.color_scheme = ColorScheme::Dark;
+        s.connect.local_hub = Some(crate::connection::DEFAULT_HUB_URL.to_owned());
+    }),
+    ("connect-local-hub-light", false, WIDE, |s| {
+        *s = State::new(None, None);
+        s.color_scheme = ColorScheme::Light;
+        s.connect.local_hub = Some(crate::connection::DEFAULT_HUB_URL.to_owned());
+    }),
     ("connect-web-dark", true, WIDE, |s| {
         *s = State::new(None, None);
         s.color_scheme = ColorScheme::Dark;
@@ -255,12 +291,16 @@ mod tests {
             ("integrations-cloud-dark", "add-not-here-text"),
             ("integrations-apple-home-dark", "apple-home-qr"),
             ("connect-web-dark", "connect-token"),
+            ("connect-local-hub-dark", "connect-local-submit"),
             ("integrations-health-dark", "integration-state-shelly"),
-            ("integrations-picker-file-only-dark", "picker-file-only-reason"),
+            ("integrations-picker-file-only-dark", "picker-entry-room_presence"),
             ("integrations-group-dark", "group-add-devices"),
             ("integrations-group-dark", "group-remove-devices.1"),
-            ("integrations-serial-ports-dark", "field-choice-port-/dev/ttyACM0"),
-            ("integrations-serial-none-dark", "field-reload-port"),
+            ("integrations-group-dark", "field-error-devices.1.host"),
+            ("integrations-group-change-dark", "field-input-devices.1.password"),
+            ("integrations-lutron-pairing-dark", "pairing-continue"),
+            ("integrations-serial-ports-dark", "field-choice-serial_port-/dev/ttyACM0"),
+            ("integrations-serial-none-dark", "field-reload-serial_port"),
         ];
         for (name, key) in expect {
             let (_, dark, size, setup) = SCENES

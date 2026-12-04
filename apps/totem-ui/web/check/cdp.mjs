@@ -187,10 +187,17 @@ export class Page {
     let el = await this.find(name, opts);
     const { innerHeight } = await this.eval('({ innerHeight })');
     const top = opts.top ?? 64;
-    for (let i = 0; i < 40 && (el.y < top || el.y + el.h > innerHeight - 4); i += 1) {
-      const deltaY = el.y < top ? -120 : 120;
-      await this.s.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: el.x + el.w / 2, y: innerHeight / 2, deltaX: 0, deltaY });
-      await this.frame();
+    const outside = (e) => e.y < top || e.y + e.h > innerHeight - 4;
+    // A wheel scroll can keep gliding after the control first comes into view, so its place
+    // is read again once the page has stopped moving, and scrolled once more if it slid out.
+    for (let round = 0; round < 6 && outside(el); round += 1) {
+      for (let i = 0; i < 40 && outside(el); i += 1) {
+        const deltaY = el.y < top ? -120 : 120;
+        await this.s.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: el.x + el.w / 2, y: innerHeight / 2, deltaX: 0, deltaY });
+        await this.frame();
+        el = await this.find(name, opts);
+      }
+      await this.settle();
       el = await this.find(name, opts);
     }
     return el;
@@ -203,8 +210,9 @@ export class Page {
     return el;
   }
 
-  /** Focuses a text field by its label and replaces what it holds. */
-  async fill(name, value, opts = {}) {
+  /** Focuses a text field by its label and replaces what it holds. A `secret` field keeps its
+   *  value out of the page, so only the hub's answer can show it arrived. */
+  async fill(name, value, { secret = false, ...opts } = {}) {
     const el = await this.reveal(name, { role: 'textbox', ...opts });
     await this.clickAt(el.x + Math.min(el.w / 2, 40), el.y + el.h / 2);
     await this.key('a', { modifiers: process.platform === 'darwin' ? 4 : 2 });
@@ -213,7 +221,7 @@ export class Page {
     await this.frame();
     // The focused field holds what was typed; anything else means the click missed it.
     const held = await this.eval('document.activeElement && document.activeElement.value');
-    if (held !== value) throw new Error(`"${name}" holds ${JSON.stringify(held)} after typing ${JSON.stringify(value)}`);
+    if (!secret && held !== value) throw new Error(`"${name}" holds ${JSON.stringify(held)} after typing ${JSON.stringify(value)}`);
   }
 
   async key(key, { modifiers = 0 } = {}) {

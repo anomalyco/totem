@@ -1,0 +1,1895 @@
+{
+ "integrations": [
+  {
+   "id": "sun",
+   "name": "Sunrise and sunset",
+   "category": "other",
+   "summary": "Sunrise and sunset times for your home, for routines.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "latitude",
+     "label": "Latitude",
+     "kind": "number",
+     "required": true,
+     "help": "Where your home is, for example 52.37. Your phone's map app shows it.",
+     "default": null
+    },
+    {
+     "key": "longitude",
+     "label": "Longitude",
+     "kind": "number",
+     "required": true,
+     "help": "Where your home is, for example 4.9.",
+     "default": null
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "ha_bridge",
+   "name": "Home Assistant",
+   "category": "hubs",
+   "summary": "Devices from a Home Assistant server on your network.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "host",
+     "label": "Home Assistant address",
+     "kind": "host",
+     "required": true,
+     "help": "The computer running Home Assistant, for example 192.168.1.40.",
+     "default": null
+    },
+    {
+     "key": "port",
+     "label": "Port",
+     "kind": "number",
+     "required": false,
+     "help": "It is usually 8123.",
+     "default": 8123
+    },
+    {
+     "key": "token",
+     "label": "Access token",
+     "kind": "secret",
+     "required": true,
+     "help": "Create a long-lived access token on your Home Assistant profile page, then paste it here.",
+     "default": null
+    },
+    {
+     "key": "watch_only",
+     "label": "Watch only",
+     "kind": "toggle",
+     "required": false,
+     "help": "Show its devices here without controlling them.",
+     "default": true
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "hue",
+   "name": "Philips Hue",
+   "category": "lights",
+   "summary": "Lights and sensors on a Hue bridge.",
+   "connection": "local",
+   "add": "pairing",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "host",
+     "label": "Bridge address",
+     "kind": "host",
+     "required": true,
+     "help": "Shown in the Hue app under Settings, Bridges.",
+     "default": null
+    }
+   ],
+   "steps": [
+    {
+     "id": "press_link_button",
+     "title": "Press the link button",
+     "message": "Press the round button on top of the bridge, then select Continue.",
+     "physical": true
+    }
+   ]
+  },
+  {
+   "id": "lutron",
+   "name": "Lutron Caseta",
+   "category": "lights",
+   "summary": "Dimmers, switches and shades on a Lutron Caseta bridge.",
+   "connection": "local",
+   "add": "pairing",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "host",
+     "label": "Smart Bridge address",
+     "kind": "host",
+     "required": true,
+     "help": "Shown in the Lutron app under Settings, Advanced, Integration, Network Settings.",
+     "default": null
+    }
+   ],
+   "steps": [
+    {
+     "id": "press_pairing_button",
+     "title": "Press the pairing button",
+     "message": "Press and release the small button on the back of the Smart Bridge, then select Continue within a minute.",
+     "physical": true
+    }
+   ]
+  },
+  {
+   "id": "insteon",
+   "name": "Insteon",
+   "category": "lights",
+   "summary": "Insteon devices through a modem plugged into the hub.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "serial_port",
+     "label": "Modem",
+     "kind": "select",
+     "required": true,
+     "help": "The serial port the Insteon modem is plugged into. Plug it in first, then reopen this form if it is not listed.",
+     "default": null,
+     "options": []
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "homekit",
+   "name": "Apple Home",
+   "category": "hubs",
+   "summary": "Show this hub's devices in the Apple Home app.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [],
+   "steps": [
+    {
+     "id": "scan_code",
+     "title": "Add the hub in the Home app",
+     "message": "In the Home app, tap Add Accessory, then scan the code or type the numbers.",
+     "physical": false
+    }
+   ]
+  },
+  {
+   "id": "homekit_controller",
+   "name": "HomeKit accessories",
+   "category": "hubs",
+   "summary": "A HomeKit accessory on your network, added to this hub.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "host",
+     "label": "Accessory address",
+     "kind": "host",
+     "required": true,
+     "help": "The accessory's address, for example 192.168.1.60.",
+     "default": null
+    },
+    {
+     "key": "port",
+     "label": "Port",
+     "kind": "number",
+     "required": true,
+     "help": "The accessory's port. The hub fills it in when it finds the accessory.",
+     "default": null
+    },
+    {
+     "key": "setup_code",
+     "label": "Setup code",
+     "kind": "secret",
+     "required": true,
+     "help": "The 8-digit code on the accessory or its box. Saved in the hub's vault.",
+     "default": null
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "http",
+   "name": "Webhooks and web polling",
+   "category": "other",
+   "summary": "Read data from web addresses and accept webhooks.",
+   "connection": "local",
+   "add": "config_file",
+   "state": "not_added",
+   "allowed": false,
+   "blocked_reason": "Webhooks and web polling are built from your own rules for each address, so they are set up in the hub's totem.toml file. Its guide shows how.",
+   "fields": [],
+   "steps": []
+  },
+  {
+   "id": "mqtt",
+   "name": "MQTT",
+   "category": "hubs",
+   "summary": "Devices that report through an MQTT broker.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "host",
+     "label": "Broker address",
+     "kind": "host",
+     "required": true,
+     "help": "The computer running your MQTT broker.",
+     "default": null
+    },
+    {
+     "key": "port",
+     "label": "Port",
+     "kind": "number",
+     "required": false,
+     "help": "It is usually 1883.",
+     "default": 1883
+    },
+    {
+     "key": "username",
+     "label": "User name",
+     "kind": "text",
+     "required": false,
+     "help": "Leave empty if the broker has no sign-in.",
+     "default": null
+    },
+    {
+     "key": "password",
+     "label": "Password",
+     "kind": "secret",
+     "required": false,
+     "help": "Saved in the hub's vault. Leave empty if the broker has no sign-in.",
+     "default": null
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "esphome",
+   "name": "ESPHome",
+   "category": "sensors",
+   "summary": "A device running ESPHome.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "host",
+     "label": "Device address",
+     "kind": "host",
+     "required": true,
+     "help": "The device's address, for example 192.168.1.50.",
+     "default": null
+    },
+    {
+     "key": "port",
+     "label": "Port",
+     "kind": "number",
+     "required": false,
+     "help": "It is usually 6053.",
+     "default": 6053
+    },
+    {
+     "key": "encryption_key",
+     "label": "Encryption key",
+     "kind": "secret",
+     "required": false,
+     "help": "The device's API encryption key, if it has one. Saved in the hub's vault.",
+     "default": null
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "zwave",
+   "name": "Z-Wave",
+   "category": "hubs",
+   "summary": "Z-Wave devices through a Z-Wave JS server.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "host",
+     "label": "Z-Wave JS address",
+     "kind": "host",
+     "required": true,
+     "help": "The computer running Z-Wave JS, for example 192.168.1.30.",
+     "default": null
+    },
+    {
+     "key": "port",
+     "label": "Port",
+     "kind": "number",
+     "required": false,
+     "help": "The Z-Wave JS server port. It is usually 3000.",
+     "default": 3000
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "matter",
+   "name": "Matter",
+   "category": "hubs",
+   "summary": "Matter devices through a Matter server.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "host",
+     "label": "Matter server address",
+     "kind": "host",
+     "required": true,
+     "help": "The computer running the Matter server.",
+     "default": null
+    },
+    {
+     "key": "port",
+     "label": "Port",
+     "kind": "number",
+     "required": false,
+     "help": "It is usually 5580.",
+     "default": 5580
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "aladdin",
+   "name": "Genie Aladdin Connect",
+   "category": "security",
+   "summary": "Garage doors with Genie Aladdin Connect.",
+   "connection": "cloud",
+   "add": "config_file",
+   "state": "not_added",
+   "allowed": false,
+   "blocked_reason": "Genie Aladdin Connect needs a sign-in with your Genie account, which the app can't do. You can set it up in the hub's totem.toml file; the Genie Aladdin Connect guide shows how.",
+   "fields": [],
+   "steps": []
+  },
+  {
+   "id": "notify",
+   "name": "Notifications",
+   "category": "other",
+   "summary": "Send notifications to your phone.",
+   "connection": "local",
+   "add": "config_file",
+   "state": "not_added",
+   "allowed": false,
+   "blocked_reason": "Notifications need a service and its sign-in chosen for each channel, so they are set up in the hub's totem.toml file. Its guide shows how.",
+   "fields": [],
+   "steps": []
+  },
+  {
+   "id": "presence",
+   "name": "Presence",
+   "category": "sensors",
+   "summary": "Who is home, from phones and webhooks.",
+   "connection": "local",
+   "add": "config_file",
+   "state": "not_added",
+   "allowed": false,
+   "blocked_reason": "Presence needs the people in your home and the places to watch, so it is set up in the hub's totem.toml file. Its guide shows how.",
+   "fields": [],
+   "steps": []
+  },
+  {
+   "id": "energy",
+   "name": "Energy",
+   "category": "energy",
+   "summary": "Energy use and prices.",
+   "connection": "local",
+   "add": "config_file",
+   "state": "not_added",
+   "allowed": false,
+   "blocked_reason": "Energy needs to know which devices measure what, so it is set up in the hub's totem.toml file. Its guide shows how.",
+   "fields": [],
+   "steps": []
+  },
+  {
+   "id": "weather",
+   "name": "Weather",
+   "category": "sensors",
+   "summary": "The forecast and current weather for your home.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "latitude",
+     "label": "Latitude",
+     "kind": "number",
+     "required": true,
+     "help": "Where your home is, for example 52.37. Your phone's map app shows it.",
+     "default": null
+    },
+    {
+     "key": "longitude",
+     "label": "Longitude",
+     "kind": "number",
+     "required": true,
+     "help": "Where your home is, for example 4.9.",
+     "default": null
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "shelly",
+   "name": "Shelly",
+   "category": "lights",
+   "summary": "Shelly switches, plugs and meters.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Devices",
+     "kind": "group",
+     "required": true,
+     "help": "One entry per Shelly device.",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "A short name, like Kitchen. Each device needs its own.",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "The device's address, for example 192.168.1.21.",
+       "default": null
+      },
+      {
+       "key": "family",
+       "label": "Type",
+       "kind": "select",
+       "required": true,
+       "help": "What the device switches.",
+       "default": "switch",
+       "options": [
+        {
+         "value": "switch",
+         "label": "Switch or plug"
+        },
+        {
+         "value": "light",
+         "label": "Dimmer"
+        },
+        {
+         "value": "cover",
+         "label": "Shutter or blind"
+        }
+       ]
+      },
+      {
+       "key": "password",
+       "label": "Password",
+       "kind": "secret",
+       "required": false,
+       "help": "Only if you set a password on the device. Saved in the hub's vault.",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "media",
+   "name": "Media players",
+   "category": "media",
+   "summary": "Media players with a web control page.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "host",
+     "label": "Server address",
+     "kind": "host",
+     "required": true,
+     "help": "The media server's address, for example 192.168.1.79.",
+     "default": null
+    },
+    {
+     "key": "port",
+     "label": "Port",
+     "kind": "number",
+     "required": false,
+     "help": "The port of its web control page.",
+     "default": 80
+    },
+    {
+     "key": "token",
+     "label": "Access token",
+     "kind": "secret",
+     "required": false,
+     "help": "Only if the server asks for one. With a token the hub uses a secure connection. Saved in the hub's vault.",
+     "default": null
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "calendar",
+   "name": "Calendar",
+   "category": "other",
+   "summary": "Events from a calendar feed on your network.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "host",
+     "label": "Server address",
+     "kind": "host",
+     "required": true,
+     "help": "The computer that serves the calendar, for example 192.168.1.81.",
+     "default": null
+    },
+    {
+     "key": "port",
+     "label": "Port",
+     "kind": "number",
+     "required": false,
+     "help": "It is usually 443.",
+     "default": 443
+    },
+    {
+     "key": "feed_path",
+     "label": "Calendar address on the server",
+     "kind": "text",
+     "required": true,
+     "help": "The part after the server, starting with /, like /calendars/home.ics.",
+     "default": null
+    },
+    {
+     "key": "token",
+     "label": "Access token",
+     "kind": "secret",
+     "required": false,
+     "help": "Only if the server asks for one. Saved in the hub's vault.",
+     "default": null
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "camera",
+   "name": "Cameras",
+   "category": "security",
+   "summary": "A camera that supports ONVIF.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Camera",
+     "kind": "group",
+     "required": true,
+     "help": "One ONVIF camera. The media proxy must run on the hub's computer to carry the video. For more cameras, use Frigate or UniFi.",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "A short name, like Kitchen. Each device needs its own.",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "The camera's address, for example 192.168.1.80.",
+       "default": null
+      },
+      {
+       "key": "username",
+       "label": "User name",
+       "kind": "text",
+       "required": false,
+       "help": "The camera's sign-in. Leave empty if it has none.",
+       "default": null
+      },
+      {
+       "key": "password",
+       "label": "Password",
+       "kind": "secret",
+       "required": false,
+       "help": "The camera's sign-in, saved in the hub's vault. With a password the hub uses a secure connection.",
+       "default": null
+      }
+     ],
+     "max_items": 1,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "voice",
+   "name": "Voice control",
+   "category": "other",
+   "summary": "Talk to the hub through a voice satellite.",
+   "connection": "local",
+   "add": "config_file",
+   "state": "not_added",
+   "allowed": false,
+   "blocked_reason": "Voice control needs speech services and a list of what it may control, so it is set up in the hub's totem.toml file. Its guide shows how.",
+   "fields": [],
+   "steps": []
+  },
+  {
+   "id": "zigbee",
+   "name": "Zigbee",
+   "category": "hubs",
+   "summary": "Zigbee devices through Zigbee2MQTT.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "host",
+     "label": "MQTT broker address",
+     "kind": "host",
+     "required": true,
+     "help": "The computer running the MQTT broker that Zigbee2MQTT uses.",
+     "default": null
+    },
+    {
+     "key": "port",
+     "label": "Port",
+     "kind": "number",
+     "required": false,
+     "help": "The broker port. It is usually 1883.",
+     "default": 1883
+    },
+    {
+     "key": "username",
+     "label": "User name",
+     "kind": "text",
+     "required": false,
+     "help": "Leave empty if the broker has no sign-in.",
+     "default": null
+    },
+    {
+     "key": "password",
+     "label": "Password",
+     "kind": "secret",
+     "required": false,
+     "help": "Saved in the hub's vault. Leave empty if the broker has no sign-in.",
+     "default": null
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "sonos",
+   "name": "Sonos",
+   "category": "media",
+   "summary": "Sonos speakers.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Devices",
+     "kind": "group",
+     "required": true,
+     "help": "One entry per speaker.",
+     "default": null,
+     "fields": [
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "The speaker's address, for example 192.168.1.90.",
+       "default": null
+      },
+      {
+       "key": "speaker_id",
+       "label": "Speaker ID",
+       "kind": "text",
+       "required": true,
+       "help": "Starts with RINCON_. The Sonos app shows it under the speaker's details.",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "tplink",
+   "name": "TP-Link Kasa and Tapo",
+   "category": "lights",
+   "summary": "TP-Link Kasa and Tapo plugs, switches and bulbs.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Devices",
+     "kind": "group",
+     "required": true,
+     "help": "One entry per plug, switch or bulb.",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "A short name, like Kitchen. Each device needs its own.",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "The device's address, for example 192.168.1.22.",
+       "default": null
+      },
+      {
+       "key": "transport",
+       "label": "Model",
+       "kind": "select",
+       "required": true,
+       "help": "Older Kasa devices, or Tapo and newer Kasa devices.",
+       "default": "kasa",
+       "options": [
+        {
+         "value": "kasa",
+         "label": "Older Kasa"
+        },
+        {
+         "value": "klap",
+         "label": "Tapo or newer Kasa"
+        }
+       ]
+      },
+      {
+       "key": "email",
+       "label": "TP-Link account email",
+       "kind": "text",
+       "required": false,
+       "help": "For Tapo and newer Kasa devices. Kept in the hub's vault with the password.",
+       "default": null
+      },
+      {
+       "key": "password",
+       "label": "TP-Link account password",
+       "kind": "secret",
+       "required": false,
+       "help": "For Tapo and newer Kasa devices. Saved in the hub's vault.",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "wled",
+   "name": "WLED",
+   "category": "lights",
+   "summary": "Light strips running WLED.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Devices",
+     "kind": "group",
+     "required": true,
+     "help": "One entry per WLED controller.",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "A short name, like Kitchen. Each device needs its own.",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "The controller's address, for example 192.168.1.91.",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "lifx",
+   "name": "LIFX",
+   "category": "lights",
+   "summary": "LIFX lights on your network. They are found on their own.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "lights",
+     "label": "Bulbs to ask directly",
+     "kind": "group",
+     "required": false,
+     "help": "Bulbs are found on their own. Add one here only if it is not.",
+     "default": null,
+     "fields": [
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "A bulb's address, for example 192.168.1.40. Only needed when a bulb is not found on its own.",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "appletv",
+   "name": "Apple TV",
+   "category": "media",
+   "summary": "Apple TV.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Devices",
+     "kind": "group",
+     "required": true,
+     "help": "One entry per Apple TV.",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "A short name, like Kitchen. Each device needs its own.",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "The Apple TV's address, for example 192.168.1.92.",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "cast",
+   "name": "Google Cast",
+   "category": "media",
+   "summary": "Google Cast speakers and screens.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Devices",
+     "kind": "group",
+     "required": true,
+     "help": "One entry per speaker or screen.",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "A short name, like Kitchen. Each device needs its own.",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "The device's address, for example 192.168.1.93.",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "unifi",
+   "name": "UniFi",
+   "category": "security",
+   "summary": "UniFi network and camera status.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "host",
+     "label": "Console address",
+     "kind": "host",
+     "required": true,
+     "help": "The UniFi console's address, for example 192.168.1.1.",
+     "default": null
+    },
+    {
+     "key": "port",
+     "label": "Port",
+     "kind": "number",
+     "required": false,
+     "help": "It is usually 443.",
+     "default": 443
+    },
+    {
+     "key": "api_key",
+     "label": "API key",
+     "kind": "secret",
+     "required": true,
+     "help": "Create one on the console under Settings, Control Plane, Integrations. Saved in the hub's vault.",
+     "default": null
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "ble",
+   "name": "Bluetooth sensors",
+   "category": "sensors",
+   "summary": "Bluetooth temperature and humidity sensors, heard through ESPHome Bluetooth proxies.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [],
+   "steps": []
+  },
+  {
+   "id": "tv",
+   "name": "Smart TVs",
+   "category": "media",
+   "summary": "Smart TVs from LG, Samsung, Sony and Roku.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Devices",
+     "kind": "group",
+     "required": true,
+     "help": "One entry per TV.",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "A short name, like Kitchen. Each device needs its own.",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "The TV's address, for example 192.168.1.94.",
+       "default": null
+      },
+      {
+       "key": "brand",
+       "label": "Brand",
+       "kind": "select",
+       "required": true,
+       "help": "LG and Samsung TVs ask you to accept the hub on the TV screen the first time.",
+       "default": "webos",
+       "options": [
+        {
+         "value": "webos",
+         "label": "LG"
+        },
+        {
+         "value": "tizen",
+         "label": "Samsung"
+        },
+        {
+         "value": "bravia",
+         "label": "Sony"
+        },
+        {
+         "value": "roku",
+         "label": "Roku"
+        }
+       ]
+      },
+      {
+       "key": "key",
+       "label": "Pre-shared key",
+       "kind": "secret",
+       "required": false,
+       "help": "Only for Sony TVs: the key set on the TV under Network, IP control. Saved in the hub's vault.",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "tuya",
+   "name": "Tuya",
+   "category": "lights",
+   "summary": "Tuya plugs, switches and lights on your network.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Devices",
+     "kind": "group",
+     "required": true,
+     "help": "One entry per plug or switch.",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "A short name, like Kitchen. Each device needs its own.",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "The device's address, for example 192.168.1.95.",
+       "default": null
+      },
+      {
+       "key": "device_id",
+       "label": "Device ID",
+       "kind": "text",
+       "required": true,
+       "help": "From the Tuya developer site for your account.",
+       "default": null
+      },
+      {
+       "key": "local_key",
+       "label": "Local key",
+       "kind": "secret",
+       "required": true,
+       "help": "From the Tuya developer site for your account. Saved in the hub's vault.",
+       "default": null
+      },
+      {
+       "key": "version",
+       "label": "Protocol version",
+       "kind": "select",
+       "required": true,
+       "help": "Shown on the Tuya developer site. It is usually 3.3.",
+       "default": "3.3",
+       "options": [
+        {
+         "value": "3.3",
+         "label": "3.3"
+        },
+        {
+         "value": "3.4",
+         "label": "3.4"
+        },
+        {
+         "value": "3.5",
+         "label": "3.5"
+        }
+       ]
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "frigate",
+   "name": "Frigate cameras",
+   "category": "security",
+   "summary": "Motion and person alerts from Frigate.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Devices",
+     "kind": "group",
+     "required": true,
+     "help": "One entry per recorder or camera.",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "A short name, like Kitchen. Each device needs its own.",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "The Frigate server's or camera's address.",
+       "default": null
+      },
+      {
+       "key": "backend",
+       "label": "Type",
+       "kind": "select",
+       "required": true,
+       "help": "A Frigate video recorder, or a Reolink camera.",
+       "default": "frigate",
+       "options": [
+        {
+         "value": "frigate",
+         "label": "Frigate"
+        },
+        {
+         "value": "reolink",
+         "label": "Reolink camera"
+        }
+       ]
+      },
+      {
+       "key": "username",
+       "label": "User name",
+       "kind": "text",
+       "required": false,
+       "help": "Only for Reolink cameras.",
+       "default": null
+      },
+      {
+       "key": "password",
+       "label": "Password",
+       "kind": "secret",
+       "required": false,
+       "help": "Only for Reolink cameras. Saved in the hub's vault.",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "solar",
+   "name": "Solar and smart meters",
+   "category": "energy",
+   "summary": "Solar inverters and smart meters.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Devices",
+     "kind": "group",
+     "required": true,
+     "help": "One entry per inverter or meter.",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "A short name, like Kitchen. Each device needs its own.",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "The device's address, for example 192.168.1.70.",
+       "default": null
+      },
+      {
+       "key": "dialect",
+       "label": "Type",
+       "kind": "select",
+       "required": true,
+       "help": "What the device is.",
+       "default": "envoy",
+       "options": [
+        {
+         "value": "envoy",
+         "label": "Enphase Envoy"
+        },
+        {
+         "value": "sunspec",
+         "label": "SunSpec inverter"
+        },
+        {
+         "value": "dsmr",
+         "label": "Smart meter reader"
+        }
+       ]
+      },
+      {
+       "key": "token",
+       "label": "Access token",
+       "kind": "secret",
+       "required": false,
+       "help": "Only for an Enphase Envoy that asks for one. Saved in the hub's vault.",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "ev",
+   "name": "EV chargers",
+   "category": "energy",
+   "summary": "EV chargers.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Devices",
+     "kind": "group",
+     "required": true,
+     "help": "One entry per OpenEVSE charger.",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "A short name, like Kitchen. Each device needs its own.",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "The charger's address, for example 192.168.1.75.",
+       "default": null
+      },
+      {
+       "key": "password",
+       "label": "Password",
+       "kind": "secret",
+       "required": false,
+       "help": "Only if the charger's web page has a password. Saved in the hub's vault.",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "irrigation",
+   "name": "Irrigation",
+   "category": "other",
+   "summary": "Garden watering with OpenSprinkler.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Devices",
+     "kind": "group",
+     "required": true,
+     "help": "One entry per OpenSprinkler controller.",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "A short name, like Kitchen. Each device needs its own.",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "The controller's address, for example 192.168.1.76.",
+       "default": null
+      },
+      {
+       "key": "password",
+       "label": "Password",
+       "kind": "secret",
+       "required": true,
+       "help": "The controller's password. It is opendoor unless you changed it. Saved in the hub's vault.",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "vacuum",
+   "name": "Robot vacuums",
+   "category": "other",
+   "summary": "Robot vacuums running Valetudo.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Devices",
+     "kind": "group",
+     "required": true,
+     "help": "One entry per robot running Valetudo.",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "A short name, like Kitchen. Each device needs its own.",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "The robot's address, for example 192.168.1.77.",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "ups",
+   "name": "Battery backup (UPS)",
+   "category": "energy",
+   "summary": "Battery backups through Network UPS Tools.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "servers",
+     "label": "UPS servers",
+     "kind": "group",
+     "required": true,
+     "help": "One entry per computer running Network UPS Tools.",
+     "default": null,
+     "fields": [
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "The computer running Network UPS Tools, as an IP address like 192.168.1.5.",
+       "default": null
+      },
+      {
+       "key": "port",
+       "label": "Port",
+       "kind": "number",
+       "required": false,
+       "help": "It is usually 3493.",
+       "default": 3493
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "alarm",
+   "name": "Alarm panel",
+   "category": "security",
+   "summary": "A home alarm with codes and sirens.",
+   "connection": "local",
+   "add": "config_file",
+   "state": "not_added",
+   "allowed": false,
+   "blocked_reason": "An alarm needs its sensors, codes and sirens chosen one by one, so it is set up in the hub's totem.toml file. Its guide shows how.",
+   "fields": [],
+   "steps": []
+  },
+  {
+   "id": "adaptive_lighting",
+   "name": "Adaptive lighting",
+   "category": "lights",
+   "summary": "Lights that follow the sun through the day.",
+   "connection": "local",
+   "add": "config_file",
+   "state": "not_added",
+   "allowed": false,
+   "blocked_reason": "Adaptive lighting needs the lights and the daily curve for each group, so it is set up in the hub's totem.toml file. Its guide shows how.",
+   "fields": [],
+   "steps": []
+  },
+  {
+   "id": "powercalc",
+   "name": "Power estimates",
+   "category": "energy",
+   "summary": "Estimates of what your devices use.",
+   "connection": "local",
+   "add": "config_file",
+   "state": "not_added",
+   "allowed": false,
+   "blocked_reason": "Power estimates need a model for each device, so they are set up in the hub's totem.toml file. Its guide shows how.",
+   "fields": [],
+   "steps": []
+  },
+  {
+   "id": "scheduler",
+   "name": "Schedules",
+   "category": "other",
+   "summary": "Weekly schedules and bin days.",
+   "connection": "local",
+   "add": "config_file",
+   "state": "not_added",
+   "allowed": false,
+   "blocked_reason": "Schedules are made of your own times and days, so they are set up in the hub's totem.toml file. Its guide shows how.",
+   "fields": [],
+   "steps": []
+  },
+  {
+   "id": "room_presence",
+   "name": "Room presence",
+   "category": "sensors",
+   "summary": "Which room people are in, from Bluetooth.",
+   "connection": "local",
+   "add": "config_file",
+   "state": "not_added",
+   "allowed": false,
+   "blocked_reason": "Room presence needs each Bluetooth scanner placed and measured in its room, so it is set up in the hub's totem.toml file. Its guide shows how.",
+   "fields": [],
+   "steps": []
+  },
+  {
+   "id": "nest",
+   "name": "Google Nest",
+   "category": "climate",
+   "summary": "Google Nest thermostats and cameras.",
+   "connection": "cloud",
+   "add": "config_file",
+   "state": "not_added",
+   "allowed": false,
+   "blocked_reason": "Google Nest needs a sign-in with your Google account, which the app can't do. You can set it up in the hub's totem.toml file; the Google Nest guide shows how.",
+   "fields": [],
+   "steps": []
+  },
+  {
+   "id": "sonoff",
+   "name": "Sonoff",
+   "category": "lights",
+   "summary": "Sonoff switches and plugs on your network.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Devices",
+     "kind": "group",
+     "required": true,
+     "help": "One entry per Sonoff device in DIY mode.",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "A short name, like Kitchen. Each device needs its own.",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "The device's address, for example 192.168.1.101.",
+       "default": null
+      },
+      {
+       "key": "device_id",
+       "label": "Device ID",
+       "kind": "text",
+       "required": true,
+       "help": "The device's eWeLink ID.",
+       "default": null
+      },
+      {
+       "key": "dimmer",
+       "label": "Dimmer",
+       "kind": "toggle",
+       "required": false,
+       "help": "Turn on for a dimmer.",
+       "default": false
+      },
+      {
+       "key": "key",
+       "label": "Device key",
+       "kind": "secret",
+       "required": false,
+       "help": "Only for a device that encrypts its messages. Saved in the hub's vault.",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "meross",
+   "name": "Meross",
+   "category": "lights",
+   "summary": "Meross plugs and switches on your network.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Devices",
+     "kind": "group",
+     "required": true,
+     "help": "One entry per Meross device.",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "A short name, like Kitchen. Each device needs its own.",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "The device's address, for example 192.168.1.102.",
+       "default": null
+      },
+      {
+       "key": "family",
+       "label": "Type",
+       "kind": "select",
+       "required": true,
+       "help": "What the device is.",
+       "default": "plug",
+       "options": [
+        {
+         "value": "plug",
+         "label": "Plug"
+        },
+        {
+         "value": "outlet",
+         "label": "Power strip"
+        },
+        {
+         "value": "bulb",
+         "label": "Bulb"
+        },
+        {
+         "value": "garage",
+         "label": "Garage door opener"
+        }
+       ]
+      },
+      {
+       "key": "key",
+       "label": "Device key",
+       "kind": "secret",
+       "required": true,
+       "help": "The device's key. Saved in the hub's vault.",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "govee",
+   "name": "Govee",
+   "category": "lights",
+   "summary": "Govee lights on your network. They are found on their own.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "lights",
+     "label": "Lights to ask directly",
+     "kind": "group",
+     "required": false,
+     "help": "Lights with LAN Control turned on are found on their own. Add one here only if it is not.",
+     "default": null,
+     "fields": [
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "A light's address, for example 192.168.1.97. Only needed when a light is not found on its own.",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "bambu",
+   "name": "Bambu Lab printers",
+   "category": "other",
+   "summary": "Bambu Lab 3D printers.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Devices",
+     "kind": "group",
+     "required": true,
+     "help": "One entry per printer, with LAN mode turned on.",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "A short name, like Kitchen. Each device needs its own.",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "The printer's address, shown on its screen under Network.",
+       "default": null
+      },
+      {
+       "key": "serial",
+       "label": "Serial number",
+       "kind": "text",
+       "required": true,
+       "help": "Shown on the printer's screen under Device.",
+       "default": null
+      },
+      {
+       "key": "access_code",
+       "label": "Access code",
+       "kind": "secret",
+       "required": true,
+       "help": "Shown on the printer's screen under Network. Saved in the hub's vault.",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "hvac",
+   "name": "Heating and cooling",
+   "category": "climate",
+   "summary": "Thermostats, heat pumps and air conditioners.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Devices",
+     "kind": "group",
+     "required": true,
+     "help": "One entry per thermostat or air conditioner.",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "A short name, like Kitchen. Each device needs its own.",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "The unit's address, for example 192.168.1.78.",
+       "default": null
+      },
+      {
+       "key": "kind",
+       "label": "Type",
+       "kind": "select",
+       "required": true,
+       "help": "Venstar thermostats, or Midea, MrCool and Carrier air conditioners with newer firmware.",
+       "default": "venstar",
+       "options": [
+        {
+         "value": "venstar",
+         "label": "Venstar thermostat"
+        },
+        {
+         "value": "midea",
+         "label": "Midea air conditioner"
+        }
+       ]
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "federation",
+   "name": "Linked hubs",
+   "category": "hubs",
+   "summary": "Other Totem hubs linked to this one.",
+   "connection": "local",
+   "add": "config_file",
+   "state": "not_added",
+   "allowed": false,
+   "blocked_reason": "Linking hubs needs an access token from the other hub, so it is set up in the hub's totem.toml file. Its guide shows how.",
+   "fields": [],
+   "steps": []
+  }
+ ]
+}

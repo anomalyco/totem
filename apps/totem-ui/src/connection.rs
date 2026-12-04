@@ -45,6 +45,19 @@ pub fn display_host(url: &str) -> &str {
     url.split_once("://").map_or(url, |(_, rest)| rest)
 }
 
+/// `true` for an address on this computer: `127.0.0.1`, `[::1]` or `localhost`. Only such a
+/// hub is ever sent the access token the app reads from the hub's own files.
+pub fn is_loopback(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => authority.split(':').next().unwrap_or(""),
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Wait before reconnect attempt number `attempt` (0-based): 1 s doubling to 30 s.
 pub fn reconnect_delay_ms(attempt: u32) -> u64 {
     RECONNECT_FIRST_MS

@@ -159,16 +159,17 @@ fn field_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
                 );
         }
         FieldKind::Select if field.options_loading => {
-            loading_line(k, &format!("field-loading-{key}"), "Looking for them on the hub")
+            loading_line(k, &format!("field-loading-{key}"), "Asking the hub what is plugged in")
         }
-        FieldKind::Select if field.spec.options.is_empty() && field.spec.options_route().is_some() => {
+        // The hub lists what it sees (the serial ports plugged into it); nothing yet.
+        FieldKind::Select if field.spec.options.is_empty() => {
             row()
                 .key(format!("field-input-{key}"))
                 .w_full()
                 .center_y()
                 .gap(10.0)
                 .child(
-                    text("Nothing found yet. Plug it into the hub, then look again.")
+                    text("The hub sees no serial port yet.")
                         .font(k.ty.text_xsmall)
                         .color(k.c.text_muted)
                         .grow(1.0)
@@ -180,7 +181,7 @@ fn field_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
                         .icon(&icons::REFRESH)
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(send(ManageMsg::ReloadOptions { target, key: spec.key.clone() }))
+                        .on_press_tx(send(ManageMsg::ReloadOptions(target)))
                         .build(k)
                         .key(format!("field-reload-{key}")),
                 )
@@ -247,21 +248,27 @@ fn help(k: &Kit, field: &FormField) -> Option<El> {
         .map(|h| muted_line(k, &format!("field-help-{}", field.spec.key), h))
 }
 
-/// A group: each copy of its fields in its own block, numbered, with Remove while more
-/// copies than the hub needs are left, then "Add another".
+/// A group: each item of its fields in its own block, titled by its name once typed, with
+/// Remove while more items than the hub needs are left, then the hub's "Add another device".
 fn group_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: &str) -> El {
     let spec = &field.spec;
-    let item_label = spec.item_label.clone().unwrap_or_else(|| "Item".to_owned());
     let mut column = col()
         .key(format!("field-{path}"))
         .w_full()
         .gap(8.0)
-        .child(text(&spec.label).font(k.ty.text_xsmall_medium).color(k.c.text_base))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .child(text(&spec.label).font(k.ty.text_xsmall_medium).color(k.c.text_base))
+                .children((!spec.required).then(|| text("Optional").font(k.ty.text_xsmall).color(k.c.text_faint))),
+        )
         .children(help(k, field));
-    let numbered = field.items.len() > 1;
+    let count = field.items.len();
     for (i, item) in field.items.iter().enumerate() {
         let item_path = format!("{path}.{i}");
-        let title = if numbered { format!("{item_label} {}", i + 1) } else { item_label.clone() };
+        let title = item.item_title(i, count);
         let mut block = col()
             .key(format!("group-item-{item_path}"))
             .role("group")
@@ -295,10 +302,12 @@ fn group_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
         column = column.child(block);
     }
     if field.can_add() {
-        let label = spec
-            .add_label
-            .clone()
-            .unwrap_or_else(|| format!("Add another {}", item_label.to_lowercase()));
+        // "Add another device" reads wrong above an empty optional group.
+        let label = match &spec.add_label {
+            Some(label) if count > 0 => label.clone(),
+            _ if count > 0 => "Add another device".to_owned(),
+            _ => "Add a device".to_owned(),
+        };
         column = column.child(
             row().child(
                 Button::new(label)
@@ -575,7 +584,7 @@ fn added_view(k: &Kit, dark: bool, entry: &CatalogEntry, status: Option<&serde_j
             .key("added-state")
             .center_y()
             .gap(6.0)
-            .child(text(st.state.label()).font(k.ty.text_xsmall_medium).color(state_color(k, st.state)))
+            .child(text(st.health().label()).font(k.ty.text_xsmall_medium).color(state_color(k, st.health())))
             .children(st.detail(now).map(|d| {
                 text(d).font(k.ty.text_xsmall).color(k.c.text_muted).grow(1.0).min_w(0.0).wrap()
             }))
@@ -753,10 +762,10 @@ fn details_header(k: &Kit, name: &str, status: Option<&IntegrationStatus>) -> El
                 .gap(12.0)
                 .child(text(name).font(ty_section_title()).color(k.c.text_base).truncate().shrink())
                 .children(status.map(|st| {
-                    text(st.state.label())
+                    text(st.health().label())
                         .key("details-state")
                         .font(k.ty.text_xsmall_medium)
-                        .color(state_color(k, st.state))
+                        .color(state_color(k, st.health()))
                         .nowrap()
                 })),
         )
