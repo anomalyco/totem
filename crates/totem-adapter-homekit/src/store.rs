@@ -15,7 +15,7 @@ use parking_lot::{Mutex, RwLock};
 use rand_core::RngCore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use totem_core::ThingId;
+use totem_adapter_sdk::totem_core::ThingId;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 

@@ -92,7 +92,7 @@ use totem_adapter_sdk::{
     AdapterApp, AdapterRuntime, EgressPolicy, HttpClient, HttpClientConfig, SdkError, SdkResult,
     ThingHandle,
 };
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     monotonic_utc_now, validate_sandbox_capabilities, Delivery, DeliveryClass, EgressRule, Event,
     Path, PathGlob, SandboxCapability, SchemaName, SchemaPattern,
 };

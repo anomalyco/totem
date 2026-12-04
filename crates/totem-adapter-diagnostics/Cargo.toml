@@ -7,7 +7,6 @@ repository.workspace = true
 description = "Notices Totem devices that stop reporting and builds support bundles with secrets removed."
 
 [dependencies]
-totem-core = { path = "../totem-core" }
 totem-adapter-sdk = { path = "../totem-adapter-sdk" }
 chrono.workspace = true
 parking_lot.workspace = true
@@ -17,6 +16,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+totem-core = { path = "../totem-core" }
 
 [lints]
 workspace = true

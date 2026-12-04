@@ -40,7 +40,7 @@ use totem_adapter_sdk::{
     run_clock_poller, AdapterApp, AdapterRuntime, HandlerResponse, OccupancyState, RequestContext,
     SdkError, SdkResult, ThingHandle, TypedSchema,
 };
-use totem_core::{EgressRule, Event, Origin, Path, PathGlob, PrincipalKind};
+use totem_adapter_sdk::totem_core::{EgressRule, Event, Origin, Path, PathGlob, PrincipalKind};
 
 pub use fusion::{
     origin_rank, FusionConfig, FusionConfigError, FusionEngine, FusionProvenance, FusionUpdate,

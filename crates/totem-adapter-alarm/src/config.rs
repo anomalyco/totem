@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
-use totem_core::{Path, PrincipalId};
+use totem_adapter_sdk::totem_core::{Path, PrincipalId};
 
 use crate::error::{AlarmError, AlarmResult};
 use crate::pin::PinHash;

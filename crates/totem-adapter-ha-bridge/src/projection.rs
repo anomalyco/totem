@@ -4,7 +4,7 @@
 //! and normalized Totem Things, Paths, Facts, and correlated Requests without any I/O.
 
 use serde_json::{json, Map, Value};
-use totem_core::{Path, SchemaName};
+use totem_adapter_sdk::totem_core::{Path, SchemaName};
 
 use crate::error::BridgeError;
 use crate::protocol::{HaDeviceItem, HaRegistryItem, HaStateObject};
@@ -207,7 +207,7 @@ pub fn stable_ha_key(ha_id: &str, registry: Option<&HaRegistryItem>) -> String {
 
 /// Sanitizes an arbitrary area or object string into a valid Totem `Path` segment.
 ///
-/// Allowed characters in `totem_core::Path`: ASCII alphanumeric plus `.`, `_`, `-`.
+/// Allowed characters in `totem_adapter_sdk::totem_core::Path`: ASCII alphanumeric plus `.`, `_`, `-`.
 pub fn sanitize_path_segment(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut last_was_sep = false;

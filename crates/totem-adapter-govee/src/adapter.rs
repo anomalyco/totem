@@ -36,7 +36,7 @@ use totem_adapter_sdk::schemas::{BrightnessState, ColorTempState, SwitchState};
 use totem_adapter_sdk::{
     AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult, ThingHandle,
 };
-use totem_core::{is_strictly_local_cidr, SchemaName};
+use totem_adapter_sdk::totem_core::{is_strictly_local_cidr, SchemaName};
 
 use crate::codec::{
     decode_datagram, CommandFailure, CommandTicket, GoveeCodec, GoveeDatagram, GoveeEffect,
@@ -948,7 +948,7 @@ async fn handle_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use totem_core::{Adapter, EgressRule, SandboxCapability};
+    use totem_adapter_sdk::totem_core::{Adapter, EgressRule, SandboxCapability};
 
     #[test]
     fn manifest_declares_local_egress_and_no_secret() {

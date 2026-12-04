@@ -29,9 +29,9 @@
 //! per zone at `<prefix>/<label-slug>/zones/<index>`, which publishes brightness, colour and
 //! colour temperature but not power (power is device-wide).
 //!
-//! Every schema is [`SafetyClass::Standard`](totem_core::SafetyClass::Standard): a LIFX light is
+//! Every schema is [`SafetyClass::Standard`](totem_adapter_sdk::totem_core::SafetyClass::Standard): a LIFX light is
 //! a lamp, and this adapter exposes no lock, cover, valve or alarm, so there is nothing here for
-//! [`SafetyClass::Critical`](totem_core::SafetyClass::Critical) to protect.
+//! [`SafetyClass::Critical`](totem_adapter_sdk::totem_core::SafetyClass::Critical) to protect.
 //!
 //! # Discovery
 //!

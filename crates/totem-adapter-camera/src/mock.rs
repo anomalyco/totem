@@ -39,7 +39,7 @@ use std::fmt;
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
-use totem_core::{monotonic_utc_now, EgressRule};
+use totem_adapter_sdk::totem_core::{monotonic_utc_now, EgressRule};
 use totem_media_proxy::MediaStreamKind;
 use url::Url;
 

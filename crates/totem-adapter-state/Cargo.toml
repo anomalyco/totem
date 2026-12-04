@@ -7,6 +7,7 @@ repository.workspace = true
 description = "Stores a Totem hub's devices, rooms, routines and access on disk."
 
 [dependencies]
+totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }
 async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true
@@ -18,10 +19,12 @@ serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 tokio.workspace = true
-totem-core = { path = "../totem-core" }
 totem-adapter-flow = { path = "../totem-adapter-flow" }
 tracing.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+totem-core = { path = "../totem-core" }
 
 [lints]
 workspace = true

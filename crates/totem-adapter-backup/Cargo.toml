@@ -7,7 +7,6 @@ repository.workspace = true
 description = "Encrypted backups of a Totem hub's configuration, devices and vault."
 
 [dependencies]
-totem-core = { path = "../totem-core" }
 totem-adapter-sdk = { path = "../totem-adapter-sdk" }
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
 base64.workspace = true
@@ -23,6 +22,9 @@ tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+totem-core = { path = "../totem-core" }
 
 [lints]
 workspace = true

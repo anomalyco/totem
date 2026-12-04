@@ -761,7 +761,7 @@ pub use crate::transport::TransportError as TransportFailure;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use totem_core::{Adapter, EgressRule, SandboxCapability, SecretMode};
+    use totem_adapter_sdk::totem_core::{Adapter, EgressRule, SandboxCapability, SecretMode};
 
     fn config() -> FrigateAdapterConfig {
         FrigateAdapterConfig::new().with_frigate("192.168.1.10", 5000)

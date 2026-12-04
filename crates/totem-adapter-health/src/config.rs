@@ -17,7 +17,7 @@
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
-use totem_core::Path;
+use totem_adapter_sdk::totem_core::Path;
 
 use crate::error::{HealthError, HealthResult};
 

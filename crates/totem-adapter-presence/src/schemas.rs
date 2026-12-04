@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
 use totem_adapter_sdk::TypedSchema;
-use totem_core::{SafetyClass, Schema, SchemaName};
+use totem_adapter_sdk::totem_core::{SafetyClass, Schema, SchemaName};
 
 /// Canonical name for `presence@1`.
 pub fn presence() -> SchemaName {

@@ -6,7 +6,7 @@
 //! `GrantTable`.
 
 use serde::{Deserialize, Serialize};
-use totem_core::{Origin, Path, Provenance};
+use totem_adapter_sdk::totem_core::{Origin, Path, Provenance};
 
 /// Trust classification of a remote federated peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

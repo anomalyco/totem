@@ -8,7 +8,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     BusAction, CoreError, Grant, GrantConstraints, GrantEffect, GrantTarget, PathGlob, PrincipalId,
     PrincipalKind, RateLimit, SchemaPattern, SubscriberClass,
 };

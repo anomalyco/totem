@@ -41,7 +41,7 @@ use totem_adapter_sdk::schemas::TypedSchema;
 use totem_adapter_sdk::{
     AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult, ThingHandle,
 };
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     AdapterContext, Delivery, DeliveryClass, Event, EventKind, GrantTarget, Path, PathGlob,
     SchemaPattern,
 };
@@ -447,15 +447,15 @@ fn emit_payload<T: TypedSchema>(
     thing: &ThingHandle,
     parent: Option<&Event>,
     payload: &T,
-) -> SdkResult<totem_core::EventId> {
+) -> SdkResult<totem_adapter_sdk::totem_core::EventId> {
     match parent {
         Some(event) => thing.emit_typed_caused_by(event, payload),
         None => thing.emit_typed(payload),
     }
 }
 
-impl From<totem_core::CoreError> for HealthError {
-    fn from(err: totem_core::CoreError) -> Self {
+impl From<totem_adapter_sdk::totem_core::CoreError> for HealthError {
+    fn from(err: totem_adapter_sdk::totem_core::CoreError) -> Self {
         HealthError::InvalidPath {
             path: "<owned_prefix>".to_owned(),
             reason: err.to_string(),

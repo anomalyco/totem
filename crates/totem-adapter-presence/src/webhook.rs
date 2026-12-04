@@ -35,7 +35,7 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 use totem_adapter_sdk::AdapterRuntime;
-use totem_core::Origin;
+use totem_adapter_sdk::totem_core::Origin;
 
 use crate::schemas::{PresenceSignal, SignalPayload};
 use crate::{PresenceClock, PresenceHub};

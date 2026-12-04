@@ -93,7 +93,7 @@
 //!
 //! Every string that arrives from a satellite, a speech backend or the bus is validated before
 //! use: length caps (the `MAX_*` constants below), ASCII allowlists, no control characters, and
-//! no path that has not parsed as a [`totem_core::Path`]. Validation **rejects**; it never
+//! no path that has not parsed as a [`totem_adapter_sdk::totem_core::Path`]. Validation **rejects**; it never
 //! truncates a value into a security decision. Every payload type exposes
 //! [`validate()`](VoiceWake::validate) returning [`VoiceError::InvalidPayload`], and the four
 //! types a handler parses straight off the bus ([`VoiceWake`], [`VoiceTranscript`],
@@ -108,7 +108,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use totem_adapter_sdk::TypedSchema;
-use totem_core::{Path, SafetyClass, Schema, SchemaName};
+use totem_adapter_sdk::totem_core::{Path, SafetyClass, Schema, SchemaName};
 use uuid::Uuid;
 
 use crate::error::{VoiceError, VoiceResult};

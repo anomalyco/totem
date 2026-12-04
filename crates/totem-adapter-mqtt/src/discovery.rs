@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
-use totem_core::Path;
+use totem_adapter_sdk::totem_core::Path;
 
 /// Supported Home Assistant MQTT Discovery component types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

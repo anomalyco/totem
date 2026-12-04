@@ -85,7 +85,7 @@
 //!   is saturating, and nothing here waits.
 
 use serde::{Deserialize, Serialize};
-use totem_core::Path;
+use totem_adapter_sdk::totem_core::Path;
 
 use crate::error::{VoiceError, VoiceResult};
 use crate::schemas::{is_valid_label, CoverCommand, IntentAction, MAX_UTTERANCE_CHARS};

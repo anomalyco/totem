@@ -15,7 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use totem_core::{SafetyClass, Schema, SchemaName};
+use totem_adapter_sdk::totem_core::{SafetyClass, Schema, SchemaName};
 
 /// Maximum accepted `body` length in the notify request, matching the Notify adapter.
 pub const MAX_NOTIFY_BODY_BYTES: usize = 8192;

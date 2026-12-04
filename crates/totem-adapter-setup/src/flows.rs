@@ -31,7 +31,7 @@ use totem_adapter_lutron::{LapPairingConfig, LutronPairingBundle};
 use totem_adapter_vault::{
     ip_in_cidrs, is_valid_secret_name, SecretEntry, SecretKind, SecretValue, VaultStore,
 };
-use totem_core::{is_strictly_local_cidr, PrincipalId};
+use totem_adapter_sdk::totem_core::{is_strictly_local_cidr, PrincipalId};
 use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;

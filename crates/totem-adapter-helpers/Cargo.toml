@@ -14,7 +14,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 totem-adapter-sdk = { path = "../totem-adapter-sdk" }
-totem-core = { path = "../totem-core" }
 tracing.workspace = true
 
 [dev-dependencies]

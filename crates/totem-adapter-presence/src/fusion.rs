@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use thiserror::Error;
-use totem_core::{Event, Origin};
+use totem_adapter_sdk::totem_core::{Event, Origin};
 
 use crate::geo::{match_zone, ZoneConfig};
 use crate::schemas::{

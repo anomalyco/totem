@@ -1,7 +1,7 @@
 //! Clean-room SSRF & egress firewall enforcement for `totem-adapter-http`.
 //!
 //! Validates every outbound HTTP poll URL against the adapter's declared
-//! [`totem_core::EgressRule`] BEFORE connecting:
+//! [`totem_adapter_sdk::totem_core::EgressRule`] BEFORE connecting:
 //! - Allows only `http://` and `https://` schemes.
 //! - Resolves hostnames and validates EVERY resolved IP address (including IPv4-mapped IPv6).
 //! - Under `EgressRule::HostPattern`, strictly blocks all private, loopback, link-local,
@@ -13,7 +13,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use thiserror::Error;
-use totem_core::EgressRule;
+use totem_adapter_sdk::totem_core::EgressRule;
 
 /// Errors returned when an outbound URL violates the adapter's egress policy.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]

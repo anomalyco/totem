@@ -38,7 +38,7 @@ use totem_adapter_sdk::schemas::{
     occupancy as sdk_occupancy, occupancy_schema as sdk_occupancy_schema, OccupancyState,
     TypedSchema,
 };
-use totem_core::{SafetyClass, Schema, SchemaName};
+use totem_adapter_sdk::totem_core::{SafetyClass, Schema, SchemaName};
 
 /// Every schema descriptor this crate registers itself.
 pub use totem_adapter_sdk::schemas::occupancy_schema;

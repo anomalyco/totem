@@ -80,7 +80,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch, Mutex as AsyncMutex, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     AdapterContext, CoreError, CorrelationId, Event, EventKind, GrantTarget, Origin, Path,
     PathGlob, RejectionReason, SchemaName, SchemaPattern, ThingId, ThingRecord,
 };
@@ -415,7 +415,7 @@ pub struct HomeKitBridgeConfig {
     /// television). See [`BridgeMode`].
     pub mode: BridgeMode,
     /// Require a HAP Timed Write (`PUT /prepare`) before writing any characteristic of a
-    /// [`SafetyClass::Critical`](totem_core::SafetyClass::Critical) projection.
+    /// [`SafetyClass::Critical`](totem_adapter_sdk::totem_core::SafetyClass::Critical) projection.
     ///
     /// A `pid` that is present on a write item is **always** validated against an open,
     /// unexpired session owned by the same connection, whatever this flag says — a
@@ -2794,7 +2794,7 @@ mod tests {
 
     use async_trait::async_trait;
     use std::sync::atomic::AtomicBool;
-    use totem_core::{
+    use totem_adapter_sdk::totem_core::{
         Adapter, AdapterManifest, BusAction, DeliveryClass, EventBus, Grant, GrantEffect, PathGlob,
         PrincipalId, PrincipalKind, RouteFilter, Schema, SubscriberClass, Supervisor,
     };

@@ -49,7 +49,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use totem_adapter_sdk::schemas::TypedSchema;
-use totem_core::{Origin, SafetyClass, Schema, SchemaName};
+use totem_adapter_sdk::totem_core::{Origin, SafetyClass, Schema, SchemaName};
 
 use crate::model::{FlowConfig, HomeConfig, Room};
 

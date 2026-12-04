@@ -59,7 +59,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use totem_core::{Path, SafetyClass, SchemaName, ThingId, ThingRecord};
+use totem_adapter_sdk::totem_core::{Path, SafetyClass, SchemaName, ThingId, ThingRecord};
 
 use crate::mdns::BridgeMode;
 use crate::store::PairingStore;
@@ -3396,7 +3396,7 @@ fn static_write_only(iid: u64, hap_type: &str, format: HapFormat) -> LiveCharact
 #[cfg(test)]
 mod tests {
     use super::*;
-    use totem_core::PathTree;
+    use totem_adapter_sdk::totem_core::PathTree;
 
     fn short_type(raw: &str) -> String {
         hap_uuid::normalize_uuid(raw).unwrap_or_else(|| raw.to_string())

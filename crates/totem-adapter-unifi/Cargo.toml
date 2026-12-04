@@ -23,11 +23,11 @@ totem-adapter-camera = { path = "../totem-adapter-camera" }
 totem-adapter-presence = { path = "../totem-adapter-presence" }
 totem-adapter-sdk = { path = "../totem-adapter-sdk" }
 totem-adapter-vault = { path = "../totem-adapter-vault" }
-totem-core = { path = "../totem-core" }
 tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+totem-core = { path = "../totem-core" }
 tokio.workspace = true
 
 [lints]

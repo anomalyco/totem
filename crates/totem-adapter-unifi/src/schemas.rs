@@ -38,7 +38,7 @@ use totem_adapter_camera::schemas::{
 };
 use totem_adapter_presence::schemas::presence_schema;
 use totem_adapter_sdk::TypedSchema;
-use totem_core::{SafetyClass, Schema, SchemaName};
+use totem_adapter_sdk::totem_core::{SafetyClass, Schema, SchemaName};
 
 /// Name accessors of the shared schemas, re-exported so a caller can name a schema without
 /// depending on the crate that owns it.

@@ -7,16 +7,16 @@
 //! # Safety classification
 //!
 //! Every schema this adapter publishes is
-//! [`SafetyClass::Standard`](totem_core::SafetyClass::Standard). A LIFX light is a lamp: the
+//! [`SafetyClass::Standard`](totem_adapter_sdk::totem_core::SafetyClass::Standard). A LIFX light is a lamp: the
 //! adapter exposes no lock, cover, valve or alarm, so there is nothing here that
-//! [`SafetyClass::Critical`](totem_core::SafetyClass::Critical) exists to protect. Adding a
+//! [`SafetyClass::Critical`](totem_adapter_sdk::totem_core::SafetyClass::Critical) exists to protect. Adding a
 //! Critical schema to this crate later would be a deliberate change, not a default.
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use totem_adapter_sdk::schemas::{brightness_schema, color_temp_schema, switch_schema};
 use totem_adapter_sdk::TypedSchema;
-use totem_core::{SafetyClass, Schema, SchemaName};
+use totem_adapter_sdk::totem_core::{SafetyClass, Schema, SchemaName};
 
 /// Canonical schema name for `color@1`.
 pub fn color() -> SchemaName {

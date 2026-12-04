@@ -14,10 +14,10 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }
-totem-core = { path = "../totem-core" }
 tracing.workspace = true
 
 [dev-dependencies]
+totem-core = { path = "../totem-core" }
 tokio.workspace = true
 # Only used by `tests/pure_codec.rs`, to prove this crate's `motion@1` descriptor is
 # byte-identical to the one the camera Adapter registers. The core refuses a second

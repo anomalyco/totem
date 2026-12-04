@@ -38,7 +38,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use serde_json::Value;
 use totem_adapter_sdk::{AdapterAppBuilder, AdapterRuntime, SdkError, SdkResult};
-use totem_core::{DeliveryClass, EventId, EventKind, SchemaName, SchemaPattern};
+use totem_adapter_sdk::totem_core::{DeliveryClass, EventId, EventKind, SchemaName, SchemaPattern};
 
 use crate::config::{parse_path, validate_name, MAX_AGGREGATE_SOURCES};
 use crate::error::{HelpersError, HelpersResult};

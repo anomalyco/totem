@@ -15,12 +15,12 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 toml.workspace = true
-totem-core = { path = "../totem-core" }
 totem-adapter-sdk = { path = "../totem-adapter-sdk" }
 tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+totem-core = { path = "../totem-core" }
 tempfile = "3"
 
 [lints]

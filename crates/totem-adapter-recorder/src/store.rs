@@ -46,7 +46,7 @@ use parking_lot::Mutex;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params_from_iter, Connection, Row};
 use serde::{Deserialize, Serialize};
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     CoreError, Event, EventKind, GrantTarget, Path, PathGlob, SchemaName, SchemaPattern, ThingId,
 };
 

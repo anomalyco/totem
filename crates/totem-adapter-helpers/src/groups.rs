@@ -75,7 +75,7 @@ use totem_adapter_sdk::schemas as sdk_schemas;
 use totem_adapter_sdk::{
     AdapterAppBuilder, AdapterRuntime, HandlerResponse, RequestContext, SdkResult,
 };
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     AdapterContext, BusAction, CorrelationId, DeliveryClass, Event, EventKind, Grant,
     GrantConstraints, GrantEffect, GrantTarget, Origin, Path, PathGlob, PrincipalId,
     PrincipalSession, RejectionReason, SchemaName, SchemaPattern, ThingId,
@@ -1303,7 +1303,7 @@ fn fanout_deadline_ms(event: &Event) -> u64 {
     } else {
         MAX_FANOUT_DEADLINE_MS
     };
-    let capped = bounded.min(totem_core::MAX_REQUEST_DEADLINE_MS);
+    let capped = bounded.min(totem_adapter_sdk::totem_core::MAX_REQUEST_DEADLINE_MS);
     // A zero deadline would be refused by the bus, so never forward one. Written as an
     // explicit branch rather than `clamp`, which panics if its bounds are ever mis-ordered.
     if capped == 0 {

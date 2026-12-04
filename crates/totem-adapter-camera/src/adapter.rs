@@ -16,7 +16,7 @@
 //! - **Event**: every observation is an immutable Fact on the Thing. Requests are answered with
 //!   a correlated Response, so "the camera moved" and "the camera accepted the move" stay
 //!   distinct.
-//! - **Path**: the Thing's path is a mutable mount; identity is its [`totem_core::ThingId`].
+//! - **Path**: the Thing's path is a mutable mount; identity is its [`totem_adapter_sdk::totem_core::ThingId`].
 //!   The adapter owns exactly its camera path and anything mounted beneath it
 //!   ([`CameraAdapterConfig::owned_prefix`]) and never claims a wider tree: every Emit and
 //!   Receive grant the SDK derives from the manifest is scoped to that path, so a sibling
@@ -25,7 +25,7 @@
 //!   under the owned prefix; the adapter asks for nothing else on the bus. Its sandbox egress
 //!   is declared from [`CameraAdapterConfig::egress_cidrs`], which defaults to loopback only
 //!   ([`LOCAL_EGRESS_CIDRS`]) and is validated against
-//!   [`totem_core::is_strictly_local_cidr`] — a camera adapter has no reason to reach the
+//!   [`totem_adapter_sdk::totem_core::is_strictly_local_cidr`] — a camera adapter has no reason to reach the
 //!   internet, and an ONVIF device credential must never be exfiltratable (Exfiltration
 //!   Triangle, decision 6). Loopback is **not** sufficient for a real camera: a LAN camera
 //!   needs its own CIDR in that list, and the manifest the capability-diff gate reviews must
@@ -108,7 +108,7 @@ use tokio::time::MissedTickBehavior;
 use totem_adapter_sdk::{
     AdapterApp, AdapterRuntime, EgressPolicy, HandlerResponse, RequestContext, SdkError, SdkResult,
 };
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     is_strictly_local_cidr, monotonic_utc_now, BusAction, EgressRule, Grant, GrantEffect,
     GrantTarget, Path, PathGlob, PrincipalId, SchemaName, SchemaPattern,
 };
@@ -252,7 +252,7 @@ pub struct CameraAdapterConfig {
     /// Loopback is not enough for a camera on the LAN: such a camera needs its own CIDR here,
     /// because the manifest is what the capability-diff gate reviews and it must match what
     /// the backend actually dials. Every entry is validated with
-    /// [`totem_core::is_strictly_local_cidr`], so a public range can never be declared.
+    /// [`totem_adapter_sdk::totem_core::is_strictly_local_cidr`], so a public range can never be declared.
     pub egress_cidrs: Vec<String>,
     /// Opaque handle of the camera credential this adapter's backend holds, when it holds one.
     ///
@@ -373,7 +373,7 @@ impl CameraAdapterConfig {
 
     /// Replaces the declared egress CIDRs, validating every entry.
     ///
-    /// Every entry must satisfy [`totem_core::is_strictly_local_cidr`], so a public range, an
+    /// Every entry must satisfy [`totem_adapter_sdk::totem_core::is_strictly_local_cidr`], so a public range, an
     /// over-broad prefix or a malformed string is refused. The list must not be empty: an
     /// adapter that declares no egress at all should be configured with no network backend.
     pub fn with_egress_cidrs<I, T>(mut self, cidrs: I) -> CameraResult<Self>
@@ -714,7 +714,7 @@ impl CameraAdapter {
     ///
     /// Every handler route and the `media.stream@1` `Receive` grant are registered on the exact
     /// camera path rather than on a parent glob, and each handler additionally refuses any
-    /// request whose [`totem_core::ThingId`] is not the mounted camera Thing's. A request
+    /// request whose [`totem_adapter_sdk::totem_core::ThingId`] is not the mounted camera Thing's. A request
     /// addressed to a sibling Thing under the same parent therefore never reaches this adapter's
     /// backend and never mints an offer scoped to that Thing.
     ///
@@ -947,7 +947,7 @@ async fn initialize(
 /// Refuses a request that does not target this adapter's camera Thing.
 ///
 /// The handler routes are already registered on the camera's exact path, so this is the second
-/// line of defence: it also catches a path whose mounted [`totem_core::ThingId`] is no longer the
+/// line of defence: it also catches a path whose mounted [`totem_adapter_sdk::totem_core::ThingId`] is no longer the
 /// one this adapter mounted (for example after an explicit hardware replacement), which would
 /// otherwise mint an offer scoped to a Thing this adapter does not serve.
 fn ensure_this_camera(req: &RequestContext<CameraState>) -> SdkResult<totem_adapter_sdk::ThingHandle> {
@@ -1509,7 +1509,7 @@ mod tests {
     use super::*;
 
     use crate::mock::MockCameraBackend;
-    use totem_core::{Adapter, SandboxCapability, SecretMode};
+    use totem_adapter_sdk::totem_core::{Adapter, SandboxCapability, SecretMode};
 
     fn proxy_base() -> Url {
         Url::parse("http://127.0.0.1:8080").expect("the loopback proxy origin parses")

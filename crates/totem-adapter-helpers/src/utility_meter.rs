@@ -79,7 +79,7 @@ use totem_adapter_sdk::schemas as sdk_schemas;
 use totem_adapter_sdk::{
     AdapterAppBuilder, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult,
 };
-use totem_core::{DeliveryClass, EventId, EventKind, SchemaName, SchemaPattern};
+use totem_adapter_sdk::totem_core::{DeliveryClass, EventId, EventKind, SchemaName, SchemaPattern};
 
 use crate::config::{parse_path, trusted_tick_now, validate_name, METER_RESET_FRACTION};
 use crate::error::{HelpersError, HelpersResult};
@@ -540,7 +540,7 @@ where
 /// own Fact, so the delivery's emitter-supplied `event.timestamp` is deliberately *not* used
 /// here: only this adapter's own trusted clock decides which cycle a reading belongs to.
 fn source_observed_at() -> DateTime<Utc> {
-    totem_core::monotonic_utc_now()
+    totem_adapter_sdk::totem_core::monotonic_utc_now()
 }
 
 /// Derives the tick's wall-clock time from its payload, falling back to the event timestamp.
@@ -621,7 +621,7 @@ pub fn install(
 
     let accumulator = Arc::new(Mutex::new(MeterAccumulator::new(
         cfg.cycle,
-        totem_core::monotonic_utc_now(),
+        totem_adapter_sdk::totem_core::monotonic_utc_now(),
     )));
 
     let builder = builder
@@ -847,7 +847,7 @@ pub fn install(
                         // never clamped — because clamping would still let one bad tick move the
                         // meter into a far-future cycle that never rolls over again.
                         let candidate = tick_time(&delivery.event.payload, delivery.event.timestamp);
-                        let wall = totem_core::monotonic_utc_now();
+                        let wall = totem_adapter_sdk::totem_core::monotonic_utc_now();
                         let Some(now) =
                             trusted_tick_now(candidate, wall, max_clock_skew_secs)
                         else {

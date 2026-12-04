@@ -42,7 +42,7 @@
 //! A voice satellite is registered as [`PrincipalKind::ExternalUntrusted`], because an
 //! unrecognised voice is not an authenticated person (Invariant 9), and it downgrades every
 //! speaker claim it forwards to unverified. [`guard`] then refuses to actuate a
-//! [`SafetyClass::Critical`](totem_core::SafetyClass) target — a lock, a garage door — for an
+//! [`SafetyClass::Critical`](totem_adapter_sdk::totem_core::SafetyClass) target — a lock, a garage door — for an
 //! unverified speaker: by default it blocks outright. Under
 //! [`CriticalVoicePolicy::Ask`](guard::CriticalVoicePolicy::Ask) the intent adapter submits the
 //! request **only after proving from its own grants that the bus decision will be `Ask`**, so

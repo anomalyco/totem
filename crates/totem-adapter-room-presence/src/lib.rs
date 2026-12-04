@@ -44,9 +44,9 @@
 //!
 //! # Safety
 //!
-//! Every schema is [`SafetyClass::Standard`](totem_core::SafetyClass::Standard). Room presence is
+//! Every schema is [`SafetyClass::Standard`](totem_adapter_sdk::totem_core::SafetyClass::Standard). Room presence is
 //! a passive observation: it opens no lock, moves no cover, changes no setpoint and sounds no
-//! alarm. Nothing here is [`SafetyClass::Critical`](totem_core::SafetyClass::Critical), and the
+//! alarm. Nothing here is [`SafetyClass::Critical`](totem_adapter_sdk::totem_core::SafetyClass::Critical), and the
 //! Adapter declares no secret capability and no network egress.
 //!
 //! # Discovery

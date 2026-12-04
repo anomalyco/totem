@@ -1,4 +1,4 @@
-//! `HaBridgeAdapter`: clean-room Home Assistant WebSocket bridge implementing `totem_core::Adapter`.
+//! `HaBridgeAdapter`: clean-room Home Assistant WebSocket bridge implementing `totem_adapter_sdk::totem_core::Adapter`.
 //!
 //! Compiles strictly against `totem-core`'s hardened public `AdapterContext` API:
 //! - Honestly declares [`SecretMode::DirectLocalOnly`] for local long-lived tokens (enforced
@@ -23,7 +23,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use tokio::sync::{watch, Notify};
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     is_strictly_local_cidr, Adapter, AdapterContext, AdapterManifest, BusAction, CoreError,
     DeliveryClass, EgressRule, Event, EventBus, EventKind, Grant, GrantEffect, GrantTarget, Origin,
     Path, PathGlob, PrincipalId, PrincipalKind, RouteFilter, SafetyClass, SandboxCapability,
@@ -1959,7 +1959,7 @@ fn emit_error_response(ctx: &AdapterContext, request: &Event, code: &str, messag
 #[cfg(test)]
 mod tests {
     use super::*;
-    use totem_core::ThingId;
+    use totem_adapter_sdk::totem_core::ThingId;
 
     #[test]
     fn reconnect_policy_exponential_backoff_caps_at_max_delay() {

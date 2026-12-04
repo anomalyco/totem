@@ -1,7 +1,7 @@
 //! Versioned Totem Schema helpers used by `totem-adapter-http`.
 
 use serde_json::json;
-use totem_core::{Schema, SchemaName};
+use totem_adapter_sdk::totem_core::{Schema, SchemaName};
 
 pub fn clock_tick() -> SchemaName {
     SchemaName::parse("clock.tick@1").expect("static schema valid")

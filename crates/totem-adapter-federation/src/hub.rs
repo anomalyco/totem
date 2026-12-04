@@ -22,7 +22,7 @@ use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, DeliveryClass, EgressRule,
     Grant, GrantEffect, GrantTarget, Path, PathGlob, PrincipalId, PrincipalKind, PrincipalSession,
     RouteFilter, SandboxCapability, SchemaName, SchemaPattern, StreamCapabilityToken,
@@ -253,7 +253,7 @@ pub fn build_hub_router(
         .with_state(state)
 }
 
-/// Hub-side federation WebSocket server implementing `totem_core::Adapter`.
+/// Hub-side federation WebSocket server implementing `totem_adapter_sdk::totem_core::Adapter`.
 pub struct FederationHubAdapter {
     manifest: AdapterManifest,
     config: FederationHubConfig,

@@ -12,7 +12,7 @@ use totem_adapter_sdk::{
     AdapterApp, AdapterRuntime, ByteTransport, HandlerResponse, RequestContext, SdkError,
     SdkResult,
 };
-use totem_core::Path;
+use totem_adapter_sdk::totem_core::Path;
 
 use crate::device::{
     hvac_action_from_wire, DeviceCategory, DiscoverySummary, ManagedDevice, ThermostatMode,

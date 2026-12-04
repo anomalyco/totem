@@ -4,7 +4,7 @@
 //! (default: outbound WebSocket from LAN edge node to Hub).
 
 use serde::{Deserialize, Serialize};
-use totem_core::{BusId, Event, GrantEpoch, Path, PrincipalId};
+use totem_adapter_sdk::totem_core::{BusId, Event, GrantEpoch, Path, PrincipalId};
 
 use crate::error::FederationError;
 
@@ -83,7 +83,7 @@ impl FederationFrame {
 mod tests {
     use super::*;
     use serde_json::json;
-    use totem_core::{Origin, SchemaName, ThingId};
+    use totem_adapter_sdk::totem_core::{Origin, SchemaName, ThingId};
 
     #[test]
     fn wire_frame_round_trip() {

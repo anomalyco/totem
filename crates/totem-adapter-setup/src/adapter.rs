@@ -25,7 +25,7 @@ use tokio::task::JoinSet;
 use totem_adapter_discovery::schemas::{discovery_found, discovery_lost};
 use totem_adapter_discovery::{DiscoveryFoundPayload, DiscoveryLostPayload};
 use totem_adapter_vault::VaultStore;
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     is_strictly_local_cidr, Adapter, AdapterContext, AdapterManifest, BusAction, CoreError,
     Delivery, DeliveryClass, EgressRule, Event, EventKind, Grant, GrantEffect, GrantTarget, Origin,
     Path, PathGlob, PrincipalId, PrincipalKind, RouteFilter, SandboxCapability, SchemaName,
@@ -519,7 +519,7 @@ async fn run_pairing_task(
     request: Event,
     invocation: crate::flows::PairingInvocation,
     shutdown: watch::Receiver<bool>,
-    ack: Option<totem_core::AckHandle>,
+    ack: Option<totem_adapter_sdk::totem_core::AckHandle>,
 ) {
     let flow_id = invocation.flow_id;
     // The ceremony must stop on either the adapter-wide shutdown or this flow's own cancel,
@@ -569,7 +569,7 @@ async fn run_pairing_task(
     ack_event(ack);
 }
 
-fn ack_event(ack: Option<totem_core::AckHandle>) {
+fn ack_event(ack: Option<totem_adapter_sdk::totem_core::AckHandle>) {
     if let Some(ack) = ack {
         ack.ack();
     }

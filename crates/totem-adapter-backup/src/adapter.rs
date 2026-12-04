@@ -83,7 +83,7 @@ use totem_adapter_sdk::schemas::TypedSchema;
 use totem_adapter_sdk::{
     AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult,
 };
-use totem_core::{monotonic_utc_now, Path};
+use totem_adapter_sdk::totem_core::{monotonic_utc_now, Path};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -1518,7 +1518,7 @@ mod tests {
     use super::*;
 
     use std::os::unix::fs::PermissionsExt;
-    use totem_core::{Adapter, EgressRule, SandboxCapability, SecretMode};
+    use totem_adapter_sdk::totem_core::{Adapter, EgressRule, SandboxCapability, SecretMode};
 
     /// Creates a fresh, symlink-free test directory below the canonical temporary directory.
     fn test_dir(label: &str) -> PathBuf {

@@ -118,7 +118,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use totem_core::monotonic_utc_now;
+use totem_adapter_sdk::totem_core::monotonic_utc_now;
 use uuid::Uuid;
 
 use crate::model::{

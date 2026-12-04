@@ -33,7 +33,7 @@
 //! # What the satellite owns
 //!
 //! The manifest's `owned_prefix` is the satellite Thing's **own** path, not its parent
-//! directory. `totem_core::Path::is_under` is inclusive and the SDK's owned glob
+//! directory. `totem_adapter_sdk::totem_core::Path::is_under` is inclusive and the SDK's owned glob
 //! `{prefix}/**` matches the prefix itself, so a satellite at `/home/voice_satellite` owns
 //! exactly that path and any descendant of it: it may emit on its own path and descendants and
 //! nowhere else, and it may not call `replace_hardware` on a neighbouring thing. Its
@@ -104,7 +104,7 @@ use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use tokio::sync::watch;
 use totem_adapter_sdk::{AdapterApp, AdapterRuntime, SdkError, SdkResult, ThingHandle};
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     BusAction, DeliveryClass, Event, Grant, GrantConstraints, GrantEffect, GrantTarget, Path,
     PathGlob, PrincipalId, PrincipalKind, RateLimit, SchemaPattern,
 };
@@ -747,7 +747,7 @@ impl VoiceSatelliteConfig {
     /// Returns the prefix this satellite owns: its **own** path.
     ///
     /// A satellite must not be able to emit on, or replace the hardware of, anything outside
-    /// itself, so it never claims a room or a home directory as its own. `totem_core::Path::
+    /// itself, so it never claims a room or a home directory as its own. `totem_adapter_sdk::totem_core::Path::
     /// is_under` is inclusive and the SDK's owned glob `{prefix}/**` matches the prefix
     /// itself, so this is exactly the scope the manifest needs.
     pub fn owned_prefix(&self) -> VoiceResult<String> {
@@ -1151,7 +1151,7 @@ fn handle_reply_event(state: &VoiceSatelliteState, event: &Event) {
 
 #[cfg(test)]
 mod tests {
-    use totem_core::Adapter;
+    use totem_adapter_sdk::totem_core::Adapter;
 
     use super::*;
 

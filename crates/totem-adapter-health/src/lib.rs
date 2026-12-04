@@ -47,7 +47,7 @@
 //!
 //! # Safety
 //!
-//! Every schema is [`totem_core::SafetyClass::Standard`]. Recording a battery replacement is a
+//! Every schema is [`totem_adapter_sdk::totem_core::SafetyClass::Standard`]. Recording a battery replacement is a
 //! local metadata change and an alert-latch reset; the adapter never actuates hardware. A Flow
 //! that orders cells or opens a cover does so downstream with its own grants and safety class.
 

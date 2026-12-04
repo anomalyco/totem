@@ -3,7 +3,7 @@
 //!
 //! Pairs with a real HAP-IP accessory — a native HomeKit accessory or another
 //! Totem HomeKit Bridge — and projects its services/characteristics into normalized
-//! Totem [`Thing`](totem_core::Path)s, strictly through `totem-core`'s public API:
+//! Totem [`Thing`](totem_adapter_sdk::totem_core::Path)s, strictly through `totem-core`'s public API:
 //! - Adapter-owned pairing store with zero secrets in `totem-core` ([`store`])
 //! - Hardened async HAP-IP client: SRP-6a Pair-Setup, verified Pair-Verify,
 //!   encrypted framing, bounded `EVENT/1.0` streaming, egress-guarded dial and
@@ -18,7 +18,7 @@
 //! # Critical capabilities
 //!
 //! `lock@1`, `cover@1`, `door@1`, `valve@1` and `security_system@1` are
-//! [`totem_core::SafetyClass::Critical`], exactly like every other Totem adapter
+//! [`totem_adapter_sdk::totem_core::SafetyClass::Critical`], exactly like every other Totem adapter
 //! exposing physical barriers, water/gas release or a security system. A path-glob
 //! Grant on a newly mounted Critical Thing downgrades to `Ask`, and `Emit`/`Receive`
 //! can never suspend — so a deployment that wants unattended control must pin the
@@ -99,7 +99,7 @@ use totem_adapter_sdk::schemas;
 use totem_adapter_sdk::{
     AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult,
 };
-use totem_core::{Path, PrincipalKind, SchemaName, SchemaPattern};
+use totem_adapter_sdk::totem_core::{Path, PrincipalKind, SchemaName, SchemaPattern};
 
 pub use hap_client::{
     check_target, decode_pairing_list, encode_list_pairings, encode_remove_pairing,
@@ -1493,26 +1493,26 @@ mod tests {
         // `cover@1` stays Critical; `blind@1` is deliberately not.
         assert_eq!(
             schemas::cover_schema().safety,
-            totem_core::SafetyClass::Critical
+            totem_adapter_sdk::totem_core::SafetyClass::Critical
         );
-        assert_eq!(blind_schema().safety, totem_core::SafetyClass::Standard);
-        assert_eq!(battery_schema().safety, totem_core::SafetyClass::Standard);
-        assert_eq!(outlet_schema().safety, totem_core::SafetyClass::Standard);
-        assert_eq!(fan_schema().safety, totem_core::SafetyClass::Standard);
-        assert_eq!(color_schema().safety, totem_core::SafetyClass::Standard);
-        assert_eq!(motion_schema().safety, totem_core::SafetyClass::Standard);
+        assert_eq!(blind_schema().safety, totem_adapter_sdk::totem_core::SafetyClass::Standard);
+        assert_eq!(battery_schema().safety, totem_adapter_sdk::totem_core::SafetyClass::Standard);
+        assert_eq!(outlet_schema().safety, totem_adapter_sdk::totem_core::SafetyClass::Standard);
+        assert_eq!(fan_schema().safety, totem_adapter_sdk::totem_core::SafetyClass::Standard);
+        assert_eq!(color_schema().safety, totem_adapter_sdk::totem_core::SafetyClass::Standard);
+        assert_eq!(motion_schema().safety, totem_adapter_sdk::totem_core::SafetyClass::Standard);
         // The newly projected physical barriers and security system are Critical.
         for critical in [security_system_schema(), door_schema(), valve_schema()] {
             assert_eq!(
                 critical.safety,
-                totem_core::SafetyClass::Critical,
+                totem_adapter_sdk::totem_core::SafetyClass::Critical,
                 "{} must be SafetyClass::Critical",
                 critical.name
             );
         }
         // A motorized window and a window covering are deliberately *not* barriers.
-        assert_eq!(window_schema().safety, totem_core::SafetyClass::Standard);
-        assert_eq!(blind_schema().safety, totem_core::SafetyClass::Standard);
+        assert_eq!(window_schema().safety, totem_adapter_sdk::totem_core::SafetyClass::Standard);
+        assert_eq!(blind_schema().safety, totem_adapter_sdk::totem_core::SafetyClass::Standard);
         // A stateless switch and a doorbell ring are edges, never retained levels.
         assert!(!button_schema().retained);
         assert!(!doorbell_ring_schema().retained);

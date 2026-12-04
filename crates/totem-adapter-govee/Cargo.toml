@@ -12,10 +12,10 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }
-totem-core = { path = "../totem-core" }
 tracing.workspace = true
 
 [dev-dependencies]
+totem-core = { path = "../totem-core" }
 tokio.workspace = true
 
 [lints]

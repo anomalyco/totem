@@ -19,7 +19,7 @@ use totem_adapter_sdk::schemas as sdk_schemas;
 use totem_adapter_sdk::{
     AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult,
 };
-use totem_core::{DeliveryClass, Event, Origin, Path, SchemaName, SchemaPattern, ThingId};
+use totem_adapter_sdk::totem_core::{DeliveryClass, Event, Origin, Path, SchemaName, SchemaPattern, ThingId};
 
 use crate::config::{AlarmConfig, SensorKind};
 use crate::error::AlarmError;
@@ -287,7 +287,7 @@ pub fn build_alarm_adapter(config: AlarmConfig) -> SdkResult<Arc<AdapterApp>> {
                                 if let Some(ack) = delivery.ack {
                                     ack.ack();
                                 }
-                                if !matches!(delivery.event.kind, totem_core::EventKind::Fact) {
+                                if !matches!(delivery.event.kind, totem_adapter_sdk::totem_core::EventKind::Fact) {
                                     continue;
                                 }
                                 let Some(open) = parse_sensor_open(kind, &delivery.event.payload) else {
@@ -367,7 +367,7 @@ pub fn build_alarm_adapter(config: AlarmConfig) -> SdkResult<Arc<AdapterApp>> {
                             if let Some(ack) = delivery.ack {
                                 ack.ack();
                             }
-                            if !matches!(delivery.event.kind, totem_core::EventKind::Fact) {
+                            if !matches!(delivery.event.kind, totem_adapter_sdk::totem_core::EventKind::Fact) {
                                 continue;
                             }
                             let Some(now) = trusted_tick(
@@ -709,7 +709,7 @@ fn trusted_tick(payload: &Value, event_time: DateTime<Utc>, max_skew_secs: i64) 
         .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
         .map(|parsed| parsed.with_timezone(&Utc))
         .unwrap_or(event_time);
-    let wall = totem_core::monotonic_utc_now();
+    let wall = totem_adapter_sdk::totem_core::monotonic_utc_now();
     if tick.signed_duration_since(wall).num_seconds().abs() > max_skew_secs {
         None
     } else {

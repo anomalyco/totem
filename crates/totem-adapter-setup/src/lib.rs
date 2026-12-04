@@ -33,7 +33,7 @@
 //!
 //! ```
 //! use totem_adapter_setup::{SetupAdapter, SetupAdapterConfig};
-//! use totem_core::Adapter;
+//! use totem_adapter_sdk::totem_core::Adapter;
 //!
 //! let adapter = SetupAdapter::new(SetupAdapterConfig::default());
 //! assert_eq!(adapter.manifest().owned_prefix.as_str(), "/adapters/setup");

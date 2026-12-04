@@ -72,7 +72,7 @@
 //!   comparisons over values already validated upstream.
 
 use serde::{Deserialize, Serialize};
-use totem_core::SafetyClass;
+use totem_adapter_sdk::totem_core::SafetyClass;
 
 use crate::schemas::{IntentAction, SpeakerClaim};
 

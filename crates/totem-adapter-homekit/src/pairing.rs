@@ -969,7 +969,7 @@ mod tests {
     use ed25519_dalek::SigningKey;
     use std::collections::HashMap;
     use std::sync::atomic::AtomicU32;
-    use totem_core::ThingId;
+    use totem_adapter_sdk::totem_core::ThingId;
     use x25519_dalek::StaticSecret;
 
     const SETUP_CODE: &str = "123-45-678";

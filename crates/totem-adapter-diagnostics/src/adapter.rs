@@ -96,7 +96,7 @@ use tokio::sync::Semaphore;
 use totem_adapter_sdk::{
     AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult, ThingHandle,
 };
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     AdapterContext, Delivery, DeliveryClass, Event, EventKind, GrantTarget, Path, PathGlob,
     SchemaPattern, ThingRecord,
 };
@@ -932,7 +932,7 @@ mod tests {
     use crate::liveness::HealthState;
     use totem_adapter_sdk::schemas;
     use totem_adapter_sdk::testing::TestHarness;
-    use totem_core::{
+    use totem_adapter_sdk::totem_core::{
         Adapter, BusAction, CorrelationId, EgressRule, GrantTarget, Origin, PrincipalId,
         SandboxCapability, SchemaName, ThingId,
     };

@@ -4,7 +4,7 @@
 //! at `/edge/garage/**` without either bus hardcoding the other's layout.
 
 use serde::{Deserialize, Serialize};
-use totem_core::{CoreError, Path, PathGlob};
+use totem_adapter_sdk::totem_core::{CoreError, Path, PathGlob};
 
 /// Bidirectional mapping between a `local_prefix` on this bus and a `remote_prefix`
 /// on the wire / remote bus.

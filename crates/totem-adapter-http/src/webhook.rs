@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex};
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, EgressRule, Grant, GrantEffect,
     GrantTarget, Path, PathGlob, PrincipalId, PrincipalKind, SandboxCapability, Schema, SchemaName,
     SchemaPattern, SecretMode, SubscriberClass, ThingId,
@@ -143,7 +143,7 @@ struct WebhookAppState {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct WebhookAcceptedResponse {
-    event_id: totem_core::EventId,
+    event_id: totem_adapter_sdk::totem_core::EventId,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -307,7 +307,7 @@ fn error_response(status: StatusCode, code: &str, message: String) -> Response {
         .into_response()
 }
 
-/// Inbound HTTP Webhook Receiver Adapter implementing [`totem_core::Adapter`].
+/// Inbound HTTP Webhook Receiver Adapter implementing [`totem_adapter_sdk::totem_core::Adapter`].
 pub struct HttpWebhookAdapter {
     config: HttpWebhookConfig,
     manifest: AdapterManifest,

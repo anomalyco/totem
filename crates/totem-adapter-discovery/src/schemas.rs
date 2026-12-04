@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use totem_core::{Schema, SchemaName};
+use totem_adapter_sdk::totem_core::{Schema, SchemaName};
 
 pub fn discovery_found() -> SchemaName {
     SchemaName::parse("discovery.found@1").expect("static schema valid")

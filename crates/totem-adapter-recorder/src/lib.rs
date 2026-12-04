@@ -1,6 +1,6 @@
 //! `totem-adapter-recorder`: Removable rolling-retention storage sink Adapter for Totem.
 //!
-//! Strictly implements `totem_core::Adapter` against the public `AdapterContext`
+//! Strictly implements `totem_adapter_sdk::totem_core::Adapter` against the public `AdapterContext`
 //! API only (zero private core hooks).
 //!
 //! Security & architectural split (Principle 2, Invariant 11, M4):
@@ -41,7 +41,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::json;
 use tokio::sync::watch;
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, Delivery, DeliveryClass,
     EgressRule, Event, Grant, GrantEffect, GrantTarget, Origin, Path, PathGlob, PrincipalId,
     PrincipalKind, Provenance, RouteFilter, SafetyClass, SandboxCapability, Schema, SchemaName,

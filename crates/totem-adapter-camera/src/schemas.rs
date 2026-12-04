@@ -95,7 +95,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use totem_adapter_sdk::TypedSchema;
-use totem_core::{SafetyClass, Schema, SchemaName};
+use totem_adapter_sdk::totem_core::{SafetyClass, Schema, SchemaName};
 use totem_media_proxy::{is_valid_source_id, MAX_SOURCE_ID_LEN};
 use uuid::Uuid;
 
@@ -509,7 +509,7 @@ pub fn doorbell_ring_schema() -> Schema {
 /// and because `Critical` would make every newly mounted camera downgrade to `Ask` under any
 /// glob grant, which would break ordinary multi-camera installs. **An operator who considers
 /// camera positioning safety-relevant should not rely on this class**: pin the camera's
-/// [`ThingId`](totem_core::ThingId) in the policy adapter and grant `ptz.request@1` only to
+/// [`ThingId`](totem_adapter_sdk::totem_core::ThingId) in the policy adapter and grant `ptz.request@1` only to
 /// the principals that need it, with `deny_tainted_llm` where an LLM must not drive it.
 pub fn ptz_request_schema() -> Schema {
     Schema::new(
@@ -1205,7 +1205,7 @@ impl TypedSchema for PtzResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use totem_core::SchemaRegistry;
+    use totem_adapter_sdk::totem_core::SchemaRegistry;
 
     fn ts() -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")

@@ -19,12 +19,12 @@
 //! Invariant 10 of [research/PRIMITIVES.md](../../../../research/PRIMITIVES.md) says an event
 //! carries a handle id, never a usable token or URL, so a stored event is not a key. This
 //! adapter therefore mints a short-lived, grant-epoch-bound
-//! [`StreamCapabilityToken`](totem_core::StreamCapabilityToken) and keeps it in a bounded
+//! [`StreamCapabilityToken`](totem_adapter_sdk::totem_core::StreamCapabilityToken) and keeps it in a bounded
 //! in-process table ([`StreamBroker`]). The offer event carries only the handle id, the
 //! `totem-media-proxy` source id and path, the grant epoch and the expiry.
 //!
 //! **What is enforced, exactly.** The token is bound to the *camera adapter's own* principal
-//! and its grant epoch, because [`AdapterContext::mint_stream_token`](totem_core::AdapterContext)
+//! and its grant epoch, because [`AdapterContext::mint_stream_token`](totem_adapter_sdk::totem_core::AdapterContext)
 //! can only mint for the calling adapter. [`StreamBroker::redeem`] re-verifies the signature,
 //! the TTL and that live epoch, and `totem-media-proxy` re-checks the same principal's live
 //! `Receive` grant and epoch for the whole session — so revoking any grant for the camera

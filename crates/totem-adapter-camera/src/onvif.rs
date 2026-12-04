@@ -160,7 +160,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use totem_adapter_sdk::{
     AsyncStream, EgressPolicy, StreamConnector, TcpConnector, TlsConnector, TlsConnectorConfig,
 };
-use totem_core::EgressRule;
+use totem_adapter_sdk::totem_core::EgressRule;
 use totem_media_proxy::MediaStreamKind;
 use url::Url;
 

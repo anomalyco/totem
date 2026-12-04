@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, watch, Semaphore};
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     AdapterContext, BusAction, BusId, CoreError, CorrelationId, DeliveryClass, Event, EventId,
     EventKind, GrantCheck, GrantDecision, GrantEpoch, GrantTarget, KernelGrantState,
     KernelRateLimiter, Path, PathGlob, PrincipalId, PrincipalSession, RouteFilter, SchemaName,
@@ -415,7 +415,7 @@ impl BusEndpoint {
     ///
     /// `provenance.origin` is **not** preserved on this path, and must not be claimed to be: the
     /// bus stamps `Origin` authoritatively from the emitting principal's registered
-    /// [`totem_core::PrincipalKind`], and on this path the emitter is the Hub adapter. The peer's
+    /// [`totem_adapter_sdk::totem_core::PrincipalKind`], and on this path the emitter is the Hub adapter. The peer's
     /// own classification therefore reads as `Adapter` here. That is a deliberate consequence of
     /// re-emitting through the Thing's owner; a Fact on an unowned Thing keeps the stricter
     /// `session.emit` path, where the peer's own identity and bus-stamped `Origin` stay exactly

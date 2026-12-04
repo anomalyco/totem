@@ -23,7 +23,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{
     connect_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream,
 };
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, BusId, CoreError, DeliveryClass,
     EgressRule, Grant, GrantEffect, GrantEpoch, GrantTarget, Path, PrincipalId, PrincipalKind,
     RouteFilter, SandboxCapability, SchemaName, SchemaPattern, SubscriberClass,
@@ -375,7 +375,7 @@ impl PeerConnector for TungsteniteWsConnector {
     }
 }
 
-/// Edge-side outbound federation client implementing `totem_core::Adapter`.
+/// Edge-side outbound federation client implementing `totem_adapter_sdk::totem_core::Adapter`.
 pub struct FederationEdgeAdapter {
     manifest: AdapterManifest,
     connector: Arc<dyn PeerConnector>,

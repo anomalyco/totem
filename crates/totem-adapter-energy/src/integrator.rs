@@ -10,7 +10,7 @@ use std::fmt;
 
 use chrono::{DateTime, Datelike, Duration, Utc};
 use totem_adapter_sdk::SdkResult;
-use totem_core::Provenance;
+use totem_adapter_sdk::totem_core::Provenance;
 
 use crate::schemas::{EnergyRole, EnergySummary, SourceTotals, TierTotals};
 use crate::tariff::{TariffSchedule, TariffTier};
@@ -1277,13 +1277,13 @@ mod tests {
         let mut tracker = EnergyTracker::new(flat_tariff(), 3_600);
         assert!(!tracker.tainted_by_external());
         tracker.note_provenance(&Provenance::from_origin(
-            totem_core::Origin::ExternalUntrusted,
+            totem_adapter_sdk::totem_core::Origin::ExternalUntrusted,
         ));
         assert!(tracker.tainted_by_external());
-        tracker.note_provenance(&Provenance::from_origin(totem_core::Origin::Adapter));
+        tracker.note_provenance(&Provenance::from_origin(totem_adapter_sdk::totem_core::Origin::Adapter));
         assert!(tracker.tainted_by_external());
         assert!(!tracker.llm_derived());
-        tracker.note_provenance(&Provenance::from_origin(totem_core::Origin::LlmDerived));
+        tracker.note_provenance(&Provenance::from_origin(totem_adapter_sdk::totem_core::Origin::LlmDerived));
         assert!(tracker.llm_derived());
     }
 

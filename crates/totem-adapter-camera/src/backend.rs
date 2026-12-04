@@ -58,11 +58,11 @@
 //! reaches a backend, so a head can never run to its end stop because a caller omitted a
 //! bound.
 //!
-//! `ptz.request@1` is [`SafetyClass::Standard`](totem_core::SafetyClass): moving a camera
+//! `ptz.request@1` is [`SafetyClass::Standard`](totem_adapter_sdk::totem_core::SafetyClass): moving a camera
 //! head is reversible and has no barrier, lock or actuator behind it, and `Critical` would
 //! make every newly mounted camera downgrade to `Ask` under a path-glob grant. An operator
 //! who considers camera positioning safety-relevant should pin the camera's
-//! [`ThingId`](totem_core::ThingId) in the policy adapter and grant `ptz.request@1` only to
+//! [`ThingId`](totem_adapter_sdk::totem_core::ThingId) in the policy adapter and grant `ptz.request@1` only to
 //! the principals that need it.
 //!
 //! # Secrets
@@ -99,7 +99,7 @@ use std::fmt;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use totem_core::{EgressRule, Path, SchemaName, ThingId};
+use totem_adapter_sdk::totem_core::{EgressRule, Path, SchemaName, ThingId};
 use totem_media_proxy::{is_valid_source_id, MediaSource, MediaStreamKind};
 use url::Url;
 
@@ -663,7 +663,7 @@ pub trait CameraBackend: Send + Sync + 'static {
 mod tests {
     use super::*;
     use crate::schemas::{BoundingBox, DetectionKind};
-    use totem_core::monotonic_utc_now;
+    use totem_adapter_sdk::totem_core::monotonic_utc_now;
     use uuid::Uuid;
 
     fn capabilities() -> CameraCapabilities {

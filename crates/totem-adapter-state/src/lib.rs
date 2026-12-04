@@ -32,7 +32,7 @@ use totem_adapter_flow::{
     FLOW_UPSERT_REQUEST_SCHEMA, FLOW_UPSERT_RESPONSE_SCHEMA,
 };
 use scene_change::{confirmed_scene_change, SceneChange, SCENE_RESPONSE_SCHEMAS};
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, CorrelationId, Delivery,
     DeliveryClass, EgressRule, EventKind, Grant, GrantEffect, GrantTarget, Path, PathGlob,
     PrincipalId, PrincipalKind, RouteFilter, SandboxCapability, SchemaName, SchemaPattern,
@@ -298,7 +298,7 @@ impl StateAdapter {
         }
     }
 
-    async fn process_flow_event(&self, event: totem_core::Event, pending: &mut PendingFlows) {
+    async fn process_flow_event(&self, event: totem_adapter_sdk::totem_core::Event, pending: &mut PendingFlows) {
         if event.path.as_str() != FLOW_ADAPTER_PRINCIPAL {
             return;
         }

@@ -55,7 +55,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use totem_core::{Path, PathGlob, SchemaName};
+use totem_adapter_sdk::totem_core::{Path, PathGlob, SchemaName};
 
 /// Maximum length, in bytes, of an id slug.
 pub const MAX_ID_LEN: usize = 64;

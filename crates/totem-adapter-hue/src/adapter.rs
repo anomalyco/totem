@@ -17,7 +17,7 @@ use totem_adapter_sdk::{
     AdapterApp, AdapterRuntime, EgressPolicy, HandlerResponse, HttpClient, HttpClientConfig,
     RequestContext, SdkError, SdkResult, SseConfig, SseEvent, ThingHandle,
 };
-use totem_core::SchemaName;
+use totem_adapter_sdk::totem_core::SchemaName;
 
 use crate::clip::{ClipDevice, ClipLight, ClipResourceRef, ClipResponse, ClipRoom};
 use crate::pure_codec;
@@ -541,7 +541,7 @@ async fn handle_color_temp_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use totem_core::{Adapter, EgressRule, SandboxCapability, SecretMode};
+    use totem_adapter_sdk::totem_core::{Adapter, EgressRule, SandboxCapability, SecretMode};
 
     #[test]
     fn config_debug_redacts_application_key() {

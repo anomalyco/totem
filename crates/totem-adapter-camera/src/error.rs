@@ -26,7 +26,7 @@
 //!   operator's own CIDR or URL string back.
 
 use totem_adapter_sdk::SdkError;
-use totem_core::CoreError;
+use totem_adapter_sdk::totem_core::CoreError;
 
 /// Result alias used throughout `totem-adapter-camera`.
 pub type CameraResult<T> = Result<T, CameraError>;

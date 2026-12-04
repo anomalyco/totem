@@ -26,7 +26,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use totem_adapter_flow::{FlowSpec, SceneSpec};
-use totem_core::{CoreError, Grant, Path, PathTree, PrincipalId, SchemaName, ThingId, ThingRecord};
+use totem_adapter_sdk::totem_core::{CoreError, Grant, Path, PathTree, PrincipalId, SchemaName, ThingId, ThingRecord};
 use uuid::Uuid;
 
 use crate::principal::{PrincipalRecord, PrincipalRole};

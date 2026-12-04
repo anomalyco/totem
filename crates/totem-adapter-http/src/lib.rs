@@ -3,7 +3,7 @@
 //! Proves Totem Principle 5 ("Push or pull must not matter"): both inbound HMAC-verified
 //! HTTP webhooks and outbound `clock.tick@1`-driven HTTP polls normalize through the exact
 //! same [`PayloadMapping`] engine and emit indistinguishable `ExternalUntrusted` Totem
-//! [`totem_core::Event`]s, with strict SSRF, redirect, body-size, and replay defenses.
+//! [`totem_adapter_sdk::totem_core::Event`]s, with strict SSRF, redirect, body-size, and replay defenses.
 
 pub mod egress;
 pub mod extract;

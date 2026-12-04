@@ -21,7 +21,7 @@ use std::fmt;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use totem_core::{Schema, SchemaName};
+use totem_adapter_sdk::totem_core::{Schema, SchemaName};
 
 /// `setup.flow.list@1`: request the available flows, discovered candidates and active flows.
 pub fn schema_flow_list() -> SchemaName {

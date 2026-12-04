@@ -55,7 +55,7 @@
 //!   that changes while it is being read fails the create instead of producing a torn copy. A
 //!   fully consistent SQLite snapshot still requires the owning adapter to checkpoint; this is a
 //!   documented limitation.
-//! - `backup.restore.request@1` is [`totem_core::SafetyClass::Critical`]; the other request
+//! - `backup.restore.request@1` is [`totem_adapter_sdk::totem_core::SafetyClass::Critical`]; the other request
 //!   schemas are `Standard` and `backup.status@1` is retained.
 //!
 //! # Layout

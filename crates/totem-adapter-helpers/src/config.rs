@@ -10,7 +10,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
-use totem_core::Path;
+use totem_adapter_sdk::totem_core::Path;
 
 use crate::aggregate_sensor::AggregateSensorConfig;
 use crate::counter::CounterConfig;
@@ -42,7 +42,7 @@ pub const MAX_AGGREGATE_SOURCES: usize = 64;
 
 /// Maximum number of member Requests a group fan-out runs concurrently, shared by every group.
 ///
-/// Kept far below `totem_core`'s per-principal pending-request cap so one fan-out can never
+/// Kept far below `totem_adapter_sdk::totem_core`'s per-principal pending-request cap so one fan-out can never
 /// starve the adapter's other work, while still letting a large group make progress.
 pub const MAX_FANOUT_CONCURRENCY: usize = 16;
 
@@ -356,7 +356,7 @@ pub fn validate_adapter_name(name: &str) -> HelpersResult<()> {
             "adapter name '{name}' must not start or end with whitespace"
         )));
     }
-    totem_core::PrincipalId::new(format!("/adapters/{name}")).map_err(|err| {
+    totem_adapter_sdk::totem_core::PrincipalId::new(format!("/adapters/{name}")).map_err(|err| {
         HelpersError::Config(format!(
             "adapter name '{name}' is not a valid principal: {err}"
         ))

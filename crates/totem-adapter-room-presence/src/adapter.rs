@@ -9,7 +9,7 @@
 //! # No credentials and no egress
 //!
 //! Room presence is passive: the Adapter reads advertisements another local source already
-//! published and declares [`EgressRule::None`](totem_core::EgressRule::None). It has no account,
+//! published and declares [`EgressRule::None`](totem_adapter_sdk::totem_core::EgressRule::None). It has no account,
 //! no key and no secret capability, and it never opens a radio or a socket.
 //!
 //! # Time is monotonic
@@ -33,7 +33,7 @@ use parking_lot::Mutex;
 use tokio::sync::watch;
 
 use totem_adapter_sdk::{AdapterApp, AdapterRuntime, SdkError, SdkResult};
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     BusAction, CoreError, Delivery, DeliveryClass, Grant, GrantEffect, GrantTarget, Path,
     PrincipalId, SchemaName, SchemaPattern, Subscription,
 };
@@ -187,7 +187,7 @@ impl RoomPresenceAdapterConfig {
         Path::new(&self.owned_prefix)
             .map_err(|err| SdkError::handler("invalid_config", err.to_string()))?;
         if let Some(glob) = self.bus_source_glob.as_deref() {
-            totem_core::PathGlob::new(glob)
+            totem_adapter_sdk::totem_core::PathGlob::new(glob)
                 .map_err(|err| SdkError::handler("invalid_config", err.to_string()))?;
         }
         if !(1..=3_600).contains(&self.tick_every_secs) {
@@ -522,7 +522,7 @@ mod tests {
     use super::*;
     use crate::config::{ScannerConfig, TrackedDevice};
     use crate::math::RssiSmoothing;
-    use totem_core::Adapter;
+    use totem_adapter_sdk::totem_core::Adapter;
 
     fn core_config() -> RoomPresenceConfig {
         RoomPresenceConfig {
@@ -546,12 +546,12 @@ mod tests {
         assert_eq!(manifest.owned_prefix.as_str(), "/room-presence");
         assert!(manifest.sandbox.iter().any(|capability| matches!(
             capability,
-            totem_core::SandboxCapability::Egress(totem_core::EgressRule::None)
+            totem_adapter_sdk::totem_core::SandboxCapability::Egress(totem_adapter_sdk::totem_core::EgressRule::None)
         )));
         assert!(!manifest
             .sandbox
             .iter()
-            .any(|capability| matches!(capability, totem_core::SandboxCapability::Secret(_))));
+            .any(|capability| matches!(capability, totem_adapter_sdk::totem_core::SandboxCapability::Secret(_))));
     }
 
     #[test]

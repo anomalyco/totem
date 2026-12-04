@@ -1,7 +1,7 @@
 //! Error types for the clean-room Home Assistant WebSocket bridge adapter.
 
 use thiserror::Error;
-use totem_core::CoreError;
+use totem_adapter_sdk::totem_core::CoreError;
 
 /// Errors produced by the Home Assistant bridge transport, protocol, or projection engine.
 ///

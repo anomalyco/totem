@@ -17,7 +17,7 @@
 //! [`crate::schemas::VoiceIntent::satellite_path`]. A satellite that wakes in the kitchen must be
 //! the speaker that answers, so the reply goes back to whoever asked instead of being broadcast to
 //! every satellite in the house — and a satellite only records a reply addressed to itself.
-//! Causality is never dropped: [`totem_core::Event::derived_from`] inherits the intent's trace
+//! Causality is never dropped: [`totem_adapter_sdk::totem_core::Event::derived_from`] inherits the intent's trace
 //! id, `caused_by` link, hop budget and monotonic provenance (Invariants 2 and 9), so a reply
 //! derived from an untrusted or LLM-mediated intent stays tainted.
 //!
@@ -96,7 +96,7 @@ use totem_adapter_sdk::{
     AdapterApp, AdapterRuntime, EgressPolicy, HttpClient, HttpClientConfig, SdkError, SdkResult,
     ThingHandle,
 };
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     monotonic_utc_now, Delivery, DeliveryClass, EgressRule, Event, EventKind, Path, PathGlob,
     SchemaPattern,
 };

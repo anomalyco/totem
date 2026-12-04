@@ -8,7 +8,6 @@ description = "Works out who is home for Totem from phone locations and other pr
 
 [dependencies]
 totem-adapter-sdk = { path = "../totem-adapter-sdk" }
-totem-core = { path = "../totem-core" }
 axum.workspace = true
 chrono.workspace = true
 hmac.workspace = true
@@ -22,6 +21,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+totem-core = { path = "../totem-core" }
 reqwest = { workspace = true, features = ["json"] }
 
 [lints]

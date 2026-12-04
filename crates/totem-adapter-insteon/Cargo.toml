@@ -8,7 +8,6 @@ description = "Totem integration for Insteon devices through a 2413S PowerLinc m
 
 [dependencies]
 totem-adapter-sdk = { path = "../totem-adapter-sdk" }
-totem-core = { path = "../totem-core" }
 async-trait.workspace = true
 bytes.workspace = true
 parking_lot.workspace = true
@@ -17,6 +16,9 @@ serde_json.workspace = true
 tokio.workspace = true
 tokio-serial = "5"
 tracing.workspace = true
+
+[dev-dependencies]
+totem-core = { path = "../totem-core" }
 
 [lints]
 workspace = true

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use totem_adapter_sdk::schemas;
 use totem_adapter_sdk::{SdkError, SdkResult, ThingHandle};
-use totem_core::{Path, SchemaName};
+use totem_adapter_sdk::totem_core::{Path, SchemaName};
 
 use crate::protocol::InsteonAddress;
 

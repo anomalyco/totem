@@ -1,12 +1,12 @@
 //! Unified HTTP Adapter combining inbound HMAC Webhooks and clock-driven HTTP Polling
-//! in a single `totem_core::Adapter`.
+//! in a single `totem_adapter_sdk::totem_core::Adapter`.
 
 use std::net::SocketAddr;
 
 use async_trait::async_trait;
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex};
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, EgressRule, Grant, GrantEffect,
     GrantTarget, Path, PathGlob, PrincipalId, PrincipalKind, SandboxCapability, SchemaName,
     SchemaPattern, SubscriberClass,

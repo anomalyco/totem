@@ -12,7 +12,7 @@ use chrono::{Duration as ChronoDuration, Utc};
 use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, EgressRule, Event, Grant,
     GrantEffect, GrantTarget, Origin, Path, PrincipalId, PrincipalKind, SandboxCapability,
     SchemaName, SchemaPattern, SubscriberClass, ThingId,

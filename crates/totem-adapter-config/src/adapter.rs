@@ -101,7 +101,7 @@
 //!
 //! # Grants and the Critical mutation schemas
 //!
-//! The five mutation request schemas are declared [`totem_core::SafetyClass::Critical`].
+//! The five mutation request schemas are declared [`totem_adapter_sdk::totem_core::SafetyClass::Critical`].
 //! `Critical` is not a blanket "the core always asks": `totem-core` compares the Thing's
 //! `mounted_at` with the grant's `created_at`, and downgrades to `Ask` only a grant that
 //! **predates** the mount and is not pinned to a `ThingId`. A path-glob grant issued
@@ -139,7 +139,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::json;
 use tokio::sync::watch;
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     monotonic_utc_now, Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, Delivery,
     DeliveryClass, EgressRule, Event, EventKind, Grant, GrantConstraints, GrantEffect, GrantTarget,
     Origin, Path, PathGlob, PrincipalId, PrincipalKind, RouteFilter, SandboxCapability, SchemaName,
@@ -1612,7 +1612,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::time::Duration;
     use totem_adapter_sdk::TestHarness;
-    use totem_core::Causality;
+    use totem_adapter_sdk::totem_core::Causality;
 
     fn request_event(schema: SchemaName, payload: serde_json::Value) -> Event {
         Event::request(

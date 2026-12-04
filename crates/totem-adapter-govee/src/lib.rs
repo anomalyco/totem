@@ -30,7 +30,7 @@
 //! A device mounts at `<prefix>/<sku>-<device-id>` where both segments are slugged to ASCII
 //! alphanumerics and `-`, so a hostile scan reply cannot escape the adapter's owned prefix.
 //!
-//! Every schema is [`SafetyClass::Standard`](totem_core::SafetyClass::Standard): a Govee light is
+//! Every schema is [`SafetyClass::Standard`](totem_adapter_sdk::totem_core::SafetyClass::Standard): a Govee light is
 //! a lamp, and this adapter exposes no lock, cover, valve or alarm.
 //!
 //! # Discovery

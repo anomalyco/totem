@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::time::Instant;
 use totem_adapter_sdk::{EgressPolicy, HttpClient, HttpClientConfig, SdkError, SdkResult};
-use totem_core::is_strictly_local_cidr;
+use totem_adapter_sdk::totem_core::is_strictly_local_cidr;
 use url::Url;
 
 use crate::{HueAdapterConfig, DEFAULT_LOCAL_CIDRS};
@@ -295,8 +295,8 @@ fn is_loopback_host(host: &str) -> bool {
 /// Requires every configured CIDR to be strictly private/local.
 ///
 /// Pairing egress is *always* [`EgressPolicy::local_only`], and
-/// [`totem_core::is_strictly_local_cidr`] is the same predicate
-/// `totem_core::validate_sandbox_capabilities` applies to a manifest. A wide or public entry
+/// [`totem_adapter_sdk::totem_core::is_strictly_local_cidr`] is the same predicate
+/// `totem_adapter_sdk::totem_core::validate_sandbox_capabilities` applies to a manifest. A wide or public entry
 /// such as `0.0.0.0/0`, `::/0` or `8.8.8.0/24` is therefore refused here too, instead of quietly
 /// turning the link-button flow into an SSRF window. Empty lists are refused as well: "allow
 /// nothing" is never a usable pairing policy and is far more likely a configuration mistake.

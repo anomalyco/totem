@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
-use totem_core::{Event, Origin, Path, PrincipalId, SchemaName, ThingId};
+use totem_adapter_sdk::totem_core::{Event, Origin, Path, PrincipalId, SchemaName, ThingId};
 
 /// Errors produced when normalizing a JSON payload against a [`PayloadMapping`].
 #[derive(Debug, Error, Clone, PartialEq, Eq)]

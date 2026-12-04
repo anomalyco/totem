@@ -35,7 +35,7 @@ use totem_adapter_sdk::schemas::{self as sdk_schemas, BrightnessState, ColorTemp
 use totem_adapter_sdk::{
     AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult, ThingHandle,
 };
-use totem_core::SchemaName;
+use totem_adapter_sdk::totem_core::SchemaName;
 
 use crate::packet::{decode_packet, MacAddress, MAX_DATAGRAM_LEN};
 use crate::pure_codec::{
@@ -941,7 +941,7 @@ async fn handle_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use totem_core::{Adapter, EgressRule, SandboxCapability};
+    use totem_adapter_sdk::totem_core::{Adapter, EgressRule, SandboxCapability};
 
     #[test]
     fn manifest_declares_local_egress_and_no_secret() {

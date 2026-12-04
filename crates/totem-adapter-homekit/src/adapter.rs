@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex};
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, DeliveryClass, EgressRule,
     Event, Grant, GrantEffect, GrantTarget, Origin, Path, PathGlob, PrincipalId, PrincipalKind,
     RouteFilter, SandboxCapability, Schema, SchemaName, SchemaPattern, SecretMode, SubscriberClass,
@@ -20,7 +20,7 @@ use crate::mdns::{Advertiser, InMemoryAdvertiser};
 use crate::server::{serve_hap_listener, BridgeState, HomeKitBridgeConfig};
 use crate::store::PairingStore;
 
-/// Apple HomeKit HAP-IP Bridge implementing `totem_core::Adapter`.
+/// Apple HomeKit HAP-IP Bridge implementing `totem_adapter_sdk::totem_core::Adapter`.
 ///
 /// Holds all cryptographic pairing state and persisted `ThingId -> AID` assignments
 /// in its adapter-owned `PairingStore` (zero secrets in `totem-core`) and exposes

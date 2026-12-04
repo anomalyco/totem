@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
 use totem_adapter_flow::{FlowSpec, SceneSpec};
-use totem_core::{CoreError, EventBus, Grant, GrantEffect, GrantTarget, PrincipalId, ThingId};
+use totem_adapter_sdk::totem_core::{CoreError, EventBus, Grant, GrantEffect, GrantTarget, PrincipalId, ThingId};
 use uuid::Uuid;
 
 use crate::store::{PersistedThingMount, StateStore};

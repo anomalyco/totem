@@ -49,7 +49,7 @@ use totem_adapter_sdk::schemas as sdk_schemas;
 use totem_adapter_sdk::{
     AdapterAppBuilder, AdapterRuntime, HandlerResponse, RequestContext, SdkResult,
 };
-use totem_core::{DeliveryClass, Event, EventKind, SchemaPattern};
+use totem_adapter_sdk::totem_core::{DeliveryClass, Event, EventKind, SchemaPattern};
 
 use crate::config::{
     parse_path, trusted_tick_now, validate_name, MAX_CLOCK_SKEW_SECS_CEILING,
@@ -624,7 +624,7 @@ pub fn install(
                 );
                 return Ok(());
             };
-            let now = totem_core::monotonic_utc_now();
+            let now = totem_adapter_sdk::totem_core::monotonic_utc_now();
             // Seeded while the guard is held, so a Request that is already in flight during
             // startup can never be overtaken by the initial Fact.
             seed_locked(&machine, now, |state| thing.emit_typed(state).map(|_id| ()))?;
@@ -639,7 +639,7 @@ pub fn install(
         move |req: RequestContext<()>, payload: TimerRequest| {
             let machine = Arc::clone(&request_machine);
             async move {
-                let now = totem_core::monotonic_utc_now();
+                let now = totem_adapter_sdk::totem_core::monotonic_utc_now();
                 // One critical section covers validate → compute → store → emit; see
                 // `apply_request_locked`. A rejected transition returns before anything is
                 // emitted, and a lifecycle change always changes the retained state Fact.
@@ -701,7 +701,7 @@ pub fn install(
                         // A tick's `emitted_at` is untrusted input from another adapter. An
                         // implausible one is dropped whole — no state change, no Fact, no
                         // `timer.finished@1`, and the machine's guard is left untouched.
-                        let wall = totem_core::monotonic_utc_now();
+                        let wall = totem_adapter_sdk::totem_core::monotonic_utc_now();
                         let Some(now) = tick_now_if_trusted(&delivery.event, wall, max_clock_skew_secs) else {
                             // Loud once per timer instance, quiet afterwards: see
                             // `first_implausible_tick`.
@@ -1155,12 +1155,12 @@ mod tests {
 
         // A malformed payload must never panic; the event timestamp is used instead.
         let event = Event::fact(
-            totem_core::ThingId::mint(),
-            totem_core::Path::new("/system/clock").expect("static path"),
+            totem_adapter_sdk::totem_core::ThingId::mint(),
+            totem_adapter_sdk::totem_core::Path::new("/system/clock").expect("static path"),
             sdk_schemas::clock_tick(),
             serde_json::json!({ "emitted_at": "not-a-timestamp" }),
-            totem_core::PrincipalId::root(),
-            totem_core::Origin::Adapter,
+            totem_adapter_sdk::totem_core::PrincipalId::root(),
+            totem_adapter_sdk::totem_core::Origin::Adapter,
         );
         assert_eq!(tick_now(&event), event.timestamp);
     }
@@ -1168,12 +1168,12 @@ mod tests {
     #[test]
     fn tick_now_prefers_the_payload_emitted_at() {
         let event = Event::fact(
-            totem_core::ThingId::mint(),
-            totem_core::Path::new("/system/clock").expect("static path"),
+            totem_adapter_sdk::totem_core::ThingId::mint(),
+            totem_adapter_sdk::totem_core::Path::new("/system/clock").expect("static path"),
             sdk_schemas::clock_tick(),
             serde_json::json!({ "emitted_at": "2026-01-01T00:00:30Z" }),
-            totem_core::PrincipalId::root(),
-            totem_core::Origin::Adapter,
+            totem_adapter_sdk::totem_core::PrincipalId::root(),
+            totem_adapter_sdk::totem_core::Origin::Adapter,
         );
         assert_eq!(tick_now(&event), at(30));
     }
@@ -1181,12 +1181,12 @@ mod tests {
     /// Builds a `clock.tick@1` Fact carrying `emitted_at`.
     fn tick_event(emitted_at: DateTime<Utc>) -> Event {
         Event::fact(
-            totem_core::ThingId::mint(),
-            totem_core::Path::new("/system/clock").expect("static path"),
+            totem_adapter_sdk::totem_core::ThingId::mint(),
+            totem_adapter_sdk::totem_core::Path::new("/system/clock").expect("static path"),
             sdk_schemas::clock_tick(),
             serde_json::json!({ "emitted_at": emitted_at.to_rfc3339() }),
-            totem_core::PrincipalId::root(),
-            totem_core::Origin::Adapter,
+            totem_adapter_sdk::totem_core::PrincipalId::root(),
+            totem_adapter_sdk::totem_core::Origin::Adapter,
         )
     }
 
@@ -1254,12 +1254,12 @@ mod tests {
         // One tick stamped ~970 years ahead must not finish anything, emit anything, or move
         // the guard: refusing it whole is what keeps the timer usable.
         let far_future = Event::fact(
-            totem_core::ThingId::mint(),
-            totem_core::Path::new("/system/clock").expect("static path"),
+            totem_adapter_sdk::totem_core::ThingId::mint(),
+            totem_adapter_sdk::totem_core::Path::new("/system/clock").expect("static path"),
             sdk_schemas::clock_tick(),
             serde_json::json!({ "emitted_at": "2999-01-01T00:00:00Z" }),
-            totem_core::PrincipalId::root(),
-            totem_core::Origin::Adapter,
+            totem_adapter_sdk::totem_core::PrincipalId::root(),
+            totem_adapter_sdk::totem_core::Origin::Adapter,
         );
         assert!(
             apply_tick(&m, &far_future, wall).is_none(),
@@ -1297,12 +1297,12 @@ mod tests {
         m.lock().start(at(0), None).expect("start");
 
         let far_future = Event::fact(
-            totem_core::ThingId::mint(),
-            totem_core::Path::new("/system/clock").expect("static path"),
+            totem_adapter_sdk::totem_core::ThingId::mint(),
+            totem_adapter_sdk::totem_core::Path::new("/system/clock").expect("static path"),
             sdk_schemas::clock_tick(),
             serde_json::json!({ "emitted_at": "2999-01-01T00:00:00Z" }),
-            totem_core::PrincipalId::root(),
-            totem_core::Origin::Adapter,
+            totem_adapter_sdk::totem_core::PrincipalId::root(),
+            totem_adapter_sdk::totem_core::Origin::Adapter,
         );
         assert!(apply_tick(&m, &far_future, wall).is_none());
 
@@ -1397,12 +1397,12 @@ mod tests {
     #[test]
     fn a_tick_without_emitted_at_is_trusted_via_the_event_timestamp() {
         let event = Event::fact(
-            totem_core::ThingId::mint(),
-            totem_core::Path::new("/system/clock").expect("static path"),
+            totem_adapter_sdk::totem_core::ThingId::mint(),
+            totem_adapter_sdk::totem_core::Path::new("/system/clock").expect("static path"),
             sdk_schemas::clock_tick(),
             serde_json::json!({ "schedule": "test" }),
-            totem_core::PrincipalId::root(),
-            totem_core::Origin::Adapter,
+            totem_adapter_sdk::totem_core::PrincipalId::root(),
+            totem_adapter_sdk::totem_core::Origin::Adapter,
         );
         // The bus stamps the event itself, so it is always inside the window.
         assert_eq!(

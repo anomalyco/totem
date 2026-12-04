@@ -1,7 +1,7 @@
 //! Versioned Totem Schema descriptors emitted and accepted by `totem-adapter-mqtt`.
 
 use serde_json::json;
-use totem_core::{Schema, SchemaName};
+use totem_adapter_sdk::totem_core::{Schema, SchemaName};
 
 use crate::discovery::DiscoveryComponent;
 

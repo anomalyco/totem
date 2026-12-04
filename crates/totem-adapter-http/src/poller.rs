@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio::sync::watch;
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, DeliveryClass, EgressRule,
     Event, Grant, GrantEffect, GrantTarget, Origin, Path, PathGlob, PrincipalId, PrincipalKind,
     RouteFilter, SandboxCapability, Schema, SchemaName, SchemaPattern, SecretMode, SubscriberClass,
@@ -384,7 +384,7 @@ fn mark_target_down(ctx: &AdapterContext, target: &mut RegisteredPollTarget, rea
     let _ = ctx.emit(down_event);
 }
 
-/// Clock-driven HTTP Poller Adapter implementing [`totem_core::Adapter`].
+/// Clock-driven HTTP Poller Adapter implementing [`totem_adapter_sdk::totem_core::Adapter`].
 pub struct HttpPollerAdapter {
     config: HttpPollerConfig,
     manifest: AdapterManifest,

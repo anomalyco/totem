@@ -10,7 +10,7 @@
 //!
 //! A passive decoder needs no account, no key and no network: it reads what is already on the
 //! air or already on the bus. This Adapter therefore declares no secret capability and
-//! [`EgressRule::None`](totem_core::EgressRule::None) egress. A host that wires a local radio
+//! [`EgressRule::None`](totem_adapter_sdk::totem_core::EgressRule::None) egress. A host that wires a local radio
 //! scanner declares the radio itself, through
 //! [`BleAdapterConfig::with_hardware_capabilities`].
 //!
@@ -35,7 +35,7 @@ use parking_lot::RwLock;
 use tokio::sync::watch;
 
 use totem_adapter_sdk::{AdapterApp, AdapterRuntime, SdkError, SdkResult, ThingHandle};
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     BusAction, CoreError, DeliveryClass, Grant, GrantEffect, GrantTarget, Path, PrincipalId,
     SchemaName, SchemaPattern,
 };
@@ -471,7 +471,7 @@ impl BleAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use totem_core::{Adapter, EgressRule, SandboxCapability};
+    use totem_adapter_sdk::totem_core::{Adapter, EgressRule, SandboxCapability};
 
     fn source() -> Arc<dyn BleAdvertisementSource> {
         Arc::new(NullSource)

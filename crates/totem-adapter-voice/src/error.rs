@@ -19,7 +19,7 @@
 //!   nothing is truncated into a value that would then be used for a security decision.
 //!   `RULES.md` has no separate "reject, never silently repair" rule; this is the closest one.
 //! - This module never panics: every variant is data, and the conversion from
-//!   [`totem_adapter_sdk::SdkError`] and [`totem_core::CoreError`] is derived, not hand-rolled.
+//!   [`totem_adapter_sdk::SdkError`] and [`totem_adapter_sdk::totem_core::CoreError`] is derived, not hand-rolled.
 
 /// Errors produced by the voice pipeline adapters, backends and payload validation.
 #[derive(Debug, thiserror::Error)]
@@ -48,7 +48,7 @@ pub enum VoiceError {
     Sdk(#[from] totem_adapter_sdk::SdkError),
     /// An error raised by `totem-core` (path, schema, grant, manifest).
     #[error("core error: {0}")]
-    Core(#[from] totem_core::CoreError),
+    Core(#[from] totem_adapter_sdk::totem_core::CoreError),
 }
 
 /// Result alias used throughout `totem-adapter-voice`.

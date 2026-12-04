@@ -39,7 +39,7 @@
 use std::sync::Arc;
 
 use serde_json::{json, Value};
-use totem_core::{SafetyClass, SchemaName};
+use totem_adapter_sdk::totem_core::{SafetyClass, SchemaName};
 
 use crate::mapper::{
     as_boolish, as_number, as_text, hap_uuid, norm_hap_type, perms_r_ev, perms_rw_ev,

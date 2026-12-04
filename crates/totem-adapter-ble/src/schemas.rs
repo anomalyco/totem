@@ -39,7 +39,7 @@ use serde_json::json;
 use totem_adapter_sdk::schemas::{
     humidity as sdk_humidity, temperature as sdk_temperature, TypedSchema,
 };
-use totem_core::{SafetyClass, Schema, SchemaName};
+use totem_adapter_sdk::totem_core::{SafetyClass, Schema, SchemaName};
 
 /// The canonical `temperature@1` and `humidity@1` descriptors, re-exported so a caller does
 /// not need a second path to reach them.

@@ -352,7 +352,7 @@ pub fn extract_state_facts(
     (sw, br, ct)
 }
 
-/// Sanitizes an arbitrary Hue resource name into a valid Totem [`totem_core::Path`] segment.
+/// Sanitizes an arbitrary Hue resource name into a valid Totem [`totem_adapter_sdk::totem_core::Path`] segment.
 pub fn slugify_segment(name: &str, fallback_id: &str) -> String {
     let slug = sanitize_ascii_slug(name);
     if !slug.is_empty() {

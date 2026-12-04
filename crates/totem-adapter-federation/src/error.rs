@@ -1,7 +1,7 @@
 //! Error types for the Totem federation adapter.
 
 use thiserror::Error;
-use totem_core::CoreError;
+use totem_adapter_sdk::totem_core::CoreError;
 
 /// Errors produced by federation wire framing, transport, handshake, or bridge enforcement.
 #[derive(Debug, Error)]

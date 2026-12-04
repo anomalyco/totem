@@ -13,7 +13,6 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 totem-adapter-sdk = { path = "../totem-adapter-sdk" }
-totem-core = { path = "../totem-core" }
 tracing.workspace = true
 
 [lints]

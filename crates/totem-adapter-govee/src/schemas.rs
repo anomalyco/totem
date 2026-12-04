@@ -7,9 +7,9 @@
 //! # Safety classification
 //!
 //! Every schema this adapter publishes is
-//! [`SafetyClass::Standard`](totem_core::SafetyClass::Standard). A Govee light is a lamp: the
+//! [`SafetyClass::Standard`](totem_adapter_sdk::totem_core::SafetyClass::Standard). A Govee light is a lamp: the
 //! adapter exposes no lock, cover, valve or alarm, so there is nothing here that
-//! [`SafetyClass::Critical`](totem_core::SafetyClass::Critical) exists to protect. The audit in
+//! [`SafetyClass::Critical`](totem_adapter_sdk::totem_core::SafetyClass::Critical) exists to protect. The audit in
 //! [`validate_schemas`] refuses to register any critical schema tag below that class, so a
 //! future barrier surface cannot be mounted as standard by accident.
 
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use totem_adapter_sdk::schemas::{brightness_schema, color_temp_schema, switch_schema};
 use totem_adapter_sdk::TypedSchema;
-use totem_core::{SafetyClass, Schema, SchemaName};
+use totem_adapter_sdk::totem_core::{SafetyClass, Schema, SchemaName};
 
 /// Schema tag of a switchable state thing (`{"on": <bool>}`).
 pub const SWITCH_SCHEMA_TAG: &str = "switch@1";

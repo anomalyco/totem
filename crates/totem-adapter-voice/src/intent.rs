@@ -156,7 +156,7 @@ use serde_json::Value;
 use tokio::sync::Semaphore;
 use totem_adapter_sdk::schemas as sdk_schemas;
 use totem_adapter_sdk::{AdapterApp, AdapterRuntime, SdkResult, ThingHandle};
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     monotonic_utc_now, AdapterContext, BusAction, Causality, Delivery, DeliveryClass, Event,
     EventKind, Grant, GrantConstraints, GrantEffect, GrantTarget, Origin, Path, PathGlob,
     PrincipalId, RejectionReason, SafetyClass, SchemaName, SchemaPattern, ThingId,
@@ -1028,7 +1028,7 @@ fn scoped_session(
     ctx: &AdapterContext,
     path: &str,
     schema: &SchemaName,
-) -> VoiceResult<totem_core::PrincipalSession> {
+) -> VoiceResult<totem_adapter_sdk::totem_core::PrincipalSession> {
     let glob = PathGlob::new(path).map_err(VoiceError::Core)?;
     let token = ctx
         .mint_stream_token(

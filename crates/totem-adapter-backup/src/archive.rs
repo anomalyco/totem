@@ -129,12 +129,12 @@ pub struct CreateOptions {
 }
 
 impl Default for CreateOptions {
-    /// No label, [`KdfParams::default`] and `totem_core::monotonic_utc_now()`.
+    /// No label, [`KdfParams::default`] and `totem_adapter_sdk::totem_core::monotonic_utc_now()`.
     fn default() -> Self {
         Self {
             label: None,
             kdf: KdfParams::default(),
-            created_at: totem_core::monotonic_utc_now(),
+            created_at: totem_adapter_sdk::totem_core::monotonic_utc_now(),
         }
     }
 }

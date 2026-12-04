@@ -13,10 +13,10 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }
-totem-core = { path = "../totem-core" }
 tracing.workspace = true
 
 [dev-dependencies]
+totem-core = { path = "../totem-core" }
 tokio.workspace = true
 # Only used by the simulated end-to-end tests, to register the real `ble.advertisement@1`
 # descriptor this Adapter consumes. The production crate does not depend on the BLE Adapter.

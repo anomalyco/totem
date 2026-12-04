@@ -6,7 +6,7 @@
 //! protocol-specific logic in core.
 
 use serde_json::json;
-use totem_core::{AdapterContext, CoreError, SafetyClass, Schema, SchemaName};
+use totem_adapter_sdk::totem_core::{AdapterContext, CoreError, SafetyClass, Schema, SchemaName};
 
 /// Standard boolean actuation/state schema (`switch@1`).
 pub fn schema_switch() -> SchemaName {

@@ -18,11 +18,13 @@ tokio.workspace = true
 tokio-util = "0.7"
 totem-adapter-homekit = { path = "../totem-adapter-homekit" }
 totem-adapter-sdk = { path = "../totem-adapter-sdk" }
-totem-core = { path = "../totem-core" }
 tracing.workspace = true
 uuid.workspace = true
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+totem-core = { path = "../totem-core" }
 
 [lints]
 workspace = true

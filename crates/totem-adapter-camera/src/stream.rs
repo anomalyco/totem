@@ -11,7 +11,7 @@
 //! adapter may (principle 8, invariant 11).
 //!
 //! So [`StreamBroker::mint_offer`] mints a short-lived, grant-epoch-bound
-//! [`StreamCapabilityToken`](totem_core::StreamCapabilityToken) for **this adapter's own
+//! [`StreamCapabilityToken`](totem_adapter_sdk::totem_core::StreamCapabilityToken) for **this adapter's own
 //! principal**, keeps it in a bounded in-process table under a fresh handle id, and returns
 //! only the [`StreamOffer`] payload: handle id, source id, proxy path, grant epoch and
 //! expiry. The token, its HMAC signature and the `Authorization: Bearer` string never leave
@@ -27,7 +27,7 @@
 //!    inside an offer is always for `/adapters/totem-adapter-camera` (or whatever principal
 //!    the adapter was mounted as). [`StreamBroker::redeem`] re-verifies the HMAC signature,
 //!    the TTL **and the live grant epoch** through
-//!    [`AdapterContext::verify_stream_token`](totem_core::AdapterContext), which compares the
+//!    [`AdapterContext::verify_stream_token`](totem_adapter_sdk::totem_core::AdapterContext), which compares the
 //!    token's epoch against that principal's *current* epoch. Revoking **any** grant for the
 //!    camera adapter's principal advances that epoch, which makes every outstanding offer
 //!    unredeemable at once, with no table sweep and no cooperation from the holder.
@@ -56,7 +56,7 @@
 //! viewer submits `camera.stream.request@1`, because the bus checks every request against
 //! grants; but the token inside the resulting offer is minted for the camera adapter's
 //! principal, not for the viewer, because the public
-//! [`AdapterContext::mint_stream_token`](totem_core::AdapterContext) API can only mint for the
+//! [`AdapterContext::mint_stream_token`](totem_adapter_sdk::totem_core::AdapterContext) API can only mint for the
 //! calling adapter and cannot mint on behalf of an authenticated session. Consequently:
 //!
 //! - revoking a viewer's grant takes effect at that viewer's **next**
@@ -121,7 +121,7 @@ use std::fmt;
 
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     AdapterContext, GrantTarget, PrincipalId, SchemaPattern, StreamCapabilityToken, ThingId,
 };
 use totem_media_proxy::{is_valid_source_id, media_stream_schema_name, MediaStreamKind};
@@ -804,7 +804,7 @@ mod tests {
     use async_trait::async_trait;
     use tokio::sync::watch;
     use totem_adapter_sdk::TestHarness;
-    use totem_core::{
+    use totem_adapter_sdk::totem_core::{
         Adapter, AdapterManifest, BusAction, CoreError, Grant, GrantEffect, Path, PathGlob,
         PrincipalId, PrincipalKind, SubscriberClass,
     };
@@ -1012,7 +1012,7 @@ mod tests {
         let token = StreamCapabilityToken {
             token_id: Uuid::now_v7(),
             principal: PrincipalId::new("/adapters/camera").expect("principal path valid"),
-            grant_epoch: totem_core::GrantEpoch(7),
+            grant_epoch: totem_adapter_sdk::totem_core::GrantEpoch(7),
             target: GrantTarget::Thing(ThingId::mint()),
             schema: SchemaPattern::Exact(media_stream_schema_name()),
             expires_at: Utc::now(),

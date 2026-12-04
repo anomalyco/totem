@@ -24,7 +24,7 @@ use serde_json::{json, Map, Value};
 use thiserror::Error;
 use totem_adapter_homekit::mapper::hap_uuid;
 use totem_adapter_sdk::schemas;
-use totem_core::{CoreError, Path, SafetyClass, Schema, SchemaName};
+use totem_adapter_sdk::totem_core::{CoreError, Path, SafetyClass, Schema, SchemaName};
 
 /// Maximum accessories accepted from a single `GET /accessories` payload.
 pub const MAX_ACCESSORIES: usize = 150;
@@ -4426,7 +4426,7 @@ fn schema_name(raw: &str) -> SchemaName {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use totem_core::SafetyClass;
+    use totem_adapter_sdk::totem_core::SafetyClass;
 
     fn prefix() -> Path {
         Path::new("/homekit").expect("static prefix")

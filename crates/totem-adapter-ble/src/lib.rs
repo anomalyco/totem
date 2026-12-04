@@ -43,9 +43,9 @@
 //! | `button@1` | emits | a momentary button action |
 //! | `ble.advertisement@1` | receives | one raw advertisement, from any source |
 //!
-//! Every schema is [`SafetyClass::Standard`](totem_core::SafetyClass::Standard): a passive
+//! Every schema is [`SafetyClass::Standard`](totem_adapter_sdk::totem_core::SafetyClass::Standard): a passive
 //! sensor reports, and this Adapter exposes no lock, cover, valve or alarm, so there is nothing
-//! here for [`SafetyClass::Critical`](totem_core::SafetyClass::Critical) to protect.
+//! here for [`SafetyClass::Critical`](totem_adapter_sdk::totem_core::SafetyClass::Critical) to protect.
 //!
 //! A device mounts at `<prefix>/<device-slug>` and owns one Thing per capability it has
 //! actually reported, at `<prefix>/<device-slug>/<capability>`. A device with several buttons

@@ -8,7 +8,6 @@ description = "Sends Totem notifications through ntfy, Pushover or signed webhoo
 
 [dependencies]
 totem-adapter-sdk = { path = "../totem-adapter-sdk" }
-totem-core = { path = "../totem-core" }
 async-trait.workspace = true
 chrono.workspace = true
 hmac.workspace = true

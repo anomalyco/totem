@@ -18,7 +18,7 @@ use parking_lot::Mutex as SyncMutex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
-use totem_core::{
+use totem_adapter_sdk::totem_core::{
     monotonic_utc_now, Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, EgressRule,
     Event, EventId, Grant, GrantEffect, GrantTarget, Origin, Path, PathGlob, PrincipalId,
     PrincipalKind, SafetyClass, SandboxCapability, Schema, SchemaName, SchemaPattern,
