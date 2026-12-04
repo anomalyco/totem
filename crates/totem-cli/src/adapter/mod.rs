@@ -355,13 +355,17 @@ pub fn write_json<W: Write, T: Serialize>(out: &mut W, value: &T) -> Result<(), 
 /// `U+2066..U+2069`), the zero-width characters (`U+200B..U+200D`) and the byte-order mark
 /// (`U+FEFF`) are dropped, so untrusted text cannot reorder or hide what the operator reads.
 pub fn write_line<W: Write>(out: &mut W, line: &str) -> Result<(), AdapterError> {
-    let sanitized = sanitize_terminal(line);
-    let cleaned: String = sanitized
+    writeln!(out, "{}", sanitize_untrusted(line))?;
+    Ok(())
+}
+
+/// The text [`write_line`] prints: [`sanitize_terminal`], then without the Unicode format
+/// characters that can reorder or hide what the operator reads.
+pub fn sanitize_untrusted(line: &str) -> String {
+    sanitize_terminal(line)
         .chars()
         .filter(|c| !is_unicode_format_char(*c))
-        .collect();
-    writeln!(out, "{cleaned}")?;
-    Ok(())
+        .collect()
 }
 
 /// Returns `true` for the Unicode format characters that can reorder or hide terminal text.

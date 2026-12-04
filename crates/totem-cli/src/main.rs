@@ -81,7 +81,9 @@ async fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(problem) if problem.raw_exit.is_some() => {
             // `totem dev adapter` keeps its earlier output, with its report on stdout untouched.
-            let _ = writeln!(stderr, "error: {}", sanitize_terminal(&problem.message));
+            // Its errors quote names read from the artifact, so they are cleaned like its report.
+            let message = totem_cli::adapter::sanitize_untrusted(&problem.message);
+            let _ = writeln!(stderr, "error: {message}");
             ExitCode::from(problem.exit_code())
         }
         Err(problem) => {

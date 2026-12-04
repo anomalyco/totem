@@ -1230,26 +1230,24 @@ fn bidi_override_in_an_adapter_name_never_reaches_stdout() {
 }
 
 #[test]
-fn bidi_override_in_a_wasm_import_name_never_reaches_stdout() {
+fn bidi_override_in_a_wasm_import_name_never_reaches_the_terminal() {
     let keypair = signing_keypair();
-    // `totem:adapter/bus` is allowlisted by module, so the import name is free text that the
-    // report prints.
-    let artifact = core_wasm_with_imports(&[("totem:adapter/bus", "emit\u{202E}event")]);
+    // The gate refuses an import the host does not link and names it in the error, so the
+    // name is free text that reaches the terminal.
+    let artifact = core_wasm_with_imports(&[("totem_host", "bus\u{202E}emit")]);
     let mut pkg = sample_package(&artifact, sandbox_default());
     pkg.sign(&keypair).unwrap();
     let revocations = signed_revocation_list(&keypair, vec![]);
     let fixture = Fixture::new(&pkg, &artifact, &keyring_for(&keypair), &revocations);
 
     let run = run_verify(&fixture.signed_args());
-    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.code, Some(1), "stdout: {} stderr: {}", run.stdout, run.stderr);
+    for (stream, text) in [("stdout", &run.stdout), ("stderr", &run.stderr)] {
+        assert!(!text.contains('\u{202E}'), "{stream} kept a bidi override: {text:?}");
+    }
     assert!(
-        !run.stdout.contains('\u{202E}'),
-        "stdout kept a bidi override: {:?}",
-        run.stdout
-    );
-    assert!(
-        run.stdout.contains("totem:adapter/bus::emitevent"),
-        "stdout: {}",
-        run.stdout
+        run.stderr.contains("totem_host::busemit"),
+        "stderr: {}",
+        run.stderr
     );
 }
