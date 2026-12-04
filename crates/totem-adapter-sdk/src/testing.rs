@@ -428,7 +428,8 @@ impl TestHarness {
 
     /// Mounts an [`AdapterApp`] under the test [`Supervisor`] and waits deterministically
     /// until it has registered its schemas, mounted its declared Things, subscribed its routes,
-    /// and finished every `on_init` hook.
+    /// finished every `on_init` hook, and polled every `on_run` runner once (so a runner's
+    /// subscriptions made before its first await already exist).
     pub async fn mount_app<S: Send + Sync + 'static>(
         &self,
         app: Arc<AdapterApp<S>>,

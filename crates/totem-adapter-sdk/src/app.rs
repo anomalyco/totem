@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use parking_lot::RwLock;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use tokio::task::JoinSet;
 use totem_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, CorrelationId, Delivery,
@@ -987,6 +987,12 @@ impl<S: Send + Sync + 'static> AdapterAppBuilder<S> {
     ///
     /// May be called multiple times; every hook runs concurrently and is notified
     /// via `rt.shutdown()` when the supervisor stops the adapter.
+    ///
+    /// Readiness is published only after every runner has been polled once, so anything a runner
+    /// does before its first `.await` (subscribing to the events it reacts to, above all) is in
+    /// place when [`AdapterApp::wait_ready`] returns. Set-up that happens after an await is not
+    /// covered; do it in [`AdapterAppBuilder::on_init`] instead if callers must be able to rely on
+    /// it.
     pub fn on_run<F, Fut>(mut self, runner: F) -> Self
     where
         F: Fn(AdapterRuntime<S>) -> Fut + Send + Sync + 'static,
@@ -1251,6 +1257,23 @@ impl<S: Send + Sync + 'static> Adapter for AdapterApp<S> {
     }
 }
 
+/// Drives `runner` to completion, sending on `polled` as soon as its first poll returns.
+///
+/// Readiness waits on that signal, so whatever a runner does before its first await (typically
+/// subscribing to the events it reacts to) has happened by the time callers see the adapter ready.
+async fn signal_first_poll<F: Future>(runner: F, polled: oneshot::Sender<()>) -> F::Output {
+    let mut runner = std::pin::pin!(runner);
+    let mut polled = Some(polled);
+    std::future::poll_fn(move |cx| {
+        let poll = runner.as_mut().poll(cx);
+        if let Some(polled) = polled.take() {
+            let _ = polled.send(());
+        }
+        poll
+    })
+    .await
+}
+
 /// RAII cleanup for one `Adapter::run` generation.
 ///
 /// Aborts every spawned task on drop — including when an `on_init` hook panics — and publishes a
@@ -1398,22 +1421,43 @@ impl<S: Send + Sync + 'static> AdapterApp<S> {
         //    error, so its supervisor sees it is not working and starts it again, instead of the
         //    adapter looking healthy with nothing behind it.
         let (runner_failed_tx, mut runner_failed_rx) = mpsc::unbounded_channel::<String>();
+        let mut first_polls = Vec::with_capacity(self.runners.len());
         for runner in &self.runners {
             let rt = runtime.clone();
             let hook = Arc::clone(runner);
             let failed = runner_failed_tx.clone();
+            let (polled_tx, polled_rx) = oneshot::channel();
+            first_polls.push(polled_rx);
             cleanup.runner_tasks.push(tokio::spawn(async move {
-                if let Err(err) = hook(rt).await {
+                if let Err(err) = signal_first_poll(hook(rt), polled_tx).await {
                     let _ = failed.send(err.to_string());
                 }
             }));
         }
         drop(runner_failed_tx);
 
-        // 6. Mark ready now that schemas, Things, Request subscriptions and init hooks are done.
+        // 6. Wait until every runner has been polled once. A runner subscribes before its first
+        //    await, so readiness published any earlier would let an event emitted right after
+        //    `wait_ready()` reach no subscriber and be lost. A runner that panicked drops its
+        //    sender, which ends the wait for it just the same.
+        for mut polled in first_polls {
+            loop {
+                tokio::select! {
+                    _ = &mut polled => break,
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+
+        // 7. Mark ready now that schemas, Things, Request subscriptions, init hooks and every
+        //    runner's set-up up to its first await are done.
         self.publish_state(my_gen, ReadyState::Ready);
 
-        // 7. Dispatch incoming Request events until shutdown.
+        // 8. Dispatch incoming Request events until shutdown.
         let mut seen_order: VecDeque<EventId> = VecDeque::new();
         let mut seen_ids: HashSet<EventId> = HashSet::new();
         const MAX_SEEN_REQUESTS: usize = 2048;

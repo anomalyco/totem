@@ -37,8 +37,8 @@ use totem_adapter_sdk::tcp_json::{
 };
 use totem_adapter_sdk::{AdapterApp, HandlerResponse, SdkError, SdkResult, TestHarness};
 use totem_core::{
-    BusAction, EventKind, ManifestError, PrincipalKind, RejectionReason, SafetyClass,
-    SchemaPattern, SubscriberClass,
+    BusAction, DeliveryClass, EventKind, ManifestError, PrincipalKind, RejectionReason,
+    SafetyClass, SchemaPattern, SubscriberClass,
 };
 
 // ============================================================================
@@ -1011,6 +1011,96 @@ async fn on_init_failure_makes_wait_ready_fail_instead_of_hanging() {
         .await
         .expect_err("on_init failure must surface through wait_ready()");
     assert!(matches!(err, SdkError::Protocol(_)), "got {err:?}");
+}
+
+/// Readiness must cover what every `on_run` runner sets up before its first await.
+///
+/// A runner usually subscribes first and then waits for events, so if readiness were published
+/// before a runner had been polled, an event emitted right after `mount_app` returned would reach
+/// no subscriber and be lost for good.
+///
+/// The interleaving is forced rather than hoped for. The runtime has one worker, and a task parked
+/// on `wait_ready` before the adapter starts is woken when the adapter publishes `Pending`, so it
+/// is queued on that worker before any runner is spawned. Tokio runs the most recently scheduled
+/// task first (its "LIFO slot") only for one task at a time, so a second, idle runner is
+/// registered after the subscribing one: whichever slot each task lands in, the parked task runs
+/// before the subscribing runner's first poll, and from readiness on it holds the worker until the
+/// test has looked. If readiness preceded that first poll, the subscription cannot exist yet when
+/// `mount_app` returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn ready_waits_for_every_runner_to_reach_its_first_await() {
+    let harness = TestHarness::new();
+    let subscribed = Arc::new(AtomicBool::new(false));
+    let runner_subscribed = Arc::clone(&subscribed);
+
+    let app = Arc::new(
+        AdapterApp::builder("runner-probe", "/runner-probe")
+            .unwrap()
+            .on_run(move |rt| {
+                let subscribed = Arc::clone(&runner_subscribed);
+                async move {
+                    let subscription = rt.subscribe_observer(
+                        "/runner-probe/**",
+                        SchemaPattern::Any,
+                        DeliveryClass::Latest { capacity: 8 },
+                    )?;
+                    subscribed.store(true, Ordering::SeqCst);
+                    let mut shutdown = rt.shutdown();
+                    while !*shutdown.borrow() {
+                        tokio::select! {
+                            changed = shutdown.changed() => {
+                                if changed.is_err() {
+                                    break;
+                                }
+                            }
+                            delivery = subscription.recv() => {
+                                if delivery.is_none() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+            })
+            .on_run(|rt| async move {
+                let mut shutdown = rt.shutdown();
+                while !*shutdown.borrow() {
+                    if shutdown.changed().await.is_err() {
+                        break;
+                    }
+                }
+                Ok(())
+            })
+            .build()
+            .unwrap(),
+    );
+
+    // From readiness on, the parked task blocks the only worker until the test has checked the
+    // runner and sends (or drops) `release`.
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
+    let parked_app = Arc::clone(&app);
+    let parked = tokio::spawn(async move {
+        let _ = parked_tx.send(());
+        // Polled right after the send, before the adapter task can reach the worker, so it is
+        // parked on the readiness channel when readiness is published.
+        let _ = parked_app.wait_ready().await;
+        let _ = released.recv();
+    });
+    parked_rx.await.unwrap();
+
+    harness.mount_app(Arc::clone(&app)).await.unwrap();
+    let subscribed_at_ready = subscribed.load(Ordering::SeqCst);
+    drop(release);
+    parked.await.unwrap();
+
+    assert!(
+        subscribed_at_ready,
+        "mount_app returned before the on_run runner had subscribed, so an event emitted now \
+         would be lost"
+    );
+    harness.shutdown();
 }
 
 // ============================================================================
