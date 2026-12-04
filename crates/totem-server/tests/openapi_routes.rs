@@ -35,7 +35,9 @@ const OTHER_LISTENERS: &[(&str, &str)] = &[
     ),
 ];
 
-const METHODS: &[&str] = &["get", "post", "put", "patch", "delete", "head", "options", "trace"];
+const METHODS: &[&str] = &[
+    "get", "post", "put", "patch", "delete", "head", "options", "trace",
+];
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -46,7 +48,9 @@ fn repo_root() -> PathBuf {
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
@@ -130,7 +134,9 @@ fn mounted_routes(file: &str, source: &str) -> Vec<(String, String)> {
             .trim_start()
             .strip_prefix('"')
             .and_then(|rest| rest.split('"').next())
-            .unwrap_or_else(|| panic!("{file}: a route path must be a string literal: {arguments}"));
+            .unwrap_or_else(|| {
+                panic!("{file}: a route path must be a string literal: {arguments}")
+            });
         let mut methods = BTreeSet::new();
         for (at, _) in arguments.match_indices("any(") {
             let before = arguments[..at].chars().last().unwrap_or(' ');
@@ -147,14 +153,18 @@ fn mounted_routes(file: &str, source: &str) -> Vec<(String, String)> {
                 }
             }
         }
-        assert!(!methods.is_empty(), "{file}: no method router in .route(\"{path}\", ...)");
+        assert!(
+            !methods.is_empty(),
+            "{file}: no method router in .route(\"{path}\", ...)"
+        );
         routes.extend(methods.into_iter().map(|method| (method, path.to_string())));
     }
     routes
 }
 
 fn spec_operations(root: &Path) -> BTreeSet<(String, String)> {
-    let text = std::fs::read_to_string(root.join("docs/openapi/v1.json")).expect("docs/openapi/v1.json");
+    let text =
+        std::fs::read_to_string(root.join("docs/openapi/v1.json")).expect("docs/openapi/v1.json");
     let spec: serde_json::Value = serde_json::from_str(&text).expect("the spec is JSON");
     let mut operations = BTreeSet::new();
     for (path, item) in spec["paths"].as_object().expect("paths") {
@@ -175,10 +185,18 @@ fn every_mounted_route_is_in_the_openapi_spec_and_every_operation_is_mounted() {
     let mut mounted = BTreeSet::new();
     for file in &files {
         let source = std::fs::read_to_string(file).expect("server source");
-        let name = file.strip_prefix(&root).unwrap_or(file).display().to_string();
+        let name = file
+            .strip_prefix(&root)
+            .unwrap_or(file)
+            .display()
+            .to_string();
         mounted.extend(mounted_routes(&name, &source));
     }
-    assert!(mounted.len() >= 20, "the test reads only {} mounted routes", mounted.len());
+    assert!(
+        mounted.len() >= 20,
+        "the test reads only {} mounted routes",
+        mounted.len()
+    );
 
     let documented = spec_operations(&root);
     let undocumented: Vec<_> = mounted.difference(&documented).collect();
@@ -194,7 +212,9 @@ fn only_the_api_server_and_the_named_listeners_mount_http_routes() {
     let root = repo_root();
     let mut files = Vec::new();
     for group in ["crates", "apps", "examples"] {
-        let Ok(entries) = std::fs::read_dir(root.join(group)) else { continue };
+        let Ok(entries) = std::fs::read_dir(root.join(group)) else {
+            continue;
+        };
         for entry in entries.flatten() {
             rust_files(&entry.path().join("src"), &mut files);
         }
@@ -202,15 +222,25 @@ fn only_the_api_server_and_the_named_listeners_mount_http_routes() {
     let mut unexpected = Vec::new();
     let mut seen_listeners = BTreeSet::new();
     for file in &files {
-        let name = file.strip_prefix(&root).unwrap_or(file).display().to_string();
+        let name = file
+            .strip_prefix(&root)
+            .unwrap_or(file)
+            .display()
+            .to_string();
         if name.starts_with("crates/totem-server/") {
             continue;
         }
         let source = production_source(&std::fs::read_to_string(file).expect("source"));
-        if !source.contains(".route(") && !source.contains(".nest(") && !source.contains("route_service(") {
+        if !source.contains(".route(")
+            && !source.contains(".nest(")
+            && !source.contains("route_service(")
+        {
             continue;
         }
-        if OTHER_LISTENERS.iter().any(|(listener, _)| *listener == name) {
+        if OTHER_LISTENERS
+            .iter()
+            .any(|(listener, _)| *listener == name)
+        {
             seen_listeners.insert(name);
         } else {
             unexpected.push(name);
@@ -221,7 +251,10 @@ fn only_the_api_server_and_the_named_listeners_mount_http_routes() {
         "HTTP routes mounted outside the API server; put them in docs/openapi/v1.json through totem-server, or name the listener and why it is not the API: {unexpected:?}"
     );
     for (listener, _) in OTHER_LISTENERS {
-        assert!(seen_listeners.contains(*listener), "stale exception: {listener} mounts no route");
+        assert!(
+            seen_listeners.contains(*listener),
+            "stale exception: {listener} mounts no route"
+        );
     }
 }
 

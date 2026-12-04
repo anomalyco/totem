@@ -19,9 +19,18 @@ use std::path::{Path, PathBuf};
 
 /// Totem crates an integration may depend on, and why.
 const PLATFORM: &[(&str, &str)] = &[
-    ("totem-adapter-sdk", "the public adapter API; it re-exports the core types"),
-    ("totem-adapter-vault", "the secret broker the SDK's interpreter is built on"),
-    ("totem-media-proxy", "carries camera streams out of band, beside the bus"),
+    (
+        "totem-adapter-sdk",
+        "the public adapter API; it re-exports the core types",
+    ),
+    (
+        "totem-adapter-vault",
+        "the secret broker the SDK's interpreter is built on",
+    ),
+    (
+        "totem-media-proxy",
+        "carries camera streams out of band, beside the bus",
+    ),
 ];
 
 /// Integrations that are themselves platform, with the Totem crates each may use instead.
@@ -68,7 +77,8 @@ fn workspace_root() -> PathBuf {
 }
 
 fn read(path: &Path) -> String {
-    std::fs::read_to_string(path).unwrap_or_else(|err| panic!("cannot read {}: {err}", path.display()))
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|err| panic!("cannot read {}: {err}", path.display()))
 }
 
 fn integration_dirs(root: &Path) -> Vec<PathBuf> {
@@ -89,7 +99,10 @@ fn integration_dirs(root: &Path) -> Vec<PathBuf> {
 }
 
 fn crate_name(dir: &Path) -> String {
-    dir.file_name().and_then(|name| name.to_str()).expect("utf-8 crate folder").to_string()
+    dir.file_name()
+        .and_then(|name| name.to_str())
+        .expect("utf-8 crate folder")
+        .to_string()
 }
 
 /// Names of the normal dependencies: `[dependencies]`, `[build-dependencies]` and every
@@ -119,20 +132,33 @@ fn stacks_on(manifest: &toml::Table) -> BTreeSet<String> {
         .and_then(|metadata| metadata.get("totem"))
         .and_then(|totem| totem.get("stacks-on"))
         .and_then(toml::Value::as_array)
-        .map(|entries| entries.iter().filter_map(|entry| entry.as_str().map(str::to_string)).collect())
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry.as_str().map(str::to_string))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
 fn manifest_of(dir: &Path) -> toml::Table {
-    read(&dir.join("Cargo.toml")).parse().expect("Cargo.toml is TOML")
+    read(&dir.join("Cargo.toml"))
+        .parse()
+        .expect("Cargo.toml is TOML")
 }
 
 /// Rule violations in one integration's dependencies.
-fn dependency_violations(name: &str, manifest: &toml::Table, integrations: &BTreeSet<String>) -> Vec<String> {
+fn dependency_violations(
+    name: &str,
+    manifest: &toml::Table,
+    integrations: &BTreeSet<String>,
+) -> Vec<String> {
     let mut found = Vec::new();
     let deps = normal_dependencies(manifest);
     let declared = stacks_on(manifest);
-    let own_platform = PLATFORM_ITSELF.iter().find(|(crate_name, _, _)| *crate_name == name);
+    let own_platform = PLATFORM_ITSELF
+        .iter()
+        .find(|(crate_name, _, _)| *crate_name == name);
 
     for dep in deps.iter().filter(|dep| dep.starts_with("totem-")) {
         let allowed = match own_platform {
@@ -153,7 +179,9 @@ fn dependency_violations(name: &str, manifest: &toml::Table, integrations: &BTre
     }
     for entry in &declared {
         if !deps.contains(entry) {
-            found.push(format!("{name} declares stacks-on {entry} but does not depend on it"));
+            found.push(format!(
+                "{name} declares stacks-on {entry} but does not depend on it"
+            ));
         }
     }
     found
@@ -234,7 +262,11 @@ fn modules(lib: &str) -> (Vec<String>, Vec<String>) {
             .or_else(|| trimmed.strip_prefix("pub(crate) mod "))
             .and_then(|rest| rest.strip_suffix(';'));
         if let Some(module) = declared {
-            if gate_pending { gated.push(module.to_string()) } else { ungated.push(module.to_string()) }
+            if gate_pending {
+                gated.push(module.to_string())
+            } else {
+                ungated.push(module.to_string())
+            }
         }
         gate_pending = false;
     }
@@ -249,7 +281,9 @@ fn rust_files_of_module(src: &Path, module: &str) -> Vec<PathBuf> {
     }
     let mut stack = vec![src.join(module)];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
@@ -272,7 +306,11 @@ fn pure_module_violations(root: &Path, dir: &Path) -> Vec<String> {
     let mut found = Vec::new();
     for module in ungated {
         for file in rust_files_of_module(&src, &module) {
-            let relative = file.strip_prefix(root).unwrap_or(&file).display().to_string();
+            let relative = file
+                .strip_prefix(root)
+                .unwrap_or(&file)
+                .display()
+                .to_string();
             for (number, line) in production_lines(&read(&file)) {
                 for effect in EFFECTS {
                     if line.contains(effect) {
@@ -289,9 +327,15 @@ fn pure_module_violations(root: &Path, dir: &Path) -> Vec<String> {
 fn every_integration_holds_the_shared_boundary() {
     let root = workspace_root();
     let dirs = integration_dirs(&root);
-    assert!(dirs.len() >= 60, "the audit sees only {} integrations", dirs.len());
+    assert!(
+        dirs.len() >= 60,
+        "the audit sees only {} integrations",
+        dirs.len()
+    );
     let integrations: BTreeSet<String> = dirs.iter().map(|dir| crate_name(dir)).collect();
-    let workspace: toml::Table = read(&root.join("Cargo.toml")).parse().expect("root Cargo.toml");
+    let workspace: toml::Table = read(&root.join("Cargo.toml"))
+        .parse()
+        .expect("root Cargo.toml");
     let members: BTreeSet<String> = workspace["workspace"]["members"]
         .as_array()
         .expect("members")
@@ -309,9 +353,13 @@ fn every_integration_holds_the_shared_boundary() {
         if !members.contains(&format!("crates/{name}")) {
             failures.push(format!("{name} is not a workspace member"));
         }
-        let lints = manifest.get("lints").and_then(|lints| lints.get("workspace"));
+        let lints = manifest
+            .get("lints")
+            .and_then(|lints| lints.get("workspace"));
         if lints.and_then(toml::Value::as_bool) != Some(true) {
-            failures.push(format!("{name} does not take the workspace lints ([lints] workspace = true)"));
+            failures.push(format!(
+                "{name} does not take the workspace lints ([lints] workspace = true)"
+            ));
         }
 
         let violations = pure_module_violations(&root, dir);
@@ -320,8 +368,15 @@ fn every_integration_holds_the_shared_boundary() {
         }
         failures.extend(violations);
     }
-    assert!(pure_checked >= 20, "only {pure_checked} crates split a pure core from a host shell");
-    assert!(failures.is_empty(), "integration boundary broken:\n{}", failures.join("\n"));
+    assert!(
+        pure_checked >= 20,
+        "only {pure_checked} crates split a pure core from a host shell"
+    );
+    assert!(
+        failures.is_empty(),
+        "integration boundary broken:\n{}",
+        failures.join("\n")
+    );
 }
 
 /// The first cycle in a dependency graph, as `a -> b -> a`.
@@ -351,7 +406,9 @@ fn find_cycle(graph: &BTreeMap<String, BTreeSet<String>>) -> Option<Vec<String>>
         None
     }
     let mut done = BTreeSet::new();
-    graph.keys().find_map(|node| visit(node, graph, &mut Vec::new(), &mut done))
+    graph
+        .keys()
+        .find_map(|node| visit(node, graph, &mut Vec::new(), &mut done))
 }
 
 /// Integrations stack; they never depend on each other in a cycle. Cargo refuses a cycle of
@@ -372,9 +429,15 @@ fn integrations_stack_without_a_cycle() {
             (crate_name(dir), deps)
         })
         .collect();
-    assert!(graph.values().any(|deps| !deps.is_empty()), "the audit sees no stacking at all");
+    assert!(
+        graph.values().any(|deps| !deps.is_empty()),
+        "the audit sees no stacking at all"
+    );
     if let Some(cycle) = find_cycle(&graph) {
-        panic!("integrations depend on each other in a cycle: {}", cycle.join(" -> "));
+        panic!(
+            "integrations depend on each other in a cycle: {}",
+            cycle.join(" -> ")
+        );
     }
 
     let edge = |from: &str, to: &str| (from.to_string(), BTreeSet::from([to.to_string()]));
@@ -393,7 +456,8 @@ fn the_pure_scanner_skips_comments_and_test_code_and_sees_the_rest() {
         .collect();
     assert_eq!(flagged, vec![10]);
 
-    let (ungated, gated) = modules("pub mod codec;\n#[cfg(feature = \"host\")]\npub mod host;\nmod util;\n");
+    let (ungated, gated) =
+        modules("pub mod codec;\n#[cfg(feature = \"host\")]\npub mod host;\nmod util;\n");
     assert_eq!(ungated, vec!["codec".to_string(), "util".to_string()]);
     assert_eq!(gated, vec!["host".to_string()]);
 }

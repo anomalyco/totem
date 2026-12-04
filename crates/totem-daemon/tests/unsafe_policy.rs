@@ -80,20 +80,36 @@ fn unsafe_level(value: Option<&toml::Value>) -> Option<String> {
 /// What one manifest does about unsafe code.
 fn verdict(root: &Path, relative: &str) -> Result<(), String> {
     let manifest = parse(root, relative);
-    if let Some(level) = unsafe_level(lookup(&manifest, &["workspace", "lints", "rust", "unsafe_code"])) {
+    if let Some(level) = unsafe_level(lookup(
+        &manifest,
+        &["workspace", "lints", "rust", "unsafe_code"],
+    )) {
         if level != "forbid" {
-            return Err(format!("[workspace.lints.rust] unsafe_code is {level:?}, not \"forbid\""));
+            return Err(format!(
+                "[workspace.lints.rust] unsafe_code is {level:?}, not \"forbid\""
+            ));
         }
     } else if relative == "Cargo.toml" {
-        return Err("the root workspace has no [workspace.lints.rust] unsafe_code = \"forbid\"".into());
+        return Err(
+            "the root workspace has no [workspace.lints.rust] unsafe_code = \"forbid\"".into(),
+        );
     }
     if !manifest.contains_key("package") {
         // A virtual workspace: its forbid was checked above.
-        return if relative == "Cargo.toml" { Ok(()) } else { Err("no [package]".into()) };
+        return if relative == "Cargo.toml" {
+            Ok(())
+        } else {
+            Err("no [package]".into())
+        };
     }
 
-    if let Some((_, _reason)) = DENY_INSTEAD_OF_FORBID.iter().find(|(path, _)| *path == relative) {
-        if unsafe_level(lookup(&manifest, &["lints", "rust", "unsafe_code"])).as_deref() == Some("deny") {
+    if let Some((_, _reason)) = DENY_INSTEAD_OF_FORBID
+        .iter()
+        .find(|(path, _)| *path == relative)
+    {
+        if unsafe_level(lookup(&manifest, &["lints", "rust", "unsafe_code"])).as_deref()
+            == Some("deny")
+        {
             return Ok(());
         }
         let lib = root.join(relative).with_file_name("src").join("lib.rs");
@@ -101,17 +117,28 @@ fn verdict(root: &Path, relative: &str) -> Result<(), String> {
         return if source.contains("#![deny(unsafe_code)]") {
             Ok(())
         } else {
-            Err("a named exception must still deny unsafe code, in [lints.rust] or src/lib.rs".into())
+            Err(
+                "a named exception must still deny unsafe code, in [lints.rust] or src/lib.rs"
+                    .into(),
+            )
         };
     }
 
-    let inherits = lookup(&manifest, &["lints", "workspace"]).and_then(toml::Value::as_bool) == Some(true);
+    let inherits =
+        lookup(&manifest, &["lints", "workspace"]).and_then(toml::Value::as_bool) == Some(true);
     let workspace_forbids = if manifest.contains_key("workspace") {
-        unsafe_level(lookup(&manifest, &["workspace", "lints", "rust", "unsafe_code"])).as_deref()
+        unsafe_level(lookup(
+            &manifest,
+            &["workspace", "lints", "rust", "unsafe_code"],
+        ))
+        .as_deref()
             == Some("forbid")
     } else {
-        unsafe_level(lookup(&parse(root, "Cargo.toml"), &["workspace", "lints", "rust", "unsafe_code"]))
-            .as_deref()
+        unsafe_level(lookup(
+            &parse(root, "Cargo.toml"),
+            &["workspace", "lints", "rust", "unsafe_code"],
+        ))
+        .as_deref()
             == Some("forbid")
     };
     if inherits && workspace_forbids {
@@ -125,13 +152,25 @@ fn verdict(root: &Path, relative: &str) -> Result<(), String> {
 fn every_crate_forbids_unsafe_code_through_its_manifest() {
     let root = workspace_root();
     let manifests = tracked_manifests(&root);
-    assert!(manifests.len() > 70, "the audit sees only {} manifests", manifests.len());
+    assert!(
+        manifests.len() > 70,
+        "the audit sees only {} manifests",
+        manifests.len()
+    );
 
     let failures: Vec<String> = manifests
         .iter()
-        .filter_map(|relative| verdict(&root, relative).err().map(|why| format!("{relative}: {why}")))
+        .filter_map(|relative| {
+            verdict(&root, relative)
+                .err()
+                .map(|why| format!("{relative}: {why}"))
+        })
         .collect();
-    assert!(failures.is_empty(), "unsafe code is not forbidden by the build:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "unsafe code is not forbidden by the build:\n{}",
+        failures.join("\n")
+    );
 
     for (path, _) in DENY_INSTEAD_OF_FORBID {
         assert!(

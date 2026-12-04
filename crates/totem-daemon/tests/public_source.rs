@@ -78,11 +78,35 @@ fn rules() -> Rules {
         .unwrap(),
     ];
     let credentials = vec![
-        ("GitHub token", Regex::new(concat!(r"\b(gh[pousr]", r"_[A-Za-z0-9]{30,}|github", r"_pat_[A-Za-z0-9_]{30,})")).unwrap()),
-        ("Slack token", Regex::new(concat!(r"\bxox[abposr]", r"-[A-Za-z0-9-]{10,}")).unwrap()),
-        ("OpenAI or Anthropic key", Regex::new(concat!(r"(^|[^A-Za-z0-9])(s", r"k-(ant-|proj-)?[A-Za-z0-9_-]{20,})")).unwrap()),
-        ("AWS access key id", Regex::new(concat!(r"\b(AK", r"IA|AS", r"IA)[0-9A-Z]{16}\b")).unwrap()),
-        ("Totem access token", Regex::new(concat!(r"\btotem_", r"root_[A-Za-z0-9_-]{40,}")).unwrap()),
+        (
+            "GitHub token",
+            Regex::new(concat!(
+                r"\b(gh[pousr]",
+                r"_[A-Za-z0-9]{30,}|github",
+                r"_pat_[A-Za-z0-9_]{30,})"
+            ))
+            .unwrap(),
+        ),
+        (
+            "Slack token",
+            Regex::new(concat!(r"\bxox[abposr]", r"-[A-Za-z0-9-]{10,}")).unwrap(),
+        ),
+        (
+            "OpenAI or Anthropic key",
+            Regex::new(concat!(
+                r"(^|[^A-Za-z0-9])(s",
+                r"k-(ant-|proj-)?[A-Za-z0-9_-]{20,})"
+            ))
+            .unwrap(),
+        ),
+        (
+            "AWS access key id",
+            Regex::new(concat!(r"\b(AK", r"IA|AS", r"IA)[0-9A-Z]{16}\b")).unwrap(),
+        ),
+        (
+            "Totem access token",
+            Regex::new(concat!(r"\btotem_", r"root_[A-Za-z0-9_-]{40,}")).unwrap(),
+        ),
     ];
     Rules {
         home,
@@ -96,12 +120,23 @@ fn rules() -> Rules {
 fn is_fixture(candidate: &str) -> bool {
     let lower = candidate.to_ascii_lowercase();
     const MARKERS: &[&str] = &[
-        "example", "test", "fake", "dummy", "sample", "placeholder", "redact", "xxxx", "0000",
+        "example",
+        "test",
+        "fake",
+        "dummy",
+        "sample",
+        "placeholder",
+        "redact",
+        "xxxx",
+        "0000",
     ];
     if MARKERS.iter().any(|marker| lower.contains(marker)) {
         return true;
     }
-    let body: Vec<char> = candidate.chars().filter(char::is_ascii_alphanumeric).collect();
+    let body: Vec<char> = candidate
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
     let mut distinct = body.clone();
     distinct.sort_unstable();
     distinct.dedup();
@@ -134,9 +169,14 @@ fn findings(rules: &Rules, path: &str, text: &str) -> Vec<String> {
         }
         for (what, rule) in &rules.credentials {
             for hit in rule.find_iter(line) {
-                let token = hit.as_str().trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+                let token = hit
+                    .as_str()
+                    .trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
                 if !is_fixture(token) {
-                    found.push(format!("{number}: {what} `{}...`", &token[..token.len().min(12)]));
+                    found.push(format!(
+                        "{number}: {what} `{}...`",
+                        &token[..token.len().min(12)]
+                    ));
                 }
             }
         }
@@ -154,7 +194,10 @@ fn findings(rules: &Rules, path: &str, text: &str) -> Vec<String> {
             .iter()
             .skip(index + 1)
             .take(3)
-            .map(|next| next.trim().trim_matches(|c| c == '"' || c == '\'' || c == ','))
+            .map(|next| {
+                next.trim()
+                    .trim_matches(|c| c == '"' || c == '\'' || c == ',')
+            })
             .filter(|next| rules.base64_line.is_match(next))
             .count();
         if body_lines >= 2 {
@@ -169,7 +212,11 @@ fn no_tracked_file_holds_a_local_path_a_private_key_or_a_credential() {
     let root = workspace_root();
     let rules = rules();
     let files = tracked_files(&root);
-    assert!(files.len() > 500, "the audit sees only {} tracked files", files.len());
+    assert!(
+        files.len() > 500,
+        "the audit sees only {} tracked files",
+        files.len()
+    );
 
     let mut scanned = 0;
     let mut failures = Vec::new();
@@ -204,7 +251,10 @@ fn the_scanner_catches_each_kind_and_passes_totem_paths_and_fixtures() {
         concat!("totem_", "root_Zr8Qm2Lx7Vb4Nc1Hd9Kf3Jt6Wy5Pa0Se2Gu8Rm4Tq1"),
     ];
     for sample in bad {
-        assert!(!findings(&rules, "sample.rs", sample).is_empty(), "missed {sample}");
+        assert!(
+            !findings(&rules, "sample.rs", sample).is_empty(),
+            "missed {sample}"
+        );
     }
     let key = format!(
         "{}\n{}\n{}\n-----END",
@@ -212,7 +262,10 @@ fn the_scanner_catches_each_kind_and_passes_totem_paths_and_fixtures() {
         "MIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy1tPf9Cnzj4p4WGeKLs1Pt8Qu",
         "KUpRKfFLfRYC9AIKjbJTWit+CqvjWYzvQwECAwEAAQJAIJLixBy2qpFoS4DSmoEm"
     );
-    assert!(!findings(&rules, "sample.rs", &key).is_empty(), "missed a key block");
+    assert!(
+        !findings(&rules, "sample.rs", &key).is_empty(),
+        "missed a key block"
+    );
 
     let good = [
         "/home/kitchen/pendants",
@@ -221,9 +274,15 @@ fn the_scanner_catches_each_kind_and_passes_totem_paths_and_fixtures() {
         concat!("gh", "p_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"),
         concat!("s", "k-test-EXAMPLE0000000000000000"),
         concat!("totem_", "root_example"),
-        concat!("-----BEGIN PRIVATE ", "KEY-----\nMIIB\n-----END PRIVATE KEY-----"),
+        concat!(
+            "-----BEGIN PRIVATE ",
+            "KEY-----\nMIIB\n-----END PRIVATE KEY-----"
+        ),
     ];
     for sample in good {
-        assert!(findings(&rules, "sample.rs", sample).is_empty(), "flagged {sample}");
+        assert!(
+            findings(&rules, "sample.rs", sample).is_empty(),
+            "flagged {sample}"
+        );
     }
 }

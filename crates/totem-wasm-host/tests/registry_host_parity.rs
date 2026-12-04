@@ -56,7 +56,9 @@ fn every_interface_the_gate_accepts_resolves_against_the_host_linker() {
     let runtime = WasmRuntime::new().expect("engine");
     let mut unlinked = Vec::new();
     for interface in HOST_LINKED_WIT_INTERFACES {
-        let compiled = runtime.compile_component(probe(interface).as_bytes()).expect("probe compiles");
+        let compiled = runtime
+            .compile_component(probe(interface).as_bytes())
+            .expect("probe compiles");
         if let Err(err) = runtime.check_links(&compiled) {
             unlinked.push(format!("{interface}: {err}"));
         }
@@ -77,7 +79,9 @@ fn every_core_import_the_gate_accepts_resolves_against_the_host_linker() {
             "(module (import \"{module}\" \"{name}\" (func {})) (memory (export \"memory\") 1))",
             core_signature(name)
         );
-        let compiled = runtime.compile_core_module(wat.as_bytes()).expect("module compiles");
+        let compiled = runtime
+            .compile_core_module(wat.as_bytes())
+            .expect("module compiles");
         if let Err(err) = runtime.check_links(&compiled) {
             unlinked.push(format!("{module}::{name}: {err}"));
         }
@@ -92,11 +96,25 @@ fn every_core_import_the_gate_accepts_resolves_against_the_host_linker() {
 #[test]
 fn the_link_check_refuses_what_the_host_does_not_link() {
     let runtime = WasmRuntime::new().expect("engine");
-    for interface in ["wasi:clocks/wall-clock", "wasi:random/random", "wasi:filesystem/preopens"] {
-        let compiled = runtime.compile_component(probe(interface).as_bytes()).expect("probe compiles");
-        assert!(runtime.check_links(&compiled).is_err(), "{interface} resolved");
+    for interface in [
+        "wasi:clocks/wall-clock",
+        "wasi:random/random",
+        "wasi:filesystem/preopens",
+    ] {
+        let compiled = runtime
+            .compile_component(probe(interface).as_bytes())
+            .expect("probe compiles");
+        assert!(
+            runtime.check_links(&compiled).is_err(),
+            "{interface} resolved"
+        );
     }
     let wat = "(module (import \"wasi_snapshot_preview1\" \"clock_time_get\" (func (param i32 i64 i32) (result i32))))";
-    let compiled = runtime.compile_core_module(wat.as_bytes()).expect("module compiles");
-    assert!(runtime.check_links(&compiled).is_err(), "a WASI preview 1 import resolved");
+    let compiled = runtime
+        .compile_core_module(wat.as_bytes())
+        .expect("module compiles");
+    assert!(
+        runtime.check_links(&compiled).is_err(),
+        "a WASI preview 1 import resolved"
+    );
 }
