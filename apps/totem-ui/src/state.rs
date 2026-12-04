@@ -31,7 +31,6 @@ pub use totem_routines::build::{
     PARSED_COLOUR_SCHEMA, compilable_schemas, overlay_parsed_routine, resolve_action,
     routine_action_from_emit,
 };
-use totem_routines::build::thing_label;
 pub use totem_routines::names::{
     format_time_12h, human_room_name, human_thing_name, is_controllable_thing, is_home_thing,
     lowercase_first, parent_prefix, room_clause, thing_label_for_path,
@@ -56,6 +55,12 @@ impl totem_routines::Home for State {
 
     fn has_scene(&self, id: &str) -> bool {
         self.scenes.iter().any(|scene| scene.id == id)
+    }
+
+    /// What the person set, as the hub keeps it, so routines name the rooms and devices every
+    /// other place shows.
+    fn layout(&self) -> &totem_routines::rooms::HomeLayout {
+        &self.rooms.layout.home
     }
 }
 
@@ -508,9 +513,10 @@ pub struct SceneEntryView {
 }
 
 impl SceneEntryView {
-    /// `"{Room} {Name}"` label for the entry's Thing.
-    pub fn label(&self) -> String {
-        thing_label_for_path(&self.target_path)
+    /// `"{Room} {Name}"` label for the entry's device, with the room it is in and the name the
+    /// person gave it.
+    pub fn label(&self, state: &State) -> String {
+        state.device_label(&self.target_path)
     }
 
     /// Plain-English target state this entry would restore (`"On"`, `"72%"`, `"Locked"`).
@@ -1640,7 +1646,7 @@ impl State {
                 continue;
             }
             options.push(RoutineTargetOption {
-                label: thing_label(thing),
+                label: self.device_label(&thing.primary_path),
                 path: thing.primary_path.clone(),
                 schemas,
             });
@@ -1762,7 +1768,7 @@ impl State {
                 return Err(format!(
                     "{} is grouped with the devices you are keeping, so an update can't leave \
                      it out. Delete this scene and save a new one instead.",
-                    entry.label()
+                    entry.label(self)
                 ));
             }
         }
@@ -1795,13 +1801,13 @@ impl State {
                         format!(
                             "An update would save more of {}'s settings than this scene has. \
                              Delete this scene and save a new one instead.",
-                            thing_label(thing)
+                            self.device_label(&thing.primary_path)
                         )
                     } else {
                         format!(
                             "An update would also add {}. Delete this scene and save a new one \
                              instead.",
-                            thing_label(thing)
+                            self.device_label(&thing.primary_path)
                         )
                     });
                 }
@@ -2798,7 +2804,8 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 state.routine_builder.notify_text = TextEdit::new(&spec.notify_message);
                 state.routine_builder.prompt = TextEdit::new("");
                 state.routine_builder.base_raw = flow.raw_spec.clone();
-                state.routine_builder.base_spec = flow.raw_spec.as_ref().map(routine_spec_from_raw);
+                state.routine_builder.base_spec =
+                    flow.raw_spec.as_ref().map(|raw| routine_spec_from_raw(state, raw));
                 state.routine_builder.spec = spec;
                 state.routine_builder.sync_notify_texts();
                 state.routine_proposal = None;
@@ -4128,7 +4135,8 @@ fn build_routine_proposal(state: &State) -> Option<RoutineProposal> {
         .iter()
         .map(|scene| (scene.id.clone(), scene.name.clone()))
         .collect();
-    let outcome = crate::nl_parser::parse_with_scenes(&sentence, &state.things, &scenes);
+    let outcome =
+        crate::nl_parser::parse_in_home(&sentence, &state.things, &scenes, &state.rooms.layout.home);
     let mut proposal = crate::routine_edit::proposal_from(
         &state.routine_builder.spec,
         sentence,
@@ -4347,10 +4355,11 @@ fn apply_management_response(state: &mut State, event: &Event) -> Vec<Effect> {
     match event.schema.as_str() {
         FLOW_LIST_RESPONSE_SCHEMA => {
             if ok {
-                state.flows = array_field(payload, "flows")
+                let flows: Vec<FlowSummary> = array_field(payload, "flows")
                     .iter()
-                    .filter_map(flow_summary_from_spec)
+                    .filter_map(|spec| flow_summary_from_spec(state, spec))
                     .collect();
+                state.flows = flows;
                 state.routines_live = true;
                 state.routines_status = None;
                 refresh_scene_labels(state);
@@ -4546,14 +4555,14 @@ fn apply_management_response(state: &mut State, event: &Event) -> Vec<Effect> {
 ///
 /// The editable [`RoutineSpec`] is derived from the live `FlowSpec` rather than left `None`, so
 /// opening a hub routine for editing never falls back to defaults.
-fn flow_summary_from_spec(spec: &Value) -> Option<FlowSummary> {
+fn flow_summary_from_spec(state: &State, spec: &Value) -> Option<FlowSummary> {
     let id = str_field(spec, "id")?.trim().to_owned();
     if id.is_empty() {
         return None;
     }
     // A routine the editor reads in full is described from what it does; anything else from
     // its parts, and its editable spec keeps what the editor can't show for the merge.
-    let read = crate::routine_wire::read(spec);
+    let read = crate::routine_wire::read_in_home(spec, state);
     Some(FlowSummary {
         name: str_field(spec, "name")
             .map(str::trim)
@@ -4564,12 +4573,12 @@ fn flow_summary_from_spec(spec: &Value) -> Option<FlowSummary> {
         trigger_summary: read
             .as_ref()
             .map(RoutineSpec::trigger_summary)
-            .unwrap_or_else(|| describe_trigger_spec(spec)),
+            .unwrap_or_else(|| describe_trigger_spec(state, spec)),
         action_summary: read
             .as_ref()
             .map(RoutineSpec::action_summary)
             .unwrap_or_else(|| describe_emit_actions(spec)),
-        spec: Some(read.unwrap_or_else(|| routine_spec_from_raw(spec))),
+        spec: Some(read.unwrap_or_else(|| routine_spec_from_raw(state, spec))),
         raw_spec: Some(spec.clone()),
         id,
     })
@@ -4580,9 +4589,9 @@ fn flow_summary_from_spec(spec: &Value) -> Option<FlowSummary> {
 /// Anything the editor cannot express (scripts, unknown predicate operators, `emit_fact`
 /// actions, per-action deadlines and idempotency keys) stays in `raw_spec` and is preserved by
 /// [`synthesise_flow_spec`] when the routine is saved again.
-fn routine_spec_from_raw(raw: &Value) -> RoutineSpec {
+fn routine_spec_from_raw(state: &State, raw: &Value) -> RoutineSpec {
     // A routine the editor reads in full is exactly what it reads.
-    if let Some(spec) = crate::routine_wire::read(raw) {
+    if let Some(spec) = crate::routine_wire::read_in_home(raw, state) {
         return spec;
     }
     let mut spec = RoutineSpec {
@@ -4602,7 +4611,7 @@ fn routine_spec_from_raw(raw: &Value) -> RoutineSpec {
         .and_then(Value::as_str)
         .unwrap_or_default();
     let predicates = array_field(raw, "filter_predicates");
-    let room = room_clause(target_value).unwrap_or_default();
+    let room = trigger_room(state, target_value).unwrap_or_default();
 
     match schema_value {
         "sun@1" => {
@@ -4742,8 +4751,43 @@ fn condition_from_predicate(predicate: &Value) -> Option<RoutineCondition> {
     }
 }
 
+/// The room a trigger watching `target` names: the room its device is in (by the hub's rooms),
+/// the device's name when it is in no room, or what the path shows for anything else.
+fn trigger_room(state: &State, target: &str) -> Option<String> {
+    match state.things.iter().find(|thing| thing.primary_path == target) {
+        Some(thing) => Some(match state.room_id_for(thing) {
+            Some(id) => state.room_name(&id),
+            None => state.device_name(target),
+        }),
+        None => room_clause(target),
+    }
+}
+
+/// Reads every hub routine again with the rooms and names the person set now, so a routine
+/// that watches a room says that room's new name after a rename, and its sensor's name once
+/// the room is removed.
+pub(crate) fn refresh_routine_rooms(state: &mut State) {
+    let fresh: Vec<Option<(String, String, RoutineSpec)>> = state
+        .flows
+        .iter()
+        .map(|flow| {
+            let raw = flow.raw_spec.as_ref()?;
+            let summary = flow_summary_from_spec(state, raw)?;
+            Some((summary.trigger_summary, summary.action_summary, summary.spec?))
+        })
+        .collect();
+    for (flow, fresh) in state.flows.iter_mut().zip(fresh) {
+        if let Some((trigger, action, spec)) = fresh {
+            flow.trigger_summary = trigger;
+            flow.action_summary = action;
+            flow.spec = Some(spec);
+        }
+    }
+    refresh_scene_labels(state);
+}
+
 /// Plain-English trigger clause derived from `trigger_route`, predicates and transform.
-fn describe_trigger_spec(spec: &Value) -> String {
+fn describe_trigger_spec(state: &State, spec: &Value) -> String {
     let filter = spec
         .get("trigger_route")
         .and_then(|route| route.get("filter"));
@@ -4800,7 +4844,7 @@ fn describe_trigger_spec(spec: &Value) -> String {
         }
     };
 
-    if let Some(room) = room_clause(target_value) {
+    if let Some(room) = trigger_room(state, target_value) {
         summary.push_str(" in ");
         summary.push_str(&room);
     }
@@ -6884,7 +6928,7 @@ mod tests {
 
         // Reading the saved spec back must rebuild the same cascade.
         let saved = body.payload["spec"].clone();
-        let rebuilt = routine_spec_from_raw(&saved);
+        let rebuilt = routine_spec_from_raw(&s, &saved);
         assert_eq!(rebuilt.action_count(), 3);
         assert_eq!(rebuilt.actions()[1].target, "Kitchen Pendants");
         assert!(!rebuilt.actions()[1].turn_on);
@@ -7224,7 +7268,7 @@ mod tests {
         let inspector = &s.scene_inspector;
         assert!(inspector.is_open());
         assert_eq!(inspector.entries.len(), 2, "every entry must be inspectable");
-        assert_eq!(inspector.entries[0].label(), "Living Ceiling");
+        assert_eq!(inspector.entries[0].label(&s), "Living Ceiling");
         assert_eq!(inspector.entries[0].state_label(), "20%");
         assert_eq!(inspector.entries[1].state_label(), "Off");
 

@@ -266,7 +266,7 @@ fn scene_inspector_card(s: &State, k: &Kit, dark: bool, inspector: &SceneInspect
             .font(ty_overline())
             .color(k.c.text_muted),
         )
-        .child(inspector_entries(k, dark, inspector, updating));
+        .child(inspector_entries(s, k, dark, inspector, updating));
     if updating {
         card = card.child(update_block(s, k, dark));
     } else {
@@ -333,7 +333,7 @@ fn inspector_header(k: &Kit, name: &str, left_out: usize, total: usize, updating
 }
 
 /// Every entry the hub reported for this scene, in hub order.
-fn inspector_entries(k: &Kit, dark: bool, inspector: &SceneInspector, updating: bool) -> El {
+fn inspector_entries(s: &State, k: &Kit, dark: bool, inspector: &SceneInspector, updating: bool) -> El {
     let mut list = col()
         .key("scene-inspector-entries")
         .w_full()
@@ -366,7 +366,7 @@ fn inspector_entries(k: &Kit, dark: bool, inspector: &SceneInspector, updating: 
             );
         }
         let included = !inspector.excluded.contains(&index);
-        list = list.child(scene_entry_row(k, index, entry, included, updating));
+        list = list.child(scene_entry_row(s, k, index, entry, included, updating));
     }
 
     list
@@ -375,13 +375,14 @@ fn inspector_entries(k: &Kit, dark: bool, inspector: &SceneInspector, updating: 
 /// One device in the scene: its name, room and the setting Activate restores. While updating,
 /// a checkbox decides whether it stays in the scene.
 fn scene_entry_row(
+    s: &State,
     k: &Kit,
     index: usize,
     entry: &SceneEntryView,
     included: bool,
     updating: bool,
 ) -> El {
-    let label = entry.label();
+    let label = entry.label(s);
     let state = entry.state_label();
     let (title_color, detail_color, state_color) = if included {
         (k.c.text_base, k.c.text_muted, k.c.text_base)
@@ -413,9 +414,7 @@ fn scene_entry_row(
                         .shrink(),
                 )
                 .child(
-                    text(crate::state::human_room_name(&crate::state::parent_prefix(
-                        &entry.target_path,
-                    )))
+                    text(s.room_label_of(&entry.target_path))
                     .key(format!("scene-entry-room-{index}"))
                     .font(k.ty.text_xsmall)
                     .color(detail_color)

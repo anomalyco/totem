@@ -11,7 +11,7 @@ use crate::protocol::ThingRecord;
 use crate::routine_model::{ActionRequest, DeviceChange, changes_for};
 use crate::state::{
     ActionKind, RoutineAction, RoutineCondition, State, human_thing_name, is_home_thing,
-    is_namespace_noise, thing_label_for_path,
+    is_namespace_noise,
 };
 
 /// A device or person a trigger can listen to, with the changes it reports.
@@ -38,7 +38,11 @@ pub fn trigger_sources(state: &State, people: bool) -> Vec<TriggerSource> {
             }
             Some(TriggerSource {
                 path: thing.primary_path.clone(),
-                label: crate::routine_wire::subject_label(&thing.primary_path, first),
+                label: if first.is_presence() {
+                    crate::routine_wire::subject_label(&thing.primary_path, first)
+                } else {
+                    state.device_label(&thing.primary_path)
+                },
                 changes,
             })
         })
@@ -114,7 +118,7 @@ pub fn condition_sources(state: &State) -> Vec<ConditionSource> {
             } else if has("presence@1") {
                 human_thing_name(path.rsplit('/').next().unwrap_or(&path))
             } else {
-                thing_label_for_path(&path)
+                state.device_label(&path)
             };
             Some(ConditionSource { path, label, states })
         })
@@ -169,7 +173,7 @@ pub fn action_targets(state: &State) -> Vec<ActionTarget> {
         .filter_map(|thing| {
             let target = ActionTarget {
                 path: thing.primary_path.clone(),
-                label: thing_label_for_path(&thing.primary_path),
+                label: state.device_label(&thing.primary_path),
                 kind: kind_of(state, thing),
             };
             (!action_choices(state, &target, TempUnit::Celsius).is_empty()).then_some(target)

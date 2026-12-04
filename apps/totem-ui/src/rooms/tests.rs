@@ -471,3 +471,72 @@ fn room_ids_become_one_path_segment() {
     assert_eq!(segment("caf\u{e9}"), "caf%C3%A9");
 }
 
+/// A motion sensor the integration puts in no room, and the person's room "Study" holding it.
+fn study_home() -> State {
+    let mut s = hub_state();
+    let mut sensor = thing("d5", "/zigbee/hall-motion", "/adapters/zigbee");
+    sensor.schemas_emitted = vec!["motion@1".to_owned()];
+    sensor.schemas_accepted = Vec::new();
+    s.things.push(sensor);
+    app_update(&mut s, layout_event(json!({
+        "rooms": [{"id": "office", "name": "Study"}],
+        "device_rooms": {"/zigbee/hall-motion": "office"},
+        "device_names": {"/helpers/guest-mode": "Visitors"}
+    })));
+    s
+}
+
+#[test]
+fn routines_take_rooms_from_the_hub_never_from_a_path() {
+    let mut s = study_home();
+    // The room choices are the hub's rooms; the sensor's path says nothing about a room.
+    assert!(s.routine_room_options().contains(&"Study".to_owned()), "{:?}", s.routine_room_options());
+    assert!(!s.routine_room_options().iter().any(|r| r == "Zigbee" || r == "Helpers"));
+
+    // A typed sentence finds the room the person made and the device they renamed.
+    app_update(&mut s, Msg::OpenNewRoutine);
+    s.routine_builder.prompt = rune::TextEdit::new("When motion is detected in the study, turn on visitors");
+    app_update(&mut s, Msg::SubmitRoutinePrompt);
+    let proposal = s.routine_proposal.clone().expect("a proposal");
+    assert!(proposal.unresolved.is_empty(), "{:?}", proposal.unresolved);
+    assert_eq!(proposal.candidate.room, "Study");
+    let wire = crate::routine_wire::compile(&s, &proposal.candidate, "study-motion", true).expect("compiles");
+    assert_eq!(wire["trigger_route"]["filter"]["target"]["value"], "/zigbee/hall-motion");
+    // Labels in the editor carry the person's names and rooms.
+    assert_eq!(s.device_label("/helpers/guest-mode"), "Visitors");
+    assert_eq!(s.device_label("/zigbee/hall-motion"), "Study Hall Motion");
+
+    // The hub lists the saved routine.
+    let mut list = match layout_event(json!({})) {
+        Msg::EventReceived(event) => *event,
+        _ => unreachable!(),
+    };
+    list.path = crate::protocol::FLOW_MANAGEMENT_PATH.to_owned();
+    list.schema = crate::protocol::FLOW_LIST_RESPONSE_SCHEMA.to_owned();
+    list.kind = EventKind::Fact;
+    list.payload = json!({ "ok": true, "flows": [wire] });
+    app_update(&mut s, Msg::EventReceived(Box::new(list)));
+    assert_eq!(s.flows[0].trigger_summary, "Motion in Study");
+
+    // Renamed on the hub: the routine says the new name and still saves on the same sensor.
+    app_update(&mut s, layout_event(json!({
+        "rooms": [{"id": "office", "name": "Library"}],
+        "device_rooms": {"/zigbee/hall-motion": "office"},
+        "device_names": {}
+    })));
+    assert_eq!(s.flows[0].trigger_summary, "Motion in Library");
+    let spec = s.flows[0].spec.clone().expect("readable");
+    let again = crate::routine_wire::compile(&s, &spec, "study-motion", true).expect("saves again");
+    assert_eq!(again["trigger_route"], wire["trigger_route"]);
+
+    // Removed: the sensor is in no room, so the routine names the sensor, and keeps it.
+    app_update(&mut s, layout_event(json!({
+        "rooms": [],
+        "device_rooms": {"/zigbee/hall-motion": null},
+        "device_names": {}
+    })));
+    assert_eq!(s.flows[0].trigger_summary, "Motion in Hall Motion");
+    let spec = s.flows[0].spec.clone().expect("readable");
+    let again = crate::routine_wire::compile(&s, &spec, "study-motion", true).expect("saves again");
+    assert_eq!(again["trigger_route"], wire["trigger_route"]);
+}

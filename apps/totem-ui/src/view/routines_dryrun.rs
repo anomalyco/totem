@@ -11,7 +11,6 @@ use rune_theme_opencode::icons;
 use crate::protocol::{human_time_12h, summarize_payload};
 use crate::state::{
     DryRunAction, DryRunReport, DryRunSuppressed, DryRunTrace, Msg, State, dispatch,
-    thing_label_for_path,
 };
 use crate::view::controls::pill_action_button_compact;
 use crate::view::routines::choice_chip;
@@ -84,7 +83,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
     }
 
     if let Some(report) = s.dry_run.report.as_ref() {
-        pane = pane.child(report_view(k, report));
+        pane = pane.child(report_view(s, k, report));
     }
 
     pane
@@ -173,7 +172,7 @@ fn picker(s: &State, k: &Kit, dark: bool) -> El {
 }
 
 /// The complete, readable replay report.
-fn report_view(k: &Kit, report: &DryRunReport) -> El {
+fn report_view(s: &State, k: &Kit, report: &DryRunReport) -> El {
     let mut body = col()
         .key("dryrun-report")
         .w_full()
@@ -226,13 +225,13 @@ fn report_view(k: &Kit, report: &DryRunReport) -> El {
     if report.events_considered == 0 {
         return body;
     }
-    body.child(actions_card(k, &report.actions))
+    body.child(actions_card(s, k, &report.actions))
         .child(why_card(k, &report.traces))
         .child(skipped_card(k, &report.suppressed))
 }
 
 /// "Would have done": every action the routine would have emitted.
-fn actions_card(k: &Kit, actions: &[DryRunAction]) -> El {
+fn actions_card(s: &State, k: &Kit, actions: &[DryRunAction]) -> El {
     let mut card = list_card(k, "dryrun-actions-card", "WOULD HAVE DONE");
 
     if actions.is_empty() {
@@ -243,14 +242,14 @@ fn actions_card(k: &Kit, actions: &[DryRunAction]) -> El {
         if index > 0 {
             card = card.child(hairline(k, &format!("dryrun-action-sep-{index}")));
         }
-        card = card.child(action_row(k, index, action));
+        card = card.child(action_row(s, k, index, action));
     }
 
     card.children(more_note(k, "dryrun-actions-more", actions.len()))
 }
 
-fn action_row(k: &Kit, index: usize, action: &DryRunAction) -> El {
-    let target = thing_label_for_path(&action.target_path);
+fn action_row(s: &State, k: &Kit, index: usize, action: &DryRunAction) -> El {
+    let target = s.device_label(&action.target_path);
     let summary = summarize_payload(&action.schema, &action.payload);
     let when = match action.at_timestamp.as_deref() {
         Some(timestamp) => human_time_12h(timestamp),

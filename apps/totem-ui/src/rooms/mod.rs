@@ -252,12 +252,16 @@ pub fn on_connected(state: &mut State) -> Vec<Effect> {
 /// Applies the hub's retained `home.layout@1` fact.
 pub fn apply_layout(state: &mut State, payload: &Value) {
     if let Some(fact) = wire::layout_from(payload) {
+        if fact == state.rooms.layout.home && state.rooms.layout.hub_rooms {
+            return;
+        }
         apply_fact(&mut state.rooms.layout, fact);
         if let Some(p) = &state.rooms.provisional
             && state.rooms.layout.home.room(&p.id).is_some()
         {
             state.rooms.provisional = None;
         }
+        crate::state::refresh_routine_rooms(state);
     }
 }
 
@@ -686,7 +690,11 @@ pub fn update(state: &mut State, msg: RoomsMsg) -> Vec<Effect> {
             state.rooms.settings.notice = None;
             Vec::new()
         }
-        RoomsMsg::Answer { op, result } => answer(state, op, result),
+        RoomsMsg::Answer { op, result } => {
+            let effects = answer(state, op, result);
+            crate::state::refresh_routine_rooms(state);
+            effects
+        }
     }
 }
 
