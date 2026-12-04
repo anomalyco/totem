@@ -1,4 +1,5 @@
-//! Invariant 1 — the owner-fact rule (H3 of `research/reviews/2026-12-02-relay-2fb8b05.md`).
+//! Invariant 1 — the owner-fact rule (finding H3 of the 2026-12-02 security review of relay
+//! commit 2fb8b05).
 //!
 //! Household roles used to carry a broad `Emit` grant, so a Kid or a Member could emit a `Fact`
 //! on an adapter-owned Thing (`lock@1 {locked:true}`, `motion@1`) and replace the retained state

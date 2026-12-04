@@ -100,7 +100,7 @@ pub fn flow_run_response_schema_name() -> SchemaName {
 ///
 /// This covers Flow management (`flow.*`), Scene management (`scene.*`) and the
 /// dry-run simulator (`flow.simulate.*`): every one of them is a versioned schema
-/// registered on the bus, never a private endpoint (RULES.md Rule 7).
+/// registered on the bus, never a private endpoint only one client can use.
 pub fn flow_management_schemas() -> Vec<Schema> {
     let mut schemas = vec![
         Schema::new(
@@ -514,7 +514,7 @@ pub enum EmitAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         idempotency_key_template: Option<String>,
     },
-    /// Submits a derived correlated `Request` event onto the bus (RULES.md Rule 3).
+    /// Submits a derived correlated `Request` event onto the bus.
     EmitRequest {
         target_path: Path,
         schema: SchemaName,

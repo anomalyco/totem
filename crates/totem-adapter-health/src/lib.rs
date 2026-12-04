@@ -29,20 +29,20 @@
 //! that grant as sensitive. The adapter declares no network egress and performs no discovery:
 //! it is bus-native and has no mDNS, SSDP or vendor-protocol fingerprint.
 //!
-//! # RULES.md compliance
+//! # How it follows Totem's rules for adapters
 //!
-//! - **Adapter first (rule 1).** Built only from `totem-adapter-sdk` / `totem-core` public API.
-//! - **Removable (rule 2).** Removing it removes hygiene Facts and nothing else.
-//! - **Act through requests (rule 3).** It writes no other adapter's state; its only inbound
+//! - **Adapter first.** Built only from `totem-adapter-sdk` / `totem-core` public API.
+//! - **Removable.** Removing it removes hygiene Facts and nothing else.
+//! - **Act through requests.** It writes no other adapter's state; its only inbound
 //!   control surface is its own `battery.replaced.request@1`.
-//! - **Observable (rule 4).** Reports and alerts are ordinary versioned Facts.
-//! - **Push or pull is hidden (rule 5).** The same reducer runs whether observations arrive
+//! - **Observable.** Reports and alerts are ordinary versioned Facts.
+//! - **Push or pull is hidden.** The same reducer runs whether observations arrive
 //!   pushed or are polled by the shell.
-//! - **Core stores nothing (rule 6).** All tracking state lives in this adapter's memory.
-//! - **Permissions are grants (rule 7).** One `/**` receive grant, no egress.
-//! - **Clean room (rule 11).** All code is original. Behaviour was studied from the public
+//! - **Core stores nothing.** All tracking state lives in this adapter's memory.
+//! - **Permissions are grants.** One `/**` receive grant, no egress.
+//! - **Clean room.** All code is original. Behaviour was studied from the public
 //!   documentation of Battery Notes, Watchman and Spook; no source code was copied.
-//! - **Public by default (rule 12).** No secrets, tokens, host filesystem paths or private
+//! - **Public by default.** No secrets, tokens, host filesystem paths or private
 //!   network addresses are carried in any payload.
 //!
 //! # Safety

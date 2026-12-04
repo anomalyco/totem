@@ -6,7 +6,7 @@
 //! `SecretMode::DirectLocalOnly` for every configured key id, and answers requests with typed
 //! handlers.
 //!
-//! # Secrets never travel on the bus (RULES.md rule 4)
+//! # Secrets never travel on the bus
 //!
 //! A request carries only an opaque `key_id`. Passphrase material is resolved inside this
 //! adapter through a [`PassphraseSource`] — an environment variable, a mode-0600 file, or an

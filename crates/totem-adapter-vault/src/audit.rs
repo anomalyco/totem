@@ -1,6 +1,6 @@
 //! Metadata-only audit event sink for vault storage, egress, and HMAC operations.
 //!
-//! Enforces Principle 8: audit events carry ONLY `(adapter_id, secret_name, host,
+//! The core knows nothing secret: audit events carry ONLY `(adapter_id, secret_name, host,
 //! action, outcome, reason)` metadata — NEVER secret values.
 
 use serde_json::json;

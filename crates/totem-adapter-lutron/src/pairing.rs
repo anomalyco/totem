@@ -32,7 +32,7 @@
 //! <https://github.com/gurumitts/pylutron-caseta/blob/master/src/pylutron_caseta/pairing.py>.
 //!
 //! This module is an **independent clean-room Rust implementation**. No third-party source was
-//! copied, translated or adapted (see `AGENTS.md` rule 3 and `RULES.md` rule 11); only the
+//! copied, translated or adapted (the clean-room rule in `AGENTS.md`); only the
 //! externally observable protocol behaviour is re-implemented from scratch on top of `tokio`,
 //! `rustls` and `rcgen`.
 

@@ -8,7 +8,7 @@
 //! ([`GatedWakeSource`]), the two speech backends (the crate's own deterministic mocks) and the
 //! target adapters a home would own.
 //!
-//! What the suite pins, against `research/PRIMITIVES.md` and `RULES.md`:
+//! What the suite pins:
 //!
 //! - **Speed.** A common command is resolved by the offline matcher in microseconds and never
 //!   consults an LLM (invariant: the local path avoids LLM latency and the untrusted hop).

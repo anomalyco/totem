@@ -26,8 +26,8 @@ use crate::{
 ///
 /// 1. **Every schema this adapter emits or requests is registered.** That includes the SDK's
 ///    `switch@1`, `brightness@1` and `occupancy@1`, so the adapter still starts on a bus where
-///    no other adapter has registered them yet (RULES.md rule 2: removable without breaking
-///    unrelated adapters). Registration is idempotent for identical descriptors. `clock.tick@1`
+///    no other adapter has registered them yet (any adapter is removable without breaking
+///    unrelated ones). Registration is idempotent for identical descriptors. `clock.tick@1`
 ///    is deliberately NOT registered: this adapter only observes ticks, and another adapter in
 ///    this workspace owns a different descriptor for it.
 /// 2. **Nested groups are flattened to their leaf members.** A group whose member is another

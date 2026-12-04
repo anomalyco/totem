@@ -26,9 +26,9 @@
 //! A consumer that needs the current state of a specific subject asks for an export rather than
 //! relying on a retained replay.
 //!
-//! # Naming exception (RULES.md rule 10)
+//! # Naming exception
 //!
-//! RULES.md rule 10 fixes the vocabulary as adapter, flow, thing, event, path, schema, route and
+//! Totem's vocabulary is adapter, flow, thing, event, path, schema, route and
 //! grant - explicitly *not* device. The schema name `device.health@1` (and the payload type
 //! [`DeviceHealth`]) is a deliberate, brief-mandated exception to that rule: the name was
 //! specified for this work and is kept so the mandated wire contract does not change. No other
@@ -53,7 +53,7 @@ use crate::liveness::HealthState;
 
 /// Canonical schema name for `device.health@1`.
 ///
-/// The name is a brief-mandated exception to RULES.md rule 10; see the module documentation for
+/// The name is a brief-mandated exception to Totem's vocabulary; see the module documentation for
 /// the reasoning and the recommended rename to `thing.health@1` before the first release.
 pub fn device_health_name() -> SchemaName {
     SchemaName::parse("device.health@1").expect("static schema valid")
@@ -155,7 +155,7 @@ pub fn diagnostics_export_request_schema() -> Schema {
 
 /// Payload for `device.health@1`: the liveness of one observed Thing.
 ///
-/// The type name is part of the brief-mandated `device.health@1` exception to RULES.md rule 10;
+/// The type name is part of the brief-mandated `device.health@1` exception to Totem's vocabulary;
 /// see the module documentation for the recommended rename to `thing.health@1` / `ThingHealth`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceHealth {
@@ -204,7 +204,7 @@ pub struct SystemHealth {
     /// [`crate::liveness::LivenessPolicy::max_tracked`] since the adapter started.
     ///
     /// Eviction is the only way a subject leaves the watchdog without an explicit removal, so
-    /// this counter is what keeps a disappearing subject observable (RULES.md rule 4). It never
+    /// this counter is what keeps a disappearing subject observable. It never
     /// decreases and saturates instead of wrapping; the adapter fills it from
     /// [`crate::liveness::LivenessTracker::evicted_total`].
     ///

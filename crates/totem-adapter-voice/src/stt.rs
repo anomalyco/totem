@@ -9,18 +9,18 @@
 //! (the owner-fact rule) forbids a `Fact` on a Thing owned by another principal, so a transcript
 //! is never written onto the satellite's Thing: the waking satellite travels in
 //! [`VoiceTranscript::satellite_path`] instead. It is a transform adapter that sits on top of the
-//! satellite adapters (PRINCIPLES.md principle 2, "adapters stack").
+//! satellite adapters (adapters stack).
 //!
 //! # Why the transcript schema is ephemeral by default
 //!
-//! A transcript is the text of a private conversation. `research/PRIMITIVES.md` invariant 11
-//! says sensitive data is labelled, and that `ephemeral` means live only, never delivered to
+//! A transcript is the text of a private conversation. Totem labels sensitive
+//! data: `ephemeral` means live only, never delivered to
 //! storage, while `private` means never delivered to an LLM adapter unless a grant names the
 //! schema. `voice.transcript@1` is registered `ephemeral`, so `totem-core` denies it to
 //! `SubscriberClass::Storage` and `SubscriberClass::Agent` principals even when those hold a
 //! `Receive /**` grant — a private conversation must never reach a Recorder, and an agent only
-//! ever sees it because a grant names the schema, which is the user's consent. RULES.md rule 4
-//! puts the same rule in one line: everything is observable, except what must not be kept.
+//! ever sees it because a grant names the schema, which is the user's consent. In one line:
+//! everything is observable, except what must not be kept.
 //! [`SttConfig::retain_transcripts`] therefore defaults to `false`.
 //!
 //! # What the retained opt-in costs
@@ -30,7 +30,7 @@
 //!
 //! 1. It registers the separate, **non-ephemeral** `voice.transcript.retained@1` schema and
 //!    declares its own `Emit` grant. Until that grant exists nothing can be stored; the
-//!    capability-diff gate in RULES.md shows the widening to a reviewer.
+//!    capability-diff gate shows the widening to a reviewer.
 //! 2. The operator accepts that conversations in the subscribed subtree become storable: a
 //!    Recorder that is granted that schema may keep them. The ephemeral event is still
 //!    emitted alongside, so live flows keep working without retention.

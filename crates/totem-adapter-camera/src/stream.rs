@@ -2,13 +2,12 @@
 //!
 //! # Why the token is never emitted (invariant 10)
 //!
-//! Invariant 10 of [research/PRIMITIVES.md](../../../research/PRIMITIVES.md) says stream
-//! handles are *redeemed, not carried*: "An event carries a handle id, never a usable token or
-//! URL, so a stored event is not a key." A camera stream is a long-lived capability, and the
-//! event bus is a broadcast medium whose events may be retained, replayed, recorded by a
+//! Stream handles are *redeemed, not carried*: an event carries a handle id, never a usable
+//! token or URL, so a stored event is not a key. A camera stream is a long-lived capability,
+//! and the event bus is a broadcast medium whose events may be retained, replayed, recorded by a
 //! storage adapter and read by agents. Anything put on an event is therefore readable by
 //! every granted subscriber, forever, and `totem-core` stores nothing itself but a recorder
-//! adapter may (principle 8, invariant 11).
+//! adapter may.
 //!
 //! So [`StreamBroker::mint_offer`] mints a short-lived, grant-epoch-bound
 //! [`StreamCapabilityToken`](totem_adapter_sdk::totem_core::StreamCapabilityToken) for **this adapter's own

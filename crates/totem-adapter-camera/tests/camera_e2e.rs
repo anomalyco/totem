@@ -17,7 +17,8 @@
 //!   `camera.stream.request@1`); see `totem_adapter_camera::stream` for that documented gap.
 //! - Invariant 11 — `camera.stream.offer@1` is `ephemeral` and never reaches a `Storage`
 //!   subscriber.
-//! - RULES.md rule 3 — PTZ is a request answered with a correlated response, never a write.
+//! - Acting through requests: PTZ is a request answered with a correlated response, never a
+//!   write.
 //! - Availability — `availability@1` reports `up` after a successful probe and `down` after
 //!   three consecutive failed polls.
 //! - Readiness is never a lie — a backend that cannot be probed never becomes ready.

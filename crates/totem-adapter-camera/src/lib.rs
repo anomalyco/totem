@@ -16,7 +16,7 @@
 //!
 //! # Video never touches the bus
 //!
-//! Invariant 10 of [research/PRIMITIVES.md](../../../research/PRIMITIVES.md) says an event
+//! Stream handles are redeemed, not carried: an event
 //! carries a handle id, never a usable token or URL, so a stored event is not a key. This
 //! adapter therefore mints a short-lived, grant-epoch-bound
 //! [`StreamCapabilityToken`](totem_adapter_sdk::totem_core::StreamCapabilityToken) and keeps it in a bounded
@@ -39,7 +39,7 @@
 //! # Push or pull is hidden
 //!
 //! [`CameraBackend`] is polled internally; whether a vendor pushes analytics or the adapter
-//! polls for them is invisible to flows (Principle 5). A backend that fails to answer never
+//! polls for them is invisible to flows. A backend that fails to answer never
 //! blocks the poll loop and never emits a partial event: every backend call this adapter makes
 //! — the startup probe, the startup and poll-loop stream-source refresh, the poll itself and a
 //! PTZ command — is wrapped in an adapter-side timeout, and a camera that fails

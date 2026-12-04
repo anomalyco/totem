@@ -1,7 +1,7 @@
 //! Per-Thing liveness tracking: `last_seen`, missed intervals and `online` / `stale` /
 //! `offline` classification.
 //!
-//! The tracker is pure in-memory state owned by the adapter (RULES.md rule 6: the core stores
+//! The tracker is pure in-memory state owned by the adapter (the core stores
 //! nothing). It is bounded by [`LivenessPolicy::max_tracked`] and fully deterministic: subjects
 //! are held in a [`BTreeMap`] keyed by subject path, and every returned vector is sorted by
 //! subject path, so no hash iteration order can ever leak into an emitted fact or a bundle.
@@ -368,7 +368,7 @@ impl LivenessTracker {
     ///
     /// The counter is saturating and only ever grows, so a publisher can expose it as a
     /// monotone fact: an eviction silently drops a subject's liveness row, and without this
-    /// counter nothing would say so (RULES.md rule 4). It is not reset by
+    /// counter nothing would say so. It is not reset by
     /// [`LivenessTracker::forget`], which is not an eviction.
     pub fn evicted_total(&self) -> u64 {
         self.evicted_total

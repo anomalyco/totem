@@ -1059,7 +1059,7 @@ impl SseDecoder {
     }
 }
 
-/// Runs a `clock.tick@1`-driven polling loop for an adapter (Principle 5).
+/// Runs a `clock.tick@1`-driven polling loop for an adapter, so a poll looks like a push.
 ///
 /// Subscribes as a passive observer to `clock.tick@1` events matching `clock_glob`
 /// and invokes `on_tick(tick, event)` on each tick until shutdown.

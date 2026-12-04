@@ -1,6 +1,6 @@
 //! Public client-side DTO shapes matching Totem's `/v1/*` HTTP and SSE OpenAPI 3.1 contract.
 //!
-//! Per PRINCIPLES.md Principle 9 ("No UI in the core"), this client never depends on
+//! The core has no UI and every app is a client of its one API, so this client never depends on
 //! `totem-core`; it communicates strictly over Totem's public `/v1/*` HTTP + SSE wire shapes.
 
 use serde::{Deserialize, Serialize};

@@ -1,6 +1,6 @@
 //! `totem-adapter-http`: Clean-room Unified Push Webhook + Clock-Driven Pull Poller Adapter.
 //!
-//! Proves Totem Principle 5 ("Push or pull must not matter"): both inbound HMAC-verified
+//! Proves that push or pull does not matter: both inbound HMAC-verified
 //! HTTP webhooks and outbound `clock.tick@1`-driven HTTP polls normalize through the exact
 //! same [`PayloadMapping`] engine and emit indistinguishable `ExternalUntrusted` Totem
 //! [`totem_adapter_sdk::totem_core::Event`]s, with strict SSRF, redirect, body-size, and replay defenses.

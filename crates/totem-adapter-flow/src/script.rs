@@ -170,7 +170,7 @@ impl ExecutionMode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ScriptStep {
-    /// Submits a derived correlated `Request` (RULES.md Rule 3).
+    /// Submits a derived correlated `Request`; nothing writes another adapter's state.
     EmitRequest {
         target_path: Path,
         schema: SchemaName,

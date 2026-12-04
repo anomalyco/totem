@@ -89,7 +89,7 @@
 //!
 //! # The adapter's own read status
 //!
-//! RULES.md rule 4: if a feature does something, it emits an event saying so. Two things this
+//! If a feature does something, it emits an event saying so. Two things this
 //! codec does would otherwise be silent: a parse that could not read everything, and a poll in
 //! which [`MAX_LIFETIME_EVENTS`] refused a new key — which, for a feed that burns the budget,
 //! suppresses every new event forever with nothing on the bus to say why.
@@ -135,8 +135,8 @@
 //!   everything else a delta needs — the emit grant, schema registration, path registration —
 //!   is bus state the host decides. A failure is a host or bus event, not a feed event.
 //! - **What would bound it durably:** an unmount in the SDK, so an adapter could drop a path and
-//!   its retained fact, plus somewhere to keep the count across runs — a storage adapter, per
-//!   RULES.md rule 6. Neither exists today, so this codec bounds what it can and says so.
+//!   its retained fact, plus somewhere to keep the count across runs — a storage adapter, since
+//!   the core stores nothing. Neither exists today, so this codec bounds what it can and says so.
 //!
 //! Removal has the same shape. Because `Remove` leaves the retained fact in place, a vanished
 //! event would keep asserting its last payload to every later subscriber. So a vanished key

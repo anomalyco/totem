@@ -3,7 +3,7 @@
 //! Strictly implements `totem_adapter_sdk::totem_core::Adapter` against the public `AdapterContext`
 //! API only (zero private core hooks).
 //!
-//! Security & architectural split (Principle 2, Invariant 11, M4):
+//! Security & architectural split (adapters stack, Invariant 11, M4):
 //! - [`RecorderAdapter`] declares `SubscriberClass::Storage` so `totem-core`
 //!   automatically blocks all `ephemeral` schemas even on `/**` AND forces its
 //!   capture route to `RouteRole::Observer` so it never masks `NoRoute`.
@@ -16,7 +16,7 @@
 //!   long-term statistics rollups with identical authorization, scope and
 //!   provenance-taint enforcement.
 //! - Removing [`RecorderAdapter`] cleanly tears down both capture and query
-//!   without affecting core or active Flows (Principle 8).
+//!   without affecting core or active Flows: the core stores nothing.
 //!
 //! # Query responses are ephemeral (H4)
 //!

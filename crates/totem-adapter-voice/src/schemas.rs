@@ -12,7 +12,7 @@
 //!
 //! # Why every voice schema except the explicit opt-in is ephemeral
 //!
-//! [Invariant 11 of `research/PRIMITIVES.md`](../../../research/PRIMITIVES.md) splits
+//! Totem splits
 //! sensitive data into two labels: `ephemeral` means live only and is never delivered to a
 //! storage subscriber, and `private` means never delivered to an LLM adapter unless a grant
 //! names the schema. `totem-core` enforces the `ephemeral` half as a hard invariant: an
@@ -72,7 +72,7 @@
 //!
 //! # Audio never rides the bus
 //!
-//! [Invariant 10 of `research/PRIMITIVES.md`](../../../research/PRIMITIVES.md) says an event
+//! Stream handles are redeemed, not carried: an event
 //! carries a handle id for an out-of-band stream, never a usable token or URL. [`VoiceWake`] and
 //! [`VoiceReply`] therefore carry an [`AudioStreamHandle`] whose bytes live in the bounded
 //! in-process clip store owned by the satellite adapter; the handle is redeemed, not carried.
@@ -1076,7 +1076,7 @@ pub enum ActuateVerb {
 ///
 /// A light, a socket or a fan is the same `Switch`; a dimmer is `Brightness`; a blind or a
 /// garage door is `Cover`; a door lock is `Lock`; anything else is a `Query`. No device word
-/// reaches `totem-core` (RULES.md rule 9).
+/// reaches `totem-core`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IntentAction {

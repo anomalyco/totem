@@ -419,7 +419,7 @@ impl SceneStateCache {
 
     /// Replaces the set of schema names that are never cached.
     ///
-    /// `ephemeral` schemas are live-only (RULES.md Rule 4): caching one would let a
+    /// `ephemeral` schemas are live-only: caching one would let a
     /// later Scene capture republish it inside a non-ephemeral response.
     pub fn set_blocked_schemas(&mut self, schemas: impl IntoIterator<Item = String>) {
         self.blocked_schemas = schemas.into_iter().collect();

@@ -4,7 +4,7 @@
 //! a deterministic manual tick driver for tests and replay workflows.
 //!
 //! Strictly consumes only the public `totem-core` adapter API (`Adapter`,
-//! `AdapterContext`, `AdapterManifest`). Demonstrates Principle 5: scheduled
+//! `AdapterContext`, `AdapterManifest`). Shows that push or pull is hidden: scheduled
 //! pollers subscribe to `clock.tick@1` and emit standard inbound fact events,
 //! keeping push and pull sources indistinguishable to downstream Flows.
 

@@ -16,7 +16,7 @@
 //!
 //! # Privacy: the transcript text leaves this adapter only under an explicit operator decision
 //!
-//! Per [research/PRIMITIVES.md](../../../research/PRIMITIVES.md) invariant 11 a voice transcript
+//! A voice transcript
 //! is `private`: it is never delivered to an LLM adapter unless a grant names the schema, and
 //! that grant is the user's consent. This adapter therefore sends transcript text to the
 //! configured agent fallback only as an explicit [`AgentFallbackRequest`] on the fallback path,

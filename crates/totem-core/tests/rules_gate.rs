@@ -1,6 +1,6 @@
-//! Automated `RULES.md` enforcement gate for `crates/totem-core`:
+//! Automated gate for the core's own rules, in `crates/totem-core`:
 //! 1. ZERO device words in `crates/totem-core/src/**`.
-//! 2. ZERO Rule 10 banned vocabulary (`plugin`, `integration`, `entity`, `device`) in `crates/totem-core/src/**`.
+//! 2. ZERO words outside Totem's vocabulary (`plugin`, `integration`, `entity`, `device`) in `crates/totem-core/src/**`.
 //! 3. ZERO disk I/O (`std::fs`, `tokio::fs`) in `crates/totem-core/src/**`.
 //! 4. ZERO dependencies on any adapter crate in `crates/totem-core/Cargo.toml`.
 //! 5. ZERO storage, HTTP server or UI crate anywhere in the core's normal dependency tree, and
@@ -53,7 +53,7 @@ fn rules_gate_zero_device_words_in_totem_core_src() {
 
     assert!(
         violations.is_empty(),
-        "RULES.md Rule 9 violation — device words found in crates/totem-core/src/**:\n{}",
+        "device words found in crates/totem-core/src/**:\n{}",
         violations.join("\n")
     );
 }
@@ -84,7 +84,7 @@ fn rules_gate_rule_10_vocabulary_in_totem_core_src() {
 
     assert!(
         violations.is_empty(),
-        "RULES.md Rule 10 violation — banned vocabulary in crates/totem-core/src/**:\n{}",
+        "words outside Totem's vocabulary in crates/totem-core/src/**:\n{}",
         violations.join("\n")
     );
 }
@@ -102,7 +102,7 @@ fn rules_gate_core_stores_nothing_on_disk_and_has_no_adapter_deps() {
         for (line_idx, line) in content.lines().enumerate() {
             assert!(
                 !fs_re.is_match(line),
-                "RULES.md Rule 6 violation — disk I/O in {}:{}: {}",
+                "the core stores nothing, but found disk I/O in {}:{}: {}",
                 file.display(),
                 line_idx + 1,
                 line.trim()
@@ -130,13 +130,13 @@ fn rules_gate_core_stores_nothing_on_disk_and_has_no_adapter_deps() {
                     && dep != "totem-adapter"
                     && dep != "totem-server"
                     && dep != "totem-protocol",
-                "RULES.md Enforcement violation — totem-core Cargo.toml:{} must not depend on '{dep}'",
+                "the core depends on no adapter: totem-core Cargo.toml:{} must not depend on '{dep}'",
                 line_idx + 1
             );
             if dep == "tokio" {
                 assert!(
                     !dep_val.contains("\"full\"") && !dep_val.contains("\"fs\""),
-                    "RULES.md Rule 6 violation — totem-core Cargo.toml:{} must not enable tokio 'full' or 'fs' features: {raw_line}",
+                    "the core stores nothing: totem-core Cargo.toml:{} must not enable tokio 'full' or 'fs' features: {raw_line}",
                     line_idx + 1
                 );
             }
@@ -144,8 +144,8 @@ fn rules_gate_core_stores_nothing_on_disk_and_has_no_adapter_deps() {
     }
 }
 
-/// Crates that store data, serve HTTP or draw a UI. The core stores nothing and has no UI
-/// (RULES.md 6 and 9); persistence, the API server and the apps are adapters around it.
+/// Crates that store data, serve HTTP or draw a UI. The core stores nothing and has no UI;
+/// persistence, the API server and the apps are adapters around it.
 const FORBIDDEN_IN_CORE_TREE: &[&str] = &[
     // storage
     "rusqlite", "libsqlite3-sys", "sqlx", "sled", "redb", "diesel", "rocksdb", "heed", "lmdb",
@@ -187,7 +187,7 @@ fn rules_gate_core_pulls_in_no_storage_http_server_or_ui_crate() {
         .collect();
     assert!(
         forbidden.is_empty(),
-        "RULES.md 6 and 9: totem-core must not depend, even transitively, on {forbidden:?}"
+        "the core stores nothing and has no UI: totem-core must not depend, even transitively, on {forbidden:?}"
     );
 }
 

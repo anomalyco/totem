@@ -578,7 +578,7 @@ async fn principle_8_removing_recorder_leaves_core_and_flows_unaffected() {
     assert!(hist.ok);
     assert_eq!(hist.events.len(), 2);
 
-    // Phase 2: Remove the recorder adapter (Principle 8: purely real-time system).
+    // Phase 2: Remove the recorder adapter (a purely real-time system).
     // Stopping RecorderAdapter also cascades cleanly to its linked RecorderQueryAdapter!
     assert!(supervisor.stop_adapter(handle.recorder_principal()));
     tokio::time::sleep(Duration::from_millis(50)).await;

@@ -5,30 +5,30 @@
 //! and optionally `recorder.db`), verifies them, restores them into a fresh directory and prunes
 //! old archives by retention.
 //!
-//! # How it complies with RULES.md
+//! # How it follows Totem's rules for adapters
 //!
-//! - **Adapter first (rule 1).** Everything here is a plain adapter built only from the public
+//! - **Adapter first.** Everything here is a plain adapter built only from the public
 //!   `totem-core` adapter API through `totem-adapter-sdk`. There are no private hooks and no
 //!   privileged code path; the crate adds no core primitive.
-//! - **Removable, but never locked out (rule 2).** The crate is a standalone workspace member.
+//! - **Removable, but never locked out.** The crate is a standalone workspace member.
 //!   Removing it removes backups, nothing else: no other adapter and no core type depends on it.
-//! - **Act through requests (rule 3).** The adapter never writes another adapter's state. It
+//! - **Act through requests.** The adapter never writes another adapter's state. It
 //!   answers four requests — `backup.create.request@1`, `backup.list.request@1`,
 //!   `backup.verify.request@1` and `backup.restore.request@1` — and emits `backup.status@1`
 //!   facts plus correlated responses. Nothing is written outside the configured source root
 //!   (read-only), the backup store and an explicitly requested restore target, and a restore is
 //!   refused outright until an operator configures at least one restore root.
-//! - **Everything is observable, except what must not be kept (rule 4).** Secrets never travel on
+//! - **Everything is observable, except what must not be kept.** Secrets never travel on
 //!   the bus. Requests carry only an opaque `key_id` string; passphrase material is resolved
 //!   inside the adapter through a [`PassphraseSource`] (environment variable, mode-0600 file or
 //!   in-memory for tests) and never appears in an event, a response, a log line or an error
 //!   message. The manifest declares `SecretMode::DirectLocalOnly` for each configured key id -
 //!   the adapter really does resolve raw passphrase bytes in its own process, so declaring an
 //!   opaque handle would understate its access - together with `egress_none()`.
-//! - **Permissions are grants (rule 7).** The adapter declares its schemas, its emitted and
+//! - **Permissions are grants.** The adapter declares its schemas, its emitted and
 //!   accepted schemas, its owned prefix and its sandbox capabilities in its manifest; every
 //!   request still passes the core grant check.
-//! - **Clean room (rule 11).** All code is original. The container format, key derivation and
+//! - **Clean room.** All code is original. The container format, key derivation and
 //!   AEAD choices follow published specifications: Argon2id (RFC 9106), ChaCha20-Poly1305
 //!   (RFC 8439), SHA-256 (FIPS 180-4) and the OWASP Argon2id baseline parameters.
 //!

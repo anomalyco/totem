@@ -1,5 +1,5 @@
 //! Removable `VaultAdapter` implementing `totem_core::Adapter` using strictly
-//! the public `totem-core` API (Principle 8: core bus never holds credentials).
+//! the public `totem-core` API (the core bus never holds credentials).
 
 use std::sync::Arc;
 
@@ -82,7 +82,7 @@ impl VaultAuditSink for BusAuditSink {
 ///
 /// Holds sealed secrets in its private [`VaultStore`] and mediates outbound HTTP/HMAC
 /// operations through its [`EgressBroker`]. Removing this adapter leaves `totem-core`
-/// completely unaffected (RULES.md Rule 2).
+/// completely unaffected.
 pub struct VaultAdapter {
     manifest: AdapterManifest,
     store: Arc<VaultStore>,

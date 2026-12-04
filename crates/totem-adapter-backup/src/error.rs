@@ -3,7 +3,7 @@
 //! Every failure mode of the backup pipeline is one [`BackupError`] variant with a stable
 //! snake_case [`BackupError::code`] that travels in `adapter.error@1` responses. Messages are
 //! deliberately free of secret material: passphrase bytes, derived keys and plaintext never
-//! appear in an error string (RULES.md rule 4).
+//! appear in an error string.
 
 use totem_adapter_sdk::SdkError;
 

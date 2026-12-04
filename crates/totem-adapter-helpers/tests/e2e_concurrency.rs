@@ -659,7 +659,7 @@ async fn a_brightness_fan_out_skips_members_without_a_level() {
 #[tokio::test]
 async fn helpers_start_on_a_bus_that_has_no_sdk_schemas_registered() {
     // The helpers adapter registers every schema it emits or requests, so it must start even
-    // when nothing else on the bus has registered switch@1 yet (RULES.md rule 2).
+    // when nothing else on the bus has registered switch@1 yet.
     use totem_core::{EventBus, Path, PrincipalId, Supervisor};
 
     let bus = EventBus::new("bare-bus");

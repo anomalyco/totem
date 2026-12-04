@@ -39,8 +39,8 @@
 //!   that declares it, and name [`build_media_http_adapter`] as the way to build it;
 //! - [`build_media_http_adapter`] is the only path that egresses, and it installs the widened
 //!   manifest in the supervisor *and* binds the same value into the transport, so the
-//!   capability the egress broker enforces is the capability the host declared (RULES.md
-//!   rule 7: no feature bypasses the grant check).
+//!   capability the egress broker enforces is the capability the host declared (no
+//!   feature bypasses the grant check).
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError};
@@ -793,7 +793,7 @@ impl MediaEgress {
 /// `StreamInterpreter` builds its manifest from `StreamBindings`, which can express bus grants
 /// but no sandbox capability, so an interpreter-driven adapter always installs
 /// `EgressRule::None` and no secret. A transport that egresses under a *wider* manifest than
-/// the one the supervisor installed would break RULES.md rule 7 — sandbox capabilities are
+/// the one the supervisor installed would break the grant rule — sandbox capabilities are
 /// declared in the manifest the host installs, and no feature bypasses the grant check — and
 /// would be invisible to a capability-diff gate.
 ///

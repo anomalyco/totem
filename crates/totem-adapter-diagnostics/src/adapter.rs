@@ -66,7 +66,7 @@
 //!   a privacy filter (see [`crate::redact`]). Treat a grant on the health Thing or on the
 //!   export Request as sensitive, exactly like a grant on the paths it summarises.
 //! - **Ephemeral schemas are never tracked and never counted.** Facts of an `ephemeral` schema
-//!   are live-only (RULES.md rule 4); this adapter skips them entirely, so no path, id, schema
+//!   are live-only; this adapter skips them entirely, so no path, id, schema
 //!   name or timing derived from them is republished or exported. When the schema list cannot be
 //!   read, the adapter fails closed and observes nothing until a refresh succeeds.
 //!
@@ -261,7 +261,7 @@ impl DiagnosticsConfig {
 
 /// Shared state of the running diagnostics adapter.
 ///
-/// All state is in-memory and owned by this adapter (RULES.md rule 6). Locks are
+/// All state is in-memory and owned by this adapter: the core stores nothing. Locks are
 /// [`parking_lot::Mutex`] and are never held across an `await`. Lock order, whenever two locks
 /// are held at once, is `tracker` then `pending` then `telemetry`.
 pub struct DiagnosticsState {

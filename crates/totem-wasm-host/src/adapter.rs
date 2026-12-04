@@ -1,6 +1,6 @@
 //! `WasmAdapter`: wraps a compiled sandboxed WASM adapter as a standard `totem_core::Adapter`.
 //!
-//! Strictly consumes only the public `totem-core` API (RULES.md Rule 1) and enforces:
+//! Strictly consumes only the public `totem-core` API, like any adapter, and enforces:
 //! - Exfiltration Triangle validation before instantiation
 //! - Shutdown racing on `call_init` and `call_on_event`
 //! - Poison-pill resilience (bounded retry + ack/drop + clean sandbox re-instantiation

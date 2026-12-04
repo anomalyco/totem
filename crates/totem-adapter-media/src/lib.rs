@@ -45,7 +45,7 @@
 //! prefix, carrying how many players the frame reported and published, how much of the
 //! lifetime player budget is spent, and how the transport is doing. A source that burns the
 //! budget, or an endpoint that keeps failing, is therefore a fact on the bus rather than
-//! silence — RULES.md rule 4, "everything is observable". The payload is counts and booleans
+//! silence: everything is observable. The payload is counts and booleans
 //! only; no vendor text ever reaches it.
 //!
 //! # Egress

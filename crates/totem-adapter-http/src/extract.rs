@@ -1,7 +1,7 @@
 //! Shared JSON field extraction & Event normalization engine.
 //!
 //! Used identically by BOTH the inbound HTTP Webhook receiver and the clock-driven
-//! HTTP Poller so Flows cannot distinguish push from pull (Principle 5).
+//! HTTP Poller so Flows cannot distinguish push from pull.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -132,7 +132,7 @@ impl NormalizedObservation {
     /// `Origin::ExternalUntrusted` provenance (Invariant 9).
     ///
     /// Both webhook push and clock-driven poll construct Events exclusively through this
-    /// method so downstream Flows can never tell which transport produced them (Principle 5),
+    /// method so downstream Flows can never tell which transport produced them,
     /// while `totem-core`'s tainted-LLM guard always protects downstream physical actions.
     pub fn into_event(self, thing_id: ThingId, path: Path, emitter: PrincipalId) -> Event {
         let mut ev = Event::fact(

@@ -5,12 +5,11 @@
 //!
 //! A camera speaks several dialects (ONVIF over SOAP, a vendor cloud API, a local bridge).
 //! [`CameraBackend`] is the one narrow surface the adapter talks to, so a new dialect is a new
-//! backend rather than a change to the adapter, the schemas or the core (RULES.md rule 2:
-//! "Can it be built as a new adapter?").
+//! backend rather than a change to the adapter, the schemas or the core.
 //!
 //! # Push or pull is hidden
 //!
-//! Principle 5 of [PRINCIPLES.md](../../../PRINCIPLES.md) says push or pull must not matter:
+//! Push or pull must not matter:
 //! flows never know whether a source pushed or was polled. A backend is therefore *polled*
 //! ([`CameraBackend::poll_events`]) even when the vendor pushes analytics to us: a push is
 //! buffered inside the backend and handed over on the next poll, exactly like a polled source.
@@ -630,8 +629,7 @@ pub trait CameraBackend: Send + Sync + 'static {
     ///
     /// Defaults to `false`. [`crate::adapter::CameraAdapter::new`] refuses a backend that
     /// returns `true` unless [`crate::adapter::CameraAdapterConfig::camera_secret_handle`] is
-    /// declared, so raw secret material is always flagged in the manifest (PRIMITIVES
-    /// decision 6).
+    /// declared, so raw secret material is always flagged in the manifest.
     fn holds_direct_secret(&self) -> bool {
         false
     }

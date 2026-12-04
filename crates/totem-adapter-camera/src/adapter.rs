@@ -8,7 +8,7 @@
 //!
 //! - **Thing**: exactly one, mounted at [`CameraAdapterConfig::path`], for example
 //!   `/home/cameras/camera_1`. A camera is not a special device type in the core; it is a Thing
-//!   that speaks a set of schemas (Principle 6).
+//!   that speaks a set of schemas.
 //! - **Schema**: `camera.info@1` (retained state), `camera.stream.request@1` and
 //!   `ptz.request@1` (requests), `camera.stream.offer@1` and `ptz.response@1` (answers), and
 //!   `motion@1`, `detection@1`, `doorbell.ring@1` (events). No camera word ever enters
@@ -31,7 +31,7 @@
 //!   needs its own CIDR in that list, and the manifest the capability-diff gate reviews must
 //!   say so. An ONVIF backend that holds a raw Basic-auth password MUST be paired with
 //!   [`CameraAdapterConfig::camera_secret_handle`], which declares `secret_mode: direct` so
-//!   the raw secret material is flagged at install (PRIMITIVES decision 6). Both pairings are
+//!   the raw secret material is flagged at install. Both pairings are
 //!   enforced, not documented: [`CameraAdapter::new`] refuses a backend whose
 //!   [`CameraBackend::egress_rule`] is wider than the manifest rule and refuses a backend whose
 //!   [`CameraBackend::holds_direct_secret`] is `true` with no secret handle declared.
@@ -60,7 +60,7 @@
 //! # Push or pull is hidden
 //!
 //! The backend is polled on an interval inside the adapter. Whether a vendor pushes analytics
-//! or the adapter has to ask for them is invisible to flows and to other adapters (Principle 5):
+//! or the adapter has to ask for them is invisible to flows and to other adapters:
 //! both produce the same Facts on the same Thing. A poll that fails is logged and retried on
 //! the next tick; a poll never emits a partial event and never stops the loop. Every backend
 //! call this adapter makes — the startup probe, the startup and poll-loop stream-source
@@ -81,7 +81,7 @@
 //!
 //! # Requests, not writes
 //!
-//! Nothing here writes another adapter's state (RULES.md rule 3). PTZ is a request: the caller
+//! Nothing here writes another adapter's state. PTZ is a request: the caller
 //! emits `ptz.request@1`, this adapter answers with `ptz.response@1` saying the camera accepted
 //! the command, and the media proxy answers stream requests with an offer rather than by
 //! handing out a URL.
@@ -257,7 +257,7 @@ pub struct CameraAdapterConfig {
     /// Opaque handle of the camera credential this adapter's backend holds, when it holds one.
     ///
     /// Declared in the manifest as `SecretMode::DirectLocalOnly`, which is what flags raw
-    /// secret material at install and in the capability-diff gate (PRIMITIVES decision 6). An
+    /// secret material at install and in the capability-diff gate. An
     /// ONVIF backend configured with a username and password MUST be paired with this
     /// declaration. The handle is an opaque name, never the credential itself.
     pub camera_secret_handle: Option<String>,
@@ -391,7 +391,7 @@ impl CameraAdapterConfig {
     /// The handle must be a short opaque token: 1 to [`MAX_SECRET_HANDLE_LEN`] bytes of
     /// printable ASCII with no space and no control character. It is declared in the manifest
     /// as `SecretMode::DirectLocalOnly`, which is what flags raw secret material at install and
-    /// in the capability-diff gate (PRIMITIVES decision 6). An ONVIF backend configured with a
+    /// in the capability-diff gate. An ONVIF backend configured with a
     /// username and password MUST be paired with this declaration; the handle is a name, never
     /// the credential itself.
     pub fn with_camera_secret_handle(mut self, handle: impl Into<String>) -> CameraResult<Self> {
@@ -644,7 +644,7 @@ impl CameraAdapter {
     ///   is always accepted.
     /// - **Secrets.** A backend whose [`CameraBackend::holds_direct_secret`] is `true` holds raw
     ///   secret material, so [`CameraAdapterConfig::camera_secret_handle`] must be declared;
-    ///   otherwise the manifest would not flag `secret_mode: direct` (PRIMITIVES decision 6).
+    ///   otherwise the manifest would not flag `secret_mode: direct`.
     ///
     /// Neither refusal message names a CIDR, a host or any credential.
     pub fn new(

@@ -11,8 +11,6 @@
 //!
 //! # The invariants it implements
 //!
-//! Everything below is [research/PRIMITIVES.md](../../../research/PRIMITIVES.md):
-//!
 //! - **Invariant 9 (provenance).** A voice satellite is registered as
 //!   `PrincipalKind::ExternalUntrusted`, because "a shared tablet or an unrecognised voice
 //!   is not" an authenticated person. Every event it causes is therefore stamped

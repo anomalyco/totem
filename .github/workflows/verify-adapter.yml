@@ -893,9 +893,8 @@ jobs:
     needs: verify
     # Elevated job: it mints an OIDC token, so it must never attest code that nobody has
     # reviewed. It runs only for release events. Pull-request and push artifacts are verified by
-    # every gate in the verify job but deliberately not attested: agents push straight to dev
-    # during research (see AGENTS.md), so a push artifact is unreviewed, and a pull request is
-    # unreviewed by definition. workflow_dispatch is excluded for the same reason: the
+    # every gate in the verify job but deliberately not attested: commits reach dev without
+    # review, so a push artifact is unreviewed, and a pull request is unreviewed by definition. workflow_dispatch is excluded for the same reason: the
     # capability-diff gate has no review context on an arbitrary ref.
     if: github.event_name == 'release'
     runs-on: ubuntu-latest

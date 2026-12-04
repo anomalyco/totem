@@ -10,7 +10,7 @@
 //!
 //! # Why it is shaped this way
 //!
-//! A camera is a Thing like any other (Principle 6: generalise to things), so its capabilities
+//! A camera is a Thing like any other, so its capabilities
 //! are schemas, not a device type in the core. Video itself never travels on the bus: an offer
 //! carries a handle id that a granted principal redeems out of band at `totem-media-proxy`
 //! (Invariant 10). Capability summaries are `retained` so a late subscriber learns what a
@@ -41,9 +41,9 @@
 //!
 //! # Privacy: `detection@1` and `doorbell.ring@1` are private-class by convention
 //!
-//! Invariant 11 of [research/PRIMITIVES.md](../../../research/PRIMITIVES.md) names camera
-//! events as `private`: "never delivered to an LLM adapter unless a grant names the schema,
-//! and that grant is the user's consent". **`totem-core`'s [`Schema`] has no `private` flag
+//! Camera events are sensitive and belong in the `private` class: never delivered to an LLM
+//! adapter unless a grant names the schema, and that grant is the user's consent.
+//! **`totem-core`'s [`Schema`] has no `private` flag
 //! today**, so this crate cannot express that label. Two consequences, both of which an
 //! operator must know:
 //!

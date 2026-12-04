@@ -1,6 +1,6 @@
 //! End-to-end integration tests for `totem-adapter-http` against a local `axum` mock server.
 //!
-//! Proves Totem Principle 5 ("Push or pull must not matter") AND Fable 5.2 security
+//! Proves that push or pull does not matter AND Fable 5.2 security
 //! hardening: timestamped HMAC + replay rejection, SSRF/redirect/body-size blocking,
 //! manifest secret declarations, and `ExternalUntrusted` taint propagation blocking
 //! downstream `deny_tainted_llm` requests.
@@ -391,7 +391,7 @@ async fn principle_5_webhook_push_and_clock_poll_produce_indistinguishable_event
     let pull_event = recv_event(&readings_sub, Duration::from_secs(2)).await;
     let pull_alert = recv_event(&alerts_sub, Duration::from_secs(2)).await;
 
-    // D. Assert Principle 5 AND Invariant 9:
+    // D. Assert push equals pull AND Invariant 9:
     //    Push and Pull events are INDISTINGUISHABLE and BOTH carry ExternalUntrusted provenance!
     assert_eq!(push_event.schema, pull_event.schema);
     assert_eq!(push_event.payload, pull_event.payload);

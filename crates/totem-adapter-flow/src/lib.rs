@@ -515,7 +515,7 @@ impl FlowEngineAdapter {
             bus_grants.push(g);
         }
 
-        // Declare every management schema in the manifest (RULES.md: an adapter ships a
+        // Declare every management schema in the manifest (an adapter ships a
         // manifest with its schemas, grants and sandbox capabilities): requests are
         // accepted, responses are emitted.
         let mut schemas_accepted = Vec::new();
@@ -1436,7 +1436,7 @@ impl Drop for RunDoneGuard {
 }
 
 /// Emits the `flow.script.run@1` observability fact for a finished Script run
-/// (RULES.md Rule 4: if a feature does something, it emits an event saying so).
+/// (if a feature does something, it emits an event saying so).
 fn emit_script_run_fact(
     ctx: &AdapterContext,
     spec: &FlowSpec,
@@ -2444,7 +2444,7 @@ impl Adapter for FlowEngineAdapter {
             DeliveryClass::Reliable { capacity: 128 },
         );
 
-        // `ephemeral` schemas are live-only (RULES.md Rule 4): never cache them, or a
+        // `ephemeral` schemas are live-only: never cache them, or a
         // later Scene capture would republish them inside a non-ephemeral response.
         let ephemeral_schemas: Vec<String> = ctx
             .mint_stream_token(

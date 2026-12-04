@@ -1,6 +1,6 @@
 //! Adapter-owned HomeKit pairing and AID persistence store.
 //!
-//! Strictly obeys Totem Principle 8 & Rule 6: **zero secrets or pairing keys ever
+//! The core knows and stores nothing: **zero secrets or pairing keys ever
 //! enter `totem-core`**. All Ed25519 long-term keys, setup codes, paired Apple Home
 //! controller records, and stable `ThingId -> AID` assignments live exclusively
 //! inside the adapter-owned `PairingStore`.

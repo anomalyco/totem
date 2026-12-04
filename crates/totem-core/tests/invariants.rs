@@ -1,4 +1,4 @@
-//! Comprehensive test suite covering all 11 invariants from `research/PRIMITIVES.md`
+//! Comprehensive test suite covering the core's numbered invariants (listed below)
 //! plus all security hardening requirements:
 //! - Invariant 1: Immutable ThingId + PathTree aliases, rename vs replace_hardware
 //! - BusAction::Mount checked on BOTH source and destination (blocks aliasing into /guest/**)

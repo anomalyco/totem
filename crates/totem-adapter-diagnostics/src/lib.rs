@@ -23,29 +23,29 @@
 //! - **Ephemeral schemas are never observed.** Facts of an `ephemeral` schema are skipped, so
 //!   their paths and activity timing never reach a health fact, a counter or a bundle.
 //!
-//! # RULES.md compliance
+//! # How it follows Totem's rules for adapters
 //!
-//! - **Adapter first (rule 1).** This crate is an ordinary adapter built only from the public
+//! - **Adapter first.** This crate is an ordinary adapter built only from the public
 //!   `totem-adapter-sdk` / `totem-core` API; there is no privileged path for it.
-//! - **Removable, but never locked out (rule 2).** Removing this adapter removes health facts
+//! - **Removable, but never locked out.** Removing this adapter removes health facts
 //!   and support bundles and nothing else; the core and every other adapter keep working.
-//! - **Act through requests (rule 3).** It writes no other adapter's state. Its only inbound
+//! - **Act through requests.** It writes no other adapter's state. Its only inbound
 //!   control surface is its own `diagnostics.export.request@1` Request.
-//! - **Everything is observable, except what must not be kept (rule 4).** Health changes are
+//! - **Everything is observable, except what must not be kept.** Health changes are
 //!   emitted as facts; secrets are never carried by an event and never exported.
-//! - **Push or pull is hidden (rule 5).** Health facts are produced identically whether a
+//! - **Push or pull is hidden.** Health facts are produced identically whether a
 //!   source pushes or is polled; nothing downstream can tell.
-//! - **The core stores nothing (rule 6).** All tracking state lives in this adapter's memory.
-//! - **Permissions are grants (rule 7).** Its manifest declares a `/**` receive grant for the
+//! - **The core stores nothing.** All tracking state lives in this adapter's memory.
+//! - **Permissions are grants.** Its manifest declares a `/**` receive grant for the
 //!   passive observer and no network egress at all.
-//! - **Clean room (rule 11).** All code here is original; no code was copied from any other
+//! - **Clean room.** All code here is original; no code was copied from any other
 //!   project.
-//! - **Public by default (rule 12).** The bundle carries no secrets, no tokens and no host file
+//! - **Public by default.** The bundle carries no secrets, no tokens and no host file
 //!   paths. It does carry Totem paths, schema names and Thing identifiers, which are chosen by
 //!   the operator and may name people, rooms or devices, so the bundle is not free of personal
 //!   data. A receive grant on the health Thing, or a grant to send the export request, discloses
 //!   bus-wide path metadata and must be treated as sensitive. The schema name `device.health@1`
-//!   is a deliberate exception to rule 10's vocabulary, recorded in [`schemas`].
+//!   is a deliberate exception to Totem's vocabulary, recorded in [`schemas`].
 //!
 //! # Modules
 //!

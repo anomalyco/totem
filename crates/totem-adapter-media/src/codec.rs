@@ -70,7 +70,7 @@
 //!    `A::State::default()` on every run, so a restarted adapter believes it has mounted
 //!    nothing while the bus still holds every path its previous run registered.
 //! 3. **A new process.** The state is a value, not a store: nothing in this crate persists it,
-//!    and RULES.md rule 6 says the core stores nothing either.
+//!    and the core stores nothing either.
 //!
 //! So the bound holds *within one uninterrupted interpreter run on the happy path*, while the
 //! thing it protects — the number of paths registered in `totem-core` — lives for the process

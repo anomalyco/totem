@@ -20,8 +20,8 @@
 //! invisible on the bus. [`media_status_json_schema`] and [`MediaStatusState`] are the second
 //! schema this module owns, `media.status@1`: **the adapter's own view of its transport, not a
 //! player**. It carries no vendor text at all — only counts and booleans the codec computed
-//! itself — and it is what makes the budget and the transport health observable (RULES.md
-//! rule 4: if a feature does something, it emits an event saying so).
+//! itself — and it is what makes the budget and the transport health observable (if a
+//! feature does something, it emits an event saying so).
 //!
 //! # Untrusted text is data
 //!

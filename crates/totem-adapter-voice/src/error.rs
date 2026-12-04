@@ -14,10 +14,9 @@
 //! - **Invariant 9 (provenance is never laundered).** A refusal by [`VoiceError::GuardRefused`]
 //!   is a typed failure, not a silent downgrade: an unverified speaker's request for a critical
 //!   target fails loudly instead of being quietly treated as an ordinary request.
-//! - **RULES.md rule 4 (everything is observable, except what must not be kept).** Validation
+//! - **Everything is observable, except what must not be kept.** Validation
 //!   failures are [`VoiceError::InvalidPayload`] and are reported, never silently repaired:
 //!   nothing is truncated into a value that would then be used for a security decision.
-//!   `RULES.md` has no separate "reject, never silently repair" rule; this is the closest one.
 //! - This module never panics: every variant is data, and the conversion from
 //!   [`totem_adapter_sdk::SdkError`] and [`totem_adapter_sdk::totem_core::CoreError`] is derived, not hand-rolled.
 

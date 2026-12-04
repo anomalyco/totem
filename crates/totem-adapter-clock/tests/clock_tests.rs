@@ -237,7 +237,7 @@ async fn interval_schedule_emits_periodic_ticks_and_stops_cleanly() {
     assert!(sub.try_recv().is_none(), "no ticks after clock adapter removal");
 }
 
-/// Sample scheduled poller Adapter demonstrating Principle 5:
+/// Sample scheduled poller Adapter showing that a poll looks like a push:
 /// subscribes to `clock.tick@1` and emits standard `reading@1` inbound facts.
 struct ScheduledPollerAdapter {
     manifest: AdapterManifest,

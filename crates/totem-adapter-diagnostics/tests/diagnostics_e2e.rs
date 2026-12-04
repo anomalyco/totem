@@ -830,7 +830,7 @@ async fn the_wire_payload_is_the_gated_redacted_document() {
     harness.shutdown();
 }
 
-/// Facts of an `ephemeral` schema are live-only (RULES.md rule 4): this adapter must never track
+/// Facts of an `ephemeral` schema are live-only: this adapter must never track
 /// them, never count them and never export a row for them.
 #[tokio::test]
 async fn ephemeral_schema_facts_are_never_tracked_or_counted() {

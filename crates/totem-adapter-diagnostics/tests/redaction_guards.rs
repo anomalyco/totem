@@ -39,8 +39,8 @@
 //! 14. The eviction counter is exported in `system.health@1` and defaults to `0`, so a payload
 //!     produced before it existed still deserialises.
 //!
-//! RULES.md rule 4 ("everything is observable, except what must not be kept") and rule 12
-//! ("public by default") are what these guards defend.
+//! These guards defend two rules: everything is observable except what must not be kept, and
+//! the repository and what it exports are public by default.
 //!
 //! Every planted secret is a synthetic or documentation value: no real credential, no personal
 //! data, no local machine path. Addresses use the documentation ranges `192.0.2.0/24`,
@@ -1597,7 +1597,7 @@ fn a_bundle_carries_only_allowlisted_metadata() {
 
 #[test]
 fn the_eviction_counter_is_exported_and_defaults_to_zero() {
-    // RULES.md rule 4: a subject leaving the watchdog through eviction must stay observable.
+    // A subject leaving the watchdog through eviction must stay observable.
     let mut health = system();
     health.evicted_subjects = 3;
     let built = build_bundle(

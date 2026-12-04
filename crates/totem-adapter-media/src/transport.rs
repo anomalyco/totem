@@ -167,7 +167,7 @@ pub trait MediaTransport: Send + Sync + 'static {
     /// [`build_media_interpreter`](crate::host::build_media_interpreter): it would egress under
     /// a manifest bound separately, and nothing in the manifest the host installed would say
     /// so. Declaring it here is what lets that combination be *refused* rather than merely
-    /// discouraged — see RULES.md rule 7, "no feature bypasses the grant check".
+    /// discouraged : no feature bypasses the grant check.
     ///
     /// It is `false` by default, which is right for a transport that performs no I/O of its
     /// own (the mock, an in-process bridge). [`HttpJsonMediaTransport`] sets it to `true`,

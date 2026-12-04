@@ -7,14 +7,14 @@
 //!
 //! # Why audio bytes never travel on the bus
 //!
-//! Invariant 10 of `research/PRIMITIVES.md` says an event carries a handle id, never a usable
+//! Stream handles are redeemed, not carried: an event carries a handle id, never a usable
 //! token or URL, so a stored event is not a key. Camera frames obey the same rule: the bus
 //! routes a handle, and the bytes are redeemed out of band by a granted principal. Audio is at
 //! least as sensitive as video — it is a recording of a room and of the people in it — so this
 //! adapter applies the identical posture. A `voice.wake@1` payload is small, structured and
 //! free of audio; the bytes live in a bounded in-process [`AudioClipStore`] and are handed out
 //! once, in process, through [`AudioClipStore::take`]. Nothing here writes to disk: the core
-//! stores nothing (principle 8) and a satellite must not become a recorder by accident.
+//! stores nothing and a satellite must not become a recorder by accident.
 //!
 //! # Why the satellite is `ExternalUntrusted`
 //!
@@ -72,7 +72,7 @@
 //!
 //! # Removability
 //!
-//! Per `RULES.md` rule 2 this adapter is removable: it is an ordinary adapter built from the
+//! This adapter is removable: it is an ordinary adapter built from the
 //! public SDK, it owns no core state, and deleting it leaves the bus, the other adapters and
 //! the other three voice stages untouched. A flow that routes `voice.wake@1` simply stops
 //! receiving wakes; nothing in the core depends on a satellite existing.
@@ -91,8 +91,7 @@
 //! # Clean room
 //!
 //! Nothing here is copied from another project. The wake-word stage is modelled only on
-//! Totem's own primitives; the handle-out-of-band pattern follows Invariant 10 of
-//! `research/PRIMITIVES.md`.
+//! Totem's own primitives; the handle is redeemed out of band, never carried.
 
 use std::collections::VecDeque;
 use std::fmt;

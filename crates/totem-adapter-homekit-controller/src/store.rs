@@ -1,6 +1,6 @@
 //! Adapter-owned controller-side HomeKit pairing store.
 //!
-//! Strictly honours Totem Principle 8 / Rule 6: **zero secrets ever enter
+//! The core knows and stores nothing: **zero secrets ever enter
 //! `totem-core`**. The Controller's Ed25519 long-term secret key
 //! (`ControllerLTSK`), every learned accessory LTPK and configuration mapping
 //! live exclusively inside this crate.

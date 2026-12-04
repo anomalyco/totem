@@ -1,5 +1,5 @@
-//! Adversarial security regression test suite covering EVERY finding from
-//! `research/reviews/2026-12-01-d2b2c8c.md`:
+//! Adversarial security regression test suite covering EVERY finding of the 2026-12-01
+//! security review of core commit d2b2c8c:
 //! C1, C2, C3, C4, C5, H1, H2, H3, H4, H5, M1, M2, M3, M4, M5, M6, M8, M9.
 
 use std::sync::Arc;

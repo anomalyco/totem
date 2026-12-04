@@ -27,7 +27,6 @@ totem-data/
 *.totembak
 
 # Not needed to build or run the hub.
-research/
 docs/
 
 # Editor and OS noise.

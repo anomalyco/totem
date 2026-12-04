@@ -130,7 +130,7 @@
 //! be paired with
 //! [`CameraAdapterConfig::camera_secret_handle`](crate::adapter::CameraAdapterConfig::camera_secret_handle)
 //! so the manifest declares `secret_mode: direct` and the raw secret material is flagged at
-//! install (PRIMITIVES decision 6); [`CameraBackend::holds_direct_secret`] reports that this
+//! install; [`CameraBackend::holds_direct_secret`] reports that this
 //! backend holds one, and
 //! [`CameraAdapter::new`](crate::adapter::CameraAdapter::new) refuses the pairing when the
 //! handle is missing.
@@ -575,7 +575,7 @@ impl OnvifBackend {
     ///
     /// A backend that holds a raw Basic-auth password must also be paired with
     /// [`CameraAdapterConfig::camera_secret_handle`](crate::adapter::CameraAdapterConfig::camera_secret_handle)
-    /// so the manifest declares `secret_mode: direct` (PRIMITIVES decision 6).
+    /// so the manifest declares `secret_mode: direct`.
     pub fn from_adapter_config(
         adapter: &CameraAdapterConfig,
         onvif: OnvifConfig,

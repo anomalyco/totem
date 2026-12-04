@@ -107,7 +107,8 @@ const FORBIDDEN_PURE_PATH_CRATES: &[&str] = &[
     "tracing",
 ];
 
-/// Device words banned by `RULES.md` rule 9 (kept aligned with `totem-core/tests/rules_gate.rs`).
+/// Device words, which belong in schemas and adapters, never in the pure algebra (kept aligned
+/// with `totem-core/tests/rules_gate.rs`).
 const FORBIDDEN_DEVICE_WORDS: &[&str] = &[
     "light",
     "bulb",
@@ -487,7 +488,7 @@ fn pure_source_has_no_device_words() {
 
     assert!(
         violations.is_empty(),
-        "RULES.md rule 9 violation — device words found in crates/totem-adapter-sdk/src/pure/** \
+        "device words found in crates/totem-adapter-sdk/src/pure/** \
          (note: use neutral names like 'zones/unit-1'):\n{}",
         violations.join("\n")
     );

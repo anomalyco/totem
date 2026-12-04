@@ -1,5 +1,5 @@
-//! Regression tests for every finding in
-//! `research/reviews/2026-12-02-relay-2fb8b05.md`.
+//! Regression tests for every finding of the 2026-12-02 security review of relay commit
+//! 2fb8b05.
 //!
 //! Each test here names the finding it pins down and reproduces the original attack, then
 //! proves it no longer works. They run against the real components: a real `totem-server`, a

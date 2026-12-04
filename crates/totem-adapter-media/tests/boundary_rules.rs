@@ -173,7 +173,8 @@ fn every_source_file_is_present_and_carries_no_legacy_adapter_stack() {
     }
 }
 
-/// The words RULES.md rule 10 forbids, built from fragments so this audit file does not itself
+/// Words Totem does not use for its own concepts (it says adapter, flow, thing, event, path,
+/// schema, route and grant), built from fragments so this audit file does not itself
 /// contain them (the rule applies to `tests/` too).
 ///
 /// The vocabulary is adapter, flow, thing, event, path, schema, route and grant. The one
@@ -227,7 +228,7 @@ fn the_vocabulary_stays_the_one_the_rules_name() {
                     continue;
                 }
                 panic!(
-                    "{label}:{} must not use a word RULES.md rule 10 forbids ({word:?}):\n    {}",
+                    "{label}:{} must not use a word outside Totem's vocabulary ({word:?}):\n    {}",
                     number + 1,
                     raw_line.trim()
                 );

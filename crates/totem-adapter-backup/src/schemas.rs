@@ -23,7 +23,7 @@
 //! client that sends a response back, or a future response field, must never be rejected because
 //! of this guard.
 //!
-//! Secrets never appear in any of these payloads (RULES.md rule 4): a request carries only an
+//! Secrets never appear in any of these payloads: a request carries only an
 //! opaque `key_id`, never passphrase material.
 
 use chrono::{DateTime, Utc};
@@ -387,7 +387,7 @@ pub fn backup_status_schema() -> Schema {
 /// Payload of a `backup.create.request@1` request.
 ///
 /// Only the opaque `key_id` travels on the bus; the passphrase itself is resolved inside the
-/// adapter (RULES.md rule 4).
+/// adapter.
 ///
 /// Unknown fields are rejected, so a misspelled option fails the request instead of being
 /// silently dropped.

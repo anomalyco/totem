@@ -432,7 +432,7 @@ impl<S> AdapterRuntime<S> {
         outcome
     }
 
-    /// Convenience observer subscription for `clock.tick@1` events (Principle 5 polling).
+    /// Convenience observer subscription for `clock.tick@1` events, so a poll looks like a push.
     pub fn subscribe_clock_ticks(&self, path_glob: impl AsRef<str>) -> SdkResult<Subscription> {
         self.subscribe_observer(
             path_glob,

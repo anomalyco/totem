@@ -7,12 +7,12 @@
 //!
 //! # Design rules honoured here
 //!
-//! - **Adapter first** (RULES.md rule 1): only the public `totem-core` Adapter API is used;
+//! - **Adapter first**: only the public `totem-core` Adapter API is used;
 //!   hardware work is delegated to the feature adapters through pluggable pairers.
 //! - **Hardware pairing never puts a credential on the bus.** Hue link-button and Lutron LAP
 //!   ceremonies run locally; only a button-press confirmation travels, and only the issued
 //!   keys are sealed.
-//! - **In-band credentials use an ephemeral schema** (RULES.md rule 4): `setup.flow.step@1` is
+//! - **In-band credentials use an ephemeral schema**: `setup.flow.step@1` is
 //!   registered `ephemeral`, so `totem-core` Invariant 11 blocks every `Storage` and `Agent`
 //!   subscriber, and the daemon additionally denies `Receive` on it to non-setup principals.
 //!   Each credential is trimmed once into `Zeroizing<String>`, validated, and sealed straight

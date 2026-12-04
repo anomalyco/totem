@@ -5,8 +5,7 @@
 //! [`TtsAdapter`] observes `voice.intent@1` Facts (Stage 3, see [`crate::intent`]) and, when an
 //! intent carries a `reply_text`, synthesizes it with a pluggable [`TtsBackend`] and emits one
 //! `voice.reply@1` Fact on its **own** Thing, mounted at [`TtsConfig::owned_prefix`]. It is a
-//! pure observer plus emitter, so it can be removed without breaking the rest of the pipeline
-//! (RULES.md rule 2).
+//! pure observer plus emitter, so it can be removed without breaking the rest of the pipeline.
 //!
 //! # Why the reply is emitted on this adapter's own Thing
 //!
