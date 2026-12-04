@@ -251,11 +251,16 @@ fn a_token_that_may_not_change_rooms_gets_no_controls_and_is_told_so() {
 #[test]
 fn a_hub_without_room_routes_places_devices_by_the_rule_and_says_rooms_cant_change() {
     let mut s = hub_state();
+    // Today's hub lists rooms made from its paths, an integration's name among them.
+    hub(&mut s, RoomOp::List, json!({"rooms":[
+        {"id":"helpers","name":"Helpers","device_count":1},
+        {"id":"kitchen","name":"Kitchen","device_count":1}
+    ]}));
     hub(&mut s, RoomOp::Devices, json!({"devices":[
         {"id":"d1","path":"/home/kitchen/pendants","name":"Pendants","room":"Kitchen"},
         {"id":"d3","path":"/helpers/guest-mode","name":"Guest Mode","room":"Helpers"}
     ]}));
-    refuse(&mut s, RoomOp::List, 404, "");
+    assert!(!s.rooms().iter().any(|r| r.label == "Helpers"), "its list is never shown");
     assert_eq!(s.rooms.access, Access::NotAvailable);
     assert_eq!(s.room_label_of("/home/kitchen/pendants"), "Kitchen");
     assert_eq!(s.room_label_of("/helpers/guest-mode"), NO_ROOM, "never Helpers");

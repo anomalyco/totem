@@ -87,6 +87,12 @@ pub struct Layout {
     pub names: BTreeMap<String, String>,
     /// What `GET /v1/devices` said, by path.
     pub devices: BTreeMap<String, HubDevice>,
+    /// What `GET /v1/rooms` listed, until the first layout fact says which rooms are stored.
+    pub listed: Vec<RoomRef>,
+    /// `true` once the hub shows it keeps rooms (devices carry `room_id`, or the layout fact
+    /// arrived). A hub without room routes lists rooms made from its paths, integrations'
+    /// names among them, so its list is never shown.
+    pub hub_rooms: bool,
 }
 
 /// One room in the order the app shows rooms.
@@ -260,6 +266,8 @@ pub fn apply_layout(state: &mut State, payload: &Value) {
 }
 
 fn apply_fact(layout: &mut Layout, fact: LayoutFact) {
+    layout.hub_rooms = true;
+    layout.listed.clear();
     layout.stored = fact.rooms;
     layout.assigned = fact.device_rooms;
     layout.names = fact.device_names;
@@ -344,6 +352,9 @@ impl State {
         if let Some(room) = self.rooms.layout.stored.iter().find(|r| r.id == id) {
             return room.name.clone();
         }
+        if let Some(room) = self.listed_rooms().find(|r| r.id == id) {
+            return room.name.clone();
+        }
         if let Some(room) = self.rooms.provisional.as_ref().filter(|r| r.id == id) {
             return room.name.clone();
         }
@@ -374,7 +385,13 @@ impl State {
             }
         }
         let mut out: Vec<RoomEntry> = Vec::new();
-        let stored = self.rooms.layout.stored.iter().chain(self.rooms.provisional.iter());
+        let stored = self
+            .rooms
+            .layout
+            .stored
+            .iter()
+            .chain(self.listed_rooms())
+            .chain(self.rooms.provisional.iter());
         for room in stored {
             if out.iter().any(|r| r.id == room.id) {
                 continue;
@@ -397,6 +414,12 @@ impl State {
         rest.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
         out.extend(rest);
         out
+    }
+
+    /// The rooms `GET /v1/rooms` listed, while they are the best word on which rooms exist.
+    fn listed_rooms(&self) -> impl Iterator<Item = &RoomRef> {
+        let layout = &self.rooms.layout;
+        layout.listed.iter().filter(|_| layout.hub_rooms)
     }
 
     /// Home rows in no room.
@@ -812,6 +835,7 @@ fn answer(state: &mut State, op: RoomOp, result: Result<Value, AdminFailure>) ->
                     if !devices.is_empty() && !has_rooms {
                         state.rooms.access = Access::NotAvailable;
                     }
+                    state.rooms.layout.hub_rooms |= has_rooms;
                     for device in devices {
                         apply_device(&mut state.rooms.layout, device);
                     }
@@ -823,9 +847,7 @@ fn answer(state: &mut State, op: RoomOp, result: Result<Value, AdminFailure>) ->
         }
         RoomOp::List => {
             if let Ok(body) = result {
-                for room in wire::rooms_from(&body) {
-                    add_stored(&mut state.rooms.layout, room);
-                }
+                state.rooms.layout.listed = wire::rooms_from(&body);
             }
             Vec::new()
         }
@@ -925,6 +947,7 @@ fn answer(state: &mut State, op: RoomOp, result: Result<Value, AdminFailure>) ->
                         state.rooms.layout.assigned.insert(path, None);
                     }
                     state.rooms.layout.stored.retain(|r| r.id != id);
+                    state.rooms.layout.listed.retain(|r| r.id != id);
                     state.rooms.settings.open.remove(&id);
                     if state.selected_room.as_deref() == Some(id.as_str()) {
                         state.selected_room = None;
@@ -932,6 +955,7 @@ fn answer(state: &mut State, op: RoomOp, result: Result<Value, AdminFailure>) ->
                 }
                 Err(failure) if failure.code == "unknown_room" => {
                     state.rooms.layout.stored.retain(|r| r.id != id);
+                    state.rooms.layout.listed.retain(|r| r.id != id);
                 }
                 Err(failure) => {
                     let reason = note_access(state, &failure);
