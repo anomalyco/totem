@@ -286,10 +286,7 @@ fn sorted(mut names: Vec<String>) -> Vec<String> {
 /// A fully signed, valid package fixture.
 fn happy_fixture() -> (Fixture, SigningKeyPair, Vec<u8>) {
     let keypair = signing_keypair();
-    let artifact = core_wasm_with_imports(&[
-        ("totem:adapter/bus", "emit_event"),
-        ("wasi_snapshot_preview1", "clock_time_get"),
-    ]);
+    let artifact = core_wasm_with_imports(&[("totem_host", "bus_emit"), ("totem_host", "log")]);
     let mut pkg = sample_package(&artifact, sandbox_default());
     pkg.sign(&keypair).unwrap();
     let revocations = signed_revocation_list(&keypair, vec![]);
@@ -347,7 +344,7 @@ fn signed_happy_path_prints_verified_human_report() {
     assert!(run.stdout.contains(&format!("signer_key_id:   {KEY_ID}")));
     assert!(run.stdout.contains("wasm_format:     core_module"));
     assert!(
-        run.stdout.contains("totem:adapter/bus::emit_event"),
+        run.stdout.contains("totem_host::bus_emit"),
         "{}",
         run.stdout
     );
@@ -846,10 +843,7 @@ fn key_not_authorized_for_the_package_trust_tier_fails() {
 #[test]
 fn revocation_rollback_floor_is_enforced_and_never_zero() {
     let keypair = signing_keypair();
-    let artifact = core_wasm_with_imports(&[
-        ("totem:adapter/bus", "emit_event"),
-        ("wasi_snapshot_preview1", "clock_time_get"),
-    ]);
+    let artifact = core_wasm_with_imports(&[("totem_host", "bus_emit"), ("totem_host", "log")]);
     let mut pkg = sample_package(&artifact, sandbox_default());
     pkg.sign(&keypair).unwrap();
     let keyring = keyring_for(&keypair);

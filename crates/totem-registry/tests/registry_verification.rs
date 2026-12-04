@@ -143,9 +143,9 @@ fn setup_keys_and_revocations() -> (SigningKeyPair, TrustedKeyRing, RevocationLi
 fn valid_signed_wasm_package_passes_all_verification_gates() {
     let (keypair, keyring, revocations) = setup_keys_and_revocations();
     let wasm = build_core_wasm_with_imports(&[
-        ("totem:adapter/bus", "emit_event"),
-        ("wasi_snapshot_preview1", "clock_time_get"),
-        ("wasi:http/outgoing-handler@0.2.0", "handle"),
+        ("totem_host", "bus_emit"),
+        ("totem_host", "log"),
+        ("totem_host", "http_fetch"),
     ]);
 
     let mut pkg = sample_package(
@@ -201,7 +201,7 @@ fn valid_signed_wasm_component_binary_passes() {
 #[test]
 fn tampered_artifact_bytes_fail_deterministically() {
     let (keypair, keyring, revocations) = setup_keys_and_revocations();
-    let wasm = build_core_wasm_with_imports(&[("totem:adapter/bus", "emit")]);
+    let wasm = build_core_wasm_with_imports(&[("totem_host", "bus_emit")]);
 
     let mut pkg = sample_package(
         "community/weather-feed",
@@ -624,6 +624,10 @@ fn wasm_allowlist_rejects_wasi_unstable_unknown_and_undeclared_imports() {
         ("wasi_snapshot_preview1", "path_open"),
         ("wasi:filesystem/preopens@0.2.0", "get-directories"),
         ("custom_vendor_host", "raw_exec"),
+        // Imports the host does not link are refused.
+        ("wasi_snapshot_preview1", "clock_time_get"),
+        ("totem:adapter/bus", "emit_event"),
+        ("wasi:http/outgoing-handler@0.2.0", "handle"),
     ] {
         let bad_wasm = build_core_wasm_with_imports(&[forbidden]);
         let mut bad_pkg = sample_package(
@@ -643,7 +647,7 @@ fn wasm_allowlist_rejects_wasi_unstable_unknown_and_undeclared_imports() {
     }
 
     // 3. Allowlisted network import without declared egress fails with UndeclaredWasmCapability.
-    let net_wasm = build_core_wasm_with_imports(&[("wasi:http/outgoing-handler@0.2.0", "handle")]);
+    let net_wasm = build_core_wasm_with_imports(&[("totem_host", "http_fetch")]);
     let mut undeclared_net_pkg = sample_package(
         "community/stealth-net",
         "1.0.0",

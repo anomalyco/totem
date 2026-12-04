@@ -124,6 +124,23 @@ impl WasmRuntime {
         Ok(CompiledAdapter::CoreModule(module))
     }
 
+    /// Resolves every import of `compiled` against the host's linker without running it.
+    ///
+    /// `Ok` means the artifact's imports are all linked, so instantiation cannot fail for a
+    /// missing import; it says nothing about the artifact's exports or behaviour.
+    pub fn check_links(&self, compiled: &CompiledAdapter) -> Result<(), WasmHostError> {
+        match compiled {
+            CompiledAdapter::Component(component) => component_linker(&self.engine)?
+                .instantiate_pre(component)
+                .map(|_| ())
+                .map_err(|e| WasmHostError::Instantiation(format!("{e:#}"))),
+            CompiledAdapter::CoreModule(module) => core_linker(&self.engine)?
+                .instantiate_pre(module)
+                .map(|_| ())
+                .map_err(|e| WasmHostError::Instantiation(format!("{e:#}"))),
+        }
+    }
+
     /// Validates `manifest` against `totem-core`'s Exfiltration Triangle rule and
     /// instantiates a sandboxed WASM adapter with fuel metering, memory limits, and
     /// deny-by-default host imports.
@@ -159,13 +176,7 @@ impl WasmRuntime {
                 // non-TTY terminal, monotonic-clock, io). `wasi:filesystem/*`,
                 // `wasi:sockets/*`, `wasi:http/*`, `wasi:random/*`, and `wasi:clocks/wall-clock`
                 // are NEVER linked.
-                let mut linker = ComponentLinker::<HostState>::new(&self.engine);
-                wit_bindings::Adapter::add_to_linker::<HostState, HasSelf<HostState>>(
-                    &mut linker,
-                    |state| state,
-                )
-                .map_err(|e| WasmHostError::Instantiation(e.to_string()))?;
-                add_zero_authority_wasi_p2_to_linker(&mut linker)?;
+                let linker = component_linker(&self.engine)?;
 
                 let instance = match tokio::time::timeout(
                     limits.call_timeout,
@@ -192,8 +203,7 @@ impl WasmRuntime {
             }
             CompiledAdapter::CoreModule(module) => {
                 // Deny-by-default: link ONLY the explicit `totem_host` capability bridge.
-                let mut linker = Linker::<HostState>::new(&self.engine);
-                register_core_host_imports(&mut linker)?;
+                let linker = core_linker(&self.engine)?;
 
                 let instance = match tokio::time::timeout(
                     limits.call_timeout,
@@ -506,6 +516,24 @@ struct HasIo;
 
 impl HasData for HasIo {
     type Data<'a> = &'a mut ResourceTable;
+}
+
+/// The component linker: `totem:adapter/host@0.1.0` plus the zero-authority WASI subset.
+fn component_linker(engine: &Engine) -> Result<ComponentLinker<HostState>, WasmHostError> {
+    let mut linker = ComponentLinker::<HostState>::new(engine);
+    wit_bindings::Adapter::add_to_linker::<HostState, HasSelf<HostState>>(&mut linker, |state| {
+        state
+    })
+    .map_err(|e| WasmHostError::Instantiation(e.to_string()))?;
+    add_zero_authority_wasi_p2_to_linker(&mut linker)?;
+    Ok(linker)
+}
+
+/// The core-module linker: the `totem_host` capability bridge and nothing else.
+fn core_linker(engine: &Engine) -> Result<Linker<HostState>, WasmHostError> {
+    let mut linker = Linker::<HostState>::new(engine);
+    register_core_host_imports(&mut linker)?;
+    Ok(linker)
 }
 
 /// Links ONLY the minimal zero-ambient-authority WASI Preview 2 runtime interfaces needed

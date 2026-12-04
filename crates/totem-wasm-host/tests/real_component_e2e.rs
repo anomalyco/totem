@@ -984,17 +984,22 @@ async fn component_level_forbidden_wasi_imports_fail_registry_and_host() {
         );
     }
 
-    // 2. Component importing `wasi:http/outgoing-handler@0.2.0` with `EgressRule::None`
-    //    MUST fail registry with UndeclaredWasmCapability AND fail host instantiation.
+    // 2. Component importing `wasi:http/outgoing-handler@0.2.0` MUST fail the registry even
+    //    with an egress rule declared (the host never links it; egress goes through
+    //    `totem:adapter/host`) AND fail host instantiation.
     let http_bytes = component_importing("wasi:http/outgoing-handler@0.2.0");
-    let mut http_pkg =
-        weather_package(&http_bytes, vec![SandboxCapability::Egress(EgressRule::None)]);
+    let mut http_pkg = weather_package(
+        &http_bytes,
+        vec![SandboxCapability::Egress(EgressRule::HostPattern {
+            hosts: vec!["api.weather.example".to_string()],
+        })],
+    );
     http_pkg.sign(&keypair).unwrap();
     let http_reg_err = verify_package(&http_pkg, &http_bytes, &keyring, &revocations)
-        .expect_err("undeclared wasi:http component import must fail registry");
+        .expect_err("a wasi:http component import must fail registry");
     assert!(
-        matches!(http_reg_err, RegistryError::UndeclaredWasmCapability { .. }),
-        "expected UndeclaredWasmCapability, got {http_reg_err:?}"
+        matches!(http_reg_err, RegistryError::ForbiddenWasmImport { .. }),
+        "expected ForbiddenWasmImport, got {http_reg_err:?}"
     );
     let http_compiled = runtime.compile_component(&http_bytes).unwrap();
     assert!(matches!(

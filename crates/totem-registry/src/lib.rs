@@ -46,4 +46,7 @@ pub use verify::{
     validate_host_pattern, validate_local_only_cidr, verify_package, verify_package_at,
     verify_package_with_floor, VerificationReport,
 };
-pub use wasm::{inspect_and_verify_wasm, WasmBinaryFormat, WasmImport, WasmInspection, WASM_MAGIC};
+pub use wasm::{
+    inspect_and_verify_wasm, CoreImportNeeds, WasmBinaryFormat, WasmImport, WasmInspection,
+    HOST_LINKED_CORE_IMPORTS, HOST_LINKED_WIT_INTERFACES, WASM_MAGIC,
+};
