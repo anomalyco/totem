@@ -249,7 +249,10 @@ pub enum SecretView {
 /// What the hub kept for one item of a group, read from its settings.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SavedItem {
-    /// The item's name as the hub keeps it (`porch-light`); `None` for a group without names.
+    /// The id the hub keeps the device by (`porch-light`): sent back with the item, so a
+    /// renamed device stays the same device. `None` from a hub that gives no ids.
+    pub id: Option<String>,
+    /// The item's name as the hub kept it; `None` for a group without names.
     pub name: Option<String>,
     /// Keys of the item's secrets that have a saved value.
     pub secrets: Vec<String>,
@@ -289,16 +292,29 @@ impl Form {
                 FieldKind::Secret => field.secret_saved = saved(&key),
                 FieldKind::Group => {
                     let named = field.named_items();
+                    let ids: Vec<Option<String>> = settings
+                        .values
+                        .get(&key)
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items.iter().map(|item| item.get("id").and_then(Value::as_str).map(str::to_owned)).collect()
+                        })
+                        .unwrap_or_default();
                     for (i, item) in field.items.iter_mut().enumerate() {
+                        let id = named.then(|| ids.get(i).cloned().flatten()).flatten();
                         let name = named.then(|| item.text_of("name")).flatten();
-                        // A hub that keeps `porch-light` gets "Porch light" back, which it turns
-                        // into the same name; a name kept as it was typed stays as it is.
-                        if let Some(input) = name.as_deref().and_then(|_| item.fields.iter_mut().find(|f| f.spec.key == "name"))
+                        // A hub that gives ids shows each name exactly as it was typed. An older
+                        // one keeps `porch-light`, read back as "Porch light", which it turns into
+                        // the same name.
+                        if let Some(input) = name
+                            .as_deref()
+                            .filter(|_| id.is_none())
+                            .and_then(|_| item.fields.iter_mut().find(|f| f.spec.key == "name"))
                             && slug(&input.text.text).as_deref() == Some(input.text.text.as_str())
                         {
                             input.text = TextEdit::new(readable_name(&input.text.text));
                         }
-                        let label = name.clone().unwrap_or_else(|| i.to_string());
+                        let label = id.clone().or_else(|| name.clone()).unwrap_or_else(|| i.to_string());
                         let secrets = item
                             .fields
                             .iter()
@@ -306,7 +322,7 @@ impl Form {
                             .map(|f| f.spec.key.clone())
                             .filter(|k| saved(&format!("{key}.{label}.{k}")))
                             .collect();
-                        item.saved = Some(SavedItem { name, secrets });
+                        item.saved = Some(SavedItem { id, name, secrets });
                         item.refresh_saved_secrets();
                     }
                 }
@@ -325,14 +341,16 @@ impl Form {
             .filter(|t| !t.is_empty())
     }
 
-    /// A group item: its secrets count as saved only while it keeps the name the hub knows.
+    /// A group item: its secrets stay saved while it is the same device. A device the hub
+    /// gave an id is the same device under any name; from a hub that gives no ids, only while
+    /// it keeps the name the hub knows.
     pub fn refresh_saved_secrets(&mut self) {
         let Some(saved) = &self.saved else {
             return;
         };
-        let same_item = match &saved.name {
-            Some(name) => self.text_of("name").and_then(|n| slug(&n)).as_deref() == Some(name.as_str()),
-            None => true,
+        let same_item = match (&saved.id, &saved.name) {
+            (Some(_), _) | (None, None) => true,
+            (None, Some(name)) => self.text_of("name").and_then(|n| slug(&n)).as_deref() == Some(name.as_str()),
         };
         let kept: Vec<String> = if same_item { saved.secrets.clone() } else { Vec::new() };
         for field in self.fields.iter_mut().filter(|f| f.spec.kind == FieldKind::Secret) {
@@ -392,7 +410,7 @@ impl Form {
             }
             for (i, item) in field.items.iter().enumerate() {
                 let Some(saved) = &item.saved else { continue };
-                let label = saved.name.clone().unwrap_or_else(|| i.to_string());
+                let label = saved.id.clone().or_else(|| saved.name.clone()).unwrap_or_else(|| i.to_string());
                 keys.extend(
                     item.fields
                         .iter()
@@ -430,7 +448,13 @@ impl Form {
     pub fn values(&mut self) -> Option<Map<String, Value>> {
         let mut out = Map::new();
         let mut ok = true;
-        for field in &mut self.fields {
+        let applies: Vec<bool> = self.fields.iter().map(|field| self.applies(field)).collect();
+        for (field, applies) in self.fields.iter_mut().zip(applies) {
+            // A field of another type is neither asked for nor sent.
+            if !applies {
+                field.error = None;
+                continue;
+            }
             match field.value() {
                 Ok(Some(value)) => {
                     field.error = None;
@@ -443,7 +467,24 @@ impl Form {
                 }
             }
         }
+        // The id the hub keeps this device by goes back with it.
+        if let Some(id) = self.saved.as_ref().and_then(|saved| saved.id.clone()) {
+            out.insert("id".to_owned(), Value::String(id));
+        }
         ok.then_some(out)
+    }
+
+    /// Whether `field` belongs on this form now: always, unless it is for one type only and
+    /// the select beside it (or, with nothing chosen, that select's first option) names
+    /// another type.
+    pub fn applies(&self, field: &FormField) -> bool {
+        let Some(only) = &field.spec.only_when else {
+            return true;
+        };
+        let chosen = self.fields.iter().find(|f| f.spec.key == only.field).and_then(|select| {
+            select.choice.clone().or_else(|| select.spec.options.first().map(|o| o.value.clone()))
+        });
+        chosen.as_deref() == Some(only.value.as_str())
     }
 
     /// Puts the hub's message under the field it names (`host`, or `devices.1.host` inside a
@@ -887,36 +928,71 @@ mod tests {
     }
 
     #[test]
-    fn saved_secrets_in_a_group_are_found_by_the_items_name_and_go_with_a_rename() {
+    fn saved_secrets_in_a_group_are_found_by_the_items_id_and_stay_through_a_rename() {
         let entry = entry(json!({ "id": "shelly", "name": "Shelly", "fields": [shelly_devices()] }));
-        // The settings exactly as the hub answers them.
+        // The settings exactly as the hub answers them: each device's name as typed, and the
+        // id it is kept by.
         let settings: IntegrationSettings = serde_json::from_value(json!({
             "id": "shelly", "source": "app", "enabled": true,
             "values": { "devices": [
-                { "family": "switch", "host": "192.0.2.40", "name": "kitchen" },
-                { "family": "light", "host": "192.0.2.41", "name": "porch-light" } ] },
+                { "family": "switch", "host": "192.0.2.40", "name": "Kitchen", "id": "kitchen" },
+                { "family": "light", "host": "192.0.2.41", "name": "Café porch", "id": "porch-light" } ] },
             "secrets": { "devices.kitchen.password": { "saved": false },
                          "devices.porch-light.password": { "saved": true } }
         })).unwrap();
         let mut change = Form::for_change(&entry, &settings);
         let items = &change.fields[0].items;
         assert_eq!(items.len(), 2);
-        assert_eq!(items[1].fields[0].text.text, "Porch light", "the kept name reads as words");
+        assert_eq!(items[1].fields[0].text.text, "Café porch", "the name as typed");
         assert!(!items[0].fields[3].secret_saved);
         assert!(items[1].fields[3].secret_saved);
         assert_eq!(
             Value::Object(change.values().unwrap()),
             json!({ "devices": [
-                { "name": "Kitchen", "host": "192.0.2.40", "family": "switch" },
-                { "name": "Porch light", "host": "192.0.2.41", "family": "light" } ] }),
-            "a kept password is not sent"
+                { "name": "Kitchen", "host": "192.0.2.40", "family": "switch", "id": "kitchen" },
+                { "name": "Café porch", "host": "192.0.2.41", "family": "light", "id": "porch-light" } ] }),
+            "a kept password is not sent, and each device goes back with its id"
         );
         change.field_mut("devices.1.name").unwrap().text = TextEdit::new("Back porch");
         change.refresh_all_saved_secrets();
-        assert!(!change.fields[0].items[1].fields[3].secret_saved, "the hub drops a renamed item's password");
-        change.field_mut("devices.1.name").unwrap().text = TextEdit::new("porch light");
-        change.refresh_all_saved_secrets();
-        assert!(change.fields[0].items[1].fields[3].secret_saved, "the same name again keeps it");
+        assert!(change.fields[0].items[1].fields[3].secret_saved, "a renamed device keeps its password");
+        assert_eq!(change.values().unwrap()["devices"][1]["id"], json!("porch-light"), "and its id");
+        change.fields[0].items[1].fields[3].clear_saved = true;
+        assert_eq!(change.clear_secrets(), ["devices.porch-light.password"]);
+    }
+
+    #[test]
+    fn a_field_of_another_type_is_hidden_not_required_and_not_sent() {
+        let devices = json!({ "key": "devices", "label": "Devices", "kind": "group", "required": true,
+            "fields": [
+                { "key": "name", "label": "Name", "kind": "text", "required": true },
+                { "key": "host", "label": "Address", "kind": "host", "required": true },
+                { "key": "backend", "label": "Type", "kind": "select", "required": true,
+                  "options": [{ "value": "frigate", "label": "Frigate" }, { "value": "reolink", "label": "Reolink camera" }] },
+                { "key": "token", "label": "Access token", "kind": "secret", "required": false,
+                  "only_when": { "field": "backend", "value": "frigate" } },
+                { "key": "password", "label": "Password", "kind": "secret", "required": true,
+                  "only_when": { "field": "backend", "value": "reolink" } } ] });
+        let mut form = Form::for_add(&[spec(devices)], &Map::new());
+        let item = &form.fields[0].items[0];
+        let shown = |item: &Form| item.fields.iter().filter(|f| item.applies(f)).map(|f| f.spec.key.clone()).collect::<Vec<_>>();
+        assert_eq!(shown(item), ["name", "host", "backend", "token"], "a Frigate source asks for no password");
+        form.field_mut("devices.0.name").unwrap().text = TextEdit::new("NVR");
+        form.field_mut("devices.0.host").unwrap().text = TextEdit::new("192.0.2.60");
+        let values = form.values().expect("a Frigate source needs no Reolink password");
+        assert_eq!(values["devices"], json!([{ "name": "NVR", "host": "192.0.2.60", "backend": "frigate" }]));
+        // Switched to a Reolink camera: the password shows and is required; a token typed for
+        // the other type is not sent.
+        form.field_mut("devices.0.token").unwrap().text = TextEdit::new("t0k3n");
+        form.field_mut("devices.0.backend").unwrap().choice = Some("reolink".to_owned());
+        assert_eq!(shown(&form.fields[0].items[0]), ["name", "host", "backend", "password"]);
+        assert!(form.values().is_none());
+        assert_eq!(form.fields[0].items[0].fields[4].error.as_deref(), Some(REQUIRED));
+        form.field_mut("devices.0.password").unwrap().text = TextEdit::new("pw");
+        assert_eq!(
+            form.values().unwrap()["devices"],
+            json!([{ "name": "NVR", "host": "192.0.2.60", "backend": "reolink", "password": "pw" }])
+        );
     }
 
     #[test]

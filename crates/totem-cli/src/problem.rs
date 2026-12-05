@@ -149,6 +149,14 @@ pub fn from_client(err: &ClientError, url: &str, token_note: Option<&str>) -> Pr
                 format!("Not signed in: no access token was found. {note}{SIGN_IN_HINT}"),
             )
         }
+        // The sign-in is left out of what is shown; say that is why the address was refused.
+        ClientError::InvalidBaseUrl(_) if has_sign_in(url) && shown_address(url) != "That address" => Problem::usage(
+            "invalid_address",
+            format!(
+                "A hub address has no user name or password in it. Give {} with --url or TOTEM_URL.",
+                shown_address(url)
+            ),
+        ),
         ClientError::InvalidBaseUrl(_) => Problem::usage(
             "invalid_address",
             format!(
@@ -245,6 +253,14 @@ fn shown_address(url: &str) -> String {
     }
 }
 
+/// Whether `url` carries a user name or password before its host (`http://me:pw@hub`).
+fn has_sign_in(url: &str) -> bool {
+    url.split_once("://").is_some_and(|(_, rest)| {
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        rest[..authority_end].contains('@')
+    })
+}
+
 /// Whether `url` has a path after its host (`http://hub:8787/foo`).
 fn has_path(url: &str) -> bool {
     url.split_once("://")
@@ -323,6 +339,19 @@ mod tests {
 
         let address = from_client(&ClientError::InvalidBaseUrl("x".into()), "nope", None);
         assert_eq!(address.exit_code(), 2);
+    }
+
+    /// An address with a user name and password in it is refused for that reason, naming the
+    /// address to give instead, and never repeats the password.
+    #[test]
+    fn an_address_with_a_sign_in_says_a_hub_address_has_none() {
+        let url = "http://alice:hunter2@127.0.0.1:18821";
+        let refused = from_client(&ClientError::InvalidBaseUrl("x".into()), url, None);
+        assert_eq!(
+            refused.message,
+            "A hub address has no user name or password in it. Give \"http://127.0.0.1:18821\" with --url or TOTEM_URL."
+        );
+        assert!(!refused.message.contains("hunter2"));
     }
 
     #[test]

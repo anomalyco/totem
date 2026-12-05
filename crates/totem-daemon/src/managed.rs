@@ -131,6 +131,34 @@ pub struct ManagedEntry {
     pub enabled: bool,
     /// Why the saved settings could not be used, in plain words.
     pub problem: Option<String>,
+    /// The names its devices were given, as typed, by `<list>.<id>` ([`NAMES_KEY`]).
+    pub names: BTreeMap<String, String>,
+}
+
+/// Table of a saved file, beside the integration's section, that keeps the names its devices
+/// were given exactly as typed (`"devices.cafe-strip" = "Café Strip"`). The section only holds
+/// the ids the hub keeps them by, which names must not change.
+pub const NAMES_KEY: &str = "device_names";
+
+/// Splits a saved file into the section alone (as TOML text) and the names kept beside it.
+pub fn split_names(raw: &str) -> Result<(String, BTreeMap<String, String>), ConfigError> {
+    let mut table: toml::Table = toml::from_str(raw)?;
+    let Some(kept) = table.remove(NAMES_KEY) else {
+        return Ok((raw.to_string(), BTreeMap::new()));
+    };
+    let toml::Value::Table(kept) = kept else {
+        return Err(ConfigError::Validation(format!("[{NAMES_KEY}] is not a table")));
+    };
+    let mut names = BTreeMap::new();
+    for (key, name) in kept {
+        let toml::Value::String(name) = name else {
+            return Err(ConfigError::Validation(format!("{NAMES_KEY}.{key} is not a name")));
+        };
+        names.insert(key, name);
+    }
+    let section = toml::to_string(&table)
+        .map_err(|err| ConfigError::Validation(format!("the file could not be read again: {err}")))?;
+    Ok((section, names))
 }
 
 /// The merged configuration and what happened to each saved file.
@@ -152,6 +180,8 @@ pub fn parse_managed<F>(id: &str, raw: &str, lookup: F) -> Result<DaemonConfig, 
 where
     F: Fn(&str) -> Option<String>,
 {
+    let (raw, _) = split_names(raw)?;
+    let raw = raw.as_str();
     let table: toml::Table = toml::from_str(raw)?;
     let expected = section_key(id);
     if let Some(other) = table.keys().find(|key| key.as_str() != expected) {
@@ -205,17 +235,20 @@ where
             let enabled = section_enabled(&fragment, &id);
             with_section(&report.config, &id, fragment).map(|config| (config, enabled))
         });
+        let names = split_names(&raw).map(|(_, names)| names).unwrap_or_default();
         let entry = match merged {
             Ok((config, enabled)) => {
                 report.config = config;
                 ManagedEntry {
                     enabled,
                     problem: None,
+                    names,
                 }
             }
             Err(err) => ManagedEntry {
                 enabled: false,
                 problem: Some(problem_text(&err)),
+                names,
             },
         };
         report.managed.insert(id, entry);
@@ -227,7 +260,7 @@ where
 pub fn problem_text(err: &ConfigError) -> String {
     let explanation = crate::config_report::explain(err);
     format!(
-        "The settings saved from the app could not be used: {}",
+        "The settings saved from the app or the totem command could not be used: {}",
         explanation.problem
     )
 }
@@ -253,7 +286,7 @@ pub fn read_files(data_dir: &Path) -> Vec<(String, String)> {
             Ok(raw) => files.push((id.to_string(), raw)),
             Err(err) => {
                 tracing::warn!(
-                    "Could not read the settings saved from the app for {}: {}",
+                    "Could not read the settings saved from the app or the totem command for {}: {}",
                     crate::integrations::display_name(id),
                     crate::access::plain_io(&err)
                 );
@@ -273,7 +306,7 @@ pub fn merge_managed(base: &DaemonConfig) -> MergeReport {
     );
     for id in &report.shadowed {
         tracing::info!(
-            "{} is set in totem.toml, so the settings saved from the app are not used.",
+            "{} is set in totem.toml, so the settings saved from the app or the totem command are not used.",
             crate::integrations::display_name(id)
         );
     }
@@ -352,8 +385,8 @@ mod tests {
         assert_eq!(report.shadowed, vec!["sun".to_string()]);
         assert!((report.config.sun.as_ref().unwrap().latitude - 1.0).abs() < f64::EPSILON);
         assert!((report.config.weather.as_ref().unwrap().latitude - 3.0).abs() < f64::EPSILON);
-        assert_eq!(report.managed["weather"], ManagedEntry { enabled: true, problem: None });
-        assert_eq!(report.managed["lifx"], ManagedEntry { enabled: false, problem: None });
+        assert_eq!(report.managed["weather"], ManagedEntry { enabled: true, problem: None, names: BTreeMap::new() });
+        assert_eq!(report.managed["lifx"], ManagedEntry { enabled: false, problem: None, names: BTreeMap::new() });
         assert!(has_section(&report.config, "lifx"));
         assert!(!section_enabled(&report.config, "lifx"));
     }
@@ -374,7 +407,7 @@ mod tests {
             let entry = &report.managed[id];
             assert!(!entry.enabled, "{id}");
             let problem = entry.problem.as_deref().unwrap_or_default();
-            assert!(problem.starts_with("The settings saved from the app could not be used"), "{id}: {problem}");
+            assert!(problem.starts_with("The settings saved from the app or the totem command could not be used"), "{id}: {problem}");
             assert!(!problem.contains("plain-text-key"));
         }
         assert!(report.config.mqtt.is_none());

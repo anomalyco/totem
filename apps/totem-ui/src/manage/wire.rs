@@ -94,6 +94,18 @@ pub struct FieldSpec {
     /// `group`: the add button's words, like "Add another device".
     #[serde(default)]
     pub add_label: Option<String>,
+    /// A field of a group's item that belongs to one type only: it is shown, asked for and
+    /// required only while the select `field` beside it has `value` (with nothing chosen, the
+    /// select's first option counts).
+    #[serde(default)]
+    pub only_when: Option<OnlyWhen>,
+}
+
+/// The type a field belongs to: the select `field` in the same item set to `value`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct OnlyWhen {
+    pub field: String,
+    pub value: String,
 }
 
 /// A select's options without the ones the app could not show (no value or no label).

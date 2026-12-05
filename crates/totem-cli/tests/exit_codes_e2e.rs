@@ -122,7 +122,8 @@ async fn an_address_with_a_password_is_never_repeated() {
     assert_eq!(out.status.code(), Some(2));
     let said = text(&out.stderr);
     assert!(!said.contains("hunter2"), "{said}");
-    assert!(said.contains("not a hub address"), "{said}");
+    assert!(said.contains("A hub address has no user name or password in it"), "{said}");
+    assert!(said.contains("\"http://127.0.0.1:9\""), "the address to give instead: {said}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

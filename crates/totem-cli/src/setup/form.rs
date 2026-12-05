@@ -6,7 +6,9 @@
 //! and from 0 on the wire; [`cli_field`] turns the hub's names back into the command line's.
 
 use serde_json::{Map, Number, Value};
-use totem_protocol::{AddMethod, CatalogEntry, FieldKind, FormField};
+use std::collections::BTreeMap;
+
+use totem_protocol::{AddMethod, CatalogEntry, FieldKind, FormField, SecretState};
 
 use crate::home::find;
 use crate::problem::Problem;
@@ -378,9 +380,11 @@ pub fn saved_secret_key(entry: &CatalogEntry, saved: &Values, key: &str) -> Resu
             .get(group)
             .and_then(Value::as_array)
             .and_then(|items| items.get(n - 1))
-            .and_then(|item| item.get("name"))
+            // The hub keeps a device's secrets under its id; settings from before ids were
+            // given name it by its name.
+            .and_then(|item| item.get(ITEM_ID).or_else(|| item.get("name")))
             .and_then(Value::as_str)
-            .map(|name| format!("{group}.{name}.{sub}"))
+            .map(|id| format!("{group}.{id}.{sub}"))
             .ok_or_else(|| {
                 Problem::usage(
                     "invalid_argument",
@@ -529,8 +533,33 @@ pub fn describe_fields(fields: &[FormField]) -> Vec<String> {
             FieldKind::Group => {
                 let most = field.max_items.map(|m| format!(", at most {m}")).unwrap_or_default();
                 lines.push(format!("{}.N  {} ({need}{most}): {}", field.key, field.label, field.help));
-                for sub in field.fields.as_deref().unwrap_or_default() {
+                let subs = field.fields.as_deref().unwrap_or_default();
+                for sub in subs.iter().filter(|sub| sub.only_when.is_none()) {
                     lines.push(format!("  {}.N.{}", field.key, describe_one(sub)));
+                }
+                // A field of one type only is listed under that type, so "required" is read
+                // as required for that type.
+                for select in subs.iter().filter(|sub| sub.kind == FieldKind::Select) {
+                    for option in select.options.as_deref().unwrap_or_default() {
+                        let own: Vec<&FormField> = subs
+                            .iter()
+                            .filter(|sub| {
+                                sub.only_when
+                                    .as_ref()
+                                    .is_some_and(|only| only.field == select.key && only.value == option.value)
+                            })
+                            .collect();
+                        if own.is_empty() {
+                            continue;
+                        }
+                        lines.push(format!(
+                            "  Only with {}.N.{}={} ({}):",
+                            field.key, select.key, option.value, option.label
+                        ));
+                        for sub in own {
+                            lines.push(format!("    {}.N.{}", field.key, describe_one(sub)));
+                        }
+                    }
                 }
             }
             _ => lines.push(describe_one(field)),
@@ -576,6 +605,10 @@ pub fn plain(value: &Value) -> String {
     }
 }
 
+/// The key a listed device's settings carry its id under: it says which saved device it is,
+/// and is sent back unchanged, but is never a setting to show.
+pub const ITEM_ID: &str = "id";
+
 /// `key = value` lines for saved settings, groups numbered from 1.
 pub fn settings_lines(values: &Values) -> Vec<(String, String)> {
     let mut lines = Vec::new();
@@ -584,7 +617,7 @@ pub fn settings_lines(values: &Values) -> Vec<(String, String)> {
             Value::Array(items) if items.iter().all(Value::is_object) => {
                 for (index, item) in items.iter().enumerate() {
                     if let Value::Object(item) = item {
-                        for (sub, v) in item {
+                        for (sub, v) in item.iter().filter(|(sub, _)| sub.as_str() != ITEM_ID) {
                             lines.push((format!("{key}.{}.{sub}", index + 1), plain(v)));
                         }
                     }
@@ -594,6 +627,39 @@ pub fn settings_lines(values: &Values) -> Vec<(String, String)> {
         }
     }
     lines
+}
+
+/// [`settings_lines`] with whether each password or key is saved, in order: a device's
+/// secret is shown under its place in the list (`devices.1.password`) beside its other
+/// settings, not under the id the hub keeps it by.
+pub fn settings_lines_with_secrets(values: &Values, secrets: &BTreeMap<String, SecretState>) -> Vec<(String, String)> {
+    let mut lines = settings_lines(values);
+    for (key, state) in secrets {
+        let shown = match key.splitn(3, '.').collect::<Vec<_>>().as_slice() {
+            [group, id, sub] => values
+                .get(*group)
+                .and_then(Value::as_array)
+                .and_then(|items| {
+                    items.iter().position(|item| {
+                        item.get(ITEM_ID).or_else(|| item.get("name")).and_then(Value::as_str) == Some(*id)
+                    })
+                })
+                .map_or_else(|| cli_field(key), |index| format!("{group}.{}.{sub}", index + 1)),
+            _ => key.clone(),
+        };
+        lines.push((shown, if state.saved { "Saved, not shown" } else { "Not saved" }.to_owned()));
+    }
+    // Each device's lines together, devices in list order.
+    lines.sort_by_key(|line| line_order(&line.0));
+    lines
+}
+
+/// Sorts `devices.10.host` after `devices.2.host`.
+fn line_order(key: &str) -> (String, usize, String) {
+    match key.splitn(3, '.').collect::<Vec<_>>().as_slice() {
+        [group, index, sub] => (group.to_string(), index.parse().unwrap_or(usize::MAX), sub.to_string()),
+        _ => (key.to_owned(), 0, String::new()),
+    }
 }
 
 #[cfg(test)]
@@ -788,6 +854,19 @@ mod tests {
         assert!(missing(&frigate, &values).is_empty(), "a Frigate source needs no Reolink password: {:?}", missing(&frigate, &values));
         apply_settings(&frigate, &mut values, &["devices.1.backend=reolink".into()]).unwrap();
         assert_eq!(missing(&frigate, &values)[0].key, "devices.1.password");
+
+        // `available` lists the fields of each type under that type, never as asked of all.
+        let lines = describe_fields(&frigate.fields);
+        assert_eq!(
+            lines,
+            [
+                "devices.N  DEVICES (required): ",
+                "  devices.N.name  NAME (required)",
+                "  devices.N.backend  BACKEND (required, one of frigate, reolink, default frigate)",
+                "  Only with devices.N.backend=reolink (Reolink camera):",
+                "    devices.N.password  PASSWORD (required, a secret: use --secret-env or --secret-stdin)",
+            ]
+        );
     }
 
     #[test]
@@ -831,5 +910,34 @@ mod tests {
         assert!(lines.contains(&("devices.2.name".to_owned(), "porch".to_owned())));
         assert!(lines.contains(&("latitude".to_owned(), "52.37".to_owned())));
         assert!(lines.contains(&("tls".to_owned(), "off".to_owned())));
+    }
+
+    /// A device's name is shown as typed, its id never: a saved password or key is shown
+    /// under the device's place in the list, and `--clear` finds it by the device's id.
+    #[test]
+    fn saved_settings_show_each_device_by_its_place_never_by_its_id() {
+        let values = json!({"devices": [
+            {"name": "Café Strip", "id": "cafe-strip", "host": "192.168.1.91"},
+            {"name": "Front Porch", "id": "bob-s-lamp", "host": "192.168.1.92"}]});
+        let Value::Object(values) = values else { unreachable!() };
+        let secrets: BTreeMap<String, SecretState> = [
+            ("devices.cafe-strip.password".to_owned(), SecretState { saved: true }),
+            ("devices.bob-s-lamp.password".to_owned(), SecretState { saved: false }),
+        ]
+        .into();
+        let lines = settings_lines_with_secrets(&values, &secrets);
+        assert_eq!(
+            lines,
+            [
+                ("devices.1.host".to_owned(), "192.168.1.91".to_owned()),
+                ("devices.1.name".to_owned(), "Café Strip".to_owned()),
+                ("devices.1.password".to_owned(), "Saved, not shown".to_owned()),
+                ("devices.2.host".to_owned(), "192.168.1.92".to_owned()),
+                ("devices.2.name".to_owned(), "Front Porch".to_owned()),
+                ("devices.2.password".to_owned(), "Not saved".to_owned()),
+            ]
+        );
+        let shelly = shelly();
+        assert_eq!(saved_secret_key(&shelly, &values, "devices.2.password").unwrap(), "devices.bob-s-lamp.password");
     }
 }

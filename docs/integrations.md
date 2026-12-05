@@ -13,6 +13,21 @@ configuration file; the steps are in
 [Add your first devices](adding-devices.md#add-one-in-the-configuration-file).
 `totem integrations available <id>` lists the settings an integration's form takes.
 
+**Changing devices later.** The integration's **Change** button in the app, or
+`totem integrations change <id> --set devices.2.name="Front Porch"`, changes only what you
+change:
+
+- A device's name is kept exactly as you type it, in any language. Renaming a device keeps it
+  the same device: its room, routines, scenes, history and saved password stay with it. A device
+  you take off the list and a different one you add is a new device.
+- A password or key saved for a device follows it through any change of its other settings: a
+  new name, a new address on your home network, or a type it still belongs to. The settings say
+  a password is saved only while the hub can use it; when it cannot, they say it is not saved,
+  so you can enter it again.
+- Some settings belong to one type of device, like the password of a Reolink camera in Frigate
+  or the account of a Tapo plug in TP-Link. The form and `totem integrations available <id>`
+  show them only for that type, and they are required only for it.
+
 Every example on this page is loaded by the hub's own configuration loader in an automated test,
 so it is valid for this version. Addresses like `192.168.1.11` are placeholders for your own.
 

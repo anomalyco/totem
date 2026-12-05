@@ -105,7 +105,7 @@ fn primary(k: &Kit, dark: bool, key: &str, label: &str, disabled: bool, msg: Man
 
 fn form_card(k: &Kit, dark: bool, form: &Form, target: FormTarget, key: &str) -> El {
     let mut body = col().key(key).w_full().gap(16.0).px(18.0).py(16.0);
-    for field in &form.fields {
+    for field in form.fields.iter().filter(|field| form.applies(field)) {
         body = body.child(field_view(k, dark, field, target, &field.spec.key));
     }
     card(k, &format!("{key}-card")).child(body)
@@ -389,7 +389,8 @@ fn group_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
                             .key(format!("group-remove-{item_path}"))
                     })),
             );
-        for sub in &item.fields {
+        // Only the fields of the type chosen for this item.
+        for sub in item.fields.iter().filter(|sub| item.applies(sub)) {
             block = block.child(field_view(k, dark, sub, target, &format!("{item_path}.{}", sub.spec.key)));
         }
         column = column.child(block);

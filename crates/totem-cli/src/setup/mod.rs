@@ -15,8 +15,8 @@ use serde_json::{json, Value};
 use totem_client::AdminCallError;
 use totem_protocol::{
     AddIntegrationRequest, AddMethod, CatalogEntry, CatalogState, ChangeIntegrationRequest,
-    ContinuePairingRequest, IntegrationChangeResponse, IntegrationState, IntegrationStatus,
-    PairingIntegration, PairingResponse, PairingState, SettingsSource,
+    ContinuePairingRequest, HomekitPairingResponse, IntegrationChangeResponse, IntegrationState,
+    IntegrationStatus, PairingIntegration, PairingResponse, PairingState, SettingsSource,
 };
 
 use crate::cli::{IntegrationName, IntegrationsCommand, SettingArgs};
@@ -667,19 +667,12 @@ async fn settings<W: Write>(hub: &Hub, name: &IntegrationName, out: &mut W) -> D
         ),
         ("Turned", if saved.enabled { "On" } else { "Off" }.to_owned()),
     ];
-    let lines = form::settings_lines(&saved.values);
+    let lines = form::settings_lines_with_secrets(&saved.values, &saved.secrets);
     let mut text = text::pairs(&pairs);
-    if !lines.is_empty() || !saved.secrets.is_empty() {
+    if !lines.is_empty() {
         text.push_str("\nSettings\n");
-        let rows: Vec<Vec<String>> = lines
-            .into_iter()
-            .chain(saved.secrets.iter().map(|(key, state)| {
-                (form::cli_field(key), if state.saved { "Saved, not shown" } else { "Not saved" }.to_owned())
-            }))
-            .map(|(k, v)| vec![format!("  {k}"), v])
-            .collect();
-        for row in rows {
-            text.push_str(&format!("{} = {}\n", row[0], sanitize_terminal(&row[1])));
+        for (key, value) in lines {
+            text.push_str(&format!("  {key} = {}\n", sanitize_terminal(&value)));
         }
     }
     print(out, &text)
@@ -883,6 +876,17 @@ fn apple_home_not_listening(status: Option<&IntegrationStatus>) -> Option<String
     }
 }
 
+/// Shown instead of the code while pairing is locked after too many wrong codes: the code
+/// would not work, so it is not offered.
+fn apple_home_locked(details: &HomekitPairingResponse) -> Option<Problem> {
+    details.locked.then(|| {
+        Problem::failed(
+            "pairing_locked",
+            "Apple Home pairing is locked after too many wrong codes, so no Home app can add the hub with its code. To get a new code, run totem integrations remove homekit, then totem integrations add homekit.",
+        )
+    })
+}
+
 async fn apple_home<W: Write>(hub: &Hub, out: &mut W) -> Done {
     let details = match hub.client.homekit_pairing().await {
         Ok(details) => details,
@@ -904,6 +908,9 @@ async fn apple_home<W: Write>(hub: &Hub, out: &mut W) -> Done {
     };
     if hub.json {
         return json_out(out, &json!(details));
+    }
+    if let Some(locked) = apple_home_locked(&details) {
+        return Err(locked);
     }
     let status = hub
         .client
@@ -1023,6 +1030,21 @@ mod tests {
         retrying.name = "Apple Home".into();
         let warning = apple_home_not_listening(Some(&retrying)).expect("a warning");
         assert!(warning.contains("not working yet") && warning.contains("already in use"), "{warning}");
+    }
+
+    #[test]
+    fn a_code_is_not_offered_while_pairing_is_locked() {
+        let details = |locked| HomekitPairingResponse {
+            setup_code: "764-10-825".into(),
+            setup_uri: "X-HM://0023ISYWYTOTM".into(),
+            paired: false,
+            locked,
+        };
+        assert!(apple_home_locked(&details(false)).is_none());
+        let refused = apple_home_locked(&details(true)).expect("refused");
+        assert!(refused.message.contains("locked after too many wrong codes"), "{}", refused.message);
+        assert!(refused.message.contains("totem integrations remove homekit"), "{}", refused.message);
+        assert!(!refused.message.contains("764-10-825"), "the code is not shown");
     }
 
     #[test]

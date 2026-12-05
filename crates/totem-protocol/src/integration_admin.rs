@@ -215,7 +215,8 @@ pub struct ChangeIntegrationRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     /// Saved secrets to forget, by the key the settings list them under
-    /// (`devices.porch.password`). A secret the form needs must be given again in `values`.
+    /// (`devices.porch.password`, by the item's `id`). A secret the form needs must be given
+    /// again in `values`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clear_secrets: Vec<String>,
 }
@@ -232,11 +233,18 @@ pub struct IntegrationSettings {
     pub id: String,
     pub source: SettingsSource,
     pub enabled: bool,
-    /// Current values of every non-secret field.
+    /// Current values of every non-secret field. Each item of a group whose items have a
+    /// `name` also carries `id`: the id the hub keeps that device by (its path, its saved
+    /// secrets). The name is shown exactly as it was typed; the id never changes while the
+    /// device stays in the list. Send `id` back unchanged with the item, so a renamed device
+    /// stays the same device; an item without one is a new device unless its name is a
+    /// listed device's name.
     #[schema(value_type = Object)]
     pub values: FieldValues,
     /// One entry per secret field. A secret of a group item is keyed
-    /// `<group key>.<item name>.<field key>`, for example `devices.kitchen.password`.
+    /// `<group key>.<item id>.<field key>`, for example `devices.kitchen.password`, and only
+    /// for the secrets the item's type takes. `saved` is `true` only while the secret can be
+    /// used: kept in the hub's vault for the device at its address.
     pub secrets: std::collections::BTreeMap<String, SecretState>,
 }
 
@@ -313,6 +321,10 @@ pub struct HomekitPairingResponse {
     pub setup_uri: String,
     /// Whether a Home app already added the hub.
     pub paired: bool,
+    /// Pairing is locked after too many wrong codes: no Home app can add the hub with this
+    /// code until Apple Home is removed and added again, which makes a new one.
+    #[serde(default)]
+    pub locked: bool,
 }
 
 /// Response returned by `DELETE /v1/integrations/{id}`.
