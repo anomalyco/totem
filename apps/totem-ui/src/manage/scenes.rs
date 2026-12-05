@@ -314,6 +314,7 @@ mod tests {
             ("integrations-lutron-pairing-dark", "pairing-continue"),
             ("integrations-serial-ports-dark", "field-choice-serial_port-/dev/ttyACM0"),
             ("integrations-serial-none-dark", "field-reload-serial_port"),
+            ("integrations-serial-ports-dark", "field-reload-serial_port"),
         ];
         for (name, key) in expect {
             let (_, dark, size, setup) = SCENES

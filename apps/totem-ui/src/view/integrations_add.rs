@@ -20,6 +20,9 @@ use crate::view::integrations::{back_link, loading_line, quiet_block, send, stat
 use crate::view::system::{card, hairline};
 use crate::view::{is_narrow, signal_danger, ty_mono_strong, ty_overline, ty_section_title};
 
+/// The hub's key for a choice of the serial ports it sees (Insteon's modem).
+const SERIAL_PORT_KEY: &str = "serial_port";
+
 /// Widest a form column gets; past this a line of input is harder to scan.
 const COLUMN: f32 = 560.0;
 
@@ -186,6 +189,23 @@ fn field_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
                         .key(format!("field-reload-{key}")),
                 )
         }
+        // The serial ports the hub sees: one plugged in later is found by asking again, which
+        // the field's help says.
+        FieldKind::Select if spec.key == SERIAL_PORT_KEY => col()
+            .w_full()
+            .gap(8.0)
+            .child(choice_row(k, dark, field, target, path))
+            .child(
+                row().child(
+                    Button::new("Look again")
+                        .icon(&icons::REFRESH)
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(send(ManageMsg::ReloadOptions(target)))
+                        .build(k)
+                        .key(format!("field-reload-{key}")),
+                ),
+            ),
         FieldKind::Select => choice_row(k, dark, field, target, path),
         FieldKind::Secret if matches!(field.secret(), SecretView::Saved | SecretView::Forgotten) => {
             saved_secret_row(k, field, target, path)

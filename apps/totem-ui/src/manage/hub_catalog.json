@@ -145,7 +145,7 @@
      "label": "Modem",
      "kind": "select",
      "required": true,
-     "help": "The serial port the Insteon modem is plugged into. Plug it in first, then reopen this form if it is not listed.",
+     "help": "The serial port the Insteon modem is plugged into. Plug it in first, then select Look again if it is not listed.",
      "default": null,
      "options": []
     }
