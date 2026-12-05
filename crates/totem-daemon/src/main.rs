@@ -191,6 +191,10 @@ struct BackupRestoreArgs {
     /// Where to write the restored configuration file (default: <target-dir>/totem.toml).
     #[arg(long, value_name = "PATH")]
     config_out: Option<PathBuf>,
+    /// Write over files already in the target folder (without this, a folder that is not
+    /// empty is refused).
+    #[arg(long)]
+    replace: bool,
     #[command(flatten)]
     passphrase: PassphraseArgs,
     /// Print the result as JSON.
@@ -969,6 +973,25 @@ async fn run_backup_restore(flag: Option<&Path>, args: BackupRestoreArgs) -> Cli
         }
     }
 
+    if !args.replace {
+        let mut present = totem_daemon::backup::restore_target_contents(&args.target_dir).map_err(
+            |err| {
+                CliError::Runtime(format!(
+                    "could not read {}: {}",
+                    args.target_dir.display(),
+                    access::plain_io(&err)
+                ))
+            },
+        )?;
+        if let Some(config_out) = args.config_out.as_ref().filter(|path| path.exists()) {
+            present.push(config_out.display().to_string());
+        }
+        if !present.is_empty() {
+            return Err(CliError::Runtime(
+                totem_daemon::backup::restore_target_not_empty(&args.target_dir, &present),
+            ));
+        }
+    }
     let passphrase = read_passphrase(&args.passphrase).await?;
     std::fs::create_dir_all(&args.target_dir)?;
     let targets = BackupRestoreTargets {

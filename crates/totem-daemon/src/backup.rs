@@ -345,6 +345,40 @@ pub fn hub_backup_sources(config: &crate::config::DaemonConfig) -> HubBackupSour
     }
 }
 
+/// Names of what is already in `dir`, sorted; empty when `dir` is empty or does not exist.
+pub fn restore_target_contents(dir: &Path) -> std::io::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let mut name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            name.push('/');
+        }
+        names.push(name);
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// The refusal for a restore into a folder that already has files in it.
+pub fn restore_target_not_empty(dir: &Path, present: &[String]) -> String {
+    const SHOWN: usize = 10;
+    let mut listed = present.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ");
+    if present.len() > SHOWN {
+        listed.push_str(&format!(" and {} more", present.len() - SHOWN));
+    }
+    format!(
+        "{} is not empty, so nothing was restored. It has: {listed}. Fix: choose an empty or \
+         new folder with --target-dir, or add --replace to write the backup's files over these",
+        dir.display()
+    )
+}
+
 /// Inputs to [`create_encrypted_backup`].
 ///
 /// Every path is optional except the Flow definitions: absent paths are simply

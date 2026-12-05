@@ -78,6 +78,9 @@ must be stopped: `restore` refuses while a hub is running with the same data fol
    `access-token`, one `integration-<name>.toml` for each integration you added from the app,
    and `helpers.json` if you use switches, numbers, counters or timers that live in the hub.
 
+   The folder must be empty or not exist yet. If it already has files, `restore` lists them
+   and stops without changing anything; add `--replace` to write the backup's files over them.
+
 3. Move your current data folder aside and put the restored files in a fresh one. With the
    default locations:
 
