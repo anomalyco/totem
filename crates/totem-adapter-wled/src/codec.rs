@@ -62,19 +62,18 @@
 //!
 //! # Totem mapping
 //!
-//! | Thing key | Schema | WLED source |
+//! One strip is one Thing, `strip`, with every control a strip has; each schema it reports is
+//! also a request it accepts. A segment is a Thing of its own, `seg/<id>`, with the same
+//! controls, only while the strip reports two or more segments: a strip with one segment is
+//! that segment.
+//!
+//! | Schema | `strip` | `seg/<id>` |
 //! | --- | --- | --- |
-//! | `strip` | `switch@1` | master `on` |
-//! | `strip/brightness` | `brightness@1` | master `bri` (`0..=255` <-> `0.0..=1.0`) |
-//! | `strip/color` | `color@1` | primary `col` of the main segment |
-//! | `strip/color_temp` | `color_temp@1` | `cct` of the main segment |
-//! | `strip/effect` | `wled.effect@1` | `fx` / `pal` of the main segment |
-//! | `strip/preset` | `wled.effect@1` | master `ps` |
-//! | `seg/<id>` | `switch@1` | segment `on` |
-//! | `seg/<id>/brightness` | `brightness@1` | segment `bri` |
-//! | `seg/<id>/color` | `color@1` | segment `col[0]` |
-//! | `seg/<id>/color_temp` | `color_temp@1` | segment `cct` |
-//! | `seg/<id>/effect` | `wled.effect@1` | segment `fx` / `pal` |
+//! | `switch@1` | master `on` | segment `on` |
+//! | `brightness@1` | master `bri` (`0..=255` <-> `0.0..=1.0`) | segment `bri` |
+//! | `color@1` | primary `col` of the main segment | segment `col[0]` |
+//! | `color_temp@1` | `cct` of the main segment | segment `cct` |
+//! | `wled.effect@1` | `fx` / `pal` of the main segment, and master `ps` | segment `fx` / `pal` |
 //!
 //! # Security boundary
 //!
@@ -96,10 +95,9 @@
 //!   decode failure rather than read as "every segment vanished", which would wipe a device;
 //! - a command reply never contributes a payload, so device JSON can never be written onto a
 //!   retained schema;
-//! - a *reading* key of a target the response still reports, but that this response did not
-//!   upsert, is removed, so a reading that stops being reported cannot keep its last retained
-//!   value forever. The *state* key (`strip`, `seg/<id>`) of a still-present target is never
-//!   removed, because an inactive key is not commandable.
+//! - a segment the previous document made a Thing of, and this authoritative document no
+//!   longer does (it vanished, or the strip is down to one segment), is removed. The strip
+//!   itself is never removed, because an inactive key is not commandable.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -307,29 +305,57 @@ impl WledAspect {
         }
     }
 
-    /// Whether this aspect is a *reading* of its target rather than the target's own state.
+    /// The aspect a command on `schema` addresses on `target`.
     ///
-    /// A reading key of a still-present target is removed when the response stops reporting
-    /// it; the state key never is, because an inactive key cannot be commanded.
-    #[must_use]
-    pub const fn is_reading(self) -> bool {
-        !matches!(self, Self::Switch)
-    }
-
-    /// Maps a key segment onto an aspect.
-    fn from_segment(segment: &str) -> Option<Self> {
-        match segment {
-            "brightness" => Some(Self::Brightness),
-            "color" => Some(Self::Color),
-            "color_temp" => Some(Self::ColorTemp),
-            "effect" => Some(Self::Effect),
-            "preset" => Some(Self::Preset),
-            _ => None,
+    /// `wled.effect@1` carries both the effect and the strip's preset: a command naming a
+    /// preset is a preset command, one naming an effect or palette an effect command.
+    ///
+    /// # Errors
+    ///
+    /// [`AlgebraError::UnsupportedCommand`] for a schema no WLED Thing takes, for a preset on a
+    /// segment, and for a preset mixed with an effect or palette.
+    pub fn for_command(
+        target: WledTarget,
+        schema: &SchemaTag,
+        cmd: &WledCommand,
+    ) -> Result<Self, AlgebraError> {
+        match schema.as_str() {
+            SWITCH_SCHEMA_TAG => Ok(Self::Switch),
+            BRIGHTNESS_SCHEMA_TAG => Ok(Self::Brightness),
+            COLOR_SCHEMA_TAG => Ok(Self::Color),
+            COLOR_TEMP_SCHEMA_TAG => Ok(Self::ColorTemp),
+            EFFECT_SCHEMA_TAG if cmd.preset.is_some() => {
+                if matches!(target, WledTarget::Segment(_)) {
+                    return Err(unsupported(
+                        "a preset is a property of the whole strip, not of one segment",
+                    ));
+                }
+                if cmd.effect.is_some() || cmd.palette.is_some() {
+                    return Err(unsupported(
+                        "a preset and an effect are separate commands: send one at a time",
+                    ));
+                }
+                Ok(Self::Preset)
+            }
+            EFFECT_SCHEMA_TAG => Ok(Self::Effect),
+            other => Err(unsupported(format!(
+                "a WLED light does not take '{other}' commands"
+            ))),
         }
     }
 }
 
-/// One thing this codec projects: a target plus the aspect of it.
+/// The schemas every WLED Thing (the strip and each segment) reports and accepts, in the order
+/// they are declared.
+pub const TARGET_SCHEMA_TAGS: [&str; 5] = [
+    SWITCH_SCHEMA_TAG,
+    BRIGHTNESS_SCHEMA_TAG,
+    COLOR_SCHEMA_TAG,
+    COLOR_TEMP_SCHEMA_TAG,
+    EFFECT_SCHEMA_TAG,
+];
+
+/// One control of one Thing: a target plus the aspect of it a schema addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WledKey {
     /// Which surface the key addresses.
@@ -683,26 +709,20 @@ impl WledCodec {
         schema: &SchemaTag,
         cmd: WledCommand,
     ) -> Result<HttpSpec, AlgebraError> {
-        let parsed = parse_key(key)?;
-        if schema.as_str() != parsed.aspect.schema_tag() {
-            return Err(unsupported(format!(
-                "key '{key}' is a {} thing and does not accept commands on '{}'",
-                parsed.aspect.schema_tag(),
-                schema.as_str()
-            )));
-        }
+        let target = parse_key(key)?;
+        let aspect = WledAspect::for_command(target, schema, &cmd)?;
 
         // Once a document has been decoded, a segment the device never reported must not be
         // commandable: the codec would otherwise actuate on something it has no evidence for.
-        if let WledTarget::Segment(id) = parsed.target {
+        if let WledTarget::Segment(id) = target {
             if state.synced && !state.has_segment(id) {
                 return Err(AlgebraError::UnknownThing { key: key.clone() });
             }
         }
 
-        let body = match parsed.target {
-            WledTarget::Master => self.encode_master(state, parsed.aspect, &cmd)?,
-            WledTarget::Segment(id) => self.encode_segment(id, state, parsed.aspect, &cmd)?,
+        let body = match target {
+            WledTarget::Master => self.encode_master(state, aspect, &cmd)?,
+            WledTarget::Segment(id) => self.encode_segment(id, state, aspect, &cmd)?,
         };
 
         let spec = HttpSpec::post_json(STATE_PATH, &body)?;
@@ -739,8 +759,7 @@ impl WledCodec {
 
         // The key is parsed only so a command for a key this codec does not own is reported
         // rather than silently folded.
-        let parsed = parse_key(key)?;
-        if let WledTarget::Segment(id) = parsed.target {
+        if let WledTarget::Segment(id) = parse_key(key)? {
             if state.synced && !state.has_segment(id) {
                 return Err(AlgebraError::UnknownThing { key: key.clone() });
             }
@@ -815,132 +834,76 @@ impl WledCodec {
         };
 
         let mut deltas: Vec<ThingDelta> = Vec::new();
-        let mut upserted: Vec<WledKey> = Vec::new();
 
-        // Master power state. An absent or non-boolean `on` produces neither an upsert nor a
-        // remove: the last known state stays on the bus and the strip stays commandable.
+        // Master power state. An absent or non-boolean `on` produces no upsert: the last known
+        // state stays on the bus and the strip stays commandable.
         if let Some(on) = document.get("on").and_then(Value::as_bool) {
-            push_upsert(
-                &mut deltas,
-                &mut upserted,
-                WledKey {
-                    target: WledTarget::Master,
-                    aspect: WledAspect::Switch,
-                },
-                json!({ "on": on }),
-            )?;
+            push_upsert(&mut deltas, WledTarget::Master, WledAspect::Switch, json!({ "on": on }))?;
         }
 
         if let Some(bri) = read_byte(document.get("bri")) {
             push_upsert(
                 &mut deltas,
-                &mut upserted,
-                WledKey {
-                    target: WledTarget::Master,
-                    aspect: WledAspect::Brightness,
-                },
+                WledTarget::Master,
+                WledAspect::Brightness,
                 json!({ "level": level_from_bri(bri) }),
             )?;
         }
 
-        if let Some(preset) = read_preset(document.get("ps")) {
-            push_upsert(
-                &mut deltas,
-                &mut upserted,
-                WledKey {
-                    target: WledTarget::Master,
-                    aspect: WledAspect::Preset,
-                },
-                json!({ "preset": preset }),
-            )?;
-        }
-
         // The master's colour, colour temperature and effect live on the main segment, so they
-        // are projected from that segment's entry when this document carries one.
-        if let Some(main) = main_segment.and_then(|id| {
+        // are projected from that segment's entry when this document carries one. The strip's
+        // preset is part of its effect.
+        let main = main_segment.and_then(|id| {
             segments
                 .iter()
                 .find(|(candidate, _)| *candidate == id)
                 .map(|(_, entry)| *entry)
-        }) {
+        });
+        if let Some(main) = main {
             if let Some(colour) = read_colour(main.get("col")) {
-                push_upsert(
-                    &mut deltas,
-                    &mut upserted,
-                    WledKey {
-                        target: WledTarget::Master,
-                        aspect: WledAspect::Color,
-                    },
-                    colour_value(colour),
-                )?;
+                push_upsert(&mut deltas, WledTarget::Master, WledAspect::Color, colour_value(colour))?;
             }
             if let Some(cct) = read_byte(main.get("cct")) {
                 push_upsert(
                     &mut deltas,
-                    &mut upserted,
-                    WledKey {
-                        target: WledTarget::Master,
-                        aspect: WledAspect::ColorTemp,
-                    },
+                    WledTarget::Master,
+                    WledAspect::ColorTemp,
                     json!({ "kelvin": self.kelvin_from_cct(cct) }),
                 )?;
             }
-            if let Some(effect) = read_effect(main.get("fx"), main.get("pal")) {
-                push_upsert(
-                    &mut deltas,
-                    &mut upserted,
-                    WledKey {
-                        target: WledTarget::Master,
-                        aspect: WledAspect::Effect,
-                    },
-                    effect,
-                )?;
+        }
+        let mut effect = main
+            .and_then(|main| read_effect(main.get("fx"), main.get("pal")))
+            .unwrap_or_else(|| json!({}));
+        if let Some(preset) = read_preset(document.get("ps")) {
+            effect["preset"] = json!(preset);
+        }
+        if effect.as_object().is_some_and(|fields| !fields.is_empty()) {
+            push_upsert(&mut deltas, WledTarget::Master, WledAspect::Effect, effect)?;
+        }
+
+        // Segments are Things of their own only while the strip has several.
+        let projected = |ids: &[u32]| -> Vec<u32> {
+            if ids.len() >= 2 {
+                ids.to_vec()
+            } else {
+                Vec::new()
+            }
+        };
+        if authoritative && present.len() >= 2 {
+            for (id, entry) in &segments {
+                project_segment(self, *id, entry, &mut deltas)?;
             }
         }
 
-        for (id, entry) in &segments {
-            project_segment(self, *id, entry, &mut deltas, &mut upserted)?;
-        }
-        // A *reading* key of a target this document still reports, but that this document did
-        // not upsert, is stale: the reading stopped being reported, or was never usable.
-        // Removing it stops the last retained value from living forever. The target's own
-        // state key is deliberately excluded, because an inactive key is not commandable.
+        // A segment that was a Thing after the previous document and is not after this one
+        // (it vanished, or the strip is down to one segment) is removed.
         if authoritative {
-            let targets = master_and_segment_targets(&present);
-            for target in targets {
-                for aspect in WledAspect::for_target(target) {
-                    if !aspect.is_reading() {
-                        continue;
-                    }
-                    let candidate = WledKey {
-                        target,
-                        aspect: *aspect,
-                    };
-                    if !upserted.contains(&candidate) {
-                        deltas.push(ThingDelta::Remove {
-                            key: build_key(candidate)?,
-                        });
-                    }
-                }
-            }
-
-            // A segment that was in the previous state and is absent from this document is
-            // removed together with every reading it owned.
-            let mut vanished: Vec<u32> = state
-                .segments
-                .iter()
-                .copied()
-                .filter(|id| !present.contains(id))
-                .collect();
-            vanished.sort_unstable();
-            vanished.dedup();
-            for id in vanished {
-                for aspect in WledAspect::SEGMENT {
+            let now = projected(&present);
+            for id in projected(&state.segments) {
+                if !now.contains(&id) {
                     deltas.push(ThingDelta::Remove {
-                        key: build_key(WledKey {
-                            target: WledTarget::Segment(id),
-                            aspect,
-                        })?,
+                        key: build_key(WledTarget::Segment(id))?,
                     });
                 }
             }
@@ -1122,82 +1085,50 @@ impl WledCodec {
 
 /// Parses a key this codec owns.
 ///
-/// Accepted shapes are `strip`, `strip/<aspect>`, `seg/<id>` and `seg/<id>/<aspect>`, where
-/// `<id>` is canonical decimal (digits only, no leading zero unless the text is exactly `0`,
-/// no sign, no whitespace) and no greater than [`MAX_SEGMENT_INDEX`].
+/// Accepted shapes are `strip` and `seg/<id>`, where `<id>` is canonical decimal (digits only,
+/// no leading zero unless the text is exactly `0`, no sign, no whitespace) and no greater than
+/// [`MAX_SEGMENT_INDEX`].
 ///
 /// # Errors
 ///
 /// [`AlgebraError::UnknownThing`] for anything else: a different depth, an unknown word, or a
 /// non-canonical or out-of-range segment id.
-pub fn parse_key(key: &ThingKey) -> Result<WledKey, AlgebraError> {
+pub fn parse_key(key: &ThingKey) -> Result<WledTarget, AlgebraError> {
     let segments = key.segments();
     let unknown = || AlgebraError::UnknownThing { key: key.clone() };
 
     match segments.as_slice() {
-        ["strip"] => Ok(WledKey {
-            target: WledTarget::Master,
-            aspect: WledAspect::Switch,
-        }),
-        ["strip", aspect] => Ok(WledKey {
-            target: WledTarget::Master,
-            aspect: WledAspect::from_segment(aspect).ok_or_else(unknown)?,
-        }),
-        ["seg", id] => Ok(WledKey {
-            target: WledTarget::Segment(parse_canonical_index(id).ok_or_else(unknown)?),
-            aspect: WledAspect::Switch,
-        }),
-        ["seg", id, aspect] => {
-            let parsed = WledAspect::from_segment(aspect).ok_or_else(unknown)?;
-            // A preset belongs to the whole strip, so `seg/<id>/preset` is not a key this
-            // codec owns.
-            if parsed == WledAspect::Preset {
-                return Err(unknown());
-            }
-            Ok(WledKey {
-                target: WledTarget::Segment(parse_canonical_index(id).ok_or_else(unknown)?),
-                aspect: parsed,
-            })
-        }
+        ["strip"] => Ok(WledTarget::Master),
+        ["seg", id] => Ok(WledTarget::Segment(
+            parse_canonical_index(id).ok_or_else(unknown)?,
+        )),
         _ => Err(unknown()),
     }
 }
 
-/// Builds the key of one target and aspect.
+/// Builds the key of one target.
 ///
 /// # Errors
 ///
-/// [`AlgebraError::InvalidKey`] when a segment id exceeds [`MAX_SEGMENT_INDEX`], or when a
-/// segment is asked for [`WledAspect::Preset`], so a key this function built is always one
-/// [`parse_key`] accepts.
-pub fn build_key(key: WledKey) -> Result<ThingKey, AlgebraError> {
-    if let WledTarget::Segment(id) = key.target {
-        if id > MAX_SEGMENT_INDEX {
-            return Err(invalid_key(
-                format!("seg/{id}"),
-                "segment index is above the supported maximum",
-            ));
-        }
-        if key.aspect == WledAspect::Preset {
-            return Err(invalid_key(
-                format!("seg/{id}/preset"),
-                "a preset belongs to the whole strip, not to one segment",
-            ));
-        }
-    }
-
-    let target = match key.target {
+/// [`AlgebraError::InvalidKey`] when a segment id exceeds [`MAX_SEGMENT_INDEX`], so a key this
+/// function built is always one [`parse_key`] accepts.
+pub fn build_key(target: WledTarget) -> Result<ThingKey, AlgebraError> {
+    let raw = match target {
         WledTarget::Master => "strip".to_string(),
-        WledTarget::Segment(id) => format!("seg/{id}"),
-    };
-    let raw = match key.aspect.key_segment() {
-        Some(segment) => format!("{target}/{segment}"),
-        None => target,
+        WledTarget::Segment(id) => {
+            if id > MAX_SEGMENT_INDEX {
+                return Err(invalid_key(
+                    format!("seg/{id}"),
+                    "segment index is above the supported maximum",
+                ));
+            }
+            format!("seg/{id}")
+        }
     };
     ThingKey::new(raw)
 }
 
-/// The command schema tag a key accepts, which is the schema its aspect is published under.
+/// The schema tag a command for `key` is published under.
 #[must_use]
 pub fn command_schema_tag(key: &WledKey) -> &'static str {
     key.aspect.schema_tag()
@@ -1261,87 +1192,38 @@ fn read_segments(document: &Map<String, Value>) -> Result<Vec<SegmentEntry<'_>>,
     Ok(segments)
 }
 
-/// Reads one segment's things.
+/// Reads one segment's controls.
 fn project_segment(
     codec: &WledCodec,
     id: u32,
     entry: &Map<String, Value>,
     deltas: &mut Vec<ThingDelta>,
-    upserted: &mut Vec<WledKey>,
 ) -> Result<(), AlgebraError> {
     let target = WledTarget::Segment(id);
 
-    // An absent or non-boolean `on` produces neither an upsert nor a remove for the state
-    // key: the last known state stays on the bus and the segment stays commandable.
+    // An absent or non-boolean `on` produces no upsert: the last known state stays on the bus
+    // and the segment stays commandable.
     if let Some(on) = entry.get("on").and_then(Value::as_bool) {
-        push_upsert(
-            deltas,
-            upserted,
-            WledKey {
-                target,
-                aspect: WledAspect::Switch,
-            },
-            json!({ "on": on }),
-        )?;
+        push_upsert(deltas, target, WledAspect::Switch, json!({ "on": on }))?;
     }
-
     if let Some(bri) = read_byte(entry.get("bri")) {
-        push_upsert(
-            deltas,
-            upserted,
-            WledKey {
-                target,
-                aspect: WledAspect::Brightness,
-            },
-            json!({ "level": level_from_bri(bri) }),
-        )?;
+        push_upsert(deltas, target, WledAspect::Brightness, json!({ "level": level_from_bri(bri) }))?;
     }
-
     if let Some(colour) = read_colour(entry.get("col")) {
-        push_upsert(
-            deltas,
-            upserted,
-            WledKey {
-                target,
-                aspect: WledAspect::Color,
-            },
-            colour_value(colour),
-        )?;
+        push_upsert(deltas, target, WledAspect::Color, colour_value(colour))?;
     }
-
     if let Some(cct) = read_byte(entry.get("cct")) {
         push_upsert(
             deltas,
-            upserted,
-            WledKey {
-                target,
-                aspect: WledAspect::ColorTemp,
-            },
+            target,
+            WledAspect::ColorTemp,
             json!({ "kelvin": codec.kelvin_from_cct(cct) }),
         )?;
     }
-
     if let Some(effect) = read_effect(entry.get("fx"), entry.get("pal")) {
-        push_upsert(
-            deltas,
-            upserted,
-            WledKey {
-                target,
-                aspect: WledAspect::Effect,
-            },
-            effect,
-        )?;
+        push_upsert(deltas, target, WledAspect::Effect, effect)?;
     }
-
     Ok(())
-}
-
-/// The master plus every present segment, in a deterministic order.
-fn master_and_segment_targets(present: &[u32]) -> Vec<WledTarget> {
-    let mut targets = Vec::with_capacity(present.len() + 1);
-    targets.push(WledTarget::Master);
-    targets.extend(present.iter().copied().map(WledTarget::Segment));
-    targets
 }
 
 /// Reads the length of an effect or palette list.
@@ -1490,21 +1372,28 @@ fn colour_value(rgb: [u8; 3]) -> Value {
     })
 }
 
-/// Pushes one upsert delta and remembers that its key was produced.
+/// Pushes one upsert of `aspect` on `target`.
+///
+/// Its first schema is the aspect's, the one `state` is published under; the rest are every
+/// other schema the Thing reports, so the Thing declares all of them whichever upsert mounts it.
 fn push_upsert(
     deltas: &mut Vec<ThingDelta>,
-    upserted: &mut Vec<WledKey>,
-    key: WledKey,
+    target: WledTarget,
+    aspect: WledAspect,
     state: Value,
 ) -> Result<(), AlgebraError> {
-    let thing_key = build_key(key)?;
-    let tag = SchemaTag::new(key.aspect.schema_tag())?;
+    let primary = aspect.schema_tag();
+    let mut schemas = vec![SchemaTag::new(primary)?];
+    for tag in TARGET_SCHEMA_TAGS {
+        if tag != primary {
+            schemas.push(SchemaTag::new(tag)?);
+        }
+    }
     deltas.push(ThingDelta::Upsert {
-        key: thing_key,
-        schemas: vec![tag],
+        key: build_key(target)?,
+        schemas,
         state,
     });
-    upserted.push(key);
     Ok(())
 }
 
@@ -1772,7 +1661,21 @@ mod tests {
             .expect("the fixture decodes")
     }
 
-    /// Every upsert as `(key, schema tags, state)`, in emission order.
+    /// The control an upsert reports, named as `<thing key>` for on and off and
+    /// `<thing key>/<control>` for the rest (`strip/brightness`, `seg/1/effect`), so a test
+    /// reads which control of which Thing changed.
+    fn control(key: &ThingKey, primary: &SchemaTag) -> String {
+        let suffix = match primary.as_str() {
+            BRIGHTNESS_SCHEMA_TAG => "/brightness",
+            COLOR_SCHEMA_TAG => "/color",
+            COLOR_TEMP_SCHEMA_TAG => "/color_temp",
+            EFFECT_SCHEMA_TAG => "/effect",
+            _ => "",
+        };
+        format!("{}{suffix}", key.as_str())
+    }
+
+    /// Every upsert as `(control, [its schema], state)`, in emission order.
     fn upserts(deltas: &[ThingDelta]) -> Vec<(String, Vec<String>, Value)> {
         deltas
             .iter()
@@ -1782,8 +1685,8 @@ mod tests {
                     schemas,
                     state,
                 } => Some((
-                    key.as_str().to_string(),
-                    schemas.iter().map(|tag| tag.as_str().to_string()).collect(),
+                    control(key, &schemas[0]),
+                    vec![schemas[0].as_str().to_string()],
                     state.clone(),
                 )),
                 _ => None,
@@ -1842,6 +1745,15 @@ mod tests {
         }
     }
 
+    /// The Thing a control named as by [`control`] belongs to.
+    fn thing_of(raw: &str) -> String {
+        match raw.split('/').collect::<Vec<_>>().as_slice() {
+            ["strip", _] => "strip".to_string(),
+            ["seg", id, _] => format!("seg/{id}"),
+            _ => raw.to_string(),
+        }
+    }
+
     // -----------------------------------------------------------------------------------------
     // Specs
     // -----------------------------------------------------------------------------------------
@@ -1881,7 +1793,6 @@ mod tests {
                     "strip/brightness".to_string(),
                     json!({ "level": 128.0 / 255.0 })
                 ),
-                ("strip/preset".to_string(), json!({ "preset": 3 })),
                 (
                     "strip/color".to_string(),
                     json!({ "hue": 37.65, "saturation": 1.0, "r": 255, "g": 160, "b": 0 })
@@ -1889,7 +1800,7 @@ mod tests {
                 ("strip/color_temp".to_string(), json!({ "kelvin": 4241 })),
                 (
                     "strip/effect".to_string(),
-                    json!({ "effect": 0, "palette": 0 })
+                    json!({ "effect": 0, "palette": 0, "preset": 3 })
                 ),
                 ("seg/0".to_string(), json!({ "on": true })),
                 ("seg/0/brightness".to_string(), json!({ "level": 1.0 })),
@@ -1987,9 +1898,9 @@ mod tests {
         let (_, deltas) = decode(&codec, &WledState::default(), body);
         let colour = upsert_states(&deltas)
             .into_iter()
-            .find(|(key, _)| key == "seg/0/color")
+            .find(|(key, _)| key == "strip/color")
             .map(|(_, state)| state)
-            .expect("the segment colour is projected");
+            .expect("the strip colour is projected");
         assert_eq!(colour["r"], json!(12));
         assert_eq!(colour["g"], json!(34));
         assert_eq!(colour["b"], json!(56));
@@ -2042,12 +1953,16 @@ mod tests {
             r#""red""#,
             r#"null"#,
         ] {
-            let body = format!(r#"{{"on":true,"seg":[{{"id":0,"col":{col}}}]}}"#);
-            let (_, deltas) = decode(&codec, &WledState::default(), body.as_bytes());
-            assert!(
-                removes(&deltas).contains(&"seg/0/color".to_string()),
-                "col {col} must produce no colour upsert"
+            let body = format!(
+                r#"{{"on":true,"mainseg":0,"seg":[{{"id":0,"col":{col}}},{{"id":1,"col":{col}}}]}}"#
             );
+            let (_, deltas) = decode(&codec, &WledState::default(), body.as_bytes());
+            let colours: Vec<String> = upserts(&deltas)
+                .into_iter()
+                .map(|(control, _, _)| control)
+                .filter(|control| control.ends_with("/color"))
+                .collect();
+            assert!(colours.is_empty(), "col {col} must produce no colour upsert: {colours:?}");
         }
     }
 
@@ -2112,16 +2027,17 @@ mod tests {
         let body = br#"{"on":true,"mainseg":7,"seg":[{"id":0,"on":true,"col":[[1,2,3]]}]}"#;
         let (state, deltas) = decode(&codec, &WledState::default(), body);
         assert_eq!(state.main_segment, None);
+        let projected: Vec<String> = upserts(&deltas).into_iter().map(|(control, _, _)| control).collect();
         for reading in ["strip/color", "strip/color_temp", "strip/effect"] {
             assert!(
-                removes(&deltas).contains(&reading.to_string()),
-                "{reading} must be removed rather than guessed"
+                !projected.contains(&reading.to_string()),
+                "{reading} must not be guessed: {projected:?}"
             );
         }
     }
 
     #[test]
-    fn a_stale_reading_of_a_present_target_is_removed() {
+    fn a_still_present_target_is_never_removed() {
         let codec = WledCodec::new();
         let first = br#"{
             "on": true, "bri": 10, "ps": 1, "mainseg": 0,
@@ -2130,31 +2046,21 @@ mod tests {
         let (state, _) = decode(&codec, &WledState::default(), first);
 
         // The device stops reporting the colour, the colour temperature and the master
-        // brightness, and drops the preset.
+        // brightness, and drops the preset: the strip stays, with what it still reports.
         let second = br#"{"on": false, "mainseg": 0, "seg": [{"id": 0, "on": false, "bri": 20, "fx": 1, "pal": 1}]}"#;
         let (_, deltas) = decode(&codec, &state, second);
-
-        let mut removed = removes(&deltas);
-        removed.sort();
+        assert!(removes(&deltas).is_empty(), "{:?}", removes(&deltas));
         assert_eq!(
-            removed,
+            upsert_states(&deltas),
             vec![
-                "seg/0/color".to_string(),
-                "seg/0/color_temp".to_string(),
-                "strip/brightness".to_string(),
-                "strip/color".to_string(),
-                "strip/color_temp".to_string(),
-                "strip/preset".to_string(),
+                ("strip".to_string(), json!({ "on": false })),
+                ("strip/effect".to_string(), json!({ "effect": 1, "palette": 1 })),
             ]
-        );
-        assert!(
-            !removed.contains(&"strip".to_string()) && !removed.contains(&"seg/0".to_string()),
-            "a still-present target's state key is never removed"
         );
     }
 
     #[test]
-    fn a_vanished_segment_is_removed_with_every_reading() {
+    fn a_strip_down_to_one_segment_is_one_thing_again() {
         let codec = WledCodec::new();
         let (state, _) = decode(&codec, &WledState::default(), STATE_FIXTURE);
         assert_eq!(state.segments, vec![0, 1]);
@@ -2167,16 +2073,20 @@ mod tests {
         assert_eq!(next.segments, vec![0]);
         let mut removed = removes(&deltas);
         removed.sort();
-        assert_eq!(
-            removed,
-            vec![
-                "seg/1".to_string(),
-                "seg/1/brightness".to_string(),
-                "seg/1/color".to_string(),
-                "seg/1/color_temp".to_string(),
-                "seg/1/effect".to_string(),
-            ]
-        );
+        assert_eq!(removed, vec!["seg/0".to_string(), "seg/1".to_string()]);
+        assert!(keys(&deltas).iter().all(|key| key == "strip" || removed.contains(key)));
+    }
+
+    #[test]
+    fn a_vanished_segment_of_a_strip_that_still_has_several_is_removed() {
+        let codec = WledCodec::new();
+        let three = br#"{"on": true, "mainseg": 0, "seg": [
+            {"id": 0, "on": true}, {"id": 1, "on": true}, {"id": 2, "on": true}
+        ]}"#;
+        let (state, _) = decode(&codec, &WledState::default(), three);
+        let (next, deltas) = decode(&codec, &state, STATE_FIXTURE);
+        assert_eq!(next.segments, vec![0, 1]);
+        assert_eq!(removes(&deltas), vec!["seg/2".to_string()]);
     }
 
     #[test]
@@ -2243,7 +2153,7 @@ mod tests {
         let (state, _) = decode(&codec, &WledState::default(), STATE_FIXTURE);
         let (next, deltas) = decode(&codec, &state, br#"{"on":true,"bri":1,"seg":[]}"#);
         assert!(next.segments.is_empty());
-        assert!(removes(&deltas).contains(&"seg/0".to_string()));
+        assert_eq!(removes(&deltas), vec!["seg/0".to_string(), "seg/1".to_string()]);
     }
 
     #[test]
@@ -2288,14 +2198,15 @@ mod tests {
                 "not-an-object",
                 null,
                 42,
-                {"id": 0, "on": false}
+                {"id": 0, "on": false},
+                {"id": 2, "on": true}
             ]
         }"#;
         let (state, deltas) = decode(&codec, &WledState::default(), body);
 
         assert_eq!(
             state.segments,
-            vec![0],
+            vec![0, 2],
             "only a usable id becomes a segment"
         );
         let produced = keys(&deltas);
@@ -2317,12 +2228,15 @@ mod tests {
     fn an_out_of_range_effect_or_palette_is_ignored() {
         let codec = WledCodec::new();
         let body = format!(
-            r#"{{"on":true,"seg":[{{"id":0,"fx":{},"pal":{}}}]}}"#,
+            r#"{{"on":true,"mainseg":0,"seg":[{{"id":0,"fx":{},"pal":{}}},{{"id":1,"fx":1}}]}}"#,
             MAX_EFFECT_INDEX + 1,
             MAX_PALETTE_INDEX + 1
         );
         let (_, deltas) = decode(&codec, &WledState::default(), body.as_bytes());
-        assert!(removes(&deltas).contains(&"seg/0/effect".to_string()));
+        let projected: Vec<String> = upserts(&deltas).into_iter().map(|(control, _, _)| control).collect();
+        assert!(!projected.contains(&"seg/0/effect".to_string()), "{projected:?}");
+        assert!(!projected.contains(&"strip/effect".to_string()), "{projected:?}");
+        assert!(projected.contains(&"seg/1/effect".to_string()), "{projected:?}");
     }
 
     #[test]
@@ -2332,7 +2246,7 @@ mod tests {
             let body = format!(r#"{{"on":true,"ps":{preset},"seg":[]}}"#);
             let (_, deltas) = decode(&codec, &WledState::default(), body.as_bytes());
             assert!(
-                removes(&deltas).contains(&"strip/preset".to_string()),
+                upserts(&deltas).iter().all(|(control, _, _)| control != "strip/effect"),
                 "preset {preset} must not be projected"
             );
         }
@@ -2449,58 +2363,21 @@ mod tests {
     // -----------------------------------------------------------------------------------------
 
     #[test]
-    fn keys_round_trip_for_every_target_and_aspect() {
+    fn keys_round_trip_for_every_target() {
         for target in [
             WledTarget::Master,
             WledTarget::Segment(0),
             WledTarget::Segment(63),
         ] {
-            for aspect in WledAspect::for_target(target) {
-                let built = build_key(WledKey {
-                    target,
-                    aspect: *aspect,
-                })
-                .expect("the key builds");
-                let parsed = parse_key(&built).expect("the key parses");
-                assert_eq!(
-                    parsed,
-                    WledKey {
-                        target,
-                        aspect: *aspect
-                    }
-                );
-            }
+            let built = build_key(target).expect("the key builds");
+            assert_eq!(parse_key(&built).expect("the key parses"), target);
         }
     }
 
     #[test]
-    fn a_segment_preset_key_is_neither_built_nor_parsed() {
-        let err = build_key(segment(0, WledAspect::Preset)).unwrap_err();
-        assert!(matches!(err, AlgebraError::InvalidKey { .. }));
-        assert!(matches!(
-            parse_key(&key("seg/0/preset")),
-            Err(AlgebraError::UnknownThing { .. })
-        ));
-    }
-
-    #[test]
     fn the_documented_keys_are_the_ones_built() {
-        assert_eq!(
-            build_key(master(WledAspect::Switch)).unwrap().as_str(),
-            "strip"
-        );
-        assert_eq!(
-            build_key(master(WledAspect::Brightness)).unwrap().as_str(),
-            "strip/brightness"
-        );
-        assert_eq!(
-            build_key(master(WledAspect::ColorTemp)).unwrap().as_str(),
-            "strip/color_temp"
-        );
-        assert_eq!(
-            build_key(segment(7, WledAspect::Effect)).unwrap().as_str(),
-            "seg/7/effect"
-        );
+        assert_eq!(build_key(WledTarget::Master).unwrap().as_str(), "strip");
+        assert_eq!(build_key(WledTarget::Segment(7)).unwrap().as_str(), "seg/7");
     }
 
     #[test]
@@ -2508,6 +2385,7 @@ mod tests {
         for raw in [
             "strips",
             "strip/colour",
+            "strip/brightness",
             "strip/brightness/extra",
             "seg",
             "seg/00",
@@ -2515,6 +2393,7 @@ mod tests {
             "seg/64",
             "seg/-1",
             "seg/1/colour",
+            "seg/1/color",
             "seg/1/preset",
             "seg/1/brightness/extra",
             "other/0",
@@ -2539,7 +2418,7 @@ mod tests {
 
     #[test]
     fn a_key_above_the_segment_bound_cannot_be_built() {
-        let err = build_key(segment(MAX_SEGMENT_INDEX + 1, WledAspect::Switch)).unwrap_err();
+        let err = build_key(WledTarget::Segment(MAX_SEGMENT_INDEX + 1)).unwrap_err();
         assert!(matches!(err, AlgebraError::InvalidKey { .. }));
     }
 
@@ -2580,7 +2459,7 @@ mod tests {
         raw_tag: &str,
         cmd: WledCommand,
     ) -> Result<HttpSpec, AlgebraError> {
-        codec.encode_command(state, &key(raw_key), &tag(raw_tag), cmd)
+        codec.encode_command(state, &key(&thing_of(raw_key)), &tag(raw_tag), cmd)
     }
 
     fn body_of(spec: &HttpSpec) -> Value {
@@ -2916,7 +2795,7 @@ mod tests {
         let err = encode(
             &codec,
             &synced_state(),
-            "seg/0/preset",
+            "seg/0",
             EFFECT_SCHEMA_TAG,
             WledCommand {
                 preset: Some(1),
@@ -2924,7 +2803,39 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(matches!(err, AlgebraError::UnknownThing { .. }));
+        assert!(matches!(err, AlgebraError::UnsupportedCommand { .. }));
+
+        // A preset and an effect are separate commands.
+        let err = encode(
+            &codec,
+            &synced_state(),
+            "strip",
+            EFFECT_SCHEMA_TAG,
+            WledCommand {
+                preset: Some(1),
+                effect: Some(2),
+                ..WledCommand::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, AlgebraError::UnsupportedCommand { .. }));
+    }
+
+    #[test]
+    fn a_schema_no_wled_light_takes_is_refused() {
+        let codec = WledCodec::new();
+        let err = encode(
+            &codec,
+            &synced_state(),
+            "strip",
+            "lock@1",
+            WledCommand {
+                on: Some(true),
+                ..WledCommand::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, AlgebraError::UnsupportedCommand { .. }));
     }
 
     #[test]
@@ -3019,18 +2930,18 @@ mod tests {
     #[test]
     fn a_key_this_codec_does_not_own_never_encodes() {
         let codec = WledCodec::new();
-        for raw in ["other/0", "seg/64", "strip/colour"] {
-            let err = encode(
-                &codec,
-                &synced_state(),
-                raw,
-                SWITCH_SCHEMA_TAG,
-                WledCommand {
-                    on: Some(true),
-                    ..WledCommand::default()
-                },
-            )
-            .unwrap_err();
+        for raw in ["other/0", "seg/64", "strip/colour", "strip/brightness", "seg/0/color"] {
+            let err = codec
+                .encode_command(
+                    &synced_state(),
+                    &key(raw),
+                    &tag(SWITCH_SCHEMA_TAG),
+                    WledCommand {
+                        on: Some(true),
+                        ..WledCommand::default()
+                    },
+                )
+                .unwrap_err();
             assert!(
                 matches!(err, AlgebraError::UnknownThing { .. }),
                 "{raw} must be unknown"

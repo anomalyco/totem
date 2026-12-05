@@ -21,19 +21,18 @@
 //!
 //! # Totem mapping
 //!
-//! | Thing key | Schema | WLED source |
+//! One strip is one Thing with every control a strip has. Its segments are Things of their own,
+//! with the same controls and a name of their own (the strip's name and the segment's number),
+//! only while the strip reports two or more segments. Every schema a Thing reports is a request
+//! it accepts.
+//!
+//! | Schema | `strip` | `seg/<id>` |
 //! | --- | --- | --- |
-//! | `strip` | `switch@1` | master `on` |
-//! | `strip/brightness` | `brightness@1` | master `bri` (`0..=255` <-> `0.0..=1.0`) |
-//! | `strip/color` | `color@1` | primary `col` of the main segment |
-//! | `strip/color_temp` | `color_temp@1` | `cct` of the main segment |
-//! | `strip/effect` | `wled.effect@1` | `fx` / `pal` of the main segment |
-//! | `strip/preset` | `wled.effect@1` | master `ps` |
-//! | `seg/<id>` | `switch@1` | segment `on` |
-//! | `seg/<id>/brightness` | `brightness@1` | segment `bri` |
-//! | `seg/<id>/color` | `color@1` | segment `col[0]` |
-//! | `seg/<id>/color_temp` | `color_temp@1` | segment `cct` |
-//! | `seg/<id>/effect` | `wled.effect@1` | segment `fx` / `pal` |
+//! | `switch@1` | master `on` | segment `on` |
+//! | `brightness@1` | master `bri` (`0..=255` <-> `0.0..=1.0`) | segment `bri` |
+//! | `color@1` | primary `col` of the main segment | segment `col[0]` |
+//! | `color_temp@1` | `cct` of the main segment | segment `cct` |
+//! | `wled.effect@1` | `fx` / `pal` of the main segment, and master `ps` | segment `fx` / `pal` |
 //!
 //! # Safety class
 //!
@@ -71,35 +70,25 @@
 //! // No network, no clock, no credential: bytes in, deltas out.
 //! let (next, deltas) = codec.decode_state(&WledState::default(), 200, body)?;
 //!
-//! let mut upserted: Vec<&str> = deltas
+//! // One segment: the strip is the only Thing, with every control.
+//! let mut upserted: Vec<(&str, &str)> = deltas
 //!     .iter()
-//!     .filter(|delta| matches!(delta, ThingDelta::Upsert { .. }))
-//!     .map(|delta| delta.key().as_str())
+//!     .filter_map(|delta| match delta {
+//!         ThingDelta::Upsert { key, schemas, .. } => Some((key.as_str(), schemas[0].as_str())),
+//!         _ => None,
+//!     })
 //!     .collect();
 //! upserted.sort_unstable();
 //! assert_eq!(
 //!     upserted,
 //!     vec![
-//!         "seg/0",
-//!         "seg/0/brightness",
-//!         "seg/0/color",
-//!         "seg/0/color_temp",
-//!         "seg/0/effect",
-//!         "strip",
-//!         "strip/brightness",
-//!         "strip/color",
-//!         "strip/color_temp",
-//!         "strip/effect",
+//!         ("strip", "brightness@1"),
+//!         ("strip", "color@1"),
+//!         ("strip", "color_temp@1"),
+//!         ("strip", "switch@1"),
+//!         ("strip", "wled.effect@1"),
 //!     ]
 //! );
-//!
-//! // Readings this document does not report are removed rather than left stale.
-//! let removed: Vec<&str> = deltas
-//!     .iter()
-//!     .filter(|delta| matches!(delta, ThingDelta::Remove { .. }))
-//!     .map(|delta| delta.key().as_str())
-//!     .collect();
-//! assert_eq!(removed, vec!["strip/preset"]);
 //!
 //! assert_eq!(next.segments, vec![0]);
 //! assert_eq!(next.main_segment, Some(0));
@@ -120,7 +109,7 @@ pub mod transport;
 
 pub use codec::{
     build_key, command_schema_tag, parse_key, WledAspect, WledCodec, WledCommand, WledKey,
-    WledState, WledTarget, BRIGHTNESS_SCHEMA_TAG, COLOR_SCHEMA_TAG, COLOR_TEMP_SCHEMA_TAG,
+    WledState, WledTarget, TARGET_SCHEMA_TAGS, BRIGHTNESS_SCHEMA_TAG, COLOR_SCHEMA_TAG, COLOR_TEMP_SCHEMA_TAG,
     DEFAULT_CCT_MAX_KELVIN, DEFAULT_CCT_MIN_KELVIN, EFFECTS_PATH, EFFECT_SCHEMA_TAG, INFO_PATH,
     MAX_EFFECT_INDEX, MAX_FRAME_BYTES, MAX_LIST_BYTES, MAX_LIST_ENTRIES, MAX_PALETTE_INDEX,
     MAX_PRESET_INDEX, MAX_SEGMENT_INDEX, MAX_STATE_BYTES, PALETTES_PATH, STATE_FIXTURE, STATE_PATH,
