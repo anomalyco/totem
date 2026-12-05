@@ -160,6 +160,7 @@ pub fn flow_management_schemas() -> Vec<Schema> {
     );
     schemas.extend(crate::scene::scene_management_schemas());
     schemas.extend(crate::simulate::simulation_schemas());
+    schemas.extend(crate::toggle::device_toggle_schemas());
     schemas
 }
 

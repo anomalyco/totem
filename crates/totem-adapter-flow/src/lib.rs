@@ -17,6 +17,7 @@ pub mod script;
 pub mod script_exec;
 pub mod simulate;
 pub mod spec;
+pub mod toggle;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,6 +45,10 @@ pub use eval::{
     evaluate_predicate, evaluate_predicate_on_payload, evaluate_predicates, render_string_template,
     render_template, resolve_field, BoundedLru, BuiltOutputs, FlowRuntimeState, TransformOutcome,
     MAX_COALESCE_ENTRY_BYTES, MAX_COALESCE_FIELDS, MAX_STATE_KEYS,
+};
+pub use toggle::{
+    device_toggle_request_schema_name, device_toggle_response_schema_name, DeviceToggleRequest,
+    DeviceToggleResponse, DEVICE_TOGGLE_REQUEST, DEVICE_TOGGLE_RESPONSE, SWITCH_TOGGLE_REQUEST,
 };
 pub use scene::{
     build_scene_activation_events, scene_activate_request_schema_name,
@@ -516,6 +521,10 @@ pub struct FlowEngineAdapter {
     scene_activating: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
     /// Single permit: one dry-run replay at a time, off the async runtime.
     simulate_semaphore: Arc<Semaphore>,
+    /// One lock per device, so toggles of the same device are decided one at a time.
+    toggle_locks: Arc<toggle::ToggleLocks>,
+    /// Bounds the toggles handled at once.
+    toggle_permits: Arc<Semaphore>,
     ready_tx: watch::Sender<bool>,
     ready_rx: watch::Receiver<bool>,
 }
@@ -560,6 +569,8 @@ impl FlowEngineAdapter {
             scene_store: Arc::new(parking_lot::Mutex::new(scene_store)),
             scene_activating: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
             simulate_semaphore: Arc::new(Semaphore::new(1)),
+            toggle_locks: Arc::new(toggle::ToggleLocks::default()),
+            toggle_permits: Arc::new(Semaphore::new(toggle::MAX_TOGGLES_IN_FLIGHT)),
             ready_tx,
             ready_rx,
         })
@@ -1304,6 +1315,63 @@ impl FlowEngineAdapter {
             }
         }
         Ok(())
+    }
+
+    /// Answers a `device.toggle.request@1`: checks who asks, then toggles off the management
+    /// loop, so a slow device never holds up routines, scenes or other devices.
+    fn start_toggle(&self, ctx: &AdapterContext, req: Event) {
+        let answer = |payload: DeviceToggleResponse| {
+            let resp = Event::response_to(
+                &req,
+                device_toggle_response_schema_name(),
+                serde_json::to_value(payload).unwrap_or_default(),
+                ctx.principal().clone(),
+                Origin::Adapter,
+            );
+            let _ = ctx.emit(resp);
+        };
+        let parsed = match serde_json::from_value::<DeviceToggleRequest>(req.payload.clone()) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return answer(DeviceToggleResponse {
+                    ok: false,
+                    path: String::new(),
+                    code: Some("invalid_request".to_string()),
+                    message: Some(format!("invalid {DEVICE_TOGGLE_REQUEST} payload: {err}")),
+                    ..DeviceToggleResponse::default()
+                });
+            }
+        };
+        let refused = |code: &str, message: String| DeviceToggleResponse {
+            ok: false,
+            path: parsed.path.as_str().to_owned(),
+            code: Some(code.to_string()),
+            message: Some(message),
+            ..DeviceToggleResponse::default()
+        };
+        if let Err(message) = self.authorize_scene_paths(&req, std::slice::from_ref(&parsed.path)) {
+            return answer(refused("not_allowed", message));
+        }
+        let Ok(permit) = Arc::clone(&self.toggle_permits).try_acquire_owned() else {
+            return answer(refused(
+                "busy",
+                "The hub is handling too many toggles. Try again in a moment.".to_string(),
+            ));
+        };
+        let ctx = ctx.clone();
+        let locks = Arc::clone(&self.toggle_locks);
+        tokio::spawn(async move {
+            let _permit = permit;
+            let outcome = toggle::toggle(&ctx, &locks, &req, &parsed).await;
+            let resp = Event::response_to(
+                &req,
+                device_toggle_response_schema_name(),
+                serde_json::to_value(outcome).unwrap_or_default(),
+                ctx.principal().clone(),
+                Origin::Adapter,
+            );
+            let _ = ctx.emit(resp);
+        });
     }
 
     /// Enforces a scoped manager's emit-target policy over a whole `FlowSpec`, including
@@ -2609,6 +2677,7 @@ impl Adapter for FlowEngineAdapter {
                 flow_simulate_response_schema_name(),
                 flow_script_run_schema_name(),
                 flow_run_response_schema_name(),
+                device_toggle_response_schema_name(),
             ],
             vec![
                 flow_upsert_request_schema_name(),
@@ -2621,6 +2690,7 @@ impl Adapter for FlowEngineAdapter {
                 scene_rename_request_schema_name(),
                 flow_simulate_request_schema_name(),
                 flow_run_request_schema_name(),
+                device_toggle_request_schema_name(),
             ],
         )?;
 
@@ -2730,6 +2800,7 @@ impl Adapter for FlowEngineAdapter {
         let simulate_schema = flow_simulate_request_schema_name();
         let run_schema = flow_run_request_schema_name();
         let scene_rename_schema = scene_rename_request_schema_name();
+        let toggle_schema = device_toggle_request_schema_name();
 
         loop {
             if *shutdown.borrow() {
@@ -3071,6 +3142,8 @@ impl Adapter for FlowEngineAdapter {
                                 let _ = ctx.emit(resp_ev);
                             }
                         }
+                    } else if req.schema == toggle_schema {
+                        self.start_toggle(&ctx, req);
                     } else if req.schema == scene_remove_schema {
                         let response_payload = match serde_json::from_value::<SceneRemoveRequest>(
                             req.payload.clone(),
