@@ -533,9 +533,9 @@ fn project_group(facts: &Facts<'_>, p: &mut Projection) {
             p.part(on_off(on));
         }
     }
-    if family == "group.binary_sensor" && reported > 0 {
-        p.part(format!("{on_count} of {members} on"));
-    } else if on_count > 0 && on_count < members {
+    // A sensor group always says how many are on; a switchable one only when they differ.
+    let sensors = family == "group.binary_sensor" && reported > 0;
+    if sensors || (on_count > 0 && on_count < members) {
         p.part(format!("{on_count} of {members} on"));
     }
     if unknown > 0 {
