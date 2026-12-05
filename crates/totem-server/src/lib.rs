@@ -3,8 +3,10 @@
 
 pub mod approvals;
 pub mod devices;
+pub mod guard;
 pub mod integration_admin;
 pub mod integrations;
+pub mod listen;
 pub mod rooms;
 pub mod ui;
 
@@ -55,6 +57,8 @@ use uuid::Uuid;
 use crate::approvals::{ApprovalIndex, InFlightRequests};
 pub use crate::integration_admin::{AdminError, AdminResult, IntegrationAdmin};
 pub use crate::rooms::RoomsStore;
+pub use crate::guard::{AllowedHost, HostPolicy};
+pub use crate::listen::{serve, ServeLimits};
 pub use crate::ui::UiAssets;
 
 /// Largest request body accepted (JSON commands and events are small).
@@ -440,6 +444,8 @@ pub struct ServerAdapter {
     ui: UiAssets,
     integration_admin: Option<Arc<dyn IntegrationAdmin>>,
     rooms: Option<Arc<dyn RoomsStore>>,
+    serve_limits: ServeLimits,
+    host_policy: HostPolicy,
 }
 
 impl ServerAdapter {
@@ -456,6 +462,8 @@ impl ServerAdapter {
             ui: UiAssets::None,
             integration_admin: None,
             rooms: None,
+            serve_limits: ServeLimits::default(),
+            host_policy: HostPolicy::loopback_only(),
         }
     }
 
@@ -473,6 +481,8 @@ impl ServerAdapter {
             ui: UiAssets::None,
             integration_admin: None,
             rooms: None,
+            serve_limits: ServeLimits::default(),
+            host_policy: HostPolicy::loopback_only(),
         })
     }
 
@@ -499,6 +509,18 @@ impl ServerAdapter {
     /// Keeps rooms, where devices were put and their names in `rooms`.
     pub fn with_rooms(mut self, rooms: Arc<dyn RoomsStore>) -> Self {
         self.rooms = Some(rooms);
+        self
+    }
+
+    /// Sets how much any one client may take (connections, slow requests, unread answers).
+    pub fn with_serve_limits(mut self, limits: ServeLimits) -> Self {
+        self.serve_limits = limits;
+        self
+    }
+
+    /// Also answers requests that name one of `policy`'s hosts (see [`guard`]).
+    pub fn with_host_policy(mut self, policy: HostPolicy) -> Self {
+        self.host_policy = policy;
         self
     }
 
@@ -556,17 +578,17 @@ impl Adapter for ServerAdapter {
             self.integration_admin.clone(),
             self.rooms.clone(),
         );
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                loop {
-                    if *shutdown.borrow() {
-                        break;
-                    }
-                    if shutdown.changed().await.is_err() {
-                        break;
-                    }
+        let stopped = async move {
+            loop {
+                if *shutdown.borrow() {
+                    break;
                 }
-            })
+                if shutdown.changed().await.is_err() {
+                    break;
+                }
+            }
+        };
+        serve(listener, app, self.host_policy.clone(), self.serve_limits, stopped)
             .await
             .map_err(|e| CoreError::Adapter(format!("server terminated with error: {e}")))
     }
