@@ -493,6 +493,122 @@ pub enum Detail {
     Camera(CameraView),
     Lock(LockView),
     Switch { on: Option<bool> },
+    /// A number, a choice, a counter or a timer that lives in the hub.
+    Helper(HelperView),
+}
+
+/// A value that lives in the hub, as its own state reports it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HelperView {
+    Number {
+        value: Option<f64>,
+        min: f64,
+        max: f64,
+        step: f64,
+        unit: Option<String>,
+    },
+    Choice {
+        option: Option<String>,
+        options: Vec<String>,
+    },
+    Counter {
+        value: Option<i64>,
+    },
+    Timer {
+        /// `idle`, `active` or `paused`.
+        phase: Option<String>,
+        remaining_secs: Option<f64>,
+        duration_secs: Option<f64>,
+    },
+}
+
+/// The value that lives in the hub this device reports, when it is one.
+fn helper_view(f: &DeviceFacts<'_>) -> Option<HelperView> {
+    if f.has("helper.number@1") {
+        let v = f.get("helper.number@1");
+        return Some(HelperView::Number {
+            value: f64_at(v, "value"),
+            min: f64_at(v, "min").unwrap_or(0.0),
+            max: f64_at(v, "max").unwrap_or(100.0),
+            step: f64_at(v, "step").filter(|s| *s > 0.0).unwrap_or(1.0),
+            unit: str_at(v, "unit").map(str::to_owned),
+        });
+    }
+    if f.has("helper.select@1") {
+        let v = f.get("helper.select@1");
+        return Some(HelperView::Choice {
+            option: str_at(v, "option").map(str::to_owned),
+            options: v
+                .and_then(|v| v.get("options"))
+                .and_then(Value::as_array)
+                .map(|list| list.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                .unwrap_or_default(),
+        });
+    }
+    if f.has("helper.counter@1") {
+        let v = f.get("helper.counter@1");
+        return Some(HelperView::Counter {
+            value: v.and_then(|v| v.get("value")).and_then(Value::as_i64),
+        });
+    }
+    if f.has("helper.timer@1") {
+        let v = f.get("helper.timer@1");
+        return Some(HelperView::Timer {
+            phase: str_at(v, "state").map(str::to_ascii_lowercase),
+            remaining_secs: f64_at(v, "remaining_secs"),
+            duration_secs: f64_at(v, "duration_secs"),
+        });
+    }
+    None
+}
+
+/// A number with the unit it was given: `42%`, `22 C`, `2.5`.
+pub fn helper_number_text(value: f64, unit: Option<&str>) -> String {
+    let rounded = (value * 10.0).round() / 10.0;
+    let number = if rounded.fract() == 0.0 {
+        format!("{}", rounded as i64)
+    } else {
+        format!("{rounded:.1}")
+    };
+    match unit.map(str::trim).filter(|u| !u.is_empty()) {
+        Some("%") => format!("{number}%"),
+        Some(unit) => format!("{number} {unit}"),
+        None => number,
+    }
+}
+
+/// Seconds left, in words: `8 min`, `45 s`.
+fn time_left(secs: f64) -> String {
+    let secs = secs.max(0.0);
+    if secs >= 60.0 {
+        format!("{} min", (secs / 60.0).ceil() as i64)
+    } else {
+        format!("{} s", secs.ceil() as i64)
+    }
+}
+
+/// The line under a value that lives in the hub.
+fn helper_line(h: &HelperView) -> Option<String> {
+    match h {
+        HelperView::Number { value, unit, .. } => value.map(|v| helper_number_text(v, unit.as_deref())),
+        HelperView::Choice { option, .. } => option.as_deref().map(humanize_word),
+        HelperView::Counter { value } => value.map(|v| v.to_string()),
+        HelperView::Timer { phase, remaining_secs, duration_secs } => match phase.as_deref() {
+            Some("active") => Some(match remaining_secs {
+                Some(left) => format!("Running, {} left", time_left(*left)),
+                None => "Running".to_owned(),
+            }),
+            Some("paused") => Some(match remaining_secs {
+                Some(left) => format!("Paused, {} left", time_left(*left)),
+                None => "Paused".to_owned(),
+            }),
+            Some(_) => Some(match duration_secs {
+                Some(full) => format!("Idle, {}", time_left(*full)),
+                None => "Idle".to_owned(),
+            }),
+            None => None,
+        },
+    }
 }
 
 /// Everything Home needs to draw one device row.
@@ -680,6 +796,7 @@ fn detail_for(kind: DeviceKind, f: &DeviceFacts<'_>) -> Detail {
         DeviceKind::Switch | DeviceKind::Outlet => Detail::Switch {
             on: bool_at(f.get("switch@1"), "on").or_else(|| bool_at(f.get("outlet@1"), "on")),
         },
+        DeviceKind::Other => helper_view(f).map_or(Detail::None, Detail::Helper),
         _ => Detail::None,
     }
 }
@@ -951,6 +1068,7 @@ fn describe(
     let (readings, hazard) = sensor_readings(f);
     let energy = energy_parts(f);
     match detail {
+        Detail::Helper(h) => (helper_line(h), None, hazard),
         Detail::Light(l) => {
             let mut parts = Vec::new();
             match (l.on, l.level) {
@@ -1396,6 +1514,43 @@ mod tests {
             }
             device_view(&facts, name)
         }
+    }
+
+    #[test]
+    fn numbers_choices_counters_and_timers_in_the_hub_show_their_value_and_controls() {
+        let number = Fixture::new(&["helper.number@1", "name@1"], &["helper.number.request@1", "helper.number@1"])
+            .with("helper.number@1", json!({"value": 42.0, "min": 0.0, "max": 100.0, "step": 1.0, "unit": "%"}))
+            .view("Volume");
+        assert_eq!(
+            number.detail,
+            Detail::Helper(HelperView::Number { value: Some(42.0), min: 0.0, max: 100.0, step: 1.0, unit: Some("%".to_owned()) })
+        );
+        assert_eq!(number.subtitle.as_deref(), Some("42%"));
+        assert_eq!(number.presence, Presence::Live);
+
+        let choice = Fixture::new(&["helper.select@1"], &["helper.select.request@1"])
+            .with("helper.select@1", json!({"option": "away", "options": ["home", "away", "night"]}))
+            .view("House mode");
+        assert_eq!(
+            choice.detail,
+            Detail::Helper(HelperView::Choice { option: Some("away".to_owned()), options: vec!["home".into(), "away".into(), "night".into()] })
+        );
+        assert_eq!(choice.subtitle.as_deref(), Some("Away"));
+
+        let counter = Fixture::new(&["helper.counter@1"], &["helper.counter.request@1"])
+            .with("helper.counter@1", json!({"value": 3, "step": 1}))
+            .view("Visits");
+        assert_eq!(counter.detail, Detail::Helper(HelperView::Counter { value: Some(3) }));
+        assert_eq!(counter.subtitle.as_deref(), Some("3"));
+
+        let timer = Fixture::new(&["helper.timer@1", "timer.finished@1"], &["helper.timer.request@1"])
+            .with("helper.timer@1", json!({"state": "active", "duration_secs": 600.0, "remaining_secs": 423.0, "elapsed_secs": 177.0}))
+            .view("Laundry");
+        assert_eq!(
+            timer.detail,
+            Detail::Helper(HelperView::Timer { phase: Some("active".to_owned()), remaining_secs: Some(423.0), duration_secs: Some(600.0) })
+        );
+        assert_eq!(timer.subtitle.as_deref(), Some("Running, 8 min left"));
     }
 
     #[test]

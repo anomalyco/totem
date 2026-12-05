@@ -97,6 +97,21 @@ pub enum DeviceAction {
     Unlock,
     /// A door or shade move to this percentage, sent by the cover confirm strip (`state.rs`).
     MoveCover(u32),
+    /// A number that lives in the hub, one of its own steps up or down.
+    NumberStep { up: bool },
+    /// A choice that lives in the hub: this option.
+    ChooseOption(String),
+    /// A choice that lives in the hub: its next or previous option.
+    ChooseStep { next: bool },
+    /// A counter that lives in the hub.
+    CountUp,
+    CountDown,
+    CountReset,
+    /// A timer that lives in the hub.
+    TimerStart,
+    TimerPause,
+    TimerResume,
+    TimerCancel,
 }
 
 impl DeviceAction {
@@ -142,6 +157,15 @@ impl DeviceAction {
             Self::MoveCover(0) => "Closing…".to_owned(),
             Self::MoveCover(p) if *p >= 100 => "Opening…".to_owned(),
             Self::MoveCover(p) => format!("Moving to {p}%…"),
+            Self::NumberStep { .. } => "Setting…".to_owned(),
+            Self::ChooseOption(option) => format!("Choosing {option}…"),
+            Self::ChooseStep { .. } => "Choosing…".to_owned(),
+            Self::CountUp | Self::CountDown => "Counting…".to_owned(),
+            Self::CountReset => "Resetting…".to_owned(),
+            Self::TimerStart => "Starting…".to_owned(),
+            Self::TimerPause => "Pausing…".to_owned(),
+            Self::TimerResume => "Resuming…".to_owned(),
+            Self::TimerCancel => "Cancelling…".to_owned(),
         }
     }
 
@@ -340,6 +364,50 @@ pub fn build_request(t: &Target<'_>, action: &DeviceAction, pin: Option<&str>) -
         }
         // Locks and doors keep their own compare-and-set senders behind the confirm strip.
         DeviceAction::Lock | DeviceAction::Unlock | DeviceAction::MoveCover(_) => None,
+        DeviceAction::NumberStep { up } => helper_request(
+            t,
+            "helper.number.request@1",
+            json!({ "action": if *up { "increment" } else { "decrement" } }),
+        ),
+        DeviceAction::ChooseOption(option) => helper_request(
+            t,
+            "helper.select.request@1",
+            json!({ "action": "select", "option": option }),
+        ),
+        DeviceAction::ChooseStep { next } => helper_request(
+            t,
+            "helper.select.request@1",
+            json!({ "action": if *next { "next" } else { "previous" } }),
+        ),
+        DeviceAction::CountUp | DeviceAction::CountDown | DeviceAction::CountReset => {
+            let word = match action {
+                DeviceAction::CountUp => "increment",
+                DeviceAction::CountDown => "decrement",
+                _ => "reset",
+            };
+            helper_request(t, "helper.counter.request@1", json!({ "action": word }))
+        }
+        DeviceAction::TimerStart
+        | DeviceAction::TimerPause
+        | DeviceAction::TimerResume
+        | DeviceAction::TimerCancel => {
+            let word = match action {
+                DeviceAction::TimerStart => "start",
+                DeviceAction::TimerPause => "pause",
+                DeviceAction::TimerResume => "resume",
+                _ => "cancel",
+            };
+            helper_request(t, "helper.timer.request@1", json!({ "action": word }))
+        }
+    }
+}
+
+/// A request to a value that lives in the hub, when the device takes `schema`.
+fn helper_request(t: &Target<'_>, schema: &str, payload: Value) -> Option<DeviceRequest> {
+    if t.accepts(schema) {
+        req(schema, payload)
+    } else {
+        None
     }
 }
 
@@ -555,6 +623,56 @@ pub fn expected_facts(t: &Target<'_>, action: &DeviceAction) -> Vec<(String, Val
             out.push(("printer3d@1".to_owned(), value));
         }
         DeviceAction::Lock | DeviceAction::Unlock | DeviceAction::MoveCover(_) => {}
+        DeviceAction::NumberStep { up } => {
+            let current = t.get("helper.number@1");
+            let num = |key: &str| current.and_then(|v| v.get(key)).and_then(Value::as_f64);
+            if let (Some(value), Some(step)) = (num("value"), num("step")) {
+                let next = if *up { value + step } else { value - step };
+                let next = next.clamp(num("min").unwrap_or(f64::MIN), num("max").unwrap_or(f64::MAX));
+                out.push(("helper.number@1".to_owned(), merged(current, json!({ "value": next }))));
+            }
+        }
+        DeviceAction::ChooseOption(option) => {
+            let current = t.get("helper.select@1");
+            out.push(("helper.select@1".to_owned(), merged(current, json!({ "option": option }))));
+        }
+        DeviceAction::ChooseStep { next } => {
+            let current = t.get("helper.select@1");
+            let options: Vec<&str> = current
+                .and_then(|v| v.get("options"))
+                .and_then(Value::as_array)
+                .map(|list| list.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let at = current
+                .and_then(|v| v.get("option"))
+                .and_then(Value::as_str)
+                .and_then(|o| options.iter().position(|x| *x == o));
+            if let (Some(at), false) = (at, options.is_empty()) {
+                let len = options.len();
+                let to = if *next { (at + 1) % len } else { (at + len - 1) % len };
+                out.push(("helper.select@1".to_owned(), merged(current, json!({ "option": options[to] }))));
+            }
+        }
+        DeviceAction::CountUp | DeviceAction::CountDown => {
+            let current = t.get("helper.counter@1");
+            let int = |key: &str| current.and_then(|v| v.get(key)).and_then(Value::as_i64);
+            if let Some(value) = int("value") {
+                let step = int("step").unwrap_or(1);
+                let next = if *action == DeviceAction::CountUp { value + step } else { value - step };
+                let next = next.clamp(int("min").unwrap_or(i64::MIN), int("max").unwrap_or(i64::MAX));
+                out.push(("helper.counter@1".to_owned(), merged(current, json!({ "value": next }))));
+            }
+        }
+        DeviceAction::CountReset => {}
+        DeviceAction::TimerStart | DeviceAction::TimerPause | DeviceAction::TimerResume | DeviceAction::TimerCancel => {
+            let current = t.get("helper.timer@1");
+            let phase = match action {
+                DeviceAction::TimerStart | DeviceAction::TimerResume => "active",
+                DeviceAction::TimerPause => "paused",
+                _ => "idle",
+            };
+            out.push(("helper.timer@1".to_owned(), merged(current, json!({ "state": phase }))));
+        }
     }
     out
 }
@@ -642,6 +760,43 @@ mod tests {
 
     fn strings(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn numbers_choices_counters_and_timers_in_the_hub_take_their_own_requests() {
+        let number = strings(&["helper.number.request@1"]);
+        let t = target(&number, &[]);
+        assert_eq!(
+            build_request(&t, &DeviceAction::NumberStep { up: true }, None),
+            Some(DeviceRequest { schema: "helper.number.request@1".into(), payload: json!({"action": "increment"}) })
+        );
+        assert_eq!(build_request(&t, &DeviceAction::NumberStep { up: false }, None).unwrap().payload, json!({"action": "decrement"}));
+        let choice = strings(&["helper.select.request@1"]);
+        let t = target(&choice, &[]);
+        assert_eq!(
+            build_request(&t, &DeviceAction::ChooseOption("away".into()), None).unwrap().payload,
+            json!({"action": "select", "option": "away"})
+        );
+        assert_eq!(build_request(&t, &DeviceAction::ChooseStep { next: true }, None).unwrap().payload, json!({"action": "next"}));
+        let counter = strings(&["helper.counter.request@1"]);
+        let t = target(&counter, &[]);
+        for (action, word) in [(DeviceAction::CountUp, "increment"), (DeviceAction::CountDown, "decrement"), (DeviceAction::CountReset, "reset")] {
+            assert_eq!(build_request(&t, &action, None).unwrap().payload, json!({"action": word}));
+        }
+        let timer = strings(&["helper.timer.request@1"]);
+        let t = target(&timer, &[]);
+        for (action, word) in [
+            (DeviceAction::TimerStart, "start"),
+            (DeviceAction::TimerPause, "pause"),
+            (DeviceAction::TimerResume, "resume"),
+            (DeviceAction::TimerCancel, "cancel"),
+        ] {
+            assert_eq!(build_request(&t, &action, None).unwrap().schema, "helper.timer.request@1");
+            assert_eq!(build_request(&t, &action, None).unwrap().payload, json!({"action": word}));
+        }
+        // A device that does not take them is never sent them.
+        let lamp = strings(&["switch@1"]);
+        assert_eq!(build_request(&target(&lamp, &[]), &DeviceAction::CountUp, None), None);
     }
 
     #[test]
