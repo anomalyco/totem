@@ -78,9 +78,126 @@ pub fn explain(error: &ConfigError) -> Explanation {
     }
 }
 
+/// What a value of the wrong kind is, in plain words, from the reader's own message.
+fn plain_value_problem(message: &str) -> String {
+    let unquoted = |text: &str| text.replace('`', "");
+    if let Some(rest) = message.strip_prefix("invalid type: ") {
+        if let Some((found, expected)) = rest.split_once(", expected ") {
+            let (kind, value) = match found.split_once(" `") {
+                Some((kind, value)) => (kind, Some(value.trim_end_matches('`'))),
+                None => (found, None),
+            };
+            let kind = match kind {
+                "integer" | "floating point" => "a number",
+                "string" => "text",
+                "boolean" => "true or false",
+                "sequence" => "a list",
+                "map" => "a table",
+                other => other,
+            };
+            let value = value.map(|value| format!(" ({value})")).unwrap_or_default();
+            return format!("is {kind}{value}, but it must be {}", expected_in_words(expected));
+        }
+    }
+    if let Some(rest) = message.strip_prefix("unknown variant `") {
+        if let Some((value, rest)) = rest.split_once('`') {
+            let choices = rest
+                .trim_start_matches(", expected ")
+                .trim_start_matches("one of ");
+            return format!("\"{value}\" is not one of the choices: {}", unquoted(choices));
+        }
+    }
+    match message {
+        "invalid socket address syntax" => {
+            "is not an address with a port, like \"127.0.0.1:8787\"".to_string()
+        }
+        "invalid IP address syntax" => {
+            "is not an address, like \"192.168.1.20\"".to_string()
+        }
+        other => unquoted(other),
+    }
+}
+
+/// What the reader expected, in plain words.
+fn expected_in_words(expected: &str) -> String {
+    match expected.trim() {
+        "socket address" => "an address with a port in quotes, like \"127.0.0.1:8787\"".to_string(),
+        "IP address" => "an address in quotes, like \"192.168.1.20\"".to_string(),
+        "a string" | "string" => "text in quotes".to_string(),
+        "a boolean" | "boolean" => "true or false".to_string(),
+        "u8" | "u16" | "u32" | "u64" | "usize" | "i32" | "i64" => "a whole number".to_string(),
+        "f32" | "f64" => "a number".to_string(),
+        "a sequence" | "sequence" => "a list in [ ]".to_string(),
+        other if other.starts_with("struct ") || other == "a map" || other == "map" => "a table".to_string(),
+        other => other.replace('`', ""),
+    }
+}
+
+/// The dotted setting an error is about (`daemon.bind_addr`), when it names one.
+fn setting_of(error: &ConfigError) -> Option<String> {
+    match error {
+        ConfigError::Parse(parse) => {
+            let display = parse.to_string();
+            let (_, keys) = display.rsplit_once("\nin `")?;
+            Some(keys.trim().trim_end_matches('`').to_string())
+        }
+        ConfigError::Validation(message) => {
+            let rest = message.strip_prefix('[')?;
+            let (section, rest) = rest.split_once("] ")?;
+            let key = rest.split_whitespace().next()?;
+            key.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                .then(|| format!("{section}.{key}"))
+        }
+        _ => None,
+    }
+}
+
+/// The line (counted from 1) of `raw` that sets the dotted setting `keys`
+/// (`daemon.bind_addr`, `helpers.input_booleans[1].path`).
+pub fn line_of(raw: &str, keys: &str) -> Option<usize> {
+    let (table, key) = keys.rsplit_once('.').unwrap_or(("", keys));
+    let (table, index) = match table.strip_suffix(']').and_then(|t| t.rsplit_once('[')) {
+        Some((name, index)) => (name, index.parse::<usize>().ok()),
+        None => (table, None),
+    };
+    let mut current = (String::new(), None::<usize>);
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (at, line) in raw.lines().enumerate() {
+        let line = line.trim();
+        if let Some(name) = line.strip_prefix("[[").and_then(|rest| rest.split_once("]]")).map(|(name, _)| name.trim()) {
+            let seen = counts.entry(name.to_string()).or_default();
+            current = (name.to_string(), Some(*seen));
+            *seen += 1;
+        } else if let Some(name) = line.strip_prefix('[').and_then(|rest| rest.split_once(']')).map(|(name, _)| name.trim()) {
+            current = (name.to_string(), None);
+        } else if current.0 == table
+            && (index.is_none() || current.1 == index)
+            && line
+                .strip_prefix(key)
+                .is_some_and(|rest| rest.trim_start().starts_with('='))
+        {
+            return Some(at + 1);
+        }
+    }
+    None
+}
+
 /// Renders the full message for `path`.
 pub fn render(path: &Path, error: &ConfigError) -> String {
-    let explanation = explain(error);
+    let mut explanation = explain(error);
+    // Name the line, so a long file needs no search.
+    let line = setting_of(error).and_then(|keys| {
+        let raw = std::fs::read_to_string(path).ok()?;
+        Some((field_label(&keys), line_of(&raw, &keys)?))
+    });
+    if let Some((label, line)) = line {
+        if let Some(rest) = explanation.problem.strip_prefix(&label) {
+            explanation.problem = format!("{label} (line {line}){rest}");
+        } else {
+            explanation.problem = format!("line {line}: {}", explanation.problem);
+        }
+    }
     let mut out = format!("Problem in {}\n", path.display());
     for line in explanation.problem.lines() {
         out.push_str("  ");
@@ -125,9 +242,11 @@ fn explain_parse(display: &str) -> Explanation {
             None => format!("the setting {unknown} is not known to the hub"),
         }
     } else {
+        let plain = plain_value_problem(message);
         match keys {
-            Some(keys) => format!("{}: {message}", field_label(keys)),
-            None => message.to_string(),
+            Some(keys) if plain.starts_with("is ") => format!("{} {plain}", field_label(keys)),
+            Some(keys) => format!("{}: {plain}", field_label(keys)),
+            None => plain,
         }
     };
     let fix = if message.starts_with("unknown field") {
@@ -223,7 +342,7 @@ mod tests {
         let explanation = explain_raw("[daemon]\nbind_addr = \"nope\"\n");
         assert_eq!(
             explanation.problem,
-            "[daemon] bind_addr: invalid socket address syntax"
+            "[daemon] bind_addr is not an address with a port, like \"127.0.0.1:8787\""
         );
     }
 

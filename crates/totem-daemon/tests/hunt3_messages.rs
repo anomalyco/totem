@@ -51,3 +51,28 @@ async fn a_data_folder_that_is_a_file_is_refused_by_check_and_start() {
         assert!(!refused.contains("os error"), "{what}: {refused}");
     }
 }
+
+/// A value of the wrong kind names the line it is on and says, in plain words, what it must be.
+#[test]
+fn a_wrong_value_names_its_line_and_what_it_must_be() {
+    let dir = TempDir::new("wrong-values");
+    for (line, wanted) in [
+        ("bind_addr = 18803", "an address with a port in quotes"),
+        ("bind_addr = \"127.0.0.1\"", "an address with a port"),
+        ("log_format = \"xml\"", "\"xml\" is not one of the choices: human or json"),
+    ] {
+        let path = dir.0.join("totem.toml");
+        std::fs::write(
+            &path,
+            format!("# A comment\n\n[daemon]\nbus_id = \"x\"\ndata_dir = \"{}\"\n{line}\n", dir.0.display()),
+        )
+        .unwrap();
+        let err = DaemonConfig::load_with_env(&path, |_| None).expect_err(line);
+        let text = totem_daemon::config_report::render(&path, &err);
+        assert!(text.contains("line 6"), "{line}: no line number: {text}");
+        assert!(text.contains(wanted), "{line}: {text}");
+        for jargon in ["invalid type", "unknown variant", "syntax", "`"] {
+            assert!(!text.contains(jargon), "{line}: {jargon:?} in {text}");
+        }
+    }
+}
