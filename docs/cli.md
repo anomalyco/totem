@@ -44,7 +44,7 @@ configuration, never to another `--url`. Give other computers their own token wi
 | `totem devices rename <device> --to <name>`, `totem devices rename <device> --own-name` | Give a device a name, or its own name back. |
 | `totem rooms` | Rooms and how many devices each has, and how many are in no room. |
 | `totem rooms add <name>`, `totem rooms rename <room> --to <name>`, `totem rooms remove <room> [--yes]` | Make, rename or remove a room. Removing a room with devices asks first. |
-| `totem on <device>`, `totem off <device>`, `totem toggle <device>` | Turn a device on or off. |
+| `totem on <device>`, `totem off <device>`, `totem toggle <device>` | Turn a device on or off. A toggle is decided by the hub, one at a time per device, so toggles sent together each flip it once; it needs routines turned on (`[flows]`). |
 | `totem set <device> <setting> <value>` | Change brightness, temperature, position, volume, speed or color-temp. |
 | `totem lock <device>`, `totem unlock <device>` | Lock or unlock. |
 | `totem open <device>`, `totem close <device>` | A garage door, shade, blind or valve. |
