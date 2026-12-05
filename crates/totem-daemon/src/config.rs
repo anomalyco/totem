@@ -2814,7 +2814,7 @@ fn validate_helpers_section(
             "helpers must declare at least one helper when the Adapter is enabled".to_string(),
         ));
     }
-    Ok(())
+    crate::helpers_check::check_helpers(section)
 }
 
 fn validate_shelly_section(
