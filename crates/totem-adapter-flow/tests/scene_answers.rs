@@ -213,3 +213,12 @@ async fn the_scenes_overall_deadline_reports_sent_settings_as_unanswered_not_fai
     assert_eq!(response.no_answer, 1, "a setting that was sent is not counted as failed: {response:?}");
     assert_eq!(response.not_sent, 0, "{response:?}");
 }
+
+#[tokio::test]
+async fn a_scenes_answer_names_the_devices_that_did_not_answer() {
+    let (response, _) = activate(FlowEngineConfig::new(), Duration::from_millis(300), 50).await;
+    assert_eq!(response.no_answer_paths, vec![SLOW.to_owned()], "{response:?}");
+    assert!(response.refused_paths.is_empty(), "{response:?}");
+    assert!(response.not_sent_paths.is_empty(), "{response:?}");
+    assert!(response.unresolved_paths.is_empty(), "{response:?}");
+}
