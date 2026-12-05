@@ -57,6 +57,23 @@ pub fn label(device: &Device) -> String {
     }
 }
 
+/// How each of `devices` is written so a person can name it: its [`label`], or its technical
+/// path when another of them has the same label (two lamps both called `Kitchen/Lamp`).
+pub fn telling_labels(devices: &[&Device]) -> Vec<String> {
+    let labels: Vec<String> = devices.iter().map(|device| label(device)).collect();
+    labels
+        .iter()
+        .zip(devices)
+        .map(|(shown, device)| {
+            if labels.iter().filter(|other| *other == shown).count() > 1 {
+                device.path.to_string()
+            } else {
+                shown.clone()
+            }
+        })
+        .collect()
+}
+
 /// The device's room and name as words, or its name alone when it is in no room.
 fn room_and_name(device: &Device) -> String {
     match device.room.as_deref() {
@@ -314,6 +331,24 @@ pub(crate) mod tests {
         assert!(matches!(find_room(&rooms, "living-room"), Found::One(_)));
         assert!(matches!(find_room(&rooms, "kit"), Found::One(r) if r.name == "Kitchen"));
         assert!(matches!(find_room(&rooms, "kitchn"), Found::None(list) if list.len() == 1));
+    }
+
+    #[test]
+    fn two_devices_with_one_label_are_told_apart_by_their_paths() {
+        let mut first = device("", "Lamp", DeviceKind::Light);
+        first.path = totem_protocol::Path::new("/helpers/lamp-a").unwrap();
+        let mut second = device("", "Lamp", DeviceKind::Light);
+        second.path = totem_protocol::Path::new("/helpers/lamp-b").unwrap();
+        let other = device("", "Fan", DeviceKind::Switch);
+        let devices = vec![first, second, other];
+        let Found::Many(both) = find_device(&devices, "lamp") else {
+            panic!("two lamps");
+        };
+        assert_eq!(telling_labels(&both), ["/helpers/lamp-a", "/helpers/lamp-b"]);
+        // Each one named that way is found.
+        assert!(matches!(find_device(&devices, "/helpers/lamp-b"), Found::One(d) if d.path.as_str() == "/helpers/lamp-b"));
+        let all: Vec<&Device> = devices.iter().collect();
+        assert_eq!(telling_labels(&all)[2], "Fan");
     }
 
     #[test]

@@ -82,11 +82,11 @@ fn pick_device<'a>(devices: &'a [Device], words: &[String]) -> Result<&'a Device
     match find::find_device(devices, &query) {
         Found::One(device) => Ok(device),
         Found::Many(list) => {
-            let labels: Vec<String> = list.iter().map(|d| find::label(d)).collect();
+            let labels: Vec<String> = find::telling_labels(&list);
             Err(Problem::usage(
                 "ambiguous_device",
                 format!(
-                    "\"{query}\" could be {}. Say which one, as Room/Name.",
+                    "\"{query}\" could be {}. Say which one, as Room/Name or as its path when two share a name.",
                     labels.join(", ")
                 ),
             ))
