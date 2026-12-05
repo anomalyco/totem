@@ -33,9 +33,8 @@
 //! The Adapter's manifest declares `deny_tainted_llm` on **every** `Receive` grant it holds
 //! — the eight request schemas and the `config.changed@1` grant alike — so `totem-core`
 //! refuses to deliver any `llm_derived && tainted_by_external` event to the Adapter at all.
-//! Reads are included because `totem-core` session-taints a non-Human subscriber that is
-//! delivered a tainted event (`mark_session_tainted_if_non_human`), which would otherwise
-//! taint every Response and Fact the Adapter emits afterwards. That constraint only covers
+//! Reads are included so a tainted LLM caller never reaches the Adapter at all. That
+//! constraint only covers
 //! tainted **LLM** callers; the Adapter's own refusal covers every `tainted_by_external`
 //! mutation caller, including a non-LLM `ExternalUntrusted` principal.
 //!

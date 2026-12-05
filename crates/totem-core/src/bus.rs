@@ -13,12 +13,12 @@
 //!
 //! Every decision this bus makes is [`crate::kernel`]'s: validation, causality and
 //! provenance enforcement, grant evaluation, per-subscriber delivery, retained replay
-//! projection, taint, approval binding and rate limiting. This file only supplies what the
+//! projection, provenance, approval binding and rate limiting. This file only supplies what the
 //! pure core refuses to do — read a clock, draw entropy, hand an event to a waiting task —
 //! and performs the effects the core reports. Simulation and formal verification therefore
 //! run on the production decision logic itself, never on a parallel model.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Weak};
 use std::time::{Duration as StdDuration, Instant};
 
@@ -195,9 +195,6 @@ pub struct EventBus {
     rate_epoch: Instant,
     causality_ring: RwLock<KernelCausalityRing>,
     seen_correlations: RwLock<KernelCorrelationRing>,
-    /// Per-principal sticky session taint set whenever a non-Human principal receives a
-    /// `tainted_by_external` event (C4). Only a registered Human may clear an entry.
-    tainted_principals: RwLock<HashSet<PrincipalId>>,
     pending_requests: RwLock<HashMap<CorrelationId, PendingRequestEntry>>,
     pending_asks: RwLock<HashMap<Uuid, PendingAskEntry>>,
 }
@@ -244,7 +241,6 @@ impl EventBus {
             rate_epoch: Instant::now(),
             causality_ring: RwLock::new(KernelCausalityRing::default()),
             seen_correlations: RwLock::new(KernelCorrelationRing::default()),
-            tainted_principals: RwLock::new(HashSet::new()),
             pending_requests: RwLock::new(HashMap::new()),
             pending_asks: RwLock::new(HashMap::new()),
         })
@@ -334,24 +330,6 @@ impl EventBus {
             .map(|entry| entry.ask.clone())
     }
 
-    /// Returns `true` if `principal`'s session is currently tainted by external untrusted input (C4).
-    pub fn is_session_tainted(&self, principal: &PrincipalId) -> bool {
-        self.tainted_principals.read().contains(principal)
-    }
-
-    /// Clears sticky session taint on `target`.
-    ///
-    /// Strictly restricted to registered [`PrincipalKind::Human`] actors (C4).
-    /// Returns `Ok(true)` if `target` was tainted and is now clean, `Ok(false)` if it was already clean.
-    pub fn clear_session_taint(
-        &self,
-        actor: &PrincipalId,
-        target: &PrincipalId,
-    ) -> Result<bool, CoreError> {
-        kernel::authorize_clear_taint(actor, self.grants.principal_kind(actor))?;
-        Ok(self.tainted_principals.write().remove(target))
-    }
-
     /// Current nanosecond reading on the pure rate limiter's monotonic scale.
     fn rate_now_ns(&self) -> u64 {
         self.rate_epoch.elapsed().as_nanos() as u64
@@ -380,7 +358,6 @@ impl EventBus {
                 principal,
                 principal_kind: kind,
                 principal_class: kernel::principal_subscriber_class(registered_class),
-                session_tainted: self.is_session_tainted(principal),
                 system_thing_id: self.system_thing_id,
                 bus_path: &bus_path,
                 thing_mounted_at: mounted_at,
@@ -436,7 +413,6 @@ impl EventBus {
                 principal,
                 principal_kind: kind,
                 principal_class: kernel::principal_subscriber_class(registered_class),
-                session_tainted: self.is_session_tainted(principal),
                 thing_id,
                 source_path,
                 destination_path,
@@ -488,14 +464,7 @@ impl EventBus {
             );
             stale_retained = plan.stale;
             for delivery in plan.deliveries {
-                let outcome = queue.push_retained(delivery.event);
-                if matches!(outcome, PushOutcome::Enqueued | PushOutcome::Deduplicated)
-                    && delivery.taints_subscriber
-                {
-                    self.tainted_principals
-                        .write()
-                        .insert(route.subscriber.clone());
-                }
+                let _ = queue.push_retained(delivery.event);
             }
 
             // Expose the route only AFTER the retained snapshot is fully queued.
@@ -588,7 +557,6 @@ impl EventBus {
         let schema_desc = self.schemas.get_arc(&event.schema);
         let resolved_id = self.paths.resolve(&event.path);
         let (emitter_kind, registered_class) = self.principal_view(&event.emitter);
-        let emitter_session_tainted = self.is_session_tainted(&event.emitter);
         let parent = event
             .causality
             .caused_by
@@ -622,7 +590,6 @@ impl EventBus {
                 resolved_thing_id: resolved_id,
                 emitter_kind,
                 emitter_class: kernel::principal_subscriber_class(registered_class),
-                emitter_session_tainted,
                 parent,
                 pending_request,
                 thing_mounted_at: mounted_at,
@@ -732,7 +699,7 @@ impl EventBus {
                 }
             };
             if let Some(waiter) = waiter {
-                let (_requester_kind, requester_class) = self.principal_view(&waiter.requester);
+                let (_, requester_class) = self.principal_view(&waiter.requester);
                 let waiter_mounted_at = self
                     .paths
                     .mounted_at(dispatched.thing_id, &dispatched.path);
@@ -746,13 +713,6 @@ impl EventBus {
                     waiter_mounted_at,
                 ) {
                     Ok(()) => {
-                        // C4: Sticky session taint when a non-Human requester receives a
-                        // tainted Response.
-                        if kernel::taints_session(_requester_kind, &dispatched) {
-                            self.tainted_principals
-                                .write()
-                                .insert(waiter.requester.clone());
-                        }
                         let _ = waiter.responder.send((*dispatched).clone());
                     }
                     Err(reason) => {
@@ -799,7 +759,6 @@ impl EventBus {
             CausalityInputs {
                 bus_id: &self.bus_id,
                 emitter_kind,
-                emitter_session_tainted: self.is_session_tainted(&event.emitter),
                 parent,
             },
             &mut event,
@@ -1032,15 +991,10 @@ impl EventBus {
         let mut delivered_to_handler = 0usize;
         for (entry, decision) in candidate_routes.iter().zip(candidate_decisions.iter()) {
             let outcome = entry.queue.push(Arc::clone(&dispatched));
-            if matches!(outcome, PushOutcome::Enqueued | PushOutcome::Deduplicated) {
-                if decision.taints_subscriber {
-                    self.tainted_principals
-                        .write()
-                        .insert(entry.route.subscriber.clone());
-                }
-                if decision.counts_as_handler {
-                    delivered_to_handler += 1;
-                }
+            if matches!(outcome, PushOutcome::Enqueued | PushOutcome::Deduplicated)
+                && decision.counts_as_handler
+            {
+                delivered_to_handler += 1;
             }
         }
 
@@ -1164,8 +1118,8 @@ impl EventBus {
 
     /// Fans `event` out to an already-snapshotted route list.
     ///
-    /// The per-route decision (filter match, `Receive` grant + ephemeral isolation, sticky
-    /// taint) is [`kernel::for_each_delivery`]; this method only performs the queue push.
+    /// The per-route decision (filter match, `Receive` grant + ephemeral isolation) is
+    /// [`kernel::for_each_delivery`]; this method only performs the queue push.
     /// Called with NO bus-level guard held: grant evaluation and queue pushes must never run
     /// under the retained or routes guard.
     fn dispatch_to_entries(
@@ -1191,13 +1145,6 @@ impl EventBus {
             let entry = &entries[decision.route_index];
             match entry.queue.push(Arc::clone(event)) {
                 PushOutcome::Enqueued | PushOutcome::Deduplicated => {
-                    // The core already decided whether this delivery taints the session (C4);
-                    // the shell only applies it once the enqueue is accepted.
-                    if decision.taints_subscriber {
-                        self.tainted_principals
-                            .write()
-                            .insert(entry.route.subscriber.clone());
-                    }
                     outcome.delivered += 1;
                 }
                 PushOutcome::QueueFull => {

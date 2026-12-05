@@ -101,6 +101,21 @@ The token is shown once. `totemd access list` shows who has access; `totemd acce
 A token keeps its role's access as described here, also when it was made by an older version of
 the hub.
 
+## Assistants and what they read
+
+An assistant reads the home before it acts, and much of what it reads comes from outside the
+hub: a device on your network, a calendar, a webhook. The hub marks everything that comes from
+outside, and everything that follows from it. It never marks the assistant itself: reading the
+devices, a refused change or a device that failed never stops the next change the assistant is
+allowed to make, and no restart is needed. The same holds for every other token.
+
+What keeps an assistant that was tricked by something it read away from what matters:
+
+- An assistant never reaches a lock, garage door, cover, valve or the alarm, whatever it asks.
+- Nothing an assistant asked for can allow an approval.
+- A change the hub knows follows from something from outside is refused for an assistant, and
+  stays marked through every routine and scene it sets off.
+
 ## Approvals
 
 When someone with the `family` role, or a routine, asks to unlock a door, open the garage, move a

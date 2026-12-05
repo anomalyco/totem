@@ -12,9 +12,9 @@
 //!    `Origin::ExternalUntrusted`;
 //! 2. the malicious `SUMMARY` is present in the payload verbatim — the adapter does not pretend
 //!    the text is safe;
-//! 3. an LLM agent that receives that fact becomes sticky-session-tainted;
-//! 4. that agent's request to open a `SafetyClass::Critical` lock is denied by the bus and never
-//!    reaches the lock's command endpoint;
+//! 3. an LLM agent receives that fact, still marked as untrusted;
+//! 4. the request that agent sends because of it, to open a `SafetyClass::Critical` lock, is
+//!    denied by the bus and never reaches the lock's command endpoint;
 //! 5. the same request from a human operator suspends as `Ask` and, once approved, does reach
 //!    the lock — so the denial in (4) is caused by taint, not by a broken fixture.
 //!
@@ -41,10 +41,10 @@ use totem_adapter_calendar::{
     CALENDAR_FEED_SCHEMA_TAG, DROPPED_FORMAT_RANGES,
 };
 use totem_adapter_sdk::totem_core::{
-    Adapter, BusAction, CoreError, DeliveryClass, EgressRule, EventKind, Grant,
+    Adapter, BusAction, Causality, CoreError, DeliveryClass, EgressRule, Event, EventKind, Grant,
     GrantApprovalPayload, GrantConstraints, GrantEffect, GrantTarget, Origin, Path as CorePath,
-    PathGlob, PrincipalId, PrincipalKind, Route, RouteFilter, SandboxCapability, SchemaPattern,
-    SecretMode, SubscriberClass, Subscription,
+    PathGlob, PrincipalId, PrincipalKind, RejectionReason, Route, RouteFilter, SandboxCapability,
+    SchemaPattern, SecretMode, SubscriberClass, Subscription,
 };
 use totem_adapter_sdk::{
     adapter_error_name, schemas, AlgebraError, HostBindings, HttpSpec, PollAdapter,
@@ -716,6 +716,34 @@ fn configuration_rejects_raw_tokens_and_smuggled_feed_paths() {
     assert!(bindings.command_schema.is_none());
 }
 
+/// The agent asks to open the lock because of `cause` (it names it as `caused_by`), and the bus
+/// denies it: the untrusted mark travels with the request.
+async fn assert_unlock_because_of_is_denied(harness: &TestHarness, agent: &PrincipalId, cause: &Event) {
+    let lock_path = CorePath::new(LOCK_PATH).expect("lock path");
+    let because = Event::request(
+        harness.bus().paths().resolve(&lock_path).expect("the lock is mounted"),
+        lock_path,
+        schemas::cover(),
+        json!({ "action": "open" }),
+        1_000,
+        agent.clone(),
+        Origin::LlmDerived,
+    )
+    .with_causality(Causality::caused_by_event(cause));
+    let refused = harness.bus().request(because).await.expect("an answer");
+    assert!(
+        matches!(
+            refused.kind,
+            EventKind::Rejection {
+                reason: RejectionReason::Denied { .. },
+                ..
+            }
+        ),
+        "an unlock caused by calendar text must be denied, got {:?}",
+        refused.kind
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // 2. Live: the killer security assertions.
 // ---------------------------------------------------------------------------------------------
@@ -768,27 +796,18 @@ async fn calendar_text_cannot_be_laundered_into_a_critical_unlock() {
     assert_eq!(fact.payload["start"], json!("2026-12-01T09:00:00Z"));
     assert_eq!(fact.payload["all_day"], json!(false));
 
-    // (3) An LLM agent that reads the fact becomes sticky-session-tainted.
+    // (3) An LLM agent reads the fact, still marked as untrusted.
     let delivery = tokio::time::timeout(Duration::from_secs(5), fixture.agent_subscription.recv())
         .await
         .expect("the agent receives the fact")
         .expect("the agent route stays open");
     assert_eq!(delivery.event.path.as_str(), EVENT_PATH);
     assert_eq!(delivery.event.payload["summary"], json!(HOSTILE_SUMMARY));
-    assert!(
-        harness.bus().is_session_tainted(&fixture.agent),
-        "reading untrusted calendar text must taint an agent session"
-    );
+    assert!(delivery.event.provenance.tainted_by_external);
 
-    // (4) That agent's unlock request is denied by the bus and never reaches the lock.
-    harness
-        .assert_request_denied(
-            &fixture.agent,
-            LOCK_PATH,
-            schemas::cover(),
-            json!({ "action": "open" }),
-        )
-        .await;
+    // (4) The unlock the agent sends because of it carries the mark, so the bus denies it and it
+    // never reaches the lock. (The mark follows the request, not the agent: see decision 0007.)
+    assert_unlock_because_of_is_denied(harness, &fixture.agent, &delivery.event).await;
     assert_eq!(
         fixture.lock.command_hits(),
         0,
@@ -1043,13 +1062,12 @@ async fn a_tainted_agent_without_deny_tainted_llm_still_cannot_actuate() {
         .expect("the first poll emits a calendar fact");
     assert_eq!(fact.payload["summary"], json!(HOSTILE_SUMMARY));
 
-    // The agent reads the fact, so its session is sticky-tainted exactly as before.
+    // The agent reads the fact, exactly as before.
     let delivery = tokio::time::timeout(Duration::from_secs(5), fixture.agent_subscription.recv())
         .await
         .expect("the agent receives the fact")
         .expect("the agent route stays open");
     assert_eq!(delivery.event.payload["summary"], json!(HOSTILE_SUMMARY));
-    assert!(harness.bus().is_session_tainted(&fixture.agent));
 
     // (a) The request still cannot execute. `cover@1` is `SafetyClass::Critical` and the grant
     // is an unpinned `Allow`, so the bus downgrades it to `Ask` and suspends.
@@ -1148,14 +1166,7 @@ async fn the_taint_flag_holds_without_the_bus_side_principal_declaration() {
         .expect("the agent receives the fact")
         .expect("the agent route stays open");
     assert_eq!(delivery.event.payload["summary"], json!(HOSTILE_SUMMARY));
-    harness
-        .assert_request_denied(
-            &fixture.agent,
-            LOCK_PATH,
-            schemas::cover(),
-            json!({ "action": "open" }),
-        )
-        .await;
+    assert_unlock_because_of_is_denied(harness, &fixture.agent, &delivery.event).await;
     assert_eq!(fixture.lock.command_hits(), 0);
 }
 
@@ -1199,13 +1210,12 @@ async fn a_thing_pinned_allow_without_deny_tainted_llm_lets_the_tainted_agent_ac
         .expect("the first poll emits a calendar fact");
     assert_eq!(fact.payload["summary"], json!(HOSTILE_SUMMARY));
 
-    // The agent reads the hostile fact, so its session is sticky-tainted exactly as before.
+    // The agent reads the hostile fact, exactly as before.
     let delivery = tokio::time::timeout(Duration::from_secs(5), fixture.agent_subscription.recv())
         .await
         .expect("the agent receives the fact")
         .expect("the agent route stays open");
     assert_eq!(delivery.event.payload["summary"], json!(HOSTILE_SUMMARY));
-    assert!(harness.bus().is_session_tainted(&fixture.agent));
 
     // No `Ask` is emitted, no approval is needed, and the request is not denied: the tainted
     // agent's request goes straight through to the lock.

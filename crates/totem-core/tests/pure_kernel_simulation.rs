@@ -368,7 +368,8 @@ fn scenario(state: &mut KernelState) -> Vec<Vec<KernelEffect>> {
         "non-retained schemas must never enter the retained map"
     );
 
-    // An LLM observer joins; a tainted LLM-derived event must taint its session (C4).
+    // An LLM observer joins and hears a tainted LLM-derived event; the mark stays on the
+    // event and marks nothing about the observer (decision 0007).
     run(
         state,
         KernelInput::Subscribe {
@@ -396,32 +397,10 @@ fn scenario(state: &mut KernelState) -> Vec<Vec<KernelEffect>> {
     assert!(
         effects.iter().any(|e| matches!(
             e,
-            KernelEffect::DeliverEvent { taints_subscriber: true, .. }
+            KernelEffect::DeliverEvent { event, .. } if event.provenance.tainted_by_external
         )),
-        "a tainted delivery must report the sticky session taint decision"
+        "the tainted event is delivered with its mark"
     );
-    assert!(state.is_session_tainted(&c.llm));
-
-    // Only a registered Human can clear sticky taint (C4).
-    let cleared = step(
-        state,
-        KernelInput::ClearSessionTaint {
-            actor: c.llm.clone(),
-            target: c.llm.clone(),
-        },
-        at(6),
-    );
-    assert!(cleared.is_err(), "a non-Human must never clear taint");
-    step(
-        state,
-        KernelInput::ClearSessionTaint {
-            actor: c.human.clone(),
-            target: c.llm.clone(),
-        },
-        at(6),
-    )
-    .expect("human clears taint");
-    assert!(!state.is_session_tainted(&c.llm));
 
     // Rename keeps the retained replay, projected onto the NEW path (BUG-2).
     run(
@@ -517,13 +496,12 @@ fn replaying_the_same_inputs_yields_byte_identical_effects_and_state() {
     // order, which varies per process even for identical content.)
     let projection = |state: &KernelState| {
         format!(
-            "paths={:?}\nschemas={:?}\ngrants={:?}\nroutes={:?}\nretained={:?}\ntainted={:?}\ncausality={:?}\nrequests={:?}\nasks={:?}\nids={:?}\nclock={:?}",
+            "paths={:?}\nschemas={:?}\ngrants={:?}\nroutes={:?}\nretained={:?}\ncausality={:?}\nrequests={:?}\nasks={:?}\nids={:?}\nclock={:?}",
             state.paths(),
             state.schemas(),
             state.grants().grants(),
             state.routes(),
             state.retained(),
-            state.tainted_principals(),
             state.causality().records(),
             state.pending_requests(),
             state.pending_asks(),
@@ -548,7 +526,6 @@ fn a_different_identity_seed_changes_only_minted_identifiers() {
     // Same decision structure: the same number of routes, the same retained keys.
     assert_eq!(a.route_count(), b.route_count());
     assert_eq!(a.retained().len(), b.retained().len());
-    assert_eq!(a.tainted_principals(), b.tainted_principals());
     // Different minted identities, as expected from a different seed.
     assert_ne!(a.system_thing_id(), b.system_thing_id());
 }
@@ -744,8 +721,8 @@ fn thirty_days_of_ttl_asks_swaps_renames_and_taint_run_in_milliseconds() {
         .expect("hardware swap");
         swaps += 1;
 
-        // Whatever identity owns the path now, a tainted LLM-derived emit must never be
-        // auto-allowed into a session that has already been tainted.
+        // Whatever identity owns the path now, tainted LLM-derived traffic keeps flowing
+        // through the churn.
         let live_thing = state.paths().resolve(&renamed).expect("rebound path");
         step(
             &mut state,

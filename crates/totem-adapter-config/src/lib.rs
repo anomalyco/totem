@@ -54,14 +54,10 @@
 //!
 //! Known limitations, stated plainly:
 //!
-//! - **Session taint.** `totem-core` marks a non-Human subscriber's session tainted when a
-//!   tainted event is delivered to it, and that is sticky until a Human clears it. The
-//!   `deny_tainted_llm` constraints above stop the tainted-LLM path; a non-LLM
-//!   `ExternalUntrusted` caller, or a Request whose causal parent was evicted from the causality
-//!   ring, still taints the Adapter's session and then locks every agent out of mutations. The
-//!   fix belongs in `totem-core` (do not session-taint a request handler merely for being
-//!   delivered a Request — taint already propagates causally through `caused_by`). The test
-//!   `a_non_llm_tainted_delivery_still_taints_the_adapter_session` pins today's behaviour.
+//! - **Taint.** `totem-core` no longer marks a subscriber's session when a tainted event is
+//!   delivered to it (decision 0007): the mark travels only through `caused_by`, so a tainted
+//!   read marks its own Response and nothing the Adapter emits later. The test
+//!   `a_non_llm_tainted_read_never_marks_the_adapter_or_its_later_answers` pins it.
 //! - the symlink/TOCTOU defence is path-based and does not close a race against a same-UID local
 //!   process that can already write inside the `0700` tree
 //! - `home.toml`, `rooms.toml` and `flows/*.toml` are machine-owned, so a rewrite drops

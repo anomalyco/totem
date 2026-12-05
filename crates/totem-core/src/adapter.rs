@@ -24,6 +24,31 @@ use crate::path::{Path, ReplacementResult, ThingId, ThingRecord};
 use crate::route::{DeliveryClass, Route, RouteFilter};
 use crate::schema::{SafetyClass, Schema, SchemaName, SchemaPattern, SubscriberClass};
 
+/// What a person reads when an adapter stopped because its own code panicked.
+///
+/// The same words the adapter SDK uses for a panic it catches itself, so the hub reads both
+/// the same way.
+pub const ADAPTER_PANIC_REASON: &str = "It stopped because of a fault in its own code. The hub starts it again on its own; if this keeps happening, report it with the hub's log";
+
+/// Separates [`ADAPTER_PANIC_REASON`] from the panic's own words in a failure.
+const PANIC_DETAIL_SEPARATOR: &str = "\nWhat went wrong: ";
+
+/// The message a panic carried, or a stand-in when it carried none.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "no message".to_string()
+    }
+}
+
+/// The failure an adapter stops with after a panic with `message`.
+fn panic_failure(message: &str) -> CoreError {
+    CoreError::Adapter(format!("{ADAPTER_PANIC_REASON}{PANIC_DETAIL_SEPARATOR}{message}"))
+}
+
 /// Lifecycle status of a supervised adapter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -954,7 +979,19 @@ impl Supervisor {
         let is_policy = manifest.is_policy_adapter;
 
         tokio::spawn(async move {
-            let result = adapter.run(ctx, shutdown_rx).await;
+            // The adapter runs in a task of its own, so a panic in its code ends that task
+            // and comes back here as a value: it is recorded as a failure like any other,
+            // instead of ending this task too and leaving the adapter marked running.
+            let result = match tokio::spawn(async move { adapter.run(ctx, shutdown_rx).await }).await
+            {
+                Ok(result) => result,
+                Err(joined) if joined.is_panic() => {
+                    Err(panic_failure(&panic_message(joined.into_panic().as_ref())))
+                }
+                Err(_) => Err(CoreError::Adapter(
+                    "It was stopped before it finished".to_string(),
+                )),
+            };
             if let Some(sup) = sup_weak.upgrade() {
                 let mut guard = sup.entries.write();
                 // M9: Guard cleanup by launch generation ID so a stale stopped task can NEVER
