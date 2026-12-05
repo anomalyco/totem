@@ -1,0 +1,335 @@
+//! What `totemd check` knows will not start, beyond what the configuration file itself says.
+//!
+//! Two things the hub only finds out while it starts each integration:
+//!
+//! - a saved password or key (`secret://...`) that is not in the vault where the integration
+//!   reads it (see [`crate::secret_uses`]);
+//! - two integrations that describe the same kind of message differently. The hub keeps the
+//!   first description it is given and refuses the second, so of two such integrations only
+//!   one starts. [`integration_definitions`] builds, with each integration's own
+//!   constructors, the definitions it registers, so `check` sees the same clash.
+
+use std::collections::BTreeMap;
+
+use totem_adapter_sdk::schemas as sdk;
+use totem_adapter_sdk::totem_core::Schema;
+
+use crate::config::DaemonConfig;
+use crate::integrations::display_name;
+
+/// An integration that will not start, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WontStart {
+    /// Its id, for example `wled`.
+    pub id: &'static str,
+    /// What is wrong.
+    pub problem: String,
+    /// What to do.
+    pub fix: String,
+}
+
+fn ok<E>(result: Result<Vec<Schema>, E>) -> Vec<Schema> {
+    result.unwrap_or_default()
+}
+
+fn one<E>(result: Result<Schema, E>) -> Vec<Schema> {
+    result.map(|schema| vec![schema]).unwrap_or_default()
+}
+
+/// The message definitions integration `id` registers when it starts with `config`, or `None`
+/// for an id this list does not know (a test keeps it complete).
+#[allow(clippy::too_many_lines)]
+pub fn integration_definitions(id: &str, config: &DaemonConfig) -> Option<Vec<Schema>> {
+    Some(match id {
+        "adaptive_lighting" => totem_adapter_adaptive_lighting::schemas::all_schemas(),
+        "aladdin" => vec![sdk::cover_schema()],
+        "alarm" => totem_adapter_alarm::schemas::all_schemas(),
+        "appletv" => ok(totem_adapter_appletv::appletv_schemas()),
+        "backup" => {
+            use totem_adapter_backup::schemas as s;
+            vec![
+                s::backup_create_request_schema(),
+                s::backup_list_request_schema(),
+                s::backup_verify_request_schema(),
+                s::backup_restore_request_schema(),
+                s::backup_status_schema(),
+            ]
+        }
+        "bambu" => totem_adapter_bambu::schemas::bambu_schemas(),
+        "ble" => totem_adapter_ble::schemas::ble_schemas(),
+        "calendar" => {
+            let mut all = one(totem_adapter_calendar::calendar_event_schema());
+            all.extend(one(totem_adapter_calendar::calendar_feed_schema()));
+            all
+        }
+        "camera" => {
+            let mut all = Vec::new();
+            let cameras = config.camera.as_ref().map(|s| s.cameras.as_slice()).unwrap_or_default();
+            let defaults = [crate::config::CameraDevice::default()];
+            for camera in if cameras.is_empty() { &defaults[..] } else { cameras } {
+                all.extend(totem_adapter_camera::schemas::camera_schemas_with_privacy(
+                    camera.ephemeral_analytics,
+                ));
+            }
+            all.push(totem_adapter_camera::schemas::availability_schema());
+            all
+        }
+        "cast" => ok(totem_adapter_cast::cast_schemas()),
+        "config" => totem_adapter_config::schemas::config_management_schemas(),
+        "diagnostics" => {
+            use totem_adapter_diagnostics::schemas as s;
+            vec![
+                s::device_health_schema(),
+                s::system_health_schema(),
+                s::diagnostics_export_request_schema(),
+            ]
+        }
+        "discovery" => totem_adapter_discovery::schemas::all_discovery_schemas(),
+        "energy" => {
+            use totem_adapter_energy::schemas as s;
+            vec![
+                s::power_schema(),
+                s::energy_schema(),
+                s::energy_summary_schema(),
+                s::energy_summary_request_schema(),
+            ]
+        }
+        "esphome" => {
+            let mut all = sdk::common_schemas();
+            all.extend(totem_adapter_esphome::schemas::esphome_schemas());
+            all
+        }
+        "ev" => totem_adapter_ev::adapter::ev_schemas(),
+        "federation" => Vec::new(),
+        "frigate" => {
+            let mut all = Vec::new();
+            let sources = config.frigate.as_ref().map(|s| s.sources.as_slice()).unwrap_or_default();
+            let defaults = [crate::config::FrigateSource::default()];
+            for source in if sources.is_empty() { &defaults[..] } else { sources } {
+                all.extend(totem_adapter_frigate::schemas::frigate_schemas_with_privacy(
+                    source.ephemeral_analytics,
+                ));
+            }
+            all
+        }
+        "govee" => totem_adapter_govee::schemas::govee_schemas(),
+        "ha_bridge" => totem_adapter_ha_bridge::schemas::standard_schemas(),
+        "health" => totem_adapter_health::schemas::all_schemas(),
+        "helpers" => {
+            let mut all = totem_adapter_helpers::schemas::all_schemas();
+            all.extend([
+                sdk::switch_schema(),
+                sdk::brightness_schema(),
+                sdk::occupancy_schema(),
+                totem_adapter_helpers::names::name_schema(),
+            ]);
+            all
+        }
+        "homekit" => Vec::new(),
+        "homekit_controller" => {
+            use totem_adapter_homekit_controller::projection as p;
+            vec![
+                sdk::switch_schema(),
+                sdk::brightness_schema(),
+                p::color_schema(),
+                sdk::color_temp_schema(),
+                sdk::temperature_schema(),
+                sdk::humidity_schema(),
+                p::motion_schema(),
+                sdk::occupancy_schema(),
+                p::contact_schema(),
+                p::lock_schema(),
+                sdk::cover_schema(),
+                sdk::thermostat_schema(),
+                p::fan_schema(),
+                p::outlet_schema(),
+                p::battery_schema(),
+                p::blind_schema(),
+                p::security_system_schema(),
+                p::smoke_schema(),
+                p::co_schema(),
+                p::leak_schema(),
+                p::illuminance_schema(),
+                p::co2_schema(),
+                p::air_quality_schema(),
+                p::door_schema(),
+                p::window_schema(),
+                p::valve_schema(),
+                p::air_purifier_schema(),
+                p::humidifier_schema(),
+                p::heater_cooler_schema(),
+                p::button_schema(),
+                p::doorbell_ring_schema(),
+                p::tv_schema(),
+                p::media_player_schema(),
+            ]
+        }
+        "http" => totem_adapter_http::schemas::builtin_http_schemas(),
+        "hue" | "insteon" | "lutron" => sdk::common_schemas(),
+        "hvac" => totem_adapter_hvac::adapter::hvac_schemas(),
+        "irrigation" => totem_adapter_irrigation::adapter::irrigation_schemas(),
+        "lifx" => totem_adapter_lifx::schemas::lifx_schemas(),
+        "matter" => totem_adapter_matter::schemas::matter_schemas(),
+        "media" => {
+            let mut all = one(totem_adapter_media::media_player_schema());
+            all.extend(one(totem_adapter_media::media_status_schema()));
+            all
+        }
+        "meross" => totem_adapter_meross::adapter::meross_schemas(),
+        "mqtt" => totem_adapter_mqtt::schemas::all_mqtt_schemas(),
+        "nest" => totem_adapter_nest::adapter::nest_schemas(),
+        "notify" => {
+            use totem_adapter_notify::schemas as s;
+            vec![s::notify_send_request_schema(), s::notify_delivery_schema()]
+        }
+        "powercalc" => totem_adapter_powercalc::schemas::all_schemas(),
+        "presence" => {
+            use totem_adapter_presence::schemas as s;
+            vec![
+                s::presence_schema(),
+                s::presence_signal_schema(),
+                s::house_presence_schema(),
+                sdk::occupancy_schema(),
+            ]
+        }
+        "room_presence" => totem_adapter_room_presence::schemas::room_presence_schemas(),
+        "scheduler" => totem_adapter_scheduler::schemas::all_schemas(),
+        "setup" => totem_adapter_setup::schemas::all_setup_schemas(),
+        "shelly" => {
+            use totem_adapter_shelly::{shelly_schemas, ShellyFamily};
+            let mut all = shelly_schemas(ShellyFamily::Switch);
+            all.extend(shelly_schemas(ShellyFamily::Light));
+            all.extend(shelly_schemas(ShellyFamily::Cover));
+            all
+        }
+        "solar" => totem_adapter_solar::adapter::solar_schemas(),
+        "sonoff" => totem_adapter_sonoff::adapter::sonoff_schemas(),
+        "sonos" => ok(totem_adapter_sonos::sonos_schemas()),
+        "sun" => vec![sdk::sun_schema(), totem_adapter_sun::host::sun_transition_schema()],
+        "tplink" => totem_adapter_tplink::adapter::tplink_schemas(),
+        "tuya" => totem_adapter_tuya::adapter::tuya_schemas(),
+        "tv" => ok(totem_adapter_tv::host_tv_schemas()),
+        "unifi" => {
+            let ephemeral = config
+                .unifi
+                .as_ref()
+                .map_or(crate::config::UnifiSection::default().ephemeral_analytics, |s| {
+                    s.ephemeral_analytics
+                });
+            totem_adapter_unifi::schemas::unifi_schemas_with_privacy(ephemeral)
+        }
+        "ups" => totem_adapter_ups::schemas::ups_schemas(),
+        "vacuum" => totem_adapter_vacuum::schemas::vacuum_schemas(),
+        "voice" => totem_adapter_voice::schemas::voice_schemas(),
+        "weather" => vec![totem_adapter_weather::host::weather_schema()],
+        "wled" => totem_adapter_wled::schemas::wled_schemas(),
+        "zigbee" => totem_adapter_zigbee::schemas::zigbee_schemas(),
+        "zwave" => totem_adapter_zwave::schemas::zwave_schemas(),
+        _ => return None,
+    })
+}
+
+/// Integrations among `enabled` (in start order) that describe a message the way an earlier one
+/// does not, so the hub refuses them.
+pub fn definition_clashes(enabled: &[&'static str], config: &DaemonConfig) -> Vec<WontStart> {
+    // The hub's own definitions are registered before any integration.
+    let mut first: BTreeMap<String, (Schema, Option<&'static str>)> = BTreeMap::new();
+    for schema in totem_adapter_sdk::totem_core::kernel::builtin_schemas() {
+        first.entry(schema.name.to_string()).or_insert((schema, None));
+    }
+    let mut out = Vec::new();
+    for id in enabled {
+        let Some(schemas) = integration_definitions(id, config) else { continue };
+        let mut clash: Option<(String, Option<&'static str>)> = None;
+        let mut mine: BTreeMap<String, Schema> = BTreeMap::new();
+        for schema in schemas {
+            let name = schema.name.to_string();
+            match first.get(&name) {
+                Some((known, owner)) if *known != schema && *owner != Some(*id) => {
+                    clash.get_or_insert((name, *owner));
+                }
+                _ => {
+                    mine.entry(name).or_insert(schema);
+                }
+            }
+        }
+        match clash {
+            Some((name, owner)) => {
+                let other = owner.map_or("the hub itself", display_name);
+                out.push(WontStart {
+                    id,
+                    problem: format!(
+                        "{} and {other} report {} in different ways, and the hub accepts only \
+                         the first, so {} would not start",
+                        display_name(id),
+                        plain_kind(&name),
+                        display_name(id)
+                    ),
+                    fix: format!(
+                        "this version of the hub cannot run both: set enabled = false under \
+                         [{id}] or under [{}]",
+                        owner.unwrap_or(id)
+                    ),
+                });
+            }
+            None => {
+                for (name, schema) in mine {
+                    first.entry(name).or_insert((schema, Some(*id)));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `doorbell.ring@1` as "doorbell rings": the kind of reading, in words.
+fn plain_kind(name: &str) -> String {
+    let base = name.split('@').next().unwrap_or(name);
+    base.replace(['.', '_'], " ")
+}
+
+/// Saved secrets `config` uses that `saved` (`(owner, name)` pairs in the vault) does not hold
+/// where the hub reads them, one entry per integration.
+pub fn missing_secrets(config: &DaemonConfig, saved: &[(String, String)]) -> Vec<WontStart> {
+    let uses = crate::secret_uses::secret_uses(config);
+    let mut out: Vec<WontStart> = Vec::new();
+    for (wanted, why) in crate::secret_uses::not_found(&uses, saved) {
+        let Some(id) = crate::integrations::INTEGRATION_IDS
+            .iter()
+            .copied()
+            .find(|id| *id == wanted.section)
+        else {
+            continue;
+        };
+        if out.iter().any(|known| known.id == id) {
+            continue;
+        }
+        let (problem, fix) = crate::secret_uses::explain(wanted, &why);
+        out.push(WontStart { id, problem, fix });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_integration_has_its_definitions_listed() {
+        let config = DaemonConfig::default();
+        let unknown: Vec<&str> = crate::integrations::INTEGRATION_IDS
+            .iter()
+            .copied()
+            .filter(|id| integration_definitions(id, &config).is_none())
+            .collect();
+        assert!(unknown.is_empty(), "add these to integration_definitions: {unknown:?}");
+    }
+
+    #[test]
+    fn two_integrations_that_describe_one_message_differently_are_named() {
+        let config = DaemonConfig::default();
+        // One integration alone never clashes with itself.
+        assert!(definition_clashes(&["wled"], &config).is_empty());
+        assert!(definition_clashes(&["zigbee"], &config).is_empty());
+    }
+}

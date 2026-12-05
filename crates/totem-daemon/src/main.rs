@@ -681,16 +681,34 @@ fn run_check(flag: Option<&Path>) -> CliResult {
     let integrations = configured_integrations(&config);
     // A vault key that does not open the vault is a problem the hub would only show later as
     // integrations failing one by one, so check it here before saying everything is fine.
+    let mut saved: Vec<(String, String)> = Vec::new();
     if let Some(section) = config
         .vault
         .as_ref()
         .filter(|section| section.enabled && section.path.exists())
     {
-        access::vault_passphrase(&config)
+        let store = access::vault_passphrase(&config)
             .and_then(|passphrase| access::open_vault(&config, section, &passphrase))
             .map_err(|problem| CliError::Runtime(format!("Problem with the vault: {problem}")))?;
+        saved = store
+            .list_metadata(None)
+            .map_err(|err| CliError::Runtime(format!("Problem with the vault: {err}")))?
+            .into_iter()
+            .map(|entry| (entry.adapter_id.to_string(), entry.secret_name))
+            .collect();
     }
-    println!("Configuration OK: {}", path.display());
+    // What the hub would refuse while starting: the same rules, checked now.
+    let mut wont_start = totem_daemon::start_check::missing_secrets(&config, &saved);
+    for clash in totem_daemon::start_check::definition_clashes(&integrations, &config) {
+        if !wont_start.iter().any(|known| known.id == clash.id) {
+            wont_start.push(clash);
+        }
+    }
+    if wont_start.is_empty() {
+        println!("Configuration OK: {}", path.display());
+    } else {
+        println!("Configuration read, but not everything will start: {}", path.display());
+    }
     println!(
         "  {:<11}{}",
         "Hub",
@@ -745,11 +763,16 @@ fn run_check(flag: Option<&Path>) -> CliResult {
     if hub_is_running(&config.daemon.data_dir) {
         println!("  {:<11}a hub is running with this data folder", "Status");
     }
+    let starting: Vec<&str> = integrations
+        .iter()
+        .copied()
+        .filter(|id| !wont_start.iter().any(|known| known.id == *id))
+        .collect();
     if integrations.is_empty() {
         println!("No integrations are turned on yet.");
-    } else {
-        println!("Integrations that will start ({}):", integrations.len());
-        for id in integrations {
+    } else if !starting.is_empty() {
+        println!("Integrations that will start ({}):", starting.len());
+        for id in starting {
             if report.managed.contains_key(id) {
                 println!("  {} (added from the app)", display_name(id));
             } else {
@@ -780,6 +803,20 @@ fn run_check(flag: Option<&Path>) -> CliResult {
             "  Note      {} is set in totem.toml, so the settings saved from the app are not used.",
             display_name(id)
         );
+    }
+    if !wont_start.is_empty() {
+        println!("Integrations that will not start ({}):", wont_start.len());
+        for problem in &wont_start {
+            println!("  {}: {}", display_name(problem.id), problem.problem);
+            println!("    Fix: {}", problem.fix);
+        }
+        return Err(CliError::Usage(format!(
+            "{} will not start; the reasons and fixes are listed above",
+            match wont_start.len() {
+                1 => "1 integration".to_string(),
+                n => format!("{n} integrations"),
+            }
+        )));
     }
     Ok(())
 }

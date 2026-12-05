@@ -8,9 +8,13 @@
    totemd check
    ```
 
-   It names the configuration file, the data folder, the web app folder, whether a hub is running,
-   and the integrations that will start. Problems come with the section, the setting and a fix.
-   Exit code 0 means OK, 2 means the configuration needs fixing.
+   It names the configuration file, the data folder, the state and vault files, the web app
+   folder, whether a hub is running, and the integrations that will start. It applies the same
+   rules the hub applies when it starts each integration, so it also lists the ones that will
+   not start: a saved password that is not in the vault where the integration reads it, an
+   address outside your home network, or two integrations this version cannot run together.
+   Problems come with the section, the setting and a fix. Exit code 0 means OK, 2 means the
+   configuration needs fixing.
 
 2. **Read the startup summary.** When the hub starts it prints which integrations run and any
    that have a problem:

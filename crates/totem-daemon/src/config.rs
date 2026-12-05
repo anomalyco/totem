@@ -1830,6 +1830,7 @@ max_active_candidates = 32
         }
 
         require_vault_for_secret_handles(self)?;
+        require_home_network_cidrs(self)?;
 
         Ok(())
     }
@@ -2024,12 +2025,97 @@ fn require_vault_for_secret_handles(config: &DaemonConfig) -> Result<(), ConfigE
         }
     }
     if declared.is_empty() {
-        return Ok(());
+        // Every other setting, found by walking the enabled sections: the hub refuses any
+        // secret:// value when the vault is off, so check refuses it too.
+        return match first_secret_reference(config) {
+            Some(field) => Err(ConfigError::Validation(format!(
+                "{field} uses a saved secret (secret://...), but the vault is turned off, so \
+                 that integration would not start; set enabled = true under [vault] and save \
+                 the value with `totemd vault seal-secret`"
+            ))),
+            None => Ok(()),
+        };
     }
     Err(ConfigError::Validation(format!(
         "{} requires [vault] to be enabled so the secret:// reference can be resolved",
         declared.join(", ")
     )))
+}
+
+/// Sections that are the hub's own, not integrations: never walked for integration rules.
+const HUB_SECTIONS: &[&str] = &["daemon", "vault", "recorder", "clock", "flows"];
+
+/// Calls `visit(field, value)` for every value inside the enabled integration sections of
+/// `config`, skipping any table with `enabled = false`.
+fn walk_enabled(config: &DaemonConfig, visit: &mut dyn FnMut(&str, &toml::Value) -> bool) -> bool {
+    fn walk(path: &str, value: &toml::Value, visit: &mut dyn FnMut(&str, &toml::Value) -> bool) -> bool {
+        match value {
+            toml::Value::Table(table) => {
+                if is_disabled_table(table) {
+                    return true;
+                }
+                table
+                    .iter()
+                    .all(|(key, item)| walk(&format!("{path}.{key}"), item, visit))
+            }
+            toml::Value::Array(items) => items
+                .iter()
+                .enumerate()
+                .all(|(index, item)| walk(&format!("{path}[{index}]"), item, visit)),
+            other => visit(path, other),
+        }
+    }
+    let Ok(toml::Value::Table(root)) = toml::Value::try_from(config) else {
+        return true;
+    };
+    root.iter()
+        .filter(|(section, _)| !HUB_SECTIONS.contains(&section.as_str()))
+        // A section is off unless it says enabled = true (lists of sections are walked entry
+        // by entry by the same rule).
+        .filter(|(_, value)| match value {
+            toml::Value::Table(table) => {
+                matches!(table.get("enabled"), Some(toml::Value::Boolean(true)))
+                    || !table.contains_key("enabled")
+            }
+            _ => true,
+        })
+        .all(|(section, value)| walk(section, value, visit))
+}
+
+/// The first setting in an enabled integration that holds a `secret://` value.
+fn first_secret_reference(config: &DaemonConfig) -> Option<String> {
+    let mut found = None;
+    walk_enabled(config, &mut |field, value| {
+        if value.as_str().is_some_and(|text| text.trim().starts_with(SECRET_REFERENCE_PREFIX)) {
+            found = Some(field.to_string());
+            return false;
+        }
+        true
+    });
+    found
+}
+
+/// Every `allowed_cidrs` entry in an enabled integration must be a home network range: the
+/// hub refuses any other when it starts the integration, so the configuration is refused
+/// here, where `totemd check` sees it.
+fn require_home_network_cidrs(config: &DaemonConfig) -> Result<(), ConfigError> {
+    let mut problem = None;
+    walk_enabled(config, &mut |field, value| {
+        let Some(entry) = value.as_str() else { return true };
+        let list = field.rsplit_once('[').map_or(field, |(head, _)| head);
+        if list.ends_with(".allowed_cidrs") && !is_strictly_local_cidr(entry.trim()) {
+            problem = Some(format!(
+                "{list} entry '{}' is not a home network address range, so the hub would refuse \
+                 to start that integration; use your home network there, such as \
+                 192.168.1.0/24, 10.0.0.0/8 or 172.16.0.0/12 (loopback, link-local and fd00::/8 \
+                 are allowed too)",
+                entry.trim()
+            ));
+            return false;
+        }
+        true
+    });
+    problem.map_or(Ok(()), |message| Err(ConfigError::Validation(message)))
 }
 
 /// Fails closed unless `path` is an absolute host path without `..` components.
@@ -10484,7 +10570,8 @@ mod tests {
             "[mqtt]\nenabled = true\nhost = \"127.0.0.1\"\nusername = \"totem\"\npassword = \"secret://adapters/mqtt/mqtt.home.password\"\n",
             "[homekit]\nenabled = true\nsetup_code = \"secret://homekit.bridge.setup_code\"\n",
         ] {
-            let config = DaemonConfig::from_toml_str_with_env(raw, |_| None)
+            let with_vault = format!("[vault]\nenabled = true\n{raw}");
+            let config = DaemonConfig::from_toml_str_with_env(&with_vault, |_| None)
                 .unwrap_or_else(|err| panic!("vault handle must be accepted: {err}\n{raw}"));
             drop(config);
         }
@@ -10781,7 +10868,7 @@ schema = "notification@1"
     #[test]
     fn aladdin_startup_grace_parses_and_overrides_the_25_second_default() {
         let defaults = minimal_toml(
-            "[aladdin]\nenabled = true\napi_base_url = \"https://127.0.0.1:8443\"\n",
+            "[vault]\nenabled = true\n[aladdin]\nenabled = true\napi_base_url = \"https://127.0.0.1:8443\"\n",
         );
         let config = DaemonConfig::from_toml_str_with_env(&defaults, |_| None)
             .expect("the default aladdin section is valid");
@@ -10792,7 +10879,7 @@ schema = "notification@1"
         );
 
         let overridden = minimal_toml(
-            "[aladdin]\nenabled = true\napi_mode = \"genie_mobile\"\napi_base_url = \"https://127.0.0.1:8443\"\nstartup_grace_secs = 40\n",
+            "[vault]\nenabled = true\n[aladdin]\nenabled = true\napi_mode = \"genie_mobile\"\napi_base_url = \"https://127.0.0.1:8443\"\nstartup_grace_secs = 40\n",
         );
         let config = DaemonConfig::from_toml_str_with_env(&overridden, |_| None)
             .expect("an explicit startup grace is valid");
@@ -10805,7 +10892,7 @@ schema = "notification@1"
     #[test]
     fn accepts_aladdin_genie_mobile_with_both_handles_and_friendly_paths() {
         let raw = minimal_toml(
-            "[aladdin]\nenabled = true\napi_mode = \"genie_mobile\"\napi_base_url = \"https://127.0.0.1:8443\"\nsecret_handle = \"secret://adapters/aladdin/token\"\napi_key_secret_handle = \"secret://adapters/aladdin/api-key\"\nowned_prefix = \"/home/aladdin/garage\"\ninitial_doors = [\"dev-1-1\"]\nconfirm_timeout_secs = 30\nconfirm_poll_interval_ms = 1000\nstartup_grace_secs = 20\n\n[aladdin.friendly_paths]\n\"dev-1-1\" = \"/home/aladdin/garage/garage_door\"\n",
+            "[vault]\nenabled = true\n[aladdin]\nenabled = true\napi_mode = \"genie_mobile\"\napi_base_url = \"https://127.0.0.1:8443\"\nsecret_handle = \"secret://adapters/aladdin/token\"\napi_key_secret_handle = \"secret://adapters/aladdin/api-key\"\nowned_prefix = \"/home/aladdin/garage\"\ninitial_doors = [\"dev-1-1\"]\nconfirm_timeout_secs = 30\nconfirm_poll_interval_ms = 1000\nstartup_grace_secs = 20\n\n[aladdin.friendly_paths]\n\"dev-1-1\" = \"/home/aladdin/garage/garage_door\"\n",
         );
         let config = DaemonConfig::from_toml_str_with_env(&raw, |_| None)
             .expect("a complete Genie mobile section is valid");
@@ -11268,7 +11355,8 @@ owned_prefix = "/adapters/ha-bridge"
         for (section, body) in WRITE_ADAPTER_SECTIONS {
             // Control: the same section is accepted under the standard profile.
             let standard = format!(
-                "[daemon]\nbus_id = \"home\"\nsafety_profile = \"standard\"\ndata_dir = \"/var/lib/totem-unit\"\nstate_db = \"/var/lib/totem-unit/state.db\"\n{body}"
+                "[daemon]\nbus_id = \"home\"\nsafety_profile = \"standard\"\ndata_dir = \"/var/lib/totem-unit\"\nstate_db = \"/var/lib/totem-unit/state.db\"\n{vault}{body}",
+                vault = if body.contains("[vault]") { "" } else { "[vault]\nenabled = true\n" }
             );
             DaemonConfig::from_toml_str_with_env(&standard, secret_env_lookup)
                 .unwrap_or_else(|err| panic!("[{section}] must be valid under standard: {err}"));
@@ -12074,6 +12162,9 @@ secret_handle = "secret://camera_unit"
     fn notify_section_parses_and_validates() {
         let valid = minimal_toml(
             r#"
+[vault]
+enabled = true
+
 [notify]
 enabled = true
 owned_prefix = "/notify"

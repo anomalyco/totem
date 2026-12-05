@@ -159,6 +159,15 @@ fn explain_validation(message: &str) -> Explanation {
     if looks_like_field {
         let section = section_of(first);
         let rest = message[first.len()..].trim_start();
+        if let Some((problem, fix)) = rest.split_once("; ").filter(|_| {
+            rest.contains("the vault is turned off") || rest.contains("not a home network address")
+        }) {
+            return Explanation {
+                problem: format!("{} {problem}", field_label(first)),
+                fix: fix.to_string(),
+                section,
+            };
+        }
         return Explanation {
             problem: format!("{} {rest}", field_label(first)),
             fix: match section.as_deref().filter(|section| can_turn_off(section)) {
