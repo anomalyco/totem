@@ -474,6 +474,13 @@ fn outcome(sent: &Sent, hub: &Hub, device: &Device, plan: &Planned) -> Result<Va
         Err(ClientError::Api { status: 403, code, .. }) if code == "not_allowed" => {
             return Err(denied(sent, name, plan));
         }
+        // A number, choice, counter or timer in the hub refuses a value it does not take.
+        Err(ClientError::Api { status: 422, .. }) if plan.schema.starts_with("helper.") => {
+            return Err(Problem::failed(
+                "not_accepted",
+                format!("{name} didn't take that, so nothing changed. Run `totem devices` to see what it takes."),
+            ));
+        }
         Err(e) => return Err(hub.problem(e)),
     };
     if plan.is_toggle() {
@@ -481,6 +488,9 @@ fn outcome(sent: &Sent, hub: &Hub, device: &Device, plan: &Planned) -> Result<Va
             let exit = if code == "not_allowed" { Exit::NotAllowed } else { Exit::Failed };
             return Err(Problem::new(exit, code, message));
         }
+    }
+    if let Some(message) = control::helper_refusal(name, plan, &reply.outcome.payload) {
+        return Err(Problem::failed("not_accepted", message));
     }
     if let Some(refusal) = Refusal::of(&reply.outcome.payload) {
         return Err(Problem::failed(refusal.code(), refusal.message(name)));
@@ -573,7 +583,7 @@ async fn run_action<W: Write, E: Write>(
             Problem::failed("device_failed", format!("{} did not say whether it is on now.", device.name))
         })?
     } else {
-        plan.done.clone()
+        control::settled(&device.name, &plan, &result)
     };
     if hub.json {
         return json_out(
@@ -603,30 +613,69 @@ pub async fn control<W: Write, E: Write>(
     run_action(hub, device, action, args.wait.wait, out, err).await
 }
 
+/// The settings `totem set` knows, for messages.
+const SET_WORDS: &str =
+    "brightness, temperature, position, volume, speed, color-temp, value, option, count or timer";
+
+/// What `totem set <device> <setting> <value>` asks for, from the last two words.
+fn set_action(setting: &str, value: &str, device: &str) -> Result<Action, Problem> {
+    let word = setting.to_ascii_lowercase().replace(['-', '_'], "");
+    match word.as_str() {
+        // A number that lives in the hub.
+        "value" | "number" | "to" => control::parse_value(value).map(Action::SetValue).ok_or_else(|| {
+            Problem::usage(
+                "bad_value",
+                format!("\"{value}\" is not a number. For example: totem set \"{device}\" value 40"),
+            )
+        }),
+        // A choice that lives in the hub: one of its options, or next or previous.
+        "option" | "choice" | "choose" | "select" => Ok(Action::Choose(value.to_owned())),
+        "count" | "counter" => control::Count::parse(value).map(Action::Count).ok_or_else(|| {
+            Problem::usage(
+                "bad_value",
+                format!("A count goes up, down or is reset. For example: totem set \"{device}\" count up"),
+            )
+        }),
+        "timer" => control::TimerCommand::parse(value).map(Action::Timer).ok_or_else(|| {
+            Problem::usage(
+                "bad_value",
+                format!(
+                    "A timer can start, pause, resume, cancel or finish, or start for a time such \
+                     as 5m. For example: totem set \"{device}\" timer start"
+                ),
+            )
+        }),
+        _ => {
+            let setting = Setting::parse(setting).ok_or_else(|| {
+                Problem::usage(
+                    "unknown_setting",
+                    format!(
+                        "\"{setting}\" is not a setting totem knows. Use {SET_WORDS}, for example: \
+                         totem set \"{device}\" brightness 40"
+                    ),
+                )
+            })?;
+            let number = control::parse_value(value).ok_or_else(|| {
+                Problem::usage(
+                    "bad_value",
+                    format!(
+                        "\"{value}\" is not a number. For example: totem set lamp {} 40",
+                        setting.word().replace(' ', "-")
+                    ),
+                )
+            })?;
+            Ok(Action::Set(setting, number))
+        }
+    }
+}
+
 pub async fn set<W: Write, E: Write>(hub: &Hub, args: &SetArgs, out: &mut W, err: &mut E) -> Done {
     let n = args.words.len();
     let (device_words, tail) = args.words.split_at(n - 2);
-    let setting = Setting::parse(&tail[0]).ok_or_else(|| {
-        Problem::usage(
-            "unknown_setting",
-            format!(
-                "\"{}\" is not a setting totem knows. Use {}, for example: totem set \"{}\" \
-                 brightness 40",
-                tail[0],
-                Setting::NAMES,
-                device_words.join(" ")
-            ),
-        )
-    })?;
-    let value = control::parse_value(&tail[1]).ok_or_else(|| {
-        Problem::usage(
-            "bad_value",
-            format!("\"{}\" is not a number. For example: totem set lamp {} 40", tail[1], setting.word().replace(' ', "-")),
-        )
-    })?;
+    let action = set_action(&tail[0], &tail[1], &device_words.join(" "))?;
     let devices = hub.devices().await?;
     let device = pick_device(&devices, device_words, "set")?;
-    run_action(hub, device, Action::Set(setting, value), args.wait.wait, out, err).await
+    run_action(hub, device, action, args.wait.wait, out, err).await
 }
 
 fn alarm<'a>(devices: &'a [Device], words: &[String], verb: &str) -> Result<&'a Device, Problem> {
@@ -1684,6 +1733,22 @@ mod tests {
     }
 
     /// The status counts the rooms that have devices, and says how many devices are in none.
+    #[test]
+    fn set_reaches_numbers_choices_counters_and_timers_that_live_in_the_hub() {
+        assert_eq!(set_action("value", "40", "Volume").unwrap(), Action::SetValue(40.0));
+        assert_eq!(set_action("to", "21.5C", "Target").unwrap(), Action::SetValue(21.5));
+        assert_eq!(set_action("option", "away", "House mode").unwrap(), Action::Choose("away".into()));
+        assert_eq!(set_action("count", "up", "Visits").unwrap(), Action::Count(control::Count::Up));
+        assert_eq!(set_action("count", "reset", "Visits").unwrap(), Action::Count(control::Count::Reset));
+        assert_eq!(set_action("timer", "start", "Tea").unwrap(), Action::Timer(control::TimerCommand::Start(None)));
+        assert_eq!(set_action("timer", "5m", "Tea").unwrap(), Action::Timer(control::TimerCommand::Start(Some(300.0))));
+        assert_eq!(set_action("timer", "cancel", "Tea").unwrap(), Action::Timer(control::TimerCommand::Cancel));
+        assert_eq!(set_action("brightness", "40", "Lamp").unwrap(), Action::Set(Setting::Brightness, 40.0));
+        let unknown = set_action("colour", "red", "Lamp").unwrap_err();
+        assert!(unknown.message.contains("value, option, count or timer"), "{}", unknown.message);
+        assert!(set_action("count", "sideways", "Visits").unwrap_err().message.contains("up, down"));
+    }
+
     #[test]
     fn the_status_counts_occupied_rooms_and_devices_in_no_room() {
         let none: Vec<Device> = (0..10).map(|i| lamp(&format!("/helpers/l{i}"), None)).collect();
