@@ -67,8 +67,36 @@ pub fn facts_for<'a>(s: &'a State, thing: &'a ThingRecord) -> DeviceFacts<'a> {
         .rev()
         .find(|e| e.path == path && matches!(e.kind, EventKind::Fact))
         .map(|e| e.timestamp.as_str());
+    facts.not_answering = not_answering(s, thing);
     facts
 }
+
+/// Where an integration says whether it reaches its device, beside the device's own paths.
+const CONNECTION_LEAF: &str = "connection";
+
+/// Set when the part of an integration that reaches `thing` says it cannot: since when, when
+/// that report is still among the events kept.
+fn not_answering<'a>(s: &'a State, thing: &ThingRecord) -> Option<Option<&'a str>> {
+    let owner = thing.owner.as_deref()?;
+    let connection = s.things.iter().find(|other| {
+        other.owner.as_deref() == Some(owner) && leaf(&other.primary_path) == CONNECTION_LEAF
+    })?;
+    let path = connection.primary_path.as_str();
+    let health = s.values.get(&(path.to_owned(), HEALTH_SCHEMA.to_owned()))?;
+    if health.get("status").and_then(serde_json::Value::as_str) != Some("disconnected") {
+        return None;
+    }
+    let since = s
+        .events
+        .iter()
+        .rev()
+        .find(|e| e.path == path && e.schema == HEALTH_SCHEMA && matches!(e.kind, EventKind::Fact))
+        .map(|e| e.timestamp.as_str());
+    Some(since)
+}
+
+/// How an integration reports whether it reaches its device.
+const HEALTH_SCHEMA: &str = "adapter.health@1";
 
 /// The view Home draws for `thing`.
 pub fn view_for(s: &State, thing: &ThingRecord) -> DeviceView {

@@ -24,8 +24,9 @@ in the header while you look around. Nothing you do there reaches a real device.
 ## Home
 
 Your rooms and their devices. Each row shows the device's state in words ("On, 55%", "Locked",
-"No data" when the hub has not heard from it) and the controls that fit it: a switch, a
-slider, a thermostat's range, a lock's button.
+"No data" when the hub has not heard from it, "Not answering since 6:12 PM" when its
+integration cannot reach it) and the controls that fit it: a switch, a slider, a thermostat's
+range, a lock's button. A device that is not answering offers no controls until it answers.
 
 Locks, garage doors and the alarm ask you to confirm before they act.
 

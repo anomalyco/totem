@@ -29,6 +29,8 @@ pub struct DeviceFacts<'a> {
     pub siblings: BTreeMap<&'a str, BTreeMap<&'a str, &'a Value>>,
     /// Timestamp of the newest fact the device reported.
     pub last_seen: Option<&'a str>,
+    /// Set when the device's integration cannot reach it: since when, when the hub said.
+    pub not_answering: Option<Option<&'a str>>,
     /// A brightness the person is dragging or the hub is still settling, in `[0, 1]`.
     pub level_override: Option<f64>,
     /// Display unit for every temperature.
@@ -200,6 +202,8 @@ pub enum Presence {
     NoData,
     /// The integration says the device is down or stale.
     Unavailable { last_seen: Option<String> },
+    /// The integration cannot reach the device, since `since` when the hub said when.
+    NotAnswering { since: Option<String> },
 }
 
 /// How loud a fact is. Colour is spent only on `Danger` and `Warning`.
@@ -629,7 +633,7 @@ pub struct DeviceView {
 impl DeviceView {
     /// `true` when controls may be offered.
     pub fn operable(&self) -> bool {
-        !matches!(self.presence, Presence::Unavailable { .. })
+        !matches!(self.presence, Presence::Unavailable { .. } | Presence::NotAnswering { .. })
     }
 }
 
@@ -667,6 +671,12 @@ pub fn device_view(f: &DeviceFacts<'_>, name: &str) -> DeviceView {
                 None => "Unavailable".to_owned(),
             });
         }
+        Presence::NotAnswering { since } => {
+            subtitle = Some(match since {
+                Some(at) => format!("Not answering since {at}"),
+                None => "Not answering".to_owned(),
+            });
+        }
         Presence::NoData => {
             subtitle = Some("No data".to_owned());
         }
@@ -698,6 +708,9 @@ fn battery_view(f: &DeviceFacts<'_>) -> Option<BatteryView> {
 }
 
 fn presence(f: &DeviceFacts<'_>, kind: DeviceKind, detail: &Detail) -> Presence {
+    if let Some(since) = f.not_answering {
+        return Presence::NotAnswering { since: since.map(human_time_12h) };
+    }
     let availability = f
         .get("availability@1")
         .or_else(|| f.sibling("availability", "availability@1"));
@@ -1469,6 +1482,7 @@ mod tests {
         values: Vec<(String, Value)>,
         siblings: Vec<(String, String, Value)>,
         last_seen: Option<String>,
+        not_answering: Option<Option<String>>,
         unit: TempUnit,
     }
 
@@ -1480,6 +1494,7 @@ mod tests {
                 values: Vec::new(),
                 siblings: Vec::new(),
                 last_seen: None,
+                not_answering: None,
                 unit: TempUnit::Celsius,
             }
         }
@@ -1499,6 +1514,7 @@ mod tests {
                 emitted: &self.emitted,
                 accepted: &self.accepted,
                 last_seen: self.last_seen.as_deref(),
+                not_answering: self.not_answering.as_ref().map(Option::as_deref),
                 unit: self.unit,
                 ..DeviceFacts::default()
             };
@@ -1677,6 +1693,20 @@ mod tests {
             .with("lock@1", json!({ "locked": false, "state": "jammed" }))
             .view("Back Lock");
         assert_eq!(jammed.subtitle.as_deref(), Some("Jammed"));
+    }
+
+    #[test]
+    fn a_device_its_integration_cannot_reach_is_not_answering_since_then_and_takes_no_input() {
+        let mut f = Fixture::new(&["switch@1"], &["switch@1"]).with("switch@1", json!({ "on": true }));
+        f.not_answering = Some(Some("2026-12-01T18:12:00Z".to_owned()));
+        let v = f.view("Café Strip");
+        assert_eq!(v.presence, Presence::NotAnswering { since: Some("6:12 PM".to_owned()) });
+        assert_eq!(v.subtitle.as_deref(), Some("Not answering since 6:12 PM"));
+        assert!(!v.operable(), "its controls are not offered");
+
+        let mut never = Fixture::new(&["switch@1"], &["switch@1"]);
+        never.not_answering = Some(None);
+        assert_eq!(never.view("Porch").subtitle.as_deref(), Some("Not answering"));
     }
 
     #[test]
