@@ -494,7 +494,32 @@ async fn run_hub(flag: Option<&Path>, args: RunArgs) -> CliResult {
     };
 
     eprintln!("Stopping Totem...");
-    daemon.shutdown().await?;
+    // The activity history writes what is still queued as it stops; the process must not exit
+    // under it, or a burst just before the stop is lost.
+    let recorder_stopped = daemon.recorder_handle().map(|handle| handle.stop_watch());
+    let stopped = daemon.shutdown().await;
+    if let Some(watch) = recorder_stopped {
+        let limit = totem_adapter_recorder::DEFAULT_STOP_BUDGET + std::time::Duration::from_secs(5);
+        match watch.wait(limit).await {
+            Some(report) if report.out_of_time => eprintln!(
+                "  Activity history: {} recent events were not saved because stopping took \
+                 longer than {} seconds",
+                report.left_behind,
+                totem_adapter_recorder::DEFAULT_STOP_BUDGET.as_secs()
+            ),
+            Some(report) if report.left_behind > 0 => eprintln!(
+                "  Activity history: {} recent events could not be saved (see the log)",
+                report.left_behind
+            ),
+            Some(_) => {}
+            None => eprintln!(
+                "  Activity history: saving recent events did not finish within {} seconds, \
+                 so some may be missing",
+                limit.as_secs()
+            ),
+        }
+    }
+    stopped?;
     eprintln!("Totem stopped");
     match failure {
         Some(reason) => Err(CliError::Runtime(format!("the hub stopped because {reason}"))),
