@@ -451,14 +451,14 @@ impl State {
         let listed = rooms::list_rooms(&self.rooms.layout.home, &placements);
         let count_of = |id: &str| listed.iter().find(|r| r.id == id).map_or(0, |r| r.device_count);
         let mut out: Vec<RoomEntry> = Vec::new();
-        // The person's rooms in their order; then, until the layout fact says which rooms are
-        // kept, the hub's list, and a room being made on the way to a move.
-        let kept = listed
-            .iter()
-            .filter(|r| r.stored)
-            .map(|r| (r.id.as_str(), r.name.as_str()))
-            .chain(self.listed_rooms().map(|r| (r.id.as_str(), r.name.as_str())))
-            .chain(self.rooms.provisional.iter().map(|r| (r.id.as_str(), r.name.as_str())));
+        // The person's rooms in their order, and a room being made on the way to a move. Until
+        // the layout fact says which rooms are kept (a guest never reads it), the hub's list
+        // comes first: it is in the person's order, and rooms known only from the devices in
+        // them are in the devices' order.
+        let stored = listed.iter().filter(|r| r.stored).map(|r| (r.id.as_str(), r.name.as_str()));
+        let hubs = self.listed_rooms().map(|r| (r.id.as_str(), r.name.as_str()));
+        let provisional = self.rooms.provisional.iter().map(|r| (r.id.as_str(), r.name.as_str()));
+        let kept: Vec<(&str, &str)> = hubs.chain(stored).chain(provisional).collect();
         for (id, name) in kept {
             if out.iter().any(|r| r.id == id) {
                 continue;

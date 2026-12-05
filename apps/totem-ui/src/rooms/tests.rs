@@ -810,3 +810,31 @@ fn two_devices_with_one_name_can_be_told_apart_by_their_controls() {
     // A name no other device has stays as it is.
     assert!(nodes.iter().any(|n| n["o"] == "switch" && n["t"] == "Pendants power"));
 }
+
+#[test]
+fn a_token_that_never_reads_the_layout_lists_rooms_in_the_hubs_order() {
+    // A guest can't read the hub's layout fact, so its rooms come from the devices and from
+    // the hub's list of rooms. The list is in the person's order; the devices are not.
+    let mut s = hub_state();
+    hub(&mut s, RoomOp::Devices, json!({"devices":[
+        {"id":"d1","path":"/home/kitchen/pendants","name":"Pendants","own_name":"Pendants",
+         "room":"Den","room_id":"den","room_source":"assigned"},
+        {"id":"d2","path":"/home/kitchen/kettle","name":"Kettle","own_name":"Kettle",
+         "room":"Kitchen","room_id":"kitchen","room_source":"assigned"}
+    ]}));
+    hub(&mut s, RoomOp::List, json!({"rooms":[
+        {"id":"kitchen","name":"Kitchen","device_count":1},
+        {"id":"den","name":"Den","device_count":1},
+        {"id":"hallway","name":"Hallway","device_count":0}
+    ]}));
+    let rail: Vec<String> = s.rooms().into_iter().map(|r| r.label).collect();
+    assert_eq!(rail, ["Kitchen", "Den", "Hallway", NO_ROOM]);
+    // Once the layout fact arrives it is the order.
+    app_update(&mut s, layout_event(json!({
+        "rooms": [{"id":"hallway","name":"Hallway"},{"id":"den","name":"Den"},{"id":"kitchen","name":"Kitchen"}],
+        "device_rooms": {"/home/kitchen/pendants":"den","/home/kitchen/kettle":"kitchen"},
+        "device_names": {}
+    })));
+    let rail: Vec<String> = s.rooms().into_iter().map(|r| r.label).collect();
+    assert_eq!(rail, ["Hallway", "Den", "Kitchen", NO_ROOM]);
+}
