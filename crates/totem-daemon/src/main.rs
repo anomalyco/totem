@@ -1186,8 +1186,9 @@ fn run_access_mint(flag: Option<&Path>, args: AccessMintArgs) -> CliResult {
         .map_err(|err| {
             if err.to_string().contains("already exists") {
                 CliError::Usage(format!(
-                    "access for {} already exists. Fix: remove it with `totemd access revoke --id {}`, \
-                     or choose another --id",
+                    "{} already has access. Fix: to give it a new token, remove its access with \
+                     `totemd access revoke --id {}` and mint it again with the same command; or \
+                     choose another --id",
                     args.id, args.id
                 ))
             } else {
@@ -1272,10 +1273,23 @@ fn run_access_revoke(flag: Option<&Path>, args: AccessRevokeArgs) -> CliResult {
     let store = open_state_store(&config)?;
     let principal = PrincipalId::new(&args.id)
         .map_err(|_| CliError::Usage(format!("--id {} is not a valid id", args.id)))?;
+    let known = store
+        .list_principals()?
+        .into_iter()
+        .any(|record| record.principal == principal);
     if store.revoke_principal(&principal)? {
         println!("Access removed for {}", args.id);
+        println!(
+            "  Its tokens no longer work. To give it access again: totemd access mint --id {} --role <role>",
+            args.id
+        );
+    } else if known {
+        println!(
+            "Access for {} was already removed. To give it access again: totemd access mint --id {} --role <role>",
+            args.id, args.id
+        );
     } else {
-        println!("Nothing to remove: no access exists for {}", args.id);
+        println!("Nothing to remove: no access exists for {}. See who has access with: totemd access list", args.id);
     }
     Ok(())
 }

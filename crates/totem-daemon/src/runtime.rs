@@ -4965,6 +4965,9 @@ struct HttpAuthState {
     grants: Arc<GrantTable>,
     store: Arc<StateStore>,
     root_token_sha256: [u8; 32],
+    /// When each signed-in id's access record was made. An id whose access was removed and
+    /// then given again gets a new record: what the hub still holds from the old one is dropped.
+    access_records: Arc<std::sync::Mutex<BTreeMap<PrincipalId, chrono::DateTime<chrono::Utc>>>>,
 }
 
 impl HttpAuthState {
@@ -5092,6 +5095,7 @@ impl Adapter for DaemonHttpAdapter {
             grants: Arc::clone(&self.grants),
             store: Arc::clone(&self.store),
             root_token_sha256: self.root_token_sha256,
+            access_records: Arc::default(),
         };
         let router = totem_server::build_hub_router(
             ctx,
@@ -5150,7 +5154,32 @@ async fn verify_principal_token(state: &HttpAuthState, bearer: &str) -> Option<P
         _ => return None,
     };
 
-    if !state.grants.is_principal_registered(&record.principal) {
+    // An id whose access was removed and then given again has a new record, perhaps with
+    // another role: what the hub still holds for it from the old record is dropped, so it acts
+    // only as its new role.
+    let replaced = {
+        let mut seen = state
+            .access_records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        seen.insert(record.principal.clone(), record.created_at)
+            .is_some_and(|before| before != record.created_at)
+    };
+    if replaced {
+        let _ = state
+            .grants
+            .revoke_all_for_principal(&record.principal, &PrincipalId::root());
+    }
+    let registered_as = state
+        .grants
+        .is_principal_registered(&record.principal)
+        .then(|| {
+            (
+                state.grants.principal_kind(&record.principal),
+                state.grants.registered_subscriber_class(&record.principal),
+            )
+        });
+    if registered_as != Some((record.kind, Some(record.subscriber_class))) {
         state.grants.register_principal(
             record.principal.clone(),
             record.kind,

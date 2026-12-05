@@ -89,7 +89,8 @@ totemd access mint --id /principals/alex --role family --name "Alex"
 ```
 
 The token is shown once. `totemd access list` shows who has access; `totemd access revoke --id
-/principals/alex` takes it away, including every token already handed out.
+/principals/alex` takes it away, including every token already handed out. To give the same id
+access again, mint it again: it gets a new token, and the old one stays refused.
 
 | Role | What it may do |
 | --- | --- |

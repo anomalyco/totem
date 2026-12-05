@@ -1768,8 +1768,10 @@ fn tool_client_err(err: &ClientError, url: &str) -> Value {
             message,
         } => {
             let message = match status {
-                401 => "The hub did not accept this assistant's access token. Ask the person to \
-                        create a new one with `totemd access mint --role agent`."
+                401 => "The hub did not accept this assistant's access token: it was removed or \
+                        mistyped. Ask the person to give this assistant a new one with `totemd \
+                        access mint --id <its id> --role agent` (an id whose access was removed \
+                        can be used again), then restart the assistant with it."
                     .to_owned(),
                 403 => format!("{message} This assistant is not allowed to do that."),
                 _ => message.clone(),
