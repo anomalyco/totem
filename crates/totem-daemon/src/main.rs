@@ -677,6 +677,8 @@ fn run_check(flag: Option<&Path>) -> CliResult {
         }
     };
     let base = load_config(&path)?;
+    base.check_folders_are_folders()
+        .map_err(|err| CliError::Usage(totem_daemon::config_report::render(&path, &err)))?;
     let report = totem_daemon::managed::merge_managed(&base);
     let config = report.config;
     let integrations = configured_integrations(&config);

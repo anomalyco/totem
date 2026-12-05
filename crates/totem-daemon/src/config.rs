@@ -1102,6 +1102,39 @@ max_active_candidates = 32
     }
 
     /// Checks semantic invariants that typed deserialization cannot express.
+    /// Refuses a data folder, or the folder the state database lives in, that is a file (or
+    /// sits inside one): the hub could never create it and could not start, and saying only
+    /// "File exists" hides why. Read from the disk, so `totemd check` and the hub's start ask
+    /// it, never the reading of the file itself.
+    ///
+    /// # Errors
+    ///
+    /// A [`ConfigError::Validation`] naming the setting and the file in the way.
+    pub fn check_folders_are_folders(&self) -> Result<(), ConfigError> {
+        let mut folders = vec![("[daemon] data_dir", self.daemon.data_dir.clone())];
+        if let Some(folder) = self.daemon.state_db.parent() {
+            folders.push(("[daemon] state_db", folder.to_path_buf()));
+        }
+        for (setting, folder) in folders {
+            if let Some(file) = folder
+                .ancestors()
+                .find(|ancestor| std::fs::metadata(ancestor).is_ok_and(|meta| !meta.is_dir()))
+            {
+                let place = if file == folder.as_path() {
+                    String::new()
+                } else {
+                    format!("needs the folder {}, but ", folder.display())
+                };
+                return Err(ConfigError::Validation(format!(
+                    "{setting} {place}{} is a file, not a folder, so the hub cannot keep its \
+                     files there; choose a folder, or move that file away",
+                    file.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         require_non_empty(&self.daemon.bus_id, "daemon.bus_id")?;
         if self.daemon.bus_id.len() > 128 {

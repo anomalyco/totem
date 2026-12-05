@@ -1284,6 +1284,7 @@ impl DaemonRuntime {
         options: DaemonOptions,
     ) -> Result<RunningDaemon, DaemonError> {
         config.validate()?;
+        config.check_folders_are_folders()?;
         let base_config = config;
         let merge = crate::managed::merge_managed(&base_config);
         let config = merge.config.clone();
