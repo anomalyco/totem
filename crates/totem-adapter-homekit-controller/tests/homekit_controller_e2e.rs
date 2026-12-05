@@ -287,6 +287,14 @@ async fn live_pair_discover_events_and_control_against_totem_homekit_bridge() {
         "/rooms/front/lock",
         lock(),
     );
+    // Apple Home's bridge may only command a protected device through a grant pinned to it.
+    pin_critical(
+        &bridge_harness,
+        &principal("/adapters/homekit"),
+        BusAction::Request,
+        "/rooms/front/lock",
+        SchemaName::parse("lock.request@1").expect("static schema"),
+    );
     // Invariant 1 (owner-fact rule): the demo adapter owns these Things, so the seeded
     // accessory state is emitted by the adapter itself rather than by root.
     for state_schema in [schemas::switch(), schemas::brightness(), schemas::temperature()] {
@@ -643,6 +651,14 @@ async fn critical_lock_schema_enforces_ask_approval() {
         "/rooms/front/lock",
         lock(),
     );
+    // Apple Home's bridge may only command a protected device through a grant pinned to it.
+    pin_critical(
+        &bridge_harness,
+        &principal("/adapters/homekit"),
+        BusAction::Request,
+        "/rooms/front/lock",
+        SchemaName::parse("lock.request@1").expect("static schema"),
+    );
     bridge_harness
         .emit_as(
             &principal(DEMO_PRINCIPAL),
@@ -773,6 +789,14 @@ async fn lock_request_returns_response_without_optimistic_retained_fact() {
         BusAction::Receive,
         "/rooms/front/lock",
         lock(),
+    );
+    // Apple Home's bridge may only command a protected device through a grant pinned to it.
+    pin_critical(
+        &bridge_harness,
+        &principal("/adapters/homekit"),
+        BusAction::Request,
+        "/rooms/front/lock",
+        SchemaName::parse("lock.request@1").expect("static schema"),
     );
     bridge_harness
         .emit_as(
@@ -1512,6 +1536,14 @@ fn pin_cover_grants(harness: &TestHarness, path: &str) {
         path,
         schemas::cover(),
     );
+    // Apple Home's bridge may only command a protected device through a grant pinned to it.
+    pin_critical(
+        harness,
+        &principal("/adapters/homekit"),
+        BusAction::Request,
+        path,
+        schemas::cover(),
+    );
 }
 
 /// Pins the Controller's own Critical `cover@1` Emit/Receive plus the observer's Receive.
@@ -1569,8 +1601,18 @@ fn services_of(db: &Value, accessory_name: &str) -> Vec<Value> {
                                     characteristics.iter().any(|characteristic| {
                                         hap_type_of(characteristic).as_deref()
                                             == Some(hap_uuid::NAME)
-                                            && characteristic.get("value").and_then(Value::as_str)
-                                                == Some(accessory_name)
+                                            && characteristic
+                                                .get("value")
+                                                .and_then(Value::as_str)
+                                                .is_some_and(|shown| {
+                                                    // The bridge shows words made from a
+                                                    // device's path (`door` -> `Door`).
+                                                    shown == accessory_name
+                                                        || shown
+                                                            == totem_adapter_homekit::labels::words_from_path(
+                                                                accessory_name,
+                                                            )
+                                                })
                                     })
                                 })
                     })
