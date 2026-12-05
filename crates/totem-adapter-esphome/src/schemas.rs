@@ -9,7 +9,7 @@
 //! Only the shapes that have no standard Totem schema yet live here:
 //! - [`SensorReading`] for generic numeric readings (`sensor@1`),
 //! - [`BinarySensorReading`] for generic boolean readings (`binary_sensor@1`),
-//! - [`ButtonPress`] for momentary actions (`button@1`),
+//! - [`ButtonPress`] for momentary actions (`button.press@1`),
 //! - [`NodeInfo`] for retained node metadata (`esphome.node_info@1`).
 
 use serde::{Deserialize, Serialize};
@@ -27,9 +27,11 @@ pub fn binary_sensor() -> SchemaName {
     SchemaName::parse("binary_sensor@1").expect("static schema valid")
 }
 
-/// Canonical schema name for `button@1`.
-pub fn button() -> SchemaName {
-    SchemaName::parse("button@1").expect("static schema valid")
+/// Canonical schema name for `button.press@1`: a press the hub sends to an ESPHome button.
+///
+/// Not `button.press@1`, which is a press a remote reports to the hub.
+pub fn button_press() -> SchemaName {
+    SchemaName::parse("button.press@1").expect("static schema valid")
 }
 
 /// Canonical schema name for `esphome.node_info@1`.
@@ -74,13 +76,13 @@ pub fn binary_sensor_schema() -> Schema {
     .with_description("Generic boolean reading with its protocol-reported device class")
 }
 
-/// Descriptor for `button@1` (non-retained, `SafetyClass::Standard`).
+/// Descriptor for `button.press@1` (non-retained, `SafetyClass::Standard`).
 ///
 /// A button press is a momentary action acknowledgement, not durable state, so
 /// it is not retained by the bus.
-pub fn button_schema() -> Schema {
+pub fn button_press_schema() -> Schema {
     Schema::new(
-        button(),
+        button_press(),
         json!({
             "type": "object",
             "required": ["pressed"],
@@ -119,7 +121,7 @@ pub fn esphome_schemas() -> Vec<Schema> {
     vec![
         sensor_schema(),
         binary_sensor_schema(),
-        button_schema(),
+        button_press_schema(),
         node_info_schema(),
     ]
 }
@@ -167,7 +169,7 @@ impl TypedSchema for BinarySensorReading {
     }
 }
 
-/// Payload for `button@1`.
+/// Payload for `button.press@1`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ButtonPress {
     /// `true` once the node accepted the button command.
@@ -176,11 +178,11 @@ pub struct ButtonPress {
 
 impl TypedSchema for ButtonPress {
     fn schema_name() -> SchemaName {
-        button()
+        button_press()
     }
 
     fn schema_descriptor() -> Schema {
-        button_schema()
+        button_press_schema()
     }
 }
 
@@ -297,10 +299,10 @@ mod tests {
         assert!(sensor_schema().retained);
         assert_eq!(binary_sensor_schema().name, binary_sensor());
         assert!(binary_sensor_schema().retained);
-        assert_eq!(button_schema().name, button());
+        assert_eq!(button_press_schema().name, button_press());
         assert!(
-            !button_schema().retained,
-            "button@1 is a momentary action, not retained state"
+            !button_press_schema().retained,
+            "button.press@1 is a momentary action, not retained state"
         );
         assert_eq!(node_info_schema().name, node_info());
         assert_eq!(node_info_schema().safety, SafetyClass::Standard);

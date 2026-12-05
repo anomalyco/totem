@@ -1322,16 +1322,9 @@ fn rebuilt_descriptors_match_the_canonical_copies_exactly() {
     );
 
     assert_eq!(
-        button_schema().json_schema,
-        serde_json::json!({
-            "type": "object",
-            "required": ["action"],
-            "properties": { "action": { "type": "string" } }
-        })
-    );
-    assert_eq!(
-        button_schema().description,
-        "Momentary button action reported by a stateless remote"
+        button_schema(),
+        totem_adapter_sdk::schemas::button_schema(),
+        "button@1 is the one shared definition"
     );
     assert!(!button_schema().retained);
 

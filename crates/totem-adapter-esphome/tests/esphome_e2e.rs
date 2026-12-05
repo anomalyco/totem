@@ -381,7 +381,7 @@ async fn plaintext_end_to_end_discovery_push_and_actuation() {
     let response = harness
         .request(
             BUTTON_PATH,
-            totem_adapter_esphome::button(),
+            totem_adapter_esphome::button_press(),
             json!({ "pressed": true }),
         )
         .await

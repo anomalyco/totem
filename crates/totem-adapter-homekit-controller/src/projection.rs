@@ -616,20 +616,7 @@ pub fn heater_cooler_schema() -> Schema {
 /// `ProgrammableSwitchEvent` (`73`). A stateless switch has no state to retain, so
 /// every press is an edge, never a level.
 pub fn button_schema() -> Schema {
-    Schema::new(
-        button(),
-        json!({
-            "type": "object",
-            "required": ["event"],
-            "properties": {
-                "event": { "type": "string" },
-                "index": { "type": "integer", "minimum": 1, "maximum": 255 }
-            }
-        }),
-    )
-    .with_retained(false)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Stateless programmable-switch press event (single/double/long)")
+    totem_adapter_sdk::schemas::button_schema()
 }
 
 /// Descriptor for `doorbell.ring@1` (non-retained, `SafetyClass::Standard`, **read-only**).
@@ -2157,11 +2144,13 @@ impl Projection {
                 Value::Object(object)
             }
             "button" => {
+                // The shared `button@1`: `action` in the shared words, `button` from the
+                // `ServiceLabelIndex`.
                 let event = get(FieldRole::ButtonEvent)?.as_u64()?;
                 let mut object = Map::new();
-                object.insert("event".to_string(), json!(switch_event_label(event)?));
+                object.insert("action".to_string(), json!(button_action_word(event)?));
                 if let Some(index) = get(FieldRole::ButtonIndex).and_then(Value::as_u64) {
-                    object.insert("index".to_string(), json!(index.clamp(1, 255)));
+                    object.insert("button".to_string(), json!(index.clamp(1, 255)));
                 }
                 Value::Object(object)
             }
@@ -4165,6 +4154,16 @@ fn switch_event_label(code: u64) -> Option<&'static str> {
     }
 }
 
+/// Maps HAP `ProgrammableSwitchEvent` (`73`) to the shared `button@1` word.
+fn button_action_word(code: u64) -> Option<&'static str> {
+    match code {
+        0 => Some("press"),
+        1 => Some("double_press"),
+        2 => Some("long_press"),
+        _ => None,
+    }
+}
+
 /// Maps HAP `SleepDiscoveryMode` (`E8`) to a label.
 fn sleep_discovery_mode_label(code: u64) -> &'static str {
     match code {
@@ -5929,7 +5928,7 @@ mod tests {
         let button_updates = button_projection.initial_updates();
         assert_eq!(
             fact(&button_updates, &button()).payload,
-            json!({ "event": "double_press", "index": 3 })
+            json!({ "action": "double_press", "button": 3 })
         );
         assert!(button_projection.things()[0].schemas_accepted.is_empty());
         assert!(!button_schema().retained);

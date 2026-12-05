@@ -3275,7 +3275,11 @@ impl BridgeMapper {
                     continue;
                 }
                 if let Some(new_val) = (binding.extract_state)(payload) {
-                    let changed = ch.value.as_ref() != Some(&new_val);
+                    // An event-only characteristic (a button's `ProgrammableSwitchEvent`)
+                    // reports a moment, not a level: a second single press is as new as the
+                    // first, so it is always pushed.
+                    let event_only = ch.perms.iter().all(|perm| perm == "ev");
+                    let changed = event_only || ch.value.as_ref() != Some(&new_val);
                     ch.value = Some(new_val.clone());
                     self.cached_values.insert(
                         (
@@ -4877,6 +4881,31 @@ mod tests {
         let event = switch["characteristics"][0].clone();
         assert_eq!(event["perms"], json!(["ev"]));
         assert!(event.get("value").is_none());
+
+        // A press from any integration reaches Apple Home: the shared words become HAP codes.
+        let (_, event_iid) = mapper
+            .find_characteristic(button_id, hap_uuid::PROGRAMMABLE_SWITCH_EVENT)
+            .unwrap();
+        for (action, code) in [("press", 0), ("double_press", 1), ("long_press", 2)] {
+            let updates =
+                mapper.apply_totem_event(button_id, &schema("button@1"), &json!({ "action": action }));
+            assert!(
+                updates.iter().any(|(_, iid, value)| *iid == event_iid && *value == json!(code)),
+                "{action}: {updates:?}"
+            );
+        }
+        let again =
+            mapper.apply_totem_event(button_id, &schema("button@1"), &json!({ "action": "long_press" }));
+        assert!(
+            again.iter().any(|(_, iid, _)| *iid == event_iid),
+            "a second press of the same kind is a new press"
+        );
+        let own_word = mapper.apply_totem_event(
+            button_id,
+            &schema("button@1"),
+            &json!({ "action": "brightness_up" }),
+        );
+        assert!(!own_word.iter().any(|(_, iid, _)| *iid == event_iid));
     }
 
     #[test]

@@ -479,7 +479,7 @@ async fn a_button_press_becomes_a_button_fact() {
         .next_fact_matching("/zigbee/remote/button", schema("button@1"), FACT_TIMEOUT)
         .await
         .expect("button fact");
-    assert_eq!(fact.payload, json!({ "action": "double" }));
+    assert_eq!(fact.payload, json!({ "action": "double_press" }));
 }
 
 #[tokio::test]

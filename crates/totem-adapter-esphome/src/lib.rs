@@ -9,7 +9,7 @@
 //!   `/esphome/button/<id>`), plus `/esphome/node` for retained node metadata;
 //! - pushed states become normalized Totem `Fact` Events (`switch@1`, `brightness@1`,
 //!   `color_temp@1`, `temperature@1`, `humidity@1`, `occupancy@1`, `cover@1`,
-//!   `thermostat@1`, plus the generic `sensor@1`, `binary_sensor@1`, `button@1`);
+//!   `thermostat@1`, plus the generic `sensor@1`, `binary_sensor@1`, `button.press@1`);
 //! - Totem `Request` Events become ESPHome command frames and are answered with a
 //!   correlated `Response`;
 //! - `cover@1` is [`totem_adapter_sdk::totem_core::SafetyClass::Critical`] and cover
@@ -20,7 +20,7 @@
 //! - [`framing`]: plaintext varint framing, Noise transport, and TCP/duplex connectors
 //!   with strict size caps and `EgressPolicy` SSRF validation.
 //! - [`schemas`]: normalized non-standard Schemas (`sensor@1`, `binary_sensor@1`,
-//!   `button@1`, `esphome.node_info@1`) and Path segment sanitisation.
+//!   `button.press@1`, `esphome.node_info@1`) and Path segment sanitisation.
 //! - [`adapter`]: [`EsphomeConfig`] and [`build_esphome_adapter`].
 //! - [`mock`]: deterministic in-memory node for integration tests.
 //!
@@ -57,7 +57,7 @@ pub use framing::{
     MAX_NOISE_HANDSHAKE_FRAME_BYTES,
 };
 pub use schemas::{
-    binary_sensor, binary_sensor_schema, button, button_schema, node_info, node_info_schema,
+    binary_sensor, binary_sensor_schema, button_press, button_press_schema, node_info, node_info_schema,
     sanitize_path_segment, sensor, sensor_schema, BinarySensorReading, ButtonPress, NodeInfo,
     SensorReading,
 };

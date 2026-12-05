@@ -163,22 +163,10 @@ pub fn battery_schema() -> Schema {
 
 /// Descriptor for `button@1` (non-retained, `SafetyClass::Standard`).
 ///
-/// Rebuilt exactly as `totem-adapter-zigbee` builds it. A press is a momentary action, not
-/// durable state, so it is neither retained nor replayed to a late subscriber.
+/// The shared definition. A press is a momentary action, not durable state, so it is neither
+/// retained nor replayed to a late subscriber.
 pub fn button_schema() -> Schema {
-    Schema::new(
-        button(),
-        json!({
-            "type": "object",
-            "required": ["action"],
-            "properties": {
-                "action": { "type": "string" }
-            }
-        }),
-    )
-    .with_retained(false)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Momentary button action reported by a stateless remote")
+    totem_adapter_sdk::schemas::button_schema()
 }
 
 /// Descriptor for `ble.advertisement@1` (non-retained, `ephemeral`, `SafetyClass::Standard`).

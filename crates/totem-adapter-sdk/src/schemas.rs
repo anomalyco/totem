@@ -245,6 +245,47 @@ pub fn color_schema() -> Schema {
     .with_description("Light colour: hue in degrees and saturation from 0.0 to 1.0")
 }
 
+/// Canonical schema name for `button@1` (a press a remote or a programmable switch reports).
+pub fn button() -> SchemaName {
+    SchemaName::parse("button@1").expect("static schema valid")
+}
+
+/// The words a `button@1` press is reported with when the device tells them apart.
+///
+/// A remote that names its presses its own way (`brightness_up`, `scene_3`) keeps its word.
+pub const BUTTON_ACTIONS: &[&str] = &[
+    "press",
+    "double_press",
+    "triple_press",
+    "long_press",
+    "hold_press",
+    "hold_release",
+];
+
+/// Descriptor for `button@1` (not retained, `SafetyClass::Standard`).
+///
+/// A press is a moment, not a state, so it is never retained. `action` says what kind of
+/// press it was, in one of [`BUTTON_ACTIONS`] where the device tells them apart; `button`
+/// says which button of a remote with several, counting from 1, when one thing carries them
+/// all. Bluetooth, Zigbee and HomeKit remotes all report this shape, so a routine, the app
+/// and Apple Home read a press the same way whichever integration it came from.
+pub fn button_schema() -> Schema {
+    Schema::new(
+        button(),
+        json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": { "type": "string", "maxLength": 32 },
+                "button": { "type": "integer", "minimum": 1, "maximum": 255 }
+            }
+        }),
+    )
+    .with_retained(false)
+    .with_safety(SafetyClass::Standard)
+    .with_description("A button press: what kind of press, and which button")
+}
+
 /// Descriptor for `switch@1` (retained, `SafetyClass::Standard`).
 pub fn switch_schema() -> Schema {
     Schema::new(
@@ -921,6 +962,7 @@ pub fn shared_reading_schemas() -> Vec<Schema> {
         lock_schema(),
         blind_schema(),
         color_schema(),
+        button_schema(),
     ]
 }
 

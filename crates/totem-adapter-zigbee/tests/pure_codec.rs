@@ -265,7 +265,15 @@ fn cover_and_blind_positions_are_normalized_with_zero_closed() {
 #[test]
 fn a_stateless_button_emits_an_event_and_never_state() {
     let state = discovered(FULL_INVENTORY);
-    for action in ["single", "double", "hold", "release"] {
+    for (action, shared) in [
+        ("single", json!({ "action": "press" })),
+        ("double", json!({ "action": "double_press" })),
+        ("hold", json!({ "action": "hold_press" })),
+        ("release", json!({ "action": "hold_release" })),
+        ("2_single", json!({ "action": "press", "button": 2 })),
+        ("button_3_double", json!({ "action": "double_press", "button": 3 })),
+        ("brightness_up", json!({ "action": "brightness_up" })),
+    ] {
         let (_, deltas) = codec()
             .decode_frame(
                 &state,
@@ -283,7 +291,7 @@ fn a_stateless_button_emits_an_event_and_never_state() {
         let (event_key, schema, payload) = event.expect("a press is an event");
         assert_eq!(event_key.as_str(), "remote/button");
         assert_eq!(schema.as_str(), "button@1");
-        assert_eq!(payload, &json!({ "action": action }));
+        assert_eq!(payload, &shared, "{action}");
         assert!(upsert(&deltas, "remote/button").is_none());
     }
 }

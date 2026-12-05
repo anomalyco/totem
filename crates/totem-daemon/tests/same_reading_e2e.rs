@@ -585,3 +585,88 @@ async fn a_blue_light_reads_the_same_from_every_integration() {
         &json!({ "hue": 230.0, "saturation": 0.8 }),
     );
 }
+
+// ---------------------------------------------------------------------------
+// button@1
+// ---------------------------------------------------------------------------
+
+/// Asserts that every integration reported the same payload for one moment (a press, a
+/// detection, a ring). A moment is never retained, so the device list shows no state for it;
+/// what a routine or Apple Home receives is the payload itself, so that is what must agree.
+fn same_moment(reports: &[(&str, Value)], expected: &Value) {
+    let wrong: Vec<String> = reports
+        .iter()
+        .filter(|(_, payload)| payload != expected)
+        .map(|(who, payload)| format!("{who}: {payload}"))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "the same moment is reported differently (expected {expected}):\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[tokio::test]
+async fn a_double_press_reads_the_same_from_every_integration() {
+    use totem_adapter_ble::adv::{MacAddress, RawAdvertisement};
+    use totem_adapter_ble::pure_codec::{BleEffect, BleFact, BleInput, BleReducer};
+
+    // Bluetooth (BTHome): object 0x3A is a button event, 0x02 a double press.
+    let mut advertisement = vec![0x02, 0x01, 0x06, 0x06, 0x16, 0xD2, 0xFC, 0x40];
+    advertisement.extend_from_slice(&[0x3A, 0x02]);
+    let mac = MacAddress::new([0x54, 0x48, 0xE6, 0x8F, 0x80, 0xA5]);
+    let ble = BleReducer::new("/ble", true)
+        .reduce(BleInput::Advertisement(RawAdvertisement::new(
+            mac,
+            Some(-60),
+            advertisement,
+        )))
+        .into_iter()
+        .find_map(|effect| match effect {
+            BleEffect::EmitFact {
+                fact: BleFact::Button(press),
+                ..
+            } => Some(serde_json::to_value(press).expect("payload")),
+            _ => None,
+        })
+        .expect("Bluetooth reports a press");
+
+    // Zigbee2MQTT: the remote's `action` is `double`.
+    let zigbee = zigbee::report(
+        "remote",
+        r#"[{ "type": "enum", "name": "action", "property": "action", "access": 1 }]"#,
+        "remote",
+        br#"{"action":"double"}"#.to_vec(),
+        "remote/button",
+    );
+
+    // HomeKit `Stateless Programmable Switch`: `ProgrammableSwitchEvent` (73) 1 is a double.
+    let homekit = homekit::report(
+        "89",
+        json!([{ "iid": 9, "type": "73", "value": 1, "perms": ["pr", "ev"] }]),
+        "button@1",
+    );
+
+    same_moment(
+        &[("Bluetooth", ble.clone()), ("Zigbee", zigbee.clone()), ("HomeKit", homekit.clone())],
+        &json!({ "action": "double_press" }),
+    );
+
+    // All three are the same kind of device in the list.
+    let hub = Hub::start(vec![totem_adapter_sdk::schemas::button_schema()]).await;
+    for (path, payload) in [
+        ("/home/ble/remote", ble),
+        ("/home/zigbee/remote", zigbee),
+        ("/home/homekit/remote", homekit),
+    ] {
+        hub.report(path, "button@1", payload);
+    }
+    let devices: DevicesResponse =
+        serde_json::from_slice(&get(hub.addr, "/v1/devices", &hub.token).await).expect("list");
+    let kinds: std::collections::BTreeSet<_> = devices
+        .devices
+        .iter()
+        .map(|device| format!("{:?}", device.kind))
+        .collect();
+    assert_eq!(kinds.len(), 1, "{kinds:?}");
+}

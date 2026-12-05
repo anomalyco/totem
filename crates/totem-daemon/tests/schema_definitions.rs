@@ -466,11 +466,6 @@ fn clashes(sources: &[Source]) -> Vec<String> {
 /// is fixed the check fails until its entry is removed, so this list only shrinks.
 const NOT_YET_SHARED: &[(&str, &str)] = &[
     (
-        "button@1",
-        "Bluetooth and Zigbee remotes send {action}, HomeKit devices send {event, index}, and \
-         ESPHome's button@1 is a different thing (a press the hub sends to a device, {pressed})",
-    ),
-    (
         "detection@1",
         "cameras register it ephemeral (live only, never stored) by default and Frigate, Nest \
          and UniFi Protect do not; one hub-wide privacy setting has to decide",

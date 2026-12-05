@@ -1478,10 +1478,16 @@ fn device_events(device: &ZigbeeDevice) -> Vec<ThingDelta> {
     let Ok(key) = capability_key(&device.slug, ZigbeeCapability::Button) else {
         return Vec::new();
     };
+    let (action, button) = shared_button_words(&action);
+    let mut payload = Map::new();
+    payload.insert("action".to_string(), json!(action));
+    if let Some(button) = button {
+        payload.insert("button".to_string(), json!(button));
+    }
     vec![ThingDelta::Emit {
         key,
         schema: tag(BUTTON_SCHEMA_TAG),
-        payload: json!({ "action": action }),
+        payload: Value::Object(payload),
     }]
 }
 
@@ -1799,6 +1805,47 @@ fn button_action(fields: &BTreeMap<String, Value>) -> Option<String> {
         return None;
     }
     Some(word)
+}
+
+/// The shared `button@1` words for a bridge action word, and the button it names.
+///
+/// Zigbee2MQTT names presses `single`, `double`, `triple`, `long`, `hold` and `release`,
+/// sometimes with the button's number (`1_single`, `button_2_double`, `single_3`). Those
+/// become the shared words with a `button`; any other word (`brightness_up`) is the remote's
+/// own and is kept as it is.
+fn shared_button_words(word: &str) -> (String, Option<u32>) {
+    let shared = |kind: &str| match kind {
+        "single" | "press" | "single_press" => Some("press"),
+        "double" | "double_press" => Some("double_press"),
+        "triple" | "triple_press" => Some("triple_press"),
+        "long" | "long_press" => Some("long_press"),
+        "hold" => Some("hold_press"),
+        "release" => Some("hold_release"),
+        _ => None,
+    };
+    if let Some(action) = shared(word) {
+        return (action.to_string(), None);
+    }
+    let tokens: Vec<&str> = word.split('_').collect();
+    let numbers: Vec<(usize, u32)> = tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(at, token)| token.parse::<u32>().ok().map(|n| (at, n)))
+        .collect();
+    if let [(at, number)] = numbers[..] {
+        let rest: Vec<&str> = tokens
+            .iter()
+            .enumerate()
+            .filter(|(i, token)| *i != at && **token != "button")
+            .map(|(_, token)| *token)
+            .collect();
+        if let Some(action) = shared(&rest.join("_")) {
+            if (1..=255).contains(&number) {
+                return (action.to_string(), Some(number));
+            }
+        }
+    }
+    (word.to_string(), None)
 }
 
 /// Reads a string field.
@@ -2498,7 +2545,7 @@ mod tests {
             ThingDelta::Emit { key, schema, payload }
                 if key.as_str() == "remote/button"
                     && schema.as_str() == BUTTON_SCHEMA_TAG
-                    && payload == &json!({ "action": "double" })
+                    && payload == &json!({ "action": "double_press" })
         )));
         assert!(upsert_state(&deltas, "remote/button").is_none());
     }

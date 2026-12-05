@@ -7,20 +7,20 @@
 //!
 //! # Safety classes
 //!
-//! `lock@1` and `cover@1` are [`SafetyClass::Critical`]: they actuate a physical barrier, so
+//! `lock@1` and `cover@1` are [`SafetyClass::Critical`](totem_adapter_sdk::totem_core::SafetyClass::Critical): they actuate a physical barrier, so
 //! the core downgrades an unpinned path-glob `Allow` on a newly mounted thing to `Ask`. A host
 //! that wants a lock or cover to be able to emit must declare the device up front (see
 //! `crate::adapter::ZigbeeConfig::with_declared_devices`) and pin it. `blind@1` is the shared,
 //! standard definition: a blind shades a window and is not a barrier.
 //!
 //! The alarm *sensors* — `smoke@1`, `co@1` and `leak@1` — stay
-//! [`SafetyClass::Standard`] on purpose. They only report; classifying them as critical would
+//! [`SafetyClass::Standard`](totem_adapter_sdk::totem_core::SafetyClass::Standard) on purpose. They only report; classifying them as critical would
 //! stop a newly discovered smoke or leak sensor from publishing anything until a host pinned
 //! it, which would hide exactly the information a household needs most. There is no valve
 //! capability in this adapter's set, so no valve schema is declared.
 
 use totem_adapter_sdk::schemas as canonical;
-use totem_adapter_sdk::totem_core::{SafetyClass, Schema, SchemaName};
+use totem_adapter_sdk::totem_core::{Schema, SchemaName};
 
 use crate::codec::{
     ZigbeeCapability, AVAILABILITY_SCHEMA_TAG, BATTERY_SCHEMA_TAG, BLIND_SCHEMA_TAG,
@@ -70,7 +70,7 @@ pub fn occupancy() -> SchemaName {
     canonical::occupancy()
 }
 
-/// Canonical schema name for `cover@1` ([`SafetyClass::Critical`]).
+/// Canonical schema name for `cover@1` ([`SafetyClass::Critical`](totem_adapter_sdk::totem_core::SafetyClass::Critical)).
 #[must_use]
 pub fn cover() -> SchemaName {
     canonical::cover()
@@ -106,7 +106,7 @@ pub fn energy() -> SchemaName {
     name(ENERGY_SCHEMA_TAG)
 }
 
-/// Schema name for `lock@1` ([`SafetyClass::Critical`]).
+/// Schema name for `lock@1` ([`SafetyClass::Critical`](totem_adapter_sdk::totem_core::SafetyClass::Critical)).
 #[must_use]
 pub fn lock() -> SchemaName {
     name(LOCK_SCHEMA_TAG)
@@ -172,7 +172,7 @@ pub fn availability() -> SchemaName {
     name(AVAILABILITY_SCHEMA_TAG)
 }
 
-/// Descriptor for `color@1` (retained, [`SafetyClass::Standard`]).
+/// Descriptor for `color@1` (retained, [`SafetyClass::Standard`](totem_adapter_sdk::totem_core::SafetyClass::Standard)).
 ///
 /// The shared definition: `{"hue": 0..=360, "saturation": 0.0..=1.0}`. The bridge counts
 /// saturation in percent (or sends CIE `xy`); the codec converts.
@@ -181,19 +181,19 @@ pub fn color_schema() -> Schema {
     totem_adapter_sdk::schemas::color_schema()
 }
 
-/// Descriptor for `outlet@1` (retained, [`SafetyClass::Standard`]).
+/// Descriptor for `outlet@1` (retained, [`SafetyClass::Standard`](totem_adapter_sdk::totem_core::SafetyClass::Standard)).
 #[must_use]
 pub fn outlet_schema() -> Schema {
     totem_adapter_sdk::schemas::outlet_schema()
 }
 
-/// Descriptor for `power@1` (retained, [`SafetyClass::Standard`]).
+/// Descriptor for `power@1` (retained, [`SafetyClass::Standard`](totem_adapter_sdk::totem_core::SafetyClass::Standard)).
 #[must_use]
 pub fn power_schema() -> Schema {
     totem_adapter_sdk::schemas::power_schema()
 }
 
-/// Descriptor for `energy@1` (retained, [`SafetyClass::Standard`]).
+/// Descriptor for `energy@1` (retained, [`SafetyClass::Standard`](totem_adapter_sdk::totem_core::SafetyClass::Standard)).
 ///
 /// The counter is cumulative but resettable: a bridge that loses its metering state can
 /// report a lower total, which a consumer must read as a counter reset rather than an error.
@@ -217,13 +217,13 @@ pub fn blind_schema() -> Schema {
     canonical::blind_schema()
 }
 
-/// Descriptor for `contact@1` (retained, [`SafetyClass::Standard`]).
+/// Descriptor for `contact@1` (retained, [`SafetyClass::Standard`](totem_adapter_sdk::totem_core::SafetyClass::Standard)).
 #[must_use]
 pub fn contact_schema() -> Schema {
     totem_adapter_sdk::schemas::contact_schema()
 }
 
-/// Descriptor for `motion@1` (retained, [`SafetyClass::Standard`]).
+/// Descriptor for `motion@1` (retained, [`SafetyClass::Standard`](totem_adapter_sdk::totem_core::SafetyClass::Standard)).
 ///
 /// Rebuilt exactly as the camera and Home Assistant bridge adapters build it.
 #[must_use]
@@ -231,58 +231,46 @@ pub fn motion_schema() -> Schema {
     totem_adapter_sdk::schemas::motion_schema()
 }
 
-/// Descriptor for `illuminance@1` (retained, [`SafetyClass::Standard`]).
+/// Descriptor for `illuminance@1` (retained, [`SafetyClass::Standard`](totem_adapter_sdk::totem_core::SafetyClass::Standard)).
 #[must_use]
 pub fn illuminance_schema() -> Schema {
     totem_adapter_sdk::schemas::illuminance_schema()
 }
 
-/// Descriptor for `leak@1` (retained, [`SafetyClass::Standard`]).
+/// Descriptor for `leak@1` (retained, [`SafetyClass::Standard`](totem_adapter_sdk::totem_core::SafetyClass::Standard)).
 #[must_use]
 pub fn leak_schema() -> Schema {
     totem_adapter_sdk::schemas::leak_schema()
 }
 
-/// Descriptor for `smoke@1` (retained, [`SafetyClass::Standard`]).
+/// Descriptor for `smoke@1` (retained, [`SafetyClass::Standard`](totem_adapter_sdk::totem_core::SafetyClass::Standard)).
 #[must_use]
 pub fn smoke_schema() -> Schema {
     totem_adapter_sdk::schemas::smoke_schema()
 }
 
-/// Descriptor for `co@1` (retained, [`SafetyClass::Standard`]).
+/// Descriptor for `co@1` (retained, [`SafetyClass::Standard`](totem_adapter_sdk::totem_core::SafetyClass::Standard)).
 #[must_use]
 pub fn co_schema() -> Schema {
     totem_adapter_sdk::schemas::co_schema()
 }
 
-/// Descriptor for `battery@1` (retained, [`SafetyClass::Standard`]).
+/// Descriptor for `battery@1` (retained, [`SafetyClass::Standard`](totem_adapter_sdk::totem_core::SafetyClass::Standard)).
 #[must_use]
 pub fn battery_schema() -> Schema {
     totem_adapter_sdk::schemas::battery_schema()
 }
 
-/// Descriptor for `button@1` (non-retained, [`SafetyClass::Standard`]).
+/// Descriptor for `button@1` (non-retained, [`SafetyClass::Standard`](totem_adapter_sdk::totem_core::SafetyClass::Standard)).
 ///
 /// A press is a momentary action, not durable state, so it is neither retained nor upserted:
 /// this adapter emits it as an event.
 #[must_use]
 pub fn button_schema() -> Schema {
-    Schema::new(
-        button(),
-        serde_json::json!({
-            "type": "object",
-            "required": ["action"],
-            "properties": {
-                "action": { "type": "string" }
-            }
-        }),
-    )
-    .with_retained(false)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Momentary button action reported by a stateless remote")
+    totem_adapter_sdk::schemas::button_schema()
 }
 
-/// Descriptor for `availability@1` (retained, [`SafetyClass::Standard`]).
+/// Descriptor for `availability@1` (retained, [`SafetyClass::Standard`](totem_adapter_sdk::totem_core::SafetyClass::Standard)).
 ///
 /// Rebuilt exactly as the HTTP and camera adapters build it.
 #[must_use]
@@ -353,6 +341,7 @@ pub fn command_schema_names() -> Vec<SchemaName> {
 
 #[cfg(test)]
 mod tests {
+    use totem_adapter_sdk::totem_core::SafetyClass;
     use super::*;
 
     #[test]
