@@ -359,6 +359,21 @@ pub enum ManageMsg {
     },
     /// Asks the hub again for what a select offers ("Look again" after plugging something in).
     ReloadOptions(FormTarget),
+    /// A saved password or key: show the input for a new one.
+    ReplaceSecret {
+        target: FormTarget,
+        key: String,
+    },
+    /// A saved password or key: ask the hub to forget it when the change is saved.
+    ForgetSecret {
+        target: FormTarget,
+        key: String,
+    },
+    /// A saved password or key: keep it after all.
+    KeepSecret {
+        target: FormTarget,
+        key: String,
+    },
     /// Sends the add form (or starts pairing).
     Submit,
     /// The person did the physical step.
@@ -508,6 +523,24 @@ pub fn update(state: &mut State, msg: ManageMsg) -> Vec<Effect> {
             Vec::new()
         }
         ManageMsg::ReloadOptions(target) => reload_options(state, target),
+        ManageMsg::ReplaceSecret { target, key } => {
+            if let Some(form) = state.manage.form_mut(target) {
+                form.replace_secret(&key);
+            }
+            Vec::new()
+        }
+        ManageMsg::ForgetSecret { target, key } => {
+            if let Some(form) = state.manage.form_mut(target) {
+                form.forget_secret(&key);
+            }
+            Vec::new()
+        }
+        ManageMsg::KeepSecret { target, key } => {
+            if let Some(form) = state.manage.form_mut(target) {
+                form.keep_secret(&key);
+            }
+            Vec::new()
+        }
         ManageMsg::Submit => submit(state),
         ManageMsg::ContinuePairing => continue_pairing(state),
         ManageMsg::RetryPairing => {
@@ -831,6 +864,7 @@ fn submit_change(state: &mut State) -> Vec<Effect> {
     let Some(values) = details.change.as_mut().and_then(Form::values) else {
         return Vec::new();
     };
+    let clear = details.change.as_ref().map(Form::clear_secrets).unwrap_or_default();
     if preview {
         details.error = Some(DEMO_NOTICE.to_owned());
         return Vec::new();
@@ -845,7 +879,11 @@ fn submit_change(state: &mut State) -> Vec<Effect> {
         AdminOp::Change(id.clone()),
         AdminMethod::Patch,
         format!("/v1/integrations/{id}"),
-        Some(json!({ "values": values })),
+        Some(if clear.is_empty() {
+            json!({ "values": values })
+        } else {
+            json!({ "values": values, "clear_secrets": clear })
+        }),
     )]
 }
 
@@ -1243,6 +1281,7 @@ pub fn step_titles(entry: &CatalogEntry) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::manage::form::SecretView;
     use crate::state::{ConnectionStatus, Msg, update as app_update};
     use serde_json::json;
 
@@ -1623,6 +1662,77 @@ mod tests {
         assert_eq!(s.manage.page, Page::List);
         assert_eq!(s.manage.notice.as_deref(), Some("MQTT was removed."));
         assert!(!s.manage.entry("mqtt").unwrap().is_added());
+    }
+
+    #[test]
+    fn a_saved_secret_can_be_forgotten_or_replaced() {
+        let mut s = loaded();
+        m(&mut s, ManageMsg::OpenDetails("mqtt".to_owned()));
+        hub(&mut s, AdminOp::Settings("mqtt".to_owned()), samples::settings_json("mqtt").unwrap());
+        m(&mut s, ManageMsg::StartChange);
+        let password = &s.manage.form(FormTarget::Change).unwrap().fields[3];
+        assert_eq!(password.secret(), SecretView::Saved, "shown as saved, with Replace and Forget");
+        m(&mut s, ManageMsg::ForgetSecret { target: FormTarget::Change, key: "password".to_owned() });
+        assert_eq!(s.manage.form(FormTarget::Change).unwrap().fields[3].secret(), SecretView::Forgotten);
+        let fx = m(&mut s, ManageMsg::SubmitChange);
+        assert_eq!(
+            calls(&fx)[0].3,
+            Some(json!({ "values": { "host": "192.0.2.20", "port": 1883, "username": "totem" }, "clear_secrets": ["password"] })),
+            "the hub is asked to forget it"
+        );
+
+        // Keep it after all: nothing is forgotten.
+        hub(&mut s, AdminOp::Settings("mqtt".to_owned()), samples::settings_json("mqtt").unwrap());
+        s.manage.details.as_mut().unwrap().busy = false;
+        m(&mut s, ManageMsg::StartChange);
+        m(&mut s, ManageMsg::ForgetSecret { target: FormTarget::Change, key: "password".to_owned() });
+        m(&mut s, ManageMsg::KeepSecret { target: FormTarget::Change, key: "password".to_owned() });
+        let fx = m(&mut s, ManageMsg::SubmitChange);
+        assert_eq!(calls(&fx)[0].3, Some(json!({ "values": { "host": "192.0.2.20", "port": 1883, "username": "totem" } })));
+
+        // Replace: a new one is typed and sent; nothing is forgotten.
+        s.manage.details.as_mut().unwrap().busy = false;
+        m(&mut s, ManageMsg::StartChange);
+        m(&mut s, ManageMsg::ReplaceSecret { target: FormTarget::Change, key: "password".to_owned() });
+        assert_eq!(s.manage.form(FormTarget::Change).unwrap().fields[3].secret(), SecretView::Replacing);
+        *s.manage.edit_for(FormTarget::Change, "password") = TextEdit::new("n3w");
+        let fx = m(&mut s, ManageMsg::SubmitChange);
+        assert_eq!(calls(&fx)[0].3, Some(json!({ "values": { "host": "192.0.2.20", "port": 1883, "username": "totem", "password": "n3w" } })));
+    }
+
+    #[test]
+    fn a_devices_saved_password_is_forgotten_by_the_name_the_hub_lists_it_under() {
+        let mut s = loaded();
+        m(&mut s, ManageMsg::OpenDetails("shelly".to_owned()));
+        hub(&mut s, AdminOp::Settings("shelly".to_owned()), samples::settings_json("shelly").unwrap());
+        m(&mut s, ManageMsg::StartChange);
+        let form = s.manage.form(FormTarget::Change).unwrap();
+        let devices = &form.fields[0].items;
+        let secret = |item: &Form| item.fields.iter().find(|f| f.spec.key == "password").unwrap().secret();
+        assert_eq!(secret(&devices[0]), SecretView::Empty, "the kitchen has none saved");
+        assert_eq!(secret(&devices[1]), SecretView::Saved);
+        m(&mut s, ManageMsg::ForgetSecret { target: FormTarget::Change, key: "devices.1.password".to_owned() });
+        let fx = m(&mut s, ManageMsg::SubmitChange);
+        assert_eq!(calls(&fx)[0].3.as_ref().unwrap()["clear_secrets"], json!(["devices.porch-light.password"]));
+    }
+
+    #[test]
+    fn a_required_secret_is_replaced_never_just_forgotten() {
+        let mut form = Form::for_change(
+            &crate::manage::wire::catalog_from(&json!({ "integrations": [{
+                "id": "x", "name": "X", "category": "other", "summary": "", "connection": "local",
+                "add": "form", "state": "added", "allowed": true, "steps": [],
+                "fields": [{ "key": "api_key", "label": "Key", "kind": "secret", "required": true }]
+            }] }))[0],
+            &crate::manage::wire::settings_from(&json!({
+                "id": "x", "source": "app", "enabled": true, "values": {},
+                "secrets": { "api_key": { "saved": true } }
+            }))
+            .unwrap(),
+        );
+        assert!(!form.fields[0].can_forget());
+        assert!(!form.forget_secret("api_key"), "the hub would ask for it again");
+        assert!(form.clear_secrets().is_empty());
     }
 
     #[test]

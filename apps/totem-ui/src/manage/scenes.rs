@@ -147,6 +147,13 @@ fn group_change(s: &mut State, dark: bool) {
     manage(s, ManageMsg::StartChange);
 }
 
+/// MQTT open for a change, its saved password to be forgotten on save.
+fn forget_secret(s: &mut State, dark: bool) {
+    details(s, dark, "mqtt");
+    manage(s, ManageMsg::StartChange);
+    manage(s, ManageMsg::ForgetSecret { target: FormTarget::Change, key: "password".to_owned() });
+}
+
 fn serial_ports(s: &mut State, dark: bool, found: bool) {
     connected(s, dark);
     if found {
@@ -234,6 +241,8 @@ pub const SCENES: &[ManageScene] = &[
     ("integrations-group-light", false, WIDE, |s| group_form(s, false)),
     ("narrow-integrations-group-dark", true, PHONE, |s| group_form(s, true)),
     ("integrations-group-change-dark", true, WIDE, |s| group_change(s, true)),
+    ("integrations-change-forget-dark", true, WIDE, |s| forget_secret(s, true)),
+    ("narrow-integrations-group-change-dark", true, PHONE, |s| group_change(s, true)),
     ("integrations-lutron-pairing-dark", true, WIDE, |s| lutron_pairing(s, true)),
     ("integrations-serial-ports-dark", true, WIDE, |s| serial_ports(s, true, true)),
     ("integrations-serial-none-dark", true, WIDE, |s| serial_ports(s, true, false)),
@@ -298,6 +307,10 @@ mod tests {
             ("integrations-group-dark", "group-remove-devices.1"),
             ("integrations-group-dark", "field-error-devices.1.host"),
             ("integrations-group-change-dark", "field-input-devices.1.password"),
+            ("integrations-group-change-dark", "field-saved-devices.1.password"),
+            ("integrations-group-change-dark", "field-replace-devices.1.password"),
+            ("integrations-group-change-dark", "field-forget-devices.1.password"),
+            ("integrations-change-forget-dark", "field-keep-password"),
             ("integrations-lutron-pairing-dark", "pairing-continue"),
             ("integrations-serial-ports-dark", "field-choice-serial_port-/dev/ttyACM0"),
             ("integrations-serial-none-dark", "field-reload-serial_port"),

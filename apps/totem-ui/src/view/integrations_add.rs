@@ -8,7 +8,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Switch, TextInput};
 use rune_theme_opencode::icons;
 
 use crate::integrations::IntegrationStatus;
-use crate::manage::form::{Form, FormField};
+use crate::manage::form::{Form, FormField, SecretView};
 use crate::manage::wire::{CatalogEntry, FieldKind, IntegrationSettings, PairingStatus};
 use crate::manage::{
     APPLE_HOME_ID, AddStage, Adding, Details, FormTarget, Load, ManageMsg, Page, PairingView,
@@ -187,6 +187,9 @@ fn field_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
                 )
         }
         FieldKind::Select => choice_row(k, dark, field, target, path),
+        FieldKind::Secret if matches!(field.secret(), SecretView::Saved | SecretView::Forgotten) => {
+            saved_secret_row(k, field, target, path)
+        }
         _ => {
             // An empty field marked in red would draw its example address in red too, so it
             // would read as a typed value: the example goes while the error shows.
@@ -194,7 +197,7 @@ fn field_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
             let placeholder = match spec.kind {
                 _ if empty_with_error => "",
                 FieldKind::Host => "192.168.1.20",
-                FieldKind::Secret if field.secret_saved => "Saved. Leave empty to keep it.",
+                FieldKind::Secret if field.secret_saved => "Type the new one",
                 _ => "",
             };
             let edit_key = key.clone();
@@ -226,7 +229,22 @@ fn field_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
             if let Some(h) = &spec.help {
                 input = input.description(h);
             }
-            input.build(k).key(format!("field-input-{key}"))
+            let input = input.build(k).key(format!("field-input-{key}"));
+            if field.secret() == SecretView::Replacing {
+                // Replacing a saved one: the way back keeps it.
+                col().w_full().gap(6.0).child(input).child(
+                    row().child(
+                        Button::new("Keep the saved one")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(send(ManageMsg::KeepSecret { target, key: key.clone() }))
+                            .build(k)
+                            .key(format!("field-keep-{key}")),
+                    ),
+                )
+            } else {
+                input
+            }
         }
     };
 
@@ -238,6 +256,61 @@ fn field_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
         .child(control)
         .children(field.error.as_deref().map(|e| error_line(k, &format!("field-error-{key}"), e)))
         .children(if field.error.is_none() { help(k, field) } else { None })
+}
+
+/// A saved password or key: never shown, only that it is saved, with Replace and (when the
+/// integration can do without it) Forget; or, once Forget is chosen, that it goes on save.
+fn saved_secret_row(k: &Kit, field: &FormField, target: FormTarget, path: &str) -> El {
+    let key = path.to_owned();
+    let forgotten = field.secret() == SecretView::Forgotten;
+    let mut line = row()
+        .key(format!("field-input-{key}"))
+        .role("group")
+        .label(field.spec.label.clone())
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(
+            text(if forgotten { "Forgotten when you save" } else { "Saved" })
+                .key(format!("field-saved-{key}"))
+                .font(k.ty.text_xsmall_medium)
+                .color(if forgotten { k.c.text_muted } else { k.c.text_base })
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        );
+    let button = |label: &str, variant: ButtonVariant, msg: ManageMsg, id: &str| {
+        Button::new(label)
+            .variant(variant)
+            .control_size(ControlSize::Small)
+            .on_press_tx(send(msg))
+            .build(k)
+            .key(format!("field-{id}-{key}"))
+    };
+    if forgotten {
+        line = line.child(button(
+            "Keep it",
+            ButtonVariant::Outline,
+            ManageMsg::KeepSecret { target, key: key.clone() },
+            "keep",
+        ));
+    } else {
+        line = line.child(button(
+            "Replace",
+            ButtonVariant::Outline,
+            ManageMsg::ReplaceSecret { target, key: key.clone() },
+            "replace",
+        ));
+        if field.can_forget() {
+            line = line.child(button(
+                "Forget",
+                ButtonVariant::GhostMuted,
+                ManageMsg::ForgetSecret { target, key: key.clone() },
+                "forget",
+            ));
+        }
+    }
+    line
 }
 
 fn help(k: &Kit, field: &FormField) -> Option<El> {
