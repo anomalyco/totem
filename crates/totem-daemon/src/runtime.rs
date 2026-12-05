@@ -932,6 +932,20 @@ fn integration_enabled(config: &DaemonConfig, id: &str) -> bool {
     }
 }
 
+/// Why the saved secret for the setting `field` (`mqtt.password`) could not be read, in plain
+/// words and naming the setting as the file does (`[mqtt] password`).
+pub fn secret_problem(field: &str, err: &totem_adapter_vault::VaultError) -> String {
+    let setting = crate::config::field_label(field);
+    match err {
+        totem_adapter_vault::VaultError::Crypto(_) => format!(
+            "{setting}: the saved secret could not be opened. The vault key is not the one that \
+             sealed it, or the saved secret was changed. Put back the vault key that sealed it, \
+             or save the secret again with `totemd vault seal-secret`"
+        ),
+        other => format!("{setting}: {other}"),
+    }
+}
+
 /// Resolves a secret-bearing config value: a `secret://` handle is read from the vault,
 /// anything else (already expanded from `${ENV}`) is used as is.
 ///
@@ -970,7 +984,7 @@ pub fn resolve_config_secret(
         .map_err(|_| DaemonError::Startup(format!("{field} is not a valid secret:// handle")))?;
     let entry = vault
         .get(&owner, name)
-        .map_err(|err| DaemonError::Startup(format!("{field}: {err}")))?
+        .map_err(|err| DaemonError::Startup(secret_problem(field, &err)))?
         .ok_or_else(|| {
             DaemonError::Startup(format!(
                 "{field} names a secret that is not found in vault; save it with `totemd vault seal-secret`"

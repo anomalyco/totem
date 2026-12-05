@@ -110,3 +110,18 @@ fn a_backup_says_it_keeps_the_scenes_and_access_tokens() {
     assert!(said.contains("1 scene"), "{said}");
     assert!(said.contains("1 access token"), "{said}");
 }
+
+/// A saved secret that cannot be opened (the vault key is not the one that sealed it, or the
+/// record was changed) says so in plain words, naming the setting as the file does.
+#[test]
+fn a_saved_secret_that_cannot_be_opened_says_so_in_plain_words() {
+    let err = totem_adapter_vault::VaultError::Crypto(
+        "AEAD authentication failed (wrong passphrase or tampered record)".to_string(),
+    );
+    let said = totem_daemon::runtime::secret_problem("mqtt.password", &err);
+    assert!(said.starts_with("[mqtt] password"), "{said}");
+    assert!(said.contains("could not be opened"), "{said}");
+    for jargon in ["AEAD", "cryptographic", "tampered", "passphrase", "mqtt.password"] {
+        assert!(!said.contains(jargon), "{jargon:?} in {said}");
+    }
+}
