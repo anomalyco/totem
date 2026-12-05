@@ -167,16 +167,16 @@ impl SecretResolver for VaultSecretResolver {
     fn resolve(&self, handle: &str) -> SdkResult<Option<String>> {
         let name = normalize_secret_name(handle)
             .map_err(|err| SdkError::handler("invalid_secret_handle", err.to_string()))?;
-        let entry = self
-            .vault
-            .get(&self.principal, name)
-            .map_err(|err| SdkError::handler("credentials_unavailable", err.to_string()))?;
+        let entry = self.vault.get(&self.principal, name).map_err(|err| {
+            tracing::debug!(error = %err, "a camera sign-in could not be read");
+            SdkError::for_people(SIGN_IN_UNREADABLE)
+        })?;
         match entry {
             Some(entry) => {
                 let raw = entry
                     .value
                     .as_str()
-                    .map_err(|err| SdkError::handler("credentials_unavailable", err.to_string()))?;
+                    .map_err(|_| SdkError::for_people(SIGN_IN_UNREADABLE))?;
                 Ok(Some(raw.to_string()))
             }
             None => Ok(None),
@@ -295,22 +295,28 @@ impl DeviceCredential {
             });
         };
         let Some(raw) = resolver.resolve(handle)? else {
-            return Err(SdkError::handler(
-                "credentials_unavailable",
-                "the declared secret handle holds no sealed credential",
-            ));
+            return Err(SdkError::for_people(SIGN_IN_MISSING));
         };
         parse_sealed_secret(&raw, self.kind).ok_or_else(|| {
-            SdkError::handler(
-                "credentials_unavailable",
-                format!(
-                    "the sealed credential is not a usable {}",
-                    self.kind.as_str()
-                ),
-            )
+            SdkError::for_people(match self.kind {
+                CredentialKind::BearerToken => TOKEN_UNUSABLE,
+                CredentialKind::UserPassword => SIGN_IN_INCOMPLETE,
+            })
         })
     }
 }
+
+/// Shown when no secret is saved where the settings point.
+const SIGN_IN_MISSING: &str = "The saved sign-in is missing from the hub's vault. Enter it again, or clear it, in the integration's settings";
+
+/// Shown when the hub could not read a saved secret.
+const SIGN_IN_UNREADABLE: &str = "The hub could not read the saved sign-in. Enter it again, or clear it, in the integration's settings";
+
+/// Shown when a Frigate server's saved access token cannot be used.
+const TOKEN_UNUSABLE: &str = "The saved access token is not one the Frigate server can use. Enter its access token again, or clear it, in the integration's settings";
+
+/// Shown when a Reolink camera's saved sign-in is not a user name with its password.
+const SIGN_IN_INCOMPLETE: &str = "The Reolink camera needs a user name and a password. Enter both again in the integration's settings";
 
 impl fmt::Debug for DeviceCredential {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -692,6 +698,45 @@ async fn login(
 mod tests {
     use super::*;
     use crate::wire::RequestPurpose;
+
+    /// Hands out one fixed sealed value, or nothing.
+    struct Sealed(Option<&'static str>);
+
+    impl SecretResolver for Sealed {
+        fn resolve(&self, _handle: &str) -> SdkResult<Option<String>> {
+            Ok(self.0.map(str::to_string))
+        }
+    }
+
+    fn credential_failure(sealed: Option<&'static str>, kind: CredentialKind) -> String {
+        DeviceCredential::opaque("secret://frigate-door-password", kind, Arc::new(Sealed(sealed)))
+            .expect("a handle")
+            .resolve()
+            .expect_err("unusable")
+            .to_string()
+    }
+
+    #[test]
+    fn a_saved_secret_the_source_cannot_use_is_explained_in_plain_words() {
+        let reolink_sign_in_as_token = credential_failure(
+            Some(r#"{"username":"admin","password":"pw"}"#),
+            CredentialKind::BearerToken,
+        );
+        let password_alone = credential_failure(Some("pw"), CredentialKind::UserPassword);
+        let missing = credential_failure(None, CredentialKind::BearerToken);
+        for (reason, says) in [
+            (&reolink_sign_in_as_token, "access token"),
+            (&password_alone, "user name and a password"),
+            (&missing, "is missing"),
+        ] {
+            assert!(reason.contains(says), "{reason}");
+            assert!(reason.contains("settings"), "{reason}");
+            for jargon in ["sealed", "handler", "credentials_unavailable", "bearer", "user_password", "handle"] {
+                assert!(!reason.to_ascii_lowercase().contains(jargon), "{reason}");
+            }
+            assert!(!reason.contains("admin") && !reason.contains("pw\""), "{reason}");
+        }
+    }
 
     fn link() -> HttpLink {
         HttpLink::new(
