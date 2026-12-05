@@ -228,6 +228,8 @@ pub struct FlowEngineConfig {
     /// Where saved routines and scenes are written before the engine answers that they are
     /// saved. `None` keeps them in memory only (tests and previews).
     pub store: Option<Arc<dyn RoutineStore>>,
+    /// The longest one scene activation takes, in milliseconds.
+    pub scene_activate_total_ms: u64,
 }
 
 /// Durable storage for routines and scenes. The engine writes a change here, and only then
@@ -302,7 +304,14 @@ impl FlowEngineConfig {
             scene_capture_schemas: Vec::new(),
             scene_activate_concurrency: DEFAULT_SCENE_ACTIVATE_CONCURRENCY,
             store: None,
+            scene_activate_total_ms: MAX_SCENE_ACTIVATE_TOTAL_MS,
         }
+    }
+
+    /// Bounds one scene activation to `ms` (at most [`MAX_SCENE_ACTIVATE_TOTAL_MS`]).
+    pub fn with_scene_activate_total_ms(mut self, ms: u64) -> Self {
+        self.scene_activate_total_ms = ms.clamp(1, MAX_SCENE_ACTIVATE_TOTAL_MS);
+        self
     }
 
     /// Writes every saved routine and scene to `store` before answering that it is saved.
@@ -912,6 +921,8 @@ impl FlowEngineAdapter {
             confirmed: 0,
             rejected: 0,
             unresolved: 0,
+            no_answer: 0,
+            not_sent: 0,
             error: Some(message),
         };
         let scene = match self.scene_store.lock().get(&parsed.id).cloned() {
@@ -2932,6 +2943,8 @@ impl Adapter for FlowEngineAdapter {
                                     confirmed: 0,
                                     rejected: 0,
                                     unresolved: 0,
+                                    no_answer: 0,
+                                    not_sent: 0,
                                     error: Some(msg),
                                 }),
                             },
@@ -2942,6 +2955,8 @@ impl Adapter for FlowEngineAdapter {
                                 confirmed: 0,
                                 rejected: 0,
                                 unresolved: 0,
+                                no_answer: 0,
+                                not_sent: 0,
                                 error: Some(format!(
                                     "invalid scene.activate.request@1 payload: {err}"
                                 )),
@@ -2967,6 +2982,8 @@ impl Adapter for FlowEngineAdapter {
                                             confirmed: 0,
                                             rejected: 0,
                                             unresolved: 0,
+                                            no_answer: 0,
+                                            not_sent: 0,
                                             error: Some(
                                                 "scene activation already in progress".to_string(),
                                             ),
@@ -2984,7 +3001,7 @@ impl Adapter for FlowEngineAdapter {
                                         Arc::clone(&self.scene_activating),
                                         req.clone(),
                                         scene,
-                                        deadline_ms,
+                                        (deadline_ms, self.config.scene_activate_total_ms),
                                         shutdown.clone(),
                                     );
                                 }
@@ -3259,7 +3276,7 @@ fn spawn_scene_activation(
     activating: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
     req: Event,
     scene: SceneSpec,
-    deadline_ms: u64,
+    (deadline_ms, total_ms): (u64, u64),
     mut shutdown: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
@@ -3302,12 +3319,12 @@ fn spawn_scene_activation(
             .scene_entries_unresolved
             .fetch_add(plan.unresolved as u64, Ordering::Relaxed);
         let requested = plan.events.len();
-        let (confirmed, rejected) = dispatch_scene_activation(
+        let outcome = dispatch_scene_activation(
             &ctx,
             semaphore,
             Arc::clone(&stats),
             plan.events,
-            Duration::from_millis(MAX_SCENE_ACTIVATE_TOTAL_MS),
+            Duration::from_millis(total_ms),
             &mut shutdown,
         )
         .await;
@@ -3318,9 +3335,11 @@ fn spawn_scene_activation(
                 ok: true,
                 id: scene_id,
                 requested,
-                confirmed,
-                rejected,
+                confirmed: outcome.confirmed,
+                rejected: outcome.refused,
                 unresolved: plan.unresolved,
+                no_answer: outcome.no_answer,
+                not_sent: outcome.not_sent,
                 error: None,
             })
             .unwrap_or_default(),
@@ -3431,8 +3450,32 @@ fn spawn_simulation(
     });
 }
 
-/// Submits every Scene activation Request with bounded concurrency, returning
-/// `(confirmed, rejected)`.
+/// What happened to one setting of a scene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingState {
+    /// Waiting for its turn; never sent.
+    Waiting,
+    /// Sent; no answer seen yet.
+    Sent,
+    Confirmed,
+    Refused,
+    /// Sent, but the answer did not come before the setting's deadline.
+    NoAnswer,
+}
+
+/// How a scene's settings went, one count per outcome.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SceneOutcome {
+    confirmed: usize,
+    refused: usize,
+    no_answer: usize,
+    not_sent: usize,
+}
+
+/// Submits every Scene activation Request with bounded concurrency and says, setting by
+/// setting, what happened. Each setting records its own outcome as it happens, so one that
+/// was answered just before the scene's overall deadline is counted as answered, and one
+/// that was sent but not answered is never counted as refused.
 async fn dispatch_scene_activation(
     ctx: &AdapterContext,
     semaphore: Arc<Semaphore>,
@@ -3440,70 +3483,76 @@ async fn dispatch_scene_activation(
     events: Vec<Event>,
     total_deadline: Duration,
     shutdown: &mut watch::Receiver<bool>,
-) -> (usize, usize) {
+) -> SceneOutcome {
+    let states = Arc::new(parking_lot::Mutex::new(vec![SettingState::Waiting; events.len()]));
     let mut set = JoinSet::new();
-    for event in events {
+    for (index, event) in events.into_iter().enumerate() {
         let ctx = ctx.clone();
         let semaphore = Arc::clone(&semaphore);
         let stats = Arc::clone(&stats);
+        let states = Arc::clone(&states);
         set.spawn(async move {
             let Ok(permit) = semaphore.acquire_owned().await else {
-                return false;
+                states.lock()[index] = SettingState::Refused;
+                return;
             };
             let _permit = permit;
+            states.lock()[index] = SettingState::Sent;
             stats.requests_sent.fetch_add(1, Ordering::Relaxed);
-            match ctx.request(event).await {
+            let outcome = match ctx.request(event).await {
                 Ok(resp) => match resp.kind {
                     EventKind::Response { .. } => {
                         stats.requests_confirmed.fetch_add(1, Ordering::Relaxed);
-                        true
+                        SettingState::Confirmed
                     }
                     EventKind::Rejection {
                         reason: RejectionReason::LoopDetected { .. },
                         ..
                     } => {
                         stats.loop_terminations.fetch_add(1, Ordering::Relaxed);
-                        false
+                        SettingState::Refused
+                    }
+                    // The device may have applied it: only its answer is missing.
+                    EventKind::Rejection {
+                        reason: RejectionReason::Timeout,
+                        ..
+                    } => {
+                        stats.requests_rejected.fetch_add(1, Ordering::Relaxed);
+                        SettingState::NoAnswer
                     }
                     EventKind::Rejection { .. } => {
                         stats.requests_rejected.fetch_add(1, Ordering::Relaxed);
-                        false
+                        SettingState::Refused
                     }
-                    EventKind::Fact | EventKind::Request { .. } => false,
+                    EventKind::Fact | EventKind::Request { .. } => SettingState::Refused,
                 },
                 Err(CoreError::LoopDetected(_)) => {
                     stats.loop_terminations.fetch_add(1, Ordering::Relaxed);
-                    false
+                    SettingState::Refused
                 }
                 Err(err) => {
                     stats.emit_errors.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(error = %err, "scene activation request failed");
-                    false
+                    SettingState::Refused
                 }
-            }
+            };
+            states.lock()[index] = outcome;
         });
     }
 
-    let mut confirmed = 0usize;
-    let mut rejected = 0usize;
     // The whole activation is bounded by one overall deadline and by adapter shutdown,
     // so a Scene whose targets never answer can never stall the adapter.
     let drain = async {
         while let Some(joined) = set.join_next().await {
-            match joined {
-                Ok(true) => confirmed = confirmed.saturating_add(1),
-                Ok(false) => rejected = rejected.saturating_add(1),
-                Err(err) => {
-                    rejected = rejected.saturating_add(1);
-                    tracing::warn!(error = %err, "scene activation task failed");
-                }
+            if let Err(err) = joined {
+                tracing::warn!(error = %err, "scene activation task failed");
             }
         }
     };
     tokio::select! {
         _ = drain => {}
         _ = tokio::time::sleep(total_deadline) => {
-            tracing::warn!("scene activation exceeded its overall deadline; aborting remaining requests");
+            tracing::warn!("scene activation exceeded its overall deadline; settings still unanswered are reported as such");
             set.abort_all();
         }
         changed = shutdown.changed() => {
@@ -3513,5 +3562,14 @@ async fn dispatch_scene_activation(
             }
         }
     }
-    (confirmed, rejected)
+    let mut outcome = SceneOutcome::default();
+    for state in states.lock().iter() {
+        match state {
+            SettingState::Confirmed => outcome.confirmed += 1,
+            SettingState::Refused => outcome.refused += 1,
+            SettingState::NoAnswer | SettingState::Sent => outcome.no_answer += 1,
+            SettingState::Waiting => outcome.not_sent += 1,
+        }
+    }
+    outcome
 }

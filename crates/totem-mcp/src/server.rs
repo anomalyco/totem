@@ -1200,6 +1200,8 @@ impl McpServer {
                     "requested": result.get("requested"),
                     "confirmed": result.get("confirmed"),
                     "rejected": result.get("rejected"),
+                    "no_answer": result.get("no_answer"),
+                    "not_sent": result.get("not_sent"),
                 })),
             ),
             Err(result) => JsonRpcResponse::ok(id, result),
