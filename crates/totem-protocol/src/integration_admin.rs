@@ -530,7 +530,7 @@ pub(crate) mod paths {
         request_body = AddIntegrationRequest,
         security(("bearer_capability" = [])),
         responses(
-            (status = 201, description = "Pairing with an Apple Home accessory started; poll it every second. The same call as `POST /v1/integrations/{id}/pairing` with `homekit` as the id", body = PairingResponse),
+            (status = 201, description = "The hub's Apple Home bridge added and ready to pair, so the Home app can add this hub (it takes the bridge's settings, `port` and `listen_address`, not an accessory's); poll it every second. The same call as `POST /v1/integrations/{id}/pairing` with `homekit` as the id. To control an Apple Home accessory from the hub, add `homekit_controller` instead", body = PairingResponse),
             (status = 401, description = "Missing, expired or revoked access token", body = ApiErrorEnvelope),
             (status = 403, description = "`root_only`", body = ApiErrorEnvelope),
             (status = 409, description = "`already_added`, `managed_by_config_file`, `watch_only`, `vault_off` or `pairing_in_progress`", body = ApiErrorEnvelope),

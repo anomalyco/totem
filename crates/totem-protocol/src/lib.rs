@@ -533,7 +533,7 @@ mod openapi_paths {
         params(EventStreamQuery),
         security(("bearer_capability" = [])),
         responses(
-            (status = 200, description = "Server-Sent Events stream of EventFrame and StreamControl", content_type = "text/event-stream", body = EventFrame),
+            (status = 200, description = "Server-Sent Events stream: `event: totem` frames are EventFrame, `event: control` frames are StreamControl", content_type = "text/event-stream", body = EventFrame),
             (status = 400, description = "Invalid path_glob, schema, or delivery query parameter", body = ApiErrorEnvelope),
             (status = 401, description = "Missing, expired, or revoked capability token", body = ApiErrorEnvelope),
             (status = 403, description = "Requested filter exceeds capability token scope", body = ApiErrorEnvelope)
@@ -807,7 +807,78 @@ pub fn openapi_document() -> utoipa::openapi::OpenApi {
 
 /// Returns the complete OpenAPI 3.1.0 specification as a `serde_json::Value`.
 pub fn openapi_spec() -> serde_json::Value {
-    serde_json::to_value(openapi_document()).expect("OpenAPI spec serialization cannot fail")
+    let mut spec =
+        serde_json::to_value(openapi_document()).expect("OpenAPI spec serialization cannot fail");
+    document_body_errors(&mut spec);
+    document_stream_frames(&mut spec);
+    spec
+}
+
+/// Every operation that takes a JSON body answers a body it cannot use the same way, whatever
+/// the route: these statuses are listed on each such operation, beside its own.
+fn document_body_errors(spec: &mut serde_json::Value) {
+    let error = serde_json::json!({ "$ref": "#/components/schemas/ApiErrorEnvelope" });
+    let response = |description: &str| {
+        serde_json::json!({
+            "description": description,
+            "content": { "application/json": { "schema": error.clone() } }
+        })
+    };
+    const INVALID_BODY: &str = "`invalid_body`: a member is missing or has a value of the wrong type, such as a path or schema name that is not well formed";
+    let Some(paths) = spec.get_mut("paths").and_then(serde_json::Value::as_object_mut) else {
+        return;
+    };
+    for operations in paths.values_mut() {
+        let Some(operations) = operations.as_object_mut() else {
+            continue;
+        };
+        for operation in operations.values_mut() {
+            if operation.get("requestBody").is_none() {
+                continue;
+            }
+            let Some(responses) = operation.get_mut("responses").and_then(serde_json::Value::as_object_mut) else {
+                continue;
+            };
+            match responses.get_mut("400").and_then(|r| r.get_mut("description")) {
+                Some(serde_json::Value::String(text)) if !text.contains("invalid_json") => {
+                    text.push_str("; `invalid_json`: the body is not valid JSON");
+                }
+                Some(_) => {}
+                None => {
+                    responses.insert("400".into(), response("`invalid_json`: the body is not valid JSON"));
+                }
+            }
+            responses.entry("413").or_insert_with(|| {
+                response("`payload_too_large`: the body is larger than the hub takes")
+            });
+            responses.entry("415").or_insert_with(|| {
+                response("`unsupported_media_type`: the body was not sent as `application/json`")
+            });
+            match responses.get_mut("422").and_then(|r| r.get_mut("description")) {
+                Some(serde_json::Value::String(text)) => {
+                    text.push_str("; ");
+                    text.push_str(INVALID_BODY);
+                }
+                _ => {
+                    responses.insert("422".into(), response(INVALID_BODY));
+                }
+            }
+        }
+    }
+}
+
+/// The event stream sends two kinds of frame: `event: totem` frames ([`EventFrame`]) and
+/// `event: control` frames ([`StreamControl`]); its documented schema is either.
+fn document_stream_frames(spec: &mut serde_json::Value) {
+    let pointer = "/paths/~1v1~1events/get/responses/200/content/text~1event-stream/schema";
+    if let Some(schema) = spec.pointer_mut(pointer) {
+        *schema = serde_json::json!({
+            "oneOf": [
+                { "$ref": "#/components/schemas/EventFrame" },
+                { "$ref": "#/components/schemas/StreamControl" }
+            ]
+        });
+    }
 }
 
 /// Returns a deterministic pretty-printed OpenAPI 3.1.0 JSON string (for `docs/openapi/v1.json`).

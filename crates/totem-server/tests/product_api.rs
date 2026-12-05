@@ -684,3 +684,46 @@ async fn every_documented_operation_is_routed() {
     }
     assert!(checked >= 14, "only {checked} operations checked");
 }
+
+/// A malformed path or schema name in `POST /v1/events` or `POST /v1/requests`, malformed JSON
+/// and a body that is not JSON answer with a status the operation documents, as every other
+/// route with a body does.
+#[tokio::test]
+async fn a_body_the_hub_cannot_use_is_answered_as_the_spec_documents() {
+    let hub = Hub::start(UiAssets::None).await;
+    let auth = format!("Authorization: Bearer {}", hub.token);
+    let spec = totem_protocol::openapi_spec();
+    let documented = |path: &str, status: u16| {
+        spec["paths"][path]["post"]["responses"]
+            .get(status.to_string())
+            .is_some()
+    };
+    let cases: [(&str, &str, &[u8]); 6] = [
+        ("/v1/events", "application/json", br#"{"path":"not-a-path","schema":"switch@1","payload":{"on":true}}"#),
+        ("/v1/events", "application/json", br#"{"path":"/home/lamp","schema":"not-a-schema","payload":{}}"#),
+        ("/v1/requests", "application/json", br#"{"path":"not-a-path","schema":"switch.toggle.request@1","payload":{}}"#),
+        ("/v1/requests", "application/json", b"{"),
+        ("/v1/events", "text/plain", br#"{"path":"/home/lamp"}"#),
+        ("/v1/rooms", "application/json", b"{"),
+    ];
+    for (path, kind, body) in cases {
+        let reply = raw(hub.addr, &format!("POST {path} HTTP/1.1\r\n{auth}\r\nContent-Type: {kind}"), body).await;
+        let (code, _) = reply.error();
+        assert!(
+            documented(path, reply.status),
+            "POST {path} answered {} ({code}), which its documented responses do not list",
+            reply.status
+        );
+    }
+    // Every operation that takes a body lists the statuses any body can get.
+    for (path, item) in spec["paths"].as_object().expect("paths") {
+        for (method, operation) in item.as_object().expect("operations") {
+            if operation.get("requestBody").is_none() {
+                continue;
+            }
+            for status in ["400", "413", "415", "422"] {
+                assert!(operation["responses"].get(status).is_some(), "{method} {path} does not list {status}");
+            }
+        }
+    }
+}

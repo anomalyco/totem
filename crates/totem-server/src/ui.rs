@@ -292,9 +292,18 @@ pub fn asset_segments(request_path: &str) -> Option<Vec<String>> {
     Some(segments)
 }
 
+/// Top-level names that monitoring tools probe for a health or metrics endpoint. The hub's own
+/// is `/v1/health`; these answer 404, so a probe never reads the web page as a healthy hub.
+const PROBE_NAMES: [&str; 5] = ["health", "healthz", "livez", "readyz", "metrics"];
+
 /// Whether a missing path should fall back to `index.html` (a single-page app route) rather
-/// than 404: only paths whose last segment has no file extension.
+/// than 404: only paths whose last segment has no file extension, and never a probe's name.
 pub fn is_app_route(segments: &[String]) -> bool {
+    if let [only] = segments {
+        if PROBE_NAMES.contains(&only.to_ascii_lowercase().as_str()) {
+            return false;
+        }
+    }
     segments.last().is_none_or(|last| !last.contains('.'))
 }
 
@@ -579,6 +588,15 @@ async fn serve_inner(assets: &UiAssets, request_path: &str, headers: &HeaderMap)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_health_or_metrics_probe_is_not_answered_with_the_web_page() {
+        for probe in ["health", "metrics", "healthz", "readyz", "livez", "Health"] {
+            assert!(!is_app_route(&[probe.to_owned()]), "{probe}");
+        }
+        assert!(is_app_route(&["rooms".to_owned()]));
+        assert!(is_app_route(&["settings".to_owned(), "health".to_owned()]));
+    }
 
     #[test]
     fn content_types_cover_the_web_build() {

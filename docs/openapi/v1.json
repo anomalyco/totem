@@ -2877,7 +2877,7 @@
                 }
               }
             },
-            "description": "Mismatched correlation_id, payload_hash, or expired approval"
+            "description": "Mismatched correlation_id, payload_hash, or expired approval; `invalid_json`: the body is not valid JSON"
           },
           "401": {
             "content": {
@@ -2908,6 +2908,36 @@
               }
             },
             "description": "Pending approval_id not found"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`payload_too_large`: the body is larger than the hub takes"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`unsupported_media_type`: the body was not sent as `application/json`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_body`: a member is missing or has a value of the wrong type, such as a path or schema name that is not well formed"
           }
         },
         "security": [
@@ -2991,6 +3021,16 @@
             },
             "description": "The device with its new name, or its own name again"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_json`: the body is not valid JSON"
+          },
           "401": {
             "content": {
               "application/json": {
@@ -3021,6 +3061,26 @@
             },
             "description": "`unknown_device`"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`payload_too_large`: the body is larger than the hub takes"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`unsupported_media_type`: the body was not sent as `application/json`"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -3029,7 +3089,7 @@
                 }
               }
             },
-            "description": "`invalid_field` with `field: name`: missing, empty, longer than 40 characters, or holding control characters"
+            "description": "`invalid_field` with `field: name`: missing, empty, longer than 40 characters, or holding control characters; `invalid_body`: a member is missing or has a value of the wrong type, such as a path or schema name that is not well formed"
           },
           "501": {
             "content": {
@@ -3088,6 +3148,16 @@
             },
             "description": "The device in its new room, or in no room"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_json`: the body is not valid JSON"
+          },
           "401": {
             "content": {
               "application/json": {
@@ -3118,6 +3188,26 @@
             },
             "description": "`unknown_device` or `unknown_room`"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`payload_too_large`: the body is larger than the hub takes"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`unsupported_media_type`: the body was not sent as `application/json`"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -3126,7 +3216,7 @@
                 }
               }
             },
-            "description": "`invalid_field` with `field: room` when it is missing"
+            "description": "`invalid_field` with `field: room` when it is missing; `invalid_body`: a member is missing or has a value of the wrong type, such as a path or schema name that is not well formed"
           },
           "501": {
             "content": {
@@ -3205,11 +3295,18 @@
             "content": {
               "text/event-stream": {
                 "schema": {
-                  "$ref": "#/components/schemas/EventFrame"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/EventFrame"
+                    },
+                    {
+                      "$ref": "#/components/schemas/StreamControl"
+                    }
+                  ]
                 }
               }
             },
-            "description": "Server-Sent Events stream of EventFrame and StreamControl"
+            "description": "Server-Sent Events stream: `event: totem` frames are EventFrame, `event: control` frames are StreamControl"
           },
           "400": {
             "content": {
@@ -3282,7 +3379,7 @@
                 }
               }
             },
-            "description": "Invalid path, unregistered schema, or causality loop"
+            "description": "Invalid path, unregistered schema, or causality loop; `invalid_json`: the body is not valid JSON"
           },
           "401": {
             "content": {
@@ -3303,6 +3400,36 @@
               }
             },
             "description": "Denied by GrantTable or capability token scope; `not_owner` when the device belongs to an integration, which alone reports its facts"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`payload_too_large`: the body is larger than the hub takes"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`unsupported_media_type`: the body was not sent as `application/json`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_body`: a member is missing or has a value of the wrong type, such as a path or schema name that is not well formed"
           },
           "429": {
             "content": {
@@ -3640,7 +3767,17 @@
                 }
               }
             },
-            "description": "Pairing with an Apple Home accessory started; poll it every second. The same call as `POST /v1/integrations/{id}/pairing` with `homekit` as the id"
+            "description": "The hub's Apple Home bridge added and ready to pair, so the Home app can add this hub (it takes the bridge's settings, `port` and `listen_address`, not an accessory's); poll it every second. The same call as `POST /v1/integrations/{id}/pairing` with `homekit` as the id. To control an Apple Home accessory from the hub, add `homekit_controller` instead"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_json`: the body is not valid JSON"
           },
           "401": {
             "content": {
@@ -3672,6 +3809,26 @@
             },
             "description": "`already_added`, `managed_by_config_file`, `watch_only`, `vault_off` or `pairing_in_progress`"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`payload_too_large`: the body is larger than the hub takes"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`unsupported_media_type`: the body was not sent as `application/json`"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -3680,7 +3837,7 @@
                 }
               }
             },
-            "description": "`invalid_field` or `host_not_local`, with `field`"
+            "description": "`invalid_field` or `host_not_local`, with `field`; `invalid_body`: a member is missing or has a value of the wrong type, such as a path or schema name that is not well formed"
           },
           "501": {
             "content": {
@@ -3886,6 +4043,16 @@
             },
             "description": "Continue accepted; the hub is pairing"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_json`: the body is not valid JSON"
+          },
           "401": {
             "content": {
               "application/json": {
@@ -3926,6 +4093,26 @@
             },
             "description": "`pairing_in_progress`"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`payload_too_large`: the body is larger than the hub takes"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`unsupported_media_type`: the body was not sent as `application/json`"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -3934,7 +4121,7 @@
                 }
               }
             },
-            "description": "`invalid_field` or `button_not_pressed`"
+            "description": "`invalid_field` or `button_not_pressed`; `invalid_body`: a member is missing or has a value of the wrong type, such as a path or schema name that is not well formed"
           },
           "501": {
             "content": {
@@ -4076,6 +4263,16 @@
             },
             "description": "Changed, or turned off or on, and restarted"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_json`: the body is not valid JSON"
+          },
           "401": {
             "content": {
               "application/json": {
@@ -4116,6 +4313,26 @@
             },
             "description": "`managed_by_config_file`, `watch_only`, `vault_off` or `pairing_in_progress`"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`payload_too_large`: the body is larger than the hub takes"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`unsupported_media_type`: the body was not sent as `application/json`"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -4124,7 +4341,7 @@
                 }
               }
             },
-            "description": "`invalid_field` or `host_not_local`, with `field`"
+            "description": "`invalid_field` or `host_not_local`, with `field`; `invalid_body`: a member is missing or has a value of the wrong type, such as a path or schema name that is not well formed"
           },
           "501": {
             "content": {
@@ -4180,6 +4397,16 @@
             },
             "description": "Added and started; the status is taken after the first attempt, or after 10 seconds at most"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_json`: the body is not valid JSON"
+          },
           "401": {
             "content": {
               "application/json": {
@@ -4220,6 +4447,26 @@
             },
             "description": "`already_added`, `managed_by_config_file`, `watch_only`, `vault_off`, `needs_cloud_sign_in` or `pairing_in_progress`"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`payload_too_large`: the body is larger than the hub takes"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`unsupported_media_type`: the body was not sent as `application/json`"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -4228,7 +4475,7 @@
                 }
               }
             },
-            "description": "`invalid_field` or `host_not_local`, with `field`"
+            "description": "`invalid_field` or `host_not_local`, with `field`; `invalid_body`: a member is missing or has a value of the wrong type, such as a path or schema name that is not well formed"
           },
           "501": {
             "content": {
@@ -4286,6 +4533,16 @@
             },
             "description": "Pairing started; poll it every second"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_json`: the body is not valid JSON"
+          },
           "401": {
             "content": {
               "application/json": {
@@ -4326,6 +4583,26 @@
             },
             "description": "`already_added`, `managed_by_config_file`, `watch_only`, `vault_off`, `needs_cloud_sign_in` or `pairing_in_progress`"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`payload_too_large`: the body is larger than the hub takes"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`unsupported_media_type`: the body was not sent as `application/json`"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -4334,7 +4611,7 @@
                 }
               }
             },
-            "description": "`invalid_field` or `host_not_local`, with `field`"
+            "description": "`invalid_field` or `host_not_local`, with `field`; `invalid_body`: a member is missing or has a value of the wrong type, such as a path or schema name that is not well formed"
           },
           "501": {
             "content": {
@@ -4518,7 +4795,7 @@
                 }
               }
             },
-            "description": "Invalid request body, unknown path, or unregistered schema"
+            "description": "Invalid request body, unknown path, or unregistered schema; `invalid_json`: the body is not valid JSON"
           },
           "401": {
             "content": {
@@ -4540,6 +4817,26 @@
             },
             "description": "`not_allowed`: this access may not make that change, or no one approved it; also a reserved schema"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`payload_too_large`: the body is larger than the hub takes"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`unsupported_media_type`: the body was not sent as `application/json`"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -4548,7 +4845,7 @@
                 }
               }
             },
-            "description": "`invalid_payload`: the device does not take that payload"
+            "description": "`invalid_payload`: the device does not take that payload; `invalid_body`: a member is missing or has a value of the wrong type, such as a path or schema name that is not well formed"
           },
           "429": {
             "content": {
@@ -4628,6 +4925,16 @@
             },
             "description": "The room, with no devices yet"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_json`: the body is not valid JSON"
+          },
           "401": {
             "content": {
               "application/json": {
@@ -4658,6 +4965,26 @@
             },
             "description": "`room_exists`: a room has this name, letter case aside"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`payload_too_large`: the body is larger than the hub takes"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`unsupported_media_type`: the body was not sent as `application/json`"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -4666,7 +4993,7 @@
                 }
               }
             },
-            "description": "`invalid_field` with `field: name`: empty, longer than 40 characters, or holding control characters"
+            "description": "`invalid_field` with `field: name`: empty, longer than 40 characters, or holding control characters; `invalid_body`: a member is missing or has a value of the wrong type, such as a path or schema name that is not well formed"
           },
           "501": {
             "content": {
@@ -4798,6 +5125,16 @@
             },
             "description": "The room with its new name and the same id"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_json`: the body is not valid JSON"
+          },
           "401": {
             "content": {
               "application/json": {
@@ -4838,6 +5175,26 @@
             },
             "description": "`room_exists`"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`payload_too_large`: the body is larger than the hub takes"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`unsupported_media_type`: the body was not sent as `application/json`"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -4846,7 +5203,7 @@
                 }
               }
             },
-            "description": "`invalid_field` with `field: name`"
+            "description": "`invalid_field` with `field: name`; `invalid_body`: a member is missing or has a value of the wrong type, such as a path or schema name that is not well formed"
           },
           "501": {
             "content": {
