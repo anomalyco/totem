@@ -15,8 +15,8 @@ use totem_adapter_sdk::{AdapterApp, SdkError, SdkResult};
 use crate::config::{HelpersConfig, MAX_FANOUT_CONCURRENCY};
 use crate::store::HelperStore;
 use crate::{
-    aggregate_sensor, counter, groups, input_boolean, input_number, input_select, schemas, timer,
-    utility_meter,
+    aggregate_sensor, counter, groups, input_boolean, input_number, input_select, names, schemas,
+    timer, utility_meter,
 };
 
 /// Builds the Helpers adapter for `config`.
@@ -62,6 +62,7 @@ pub fn build_adapter(config: HelpersConfig) -> SdkResult<Arc<AdapterApp>> {
         .egress_none()
         .allow_clock_ticks()
         .register_schemas(schemas::all_schemas())
+        .register_schemas([names::name_schema()])
         .register_schemas([
             sdk_schemas::switch_schema(),
             sdk_schemas::brightness_schema(),

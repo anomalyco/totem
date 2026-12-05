@@ -63,6 +63,7 @@ pub mod groups;
 pub mod input_boolean;
 pub mod input_number;
 pub mod input_select;
+pub mod names;
 pub mod schemas;
 pub mod store;
 pub mod timer;

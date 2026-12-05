@@ -57,6 +57,7 @@ use crate::config::{
 };
 use crate::error::{HelpersError, HelpersResult};
 use crate::schemas::{self, TimerAction, TimerFinished, TimerPhase, TimerRequest, TimerState};
+use crate::names;
 use crate::store::HelperStore;
 
 /// Configuration for one timer helper.
@@ -675,15 +676,17 @@ pub fn install_with_store(
 
     let builder = builder.mount_thing(
         &cfg.path,
-        vec![schemas::helper_timer(), schemas::timer_finished()],
+        vec![schemas::helper_timer(), schemas::timer_finished(), names::name()],
         vec![schemas::helper_timer_request()],
     )?;
 
     let init_machine = Arc::clone(&machine);
     let init_path = path.clone();
+    let init_name = cfg.name.clone();
     let builder = builder.on_init(move |rt: AdapterRuntime<()>| {
         let machine = Arc::clone(&init_machine);
         let path = init_path.clone();
+        let name = init_name.clone();
         async move {
             let Some(thing) = rt.thing(&path) else {
                 tracing::error!(
@@ -692,6 +695,7 @@ pub fn install_with_store(
                 );
                 return Ok(());
             };
+            names::publish(&thing, &name)?;
             let now = totem_adapter_sdk::totem_core::monotonic_utc_now();
             // Seeded while the guard is held, so a Request that is already in flight during
             // startup can never be overtaken by the initial Fact.

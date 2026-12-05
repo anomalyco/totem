@@ -33,6 +33,7 @@ use totem_adapter_sdk::{
 use crate::config::{parse_path, validate_name};
 use crate::error::{HelpersError, HelpersResult};
 use crate::schemas::{self, CounterAction, CounterRequest, CounterState};
+use crate::names;
 use crate::store::HelperStore;
 
 /// Largest step a counter accepts, in configuration and in a Request.
@@ -344,7 +345,7 @@ pub fn install_with_store(
     // accepted. Without this the helper would have no Thing to publish state on.
     let builder = builder.mount_thing(
         &cfg.path,
-        vec![schemas::helper_counter()],
+        vec![schemas::helper_counter(), names::name()],
         vec![schemas::helper_counter_request()],
     )?;
     let builder = builder.on_init(move |rt: AdapterRuntime<()>| {
@@ -358,6 +359,7 @@ pub fn install_with_store(
                     format!("counter '{path}' was not mounted before startup"),
                 )
             })?;
+            names::publish(&thing, &rules.name)?;
             // Emitted while the guard is held, for the same reason as in `apply_locked`: a
             // Request can already be in flight during startup, and the retained Fact must never
             // be overtaken by one. `emit` is synchronous and never re-enters adapter code.

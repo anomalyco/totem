@@ -35,6 +35,7 @@ use totem_adapter_sdk::{
 use crate::config::{parse_path, validate_name, MAX_SELECT_OPTIONS};
 use crate::error::{HelpersError, HelpersResult};
 use crate::schemas::{self, InputSelectRequest, InputSelectState, SelectAction};
+use crate::names;
 use crate::store::HelperStore;
 
 /// Maximum length of a single option, in characters.
@@ -331,17 +332,19 @@ pub fn install_with_store(
     // accepted. Without this the helper would have no Thing to publish state on.
     let builder = builder.mount_thing(
         &cfg.path,
-        vec![schemas::helper_select()],
+        vec![schemas::helper_select(), names::name()],
         vec![schemas::helper_select_request()],
     )?;
 
     let init_options = Arc::clone(&options);
     let init_current = Arc::clone(&current);
     let init_path = path.clone();
+    let init_name = cfg.name.clone();
     let builder = builder.on_init(move |rt: AdapterRuntime<()>| {
         let options = Arc::clone(&init_options);
         let current = Arc::clone(&init_current);
         let path = init_path.clone();
+        let name = init_name.clone();
         async move {
             let thing = rt.thing(&path).ok_or_else(|| {
                 SdkError::handler(
@@ -349,6 +352,7 @@ pub fn install_with_store(
                     format!("input select '{path}' was not mounted before startup"),
                 )
             })?;
+            names::publish(&thing, &name)?;
             // Emitted while the guard is held, for the same reason as in `apply_locked`: a
             // Request can already be in flight during startup, and the retained Fact must never
             // be overtaken by one. `emit` is synchronous and never re-enters adapter code.

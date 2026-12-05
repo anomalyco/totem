@@ -33,7 +33,7 @@ use totem_adapter_sdk::{
 
 use crate::error::HelpersResult;
 use crate::store::HelperStore;
-use crate::{config, schemas};
+use crate::{config, names, schemas};
 
 /// Configuration for one input boolean helper.
 #[derive(Debug, Clone)]
@@ -185,15 +185,17 @@ pub fn install_with_store(
 
     let init_state = Arc::clone(&state);
     let init_path = cfg.path.clone();
+    let init_name = cfg.name.clone();
     let builder = builder
         .mount_thing(
             &cfg.path,
-            vec![schemas::helper_boolean(), sdk_schemas::switch()],
+            vec![schemas::helper_boolean(), sdk_schemas::switch(), names::name()],
             vec![schemas::helper_boolean(), sdk_schemas::switch()],
         )?
         .on_init(move |rt: AdapterRuntime<()>| {
             let state = Arc::clone(&init_state);
             let path = init_path.clone();
+            let name = init_name.clone();
             async move {
                 let Some(thing) = rt.thing(&path) else {
                     tracing::error!(
@@ -202,6 +204,7 @@ pub fn install_with_store(
                     );
                     return Ok(());
                 };
+                names::publish(&thing, &name)?;
                 // Seeded while the guard is held, so a Request that is already in flight during
                 // startup can never be overtaken by the initial Facts. `emit` is synchronous and
                 // never re-enters adapter code.

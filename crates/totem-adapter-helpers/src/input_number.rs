@@ -35,7 +35,7 @@ use totem_adapter_sdk::{
 use crate::error::{HelpersError, HelpersResult};
 use crate::schemas::{InputNumberRequest, InputNumberState, NumberAction};
 use crate::store::HelperStore;
-use crate::{config, schemas};
+use crate::{config, names, schemas};
 
 /// Maximum length of a helper's unit label, in characters.
 const MAX_UNIT_LEN: usize = 32;
@@ -401,16 +401,18 @@ pub fn install_with_store(
     let init_state = Arc::clone(&state);
     let init_path = cfg.path.clone();
     let init_unit = unit.clone();
+    let init_name = cfg.name.clone();
     let builder = builder
         .mount_thing(
             &cfg.path,
-            vec![schemas::helper_number()],
+            vec![schemas::helper_number(), names::name()],
             vec![schemas::helper_number_request()],
         )?
         .on_init(move |rt: AdapterRuntime<()>| {
             let state = Arc::clone(&init_state);
             let path = init_path.clone();
             let unit = init_unit.clone();
+            let name = init_name.clone();
             async move {
                 let Some(thing) = rt.thing(&path) else {
                     tracing::error!(
@@ -419,6 +421,7 @@ pub fn install_with_store(
                     );
                     return Ok(());
                 };
+                names::publish(&thing, &name)?;
                 // Seeded while the guard is held, so a Request that is already in flight during
                 // startup can never be overtaken by the initial Fact. `emit` is synchronous and
                 // never re-enters adapter code.

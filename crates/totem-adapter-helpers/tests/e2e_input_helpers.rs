@@ -127,6 +127,37 @@ async fn counter_request(harness: &TestHarness, path: &str, payload: Value) -> S
 // InputBoolean
 // ---------------------------------------------------------------------------
 
+/// Every input helper publishes the name the person gave it, exactly as it was typed, so the
+/// hub never has to guess capitals from the path (`/helpers/guest-mode` is "Guest mode", not
+/// "Guest Mode").
+#[tokio::test]
+async fn every_input_helper_publishes_its_name_exactly_as_given() {
+    let harness = boot(
+        HelpersConfig::new("/helpers")
+            .with_input_boolean(InputBooleanConfig::new("/helpers/guest-mode", "Guest mode", false))
+            .with_input_number(InputNumberConfig::new("/helpers/target", "Target temp", 0.0, 30.0, 0.5, 20.0))
+            .with_input_select(InputSelectConfig::new(
+                "/helpers/mode",
+                "House mode",
+                vec!["home".to_owned(), "away".to_owned()],
+            ))
+            .with_counter(CounterConfig::new("/helpers/visits", "visits by the cat"))
+            .with_timer(totem_adapter_helpers::timer::TimerConfig::new("/helpers/tea", "Tea timer", 240.0)),
+    )
+    .await
+    .expect("boot");
+    let name = SchemaName::parse("name@1").expect("name@1");
+    for (path, given) in [
+        ("/helpers/guest-mode", "Guest mode"),
+        ("/helpers/target", "Target temp"),
+        ("/helpers/mode", "House mode"),
+        ("/helpers/visits", "visits by the cat"),
+        ("/helpers/tea", "Tea timer"),
+    ] {
+        assert_eq!(retained(&harness, path, &name), json!({ "name": given }), "{path}");
+    }
+}
+
 #[tokio::test]
 async fn input_boolean_starts_with_its_retained_state() {
     let path = "/helpers/guest_mode";
