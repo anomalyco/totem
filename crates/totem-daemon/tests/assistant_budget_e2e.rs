@@ -1,0 +1,457 @@
+//! An assistant's day on a real hub, with switches held in the hub, a scene and a routine the
+//! owner set up:
+//!
+//! - "at most 30 actions a minute" is one budget for everything the assistant changes, not 30
+//!   of each kind: once 30 switch changes are used, a scene is refused too, with when to try
+//!   again;
+//! - a scene the assistant activates sets off the home's routines (two in a row here) exactly
+//!   as the owner's activation does: they act for the home, not with the assistant's shorter
+//!   reach;
+//! - a routine an assistant's change sets off stays marked as following from the assistant, so
+//!   it never reaches a protected device (not even by asking for an approval), and the refusal
+//!   is in the activity the owner sees.
+
+use std::net::SocketAddr;
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use tokio::sync::watch;
+use totem_adapter_flow::{
+    EmitAction, FilterPredicate, FlowSpec, FlowUpsertRequest, TransformSpec, TriggerRoute,
+};
+use totem_adapter_state::PrincipalRole;
+use totem_core::{
+    Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, DeliveryClass, EgressRule,
+    Event, EventKind, Grant, GrantEffect, GrantTarget, Origin, Path, PathGlob, PrincipalId,
+    PrincipalKind, RouteFilter, SandboxCapability, Schema, SchemaName, SchemaPattern,
+    SubscriberClass,
+};
+use totem_daemon::config::DaemonConfig;
+use totem_daemon::runtime::{DaemonRuntime, RunningDaemon};
+use uuid::Uuid;
+
+const ROOT_TOKEN: &str = "totem_e2e_root_token_assistant_budget_0123";
+const PORCH: &str = "/helpers/porch-light";
+const DESK_FAN: &str = "/helpers/desk-fan";
+const LAMP: &str = "/helpers/hallway-lamp";
+const PUMP: &str = "/helpers/garden-pump";
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("totem-assistant-budget-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&path).expect("create temporary directory");
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn p(raw: &str) -> Path {
+    Path::new(raw).expect("valid test path")
+}
+
+fn schema(raw: &str) -> SchemaName {
+    SchemaName::parse(raw).expect("valid test schema")
+}
+
+fn hub_config(dir: &FsPath) -> DaemonConfig {
+    let dir = dir.display();
+    let toml = format!(
+        r#"
+[daemon]
+bus_id = "totem-assistant-budget-e2e"
+bind_addr = "127.0.0.1:0"
+data_dir = "{dir}"
+state_db = "{dir}/state.db"
+root_token = "${{TOTEM_ROOT_TOKEN}}"
+log_level = "warn"
+
+[flows]
+enabled = true
+max_concurrent_requests = 8
+definitions = []
+
+[helpers]
+enabled = true
+owned_prefix = "/helpers"
+
+[[helpers.input_booleans]]
+path = "{PORCH}"
+name = "Porch light"
+initial = false
+
+[[helpers.input_booleans]]
+path = "{DESK_FAN}"
+name = "Desk fan"
+initial = false
+
+[[helpers.input_booleans]]
+path = "{LAMP}"
+name = "Hallway lamp"
+initial = false
+
+[[helpers.input_booleans]]
+path = "{PUMP}"
+name = "Garden pump"
+initial = false
+"#
+    );
+    DaemonConfig::from_toml_str_with_env(&toml, |name| {
+        (name == "TOTEM_ROOT_TOKEN").then(|| ROOT_TOKEN.to_string())
+    })
+    .expect("fixture configuration")
+}
+
+fn mint(daemon: &RunningDaemon, name: &str, role: PrincipalRole) -> String {
+    daemon
+        .state_store()
+        .mint_principal(PrincipalId::new(format!("/principals/{name}")).unwrap(), role, name)
+        .expect("token minted")
+        .bearer_token
+}
+
+/// `POST /v1/requests`; the outcome's kind (`response`, `rejection` or the HTTP status) and body.
+async fn request(
+    client: &reqwest::Client,
+    addr: SocketAddr,
+    token: &str,
+    path: &str,
+    schema_name: &str,
+    payload: Value,
+) -> (String, Value) {
+    let response = client
+        .post(format!("http://{addr}/v1/requests"))
+        .bearer_auth(token)
+        .json(&json!({ "path": path, "schema": schema_name, "payload": payload, "deadline_ms": 10_000 }))
+        .send()
+        .await
+        .expect("POST /v1/requests");
+    let status = response.status();
+    let body: Value = response.json().await.expect("JSON body");
+    let kind = body
+        .pointer("/outcome/kind/type")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("http {status}"));
+    (kind, body)
+}
+
+/// A request that must be answered; returns the answer's payload.
+async fn answered(client: &reqwest::Client, addr: SocketAddr, token: &str, path: &str, schema_name: &str, payload: Value) -> Value {
+    let (kind, body) = request(client, addr, token, path, schema_name, payload).await;
+    assert_eq!(kind, "response", "{schema_name} at {path}: {body}");
+    body.pointer("/outcome/payload").cloned().unwrap_or(Value::Null)
+}
+
+fn is_on(daemon: &RunningDaemon, path: &str) -> bool {
+    let bus = daemon.bus();
+    let Some(thing) = bus.paths().resolve(&p(path)) else { return false };
+    bus.retained_event(thing, &schema("switch@1"))
+        .is_some_and(|event| event.payload["on"] == json!(true))
+}
+
+async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn set(client: &reqwest::Client, addr: SocketAddr, daemon: &RunningDaemon, path: &str, on: bool) {
+    answered(client, addr, ROOT_TOKEN, path, "switch@1", json!({ "on": on })).await;
+    wait_for(&format!("{path} to be {on}"), || is_on(daemon, path) == on).await;
+}
+
+/// "When `when` turns on, turn on `then`."
+fn when_on_turn_on(id: &str, when: &str, then: &str) -> FlowSpec {
+    FlowSpec {
+        id: id.to_string(),
+        name: None,
+        enabled: true,
+        trigger_route: TriggerRoute::new(
+            RouteFilter::new(GrantTarget::ExactPath(p(when)), SchemaPattern::Exact(schema("switch@1")))
+                .with_retained(false),
+        ),
+        filter_predicates: vec![FilterPredicate::FieldEquals { pointer: "on".into(), value: json!(true) }],
+        transform: TransformSpec::Identity,
+        conditions: Vec::new(),
+        emit_actions: vec![EmitAction::EmitRequest {
+            target_path: p(then),
+            schema: schema("switch@1"),
+            deadline_ms: 5_000,
+            payload_override: Some(json!({ "on": true })),
+            idempotency_key_template: None,
+        }],
+    }
+}
+
+/// The owner saves a scene "Evening" of the porch light on.
+async fn save_evening(client: &reqwest::Client, addr: SocketAddr, daemon: &RunningDaemon) {
+    set(client, addr, daemon, PORCH, true).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let captured = answered(
+            client,
+            addr,
+            ROOT_TOKEN,
+            "/adapters/flow",
+            "scene.capture.request@1",
+            json!({
+                "id": "evening",
+                "name": "Evening",
+                "target": serde_json::to_value(GrantTarget::ExactPath(p(PORCH))).unwrap(),
+            }),
+        )
+        .await;
+        if captured["entries"].as_u64().unwrap_or(0) >= 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the porch light's state never reached the engine: {captured}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn thirty_actions_a_minute_is_one_budget_for_every_kind_of_change() {
+    let dir = TempDir::new();
+    let daemon = DaemonRuntime::start(hub_config(&dir.0)).await.expect("the hub starts");
+    let client = reqwest::Client::new();
+    let addr = daemon.http_addr();
+    save_evening(&client, addr, &daemon).await;
+    let assistant = mint(&daemon, "assistant", PrincipalRole::Agent);
+
+    for attempt in 1..=30 {
+        let (kind, body) =
+            request(&client, addr, &assistant, LAMP, "switch@1", json!({ "on": attempt % 2 == 0 })).await;
+        assert_eq!(kind, "response", "switch change {attempt}: {body}");
+    }
+    // Another kind of change in the same minute is refused too, with when to try again.
+    let (kind, body) = request(&client, addr, &assistant, "/adapters/flow", "scene.activate.request@1", json!({ "id": "evening" })).await;
+    assert_eq!(kind, "rejection", "a scene after 30 changes: {body}");
+    assert_eq!(body.pointer("/outcome/kind/reason/code").and_then(Value::as_str), Some("rate_limited"), "{body}");
+    let retry = body
+        .pointer("/outcome/kind/reason/retry_after_ms")
+        .and_then(Value::as_u64)
+        .expect("the refusal says when to try again");
+    assert!(retry > 0 && retry <= 60_000, "{body}");
+
+    // Reading routines and scenes is not a change, and still works.
+    let listed = answered(&client, addr, &assistant, "/adapters/flow", "scene.list.request@1", json!({})).await;
+    assert_eq!(listed["scenes"][0]["name"], json!("Evening"), "{listed}");
+    answered(&client, addr, &assistant, "/adapters/flow", "flow.list.request@1", json!({})).await;
+
+    daemon.shutdown().await.expect("the hub stops");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scene_the_assistant_activates_sets_off_routines_as_the_owners_does() {
+    let dir = TempDir::new();
+    let daemon = DaemonRuntime::start(hub_config(&dir.0)).await.expect("the hub starts");
+    let client = reqwest::Client::new();
+    let addr = daemon.http_addr();
+    // Two routines in a row: the porch light turns on the desk fan, which turns on the pump.
+    for spec in [
+        when_on_turn_on("office-desk-fan", PORCH, DESK_FAN),
+        when_on_turn_on("garden-pump", DESK_FAN, PUMP),
+    ] {
+        let saved = answered(
+            &client,
+            addr,
+            ROOT_TOKEN,
+            "/adapters/flow",
+            "flow.upsert.request@1",
+            serde_json::to_value(FlowUpsertRequest { spec }).unwrap(),
+        )
+        .await;
+        assert_eq!(saved["ok"], json!(true), "{saved}");
+    }
+    save_evening(&client, addr, &daemon).await;
+    let assistant = mint(&daemon, "assistant", PrincipalRole::Agent);
+
+
+    for (who, token) in [("the owner", ROOT_TOKEN), ("the assistant", assistant.as_str())] {
+        set(&client, addr, &daemon, PORCH, false).await;
+        set(&client, addr, &daemon, DESK_FAN, false).await;
+        set(&client, addr, &daemon, PUMP, false).await;
+        let activated = answered(&client, addr, token, "/adapters/flow", "scene.activate.request@1", json!({ "id": "evening" })).await;
+        assert!(activated["confirmed"].as_u64().unwrap_or(0) >= 1, "{who}: {activated}");
+        wait_for(&format!("{who}'s scene to turn the porch light on"), || is_on(&daemon, PORCH)).await;
+        wait_for(&format!("the routine to turn the desk fan on after {who}'s scene"), || is_on(&daemon, DESK_FAN)).await;
+        wait_for(&format!("the next routine to turn the pump on after {who}'s scene"), || is_on(&daemon, PUMP)).await;
+    }
+
+    daemon.shutdown().await.expect("the hub stops");
+}
+
+const VALVE: &str = "/yard/valve";
+const CONFIRMED: &str = "yard.confirmed@1";
+
+/// A yard valve that records every request it hears and answers it.
+struct SimValve {
+    manifest: AdapterManifest,
+    heard: Arc<Mutex<usize>>,
+    ready: watch::Sender<bool>,
+}
+
+#[async_trait]
+impl Adapter for SimValve {
+    fn manifest(&self) -> &AdapterManifest {
+        &self.manifest
+    }
+
+    async fn run(&self, ctx: AdapterContext, mut shutdown: watch::Receiver<bool>) -> Result<(), CoreError> {
+        ctx.register_thing(p(VALVE), vec![schema("valve@1")], vec![schema("valve@1")])?;
+        let sub = ctx.subscribe(
+            RouteFilter::new(GrantTarget::ExactPath(p(VALVE)), SchemaPattern::Exact(schema("valve@1"))).with_retained(false),
+            DeliveryClass::Reliable { capacity: 16 },
+        );
+        let _ = self.ready.send(true);
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                delivery = sub.recv() => {
+                    let Some(delivery) = delivery else { break };
+                    if matches!(delivery.event.kind, EventKind::Request { .. }) {
+                        *self.heard.lock().unwrap() += 1;
+                        let _ = ctx.emit(Event::response_to(&delivery.event, schema(CONFIRMED), json!({}), ctx.principal().clone(), Origin::Adapter));
+                    }
+                    if let Some(ack) = delivery.ack {
+                        ack.ack();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn start_valve(daemon: &RunningDaemon) -> Arc<SimValve> {
+    for descriptor in [totem_adapter_sdk::schemas::valve_schema(), Schema::new(schema(CONFIRMED), json!({ "type": "object" }))] {
+        let _ = daemon.bus().schemas().register(descriptor);
+    }
+    let me = PrincipalId::new("/adapters/sim-yard").unwrap();
+    let own = GrantTarget::PathGlob(PathGlob::new("/yard/**").unwrap());
+    let bus_grants = [BusAction::Receive, BusAction::Emit]
+        .into_iter()
+        .map(|action| Grant::new(me.clone(), action, own.clone(), SchemaPattern::Any, GrantEffect::Allow, PrincipalId::root()))
+        .collect();
+    let (ready, mut ready_rx) = watch::channel(false);
+    let valve = Arc::new(SimValve {
+        manifest: AdapterManifest {
+            name: "sim-yard".to_string(),
+            version: "0.1.0".to_string(),
+            principal: me,
+            principal_kind: PrincipalKind::Adapter,
+            subscriber_class: SubscriberClass::Standard,
+            owned_prefix: p("/yard"),
+            is_policy_adapter: false,
+            schemas_emitted: vec![schema("valve@1"), schema(CONFIRMED)],
+            schemas_accepted: vec![schema("valve@1")],
+            bus_grants,
+            sandbox: vec![SandboxCapability::Egress(EgressRule::None)],
+        },
+        heard: Arc::new(Mutex::new(0)),
+        ready,
+    });
+    daemon.start_adapter(Arc::clone(&valve) as Arc<dyn Adapter>).expect("the yard starts");
+    while !*ready_rx.borrow() {
+        ready_rx.changed().await.expect("the yard starts");
+    }
+    valve
+}
+
+async fn approvals(client: &reqwest::Client, addr: SocketAddr) -> Vec<Value> {
+    let body: Value = client
+        .get(format!("http://{addr}/v1/approvals"))
+        .bearer_auth(ROOT_TOKEN)
+        .send()
+        .await
+        .expect("GET /v1/approvals")
+        .json()
+        .await
+        .expect("approvals JSON");
+    body["approvals"].as_array().cloned().unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_routine_an_assistant_sets_off_never_reaches_a_protected_device_and_activity_says_so() {
+    let dir = TempDir::new();
+    let daemon = DaemonRuntime::start(hub_config(&dir.0)).await.expect("the hub starts");
+    let client = reqwest::Client::new();
+    let addr = daemon.http_addr();
+    let valve = start_valve(&daemon).await;
+    // "When the porch light turns on, turn on the desk fan and open the yard valve."
+    let mut spec = when_on_turn_on("evening-watering", PORCH, DESK_FAN);
+    spec.emit_actions.push(EmitAction::EmitRequest {
+        target_path: p(VALVE),
+        schema: schema("valve@1"),
+        deadline_ms: 5_000,
+        payload_override: Some(json!({ "active": true })),
+        idempotency_key_template: None,
+    });
+    let saved = answered(&client, addr, ROOT_TOKEN, "/adapters/flow", "flow.upsert.request@1", serde_json::to_value(FlowUpsertRequest { spec }).unwrap()).await;
+    assert_eq!(saved["ok"], json!(true), "{saved}");
+    let assistant = mint(&daemon, "assistant", PrincipalRole::Agent);
+
+    // The owner watches activity.
+    let mut activity = client
+        .get(format!("http://{addr}/v1/events"))
+        .bearer_auth(ROOT_TOKEN)
+        .send()
+        .await
+        .expect("GET /v1/events");
+    assert!(activity.status().is_success());
+
+    // The assistant turns the porch light on: the routine runs for the home and turns the
+    // desk fan on, but the valve is refused outright, with nothing waiting for an approval.
+    let (kind, body) = request(&client, addr, &assistant, PORCH, "switch@1", json!({ "on": true })).await;
+    assert_eq!(kind, "response", "{body}");
+    wait_for("the routine to turn the desk fan on", || is_on(&daemon, DESK_FAN)).await;
+
+    let mut seen = String::new();
+    let found = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(chunk) = activity.chunk().await.expect("activity readable") {
+            seen.push_str(&String::from_utf8_lossy(&chunk));
+            if seen.lines().any(|line| line.contains("request.rejected@1") && line.contains(VALVE)) {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    assert_eq!(found, Ok(true), "activity never said the valve was refused: {seen}");
+    let refusal: Value = seen
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .filter_map(|data| serde_json::from_str::<Value>(data.trim()).ok())
+        .find(|frame| frame["event"]["schema"] == "request.rejected@1" && frame["event"]["path"] == VALVE)
+        .expect("the refusal frame");
+    let reason = &refusal["event"]["payload"]["reason"];
+    assert_eq!(reason["code"], json!("denied"), "refused outright, not left to time out: {refusal}");
+    let words = reason["detail"].as_str().unwrap_or_default();
+    assert!(words.contains("assistant") && words.contains("only a person"), "the refusal says why in words: {refusal}");
+    assert!(!seen.contains("grant.ask@1"), "the assistant's routine asked for an approval: {seen}");
+    assert!(approvals(&client, addr).await.is_empty(), "the assistant's routine asked for an approval");
+    assert_eq!(*valve.heard.lock().unwrap(), 0, "the valve heard a change that followed from the assistant");
+
+    // The owner's own change sets off the same routine, whose valve waits for a person as ever.
+    set(&client, addr, &daemon, PORCH, false).await;
+    set(&client, addr, &daemon, PORCH, true).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while approvals(&client, addr).await.is_empty() {
+        assert!(Instant::now() < deadline, "the owner's routine never asked to open the valve");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    daemon.shutdown().await.expect("the hub stops");
+}

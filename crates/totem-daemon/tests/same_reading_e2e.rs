@@ -551,16 +551,17 @@ async fn a_blue_light_reads_the_same_from_every_integration() {
         ),
     );
 
-    // WLED: the segment's primary colour is an RGB triple.
-    let wled = format!(r#"{{"on":true,"bri":255,"seg":[{{"id":0,"col":[[{r},{g},{b}]]}}]}}"#);
+    // WLED: the strip's colour is its main segment's primary colour, an RGB triple.
+    let wled = format!(r#"{{"on":true,"bri":255,"mainseg":0,"seg":[{{"id":0,"col":[[{r},{g},{b}]]}}]}}"#);
     let (_, deltas) = totem_adapter_wled::WledCodec::new()
         .decode_state(&totem_adapter_wled::WledState::default(), 200, wled.as_bytes())
         .expect("WLED state");
     let wled = deltas
         .into_iter()
         .find_map(|delta| match delta {
+            // The first schema of an upsert is the one its state is published under.
             totem_adapter_sdk::pure::ThingDelta::Upsert { schemas, state, .. }
-                if schemas.iter().any(|tag| tag.as_str() == "color@1") =>
+                if schemas.first().is_some_and(|tag| tag.as_str() == "color@1") =>
             {
                 Some(state)
             }

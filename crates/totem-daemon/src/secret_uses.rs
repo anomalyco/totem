@@ -38,11 +38,25 @@ impl SecretUse {
     /// The command that saves this secret where the hub reads it.
     pub fn seal_command(&self) -> String {
         format!(
-            "totemd vault seal-secret --adapter {} --name {} --kind password --allowed-host {}",
+            "totemd vault seal-secret --adapter {} --name {} --kind {} --allowed-host {}",
             self.owner,
             self.name,
+            self.kind(),
             self.host.as_deref().filter(|host| !host.is_empty()).unwrap_or("<device address>")
         )
+    }
+
+    /// The `--kind` of secret the setting holds: an application or API key, a token, or a
+    /// password (a device's local key and certificates are saved as one too).
+    fn kind(&self) -> &'static str {
+        let setting = self.setting.to_ascii_lowercase();
+        if setting.contains("application_key") || setting.contains("api_key") {
+            "api-key"
+        } else if setting.contains("token") {
+            "bearer-token"
+        } else {
+            "password"
+        }
     }
 }
 
@@ -312,6 +326,27 @@ mod tests {
             |_| None,
         )
         .expect("valid")
+    }
+
+    /// The fix names the kind of secret the setting holds, as the page about it does.
+    #[test]
+    fn the_fix_names_the_kind_of_secret_the_setting_holds() {
+        let api_key = SecretUse {
+            section: "hue",
+            setting: "application_key".to_string(),
+            handle: "secret://hue-key".to_string(),
+            owner: "/adapters/hue".to_string(),
+            name: "hue-key".to_string(),
+            host: Some("192.168.1.11".to_string()),
+        };
+        assert_eq!(
+            api_key.seal_command(),
+            "totemd vault seal-secret --adapter /adapters/hue --name hue-key --kind api-key --allowed-host 192.168.1.11"
+        );
+        let token = SecretUse { setting: "access_token".to_string(), ..api_key.clone() };
+        assert!(token.seal_command().contains("--kind bearer-token"), "{}", token.seal_command());
+        let password = SecretUse { setting: "password".to_string(), ..api_key };
+        assert!(password.seal_command().contains("--kind password"), "{}", password.seal_command());
     }
 
     #[test]

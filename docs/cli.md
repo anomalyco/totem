@@ -77,7 +77,10 @@ No room  Sun         No data
 ```
 
 Name a device the way the app does: by its name, or as `Room/Name`, in any case. A shorter name
-works when only one device matches it. A device in no room is named by its name alone.
+works when only one device matches it. A device in no room is named by its name alone. When
+two devices in the same place share a name, `totem` lists them by their path (such as
+`/helpers/hallway`), which works as a name too; renaming one, or moving it to another room,
+tells them apart for good.
 
 ```sh
 totem on guest mode
@@ -195,8 +198,8 @@ Weather             Running
 ```
 
 The states are explained in
-[Troubleshooting](troubleshooting.md#what-the-integration-states-mean). Only the hub's own
-access token can add, change or remove integrations.
+[Troubleshooting](troubleshooting.md#what-the-integration-states-mean). Your own access token
+and an `admin` token can add, change or remove integrations; other tokens cannot.
 
 **What you can add.** `totem integrations available` lists every integration the hub can add.
 Add words to search, or name one to see the settings it takes:
@@ -296,6 +299,10 @@ Turned off Sunrise and sunset.
 Its settings are kept. Run `totem integrations on sun` to start it again.
 Turned on Sunrise and sunset. It is running.
 ```
+
+This works for an integration added with `totem` or the app (`Set up in  The app or totem`).
+One set up in the hub's `totem.toml` file is changed there, and the hub restarted:
+`totem integrations off`, `on` and `change` say so and change nothing.
 
 A change keeps every setting it does not name, and saved passwords unless you give new ones.
 A saved password or key belongs to the settings it was saved for: changing a device's type

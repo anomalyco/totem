@@ -1673,12 +1673,14 @@ impl KernelGrantState {
             current = ancestor;
         }
 
-        // Deduplicate rate-limit buckets by (owner_principal, grant_id), keeping the FIRST
-        // occurrence. With at most one bucket there is nothing to drop, so the pass (and its
-        // set) is skipped entirely on the common path.
+        // Deduplicate rate-limit buckets by (owner_principal, limit), keeping the FIRST
+        // occurrence: grants of one principal that carry the same limit draw on one budget
+        // (see [`KernelRateLimiter`]), so one action is counted once, however many of them
+        // match. With at most one bucket there is nothing to drop, so the pass (and its set)
+        // is skipped entirely on the common path.
         if combined_limits.len() > 1 {
-            let mut seen_buckets: HashSet<(PrincipalId, Uuid)> = HashSet::new();
-            combined_limits.retain(|(owner, gid, _)| seen_buckets.insert((owner.clone(), *gid)));
+            let mut seen_buckets: HashSet<(PrincipalId, RateLimit)> = HashSet::new();
+            combined_limits.retain(|(owner, _, limit)| seen_buckets.insert((owner.clone(), *limit)));
         }
 
         (combined_decision, combined_limits)
@@ -1781,6 +1783,17 @@ impl KernelGrantState {
         let Some(winner) = winner else {
             return (GrantDecision::Deny(DenyReason::NoMatchingGrant), Vec::new());
         };
+        // Whatever follows from an assistant stays marked as the assistant's, through every
+        // routine and scene it sets off. Another principal acting on such a chain (a routine
+        // running with its own access) never reaches a Critical Thing for it, not even by
+        // waiting for an approval: what the assistant itself may do there is its own grants'
+        // and rule's to decide, never borrowed (decision 0009).
+        if on_critical
+            && req.provenance.llm_derived
+            && self.principal_kind(req.principal) != PrincipalKind::LlmAgent
+        {
+            return (GrantDecision::Deny(DenyReason::FollowsFromAssistant), Vec::new());
+        }
         let winner = &*winner.grant;
         let rate_limits = rate_limits.unwrap_or_default();
 
@@ -2069,6 +2082,33 @@ pub struct CausalityRecord {
     /// For a dispatched request: who sent it and who was handed it to answer, so a handler
     /// the host trusts can act for the sender (see [`caller_to_act_for`]).
     pub asked: Option<AskedOf>,
+    /// Budget a principal's hop cap held back from this chain (see [`WithheldHops`]).
+    pub withheld: Option<WithheldHops>,
+}
+
+/// Hop budget a principal's `max_hops` cap held back from a chain it started.
+///
+/// [`fit_first_hand_hop_budget`] lowers a first-hand request to its sender's cap, so the sender,
+/// and the parts of the hub acting for it (decision 0008), set off at most that many further
+/// hops. What the home does in answer is not the sender's doing: as soon as anyone else speaks
+/// in the chain (a Thing reporting its new state, a routine running on its own trigger), the
+/// budget held back is given back, so the chain reaches exactly as far as it would have for a
+/// person, and never further. See decision 0009.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WithheldHops {
+    /// The principal whose cap held the budget back.
+    pub by: PrincipalId,
+    /// How many hops were held back.
+    pub hops: u8,
+}
+
+/// What [`enforce_causality_and_provenance`] settled for an event's own causality record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CausalityOutcome {
+    /// The `pre_dispatch_visited_buses` list to record for downstream causal children.
+    pub pre_dispatch_visited: Vec<BusId>,
+    /// Budget still held back from the chain by a sender's hop cap.
+    pub withheld: Option<WithheldHops>,
 }
 
 /// Who sent a dispatched request, and who was handed it to answer.
@@ -2234,13 +2274,21 @@ struct KernelRateBucket {
     last_event: Option<u64>,
 }
 
-/// In-memory sliding-window rate limiter and cooldown tracker per `(PrincipalId, GrantId)`.
+/// In-memory sliding-window rate limiter and cooldown tracker, one budget per
+/// `(PrincipalId, RateLimit)`.
+///
+/// A rate limit is a budget of the principal whose grant carries it, not of the grant: every
+/// grant of one principal with the same limit draws on the same budget. A role that allows
+/// several kinds of change, each "at most 30 a minute", therefore allows 30 changes a minute in
+/// all, whatever their kind. A grant with a different limit is a budget of its own, and every
+/// budget that matches an action must have room for it. The grant id that comes with each limit
+/// only says which grant it came from.
 ///
 /// Pure: the caller supplies the current time in NANOSECONDS on its own monotonic scale, so
 /// sub-millisecond windows and cooldowns keep their full resolution.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KernelRateLimiter {
-    buckets: HashMap<(PrincipalId, Uuid), KernelRateBucket>,
+    buckets: HashMap<(PrincipalId, RateLimit), KernelRateBucket>,
 }
 
 impl KernelRateLimiter {
@@ -2262,8 +2310,14 @@ impl KernelRateLimiter {
         // timestamp is pruned until every limit has passed. A rejected check therefore leaves
         // the limiter byte-for-byte unchanged, so a rejected step stays atomic.
         let mut max_retry: Option<u64> = None;
-        for (owner, grant_id, limit) in limits {
-            let entry = self.buckets.get(&(owner.clone(), *grant_id));
+        // One action is counted once per budget, however many of its grants share it.
+        let mut seen: Vec<(&PrincipalId, &RateLimit)> = Vec::with_capacity(limits.len());
+        for (owner, _grant_id, limit) in limits {
+            if seen.contains(&(owner, limit)) {
+                continue;
+            }
+            seen.push((owner, limit));
+            let entry = self.buckets.get(&(owner.clone(), *limit));
             let window_ns = limit.window_ms.max(1).saturating_mul(NANOS_PER_MS);
 
             if let Some(cooldown_ms) = limit.cooldown_ms {
@@ -2303,9 +2357,12 @@ impl KernelRateLimiter {
         }
 
         // Phase 2: all passed -> prune and record `now_ns` in every matching bucket.
-        for (owner, grant_id, limit) in limits {
+        for (index, (owner, _grant_id, limit)) in limits.iter().enumerate() {
+            if limits[..index].iter().any(|(o, _, l)| o == owner && l == limit) {
+                continue;
+            }
             let window_ns = limit.window_ms.max(1).saturating_mul(NANOS_PER_MS);
-            let entry = self.buckets.entry((owner.clone(), *grant_id)).or_default();
+            let entry = self.buckets.entry((owner.clone(), *limit)).or_default();
             while let Some(&front) = entry.timestamps.front() {
                 if now_ns.saturating_sub(front) >= window_ns {
                     entry.timestamps.pop_front();
@@ -2505,11 +2562,16 @@ pub struct CausalityInputs<'a> {
 /// parent, unknown `caused_by` treated as tainted) and M3 (bus-derived `hop_count`,
 /// `visited_buses` loop detection).
 ///
-/// Returns the `pre_dispatch_visited_buses` list to record for downstream causal children.
+/// A chain whose budget a sender's hop cap held back gets it back when anyone but that sender
+/// speaks in it ([`WithheldHops`]).
+///
+/// Returns the `pre_dispatch_visited_buses` list to record for downstream causal children, and
+/// any budget still held back.
 pub fn enforce_causality_and_provenance(
     inputs: CausalityInputs<'_>,
     event: &mut Event,
-) -> Result<Vec<BusId>, CoreError> {
+) -> Result<CausalityOutcome, CoreError> {
+    let mut withheld = None;
     // C4: Stamp Origin strictly from the registered PrincipalKind.
     let stamped_origin = inputs.emitter_kind.origin();
     let mut prov = Provenance::from_origin(stamped_origin);
@@ -2524,8 +2586,23 @@ pub fn enforce_causality_and_provenance(
             // C4: Merge known parent provenance monotonically.
             prov = prov.merge_parent(&parent_rec.provenance);
 
-            // M3: Enforce bus-derived hop_count strictly from the parent's remaining budget.
-            if parent_rec.remaining_hop_count == 0 {
+            // M3: Enforce bus-derived hop_count strictly from the parent's remaining budget,
+            // plus what a sender's cap held back once someone else speaks (decision 0009).
+            // Given back, the budget never exceeds what an uncapped chain would still hold.
+            let (budget, given_back) = match &parent_rec.withheld {
+                Some(held) if held.by != event.emitter => (
+                    parent_rec
+                        .remaining_hop_count
+                        .saturating_add(held.hops)
+                        .min(DEFAULT_HOP_COUNT),
+                    held.hops,
+                ),
+                other => {
+                    withheld = other.clone();
+                    (parent_rec.remaining_hop_count, 0)
+                }
+            };
+            if budget == 0 {
                 return Err(CoreError::LoopDetected(
                     "causality hop_count exhausted from causal parent".to_string(),
                 ));
@@ -2535,10 +2612,12 @@ pub fn enforce_causality_and_provenance(
                     "causality hop_count exhausted (reached 0)".to_string(),
                 ));
             }
+            // A sender copies its trigger's budget; what was held back is added to that.
             event.causality.hop_count = event
                 .causality
                 .hop_count
-                .min(parent_rec.remaining_hop_count);
+                .saturating_add(given_back)
+                .min(budget);
             event.causality.trace_id = parent_rec.trace_id;
 
             // M3: Preserve remote visited_buses from the parent; detect federation loop-back.
@@ -2603,7 +2682,10 @@ pub fn enforce_causality_and_provenance(
     };
 
     event.provenance = prov;
-    Ok(pre_dispatch_visited)
+    Ok(CausalityOutcome {
+        pre_dispatch_visited,
+        withheld,
+    })
 }
 
 /// Builds the provenance a principal's own actions start from (C4).
@@ -3132,7 +3214,10 @@ pub fn decide_emit<E: GrantEvaluator + ?Sized>(
     }
 
     // C4 & M3: Bus-enforced provenance and causality.
-    let pre_dispatch_visited = enforce_causality_and_provenance(
+    let CausalityOutcome {
+        pre_dispatch_visited,
+        withheld,
+    } = enforce_causality_and_provenance(
         CausalityInputs {
             bus_id: inputs.bus_id,
             emitter_kind: inputs.emitter_kind,
@@ -3226,6 +3311,7 @@ pub fn decide_emit<E: GrantEvaluator + ?Sized>(
         trace_id: event.causality.trace_id,
         pre_dispatch_visited_buses: pre_dispatch_visited,
         asked: None,
+        withheld,
     };
 
     Ok(EmitDecision {
@@ -3405,16 +3491,19 @@ pub fn decide_request_grant<E: GrantEvaluator + ?Sized>(
 /// request under a capped grant; instead it is sent with the largest budget the grants allow.
 /// A request that is part of a chain keeps the budget the chain left it, and the cap still
 /// refuses it when that is too much, exactly as before.
+///
+/// Returns the budget held back, so the chain gets it back once anyone but the sender speaks
+/// in it ([`WithheldHops`], decision 0009).
 pub fn fit_first_hand_hop_budget<E: GrantEvaluator + ?Sized>(
     grants: &E,
     inputs: RequestGrantInputs<'_>,
     event: &mut Event,
-) {
+) -> Option<WithheldHops> {
     if event.causality.caused_by.is_some()
         || !event.causality.visited_buses.is_empty()
         || event.causality.hop_count != DEFAULT_HOP_COUNT
     {
-        return;
+        return None;
     }
     // Each round lowers the budget strictly, so this ends within `DEFAULT_HOP_COUNT` rounds.
     loop {
@@ -3424,9 +3513,14 @@ pub fn fit_first_hand_hop_budget<E: GrantEvaluator + ?Sized>(
             {
                 event.causality.hop_count = max_hops;
             }
-            _ => return,
+            _ => break,
         }
     }
+    let hops = DEFAULT_HOP_COUNT - event.causality.hop_count;
+    (hops > 0).then(|| WithheldHops {
+        by: event.emitter.clone(),
+        hops,
+    })
 }
 
 /// The rejection for a duplicate `correlation_id` (H2). One definition, so the shell and
@@ -3985,6 +4079,8 @@ pub struct PendingAsk {
     /// The suspended request, resumed verbatim once an approval arrives.
     pub request: Event,
     pub pre_dispatch_visited_buses: Vec<BusId>,
+    /// Budget the sender's hop cap held back from the chain ([`WithheldHops`]).
+    pub withheld: Option<WithheldHops>,
     /// The absolute deadline of the WHOLE request: the Ask wait and the response wait share
     /// one budget, exactly as the production shell's single monotonic deadline does.
     pub deadline_at: DateTime<Utc>,
@@ -4638,7 +4734,10 @@ impl KernelState {
             .and_then(|id| self.causality.get(id).cloned());
 
         // C4 & M3: Causality loop check + bus-stamped provenance & hop_count.
-        let pre_dispatch_visited = match enforce_causality_and_provenance(
+        let CausalityOutcome {
+            pre_dispatch_visited,
+            mut withheld,
+        } = match enforce_causality_and_provenance(
             CausalityInputs {
                 bus_id: &self.bus_id,
                 emitter_kind,
@@ -4646,7 +4745,7 @@ impl KernelState {
             },
             &mut event,
         ) {
-            Ok(visited) => visited,
+            Ok(outcome) => outcome,
             Err(CoreError::LoopDetected(detail)) => {
                 self.emit_rejection(
                     &event,
@@ -4685,7 +4784,9 @@ impl KernelState {
             thing_mounted_at: self.paths.mounted_at(event.thing_id, &event.path),
             now,
         };
-        fit_first_hand_hop_budget(&self.grants, grant_inputs, &mut event);
+        if let Some(held) = fit_first_hand_hop_budget(&self.grants, grant_inputs, &mut event) {
+            withheld = Some(held);
+        }
         let (decision, rate_limits) = decide_request_grant(&self.grants, grant_inputs, &event);
 
         match decision {
@@ -4726,6 +4827,7 @@ impl KernelState {
                         charged_to: charged_to.clone(),
                         request: event.clone(),
                         pre_dispatch_visited_buses: pre_dispatch_visited.clone(),
+                        withheld: withheld.clone(),
                         deadline_at: ask.expires_at,
                     },
                 );
@@ -4755,6 +4857,7 @@ impl KernelState {
             charged_to,
             correlation_id,
             pre_dispatch_visited,
+            withheld,
             schema_desc,
             rate_limits,
             ask_expires_at(now, request_deadline_ms),
@@ -4771,6 +4874,7 @@ impl KernelState {
         charged_to: PrincipalId,
         correlation_id: CorrelationId,
         pre_dispatch_visited: Vec<BusId>,
+        withheld: Option<WithheldHops>,
         schema_desc: Arc<Schema>,
         rate_limits: Vec<(PrincipalId, Uuid, RateLimit)>,
         deadline_at: DateTime<Utc>,
@@ -4876,6 +4980,7 @@ impl KernelState {
                 trace_id: event.causality.trace_id,
                 pre_dispatch_visited_buses: pre_dispatch_visited,
                 asked: Some(asked),
+                withheld,
             },
         );
 
@@ -4957,6 +5062,7 @@ impl KernelState {
             pending.charged_to,
             correlation_id,
             pending.pre_dispatch_visited_buses,
+            pending.withheld,
             schema_desc,
             rate_limits,
             pending.deadline_at,

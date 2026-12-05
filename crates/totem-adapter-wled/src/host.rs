@@ -73,7 +73,7 @@ use tokio::sync::watch;
 use totem_adapter_sdk::http::{EgressPolicy, HttpClient, HttpClientConfig};
 use totem_adapter_sdk::totem_core::{is_strictly_local_cidr, Path, PrincipalKind, SchemaName};
 use totem_adapter_sdk::{
-    adapter_ack_name, adapter_ack_schema, schemas, AdapterApp, AdapterRuntime, AlgebraError,
+    adapter_ack_name, adapter_ack_schema, names, AdapterApp, AdapterRuntime, AlgebraError,
     FenceStamp, HandlerResponse, HttpSpec, RequestContext, SchemaTag, SdkError, SdkResult,
     StateFence, ThingDelta, ThingKey,
 };
@@ -81,8 +81,7 @@ use tracing::{info, warn};
 use url::Url;
 
 use crate::codec::{
-    build_key, WledAspect, WledCodec, WledCommand, WledKey, WledState, WledTarget,
-    MAX_SEGMENT_INDEX,
+    build_key, parse_key, WledCodec, WledCommand, WledState, WledTarget, MAX_SEGMENT_INDEX,
 };
 use crate::schemas::{accepted_schema_names, emitted_schema_names, wled_schemas};
 use crate::transport::{ws_url_from_base, TungsteniteFrameSource, WledFrameSource};
@@ -406,6 +405,8 @@ struct ShellState {
     snapshots: BTreeMap<(String, String), Value>,
     /// When the document `codec_state` was last folded from was asked for, received or sent.
     folded_as_of: Option<Document>,
+    /// Segment keys whose name has been published.
+    named: BTreeSet<String>,
 }
 
 /// Where a state document came from, and when, in the order the fence keeps.
@@ -582,11 +583,7 @@ pub fn build_wled_adapter(config: WledConfig) -> SdkResult<AdapterApp<WledShared
             .copied()
             .map(WledTarget::Segment),
     ) {
-        let key = build_key(WledKey {
-            target,
-            aspect: WledAspect::Switch,
-        })
-        .map_err(algebra_error)?;
+        let key = build_key(target).map_err(algebra_error)?;
         if shell.active.insert(key.as_str().to_string()) {
             initial.push(key);
         }
@@ -610,16 +607,19 @@ pub fn build_wled_adapter(config: WledConfig) -> SdkResult<AdapterApp<WledShared
         .principal_kind(PrincipalKind::ExternalUntrusted)
         .register_schemas(wled_schemas())
         .register_schema(adapter_ack_schema())
+        .register_schema(names::name_schema())
         .emit_schemas(emitted_schema_names())
         .emit_schema(adapter_ack_name())
+        .emit_schema(names::name())
         .accept_schemas(accepted_schema_names())
         .egress_local_only(config.egress_cidrs.clone())
         .with_state(shared);
 
+    // Every WLED Thing (the strip, and each segment) has every control a strip has.
     for key in &initial {
         builder = builder.mount_thing(
             format!("{prefix}/{}", key.as_str()),
-            vec![schemas::switch()],
+            emitted_schema_names(),
             accepted_schema_names(),
         )?;
     }
@@ -916,7 +916,12 @@ enum Step {
 async fn run_poll_loop(rt: AdapterRuntime<WledShared>) -> SdkResult<()> {
     let shared = rt.state();
     let mut shutdown = rt.shutdown();
-    let mut ticker = tokio::time::interval(shared.config.poll_interval);
+    // The adapter read the device as it started, so the first poll here waits one interval: an
+    // immediate one could race the first commands, and answer with what one of them left.
+    let mut ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + shared.config.poll_interval,
+        shared.config.poll_interval,
+    );
 
     loop {
         tokio::select! {
@@ -997,6 +1002,7 @@ fn apply_one(rt: &AdapterRuntime<WledShared>, delta: &ThingDelta) -> SdkResult<(
             let emitted = schema_names(schemas)?;
             let path = thing_path(&shared.config.owned_prefix, key)?;
             let handle = rt.mount_thing(path.as_str(), emitted, accepted_schema_names())?;
+            publish_segment_name(shared, &handle, key);
 
             let snapshot = (key.as_str().to_string(), primary.as_str().to_string());
             let changed = {
@@ -1039,6 +1045,33 @@ fn apply_one(rt: &AdapterRuntime<WledShared>, delta: &ThingDelta) -> SdkResult<(
             Ok(())
         }
     }
+}
+
+/// Gives a segment Thing a name of its own the first time it is mounted: the strip's name and
+/// the segment's number as WLED shows it (`id` 0 is segment 1), so the segments of one strip
+/// never share a name. The strip itself keeps the name it was given.
+fn publish_segment_name(shared: &WledShared, handle: &totem_adapter_sdk::ThingHandle, key: &ThingKey) {
+    let Ok(WledTarget::Segment(id)) = parse_key(key) else {
+        return;
+    };
+    if !shared.shell.lock().named.insert(key.as_str().to_string()) {
+        return;
+    }
+    let name = segment_name(&shared.config.name, id);
+    if let Err(err) = names::publish(handle, &name) {
+        warn!(error = %err, key = %key, "a WLED segment's name could not be published");
+    }
+}
+
+/// `shelf-leds`, segment id 1: `Shelf leds segment 2`.
+fn segment_name(strip: &str, id: u32) -> String {
+    let words = strip.trim().replace(['-', '_'], " ");
+    let mut chars = words.chars();
+    let strip = match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect::<String>(),
+        None => "WLED".to_string(),
+    };
+    format!("{strip} segment {}", u64::from(id) + 1)
 }
 
 /// Maps a relative thing key onto the absolute path under the owned prefix.

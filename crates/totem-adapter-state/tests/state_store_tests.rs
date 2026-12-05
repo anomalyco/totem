@@ -397,6 +397,51 @@ fn revocation_and_rotation_invalidate_old_tokens() {
 }
 
 #[test]
+fn a_revoked_id_can_be_given_access_again_and_its_old_token_stays_dead() {
+    let store = StateStore::open(&StateStorage::InMemory).expect("open store");
+    let who = principal("/principals/assistant");
+    let first = store
+        .mint_principal(who.clone(), PrincipalRole::Agent, "Assistant")
+        .expect("mint");
+    assert!(store.revoke_principal(&who).expect("revoke"));
+
+    // The same id, minted again, may now be a different role and name.
+    let again = store
+        .mint_principal(who.clone(), PrincipalRole::Guest, "Helper")
+        .expect("mint again after a revoke");
+    assert_ne!(again.bearer_token, first.bearer_token);
+    assert!(!again.record.revoked);
+    assert_eq!(again.record.role, PrincipalRole::Guest);
+    assert!(store
+        .authenticate_token(&first.bearer_token)
+        .expect("auth old")
+        .is_none());
+    let record = store
+        .authenticate_token(&again.bearer_token)
+        .expect("auth new")
+        .expect("the new token works");
+    assert_eq!(record.display_name, "Helper");
+    assert_eq!(
+        store.list_grants_for_principal(&who).expect("grants").len(),
+        PrincipalRole::Guest.default_grants(&who).len(),
+        "the new token holds exactly its role's access"
+    );
+    let listed: Vec<_> = store
+        .list_principals()
+        .expect("list")
+        .into_iter()
+        .filter(|record| record.principal == who)
+        .collect();
+    assert_eq!(listed.len(), 1, "one record per id");
+    assert!(!listed[0].revoked);
+
+    // An active id is still never minted twice.
+    assert!(store
+        .mint_principal(who.clone(), PrincipalRole::Guest, "Helper")
+        .is_err());
+}
+
+#[test]
 fn guest_is_denied_critical_families_and_admin_is_allowed() {
     assert!(PrincipalRole::parse("guest").is_ok());
     assert!(PrincipalRole::parse("unknown").is_err());

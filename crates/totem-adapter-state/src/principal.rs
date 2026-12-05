@@ -305,7 +305,9 @@ impl PrincipalRole {
         }
 
         // Agents may act only on standard comfort families, never on tainted input,
-        // and are bounded by a strict request rate and hop budget.
+        // and are bounded by a strict request rate and hop budget. Every grant carries the same
+        // limit, so the bus counts them as one budget: 30 changes a minute in all, whatever
+        // their kind (decision 0009).
         let constraints = GrantConstraints {
             max_rate: Some(RateLimit {
                 max_events: 30,
@@ -350,12 +352,22 @@ impl PrincipalRole {
 
         // Seeing routines and scenes and activating a scene, as `docs/security.md` promises.
         // The routines engine sends a scene's changes as the assistant (decision 0008), so a
-        // lock or alarm in a scene is refused as it would be directly.
-        for schema in [
-            "flow.list.request@1",
-            "scene.list.request@1",
-            "scene.activate.request@1",
+        // lock or alarm in a scene is refused as it would be directly. Activating a scene is
+        // an action and counts, as each change it makes does; reading changes nothing and is
+        // never counted.
+        for (schema, counted) in [
+            ("flow.list.request@1", false),
+            ("scene.list.request@1", false),
+            ("scene.activate.request@1", true),
         ] {
+            let constraints = if counted {
+                constraints.clone()
+            } else {
+                GrantConstraints {
+                    max_rate: None,
+                    ..constraints.clone()
+                }
+            };
             grants.push(
                 rule(
                     principal,
@@ -369,7 +381,7 @@ impl PrincipalRole {
                     GrantEffect::Allow,
                     true,
                 )
-                .with_constraints(constraints.clone()),
+                .with_constraints(constraints),
             );
         }
 

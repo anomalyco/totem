@@ -723,38 +723,36 @@ async fn the_first_poll_projects_the_master_and_every_segment() {
         "device-derived facts must stay tainted"
     );
 
-    let brightness = fact(harness, "/wled/strip/brightness", schemas::brightness()).await;
+    let brightness = fact(harness, "/wled/strip", schemas::brightness()).await;
     assert_close(
         &brightness.payload["level"],
         128.0 / 255.0,
         "strip brightness",
     );
 
-    let colour = fact(harness, "/wled/strip/color", color()).await;
+    let colour = fact(harness, "/wled/strip", color()).await;
     assert_eq!(colour.payload["r"], json!(255));
     assert_eq!(colour.payload["g"], json!(160));
     assert_eq!(colour.payload["b"], json!(0));
 
-    let temperature = fact(harness, "/wled/strip/color_temp", schemas::color_temp()).await;
+    let temperature = fact(harness, "/wled/strip", schemas::color_temp()).await;
     assert_eq!(temperature.payload["kelvin"], json!(4241));
 
-    let effect = fact(harness, "/wled/strip/effect", wled_effect()).await;
-    assert_eq!(effect.payload, json!({ "effect": 0, "palette": 0 }));
-
-    let preset = fact(harness, "/wled/strip/preset", wled_effect()).await;
-    assert_eq!(preset.payload, json!({ "preset": 3 }));
+    // The strip's preset is part of its effect.
+    let effect = fact(harness, "/wled/strip", wled_effect()).await;
+    assert_eq!(effect.payload, json!({ "effect": 0, "palette": 0, "preset": 3 }));
 
     for (path, tag) in [
         ("/wled/seg/0", schemas::switch()),
-        ("/wled/seg/0/brightness", schemas::brightness()),
-        ("/wled/seg/0/color", color()),
-        ("/wled/seg/0/color_temp", schemas::color_temp()),
-        ("/wled/seg/0/effect", wled_effect()),
+        ("/wled/seg/0", schemas::brightness()),
+        ("/wled/seg/0", color()),
+        ("/wled/seg/0", schemas::color_temp()),
+        ("/wled/seg/0", wled_effect()),
         ("/wled/seg/1", schemas::switch()),
-        ("/wled/seg/1/brightness", schemas::brightness()),
-        ("/wled/seg/1/color", color()),
-        ("/wled/seg/1/color_temp", schemas::color_temp()),
-        ("/wled/seg/1/effect", wled_effect()),
+        ("/wled/seg/1", schemas::brightness()),
+        ("/wled/seg/1", color()),
+        ("/wled/seg/1", schemas::color_temp()),
+        ("/wled/seg/1", wled_effect()),
     ] {
         let event = fact(harness, path, tag).await;
         assert!(
@@ -762,6 +760,14 @@ async fn the_first_poll_projects_the_master_and_every_segment() {
             "{path} must stay tainted"
         );
     }
+
+    // Each segment has a name of its own; the strip keeps the one it was given.
+    let mut names = Vec::new();
+    for path in ["/wled/seg/0", "/wled/seg/1"] {
+        let named = fact(harness, path, totem_adapter_sdk::names::name()).await;
+        names.push(named.payload["name"].as_str().unwrap_or_default().to_string());
+    }
+    assert_eq!(names, vec!["Wled segment 1".to_string(), "Wled segment 2".to_string()]);
 
     // An unchanged second poll emits no duplicate.
     harness.drain_events();
@@ -823,12 +829,12 @@ async fn a_segment_colour_command_becomes_a_segment_patch() {
     let harness = &fixture.harness;
     let device = &fixture.device;
 
-    fact(harness, "/wled/seg/1/color", color()).await;
+    fact(harness, "/wled/seg/1", color()).await;
     harness.drain_events();
 
     let response = harness
         .request(
-            "/wled/seg/1/color",
+            "/wled/seg/1",
             color(),
             json!({ "r": 10, "g": 20, "b": 30 }),
         )
@@ -843,7 +849,7 @@ async fn a_segment_colour_command_becomes_a_segment_patch() {
         json!({ "seg": [{ "id": 1, "col": [[10, 20, 30]] }] })
     );
 
-    let updated = fact(harness, "/wled/seg/1/color", color()).await;
+    let updated = fact(harness, "/wled/seg/1", color()).await;
     assert_eq!(updated.payload["r"], json!(10));
     assert_eq!(updated.payload["g"], json!(20));
     assert_eq!(updated.payload["b"], json!(30));
@@ -861,12 +867,12 @@ async fn a_rejected_command_never_reaches_the_device() {
 
     fact(harness, "/wled/strip", schemas::switch()).await;
 
-    // A schema that does not match the key's aspect.
+    // A field that belongs to another control of the strip.
     let mismatched = harness
         .request(
             "/wled/strip",
             schemas::brightness(),
-            json!({ "level": 0.5 }),
+            json!({ "on": true }),
         )
         .await
         .expect("a correlated error response");
@@ -888,7 +894,7 @@ async fn a_rejected_command_never_reaches_the_device() {
     // An effect index the device does not have: the capability sync read its effect list.
     let unknown_effect = harness
         .request(
-            "/wled/seg/0/effect",
+            "/wled/seg/0",
             wled_effect(),
             json!({ "effect": 999 }),
         )
@@ -922,7 +928,7 @@ async fn a_pushed_frame_updates_the_bus() {
     let harness = &fixture.harness;
     let device = &fixture.device;
 
-    fact(harness, "/wled/strip/brightness", schemas::brightness()).await;
+    fact(harness, "/wled/strip", schemas::brightness()).await;
     wait_for_connections(device, 1).await;
     // The adapter resynchronises with one poll on every connect; an unchanged poll must not
     // emit a duplicate.
@@ -940,7 +946,7 @@ async fn a_pushed_frame_updates_the_bus() {
     let pushed = wait_for_pushed_fact(
         harness,
         device,
-        "/wled/strip/brightness",
+        "/wled/strip",
         schemas::brightness(),
     )
     .await;
@@ -967,7 +973,7 @@ async fn the_adapter_reconnects_after_the_device_drops_its_push_channel() {
     let updated = wait_for_pushed_fact(
         harness,
         device,
-        "/wled/strip/brightness",
+        "/wled/strip",
         schemas::brightness(),
     )
     .await;
@@ -990,7 +996,7 @@ async fn a_hostile_state_document_yields_only_canonical_keys() {
     // The one usable segment is projected.
     let segment = fact(harness, "/wled/seg/0", schemas::switch()).await;
     assert_eq!(segment.payload["on"], json!(true));
-    let colour = fact(harness, "/wled/seg/0/color", color()).await;
+    let colour = fact(harness, "/wled/seg/0", color()).await;
     assert_eq!(colour.payload["r"], json!(1));
 
     // Nothing hostile becomes a thing.
@@ -999,7 +1005,7 @@ async fn a_hostile_state_document_yields_only_canonical_keys() {
         "/wled/seg/-1",
         "/wled/seg/1.5",
         "/wled/seg/null",
-        "/wled/seg/0/color/extra",
+        "/wled/seg/0/extra",
         "/wled/strip/colour",
     ] {
         for tag in [

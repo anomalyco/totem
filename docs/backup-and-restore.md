@@ -34,6 +34,10 @@ Backup saved to ~/totem-backups/home-2026-12-03.totembak
 You can make a backup while the hub runs. To use a passphrase from the environment instead,
 set `TOTEM_BACKUP_PASSPHRASE` and leave out `--passphrase-stdin`.
 
+A backup never writes over a file that is already there: give each backup its own name, as
+above. To replace an older backup on purpose, add `--replace`; the new backup is written in full
+before the old one is removed, so a failed backup leaves the old one as it was.
+
 Copy backups to another computer or drive. A backup on the same disk as the hub does not survive
 that disk failing.
 

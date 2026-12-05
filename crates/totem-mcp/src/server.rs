@@ -633,6 +633,7 @@ impl McpServer {
         let deadline_ms =
             clamp_deadline_ms(parsed.deadline_ms.or(parsed.timeout_ms).unwrap_or(5_000));
         let what = format!("This request to {}", device_words(&path));
+        let (asked_path, asked_schema) = (path.clone(), schema.clone());
 
         let sent = self
             .send_watching(path, schema, parsed.payload, deadline_ms, parsed.caused_by)
@@ -641,7 +642,8 @@ impl McpServer {
             Sent::Reply(reply) => match &reply.outcome.kind {
                 EventKind::Rejection { reason, .. } => tool_error(&json!({
                     "status": rejection_status(reason),
-                    "message": rejection_message(reason, &what),
+                    "message": refusal_for(&asked_path, &asked_schema, reason)
+                        .unwrap_or_else(|| rejection_message(reason, &what)),
                     "correlation_id": reply.correlation_id,
                 })),
                 _ if answered_failure(&reply.outcome) => tool_error(&json!({
@@ -658,7 +660,14 @@ impl McpServer {
                 _ => tool_ok(&reply),
             },
             Sent::Pending { approval_id } => pending_result(approval_id, &what),
-            Sent::Denied => denied_result(&what),
+            Sent::Denied => match refusal_for(
+                &asked_path,
+                &asked_schema,
+                &RejectionReason::Denied { detail: String::new() },
+            ) {
+                Some(message) => tool_error(&json!({ "status": "denied", "message": message })),
+                None => denied_result(&what),
+            },
             Sent::Failed(err) => self.client_err(&err),
             Sent::Stopped => worker_stopped(),
         };
@@ -1213,7 +1222,7 @@ impl McpServer {
             .manage(SCENE_ACTIVATE, json!({ "id": scene_id }), &what)
             .await
         {
-            Ok(result) => JsonRpcResponse::ok(id, scene_result(&name, scene_devices(scene), &result)),
+            Ok(result) => JsonRpcResponse::ok(id, scene_result(scene, &result)),
             Err(result) => JsonRpcResponse::ok(id, result),
         }
     }
@@ -1609,11 +1618,24 @@ fn control_action(word: &str, value: Option<f64>, option: Option<&str>) -> Resul
 
 /// A device's technical path in words, for messages: `/home/hall/front-door` -> `front door`.
 fn device_words(path: &Path) -> String {
-    path.as_str()
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .replace(['-', '_'], " ")
+    let words = |raw: &str| raw.replace(['-', '_'], " ");
+    match path.as_str().strip_prefix("/adapters/") {
+        // The routines engine is where routines and scenes are asked for.
+        Some("flow") => "the hub's routines and scenes".to_owned(),
+        Some(part) => format!("the {} integration", words(part.split('/').next().unwrap_or(part))),
+        None => words(path.as_str().rsplit('/').next().unwrap_or("")),
+    }
+}
+
+/// A refusal that has words of its own, rather than the general sentence for its reason.
+fn refusal_for(path: &Path, schema: &SchemaName, reason: &RejectionReason) -> Option<String> {
+    let RejectionReason::Denied { .. } = reason else {
+        return None;
+    };
+    (path.as_str() == "/adapters/flow" && schema.as_str() == "flow.run.request@1").then(|| {
+        "This assistant may see routines but not run them. Ask the person to run the routine."
+            .to_owned()
+    })
 }
 
 /// The name a routine or scene was saved with, or a calm title from its id. A routine saved
@@ -1668,9 +1690,8 @@ fn same_named<'a>(devices: &'a [Device], found: &'a Device, query: &str) -> Vec<
         .collect()
 }
 
-/// How many devices a scene sets: its entries counted by device, so a device kept under
-/// several settings (a light's on and brightness, a switch that lives in the hub and its
-/// helper state) counts once.
+/// How many devices `scene` sets: a device kept as several settings (a switch held in the hub
+/// is kept as a switch and as itself) is one device.
 fn scene_devices(scene: &Value) -> usize {
     scene
         .get("entries")
@@ -1684,27 +1705,28 @@ fn scene_devices(scene: &Value) -> usize {
         })
 }
 
-/// What activating scene `name`, which sets `devices` devices, did, from the routines
-/// engine's counts (which count settings).
-fn scene_result(name: &str, devices: usize, result: &Value) -> Value {
+/// What activating `scene` did, in devices, from the routines engine's counts of settings.
+fn scene_result(scene: &Value, result: &Value) -> Value {
+    let name = display_name(scene);
     let count = |key: &str| result.get(key).and_then(Value::as_u64).unwrap_or(0);
     let (requested, confirmed) = (count("requested"), count("confirmed"));
-    let counts = json!({
-        "requested": requested,
-        "confirmed": confirmed,
-        "rejected": count("rejected"),
-        "no_answer": count("no_answer"),
-        "not_sent": count("not_sent"),
-    });
-    let mut body = json!({});
+    let devices = scene_devices(scene).max(usize::from(requested > 0));
+    // A device that refused, did not answer or was never sent one of its settings.
+    let not_confirmed: HashSet<&str> = ["refused_paths", "no_answer_paths", "not_sent_paths", "unresolved_paths"]
+        .iter()
+        .filter_map(|key| result.get(*key).and_then(Value::as_array))
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let not_confirmed = not_confirmed.len().min(devices);
+    let plural = |n: usize| if n == 1 { "device" } else { "devices" };
     let (status, message) = if requested == 0 {
         (
             "nothing_changed",
             format!("Nothing was changed: none of the devices in {name} could be reached."),
         )
     } else if confirmed == requested {
-        let set = if devices == 1 { "1 device".to_owned() } else { format!("{devices} devices") };
-        ("ok", format!("Activated {name}: {set} set."))
+        ("ok", format!("Activated {name}: {devices} {} set.", plural(devices)))
     } else if confirmed == 0 {
         (
             "nothing_changed",
@@ -1713,15 +1735,25 @@ fn scene_result(name: &str, devices: usize, result: &Value) -> Value {
     } else {
         (
             "partly_done",
-            format!("{name} was only partly activated: {confirmed} of {requested} settings confirmed."),
+            format!(
+                "{name} was only partly activated: {not_confirmed} of its {devices} {} did not confirm every setting.",
+                plural(devices)
+            ),
         )
     };
-    body["status"] = json!(status);
-    body["message"] = json!(message);
-    body["devices"] = json!(devices);
-    if let (Some(target), Some(source)) = (body.as_object_mut(), counts.as_object()) {
-        target.extend(source.clone());
-    }
+    let body = json!({
+        "status": status,
+        "message": message,
+        "devices": devices,
+        "devices_not_confirmed": not_confirmed,
+        "settings": {
+            "requested": requested,
+            "confirmed": confirmed,
+            "rejected": count("rejected"),
+            "no_answer": count("no_answer"),
+            "not_sent": count("not_sent"),
+        },
+    });
     if confirmed == 0 {
         tool_error(&body)
     } else {
@@ -1780,9 +1812,9 @@ fn rejection_status(reason: &RejectionReason) -> &'static str {
 /// Why the hub said no, as a plain sentence about `what` (for example "Unlocking Front Door").
 fn rejection_message(reason: &RejectionReason, what: &str) -> String {
     match reason {
-        RejectionReason::Denied { .. } => format!(
-            "{what} was refused: this assistant is not allowed to do it, or a person said no."
-        ),
+        RejectionReason::Denied { .. } => {
+            format!("{what} was refused: this assistant is not allowed to do that.")
+        }
         RejectionReason::NoRoute => format!(
             "{what} could not be done: nothing is handling that device right now."
         ),
@@ -1850,8 +1882,10 @@ fn tool_client_err(err: &ClientError, url: &str) -> Value {
             message,
         } => {
             let message = match status {
-                401 => "The hub did not accept this assistant's access token. Ask the person to \
-                        create a new one with `totemd access mint --role agent`."
+                401 => "The hub did not accept this assistant's access token: it was removed or \
+                        mistyped. Ask the person to give this assistant a new one with `totemd \
+                        access mint --id <its id> --role agent` (an id whose access was removed \
+                        can be used again), then restart the assistant with it."
                     .to_owned(),
                 403 => format!("{message} This assistant is not allowed to do that."),
                 _ => message.clone(),
@@ -1942,7 +1976,7 @@ mod tests {
         let text = |value: Value| -> Value {
             serde_json::from_str(value["content"][0]["text"].as_str().unwrap()).unwrap()
         };
-        let body = text(scene_result("Evening", 2, &json!({"requested": 3, "confirmed": 3})));
+        let body = text(scene_result(&scene, &json!({"requested": 3, "confirmed": 3})));
         assert_eq!(body["devices"], 2);
         assert_eq!(body["message"], "Activated Evening: 2 devices set.");
     }
@@ -1955,16 +1989,63 @@ mod tests {
                 serde_json::from_str(value["content"][0]["text"].as_str().unwrap()).unwrap(),
             )
         };
-        let (failed, body) = text(scene_result("Porch scene", 1, &json!({"requested": 0, "confirmed": 0})));
+        let porch = json!({"name": "Porch scene", "entries": []});
+        let (failed, body) = text(scene_result(&porch, &json!({"requested": 0, "confirmed": 0})));
         assert!(failed);
         assert_eq!(body["status"], "nothing_changed");
         assert!(!body["message"].as_str().unwrap().contains("Activated"));
-        let (failed, body) = text(scene_result("Evening", 3, &json!({"requested": 3, "confirmed": 1, "rejected": 2})));
+        let evening = json!({"name": "Evening", "entries": [
+            {"target_path": "/a"}, {"target_path": "/b"}, {"target_path": "/c"}
+        ]});
+        let (failed, body) = text(scene_result(&evening, &json!({"requested": 3, "confirmed": 1, "rejected": 2})));
         assert!(!failed);
         assert_eq!(body["status"], "partly_done");
-        let (failed, body) = text(scene_result("Evening", 3, &json!({"requested": 3, "confirmed": 3})));
+        let (failed, body) = text(scene_result(&evening, &json!({"requested": 3, "confirmed": 3})));
         assert!(!failed);
         assert_eq!(body["message"], "Activated Evening: 3 devices set.");
+    }
+
+    #[test]
+    fn a_scene_counts_the_devices_it_sets_not_the_settings_it_keeps() {
+        // A switch held in the hub is kept as two settings of one device.
+        let entries: Vec<Value> = ["/helpers/porch-light", "/helpers/desk-fan"]
+            .iter()
+            .flat_map(|path| {
+                [
+                    json!({"target_path": path, "schema": "switch@1", "payload": {"on": true}}),
+                    json!({"target_path": path, "schema": "helper.boolean@1", "payload": {"on": true}}),
+                ]
+            })
+            .collect();
+        let scene = json!({"id": "scene-1", "name": "Evening", "entries": entries});
+        assert_eq!(scene_devices(&scene), 2);
+
+        let result = |value: Value| -> Value {
+            serde_json::from_str(value["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let done = result(scene_result(&scene, &json!({"requested": 4, "confirmed": 4})));
+        assert_eq!(done["devices"], 2, "{done}");
+        assert_eq!(done["message"], "Activated Evening: 2 devices set.");
+        let partly = result(scene_result(
+            &scene,
+            &json!({"requested": 4, "confirmed": 3, "rejected": 1, "refused_paths": ["/helpers/desk-fan"]}),
+        ));
+        assert_eq!(partly["status"], "partly_done");
+        assert_eq!(partly["devices"], 2);
+        assert_eq!(partly["devices_not_confirmed"], 1);
+        assert!(partly["message"].as_str().unwrap().contains("1 of its 2 devices"), "{partly}");
+    }
+
+    #[test]
+    fn a_refusal_names_what_was_asked_in_words_and_never_guesses_a_person_said_no() {
+        let denied = RejectionReason::Denied { detail: "no matching grant (default deny)".to_owned() };
+        let flow = Path::new("/adapters/flow").unwrap();
+        let message = rejection_message(&denied, &format!("This request to {}", device_words(&flow)));
+        assert!(!message.contains(" flow "), "{message}");
+        assert!(!message.contains("a person said no"), "{message}");
+        assert!(message.contains("routines"), "{message}");
+        let run = refusal_for(&flow, &SchemaName::parse("flow.run.request@1").unwrap(), &denied);
+        assert!(run.is_some_and(|words| words.contains("may see routines but not run them")));
     }
 
     #[test]

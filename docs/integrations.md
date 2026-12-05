@@ -330,8 +330,9 @@ first. The configuration file below is the alternative.
 
 **You need:** each controller's address.
 
-**Devices that appear:** the whole strip and each segment, with on and off, brightness, color,
-color temperature and effect.
+**Devices that appear:** the strip, with on and off, brightness, color, color temperature,
+effect and preset. A strip with two or more segments also shows each segment as a device of its
+own, named after the strip and the segment's number, with the same controls but the preset.
 
 ```toml
 [wled]

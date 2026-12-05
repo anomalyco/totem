@@ -148,9 +148,12 @@ struct PassphraseArgs {
 
 #[derive(Args)]
 struct BackupCreateArgs {
-    /// Backup file to create.
+    /// Backup file to create. A file already there is kept unless you add --replace.
     #[arg(long, value_name = "PATH")]
     output: PathBuf,
+    /// Replace the file at --output. The new backup is complete before the old one is removed.
+    #[arg(long)]
+    replace: bool,
     #[command(flatten)]
     passphrase: PassphraseArgs,
     /// Extra key files to include, as NAME=PATH (repeatable).
@@ -971,8 +974,12 @@ async fn run_backup_create(flag: Option<&Path>, args: BackupCreateArgs) -> CliRe
     if let Some(parent) = args.output.parent().filter(|p| !p.as_os_str().is_empty()) {
         access::create_private_dir(parent).map_err(CliError::Runtime)?;
     }
-    let manifest = create_encrypted_backup(&request, passphrase.as_bytes(), &args.output)
-        .map_err(backup_failed)?;
+    let manifest = if args.replace {
+        totem_daemon::backup::create_encrypted_backup_replacing(&request, passphrase.as_bytes(), &args.output)
+    } else {
+        create_encrypted_backup(&request, passphrase.as_bytes(), &args.output)
+    }
+    .map_err(backup_failed)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&manifest_json(&manifest))?);
     } else {
@@ -994,6 +1001,11 @@ fn backup_failed(err: BackupError) -> CliError {
         BackupError::ChecksumMismatch(_) | BackupError::InvalidArchive(_) => {
             format!("the backup is damaged and cannot be used ({err})")
         }
+        BackupError::OutputExists(path) => format!(
+            "{} already exists, so nothing was written. Fix: choose another --output, or add \
+             --replace to replace it (the new backup is complete before the old one is removed)",
+            path.display()
+        ),
         BackupError::PassphraseTooShort => {
             "the backup passphrase must be at least 12 characters".to_string()
         }
@@ -1186,8 +1198,9 @@ fn run_access_mint(flag: Option<&Path>, args: AccessMintArgs) -> CliResult {
         .map_err(|err| {
             if err.to_string().contains("already exists") {
                 CliError::Usage(format!(
-                    "access for {} already exists. Fix: remove it with `totemd access revoke --id {}`, \
-                     or choose another --id",
+                    "{} already has access. Fix: to give it a new token, remove its access with \
+                     `totemd access revoke --id {}` and mint it again with the same command; or \
+                     choose another --id",
                     args.id, args.id
                 ))
             } else {
@@ -1272,10 +1285,23 @@ fn run_access_revoke(flag: Option<&Path>, args: AccessRevokeArgs) -> CliResult {
     let store = open_state_store(&config)?;
     let principal = PrincipalId::new(&args.id)
         .map_err(|_| CliError::Usage(format!("--id {} is not a valid id", args.id)))?;
+    let known = store
+        .list_principals()?
+        .into_iter()
+        .any(|record| record.principal == principal);
     if store.revoke_principal(&principal)? {
         println!("Access removed for {}", args.id);
+        println!(
+            "  Its tokens no longer work. To give it access again: totemd access mint --id {} --role <role>",
+            args.id
+        );
+    } else if known {
+        println!(
+            "Access for {} was already removed. To give it access again: totemd access mint --id {} --role <role>",
+            args.id, args.id
+        );
     } else {
-        println!("Nothing to remove: no access exists for {}", args.id);
+        println!("Nothing to remove: no access exists for {}. See who has access with: totemd access list", args.id);
     }
     Ok(())
 }

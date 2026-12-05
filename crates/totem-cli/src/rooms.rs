@@ -234,6 +234,9 @@ pub async fn device<W: Write>(hub: &Hub, command: &DevicesCommand, out: &mut W) 
         DevicesCommand::Rename { device, to, own_name } => {
             let chosen = pick_device(&devices, device)?;
             let name = if *own_name { None } else { to.as_deref() };
+            if let Some(problem) = name.and_then(|name| same_name_in_place(&devices, chosen, name)) {
+                return Err(problem);
+            }
             let renamed = hub
                 .client
                 .rename_device(&chosen.id.to_string(), name)
@@ -253,7 +256,66 @@ pub async fn device<W: Write>(hub: &Hub, command: &DevicesCommand, out: &mut W) 
     }
 }
 
+/// Refuses a name another device already has in the same room (or, like it, in no room): the
+/// two would then be told apart only by their paths.
+fn same_name_in_place(devices: &[Device], chosen: &Device, name: &str) -> Option<Problem> {
+    let wanted = find::normalize(name);
+    let other = devices.iter().find(|other| {
+        other.id != chosen.id && other.room == chosen.room && find::normalize(&other.name) == wanted
+    })?;
+    let place = match other.room.as_deref() {
+        Some(room) => format!("in {room}"),
+        None => "in no room".to_owned(),
+    };
+    Some(Problem::usage(
+        "duplicate_name",
+        format!(
+            "There is already a device called {} {place}. Choose another name, or move one of them \
+             to another room first with `totem devices move`.",
+            other.name
+        ),
+    ))
+}
+
 /// The room a device is in, in words: its room's name, or "No room".
 pub fn room_label(device: &Device) -> String {
     device.room.clone().unwrap_or_else(|| NO_ROOM.to_owned())
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    fn device(path: &str, name: &str, room: Option<&str>) -> Device {
+        serde_json::from_value(json!({
+            "id": uuid::Uuid::now_v7(),
+            "path": path,
+            "name": name,
+            "own_name": name,
+            "room": room,
+            "integration": "demo",
+            "kind": "light",
+            "available": true,
+            "summary": "Off",
+            "state": {},
+            "capabilities": [],
+        }))
+        .expect("a device")
+    }
+
+    /// A rename that would leave two devices with one name in one place, so that nothing but
+    /// their paths tells them apart, is refused; the same name in another room is not.
+    #[test]
+    fn a_name_another_device_has_in_the_same_place_is_refused() {
+        let devices = vec![
+            device("/shelly/hallway/switch/0", "Hallway", None),
+            device("/helpers/reading-light", "Reading light", None),
+            device("/home/kitchen/lamp", "Lamp", Some("Kitchen")),
+        ];
+        let problem = same_name_in_place(&devices, &devices[1], " hallway ").expect("refused");
+        let said = format!("{problem:?}");
+        assert!(said.contains("already a device called Hallway in no room"), "{said}");
+        assert!(same_name_in_place(&devices, &devices[1], "Lamp").is_none(), "another room");
+        assert!(same_name_in_place(&devices, &devices[0], "Hallway").is_none(), "its own name");
+    }
 }

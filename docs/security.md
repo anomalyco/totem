@@ -89,17 +89,25 @@ totemd access mint --id /principals/alex --role family --name "Alex"
 ```
 
 The token is shown once. `totemd access list` shows who has access; `totemd access revoke --id
-/principals/alex` takes it away, including every token already handed out.
+/principals/alex` takes it away, including every token already handed out. To give the same id
+access again, mint it again: it gets a new token, and the old one stays refused.
 
 | Role | What it may do |
 | --- | --- |
 | `admin` | Everything, like your own token: every device, routines and scenes, integrations, activity history, and answering approvals. |
 | `family` | Control devices, see routines and scenes, and activate a scene. Locks, garage doors, covers, valves and the alarm need your approval first. Cannot answer approvals, not even their own. Cannot read the vault. |
 | `guest` | See devices and use a short list of everyday controls. Never locks, garage doors, covers, valves or the alarm. |
-| `agent` | For assistants and scripts: lights, switches, climate, fans, media and scenes, at most 30 actions a minute, and seeing routines. Never locks, garage doors, covers, valves or the alarm. Can never answer an approval. |
+| `agent` | For assistants and scripts: lights, switches, climate, fans, media and scenes, at most 30 actions a minute in all, and seeing routines. Never locks, garage doors, covers, valves or the alarm. Can never answer an approval. |
 
 A token keeps its role's access as described here, also when it was made by an older version of
 the hub.
+
+The 30 actions a minute are one count for everything an assistant changes, whatever the kind of
+device: turning something on or off, setting brightness, a toggle, and activating a scene (which
+counts once, plus once for each device it changes). Reading devices, routines and scenes is not
+counted. The 31st action in a minute is refused with the number of seconds until the next one is
+allowed: an action is allowed again a minute after the earliest of the last 30. Family members
+and guests have no such count.
 
 What a token may do directly it may do through the hub's conveniences, and nothing more. A
 toggle, a scene and a routine run by hand are changed by the hub for the person who asked, with
@@ -123,6 +131,11 @@ What keeps an assistant that was tricked by something it read away from what mat
 - Nothing an assistant asked for can allow an approval.
 - A change the hub knows follows from something from outside is refused for an assistant, and
   stays marked through every routine and scene it sets off.
+- An assistant's change sets off your routines as anyone's would. They run with the routine's
+  own access and reach as far as they would for you, but stay marked as following from the
+  assistant: a step that would change a lock, garage door, cover, valve or the alarm is refused,
+  not held for an approval, and Activity shows the refusal and why. Run the routine yourself to
+  make that change.
 
 ## Approvals
 

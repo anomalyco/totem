@@ -801,7 +801,10 @@ impl EventBus {
             .causality
             .caused_by
             .and_then(|id| self.causality_ring.read().get(id).cloned());
-        let pre_dispatch_visited = match kernel::enforce_causality_and_provenance(
+        let kernel::CausalityOutcome {
+            pre_dispatch_visited,
+            mut withheld,
+        } = match kernel::enforce_causality_and_provenance(
             CausalityInputs {
                 bus_id: &self.bus_id,
                 emitter_kind,
@@ -809,7 +812,7 @@ impl EventBus {
             },
             &mut event,
         ) {
-            Ok(visited) => visited,
+            Ok(outcome) => outcome,
             Err(CoreError::LoopDetected(detail)) => {
                 return Ok(self.emit_synthetic_rejection(
                     &event,
@@ -841,7 +844,9 @@ impl EventBus {
             thing_mounted_at: mounted_at,
             now,
         };
-        kernel::fit_first_hand_hop_budget(&self.grants, grant_inputs, &mut event);
+        if let Some(held) = kernel::fit_first_hand_hop_budget(&self.grants, grant_inputs, &mut event) {
+            withheld = Some(held);
+        }
         let (decision, mut rate_limits) =
             kernel::decide_request_grant(&self.grants, grant_inputs, &event);
         match decision {
@@ -1036,6 +1041,7 @@ impl EventBus {
                     requester: event.emitter.clone(),
                     handlers: handler_responders,
                 }),
+                withheld,
             },
         );
 

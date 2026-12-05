@@ -20,7 +20,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
-use rusqlite::{params, Connection, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -535,18 +535,36 @@ impl StateStore {
             .transaction()
             .map_err(|e| CoreError::Adapter(format!("failed to begin mint transaction: {e}")))?;
 
-        let existing: i64 = tx
+        let existing: Option<i64> = tx
             .query_row(
-                "SELECT COUNT(*) FROM principals WHERE principal_id = ?1",
+                "SELECT revoked FROM principals WHERE principal_id = ?1",
                 params![principal.as_str()],
                 |row| row.get(0),
             )
+            .optional()
             .map_err(|e| CoreError::Adapter(format!("failed to inspect principal: {e}")))?;
-        if existing > 0 {
-            return Err(CoreError::Adapter(format!(
-                "principal '{}' already exists",
-                principal.as_str()
-            )));
+        match existing {
+            Some(0) => {
+                return Err(CoreError::Adapter(format!(
+                    "principal '{}' already exists",
+                    principal.as_str()
+                )));
+            }
+            // A revoked id is given access again: its record is replaced, with a new token
+            // digest (the old token stays dead) and only the new role's grants.
+            Some(_) => {
+                tx.execute(
+                    "DELETE FROM grants WHERE principal = ?1",
+                    params![principal.as_str()],
+                )
+                .map_err(|e| CoreError::Adapter(format!("failed to clear revoked Grants: {e}")))?;
+                tx.execute(
+                    "DELETE FROM principals WHERE principal_id = ?1 AND revoked = 1",
+                    params![principal.as_str()],
+                )
+                .map_err(|e| CoreError::Adapter(format!("failed to replace revoked principal: {e}")))?;
+            }
+            None => {}
         }
 
         write_principal(&tx, &record, &token_hash)?;
