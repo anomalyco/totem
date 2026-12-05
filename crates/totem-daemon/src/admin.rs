@@ -340,6 +340,13 @@ fn flow_error(spec: &Spec, raw: &str) -> AdminError {
             catalog::HOST_NOT_LOCAL_MESSAGE,
         )
         .with_field("host"),
+        // The user name was left out, but a password was given: say how the two go together.
+        Some(field) if field.key == "username" && raw.contains("password") => err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_field",
+            "A password needs a user name. Give the user name too, or leave the password out.",
+        )
+        .with_field(field.key),
         Some(field) => err(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_field",
@@ -2124,6 +2131,17 @@ impl Adapter for FoundWatcher {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_password_without_a_user_name_says_a_password_needs_one() {
+        let spec = crate::catalog::spec("mqtt").expect("mqtt");
+        let refused = super::flow_error(&spec, "username: a username is required when a password is supplied");
+        assert_eq!(refused.field.as_deref(), Some("username"));
+        assert_eq!(
+            refused.message,
+            "A password needs a user name. Give the user name too, or leave the password out."
+        );
+    }
+
     #[test]
     fn a_part_of_the_hub_has_no_settings_rather_than_being_unknown() {
         let refused = super::settings_spec("discovery").expect_err("no settings");
