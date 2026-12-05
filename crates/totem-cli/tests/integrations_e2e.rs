@@ -340,7 +340,7 @@ async fn a_bridge_pairs_from_a_script_with_a_missed_press_first() {
             None,
         )
         .await;
-    assert!(ok(&renamed).starts_with("Changed MQTT."), "{}", stdout(&renamed));
+    assert!(ok(&renamed).starts_with("Changed MQTT"), "{}", stdout(&renamed));
     assert!(!stdout(&renamed).contains("another-password-88"));
     let settings = json(&hub.totem(&["--json", "integrations", "settings", "mqtt"]).await);
     assert_eq!(settings["settings"]["values"]["username"], "hub");

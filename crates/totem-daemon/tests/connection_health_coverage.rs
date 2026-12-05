@@ -177,3 +177,35 @@ fn the_named_integrations_that_kept_looping_quietly_now_report() {
         assert!(matches!(how, Reports::RuntimeHelper), "{name}");
     }
 }
+
+/// The integration id a `totem-adapter-*` crate is added under.
+fn integration_id(crate_name: &str) -> String {
+    crate_name.replace('-', "_")
+}
+
+/// Every integration that reaches a device or a service has its own time to answer first, after
+/// which the hub shows it as not answering instead of working; none is left out, and nothing
+/// that reaches nothing is given one.
+#[test]
+fn every_device_integration_reads_as_not_answering_within_its_own_time() {
+    use totem_daemon::integrations::{first_answer_within, integration_health, INTEGRATION_IDS};
+    use totem_daemon::integrations::IntegrationState;
+    let mut left_out = Vec::new();
+    for (name, how) in TABLE {
+        let id = integration_id(name);
+        let reaches = !matches!(how, Reports::NoConnection(_));
+        let added = INTEGRATION_IDS.contains(&id.as_str());
+        match (reaches, added, first_answer_within(&id)) {
+            (true, true, Some(within)) => {
+                let (state, _, _) = integration_health(&id, &[], 1, std::time::Duration::ZERO);
+                assert_eq!(state, IntegrationState::Starting, "{id} reads as working before anything answered");
+                let (state, message, _) = integration_health(&id, &[], 1, within);
+                assert_eq!(state, IntegrationState::Retrying, "{id}: {message:?}");
+            }
+            (true, true, None) => left_out.push(id),
+            (false, _, Some(_)) => panic!("{id} reaches nothing, yet it is given a time to answer"),
+            _ => {}
+        }
+    }
+    assert!(left_out.is_empty(), "these never read as not answering: {left_out:?}");
+}

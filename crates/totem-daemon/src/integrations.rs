@@ -183,25 +183,58 @@ pub fn running_health(
 }
 
 /// Integrations that start one part per device in their list, where every part says on its
-/// first attempt whether its device answered. Until a device has answered, such an
-/// integration has not shown that it works, so it reads as still connecting.
+/// first attempt whether its device answered.
 pub const DEVICE_LIST_INTEGRATIONS: &[&str] = &[
     "camera", "tplink", "wled", "tuya", "frigate", "solar", "ev", "irrigation", "sonoff",
     "meross", "bambu", "hvac",
 ];
 
-/// What an integration whose task is alive shows: [`running_health`], except that an
-/// integration in [`DEVICE_LIST_INTEGRATIONS`] reads as working only once one of its devices
-/// has answered, and says how many have not answered yet.
+/// How long an integration that reaches a device or a service is given to answer for the first
+/// time, or `None` for the hub's own parts and integrations that reach nothing (helpers, the
+/// sun, Apple Home, which is reached rather than reaching out).
+///
+/// Until something it reaches has answered, it has not shown that it works, so it reads as
+/// waiting for its first answer; once this long has passed with no answer, it reads as not
+/// answering, while it keeps trying on its own. Each time is the integration's own: how long
+/// one attempt of it takes to give up (a request, a connection, a round of polls).
+pub fn first_answer_within(id: &str) -> Option<Duration> {
+    let seconds = match id {
+        // A round of UDP polls: a light that is there answers the first one.
+        "lifx" | "govee" | "ble" => 15,
+        // Local devices asked over HTTP or a short TCP connection.
+        "shelly" | "tplink" | "wled" | "tuya" | "sonoff" | "meross" | "camera" | "tv" | "appletv"
+        | "cast" | "sonos" | "media" | "esphome" | "ups" | "vacuum" | "irrigation" | "ev" | "solar"
+        | "hvac" | "bambu" | "frigate" | "hue" | "lutron" | "homekit_controller" | "insteon" => 20,
+        // Brokers, bridges and services that take a connection and a first sync.
+        "mqtt" | "zigbee" | "zwave" | "matter" | "unifi" | "ha_bridge" | "weather" | "calendar"
+        | "aladdin" | "nest" => 30,
+        _ => return None,
+    };
+    Some(Duration::from_secs(seconds))
+}
+
+/// What an integration whose task is alive shows, `waited` after it started: [`running_health`],
+/// except that an integration that reaches something ([`first_answer_within`]) reads as working
+/// only once something it reaches has answered, says how many devices have not answered yet,
+/// and once its own time has passed counts every part that never answered as not answering.
 pub fn integration_health(
     id: &str,
     reports: &[totem_adapter_sdk::HealthReport],
     parts: usize,
+    waited: Duration,
 ) -> (IntegrationState, Option<String>, Option<i64>) {
-    use totem_adapter_sdk::HealthStatus;
+    use totem_adapter_sdk::{HealthReport, HealthStatus};
     let waiting = parts.saturating_sub(reports.len());
-    if !DEVICE_LIST_INTEGRATIONS.contains(&id) || waiting == 0 {
+    let Some(within) = first_answer_within(id) else {
         return running_health(reports, parts);
+    };
+    if waiting == 0 {
+        return running_health(reports, parts);
+    }
+    if waited >= within {
+        let mut all = reports.to_vec();
+        all.extend((0..waiting).map(|_| HealthReport::disconnected(id, "timed out waiting for its first answer")));
+        return running_health(&all, parts);
     }
     let answered = reports
         .iter()
@@ -427,6 +460,8 @@ pub fn plain_failure(raw: &str) -> String {
     let lower = raw.to_ascii_lowercase();
     let known = [
         ("connection refused", "Could not connect: nothing is answering at that address"),
+        ("could not open a tcp connection", "Could not connect: the device did not answer"),
+        ("transport disconnected", "The device closed the connection. Check that it is on and working"),
         ("timed out", "Could not connect: the device did not answer in time"),
         ("timeout", "Could not connect: the device did not answer in time"),
         ("did not become ready", "Could not connect: the device did not answer in time"),
@@ -861,27 +896,59 @@ mod tests {
     #[test]
     fn a_device_integration_reads_working_only_once_a_device_answered() {
         use totem_adapter_sdk::HealthReport;
+        let soon = Duration::ZERO;
         // Two cameras started, neither has answered yet: still connecting, not working.
-        assert_eq!(integration_health("camera", &[], 2), (IntegrationState::Starting, None, None));
+        assert_eq!(integration_health("camera", &[], 2, soon), (IntegrationState::Starting, None, None));
         let down = HealthReport::disconnected("b", "timed out");
-        let (state, _, _) = integration_health("camera", std::slice::from_ref(&down), 2);
+        let (state, _, _) = integration_health("camera", std::slice::from_ref(&down), 2, soon);
         assert_eq!(state, IntegrationState::Starting, "one camera down, the other not heard from");
         // One answered, one not yet: working, and it says what it is waiting for.
         let up = HealthReport::running("a");
         assert_eq!(
-            integration_health("camera", std::slice::from_ref(&up), 2),
+            integration_health("camera", std::slice::from_ref(&up), 2, soon),
             (
                 IntegrationState::Running,
                 Some("1 of 2 devices has not answered yet".to_string()),
                 None
             )
         );
-        assert_eq!(integration_health("camera", &[up.clone(), up], 2), (IntegrationState::Running, None, None));
+        assert_eq!(integration_health("camera", &[up.clone(), up], 2, soon), (IntegrationState::Running, None, None));
         for id in DEVICE_LIST_INTEGRATIONS {
-            assert_eq!(integration_health(id, &[], 1).0, IntegrationState::Starting, "{id}");
+            assert_eq!(integration_health(id, &[], 1, soon).0, IntegrationState::Starting, "{id}");
         }
-        // An integration whose parts never report keeps reading as working once started.
-        assert_eq!(integration_health("helpers", &[], 1).0, IntegrationState::Running);
+        // An integration that reaches nothing reads as working once started.
+        assert_eq!(integration_health("helpers", &[], 1, soon).0, IntegrationState::Running);
+    }
+
+    #[test]
+    fn a_device_that_cannot_be_reached_over_tcp_reads_plainly() {
+        let plain = plain_failure(
+            "Transport disconnected: could not open a TCP connection to '10.255.255.23' on port 6053",
+        );
+        assert_eq!(plain, "Could not connect: the device did not answer");
+        assert!(!plain.contains("10.255.255.23") && !plain.contains("TCP"), "{plain}");
+    }
+
+    #[test]
+    fn an_integration_nothing_answers_reads_as_not_answering_within_its_own_time() {
+        use totem_adapter_sdk::HealthReport;
+        for id in INTEGRATION_IDS {
+            let Some(within) = first_answer_within(id) else {
+                continue;
+            };
+            // Right after it started, it has not answered yet: never "running".
+            assert_eq!(integration_health(id, &[], 1, Duration::ZERO), (IntegrationState::Starting, None, None), "{id}");
+            // Its own time has passed and nothing answered: not answering, in plain words.
+            let (state, message, _) = integration_health(id, &[], 1, within);
+            assert_eq!(state, IntegrationState::Retrying, "{id}");
+            assert_eq!(message.as_deref(), Some("Could not connect: the device did not answer in time"), "{id}");
+        }
+        // One of two devices answered and the other never did: says so once the time is up.
+        let up = HealthReport::running("a");
+        let within = first_answer_within("tplink").expect("tplink reaches devices");
+        let (state, message, _) = integration_health("tplink", std::slice::from_ref(&up), 2, within);
+        assert_eq!(state, IntegrationState::Running);
+        assert!(message.is_some_and(|m| m.starts_with("1 of 2 devices is not answering")));
     }
 
     #[test]

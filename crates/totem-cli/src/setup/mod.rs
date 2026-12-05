@@ -354,9 +354,11 @@ fn status_words(verb: &str, status: &IntegrationStatus) -> String {
     match status.state {
         IntegrationState::Running if detail.is_empty() => format!("{verb} {name}. It is running."),
         IntegrationState::Running => format!("{verb} {name}. It is running: {detail}."),
-        IntegrationState::Starting => {
-            format!("{verb} {name}. It is starting; run `totem integrations` in a moment to check it.")
-        }
+        // Nothing it reaches has answered yet: say only that, never that it is running.
+        IntegrationState::Starting => format!(
+            "{verb} {name}; waiting for its first answer. Run `totem integrations` in a moment to see \
+             whether it answered."
+        ),
         IntegrationState::Stopped => format!("{verb} {name}. It is turned off."),
         IntegrationState::Failed | IntegrationState::Retrying | IntegrationState::Unknown => {
             let why = if detail.is_empty() { String::new() } else { format!(": {detail}") };
@@ -990,6 +992,9 @@ mod tests {
         let retrying = status_words("Added", &status(IntegrationState::Retrying, Some("Could not connect.")));
         assert!(retrying.starts_with("Added Weather, but it is not working yet: Could not connect."), "{retrying}");
         assert_eq!(status_words("Turned off", &status(IntegrationState::Stopped, None)), "Turned off Weather. It is turned off.");
+        let waiting = status_words("Added", &status(IntegrationState::Starting, None));
+        assert!(waiting.starts_with("Added Weather; waiting for its first answer."), "{waiting}");
+        assert!(!waiting.contains("running"), "{waiting}");
     }
 
     #[test]

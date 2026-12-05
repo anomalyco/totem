@@ -1704,7 +1704,7 @@ impl DaemonRuntime {
             health: health_inbox,
             tasks: StdMutex::new(BTreeMap::new()),
             mounted: mounted_rx,
-            principals: started_principals,
+            principals: Arc::clone(&started_principals),
         });
 
         // The app's integration routes, and the found-on-network table they read.
@@ -1769,7 +1769,22 @@ impl DaemonRuntime {
         )
         .await;
         for (id, status) in board_rx.borrow().iter() {
-            if status.state == IntegrationState::Running {
+            // Started: its parts run, whether or not what it reaches has answered yet.
+            let parts_run = || {
+                started_principals.lock().is_ok_and(|started| {
+                    started.get(id.as_str()).is_some_and(|principals| {
+                        principals
+                            .iter()
+                            .any(|principal| matches!(supervisor.status(principal), Some(AdapterStatus::Running)))
+                    })
+                })
+            };
+            let started = match status.state {
+                IntegrationState::Running | IntegrationState::Starting => true,
+                IntegrationState::Retrying => parts_run(),
+                _ => false,
+            };
+            if started {
                 if let Some(known) = integration_ids.iter().find(|known| **known == id.as_str()) {
                     enabled_adapters.push(known);
                 }

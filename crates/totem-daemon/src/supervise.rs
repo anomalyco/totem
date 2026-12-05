@@ -220,8 +220,13 @@ pub async fn supervise_integration(
                 // Alive is not the same as working: what the integration reports about its
                 // own connections decides what people see while its task runs.
                 let parts = attempt.principals.len();
-                let (state, message, retry_at) =
-                    integration_health(id, &reports_for(&health, &attempt.principals), parts);
+                let started = tokio::time::Instant::now();
+                let (state, message, retry_at) = integration_health(
+                    id,
+                    &reports_for(&health, &attempt.principals),
+                    parts,
+                    started.elapsed(),
+                );
                 update_board(&board, id, state, message.clone(), retry_at);
                 // After a failure, it is working again only once it stays up as long as the
                 // backoff takes to reset: a restart that fails again at once is the same failure
@@ -231,7 +236,6 @@ pub async fn supervise_integration(
                 if !recovering {
                     log_health(name, state, message.as_deref(), &mut last_logged);
                 }
-                let started = tokio::time::Instant::now();
                 let mut tick = tokio::time::interval(WATCH_INTERVAL);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let failure = loop {
@@ -240,8 +244,12 @@ pub async fn supervise_integration(
                             if let Some(message) = first_failure(&supervisor, &attempt.principals) {
                                 break Some(message);
                             }
-                            let (state, message, retry_at) =
-                                integration_health(id, &reports_for(&health, &attempt.principals), parts);
+                            let (state, message, retry_at) = integration_health(
+                                id,
+                                &reports_for(&health, &attempt.principals),
+                                parts,
+                                started.elapsed(),
+                            );
                             let changed = set_board_if_changed(&board, id, state, message.clone(), retry_at);
                             if changed || (recovering && started.elapsed() >= BACKOFF_RESET_AFTER) {
                                 log_health(name, state, message.as_deref(), &mut last_logged);
@@ -708,8 +716,9 @@ mod tests {
                 })
             })
         };
+        // An integration that reaches nothing: working once started, so the test is about dying.
         let task = tokio::spawn(supervise_integration(
-            "mqtt",
+            "helpers",
             start,
             Arc::clone(&supervisor),
             board_tx,
@@ -717,7 +726,7 @@ mod tests {
             stop_rx,
         ));
 
-        let state_of = |board: &StatusBoard| board.get("mqtt").map(|status| status.state);
+        let state_of = |board: &StatusBoard| board.get("helpers").map(|status| status.state);
         board_rx
             .wait_for(|board| state_of(board) == Some(IntegrationState::Running))
             .await
@@ -726,7 +735,7 @@ mod tests {
             .wait_for(|board| state_of(board) == Some(IntegrationState::Retrying))
             .await
             .expect("retrying")
-            .get("mqtt")
+            .get("helpers")
             .cloned()
             .expect("status");
         assert_eq!(
@@ -803,7 +812,7 @@ mod tests {
             })
         };
         let task = tokio::spawn(supervise_integration(
-            "lifx",
+            "sun",
             start,
             Arc::clone(&supervisor),
             board_tx,
@@ -811,7 +820,7 @@ mod tests {
             stop_rx,
         ));
         board_rx
-            .wait_for(|board| board.get("lifx").map(|s| s.state) == Some(IntegrationState::Running))
+            .wait_for(|board| board.get("sun").map(|s| s.state) == Some(IntegrationState::Running))
             .await
             .expect("running");
         assert_eq!(supervisor.status(&principal), Some(AdapterStatus::Running));
@@ -826,7 +835,7 @@ mod tests {
             "the integration's Adapter must not outlive it"
         );
         assert_eq!(
-            board_rx.borrow().get("lifx").map(|s| s.state),
+            board_rx.borrow().get("sun").map(|s| s.state),
             Some(IntegrationState::Stopped)
         );
     }
