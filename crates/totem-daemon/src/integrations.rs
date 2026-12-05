@@ -448,6 +448,10 @@ pub fn plain_failure(raw: &str) -> String {
         ("address already in use", "Its network port is already in use by another program"),
         ("unauthorized", "The device refused the saved sign-in"),
         ("403 forbidden", "The device refused the saved sign-in"),
+        ("holds no sealed", MISSING_SAVED_KEY_FAILURE),
+        ("credentials_unavailable", MISSING_SAVED_KEY_FAILURE),
+        ("credential could not be resolved", MISSING_SAVED_KEY_FAILURE),
+        ("error sending request", "Could not reach the device: the request to it failed"),
     ];
     for (needle, sentence) in known {
         if lower.contains(needle) {
@@ -466,6 +470,10 @@ pub fn plain_failure(raw: &str) -> String {
 /// Shown for a key-carrying integration pointed at an address outside the home network.
 pub const ADDRESS_NOT_LOCAL_FAILURE: &str =
     "Its address is not on your home network, so the hub will not send its saved key there. Use the device's address on your home network, like 192.168.1.20";
+
+/// Shown when a password or key an integration needs is not in the hub's vault.
+pub const MISSING_SAVED_KEY_FAILURE: &str =
+    "A password or key it needs is not in the hub's vault. Enter it again in the integration's settings, or, when it is set in totem.toml, save it with `totemd vault seal-secret`";
 
 /// Shown when a failure only has internal wording to offer.
 pub const UNREADABLE_FAILURE: &str =
@@ -827,6 +835,27 @@ mod tests {
             (IntegrationState::Running, Some("Some lights are not answering".to_string()), None)
         );
         assert_eq!(running_health(&[up], 1), (IntegrationState::Running, None, None));
+    }
+
+    #[test]
+    fn a_missing_saved_key_or_a_failed_request_reads_plainly_and_says_what_to_do() {
+        for raw in [
+            "adapter 'meross' failed: handler error (credentials_unavailable): the declared secret handle holds no sealed Meross device key",
+            "The declared alarm user pin_secret_handle holds no sealed PIN",
+            "The declared access_code_handle holds no sealed access code",
+            "Unifi credential could not be resolved",
+        ] {
+            let plain = plain_failure(raw);
+            assert_eq!(plain, MISSING_SAVED_KEY_FAILURE, "{raw}");
+        }
+        for raw in [
+            "Http transport error: error sending request",
+            "adapter 'tv' failed: transport error: Http transport error: error sending request for url",
+        ] {
+            let plain = plain_failure(raw);
+            assert_eq!(plain, "Could not reach the device: the request to it failed", "{raw}");
+        }
+        assert!(!reads_internal(MISSING_SAVED_KEY_FAILURE));
     }
 
     #[test]
