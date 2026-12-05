@@ -208,9 +208,76 @@ fn refusal(resp: &RequestResponse) -> Option<Problem> {
                 format!("The hub stopped this request to {path} because it would repeat itself."),
             ),
         }),
-        EventKind::Response { .. } => {
-            Refusal::of(&resp.outcome.payload).map(|r| Problem::failed(r.code(), r.message(path)))
-        }
+        EventKind::Response { .. } => Refusal::of(&resp.outcome.payload).map(|r| {
+            // A developer sees the integration's own reason too: it is what to fix.
+            let message = match integration_reason(&resp.outcome.payload) {
+                Some(reason) => format!("{} The integration said: {reason}.", r.message(path)),
+                None => r.message(path),
+            };
+            Problem::failed(r.code(), message)
+        }),
         _ => None,
+    }
+}
+
+/// The reason an integration gave for refusing, without the wrapper it was sent in
+/// (`handler error (unknown_option): ...`), on one line and kept short.
+fn integration_reason(payload: &serde_json::Value) -> Option<String> {
+    let raw = payload.get("message").and_then(serde_json::Value::as_str)?;
+    let reason = match raw.split_once("): ") {
+        Some((head, rest)) if head.starts_with("handler error (") => rest,
+        _ => raw,
+    };
+    let reason: String = reason
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect::<String>()
+        .trim()
+        .trim_end_matches('.')
+        .to_owned();
+    Some(crate::format::sanitize_terminal(&reason)).filter(|r| !r.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use totem_protocol::{CorrelationId, Event, Origin, Path, PrincipalId, SchemaName, ThingId};
+
+    fn answered(payload: serde_json::Value) -> RequestResponse {
+        let request = Event::request(
+            ThingId::mint(),
+            Path::new("/helpers/house-mode").unwrap(),
+            SchemaName::parse("helper.select.request@1").unwrap(),
+            json!({}),
+            1_000,
+            PrincipalId::root(),
+            Origin::Human,
+        );
+        let outcome = Event::response_to(
+            &request,
+            SchemaName::parse("adapter.error@1").unwrap(),
+            payload,
+            PrincipalId::root(),
+            Origin::Adapter,
+        );
+        RequestResponse { correlation_id: CorrelationId::mint(), outcome }
+    }
+
+    #[test]
+    fn a_refused_developer_request_says_the_integrations_own_reason() {
+        let problem = refusal(&answered(json!({
+            "ok": false,
+            "code": "unknown_option",
+            "message": "handler error (unknown_option): option 'holiday' is not one of the allowed options"
+        })))
+        .expect("a refusal");
+        assert!(
+            problem.message.ends_with("The integration said: option 'holiday' is not one of the allowed options."),
+            "{}",
+            problem.message
+        );
+        assert!(!problem.message.contains("handler error"), "{}", problem.message);
     }
 }
