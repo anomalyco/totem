@@ -1037,6 +1037,11 @@ pub enum Msg {
         approved: bool,
     },
     TransportOffline(HubError),
+    /// The request on its way for a device got its answer or failed; the device's next
+    /// change, if one is waiting, goes now (see [`crate::send_order`]).
+    RequestSettled {
+        path: String,
+    },
     RequestFailed {
         message: String,
         rollback: Option<OptimisticRollback>,
@@ -1097,6 +1102,8 @@ pub struct State {
     /// The bus answers a denied request with a synthetic rejection event whose schema is
     /// `request.rejected@1`, not the schema that was requested, so the key is the path alone.
     pub inflight_rollbacks: BTreeMap<String, Vec<OptimisticRollback>>,
+    /// Devices with a change on its way, and their next changes waiting their turn.
+    pub device_sends: crate::send_order::DeviceSends,
     /// Armed two-step lock confirmation, if any.
     pub lock_confirm: Option<LockConfirm>,
     /// Armed two-step cover confirmation, if any.
@@ -1253,6 +1260,7 @@ impl State {
             drag_origin: BTreeMap::new(),
             pending_sets: BTreeMap::new(),
             inflight_rollbacks: BTreeMap::new(),
+            device_sends: BTreeMap::new(),
             lock_confirm: None,
             cover_confirm: None,
             things: bundle.things,
@@ -1843,6 +1851,15 @@ impl State {
 
 /// Pure state transition function: mutates `state` and returns any transport [`Effect`]s to run.
 pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
+    // A device's changes reach the hub one at a time, in the order they were made.
+    if let Msg::RequestSettled { path } = &msg {
+        return crate::send_order::settled(&mut state.device_sends, path).into_iter().collect();
+    }
+    let effects = update_unordered(state, msg);
+    crate::send_order::order(&mut state.device_sends, effects)
+}
+
+fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
     tick_pending(state);
     tick_lock_confirm(state);
     tick_cover_confirm(state);
@@ -3616,6 +3633,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             }
             Vec::new()
         }
+        Msg::RequestSettled { .. } => Vec::new(),
         Msg::RequestFailed {
             message,
             rollback,
