@@ -59,7 +59,7 @@ use super::zcl::{self, IasZoneKind};
 pub const SWITCH_SCHEMA_TAG: &str = "switch@1";
 /// Schema tag of a normalized brightness thing (`{"level": 0.0..=1.0}`).
 pub const BRIGHTNESS_SCHEMA_TAG: &str = "brightness@1";
-/// Schema tag of a colour thing (`{"hue": 0..=360, "saturation": 0..=100}`).
+/// Schema tag of a colour thing (`{"hue": 0..=360, "saturation": 0.0..=1.0}`).
 pub const COLOR_SCHEMA_TAG: &str = "color@1";
 /// Schema tag of a colour-temperature thing (`{"kelvin": <u32>, "mireds": <u32>}`).
 pub const COLOR_TEMP_SCHEMA_TAG: &str = "color_temp@1";
@@ -1617,9 +1617,10 @@ fn color_state(fields: &BTreeMap<String, Value>) -> Option<Value> {
                 out.insert("hue".to_string(), json!(round1(hue.clamp(0.0, 360.0))));
             }
             if let Some(saturation) = saturation {
+                // The bridge counts saturation in percent; `color@1` counts 0.0 to 1.0.
                 out.insert(
                     "saturation".to_string(),
-                    json!(round1(saturation.clamp(0.0, 100.0))),
+                    json!(round3(saturation.clamp(0.0, 100.0) / 100.0)),
                 );
             }
             return Some(Value::Object(out));
@@ -1636,8 +1637,9 @@ fn color_state(fields: &BTreeMap<String, Value>) -> Option<Value> {
     Some(hue_saturation_payload(xy_to_hue_saturation(x, y)))
 }
 
-fn hue_saturation_payload((hue, saturation): (f64, f64)) -> Value {
-    json!({ "hue": hue, "saturation": saturation })
+/// The `color@1` payload of a hue and a saturation percent.
+fn hue_saturation_payload((hue, saturation_percent): (f64, f64)) -> Value {
+    json!({ "hue": hue, "saturation": round3(saturation_percent / 100.0) })
 }
 
 /// Converts CIE 1931 chromaticity coordinates into hue degrees and saturation percent.
@@ -1878,10 +1880,11 @@ fn encode_capability_command(
                 color.insert("hue".to_string(), json!(round1(hue)));
             }
             if let Some(saturation) = saturation {
-                if !(0.0..=100.0).contains(&saturation) {
-                    return Err(unsupported("saturation must be within 0.0..=100.0"));
+                // `color@1` counts saturation from 0.0 to 1.0; the bridge counts percent.
+                if !(0.0..=1.0).contains(&saturation) {
+                    return Err(unsupported("saturation must be within 0.0..=1.0"));
                 }
-                color.insert("saturation".to_string(), json!(round1(saturation)));
+                color.insert("saturation".to_string(), json!(round1(saturation * 100.0)));
             }
             Ok(json!({ "color": Value::Object(color) }))
         }
@@ -2400,7 +2403,8 @@ mod tests {
         );
         assert_eq!(
             capability_state(ZigbeeCapability::Color, &fields),
-            Some(json!({ "hue": 120.0, "saturation": 50.0 }))
+            Some(json!({ "hue": 120.0, "saturation": 0.5 })),
+            "the bridge's percent is the shared 0.0 to 1.0"
         );
 
         let mut fields = BTreeMap::new();

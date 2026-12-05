@@ -210,6 +210,41 @@ pub fn blind_schema() -> Schema {
     )
 }
 
+/// Canonical schema name for `color@1` (a light's colour as hue and saturation).
+pub fn color() -> SchemaName {
+    SchemaName::parse("color@1").expect("static schema valid")
+}
+
+/// Descriptor for `color@1` (retained, `SafetyClass::Standard`).
+///
+/// One scale for every integration: `hue` in degrees `0.0..=360.0` and `saturation` from
+/// `0.0` (white) to `1.0` (full colour), like `brightness@1`'s level. An integration whose
+/// device counts saturation in percent, in a byte or as CIE `xy` converts at its own edge, so
+/// the app's colour controls, routines and Apple Home send and read this scale only. An
+/// integration that also knows the RGB triple may add `r`, `g` and `b` (`0..=255`).
+///
+/// A request carries `hue` and `saturation`; one of them alone keeps the other as it is,
+/// where the integration can.
+pub fn color_schema() -> Schema {
+    let channel = json!({ "type": "integer", "minimum": 0, "maximum": 255 });
+    Schema::new(
+        color(),
+        json!({
+            "type": "object",
+            "properties": {
+                "hue": { "type": "number", "minimum": 0.0, "maximum": 360.0 },
+                "saturation": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                "r": channel,
+                "g": channel,
+                "b": channel
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Light colour: hue in degrees and saturation from 0.0 to 1.0")
+}
+
 /// Descriptor for `switch@1` (retained, `SafetyClass::Standard`).
 pub fn switch_schema() -> Schema {
     Schema::new(
@@ -885,6 +920,7 @@ pub fn shared_reading_schemas() -> Vec<Schema> {
         battery_schema(),
         lock_schema(),
         blind_schema(),
+        color_schema(),
     ]
 }
 

@@ -693,12 +693,10 @@ fn light_view(f: &DeviceFacts<'_>) -> LightView {
         .or_else(|| f64_at(ct, "mireds").filter(|m| *m > 0.0).map(|m| 1_000_000.0 / m))
         .map(|k| k.round() as u32);
     let c = f.get("color@1");
+    // `color@1` is one scale for every integration: saturation 0.0 to 1.0.
     let color = match (f64_at(c, "hue"), f64_at(c, "saturation")) {
-        (Some(h), Some(s)) => Some((h.clamp(0.0, 360.0), normalize_fraction(s))),
-        _ => match (f64_at(c, "h"), f64_at(c, "s")) {
-            (Some(h), Some(s)) => Some((h.clamp(0.0, 360.0), normalize_fraction(s))),
-            _ => None,
-        },
+        (Some(h), Some(s)) => Some((h.clamp(0.0, 360.0), s.clamp(0.0, 1.0))),
+        _ => None,
     };
     LightView {
         on: bool_at(f.get("switch@1"), "on"),
@@ -1609,7 +1607,7 @@ mod tests {
     }
 
     #[test]
-    fn colour_bulb_reports_white_temperature_or_colour_on_either_saturation_scale() {
+    fn colour_bulb_reports_white_temperature_or_colour_on_the_shared_scale() {
         let ct = Fixture::new(
             &["switch@1", "brightness@1", "color_temp@1", "color@1"],
             &["switch@1", "brightness@1", "color_temp@1", "color@1"],
@@ -1620,11 +1618,14 @@ mod tests {
         .view("Floor Lamp");
         assert_eq!(ct.subtitle.as_deref(), Some("On, 60%, 2700 K"));
 
-        // Tuya / Zigbee send saturation 0..=100; LIFX / Govee 0..=1.
-        for sat in [json!(80.0), json!(0.8)] {
+        // Every integration sends saturation 0.0 to 1.0; WLED adds its RGB triple.
+        for color in [
+            json!({ "hue": 230.0, "saturation": 0.8 }),
+            json!({ "hue": 230.0, "saturation": 0.8, "r": 51, "g": 82, "b": 255 }),
+        ] {
             let v = Fixture::new(&["brightness@1", "color@1"], &["brightness@1", "color@1"])
                 .with("brightness@1", json!({ "level": 1.0 }))
-                .with("color@1", json!({ "hue": 230.0, "saturation": sat }))
+                .with("color@1", color)
                 .view("Strip");
             let Detail::Light(l) = &v.detail else { panic!() };
             assert_eq!(l.color, Some((230.0, 0.8)));

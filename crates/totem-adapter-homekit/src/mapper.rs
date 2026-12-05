@@ -1867,17 +1867,19 @@ fn encode_hue(v: &Value) -> Option<Value> {
     Some(json!({ "hue": hue }))
 }
 
+/// `color@1` `saturation` (0.0..=1.0) -> HAP `Saturation` (percent).
 fn extract_saturation(v: &Value) -> Option<Value> {
     let sat = as_number(v.get("saturation").or_else(|| v.get("value")))?;
-    Some(json!(sat.clamp(0.0, 100.0)))
+    Some(json!((sat.clamp(0.0, 1.0) * 100.0).round()))
 }
 
+/// HAP `Saturation` write (percent) -> `color@1` `{"saturation": 0.0..=1.0}`.
 fn encode_saturation(v: &Value) -> Option<Value> {
     let sat = as_number(Some(v))?;
     if !(0.0..=100.0).contains(&sat) {
         return None;
     }
-    Some(json!({ "saturation": sat }))
+    Some(json!({ "saturation": sat / 100.0 }))
 }
 
 /// Extracts HAP `ColorTemperature` in mireds (HAP R2 Section 9.9, 140..=500).
@@ -4116,6 +4118,8 @@ mod tests {
 
         assert_eq!(extract_hue(&json!({ "hue": 400.0 })), Some(json!(360.0)));
         assert_eq!(extract_saturation(&json!({ "saturation": -1.0 })), Some(json!(0.0)));
+        assert_eq!(extract_saturation(&json!({ "saturation": 0.25 })), Some(json!(25.0)));
+        assert_eq!(encode_saturation(&json!(25)), Some(json!({ "saturation": 0.25 })));
 
         assert_eq!(
             extract_position_state(&json!({ "state": "opening" })),
@@ -4182,8 +4186,13 @@ mod tests {
         let mut mapper = BridgeMapper::new(BridgeMetadata::default(), ProjectionRegistry::with_builtins());
         mapper.sync_things(&tree.list());
 
-        let updates = mapper.apply_totem_event(bulb_id, &schema("color@1"), &json!({ "hue": 120.0, "saturation": 50.0 }));
+        let updates = mapper.apply_totem_event(bulb_id, &schema("color@1"), &json!({ "hue": 120.0, "saturation": 0.5 }));
         assert!(!updates.is_empty());
+        let (_, saturation_iid) = mapper.find_characteristic(bulb_id, hap_uuid::SATURATION).unwrap();
+        assert!(
+            updates.iter().any(|(_, iid, value)| *iid == saturation_iid && *value == json!(50.0)),
+            "the shared 0.5 is Apple Home's 50 percent: {updates:?}"
+        );
         let (_, hue_iid) = mapper.find_characteristic(bulb_id, hap_uuid::HUE).unwrap();
         assert!(updates.iter().any(|(aid, iid, value)| *aid
             == mapper.aid_for_thing(bulb_id).unwrap()

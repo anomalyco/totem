@@ -388,20 +388,7 @@ pub fn outlet_schema() -> Schema {
 /// Descriptor for `color@1` (retained, [`SafetyClass::Standard`]).
 #[must_use]
 pub fn color_schema() -> Schema {
-    Schema::new(
-        SchemaName::parse("color@1").expect("static color@1 schema name is valid"),
-        serde_json::json!({
-            "type": "object",
-            "required": ["hue", "saturation"],
-            "properties": {
-                "hue": { "type": "number", "minimum": 0.0, "maximum": 360.0 },
-                "saturation": { "type": "number", "minimum": 0.0, "maximum": 100.0 }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized hue in degrees and saturation in percent")
+    totem_adapter_sdk::schemas::color_schema()
 }
 
 /// Descriptor for `fan@1` (retained, [`SafetyClass::Standard`]).

@@ -92,7 +92,6 @@ pub fn target_for<'a>(s: &'a State, thing: &'a ThingRecord) -> Target<'a> {
     Target {
         accepted: &thing.schemas_accepted,
         own: facts.own,
-        saturation_max: descriptor_max(s, "color@1", "saturation"),
         volume_max: descriptor_max(s, "media_player@1", "volume"),
     }
 }

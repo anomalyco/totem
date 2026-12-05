@@ -14,7 +14,6 @@
 //! future barrier surface cannot be mounted as standard by accident.
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use totem_adapter_sdk::schemas::{brightness_schema, color_temp_schema, switch_schema};
 use totem_adapter_sdk::TypedSchema;
 use totem_adapter_sdk::totem_core::{SafetyClass, Schema, SchemaName};
@@ -49,20 +48,7 @@ pub fn color() -> SchemaName {
 /// Descriptor for `color@1` (retained, [`SafetyClass::Standard`]).
 #[must_use]
 pub fn color_schema() -> Schema {
-    Schema::new(
-        color(),
-        json!({
-            "type": "object",
-            "required": ["hue", "saturation"],
-            "properties": {
-                "hue": { "type": "number", "minimum": 0.0, "maximum": 360.0 },
-                "saturation": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized hue in degrees [0.0, 360.0) and saturation in [0.0, 1.0]")
+    totem_adapter_sdk::schemas::color_schema()
 }
 
 /// Payload for `color@1`.

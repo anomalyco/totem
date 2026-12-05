@@ -730,21 +730,10 @@ pub fn motion_schema() -> Schema {
 /// Descriptor for `color@1` (retained, `SafetyClass::Standard`).
 ///
 /// Projected from the HAP `Lightbulb` service (`43`) `Hue` (`13`, arcdegrees
-/// 0..=360) and `Saturation` (`2F`, percentage 0..=100) characteristics.
+/// 0..=360) and `Saturation` (`2F`, percentage 0..=100) characteristics; the shared
+/// definition counts saturation from 0.0 to 1.0, so it is converted here.
 pub fn color_schema() -> Schema {
-    Schema::new(
-        color(),
-        json!({
-            "type": "object",
-            "properties": {
-                "hue": { "type": "number", "minimum": 0.0, "maximum": 360.0 },
-                "saturation": { "type": "number", "minimum": 0.0, "maximum": 100.0 }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized hue/saturation colour state and control")
+    totem_adapter_sdk::schemas::color_schema()
 }
 
 /// Descriptor for `fan@1` (retained, `SafetyClass::Standard`).
@@ -1127,7 +1116,7 @@ pub enum WriteEncoder {
     Brightness,
     /// `color@1` `{ hue }` -> HAP `Hue` float arcdegrees 0..=360.
     ColorHue,
-    /// `color@1` `{ saturation }` -> HAP `Saturation` float percentage 0..=100.
+    /// `color@1` `{ saturation }` (0.0..=1.0) -> HAP `Saturation` float percentage 0..=100.
     ColorSaturation,
     /// `color_temp@1` `{ mireds }` or `{ kelvin }` -> HAP `ColorTemperature` mireds.
     ColorTemperature,
@@ -1215,8 +1204,9 @@ impl WriteEncoder {
                 Some(json!(hue.clamp(0.0, 360.0)))
             }
             Self::ColorSaturation => {
+                // `color@1` counts 0.0 to 1.0; HAP `Saturation` counts percent.
                 let saturation = payload.get("saturation").and_then(as_number)?;
-                Some(json!(saturation.clamp(0.0, 100.0)))
+                Some(json!((saturation.clamp(0.0, 1.0) * 100.0).round()))
             }
             Self::ColorTemperature => Some(json!(color_temperature_mireds(payload)?)),
             Self::LockTarget => {
@@ -1367,7 +1357,7 @@ impl WriteEncoder {
                 let saturation = payload
                     .get("saturation")
                     .and_then(as_number)?
-                    .clamp(0.0, 100.0);
+                    .clamp(0.0, 1.0);
                 Some(json!({ "saturation": saturation }))
             }
             Self::ColorTemperature => {
@@ -1727,9 +1717,10 @@ impl Projection {
                     object.insert("hue".to_string(), json!(hue.clamp(0.0, 360.0)));
                 }
                 if let Some(saturation) = get(FieldRole::Saturation).and_then(as_number) {
+                    // HAP `Saturation` is a percent; `color@1` counts 0.0 to 1.0.
                     object.insert(
                         "saturation".to_string(),
-                        json!(saturation.clamp(0.0, 100.0)),
+                        json!(percent_to_fraction(saturation)),
                     );
                 }
                 if object.is_empty() {
@@ -5094,7 +5085,7 @@ mod tests {
         let updates = projection.initial_updates();
         assert_eq!(
             fact(&updates, &color()).payload,
-            json!({ "hue": 120.0, "saturation": 80.0 })
+            json!({ "hue": 120.0, "saturation": 0.8 })
         );
         // 250 mireds -> 4000 K.
         assert_eq!(
@@ -5118,6 +5109,15 @@ mod tests {
         assert_eq!(items[0]["value"], json!(360.0));
         assert_eq!(items[1]["iid"], json!(12));
         assert_eq!(items[1]["value"], json!(0.0));
+
+        let plan = projection
+            .write_plan(&path, &color(), &json!({ "hue": 30.0, "saturation": 0.8 }))
+            .expect("colour write");
+        assert_eq!(
+            plan.body["characteristics"][1]["value"],
+            json!(80.0),
+            "the shared 0.8 is HAP's 80 percent"
+        );
 
         // A hue-only write skips `Saturation` and must be reported as incomplete so
         // the caller never echoes a partial retained Fact.

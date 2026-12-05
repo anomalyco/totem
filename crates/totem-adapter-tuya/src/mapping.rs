@@ -25,7 +25,7 @@
 //!
 //! A reading outside its scale is dropped rather than published, and a command outside a schema's
 //! documented range is refused rather than quietly reinterpreted. `brightness@1` normalizes to
-//! `0.0..=1.0`, `color@1` carries hue in degrees and saturation in percent, `color_temp@1` carries
+//! `0.0..=1.0`, `color@1` carries hue in degrees and saturation from 0.0 to 1.0, `color_temp@1` carries
 //! kelvin, `blind@1` normalizes position and tilt to `0.0..=1.0` (1.0 fully open), `fan@1` carries `on` plus a
 //! speed in percent, and `power@1` carries watts.
 //!
@@ -71,7 +71,7 @@ pub enum TotemSurface {
     Outlet,
     /// `brightness@1`: `{"level": 0.0..=1.0}`.
     Brightness,
-    /// `color@1`: `{"hue": 0..=360, "saturation": 0..=100}`.
+    /// `color@1`: `{"hue": 0..=360, "saturation": 0.0..=1.0}`.
     Color,
     /// `color_temp@1`: `{"kelvin": 1000..=20000}`.
     ColorTemp,

@@ -110,7 +110,8 @@ use totem_adapter_sdk::pure::{AlgebraError, HttpSpec, SchemaTag, ThingDelta, Thi
 pub const SWITCH_SCHEMA_TAG: &str = "switch@1";
 /// Schema tag of a normalized brightness reading (`{"level": 0.0..=1.0}`).
 pub const BRIGHTNESS_SCHEMA_TAG: &str = "brightness@1";
-/// Schema tag of an RGB/HSV colour (`{"r":..,"g":..,"b":..}` plus `h`, `s`, `v`).
+/// Schema tag of a colour: the shared `{"hue": 0..=360, "saturation": 0..=1}` plus the RGB
+/// triple WLED keeps (`r`, `g`, `b`).
 pub const COLOR_SCHEMA_TAG: &str = "color@1";
 /// Schema tag of a normalized colour temperature (`{"kelvin": <integer>}`).
 pub const COLOR_TEMP_SCHEMA_TAG: &str = "color_temp@1";
@@ -390,6 +391,14 @@ pub struct WledCommand {
     /// Requested blue channel (`0..=255`), for [`WledAspect::Color`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub b: Option<u8>,
+    /// Requested hue in degrees (`0.0..=360.0`), the shared `color@1` field, for
+    /// [`WledAspect::Color`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hue: Option<f64>,
+    /// Requested saturation (`0.0..=1.0`), the shared `color@1` field, for
+    /// [`WledAspect::Color`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saturation: Option<f64>,
     /// Requested hue (`0.0..=360.0`), for [`WledAspect::Color`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub h: Option<f64>,
@@ -1066,7 +1075,11 @@ impl WledCodec {
                 patch.insert("bri".to_string(), json!(bri_from_level(level)?));
             }
             WledAspect::Color => {
-                reject_all_except(cmd, &["r", "g", "b", "h", "s", "v"], "a colour command")?;
+                reject_all_except(
+                    cmd,
+                    &["r", "g", "b", "hue", "saturation", "h", "s", "v"],
+                    "a colour command",
+                )?;
                 let colour = colour_from_command(cmd)?;
                 patch.insert("col".to_string(), json!([colour.to_vec()]));
             }
@@ -1464,16 +1477,16 @@ fn read_effect(fx: Option<&Value>, pal: Option<&Value>) -> Option<Value> {
     Some(Value::Object(payload))
 }
 
-/// Builds the `color@1` payload of one RGB triple.
+/// Builds the `color@1` payload of one RGB triple: the shared hue and saturation, plus the
+/// triple itself.
 fn colour_value(rgb: [u8; 3]) -> Value {
-    let (h, s, v) = rgb_to_hsv(rgb);
+    let (hue, saturation, _value) = rgb_to_hsv(rgb);
     json!({
+        "hue": hue,
+        "saturation": saturation,
         "r": rgb[0],
         "g": rgb[1],
         "b": rgb[2],
-        "h": h,
-        "s": s,
-        "v": v,
     })
 }
 
@@ -1505,12 +1518,14 @@ fn patch_with_id(id: u32, mut patch: Map<String, Value>) -> Value {
 
 /// Rejects every command field that does not belong to the aspect being encoded.
 fn reject_all_except(cmd: &WledCommand, allowed: &[&str], what: &str) -> Result<(), AlgebraError> {
-    let present: [(&str, bool); 12] = [
+    let present: [(&str, bool); 14] = [
         ("on", cmd.on.is_some()),
         ("level", cmd.level.is_some()),
         ("r", cmd.r.is_some()),
         ("g", cmd.g.is_some()),
         ("b", cmd.b.is_some()),
+        ("hue", cmd.hue.is_some()),
+        ("saturation", cmd.saturation.is_some()),
         ("h", cmd.h.is_some()),
         ("s", cmd.s.is_some()),
         ("v", cmd.v.is_some()),
@@ -1529,11 +1544,23 @@ fn reject_all_except(cmd: &WledCommand, allowed: &[&str], what: &str) -> Result<
 
 /// Reads the RGB triple a colour command asks for.
 ///
-/// Either all three channels or all three HSV components must be present, never a mixture: a
-/// command carrying both would silently lose one of them.
+/// Either all three channels, the shared `hue` and `saturation` (at full value: brightness is
+/// its own thing), or all three HSV components must be present, never a mixture: a command
+/// carrying more than one would silently lose one of them.
 fn colour_from_command(cmd: &WledCommand) -> Result<[u8; 3], AlgebraError> {
     let rgb = (cmd.r, cmd.g, cmd.b);
-    let hsv = (cmd.h, cmd.s, cmd.v);
+    let shared = (cmd.hue, cmd.saturation);
+    let hsv = match shared {
+        (None, None) => (cmd.h, cmd.s, cmd.v),
+        (Some(hue), Some(saturation)) if (cmd.h, cmd.s, cmd.v) == (None, None, None) => {
+            (Some(hue), Some(saturation), Some(1.0))
+        }
+        _ => {
+            return Err(unsupported(
+                "a colour command carries 'hue' and 'saturation' together, and nothing else",
+            ))
+        }
+    };
 
     match (rgb, hsv) {
         ((Some(r), Some(g), Some(b)), (None, None, None)) => Ok([r, g, b]),
@@ -1857,7 +1884,7 @@ mod tests {
                 ("strip/preset".to_string(), json!({ "preset": 3 })),
                 (
                     "strip/color".to_string(),
-                    json!({ "r": 255, "g": 160, "b": 0, "h": 37.65, "s": 1.0, "v": 1.0 })
+                    json!({ "hue": 37.65, "saturation": 1.0, "r": 255, "g": 160, "b": 0 })
                 ),
                 ("strip/color_temp".to_string(), json!({ "kelvin": 4241 })),
                 (
@@ -1868,7 +1895,7 @@ mod tests {
                 ("seg/0/brightness".to_string(), json!({ "level": 1.0 })),
                 (
                     "seg/0/color".to_string(),
-                    json!({ "r": 255, "g": 160, "b": 0, "h": 37.65, "s": 1.0, "v": 1.0 })
+                    json!({ "hue": 37.65, "saturation": 1.0, "r": 255, "g": 160, "b": 0 })
                 ),
                 ("seg/0/color_temp".to_string(), json!({ "kelvin": 4241 })),
                 (
@@ -1882,7 +1909,7 @@ mod tests {
                 ),
                 (
                     "seg/1/color".to_string(),
-                    json!({ "r": 0, "g": 0, "b": 255, "h": 240.0, "s": 1.0, "v": 1.0 })
+                    json!({ "hue": 240.0, "saturation": 1.0, "r": 0, "g": 0, "b": 255 })
                 ),
                 ("seg/1/color_temp".to_string(), json!({ "kelvin": 2000 })),
                 (
@@ -1954,7 +1981,7 @@ mod tests {
     }
 
     #[test]
-    fn colour_is_projected_as_rgb_and_hsv() {
+    fn colour_is_projected_as_hue_saturation_and_rgb() {
         let codec = WledCodec::new();
         let body = br#"{"on":true,"mainseg":0,"seg":[{"id":0,"col":[[12,34,56]]}]}"#;
         let (_, deltas) = decode(&codec, &WledState::default(), body);
@@ -1966,9 +1993,39 @@ mod tests {
         assert_eq!(colour["r"], json!(12));
         assert_eq!(colour["g"], json!(34));
         assert_eq!(colour["b"], json!(56));
-        assert_close(&colour["h"], 210.0, "hue");
-        assert_close(&colour["s"], 0.79, "saturation");
-        assert_close(&colour["v"], 0.22, "value");
+        assert_close(&colour["hue"], 210.0, "hue");
+        assert_close(&colour["saturation"], 0.79, "saturation");
+        assert!(colour.get("v").is_none(), "brightness is its own reading");
+    }
+
+    #[test]
+    fn a_colour_command_takes_the_shared_hue_and_saturation() {
+        let codec = WledCodec::new();
+        let state = WledState::default();
+        let command = WledCommand {
+            hue: Some(240.0),
+            saturation: Some(1.0),
+            ..WledCommand::default()
+        };
+        let patch = codec
+            .segment_patch(&state, WledAspect::Color, &command)
+            .expect("a hue and saturation are a colour");
+        assert_eq!(patch["col"], json!([[0, 0, 255]]));
+
+        let mixed = WledCommand {
+            hue: Some(240.0),
+            saturation: Some(1.0),
+            r: Some(1),
+            g: Some(2),
+            b: Some(3),
+            ..WledCommand::default()
+        };
+        assert!(codec.segment_patch(&state, WledAspect::Color, &mixed).is_err());
+        let half = WledCommand {
+            hue: Some(240.0),
+            ..WledCommand::default()
+        };
+        assert!(codec.segment_patch(&state, WledAspect::Color, &half).is_err());
     }
 
     #[test]

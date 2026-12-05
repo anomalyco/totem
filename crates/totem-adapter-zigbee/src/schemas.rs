@@ -174,23 +174,11 @@ pub fn availability() -> SchemaName {
 
 /// Descriptor for `color@1` (retained, [`SafetyClass::Standard`]).
 ///
-/// The payload is `{"hue": 0..=360, "saturation": 0..=100}`: the hue/saturation pair every
-/// other colour consumer in this workspace reads.
+/// The shared definition: `{"hue": 0..=360, "saturation": 0.0..=1.0}`. The bridge counts
+/// saturation in percent (or sends CIE `xy`); the codec converts.
 #[must_use]
 pub fn color_schema() -> Schema {
-    Schema::new(
-        color(),
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "hue": { "type": "number", "minimum": 0.0, "maximum": 360.0 },
-                "saturation": { "type": "number", "minimum": 0.0, "maximum": 100.0 }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized hue and saturation colour state and control")
+    totem_adapter_sdk::schemas::color_schema()
 }
 
 /// Descriptor for `outlet@1` (retained, [`SafetyClass::Standard`]).

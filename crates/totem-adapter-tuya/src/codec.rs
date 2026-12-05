@@ -33,7 +33,7 @@
 //! | switch | `switch@1` | `{"on": <bool>}` |
 //! | outlet | `outlet@1` | `{"on": <bool>, "in_use"?: <bool>}` |
 //! | brightness | `brightness@1` | `{"level": 0.0..=1.0}` |
-//! | color | `color@1` | `{"hue": 0..=360, "saturation": 0..=100}` |
+//! | color | `color@1` | `{"hue": 0..=360, "saturation": 0.0..=1.0}` (the device counts percent) |
 //! | color_temp | `color_temp@1` | `{"kelvin": 1000..=20000}` |
 //! | blind | `blind@1` | `{"position": 0.0..=1.0, "tilt"?: 0.0..=1.0}`, 1.0 fully open |
 //! | fan | `fan@1` | `{"on": <bool>, "speed"?: 0..=100}` |
@@ -1045,7 +1045,10 @@ pub fn surface_payload(surface: TotemSurface, view: &ChannelView) -> Option<Valu
             .level
             .map(|level| json!({ "level": f64::from(level) / 100.0 })),
         TotemSurface::Color => match (view.hue, view.saturation) {
-            (Some(hue), Some(saturation)) => Some(json!({ "hue": hue, "saturation": saturation })),
+            (Some(hue), Some(saturation)) => Some(json!({
+                "hue": hue,
+                "saturation": f64::from(saturation.min(100)) / 100.0
+            })),
             _ => None,
         },
         TotemSurface::ColorTemp => view.kelvin.map(|kelvin| json!({ "kelvin": kelvin })),
@@ -1140,9 +1143,10 @@ pub fn parse_command_payload(tag: &str, payload: &Value) -> Result<CommandPatch,
             if !(0.0..=360.0).contains(&hue) {
                 return Err(unsupported("hue must be within 0..=360".to_string()));
             }
-            let saturation = number("saturation")?;
+            // `color@1` counts saturation from 0.0 to 1.0; the device counts whole percent.
+            let saturation = number("saturation")? * 100.0;
             if !(0.0..=100.0).contains(&saturation) {
-                return Err(unsupported("saturation must be within 0..=100".to_string()));
+                return Err(unsupported("saturation must be within 0.0..=1.0".to_string()));
             }
             Ok(CommandPatch {
                 hue: Some(hue.round() as u16),
@@ -1262,7 +1266,7 @@ pub fn response_payload(surface: TotemSurface, patch: &CommandPatch) -> Value {
         }),
         TotemSurface::Color => json!({
             "hue": patch.hue.unwrap_or_default(),
-            "saturation": patch.saturation.unwrap_or_default()
+            "saturation": f64::from(patch.saturation.unwrap_or_default().min(100)) / 100.0
         }),
         TotemSurface::ColorTemp => json!({ "kelvin": patch.kelvin.unwrap_or_default() }),
         TotemSurface::Blind => {
@@ -1665,7 +1669,7 @@ mod tests {
             TuyaInput::Command {
                 key: key("channel/0"),
                 schema: schema(COLOR_SCHEMA_TAG),
-                payload: json!({ "hue": 120.0, "saturation": 100.0 }),
+                payload: json!({ "hue": 120.0, "saturation": 1.0 }),
                 now_s: 1,
             },
         );
@@ -1674,7 +1678,7 @@ mod tests {
             other => panic!("expected a send request, got {other:?}"),
         };
         assert_eq!(plan.dps[&5], DpValue::Text("00ff00".to_string()));
-        assert_eq!(plan.response, json!({ "hue": 120, "saturation": 100 }));
+        assert_eq!(plan.response, json!({ "hue": 120, "saturation": 1.0 }));
     }
 
     #[test]
@@ -1754,11 +1758,16 @@ mod tests {
 
         let patch = parse_command_payload(
             COLOR_SCHEMA_TAG,
-            &json!({ "hue": 359.6, "saturation": 100.0 }),
+            &json!({ "hue": 359.6, "saturation": 1.0 }),
         )
         .unwrap();
         assert_eq!(patch.hue, Some(360));
         assert_eq!(patch.saturation, Some(100));
+        assert!(parse_command_payload(
+            COLOR_SCHEMA_TAG,
+            &json!({ "hue": 10.0, "saturation": 80.0 })
+        )
+        .is_err(), "saturation is 0.0 to 1.0, never percent");
         assert!(parse_command_payload(
             COLOR_SCHEMA_TAG,
             &json!({ "hue": 400.0, "saturation": 1.0 })

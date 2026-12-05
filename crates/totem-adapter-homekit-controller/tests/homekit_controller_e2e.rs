@@ -1177,13 +1177,15 @@ fn build_full_demo_adapter(state: Arc<Mutex<FullDemoState>>) -> SdkResult<Adapte
     let blind_handler = move |request: RequestContext, payload: Value| {
         let state = Arc::clone(&blind_state);
         async move {
+            // The shared `blind@1` counts 0.0 fully closed to 1.0 fully open.
             let target = payload
                 .get("target_position")
-                .and_then(Value::as_u64)
+                .and_then(Value::as_f64)
+                .filter(|target| (0.0..=1.0).contains(target))
                 .ok_or_else(|| {
-                    SdkError::handler("invalid_payload", "missing integer 'target_position'")
+                    SdkError::handler("invalid_payload", "missing 'target_position' fraction")
                 })?;
-            state.lock().blind_target = Some(target);
+            state.lock().blind_target = Some((target * 100.0).round() as u64);
             let fact = json!({
                 "position": target,
                 "target_position": target,
@@ -2302,7 +2304,7 @@ async fn control_round_trips_reach_the_accessory_and_change_bridge_state() {
         controller_harness.request(
             "/homekit/lamp",
             color(),
-            json!({ "hue": 120.0, "saturation": 80.0 }),
+            json!({ "hue": 120.0, "saturation": 0.8 }),
         ),
     )
     .await
@@ -2311,10 +2313,11 @@ async fn control_round_trips_reach_the_accessory_and_change_bridge_state() {
     assert!(matches!(color_response.kind, EventKind::Response { .. }));
     assert_eq!(
         color_response.payload,
-        json!({ "hue": 120.0, "saturation": 80.0 })
+        json!({ "hue": 120.0, "saturation": 0.8 })
     );
     assert_eq!(demo_state.lock().hue, 120.0);
-    assert_eq!(demo_state.lock().saturation, 80.0);
+    // The accessory sits behind the Apple Home bridge, which speaks the same `color@1`.
+    assert_eq!(demo_state.lock().saturation, 0.8);
 
     // --- Colour temperature: kelvin -> mireds, clamped into HAP 140..=500 ---
     let kelvin_response = tokio::time::timeout(

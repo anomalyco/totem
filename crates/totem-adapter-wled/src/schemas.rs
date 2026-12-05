@@ -33,31 +33,10 @@ pub fn wled_effect() -> SchemaName {
     SchemaName::parse(EFFECT_SCHEMA_TAG).expect("static wled.effect@1 schema name is valid")
 }
 
-/// Descriptor for `color@1` (retained, [`SafetyClass::Standard`]).
-///
-/// The payload always carries `r`, `g` and `b` as `0..=255` integers plus the same colour as
-/// `h` (`0.0..=360.0`), `s` and `v` (`0.0..=1.0`), each rounded to two decimals so one colour
-/// always serialises identically.
+/// Descriptor for `color@1`: the shared definition. WLED adds the RGB triple it keeps.
 #[must_use]
 pub fn color_schema() -> Schema {
-    Schema::new(
-        color(),
-        json!({
-            "type": "object",
-            "required": ["r", "g", "b"],
-            "properties": {
-                "r": { "type": "integer", "minimum": 0, "maximum": 255 },
-                "g": { "type": "integer", "minimum": 0, "maximum": 255 },
-                "b": { "type": "integer", "minimum": 0, "maximum": 255 },
-                "h": { "type": "number", "minimum": 0.0, "maximum": 360.0 },
-                "s": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-                "v": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized RGB colour with its hue, saturation and value")
+    schemas::color_schema()
 }
 
 /// Descriptor for `wled.effect@1` (retained, [`SafetyClass::Standard`]).
@@ -155,10 +134,10 @@ mod tests {
     #[test]
     fn descriptors_declare_the_payload_bounds_the_codec_enforces() {
         let colour = color_schema();
-        assert_eq!(colour.json_schema["required"], json!(["r", "g", "b"]));
+        assert_eq!(colour, totem_adapter_sdk::schemas::color_schema());
         assert_eq!(colour.json_schema["properties"]["r"]["maximum"], json!(255));
         assert_eq!(
-            colour.json_schema["properties"]["h"]["maximum"],
+            colour.json_schema["properties"]["hue"]["maximum"],
             json!(360.0)
         );
 

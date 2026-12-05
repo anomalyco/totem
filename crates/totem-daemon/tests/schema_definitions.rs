@@ -471,12 +471,6 @@ const NOT_YET_SHARED: &[(&str, &str)] = &[
          ESPHome's button@1 is a different thing (a press the hub sends to a device, {pressed})",
     ),
     (
-        "color@1",
-        "saturation is 0 to 1 for Govee, LIFX, Meross and TP-Link and 0 to 100 for HomeKit \
-         devices, Tuya and Zigbee; WLED sends RGB. The app reads the scale from whichever \
-         definition the hub registered first",
-    ),
-    (
         "detection@1",
         "cameras register it ephemeral (live only, never stored) by default and Frigate, Nest \
          and UniFi Protect do not; one hub-wide privacy setting has to decide",

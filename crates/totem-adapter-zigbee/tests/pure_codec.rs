@@ -235,7 +235,7 @@ fn the_payload_shapes_match_the_workspace_conventions() {
     );
     assert_eq!(
         upsert(&deltas, "lamp/color"),
-        Some(&json!({ "hue": 120.0, "saturation": 50.0 }))
+        Some(&json!({ "hue": 120.0, "saturation": 0.5 }))
     );
     assert_eq!(
         upsert(&deltas, "lamp/availability"),
@@ -321,6 +321,48 @@ fn commands_round_trip_through_the_stream_adapter_trait() {
         Some(&json!({ "on": false }))
     );
     assert_eq!(next.device_count(), state.device_count());
+}
+
+#[test]
+fn a_colour_command_turns_the_shared_saturation_into_the_bridge_percent() {
+    let state = discovered(FULL_INVENTORY);
+    let published = StreamAdapter::encode_command(
+        &codec(),
+        &state,
+        &key("lamp/color"),
+        command("color@1", json!({ "hue": 200.0, "saturation": 0.8 })),
+    )
+    .expect("command encodes");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&published.payload).expect("json"),
+        json!({ "color": { "hue": 200.0, "saturation": 80.0 } })
+    );
+    assert!(
+        StreamAdapter::encode_command(
+            &codec(),
+            &state,
+            &key("lamp/color"),
+            command("color@1", json!({ "hue": 200.0, "saturation": 80.0 })),
+        )
+        .is_err(),
+        "a percent is refused, never sent as a fraction of one"
+    );
+}
+
+#[test]
+fn a_blind_moves_to_a_target_position() {
+    let state = discovered(FULL_INVENTORY);
+    let published = StreamAdapter::encode_command(
+        &codec(),
+        &state,
+        &key("blind/blind"),
+        command("blind@1", json!({ "target_position": 0.25 })),
+    )
+    .expect("command encodes");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&published.payload).expect("json"),
+        json!({ "position": 25 })
+    );
 }
 
 #[test]

@@ -171,8 +171,10 @@ fn same_reading(states: &BTreeMap<String, Value>, paths: &[&str], expected: &Val
             .unwrap_or_else(|| panic!("{path} is not in the device list: {states:#?}"));
         for (key, want) in expected.as_object().expect("expected is an object") {
             let got = state.get(key).cloned().unwrap_or(Value::Null);
+            // Fractions agree to a hundredth; degrees and the like to half a unit.
             let close = match (got.as_f64(), want.as_f64()) {
-                (Some(got), Some(want)) => (got - want).abs() <= 0.011,
+                (Some(got), Some(want)) if want.abs() <= 1.0 => (got - want).abs() <= 0.011,
+                (Some(got), Some(want)) => (got - want).abs() <= 0.5,
                 _ => got == *want,
             };
             if !close {
@@ -393,5 +395,193 @@ async fn a_blind_forty_percent_open_reads_the_same_from_every_integration() {
             "/home/homekit/blind",
         ],
         &json!({ "position": 0.4, "state": "open" }),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// color@1
+// ---------------------------------------------------------------------------
+
+/// Hue 230 degrees at 80% saturation, as an RGB triple at full value.
+const BLUE_RGB: (u8, u8, u8) = (51, 85, 255);
+
+fn first_fact<F, T>(facts: Vec<F>, pick: impl Fn(F) -> Option<T>) -> Value
+where
+    T: serde::Serialize,
+{
+    let found = facts.into_iter().find_map(pick).expect("a colour fact");
+    serde_json::to_value(found).expect("payload")
+}
+
+#[tokio::test]
+async fn a_blue_light_reads_the_same_from_every_integration() {
+    use totem_adapter_tuya::TotemSurface;
+
+    let hub = Hub::start(vec![totem_adapter_sdk::schemas::color_schema()]).await;
+    let (r, g, b) = BLUE_RGB;
+
+    // Govee: a `devStatus` reply carries the colour as RGB.
+    let govee = format!(
+        r#"{{"msg":{{"cmd":"devStatus","data":{{"onOff":1,"brightness":100,
+            "color":{{"r":{r},"g":{g},"b":{b}}},"colorTemInKelvin":0}}}}}}"#
+    );
+    let totem_adapter_govee::GoveeDatagram::Status(status) =
+        totem_adapter_govee::decode_datagram(govee.as_bytes()).expect("datagram")
+    else {
+        panic!("a status reply");
+    };
+    hub.report(
+        "/home/govee/light",
+        "color@1",
+        first_fact(totem_adapter_govee::facts(&status), |fact| match fact {
+            totem_adapter_govee::GoveeFact::Color(color) => Some(color),
+            _ => None,
+        }),
+    );
+
+    // LIFX: HSBK with hue and saturation in sixteen bits.
+    let hsbk = totem_adapter_lifx::Hsbk {
+        hue: totem_adapter_lifx::hue_degrees_to_raw(230.0),
+        saturation: totem_adapter_lifx::unit_to_raw(0.8),
+        brightness: u16::MAX,
+        kelvin: 3500,
+    };
+    hub.report(
+        "/home/lifx/light",
+        "color@1",
+        first_fact(totem_adapter_lifx::pure_codec::hsbk_facts(hsbk), |fact| match fact {
+            totem_adapter_lifx::LifxFact::Color(color) => Some(color),
+            _ => None,
+        }),
+    );
+
+    // Meross: the light's colour is one packed RGB integer.
+    let packed = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+    let meross = format!(
+        r#"{{"header":{{"namespace":"Appliance.Control.Light","method":"GETACK"}},
+            "payload":{{"light":{{"channel":0,"onoff":1,"luminance":100,"rgb":{packed}}}}}}}"#
+    );
+    let (_, effects) = totem_adapter_meross::MerossCodec::new().reduce(
+        &totem_adapter_meross::MerossState::default(),
+        totem_adapter_meross::MerossInput::Poll {
+            purpose: totem_adapter_meross::RequestPurpose::Light,
+            channel: Some(0),
+            body: meross.into_bytes(),
+        },
+    );
+    let meross = effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            totem_adapter_meross::MerossEffect::EmitFact {
+                schema, payload, ..
+            } if schema.as_str() == "color@1" => Some(payload),
+            _ => None,
+        })
+        .expect("Meross reports a colour");
+    hub.report("/home/meross/light", "color@1", meross);
+
+    // TP-Link Kasa: hue in degrees, saturation in percent.
+    let kasa = r#"{"system":{"get_sysinfo":{"model":"LB130","type":"IOT.SMARTBULB",
+        "relay_state":1,"brightness":100,"hue":230,"saturation":80,"color_temp":0,
+        "err_code":0}}}"#;
+    let (_, effects) = totem_adapter_tplink::TplinkCodec::kasa().reduce(
+        &totem_adapter_tplink::TplinkState::default(),
+        totem_adapter_tplink::TplinkInput::Poll {
+            purpose: totem_adapter_tplink::RequestPurpose::Status,
+            body: kasa.as_bytes().to_vec(),
+        },
+    );
+    let tplink = effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            totem_adapter_tplink::TplinkEffect::EmitFact {
+                schema, payload, ..
+            } if schema.as_str() == "color@1" => Some(payload),
+            _ => None,
+        })
+        .expect("TP-Link reports a colour");
+    hub.report("/home/tplink/light", "color@1", tplink);
+
+    // Tuya: the colour data point is an RGB hex string.
+    hub.report(
+        "/home/tuya/light",
+        "color@1",
+        tuya::report(
+            vec![totem_adapter_tuya::DpBinding {
+                dp: 5,
+                surface: TotemSurface::Color,
+                field: None,
+                channel: 0,
+                scale: None,
+                invert: false,
+            }],
+            &format!(r#"{{"5":"{r:02x}{g:02x}{b:02x}"}}"#),
+            "color@1",
+        ),
+    );
+
+    // Zigbee2MQTT: hue in degrees, saturation in percent.
+    let exposes = r#"[{ "type": "light", "name": "light", "property": "light", "features": [
+        { "type": "switch", "name": "state", "property": "state", "access": 7 },
+        { "type": "composite", "name": "color", "property": "color", "access": 7 } ] }]"#;
+    hub.report(
+        "/home/zigbee/light",
+        "color@1",
+        zigbee::report(
+            "lamp",
+            exposes,
+            "lamp",
+            br#"{"state":"ON","color":{"hue":230,"saturation":80}}"#.to_vec(),
+            "lamp/color",
+        ),
+    );
+
+    // HomeKit `Lightbulb`: `Hue` (13) in degrees, `Saturation` (2F) in percent.
+    hub.report(
+        "/home/homekit/light",
+        "color@1",
+        homekit::report(
+            "43",
+            json!([
+                { "iid": 9, "type": "25", "value": true, "perms": ["pr", "pw", "ev"] },
+                { "iid": 11, "type": "13", "value": 230.0, "perms": ["pr", "pw", "ev"] },
+                { "iid": 12, "type": "2F", "value": 80.0, "perms": ["pr", "pw", "ev"] }
+            ]),
+            "color@1",
+        ),
+    );
+
+    // WLED: the segment's primary colour is an RGB triple.
+    let wled = format!(r#"{{"on":true,"bri":255,"seg":[{{"id":0,"col":[[{r},{g},{b}]]}}]}}"#);
+    let (_, deltas) = totem_adapter_wled::WledCodec::new()
+        .decode_state(&totem_adapter_wled::WledState::default(), 200, wled.as_bytes())
+        .expect("WLED state");
+    let wled = deltas
+        .into_iter()
+        .find_map(|delta| match delta {
+            totem_adapter_sdk::pure::ThingDelta::Upsert { schemas, state, .. }
+                if schemas.iter().any(|tag| tag.as_str() == "color@1") =>
+            {
+                Some(state)
+            }
+            _ => None,
+        })
+        .expect("WLED reports a colour");
+    hub.report("/home/wled/light", "color@1", wled);
+
+    let states = hub.device_states().await;
+    same_reading(
+        &states,
+        &[
+            "/home/govee/light",
+            "/home/lifx/light",
+            "/home/meross/light",
+            "/home/tplink/light",
+            "/home/tuya/light",
+            "/home/zigbee/light",
+            "/home/homekit/light",
+            "/home/wled/light",
+        ],
+        &json!({ "hue": 230.0, "saturation": 0.8 }),
     );
 }
