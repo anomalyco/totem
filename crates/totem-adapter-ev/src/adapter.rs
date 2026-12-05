@@ -510,24 +510,7 @@ pub fn ev_charger_schema() -> Schema {
 /// guess. `volts` is present when the charger measures voltage.
 #[must_use]
 pub fn power_schema() -> Schema {
-    Schema::new(
-        SchemaName::parse(POWER_SCHEMA_TAG).expect("static power@1 schema name is valid"),
-        serde_json::json!({
-            "type": "object",
-            "required": ["watts"],
-            "properties": {
-                "watts": { "type": "number", "minimum": 0.0 },
-                "volts": { "type": "number", "minimum": 0.0 },
-                "amps": { "type": "number", "minimum": 0.0 },
-                "role": { "type": "string" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description(
-        "Instantaneous active power in watts, with an optional voltage and energy role",
-    )
+    totem_adapter_sdk::schemas::power_schema()
 }
 
 /// Descriptor for `energy@1` (retained, [`SafetyClass::Standard`]).
@@ -536,21 +519,7 @@ pub fn power_schema() -> Schema {
 /// `Energy.Active.Import.Register` and an OpenEVSE lifetime total both are.
 #[must_use]
 pub fn energy_schema() -> Schema {
-    Schema::new(
-        SchemaName::parse(ENERGY_SCHEMA_TAG).expect("static energy@1 schema name is valid"),
-        serde_json::json!({
-            "type": "object",
-            "required": ["kwh"],
-            "properties": {
-                "kwh": { "type": "number", "minimum": 0.0 },
-                "cumulative": { "type": "boolean", "default": true },
-                "role": { "type": "string" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Metered energy in kilowatt-hours, read as a monotonic counter")
+    totem_adapter_sdk::schemas::energy_schema()
 }
 
 /// Every schema this adapter emits and accepts.

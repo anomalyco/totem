@@ -262,36 +262,13 @@ pub fn alarm_event_schema() -> Schema {
 /// Descriptor for `contact@1` (retained, `SafetyClass::Standard`, read-only).
 #[cfg(feature = "host")]
 pub fn contact_schema() -> Schema {
-    Schema::new(
-        contact(),
-        json!({
-            "type": "object",
-            "required": ["contact", "open"],
-            "properties": {
-                "contact": { "type": "boolean" },
-                "open": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized dry-contact state (`contact` closed, `open` ajar)")
+    totem_adapter_sdk::schemas::contact_schema()
 }
 
 /// Descriptor for `motion@1` (retained, `SafetyClass::Standard`, read-only).
 #[cfg(feature = "host")]
 pub fn motion_schema() -> Schema {
-    Schema::new(
-        motion(),
-        json!({
-            "type": "object",
-            "required": ["detected"],
-            "properties": { "detected": { "type": "boolean" } }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized motion detection reading")
+    totem_adapter_sdk::schemas::motion_schema()
 }
 
 /// Descriptor for `occupancy@1` (retained, `SafetyClass::Standard`, read-only).
@@ -313,52 +290,19 @@ pub fn occupancy_schema() -> Schema {
 /// Descriptor for `smoke@1` (retained, `SafetyClass::Standard`, read-only).
 #[cfg(feature = "host")]
 pub fn smoke_schema() -> Schema {
-    Schema::new(
-        smoke(),
-        json!({
-            "type": "object",
-            "required": ["detected"],
-            "properties": { "detected": { "type": "boolean" } }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized smoke detection reading")
+    totem_adapter_sdk::schemas::smoke_schema()
 }
 
 /// Descriptor for `leak@1` (retained, `SafetyClass::Standard`, read-only).
 #[cfg(feature = "host")]
 pub fn leak_schema() -> Schema {
-    Schema::new(
-        leak(),
-        json!({
-            "type": "object",
-            "required": ["detected"],
-            "properties": { "detected": { "type": "boolean" } }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized water/gas leak detection reading")
+    totem_adapter_sdk::schemas::leak_schema()
 }
 
 /// Descriptor for `co@1` (retained, `SafetyClass::Standard`, read-only).
 #[cfg(feature = "host")]
 pub fn co_schema() -> Schema {
-    Schema::new(
-        co(),
-        json!({
-            "type": "object",
-            "properties": {
-                "detected": { "type": "boolean" },
-                "level": { "type": "number", "minimum": 0.0 },
-                "peak_level": { "type": "number", "minimum": 0.0 }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized carbon-monoxide detection and concentration reading")
+    totem_adapter_sdk::schemas::co_schema()
 }
 
 /// Descriptor for `notify.send.request@1`, byte-identical to the Notify adapter's descriptor so

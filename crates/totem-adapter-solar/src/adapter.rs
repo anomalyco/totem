@@ -439,45 +439,13 @@ fn validate_secret_handle(handle: &str) -> SdkResult<()> {
     Ok(())
 }
 
-/// The `role` vocabulary `totem-adapter-energy` accepts, spelled out so this adapter's
-/// `power@1` and `energy@1` payloads validate against the same descriptor.
-fn role_schema() -> serde_json::Value {
-    serde_json::json!({
-        "type": "string",
-        "enum": [
-            "grid_import",
-            "grid_export",
-            "grid_net",
-            "solar",
-            "battery_charge",
-            "battery_discharge",
-            "battery_net",
-            "ev_charger"
-        ]
-    })
-}
-
 /// Descriptor for `power@1` (retained, [`SafetyClass::Standard`]).
 ///
 /// The shape matches `totem-adapter-energy`'s own `power@1`, so a Fact emitted here is accepted
 /// downstream without translation.
 #[must_use]
 pub fn power_schema() -> Schema {
-    Schema::new(
-        SchemaName::parse(POWER_SCHEMA_TAG).expect("static power@1 schema name is valid"),
-        serde_json::json!({
-            "type": "object",
-            "required": ["watts"],
-            "properties": {
-                "watts": { "type": "number" },
-                "role": role_schema(),
-                "timestamp": { "type": "string", "format": "date-time" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Instantaneous electrical power in watts, with an optional energy role")
+    totem_adapter_sdk::schemas::power_schema()
 }
 
 /// Descriptor for `energy@1` (retained, [`SafetyClass::Standard`]).
@@ -485,22 +453,7 @@ pub fn power_schema() -> Schema {
 /// The shape matches `totem-adapter-energy`'s own `energy@1`.
 #[must_use]
 pub fn energy_schema() -> Schema {
-    Schema::new(
-        SchemaName::parse(ENERGY_SCHEMA_TAG).expect("static energy@1 schema name is valid"),
-        serde_json::json!({
-            "type": "object",
-            "required": ["kwh"],
-            "properties": {
-                "kwh": { "type": "number", "minimum": 0.0 },
-                "cumulative": { "type": "boolean", "default": true },
-                "role": role_schema(),
-                "timestamp": { "type": "string", "format": "date-time" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Metered energy in kilowatt-hours, read as a monotonic counter")
+    totem_adapter_sdk::schemas::energy_schema()
 }
 
 /// Descriptor for `battery@1` (retained, [`SafetyClass::Standard`]).

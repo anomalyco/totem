@@ -123,21 +123,7 @@ pub fn battery_schema() -> Schema {
 /// Descriptor for `power@1` (retained, `SafetyClass::Standard`).
 #[cfg(feature = "host")]
 pub fn power_schema() -> Schema {
-    Schema::new(
-        power(),
-        json!({
-            "type": "object",
-            "required": ["watts"],
-            "properties": {
-                "watts": { "type": "number", "minimum": 0.0 },
-                "voltage": { "type": "number", "minimum": 0.0 },
-                "load_pct": { "type": "number", "minimum": 0.0, "maximum": 100.0 }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Instantaneous real power drawn by the UPS load, in watts")
+    totem_adapter_sdk::schemas::power_schema()
 }
 
 /// Payload for `ups.status@1`.

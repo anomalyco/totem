@@ -73,6 +73,61 @@ pub fn adapter_error() -> SchemaName {
     SchemaName::parse("adapter.error@1").expect("static schema valid")
 }
 
+/// Canonical schema name for `availability@1` (whether a device or source is answering).
+pub fn availability() -> SchemaName {
+    SchemaName::parse("availability@1").expect("static schema valid")
+}
+
+/// Canonical schema name for `motion@1`.
+pub fn motion() -> SchemaName {
+    SchemaName::parse("motion@1").expect("static schema valid")
+}
+
+/// Canonical schema name for `contact@1` (door or window contact).
+pub fn contact() -> SchemaName {
+    SchemaName::parse("contact@1").expect("static schema valid")
+}
+
+/// Canonical schema name for `illuminance@1`.
+pub fn illuminance() -> SchemaName {
+    SchemaName::parse("illuminance@1").expect("static schema valid")
+}
+
+/// Canonical schema name for `leak@1`.
+pub fn leak() -> SchemaName {
+    SchemaName::parse("leak@1").expect("static schema valid")
+}
+
+/// Canonical schema name for `smoke@1`.
+pub fn smoke() -> SchemaName {
+    SchemaName::parse("smoke@1").expect("static schema valid")
+}
+
+/// Canonical schema name for `co@1` (carbon monoxide).
+pub fn co() -> SchemaName {
+    SchemaName::parse("co@1").expect("static schema valid")
+}
+
+/// Canonical schema name for `fan@1`.
+pub fn fan() -> SchemaName {
+    SchemaName::parse("fan@1").expect("static schema valid")
+}
+
+/// Canonical schema name for `outlet@1` (a switchable socket).
+pub fn outlet() -> SchemaName {
+    SchemaName::parse("outlet@1").expect("static schema valid")
+}
+
+/// Canonical schema name for `power@1` (power with an optional energy role).
+pub fn power() -> SchemaName {
+    SchemaName::parse("power@1").expect("static schema valid")
+}
+
+/// Canonical schema name for `energy@1` (metered energy with an optional energy role).
+pub fn energy() -> SchemaName {
+    SchemaName::parse("energy@1").expect("static schema valid")
+}
+
 /// Canonical schema name for `energy.kwh@1` (a cumulative energy counter).
 pub fn energy_kwh() -> SchemaName {
     SchemaName::parse("energy.kwh@1").expect("static schema valid")
@@ -293,6 +348,234 @@ pub fn adapter_error_schema() -> Schema {
     .with_description("Non-retained correlated error response from an Adapter Request handler")
 }
 
+/// Descriptor for `availability@1` (retained, `SafetyClass::Standard`).
+///
+/// `status` is `up`, `down` or `stale`; a device that announces itself over MQTT says
+/// `online` or `offline`, which reads the same.
+pub fn availability_schema() -> Schema {
+    Schema::new(
+        availability(),
+        json!({
+            "type": "object",
+            "required": ["status"]
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Whether a device or source is answering (up, down, stale)")
+}
+
+/// Descriptor for `motion@1` (retained, `SafetyClass::Standard`).
+pub fn motion_schema() -> Schema {
+    Schema::new(
+        motion(),
+        json!({
+            "type": "object",
+            "required": ["detected"],
+            "properties": {
+                "detected": { "type": "boolean" }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Motion, occupancy, or presence detection reading")
+}
+
+/// Descriptor for `contact@1` (retained, `SafetyClass::Standard`).
+///
+/// `open` is always there; `contact` (the circuit is closed) when the device reports it too.
+pub fn contact_schema() -> Schema {
+    Schema::new(
+        contact(),
+        json!({
+            "type": "object",
+            "required": ["open"],
+            "properties": {
+                "open": { "type": "boolean" },
+                "contact": { "type": "boolean" }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Door or window contact state")
+}
+
+/// Descriptor for `illuminance@1` (retained, `SafetyClass::Standard`).
+pub fn illuminance_schema() -> Schema {
+    Schema::new(
+        illuminance(),
+        json!({
+            "type": "object",
+            "required": ["lux"],
+            "properties": {
+                "lux": { "type": "number", "minimum": 0.0 }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Illuminance reading in lux")
+}
+
+/// Descriptor for `leak@1` (retained, `SafetyClass::Standard`).
+pub fn leak_schema() -> Schema {
+    Schema::new(
+        leak(),
+        json!({
+            "type": "object",
+            "required": ["detected"],
+            "properties": {
+                "detected": { "type": "boolean" }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Water or gas leak detection reading")
+}
+
+/// Descriptor for `smoke@1` (retained, `SafetyClass::Standard`).
+pub fn smoke_schema() -> Schema {
+    Schema::new(
+        smoke(),
+        json!({
+            "type": "object",
+            "required": ["detected"],
+            "properties": {
+                "detected": { "type": "boolean" }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Smoke detection reading")
+}
+
+/// Descriptor for `co@1` (retained, `SafetyClass::Standard`).
+///
+/// `level` and `peak_level` are in parts per million, when the detector measures them.
+pub fn co_schema() -> Schema {
+    Schema::new(
+        co(),
+        json!({
+            "type": "object",
+            "properties": {
+                "detected": { "type": "boolean" },
+                "level": { "type": "number", "minimum": 0.0 },
+                "peak_level": { "type": "number", "minimum": 0.0 }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Carbon monoxide detection, with the concentration when measured")
+}
+
+/// Descriptor for `fan@1` (retained, `SafetyClass::Standard`).
+pub fn fan_schema() -> Schema {
+    Schema::new(
+        fan(),
+        json!({
+            "type": "object",
+            "properties": {
+                "on": { "type": "boolean" },
+                "speed": { "type": "number", "minimum": 0.0, "maximum": 100.0 }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Fan on or off, and its speed in percent")
+}
+
+/// Descriptor for `outlet@1` (retained, `SafetyClass::Standard`).
+///
+/// `in_use` says something plugged in draws power, when the outlet can tell.
+pub fn outlet_schema() -> Schema {
+    Schema::new(
+        outlet(),
+        json!({
+            "type": "object",
+            "properties": {
+                "on": { "type": "boolean" },
+                "in_use": { "type": "boolean" }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Switchable outlet state and control, with load detection when known")
+}
+
+/// The roles a `power@1` or `energy@1` reading can play in a home's energy system.
+fn energy_role_schema() -> serde_json::Value {
+    json!({
+        "type": "string",
+        "enum": [
+            "grid_import",
+            "grid_export",
+            "grid_net",
+            "solar",
+            "battery_charge",
+            "battery_discharge",
+            "battery_net",
+            "ev_charger"
+        ]
+    })
+}
+
+/// Descriptor for `power@1` (retained, `SafetyClass::Standard`).
+///
+/// `watts` is signed for the `grid_net` and `battery_net` roles (negative is export or
+/// discharge). `volts` and `amps` come from a metering plug; `voltage` and `load_pct` from a
+/// UPS (its line voltage and how loaded it is).
+pub fn power_schema() -> Schema {
+    Schema::new(
+        power(),
+        json!({
+            "type": "object",
+            "required": ["watts"],
+            "properties": {
+                "watts": { "type": "number" },
+                "role": (energy_role_schema()),
+                "volts": { "type": "number", "minimum": 0.0 },
+                "amps": { "type": "number", "minimum": 0.0 },
+                "voltage": { "type": "number", "minimum": 0.0 },
+                "load_pct": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+                "timestamp": { "type": "string", "format": "date-time" }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Instantaneous electrical power in watts, with an optional energy role")
+}
+
+/// Descriptor for `energy@1` (retained, `SafetyClass::Standard`).
+///
+/// `cumulative` (the default) means `kwh` is a counter that only grows until it is reset;
+/// `false` means `kwh` is the energy since the previous reading.
+pub fn energy_schema() -> Schema {
+    Schema::new(
+        energy(),
+        json!({
+            "type": "object",
+            "required": ["kwh"],
+            "properties": {
+                "kwh": { "type": "number", "minimum": 0.0 },
+                "cumulative": { "type": "boolean", "default": true },
+                "role": (energy_role_schema()),
+                "timestamp": { "type": "string", "format": "date-time" }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Metered energy in kilowatt-hours, read as a monotonic counter or as a delta")
+}
+
 /// Descriptor for `energy.kwh@1` (retained, `SafetyClass::Standard`).
 ///
 /// A cumulative energy counter in kilowatt-hours, as a metering plug or meter reports it. A
@@ -354,6 +637,17 @@ pub fn common_schemas() -> Vec<Schema> {
         adapter_error_schema(),
         energy_kwh_schema(),
         power_watts_schema(),
+        availability_schema(),
+        motion_schema(),
+        contact_schema(),
+        illuminance_schema(),
+        leak_schema(),
+        smoke_schema(),
+        co_schema(),
+        fan_schema(),
+        outlet_schema(),
+        power_schema(),
+        energy_schema(),
     ]
 }
 

@@ -32,21 +32,6 @@ pub fn energy_summary_request() -> SchemaName {
     SchemaName::parse("energy.summary.request@1").expect("static schema valid")
 }
 
-fn role_schema() -> serde_json::Value {
-    json!({
-        "type": "string",
-        "enum": [
-            "grid_import",
-            "grid_export",
-            "grid_net",
-            "solar",
-            "battery_charge",
-            "battery_discharge",
-            "battery_net",
-            "ev_charger"
-        ]
-    })
-}
 
 fn default_true() -> bool {
     true
@@ -101,43 +86,12 @@ impl EnergyRole {
 
 /// Descriptor for `power@1` (retained, `SafetyClass::Standard`).
 pub fn power_schema() -> Schema {
-    Schema::new(
-        power(),
-        json!({
-            "type": "object",
-            "required": ["watts"],
-            "properties": {
-                "watts": { "type": "number" },
-                "role": (role_schema()),
-                "timestamp": { "type": "string", "format": "date-time" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description(
-        "Instantaneous electrical power reading in watts, with an optional energy role",
-    )
+    totem_adapter_sdk::schemas::power_schema()
 }
 
 /// Descriptor for `energy@1` (retained, `SafetyClass::Standard`).
 pub fn energy_schema() -> Schema {
-    Schema::new(
-        energy(),
-        json!({
-            "type": "object",
-            "required": ["kwh"],
-            "properties": {
-                "kwh": { "type": "number", "minimum": 0.0 },
-                "cumulative": { "type": "boolean", "default": true },
-                "role": (role_schema()),
-                "timestamp": { "type": "string", "format": "date-time" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Metered energy in kilowatt-hours, read as a monotonic counter or as a delta")
+    totem_adapter_sdk::schemas::energy_schema()
 }
 
 /// Descriptor for `energy.summary@1` (retained, `SafetyClass::Standard`).

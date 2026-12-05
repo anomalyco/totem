@@ -412,19 +412,7 @@ pub fn camera_stream_offer_schema() -> Schema {
 /// same description string — because `SchemaRegistry::register` refuses a differing descriptor
 /// for a name that is already registered, and both adapters may be mounted on one bus.
 pub fn motion_schema() -> Schema {
-    Schema::new(
-        motion(),
-        json!({
-            "type": "object",
-            "required": ["detected"],
-            "properties": {
-                "detected": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Motion, occupancy, or presence detection reading")
+    totem_adapter_sdk::schemas::motion_schema()
 }
 
 /// Descriptor for `detection@1` (non-retained, `SafetyClass::Standard`).
@@ -576,12 +564,7 @@ pub fn ptz_response_schema() -> Schema {
 /// The payload carries `status` (`"up"`, `"down"` or `"stale"`) and an optional `reason`
 /// capped at [`MAX_AVAILABILITY_REASON_LEN`] bytes; see [`Availability`].
 pub fn availability_schema() -> Schema {
-    Schema::new(
-        availability(),
-        json!({ "type": "object", "required": ["status"] }),
-    )
-    .with_retained(true)
-    .with_description("Adapter-owned source availability state (up, down, stale)")
+    totem_adapter_sdk::schemas::availability_schema()
 }
 
 /// Returns all eight camera schema descriptors this adapter registers.
@@ -1397,14 +1380,8 @@ mod tests {
     #[test]
     fn availability_descriptor_is_identical_to_the_http_adapter_descriptor() {
         let ours = availability_schema();
-        // Rebuilt exactly as crates/totem-adapter-http/src/schemas.rs builds it.
-        let theirs = Schema::new(
-            SchemaName::parse("availability@1").expect("static schema valid"),
-            json!({ "type": "object", "required": ["status"] }),
-        )
-        .with_retained(true)
-        .with_description("Adapter-owned source availability state (up, down, stale)");
-        assert_eq!(ours, theirs);
+        // The HTTP integration registers the same shared definition.
+        assert_eq!(ours, totem_adapter_sdk::schemas::availability_schema());
         assert_eq!(ours.name, availability());
         assert!(ours.retained);
         assert!(!ours.ephemeral);

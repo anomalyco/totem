@@ -12,8 +12,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use totem_adapter_sdk::totem_core::{SafetyClass, Schema, SchemaName};
+use totem_adapter_sdk::totem_core::{Schema, SchemaName};
 use totem_adapter_sdk::TypedSchema;
 
 /// Canonical schema name for `power@1`.
@@ -26,65 +25,19 @@ pub fn energy() -> SchemaName {
     SchemaName::parse("energy@1").expect("static schema valid")
 }
 
-fn role_schema() -> serde_json::Value {
-    json!({
-        "type": "string",
-        "enum": [
-            "grid_import",
-            "grid_export",
-            "grid_net",
-            "solar",
-            "battery_charge",
-            "battery_discharge",
-            "battery_net",
-            "ev_charger"
-        ]
-    })
-}
 
 /// Descriptor for `power@1` (retained, `SafetyClass::Standard`).
 ///
 /// Identical to the descriptor registered by `totem-adapter-energy`.
 pub fn power_schema() -> Schema {
-    Schema::new(
-        power(),
-        json!({
-            "type": "object",
-            "required": ["watts"],
-            "properties": {
-                "watts": { "type": "number" },
-                "role": (role_schema()),
-                "timestamp": { "type": "string", "format": "date-time" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description(
-        "Instantaneous electrical power reading in watts, with an optional energy role",
-    )
+    totem_adapter_sdk::schemas::power_schema()
 }
 
 /// Descriptor for `energy@1` (retained, `SafetyClass::Standard`).
 ///
 /// `cumulative` is documented as defaulting to `true` and this adapter always sets it.
 pub fn energy_schema() -> Schema {
-    Schema::new(
-        energy(),
-        json!({
-            "type": "object",
-            "required": ["kwh"],
-            "properties": {
-                "kwh": { "type": "number", "minimum": 0.0 },
-                "cumulative": { "type": "boolean", "default": true },
-                "role": (role_schema()),
-                "timestamp": { "type": "string", "format": "date-time" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Metered energy in kilowatt-hours, read as a monotonic counter or as a delta")
+    totem_adapter_sdk::schemas::energy_schema()
 }
 
 /// Returns every schema descriptor this adapter registers.
@@ -153,6 +106,8 @@ impl TypedSchema for EnergyReading {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use totem_adapter_sdk::totem_core::SafetyClass;
 
     #[test]
     fn both_schemas_are_retained_standard_and_not_ephemeral() {

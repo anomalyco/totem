@@ -1305,14 +1305,10 @@ fn motion_descriptor_is_byte_identical_to_the_camera_adapters() {
 #[test]
 fn rebuilt_descriptors_match_the_canonical_copies_exactly() {
     assert_eq!(
-        contact_schema().json_schema,
-        serde_json::json!({
-            "type": "object",
-            "required": ["open"],
-            "properties": { "open": { "type": "boolean" } }
-        })
+        contact_schema(),
+        totem_adapter_sdk::schemas::contact_schema(),
+        "contact@1 is the one shared definition"
     );
-    assert_eq!(contact_schema().description, "Door or window contact state");
 
     assert_eq!(
         battery_schema().json_schema,

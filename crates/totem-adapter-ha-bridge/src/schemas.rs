@@ -120,19 +120,7 @@ pub fn standard_schemas() -> Vec<Schema> {
         .with_retained(true)
         .with_safety(SafetyClass::Standard)
         .with_description("Relative humidity reading in percent"),
-        Schema::new(
-            schema_motion(),
-            json!({
-                "type": "object",
-                "required": ["detected"],
-                "properties": {
-                    "detected": { "type": "boolean" }
-                }
-            }),
-        )
-        .with_retained(true)
-        .with_safety(SafetyClass::Standard)
-        .with_description("Motion, occupancy, or presence detection reading"),
+        totem_adapter_sdk::schemas::motion_schema(),
         Schema::new(
             schema_lock(),
             json!({
