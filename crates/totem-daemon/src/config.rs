@@ -154,6 +154,17 @@ impl NamedFiles {
     }
 }
 
+/// `true` for a level the hub's log understands: `error`, `warn`, `info`, `debug`, `trace` or
+/// `off`, or a comma-separated list of those and `part=level` entries.
+pub fn is_log_level(value: &str) -> bool {
+    const LEVELS: [&str; 6] = ["error", "warn", "info", "debug", "trace", "off"];
+    let level = |text: &str| LEVELS.contains(&text.trim().to_ascii_lowercase().as_str());
+    value.split(',').all(|part| match part.split_once('=') {
+        Some((target, wanted)) => !target.trim().is_empty() && level(wanted),
+        None => level(part),
+    })
+}
+
 /// The folder a configuration file is in, as an absolute path: relative paths in the file
 /// are read from here.
 pub fn config_folder(path: &Path) -> PathBuf {
@@ -1090,6 +1101,13 @@ max_active_candidates = 32
             ));
         }
         require_non_empty(&self.daemon.log_level, "daemon.log_level")?;
+        if !is_log_level(&self.daemon.log_level) {
+            return Err(ConfigError::Validation(format!(
+                "[daemon] log_level \"{}\" is not a log level, so the hub would leave out its \
+                 normal log lines; use \"error\", \"warn\", \"info\", \"debug\" or \"trace\"",
+                self.daemon.log_level.trim()
+            )));
+        }
         if self.daemon.data_dir.as_os_str().is_empty() {
             return Err(ConfigError::Validation(
                 "daemon.data_dir must not be empty".to_string(),

@@ -622,6 +622,13 @@ fn default_data_dir() -> PathBuf {
 }
 
 fn run_init(args: InitArgs) -> CliResult {
+    if args.output.is_dir() {
+        return Err(CliError::Usage(format!(
+            "{} is a folder. Fix: give a file name for --output, for example --output {}",
+            args.output.display(),
+            args.output.join("totem.toml").display()
+        )));
+    }
     if args.output.exists() && !args.force {
         return Err(CliError::Usage(format!(
             "{} already exists. Fix: pass --force to replace it, or choose another --output",
@@ -662,7 +669,12 @@ fn run_init(args: InitArgs) -> CliResult {
 }
 
 fn run_check(flag: Option<&Path>) -> CliResult {
-    let path = existing_config(flag)?;
+    let (path, origin) = match locate::locate_from_env(flag).map_err(CliError::Usage)? {
+        Located::Found(path, origin) => (path, origin),
+        Located::Missing { searched } => {
+            return Err(CliError::Usage(locate::missing_message(&searched)))
+        }
+    };
     let base = load_config(&path)?;
     let report = totem_daemon::managed::merge_managed(&base);
     let config = report.config;
@@ -717,6 +729,19 @@ fn run_check(flag: Option<&Path>) -> CliResult {
     }
     let web_app = totem_daemon::web_app::locate(config.daemon.ui_dir.as_deref());
     println!("  {:<11}{}", "Web app", web_app.describe());
+    if origin == locate::Origin::Default {
+        let used = std::fs::canonicalize(&path).ok();
+        for other in locate::candidates(locate::home_dir().as_deref()) {
+            if other.is_file() && std::fs::canonicalize(&other).ok() != used {
+                println!(
+                    "  {:<11}also found {}, which is not used (the first file found wins; see \
+                     `totemd --help`)",
+                    "Note",
+                    other.display()
+                );
+            }
+        }
+    }
     if hub_is_running(&config.daemon.data_dir) {
         println!("  {:<11}a hub is running with this data folder", "Status");
     }
