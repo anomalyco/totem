@@ -477,7 +477,12 @@ pub async fn serve(
     let head_only = method == Method::HEAD;
     let mut response = serve_inner(assets, request_path, headers).await;
     if head_only {
+        // HEAD leaves the body out but says how long it is, as GET would.
+        let length = axum::body::HttpBody::size_hint(response.body()).exact();
         *response.body_mut() = Body::empty();
+        if let Some(length) = length {
+            response.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+        }
     }
     response
 }
