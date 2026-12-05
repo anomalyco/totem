@@ -3875,6 +3875,7 @@ async fn start_tplink_adapters(
     let vault = vault_store
         .cloned()
         .unwrap_or_else(|| Arc::new(VaultStore::in_memory()));
+    let mut started = Vec::new();
     for device in &section.devices {
         let transport = match device.transport.trim() {
             "kasa" => TplinkTransport::Kasa,
@@ -3923,6 +3924,20 @@ async fn start_tplink_adapters(
                 }
             });
         }
+        if let Some(kind) = device.kind.as_deref() {
+            config = config.with_entered(match kind.trim() {
+                "plug" => TplinkFamily::Plug,
+                "dimmer" => TplinkFamily::Dimmer,
+                "bulb" => TplinkFamily::Bulb,
+                "strip" => TplinkFamily::Outlet,
+                other => {
+                    return Err(adapter_failed(
+                        "tplink",
+                        format!("unsupported tplink kind '{other}'"),
+                    ));
+                }
+            });
+        }
         if let Some(unit) = device.power_unit.as_deref() {
             config = config.with_power_unit(match unit.trim() {
                 "milliwatts" => PowerUnit::Milliwatts,
@@ -3950,6 +3965,11 @@ async fn start_tplink_adapters(
             .map_err(|err| adapter_failed("tplink", err))?;
         let principal =
             start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+        started.push((principal, app));
+    }
+    // Every device is started before any is waited for, so each one the person entered is
+    // listed at once, not only after the ones before it have answered or given up.
+    for (principal, app) in started {
         wait_adapter_ready(
             supervisor,
             &principal,

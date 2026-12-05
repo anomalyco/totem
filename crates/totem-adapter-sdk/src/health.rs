@@ -134,6 +134,12 @@ impl HealthTracker {
         self.record(HealthReport::disconnected(self.adapter.clone(), reason))
     }
 
+    /// The device answered, but is not what it was entered as: `reason` says what it answered
+    /// as, starting with "It" (the hub puts the device's name there).
+    pub fn answered_otherwise(&mut self, reason: impl AsRef<str>) -> Option<HealthReport> {
+        self.record(HealthReport::degraded(self.adapter.clone(), reason))
+    }
+
     /// Records any report, yielding it when it differs from the last one.
     pub fn record(&mut self, report: HealthReport) -> Option<HealthReport> {
         if self.last.as_ref() == Some(&report) {

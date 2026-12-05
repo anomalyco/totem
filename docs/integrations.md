@@ -290,7 +290,8 @@ allowed_cidrs = ["192.168.1.21/32"]
 network, with no cloud account. One entry per device.
 
 **Add it:** in the app: **Settings > Integrations > Add an integration**, then **TP-Link Kasa and
-Tapo**. It asks for each device's name, address and model. Tapo devices also need your TP-Link
+Tapo**. It asks for each device's name, address, model and type (plug or switch, dimmer, bulb
+or power strip). Tapo devices also need your TP-Link
 account email and password. Select **Add another device** for each one after the first. The
 configuration file below is the alternative.
 
@@ -298,7 +299,10 @@ configuration file below is the alternative.
 password, saved in the vault.
 
 **Devices that appear:** plugs and outlets, dimmers, bulbs with brightness, color and color
-temperature, and power readings.
+temperature, and power readings. Each device is listed as the type you chose from the moment it
+is added, so it can be named, put in a room and used in a routine while it is switched off; a
+power strip shows its first outlet until it answers, then all of them. A device that answers as
+another type says so on the integration's status line.
 
 ```toml
 [tplink]
@@ -307,6 +311,7 @@ enabled = true
 [[tplink.devices]]
 name = "desk-plug"
 transport = "kasa"
+kind = "plug"
 host = "192.168.1.22"
 owned_prefix = "/tplink/desk-plug"
 allowed_cidrs = ["192.168.1.22/32"]
@@ -316,6 +321,7 @@ allowed_cidrs = ["192.168.1.22/32"]
 | --- | --- | --- |
 | `transport` | `"kasa"` | `"kasa"` for older Kasa devices, `"klap"` for Tapo and newer Kasa. |
 | `host` | none | The device's address. |
+| `kind` | none | What the device is: `"plug"`, `"dimmer"`, `"bulb"` or `"strip"`. It is listed as that before it answers. |
 | `family` | detected | Force `"plug"`, `"outlet"`, `"dimmer"` or `"bulb"`. |
 | `secret_handle` | none | Sign-in for `"klap"` devices, from the vault. |
 | `poll_interval_secs` | `15` | How often to read the device. |

@@ -862,6 +862,32 @@
        ]
       },
       {
+       "key": "kind",
+       "label": "Type",
+       "kind": "select",
+       "required": true,
+       "help": "What the device is. It is listed as this until it answers.",
+       "default": "plug",
+       "options": [
+        {
+         "value": "plug",
+         "label": "Plug or switch"
+        },
+        {
+         "value": "dimmer",
+         "label": "Dimmer"
+        },
+        {
+         "value": "bulb",
+         "label": "Bulb"
+        },
+        {
+         "value": "strip",
+         "label": "Power strip"
+        }
+       ]
+      },
+      {
        "key": "email",
        "label": "TP-Link account email",
        "kind": "text",

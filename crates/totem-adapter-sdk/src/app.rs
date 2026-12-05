@@ -381,6 +381,17 @@ impl<S> AdapterRuntime<S> {
         }
     }
 
+    /// Says the device answered, but is not what the person entered it as (a bulb entered as a
+    /// plug): `reason` is one sentence starting with "It" that says what it answered as and
+    /// what to change, which the hub shows with the device's name in place of "It". Call it
+    /// instead of [`AdapterRuntime::connected`] for as long as that stays true.
+    pub fn answered_otherwise(&self, reason: impl std::fmt::Display) {
+        let report = self.health.lock().tracker.answered_otherwise(reason.to_string());
+        if let Some(report) = report {
+            crate::health::publish_health_quietly(&self.ctx, &report);
+        }
+    }
+
     /// A [`crate::ConnectionReport`] for a shared transport helper (for example
     /// [`crate::SseConfig::with_connection_report`]) that feeds this adapter's health exactly
     /// like [`AdapterRuntime::connected`] and [`AdapterRuntime::not_connected`].

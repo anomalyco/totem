@@ -6365,6 +6365,9 @@ pub struct TplinkDevice {
     pub owned_prefix: String,
     /// Optional family override: `"plug"`, `"outlet"`, `"dimmer"` or `"bulb"`.
     pub family: Option<String>,
+    /// What the person entered the device as: `"plug"`, `"dimmer"`, `"bulb"` or `"strip"`. It
+    /// is listed as that before it answers, and says so when it answers as something else.
+    pub kind: Option<String>,
     /// Optional unit a KLAP energy reading arrives in: `"milliwatts"` or `"watts"`.
     pub power_unit: Option<String>,
     /// Whether the legacy Kasa transport uses headerless UDP datagrams instead of TCP frames.
@@ -6390,6 +6393,7 @@ impl Default for TplinkDevice {
             port: 0,
             owned_prefix: String::new(),
             family: None,
+            kind: None,
             power_unit: None,
             kasa_udp: false,
             transition_ms: 0,

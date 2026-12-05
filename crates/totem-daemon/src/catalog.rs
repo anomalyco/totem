@@ -565,6 +565,17 @@ const TPLINK_ITEMS: &[FieldSpec] = &[
         "Older Kasa devices, or Tapo and newer Kasa devices.",
         &[("kasa", "Older Kasa"), ("klap", "Tapo or newer Kasa")],
     ),
+    select(
+        "kind",
+        "Type",
+        "What the device is. It is listed as this until it answers.",
+        &[
+            ("plug", "Plug or switch"),
+            ("dimmer", "Dimmer"),
+            ("bulb", "Bulb"),
+            ("strip", "Power strip"),
+        ],
+    ),
     text(
         "email",
         "TP-Link account email",
@@ -2467,6 +2478,10 @@ fn device_entry(
         "tplink" => {
             put("host", text(host.to_string()));
             put("transport", text(get("transport")?));
+            // Saved before the form asked for it, a device is listed once it answers.
+            if let Some(kind) = get("kind") {
+                put("kind", text(kind));
+            }
             if let Some(password) = secret("password") {
                 put("secret_handle", text(password));
             }
@@ -2872,7 +2887,11 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
             let section = config.tplink.as_ref()?;
             for device in &section.devices {
                 let name = device_slug(id, &device.name).to_string();
-                items.push(serde_json::json!({"name": name, "host": device.host, "transport": device.transport}));
+                let mut item = serde_json::json!({"name": name, "host": device.host, "transport": device.transport});
+                if let Some(kind) = &device.kind {
+                    item["kind"] = Value::String(kind.clone());
+                }
+                items.push(item);
                 secrets.push((format!("devices.{name}.password"), device.secret_handle.clone()));
             }
             put(values, "devices", Value::Array(std::mem::take(&mut items)));
@@ -3093,8 +3112,8 @@ mod tests {
                 {"name": "Kitchen relay", "host": "192.168.1.21", "family": "switch"},
                 {"name": "Porch", "host": "192.168.1.22", "family": "cover", "password": "pw"}]}),
             "tplink" => json!({"devices": [
-                {"name": "Desk", "host": "192.168.1.23", "transport": "kasa"},
-                {"name": "Lamp", "host": "192.168.1.24", "transport": "klap", "email": "a@example.com", "password": "pw"}]}),
+                {"name": "Desk", "host": "192.168.1.23", "kind": "plug", "transport": "kasa"},
+                {"name": "Lamp", "host": "192.168.1.24", "kind": "bulb", "transport": "klap", "email": "a@example.com", "password": "pw"}]}),
             "wled" => json!({"devices": [{"name": "Shelf", "host": "192.168.1.91"}, {"name": "Desk", "host": "192.168.1.92"}]}),
             "sonos" => json!({"devices": [{"host": "192.168.1.90", "speaker_id": "RINCON_000E58000001"}]}),
             "meross" => json!({"devices": [{"name": "Garage", "host": "192.168.1.102", "family": "garage", "key": "k"}]}),
@@ -3519,7 +3538,7 @@ mod tests {
         assert!(!format!("{tplink:?}").contains("a@example.com"));
 
         // A user name and its password go together.
-        let half = check("tplink", json!({"devices": [{"name": "Lamp", "host": "192.168.1.24", "transport": "klap", "email": "a@example.com"}]}));
+        let half = check("tplink", json!({"devices": [{"name": "Lamp", "host": "192.168.1.24", "kind": "bulb", "transport": "klap", "email": "a@example.com"}]}));
         assert_eq!(half.unwrap_err().field, "devices.0.password");
         let other_half = check("frigate", json!({"devices": [{"name": "Door", "host": "192.168.1.98", "backend": "reolink", "password": "pw"}]}));
         assert_eq!(other_half.unwrap_err().field, "devices.0.username");
@@ -3757,7 +3776,7 @@ mod tests {
 
     #[test]
     fn a_label_inside_a_sentence_keeps_the_capitals_of_a_name() {
-        let lamp = json!({"devices": [{"name": "Lamp", "host": "192.168.1.24", "transport": "klap", "password": "pw"}]});
+        let lamp = json!({"devices": [{"name": "Lamp", "host": "192.168.1.24", "kind": "bulb", "transport": "klap", "password": "pw"}]});
         assert_eq!(check("tplink", lamp).unwrap_err().message, "Enter the TP-Link account email too.");
         let door = json!({"devices": [{"name": "Door", "host": "192.168.1.98", "backend": "reolink", "password": "pw"}]});
         assert_eq!(check("frigate", door).unwrap_err().message, "Enter the user name too.");

@@ -24,7 +24,8 @@ use totem_adapter_sdk::schemas;
 use totem_adapter_sdk::totem_core::{EventKind, SchemaName};
 use totem_adapter_sdk::TestHarness;
 use totem_adapter_tplink::{
-    build_tplink_adapter, klap, xor, KlapCredentials, TplinkConfig, MIN_POLL_INTERVAL,
+    build_tplink_adapter, klap, xor, KlapCredentials, TplinkConfig, TplinkFamily,
+    MIN_POLL_INTERVAL,
 };
 
 /// Which legacy device the fake Kasa server pretends to be.
@@ -814,6 +815,69 @@ async fn a_klap_plug_handshakes_polls_and_switches() {
                 && document["params"]["device_on"] == json!(false)),
         "the device must have received a device_on=false command"
     );
+}
+
+/// Whether a device is listed at `path` on the harness's hub.
+fn listed(harness: &TestHarness, path: &str) -> bool {
+    let path = totem_adapter_sdk::totem_core::Path::new(path).expect("a path");
+    harness.bus().paths().resolve(&path).is_some()
+}
+
+#[tokio::test]
+async fn an_entered_device_is_listed_before_it_answers_and_refuses_a_command_in_words() {
+    // Nothing answers on this port: the listener is closed before the adapter starts.
+    let port = {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        listener.local_addr().expect("addr").port()
+    };
+    let config = sim_config(port).with_entered(TplinkFamily::Bulb);
+    let app = build_tplink_adapter(config).expect("build the adapter");
+
+    let harness = TestHarness::new();
+    let _handle = harness.mount_app(app).await.expect("mount the adapter");
+
+    assert!(listed(&harness, "/tplink-sim/bulb/0"), "the bulb entered is listed before it answers");
+    assert!(!listed(&harness, "/tplink-sim/switch/0"), "nothing it was not entered as is listed");
+
+    let response = harness
+        .request("/tplink-sim/bulb/0", schemas::switch(), json!({ "on": true }))
+        .await
+        .expect("a correlated error response");
+    assert_eq!(response.schema, schemas::adapter_error());
+    assert_eq!(response.payload["ok"], json!(false));
+    assert_eq!(response.payload["code"], json!("not_connected"), "{}", response.payload);
+}
+
+#[tokio::test]
+async fn a_device_that_answers_as_something_else_says_so_in_its_status() {
+    let device = FakeKasa::spawn(KasaKind::Plug).await;
+    let config = sim_config(device.port).with_entered(TplinkFamily::Bulb);
+    let app = build_tplink_adapter(config).expect("build the adapter");
+
+    let harness = TestHarness::new();
+    let _handle = harness.mount_app(app).await.expect("mount the adapter");
+
+    let health = harness
+        .next_fact_matching(
+            "/tplink-sim/connection",
+            SchemaName::adapter_health(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("a status after the first poll");
+    assert_eq!(health.payload["status"], json!("degraded"), "{}", health.payload);
+    assert_eq!(
+        health.payload["reason"],
+        json!("It answered as a plug or switch, not a bulb: change its type to Plug or switch in the integration's settings")
+    );
+    // What it really is works.
+    assert!(listed(&harness, "/tplink-sim/switch/0"));
+    // The bulb it was entered as is not what answered, so a command to it is refused.
+    let response = harness
+        .request("/tplink-sim/bulb/0", schemas::switch(), json!({ "on": true }))
+        .await
+        .expect("a correlated error response");
+    assert_eq!(response.payload["ok"], json!(false));
 }
 
 #[tokio::test]

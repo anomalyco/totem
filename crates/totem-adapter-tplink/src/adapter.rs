@@ -63,8 +63,9 @@ use totem_adapter_vault::network::ip_in_cidrs;
 use totem_adapter_vault::{is_valid_secret_name, normalize_secret_name, VaultStore};
 
 use crate::codec::{
-    is_critical_schema_tag, CommandPlan, PowerUnit, TplinkCodec, TplinkEffect, TplinkFamily,
-    TplinkInput, TplinkState, TplinkTransport, WireRequest, BRIGHTNESS_SCHEMA_TAG,
+    channel_key, is_critical_schema_tag, CommandPlan, PowerUnit, TplinkChannel, TplinkCodec,
+    TplinkEffect, TplinkFamily, TplinkInput, TplinkState, TplinkTransport, WireRequest,
+    BRIGHTNESS_SCHEMA_TAG,
     COLOR_SCHEMA_TAG, COLOR_TEMP_SCHEMA_TAG, OUTLET_SCHEMA_TAG, POWER_SCHEMA_TAG,
     SWITCH_SCHEMA_TAG,
 };
@@ -158,6 +159,10 @@ pub struct TplinkConfig {
     pub kasa_datagram: KasaDatagram,
     /// Forces a family instead of detecting it from the device.
     pub family: Option<TplinkFamily>,
+    /// What the person entered the device as (a strip is [`TplinkFamily::Outlet`]): it is
+    /// listed as that from the start, before it answers, and a device that answers as something
+    /// else says so in its status.
+    pub entered: Option<TplinkFamily>,
     /// Unit a KLAP energy reading arrives in.
     pub power_unit: PowerUnit,
     /// Constant `requestTimeMils` value for KLAP requests, when firmware wants one.
@@ -209,6 +214,7 @@ impl TplinkConfig {
             transport,
             kasa_datagram: KasaDatagram::default(),
             family: None,
+            entered: None,
             power_unit: PowerUnit::default(),
             request_time_mils: None,
             transition_ms: crate::codec::DEFAULT_TRANSITION_MS,
@@ -253,6 +259,13 @@ impl TplinkConfig {
     #[must_use]
     pub fn with_family(mut self, family: TplinkFamily) -> Self {
         self.family = Some(family);
+        self
+    }
+
+    /// Says what the person entered the device as; see [`TplinkConfig::entered`].
+    #[must_use]
+    pub fn with_entered(mut self, family: TplinkFamily) -> Self {
+        self.entered = Some(family);
         self
     }
 
@@ -741,6 +754,8 @@ struct Shared {
     link: Link,
     codec: TplinkCodec,
     prefix: String,
+    /// What the person entered the device as.
+    entered: Option<TplinkFamily>,
     /// Orders polls and commands per Thing so an older answer is never published over a newer
     /// one; see the module documentation.
     fence: Mutex<StateFence>,
@@ -756,6 +771,42 @@ impl Shared {
 
     fn bus_path(&self, key: &ThingKey) -> String {
         format!("{}/{}", self.prefix, key.as_str())
+    }
+
+    /// Mounts the device the person entered, as what they entered it as, before it answers: it
+    /// can be named, put in a room and used in a routine while it is off. A power strip is
+    /// listed with its first outlet; the others follow when it answers.
+    fn mount_entered(&self, rt: &AdapterRuntime) {
+        let Some(family) = self.entered else {
+            return;
+        };
+        let Ok(key) = channel_key(TplinkChannel { family, index: 0 }) else {
+            return;
+        };
+        let path = self.bus_path(&key);
+        if rt.thing(&path).is_some() {
+            return;
+        }
+        let tags: Vec<SchemaName> = family
+            .schema_tags()
+            .into_iter()
+            .filter_map(|tag| SchemaName::parse(tag).ok())
+            .collect();
+        if let Err(err) = rt.mount_thing(&path, tags.clone(), tags) {
+            tracing::warn!(path = %path, error = %err, "Could not add a TP-Link device to the hub");
+        }
+    }
+
+    /// What the device answered as, when that is not what the person entered it as.
+    fn answered_otherwise(&self) -> Option<String> {
+        let entered = self.entered?;
+        let answered = self.state.lock().channels.get(&0)?.family;
+        (answered != entered).then(|| answered_otherwise_sentence(answered, entered))
+    }
+
+    /// Whether the device has answered at least once, so the hub knows what it is.
+    fn has_answered(&self) -> bool {
+        !self.state.lock().channels.is_empty()
     }
 
     /// Performs the effects of a poll: mounts, Facts and diagnostics.
@@ -853,7 +904,10 @@ impl Shared {
         }
         match failure {
             None => {
-                rt.connected();
+                match self.answered_otherwise() {
+                    Some(sentence) => rt.answered_otherwise(sentence),
+                    None => rt.connected(),
+                }
                 true
             }
             Some(reason) => {
@@ -862,6 +916,30 @@ impl Shared {
             }
         }
     }
+}
+
+/// What a family is called in the form's Type list.
+fn family_words(family: TplinkFamily) -> (&'static str, &'static str) {
+    match family {
+        TplinkFamily::Plug => ("a plug or switch", "Plug or switch"),
+        TplinkFamily::Outlet => ("a power strip", "Power strip"),
+        TplinkFamily::Dimmer => ("a dimmer", "Dimmer"),
+        TplinkFamily::Bulb => ("a bulb", "Bulb"),
+    }
+}
+
+/// The status sentence for a device that answered as `answered` but was entered as `entered`.
+fn answered_otherwise_sentence(answered: TplinkFamily, entered: TplinkFamily) -> String {
+    let (answered_words, answered_type) = family_words(answered);
+    let (entered_words, _) = family_words(entered);
+    format!(
+        "It answered as {answered_words}, not {entered_words}: change its type to {answered_type} in the integration's settings"
+    )
+}
+
+/// The refusal for a command to a device that has not answered yet.
+fn not_answered_yet() -> SdkError {
+    SdkError::handler("not_connected", "the device has not answered yet")
 }
 
 fn names(tags: &[SchemaTag]) -> Vec<SchemaName> {
@@ -882,6 +960,9 @@ fn relative_key(path: &str, prefix: &str) -> SdkResult<ThingKey> {
 
 async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<HandlerResponse> {
     let key = relative_key(req.path().as_str(), &shared.prefix)?;
+    if !shared.has_answered() {
+        return Err(not_answered_yet());
+    }
     let schema = schema_tag(req.schema())?;
     let effects = shared.reduce(TplinkInput::Command {
         key: key.clone(),
@@ -1028,6 +1109,7 @@ pub fn build_tplink_adapter_with_vault(
         link: Link::new(&config, credentials),
         codec: config.codec(),
         prefix,
+        entered: config.entered,
         fence: Mutex::new(StateFence::new()),
     });
 
@@ -1059,6 +1141,9 @@ pub fn build_tplink_adapter_with_vault(
         .on_init(move |rt| {
             let shared = Arc::clone(&init_shared);
             async move {
+                // The device the person entered exists from the start, under the name they
+                // gave it, whether or not it answers.
+                shared.mount_entered(&rt);
                 // A device that is offline at start-up must not stop the adapter from becoming
                 // ready: the poll loop retries with backoff and the operator sees a diagnostic.
                 if !shared.poll_once(&rt).await {
