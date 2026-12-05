@@ -55,6 +55,14 @@ pub fn overlay_parsed_routine(
             next.room = room.clone();
             next.vacant_minutes = (*minutes).clamp(1, 120);
         }
+        Some(crate::reader::ParsedTrigger::DeviceChange { target, label, change }) => {
+            next.trigger_kind = TriggerKind::Device;
+            next.subject = Some(crate::model::TriggerSubject {
+                path: target.clone(),
+                label: label.clone(),
+                change: *change,
+            });
+        }
         None => {}
     }
     if let Some(days) = parsed.days {
@@ -187,6 +195,7 @@ pub fn routine_action_from_parsed(action: &crate::reader::ParsedAction) -> Routi
             wait_seconds: 0,
         },
         ParsedVerb::Scene => RoutineAction::scene(target_path.unwrap_or_default(), target),
+        ParsedVerb::Wait => RoutineAction::wait(action.wait_seconds.unwrap_or(0)),
         // The device's exact colour request is filled in from the home by
         // [`resolve_parsed_colours`]; until then it is a placeholder that can't be saved.
         ParsedVerb::Colour => RoutineAction::device_request(

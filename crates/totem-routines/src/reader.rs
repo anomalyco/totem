@@ -71,6 +71,15 @@ pub enum ParsedTrigger {
         /// Minutes of vacancy before the routine runs.
         minutes: u16,
     },
+    /// A device changes: it turns on or off, opens or closes, locks or unlocks.
+    DeviceChange {
+        /// `primary_path` of the device.
+        target: String,
+        /// The device as the hub lists it.
+        label: String,
+        /// What it does.
+        change: crate::model::DeviceChange,
+    },
 }
 
 /// One combinable `ONLY IF` condition.
@@ -131,6 +140,8 @@ pub enum ParsedVerb {
     Scene,
     /// Set a light to a named colour or white (`colour`).
     Colour,
+    /// Wait before the next action (`wait_seconds`).
+    Wait,
 }
 
 /// One `THEN` action in the cascade.
@@ -149,6 +160,8 @@ pub struct ParsedAction {
     pub message: Option<String>,
     /// The named colour or white for `Colour` (`blue`, `warm white`); `None` otherwise.
     pub colour: Option<String>,
+    /// How long `Wait` waits, in seconds; `None` otherwise.
+    pub wait_seconds: Option<u32>,
 }
 
 /// Which clause a description line belongs to.
@@ -304,7 +317,7 @@ pub fn parse_in_home(
         };
     }
 
-    let raw: Vec<char> = sentence.chars().collect();
+    let raw: Vec<char> = normalize_quotes(&sentence.chars().collect::<Vec<char>>());
     let cleaned = clean_chars(&raw);
     if cleaned.is_empty() {
         let text = "What should this routine do, and when should it run?".to_owned();
@@ -341,6 +354,9 @@ pub fn parse_in_home(
         choices: Vec::new(),
         last_verb: None,
         scenes,
+        neg_used: Vec::new(),
+        unless: false,
+        state_as_trigger: false,
     };
 
     for clause in build_clauses(&lex) {
@@ -349,17 +365,52 @@ pub fn parse_in_home(
     if days.is_some()
         && matches!(
             parser.trigger,
-            Some(ParsedTrigger::Motion { .. } | ParsedTrigger::VacantFor { .. })
+            Some(
+                ParsedTrigger::Motion { .. }
+                    | ParsedTrigger::VacantFor { .. }
+                    | ParsedTrigger::DeviceChange { .. }
+            )
         )
     {
         parser.ask(
             "Days of the week only go with a time, sunrise or sunset, so I left them out.".to_owned(),
         );
     }
+    // A `not` (or `unless`, `don't`) the reading did not take into account would be read as
+    // its opposite: refuse the sentence and say where.
+    let clauses_built = build_clauses(&lex);
+    if let Some(gi) = (0..lex.toks.len())
+        .find(|gi| parser.is_negation(*gi) && !parser.neg_used.contains(gi))
+    {
+        let word = lex.toks[gi].raw.clone();
+        let part = clauses_built
+            .iter()
+            .find(|clause| clause.toks.contains(&gi) || clause.marker_toks.contains(&gi))
+            .map(|clause| {
+                let mut all: Vec<usize> = clause.marker_toks.iter().chain(&clause.toks).copied().collect();
+                all.sort_unstable();
+                let first = all.first().copied().unwrap_or(gi);
+                let last = all.last().copied().unwrap_or(gi);
+                lex.raw(lex.tok_start(first), lex.tok_end(last))
+            })
+            .unwrap_or_else(|| word.clone());
+        parser.questions.insert(
+            0,
+            format!(
+                "I can't use \"{word}\" in \"{}\" yet. Say what should happen instead.",
+                clip(&part, 48)
+            ),
+        );
+        parser.choices.insert(0, Vec::new());
+    }
     let days = days.filter(|_| {
         !matches!(
             parser.trigger,
-            Some(ParsedTrigger::Motion { .. } | ParsedTrigger::VacantFor { .. })
+            Some(
+                ParsedTrigger::Motion { .. }
+                    | ParsedTrigger::VacantFor { .. }
+                    | ParsedTrigger::DeviceChange { .. }
+            )
         )
     });
 
@@ -416,6 +467,9 @@ pub fn describe_trigger(trigger: &ParsedTrigger) -> String {
         ParsedTrigger::VacantFor { room, minutes } => {
             let count = i32::from(*minutes);
             format!("{room} is vacant for {count} {}", plural_minutes(count))
+        }
+        ParsedTrigger::DeviceChange { label, change, .. } => {
+            change.sentence(label, crate::format::TempUnit::Celsius)
         }
     }
 }
@@ -485,6 +539,10 @@ pub fn describe_action(action: &ParsedAction) -> String {
             "Set {} to {}",
             action.target_label,
             action.colour.as_deref().unwrap_or("a colour")
+        ),
+        ParsedVerb::Wait => format!(
+            "Wait {}",
+            crate::model::wait_label(action.wait_seconds.unwrap_or(0))
         ),
         ParsedVerb::Notify => {
             if action.target_label.is_empty() {
@@ -603,6 +661,7 @@ const CONJUNCTIONS: &[&[&str]] = &[
     &["only", "during"],
     &["only", "between"],
     &["only", "while"],
+    &["only", "from"],
     &["as", "soon", "as"],
     &["whenever"],
     &["provided", "that"],
@@ -620,6 +679,8 @@ const MARKERS: &[(&[&str], Marker)] = &[
     (&["only", "during"], Marker::OnlyIf),
     (&["only", "between"], Marker::OnlyIf),
     (&["only", "while"], Marker::OnlyIf),
+    (&["only", "from"], Marker::OnlyIf),
+    (&["unless"], Marker::Unless),
     (&["and", "then"], Marker::Then),
     (&["then"], Marker::Then),
     (&["as", "soon", "as"], Marker::Soft),
@@ -909,6 +970,7 @@ fn verb_schemas(verb: ParsedVerb) -> &'static [&'static str] {
         ParsedVerb::Notify => &["notify.send.request@1"],
         ParsedVerb::Scene => &[],
         ParsedVerb::Colour => &["color@1", "color.request@1", "color_temp@1", "color_temp.request@1"],
+        ParsedVerb::Wait => &[],
     }
 }
 
@@ -924,6 +986,7 @@ fn verb_imperative(verb: ParsedVerb) -> &'static str {
         ParsedVerb::Notify => "notify",
         ParsedVerb::Scene => "set",
         ParsedVerb::Colour => "set the colour of",
+        ParsedVerb::Wait => "wait for",
     }
 }
 
@@ -939,6 +1002,7 @@ fn verb_past(verb: ParsedVerb) -> &'static str {
         ParsedVerb::Notify => "notified",
         ParsedVerb::Scene => "set",
         ParsedVerb::Colour => "set to a colour",
+        ParsedVerb::Wait => "waited for",
     }
 }
 
@@ -1143,6 +1207,53 @@ impl Lex {
     }
 }
 
+/// Typed quotes read like plain ones: a curly apostrophe inside a word (`it’s`) is an
+/// apostrophe, single quotes around a name (`'Porch Light'`, `‘Porch Light’`) are double
+/// quotes, and quotes around the whole sentence are dropped.
+fn normalize_quotes(chars: &[char]) -> Vec<char> {
+    let single = |c: char| matches!(c, '\'' | '\u{2018}' | '\u{2019}');
+    let wordy = |c: Option<&char>| c.is_some_and(|c| c.is_alphanumeric());
+    let mut out: Vec<char> = chars.to_vec();
+    // An apostrophe inside a word.
+    for (i, c) in out.iter_mut().enumerate() {
+        if single(*c) && wordy(i.checked_sub(1).and_then(|p| chars.get(p))) && wordy(chars.get(i + 1)) {
+            *c = '\'';
+        }
+    }
+    // A pair of single quotes around a phrase.
+    let mut i = 0;
+    while i < out.len() {
+        let opens = single(out[i])
+            && !wordy(i.checked_sub(1).and_then(|p| out.get(p)))
+            && wordy(out.get(i + 1));
+        if opens
+            && let Some(close) = (i + 2..out.len()).find(|j| {
+                single(out[*j]) && wordy(out.get(j - 1)) && !wordy(out.get(j + 1))
+            })
+        {
+            out[i] = '"';
+            out[close] = '"';
+            i = close + 1;
+            continue;
+        }
+        i += 1;
+    }
+    // Quotes around the whole sentence, with or without a full stop after them.
+    let double = |c: char| matches!(c, '"' | '\u{201c}' | '\u{201d}');
+    let start = out.iter().position(|c| !c.is_whitespace());
+    let end = out.iter().rposition(|c| !c.is_whitespace() && !matches!(c, '.' | '!' | '?'));
+    if let (Some(start), Some(end)) = (start, end)
+        && end > start
+        && double(out[start])
+        && double(out[end])
+        && !out[start + 1..end].iter().any(|c| double(*c))
+    {
+        out[start] = ' ';
+        out[end] = ' ';
+    }
+    out
+}
+
 fn clean_chars(chars: &[char]) -> Vec<char> {
     let mut out: Vec<char> = Vec::with_capacity(chars.len());
     let mut space = true;
@@ -1169,6 +1280,17 @@ fn clean_chars(chars: &[char]) -> Vec<char> {
 /// Day names, Monday first.
 const DAY_NAMES: [&str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
 
+/// Short day names, Monday first.
+const DAY_SHORT_NAMES: [&[&str]; 7] = [
+    &["mon"],
+    &["tue", "tues"],
+    &["wed"],
+    &["thu", "thur", "thurs"],
+    &["fri"],
+    &["sat"],
+    &["sun"],
+];
+
 /// Finds the days of the week a sentence names (`on weekdays`, `every Monday and Friday`,
 /// `Monday to Friday`, `on weekends`), blanks those words out of `chars` so the rest of the
 /// sentence reads as before, and returns them as a bit set (Monday is bit 0).
@@ -1194,10 +1316,33 @@ fn extract_days(chars: &mut [char]) -> Option<u8> {
     if let Some(s) = start {
         spans.push((s, chars.len(), chars[s..].iter().collect::<String>().to_lowercase()));
     }
-    let day_of = |word: &str| {
+    let full_day = |word: &str| {
         let bare = word.trim_end_matches('s');
         DAY_NAMES.iter().position(|day| *day == bare || *day == word)
     };
+    let short_day = |word: &str| DAY_SHORT_NAMES.iter().position(|names| names.contains(&word));
+    let words: Vec<&str> = spans.iter().map(|s| s.2.as_str()).collect();
+    // A short name (`Mon`, `Sun`) is a day only next to a word that goes with days, so "the sun
+    // is up" keeps its sun.
+    let day_at = |i: usize| -> Option<usize> {
+        let word = words.get(i)?;
+        if let Some(day) = full_day(word) {
+            return Some(day);
+        }
+        let day = short_day(word)?;
+        let near_day = |k: Option<usize>| {
+            k.and_then(|k| words.get(k))
+                .is_some_and(|w| full_day(w).is_some() || short_day(w).is_some())
+        };
+        let before = i.checked_sub(1).and_then(|k| words.get(k)).copied();
+        let after = words.get(i + 1).copied();
+        let joins = |w: Option<&str>| {
+            matches!(w, Some("to" | "through" | "thru" | "till" | "until" | "and" | "or"))
+        };
+        let leads = matches!(before, Some("on" | "every" | "each" | "from")) || joins(before);
+        (leads || joins(after) || near_day(i.checked_sub(1)) || near_day(Some(i + 1))).then_some(day)
+    };
+    let day_of = |i: usize| day_at(i);
     let mut days = 0_u8;
     let mut used: Vec<usize> = Vec::new();
     let mut i = 0;
@@ -1207,10 +1352,10 @@ fn extract_days(chars: &mut [char]) -> Option<u8> {
             Some((0x1F, i))
         } else if matches!(word, "weekend" | "weekends") {
             Some((0x60, i))
-        } else if let Some(first) = day_of(word) {
+        } else if let Some(first) = day_of(i) {
             // `monday to friday`, `monday through friday`
             let joiner = spans.get(i + 1).map(|s| s.2.as_str());
-            match (joiner, spans.get(i + 2).and_then(|s| day_of(&s.2))) {
+            match (joiner, day_of(i + 2)) {
                 (Some("to" | "through" | "thru" | "till" | "until"), Some(last)) => {
                     let mut set = 0_u8;
                     let mut day = first;
@@ -1232,7 +1377,8 @@ fn extract_days(chars: &mut [char]) -> Option<u8> {
             Some((set, last)) => {
                 days |= set;
                 // A lead word (`on`, `every`, `each`) and joining `and` / `or` go too.
-                if i > 0 && matches!(spans[i - 1].2.as_str(), "on" | "every" | "each" | "and" | "or")
+                if i > 0
+                    && matches!(spans[i - 1].2.as_str(), "on" | "every" | "each" | "and" | "or" | "from")
                     && !used.contains(&(i - 1))
                 {
                     used.push(i - 1);
@@ -1277,6 +1423,7 @@ enum Cat {
     Lock,
     Cover,
     Switch,
+    Fan,
 }
 
 fn category_of(word: &str) -> Option<Cat> {
@@ -1286,8 +1433,10 @@ fn category_of(word: &str) -> Option<Cat> {
         "cover" | "covers" | "blind" | "blinds" | "shade" | "shades" | "door" | "doors" => {
             Some(Cat::Cover)
         }
-        "switch" | "switches" | "outlet" | "outlets" | "plug" | "plugs" | "socket" | "sockets"
-        | "fan" | "fans" => Some(Cat::Switch),
+        "switch" | "switches" | "outlet" | "outlets" | "plug" | "plugs" | "socket" | "sockets" => {
+            Some(Cat::Switch)
+        }
+        "fan" | "fans" => Some(Cat::Fan),
         _ => None,
     }
 }
@@ -1298,6 +1447,7 @@ fn category_schemas(cat: Cat) -> &'static [&'static str] {
         Cat::Lock => LOCK_SCHEMAS,
         Cat::Cover => COVER_SCHEMAS,
         Cat::Switch => ON_OFF_SCHEMAS,
+        Cat::Fan => &["fan@1", "fan.request@1"],
     }
 }
 
@@ -1455,8 +1605,26 @@ impl Index {
             return collapse(exact);
         }
 
+        // `the porch lights`, `the fans`: the plural of one device's own name.
+        if let Some(singular) = p.strip_suffix('s').filter(|s| !s.ends_with('s')) {
+            let named: Vec<usize> = (0..self.things.len())
+                .filter(|i| {
+                    let thing = &self.things[*i];
+                    thing.label_norm == singular || thing.name_norm == singular
+                })
+                .collect();
+            if !named.is_empty() {
+                return collapse(named);
+            }
+        }
+
         if let Some(pick) = self.resolve_category(&p) {
             return pick;
+        }
+        // A kind of device on its own (`light`, `lamps`) is never narrowed to the one device
+        // whose name happens to contain the word.
+        if !p.contains(' ') && category_of(&p).is_some() {
+            return Pick::None;
         }
 
         let mut forward: Vec<usize> = Vec::new();
@@ -1591,6 +1759,8 @@ impl Index {
 enum Marker {
     None,
     OnlyIf,
+    /// `unless`: the conditions that follow must not hold.
+    Unless,
     Then,
     Soft,
 }
@@ -1598,6 +1768,8 @@ enum Marker {
 #[derive(Debug, Clone)]
 struct Clause {
     marker: Marker,
+    /// The marker's own words, when it has some.
+    marker_toks: Vec<usize>,
     toks: Vec<usize>,
 }
 
@@ -1613,6 +1785,7 @@ fn match_marker(lex: &Lex, i: usize) -> Option<(usize, Marker)> {
 fn build_clauses(lex: &Lex) -> Vec<Clause> {
     let mut out: Vec<Clause> = Vec::new();
     let mut marker = Marker::None;
+    let mut marker_toks: Vec<usize> = Vec::new();
     let mut toks: Vec<usize> = Vec::new();
     let mut i = 0;
     while i < lex.toks.len() {
@@ -1626,10 +1799,14 @@ fn build_clauses(lex: &Lex) -> Vec<Clause> {
             if !toks.is_empty() {
                 out.push(Clause {
                     marker,
+                    marker_toks: std::mem::take(&mut marker_toks),
                     toks: std::mem::take(&mut toks),
                 });
             }
+            // `unless it is dark, and the fan is on, ...` keeps reading conditions only
+            // up to the comma; a comma ends the marker as before.
             marker = Marker::None;
+            marker_toks.clear();
             i += 1;
             continue;
         }
@@ -1637,10 +1814,12 @@ fn build_clauses(lex: &Lex) -> Vec<Clause> {
             if !toks.is_empty() {
                 out.push(Clause {
                     marker,
+                    marker_toks: std::mem::take(&mut marker_toks),
                     toks: std::mem::take(&mut toks),
                 });
             }
             marker = found;
+            marker_toks = (i..i + len).collect();
             i += len;
             continue;
         }
@@ -1648,7 +1827,7 @@ fn build_clauses(lex: &Lex) -> Vec<Clause> {
         i += 1;
     }
     if !toks.is_empty() {
-        out.push(Clause { marker, toks });
+        out.push(Clause { marker, marker_toks, toks });
     }
     out
 }
@@ -1661,8 +1840,69 @@ fn build_clauses(lex: &Lex) -> Vec<Clause> {
 enum ClockRead {
     Missing,
     Ok(u8, u8),
-    Ambiguous(u32),
+    /// An hour and minute that could be morning or evening.
+    Ambiguous(u32, u32),
     Invalid,
+}
+
+/// A wait of `seconds` before the next action.
+fn wait_action(seconds: u32) -> ParsedAction {
+    ParsedAction {
+        verb: ParsedVerb::Wait,
+        target_path: None,
+        target_label: String::new(),
+        level_pct: None,
+        message: None,
+        colour: None,
+        wait_seconds: Some(seconds),
+    }
+}
+
+/// `true` for `not`, `never`, `unless`, `except`, `without` and the `n't` forms.
+fn is_negation_word(word: &str) -> bool {
+    matches!(word, "not" | "never" | "unless" | "except" | "without") || word.ends_with("n't")
+}
+
+/// The exact opposite of `condition`, when the hub can check it: dark and daytime swap, a
+/// time window becomes the rest of the day, and a device's on, locked or open state flips.
+/// A level, a temperature or who is home has no exact opposite here.
+fn opposite(condition: &ParsedCondition) -> Option<ParsedCondition> {
+    match condition {
+        ParsedCondition::AfterSunset => Some(ParsedCondition::Daytime),
+        ParsedCondition::Daytime => Some(ParsedCondition::AfterSunset),
+        ParsedCondition::TimeWindow {
+            from_hour,
+            from_minute,
+            to_hour,
+            to_minute,
+        } => ((from_hour, from_minute) != (to_hour, to_minute)).then_some(ParsedCondition::TimeWindow {
+            from_hour: *to_hour,
+            from_minute: *to_minute,
+            to_hour: *from_hour,
+            to_minute: *from_minute,
+        }),
+        ParsedCondition::DeviceState {
+            target,
+            schema,
+            field,
+            value: Value::Bool(value),
+        } if matches!(field.as_str(), "on" | "locked" | "open") => Some(ParsedCondition::DeviceState {
+            target: target.clone(),
+            schema: schema.clone(),
+            field: field.clone(),
+            value: Value::Bool(!value),
+        }),
+        ParsedCondition::DeviceState { .. } => None,
+    }
+}
+
+/// An hour said as a word: `one` to `twelve`.
+fn word_hour(word: &str) -> Option<u32> {
+    const WORDS: [&str; 12] = [
+        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
+        "twelve",
+    ];
+    WORDS.iter().position(|w| *w == word).and_then(|p| u32::try_from(p + 1).ok())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1682,12 +1922,16 @@ struct ChunkOut {
     bare: Option<usize>,
     verb: Option<ParsedVerb>,
     level: Option<u8>,
+    /// Actions that follow `action` from the same words (`for 10 minutes`: a wait, then off).
+    then: Vec<ParsedAction>,
 }
 
 #[derive(Debug)]
 struct DeviceTry {
     end: usize,
     outcome: Result<(ParsedCondition, Option<String>), String>,
+    /// `not` / `isn't` read inside the phrase (global token indices).
+    negations: Vec<usize>,
 }
 
 struct Parser<'a> {
@@ -1708,6 +1952,14 @@ struct Parser<'a> {
     last_verb: Option<ParsedVerb>,
     /// Saved scenes as `(id, name)`.
     scenes: &'a [(String, String)],
+    /// The `not`, `isn't` and `unless` words a reading took into account (global token
+    /// indices). Any other one means the sentence says something this reader can't, so it is
+    /// refused rather than read without it.
+    neg_used: Vec<usize>,
+    /// Reading the conditions after `unless`: each must not hold.
+    unless: bool,
+    /// Reading the words after `when`: a device's state there means its change.
+    state_as_trigger: bool,
 }
 
 impl Parser<'_> {
@@ -1737,7 +1989,12 @@ impl Parser<'_> {
                 ParsedChoice::trigger(describe_trigger(existing), existing.clone()),
                 ParsedChoice::trigger(describe_trigger(&trigger), trigger),
             ];
-            self.ask_with(question, choices);
+            // Both triggers are shown whole: cutting the second one off hides the choice.
+            let question = clip(&question, 2 * MAX_PHRASE_CHARS);
+            if !self.questions.contains(&question) {
+                self.questions.push(question);
+                self.choices.push(choices);
+            }
             return;
         }
         self.trigger = Some(trigger);
@@ -1762,6 +2019,51 @@ impl Parser<'_> {
         self.cond_details.push(detail);
     }
 
+    /// `true` for a word that turns what follows around: `not`, `never`, `unless`, `isn't`,
+    /// `don't`.
+    fn is_negation(&self, gi: usize) -> bool {
+        if self.lex.quoted(gi) || self.lex.is_quote_tok(gi) || self.lex.kind(gi) == TokKind::Punct {
+            return false;
+        }
+        is_negation_word(self.lex.word(gi))
+    }
+
+    fn used_negations(&mut self, negations: &[usize]) {
+        self.neg_used.extend_from_slice(negations);
+    }
+
+    /// Adds `condition`, or its opposite when `negations` (and `unless`) say so. An opposite
+    /// the hub can't check exactly is refused, never read as the condition itself.
+    fn push_condition_negated(
+        &mut self,
+        condition: ParsedCondition,
+        detail: Option<String>,
+        source: &str,
+        negations: &[usize],
+    ) {
+        self.used_negations(negations);
+        let negate = (negations.len() % 2 == 1) != self.unless;
+        if !negate {
+            self.push_condition(condition, detail, source);
+            return;
+        }
+        match opposite(&condition) {
+            Some(opposite) => self.push_condition(opposite, detail, source),
+            None => {
+                let lead = if self.unless { "unless " } else { "" };
+                let words: Vec<&str> = source.split_whitespace().collect();
+                let skip = words
+                    .iter()
+                    .take_while(|w| CONDITION_FILLERS.contains(&w.to_lowercase().as_str()))
+                    .count();
+                self.ask(format!(
+                    "I can't check \"{lead}{}\" yet. Say what must be true instead.",
+                    clip(&words[skip.min(words.len())..].join(" "), 40)
+                ));
+            }
+        }
+    }
+
     fn push_action(
         &mut self,
         action: ParsedAction,
@@ -1780,7 +2082,7 @@ impl Parser<'_> {
         self.actions.push(action);
         self.act_details.push(detail);
         self.last_verb = match verb {
-            Some(ParsedVerb::Notify) | None => None,
+            Some(ParsedVerb::Notify | ParsedVerb::Wait) | None => None,
             Some(v) => Some(v),
         };
     }
@@ -1844,6 +2146,15 @@ impl Parser<'_> {
             Some(gi) => self.lex.word(*gi),
             None => "",
         }
+    }
+
+    /// The sentence's own text from token `a` up to token `b`, spacing as typed.
+    fn raw_range(&self, t: &[usize], a: usize, b: usize) -> String {
+        let end = b.min(t.len());
+        if a >= end {
+            return String::new();
+        }
+        self.lex.raw(self.lex.tok_start(t[a]), self.lex.tok_end(t[end - 1]))
     }
 
     fn text_range(&self, t: &[usize], a: usize, b: usize) -> String {
@@ -2091,6 +2402,42 @@ impl Parser<'_> {
             "midnight" => return (ClockRead::Ok(0, 0), i + 1),
             _ => {}
         }
+        // `quarter past six`, `half past seven`, `quarter to eight`.
+        if matches!(word.as_str(), "quarter" | "half") {
+            let toward = match self.w(t, i + 1) {
+                "past" | "after" => false,
+                "to" | "before" if word == "quarter" => true,
+                _ => return (ClockRead::Missing, i),
+            };
+            let Some(hour) = self.hour_word(t, i + 2) else {
+                return (ClockRead::Missing, i);
+            };
+            let (hour, minute) = match (word.as_str(), toward) {
+                ("quarter", false) => (hour, 15),
+                ("half", _) => (hour, 30),
+                _ => (if hour == 1 { 12 } else { hour - 1 }, 45),
+            };
+            let mut end = i + 3;
+            if self.w(t, end) == "o'clock" {
+                end += 1;
+            }
+            let (half_day, end) = self.read_half_day(t, end);
+            return Self::twelve_hour(hour, minute, half_day, end);
+        }
+        // `seven`, `seven o'clock`, `seven in the morning`.
+        if let Some(hour) = word_hour(&word) {
+            let mut end = i + 1;
+            let said_oclock = self.w(t, end) == "o'clock";
+            if said_oclock {
+                end += 1;
+            }
+            let (half_day, end) = self.read_half_day(t, end);
+            if half_day.is_none() && !said_oclock {
+                // A bare number word is a time only when something says so.
+                return (ClockRead::Missing, i);
+            }
+            return Self::twelve_hour(hour, 0, half_day, end);
+        }
         let digits: String = word.chars().take_while(|c| c.is_ascii_digit()).collect();
         if digits.is_empty() || digits.len() > 4 {
             return (ClockRead::Missing, i);
@@ -2112,20 +2459,26 @@ impl Parser<'_> {
         let mut end = i + 1;
         let mut minute: Option<u32> = None;
         if end + 1 < t.len() && self.lex.is_punct(t[end], ':') {
+            // `30`, or `30am` / `30PM` written against the minutes.
             let candidate = self.lex.word(t[end + 1]).to_owned();
-            if !candidate.is_empty()
-                && candidate.len() <= 2
-                && candidate.chars().all(|c| c.is_ascii_digit())
-            {
-                match candidate.parse::<u32>() {
-                    Ok(value) => {
-                        minute = Some(value);
-                        end += 2;
-                    }
-                    Err(_) => return (ClockRead::Invalid, end + 2),
-                }
-            } else {
+            let minute_digits: String = candidate.chars().take_while(|c| c.is_ascii_digit()).collect();
+            let after: String = candidate.chars().skip(minute_digits.len()).collect();
+            let half_day = match after.as_str() {
+                "" => None,
+                "am" => Some(false),
+                "pm" => Some(true),
+                _ => return (ClockRead::Invalid, end + 2),
+            };
+            if minute_digits.len() != 2 || suffix.is_some() {
                 return (ClockRead::Invalid, end + 2);
+            }
+            match minute_digits.parse::<u32>() {
+                Ok(value) => {
+                    minute = Some(value);
+                    suffix = half_day;
+                    end += 2;
+                }
+                Err(_) => return (ClockRead::Invalid, end + 2),
             }
         }
 
@@ -2140,6 +2493,15 @@ impl Parser<'_> {
                     end += 1;
                 }
                 _ => {}
+            }
+        }
+        if suffix.is_none() && hour <= 12 {
+            if minute.is_none() && self.w(t, end) == "o'clock" {
+                end += 1;
+            }
+            let (half_day, next) = self.read_half_day(t, end);
+            if half_day.is_some() {
+                return Self::twelve_hour(hour, minute.unwrap_or(0), half_day, next);
             }
         }
 
@@ -2182,8 +2544,47 @@ impl Parser<'_> {
                 if hour == 0 || hour > 12 {
                     return (ClockRead::Ok(hour as u8, 0), end);
                 }
-                (ClockRead::Ambiguous(hour), end)
+                (ClockRead::Ambiguous(hour, 0), end)
             }
+        }
+    }
+
+    /// An hour said as a number or a word, `1` to `12`.
+    fn hour_word(&self, t: &[usize], i: usize) -> Option<u32> {
+        let word = self.w(t, i);
+        word_hour(word).or_else(|| word.parse::<u32>().ok().filter(|h| (1..=12).contains(h)))
+    }
+
+    /// `in the morning` (before noon) or `in the afternoon` / `in the evening` (after noon),
+    /// after a time: `(Some(pm), end)`, or `(None, i)` when there is none.
+    fn read_half_day(&self, t: &[usize], i: usize) -> (Option<bool>, usize) {
+        if self.w(t, i) != "in" || self.w(t, i + 1) != "the" {
+            return (None, i);
+        }
+        match self.w(t, i + 2) {
+            "morning" => (Some(false), i + 3),
+            "afternoon" | "evening" => (Some(true), i + 3),
+            _ => (None, i),
+        }
+    }
+
+    /// A time on a twelve-hour clock: exact with `half_day`, otherwise morning or evening is
+    /// asked.
+    fn twelve_hour(hour: u32, minute: u32, half_day: Option<bool>, end: usize) -> (ClockRead, usize) {
+        if !(1..=12).contains(&hour) || minute > 59 {
+            return (ClockRead::Invalid, end);
+        }
+        match half_day {
+            Some(pm) => {
+                let converted = match (pm, hour) {
+                    (true, 12) => 12,
+                    (true, h) => h + 12,
+                    (false, 12) => 0,
+                    (false, h) => h,
+                };
+                (ClockRead::Ok(converted as u8, minute as u8), end)
+            }
+            None => (ClockRead::Ambiguous(hour, minute), end),
         }
     }
 
@@ -2303,6 +2704,94 @@ impl Parser<'_> {
             return Some((start, end));
         }
         self.try_clock(t, j)
+    }
+
+    /// `the porch light turns on`, `the front door opens`, `the back door is unlocked`: a
+    /// device's change starts the routine. Read only after `when`, `if` or `as soon as`.
+    fn try_device_change(&mut self, t: &[usize], j: usize) -> Option<usize> {
+        use crate::model::DeviceChange;
+        const CHANGES: &[(&[&str], DeviceChange)] = &[
+            (&["turns", "on"], DeviceChange::TurnsOn),
+            (&["is", "turned", "on"], DeviceChange::TurnsOn),
+            (&["goes", "on"], DeviceChange::TurnsOn),
+            (&["comes", "on"], DeviceChange::TurnsOn),
+            (&["switches", "on"], DeviceChange::TurnsOn),
+            (&["turns", "off"], DeviceChange::TurnsOff),
+            (&["is", "turned", "off"], DeviceChange::TurnsOff),
+            (&["goes", "off"], DeviceChange::TurnsOff),
+            (&["switches", "off"], DeviceChange::TurnsOff),
+            (&["opens"], DeviceChange::Opens),
+            (&["is", "opened"], DeviceChange::Opens),
+            (&["closes"], DeviceChange::Closes),
+            (&["is", "closed"], DeviceChange::Closes),
+            (&["locks"], DeviceChange::Locks),
+            (&["is", "locked"], DeviceChange::Locks),
+            (&["unlocks"], DeviceChange::Unlocks),
+            (&["is", "unlocked"], DeviceChange::Unlocks),
+        ];
+        let limit = (j + 7).min(t.len());
+        if self.state_as_trigger {
+            // `when the porch light is on`: a state, not a change. Say how to start the
+            // routine when it changes instead of reading it as a device called "porch light is".
+            const STATES: &[(&[&str], DeviceChange)] = &[
+                (&["is", "on"], DeviceChange::TurnsOn),
+                (&["is", "off"], DeviceChange::TurnsOff),
+                (&["is", "open"], DeviceChange::Opens),
+            ];
+            let state = (j + 1..limit).find_map(|v| {
+                STATES
+                    .iter()
+                    .find(|(words, _)| self.lex.seq(t, v, words) && v + words.len() <= t.len())
+                    .map(|(words, change)| (v, words.len(), *change))
+            });
+            if let Some((at, words, change)) = state
+                && let Pick::One(i) = self.index.resolve(&self.text_range(t, j, at))
+            {
+                let label = self.index.things[i].label.clone();
+                let says = change.sentence(&label, crate::format::TempUnit::Celsius);
+                self.ask(format!("To start it when {label} changes, say \"when {says}\"."));
+                return Some(at + words);
+            }
+        }
+        let (verb_at, words, change) = (j + 1..limit).find_map(|v| {
+            CHANGES
+                .iter()
+                .find(|(words, _)| self.lex.seq(t, v, words))
+                .map(|(words, change)| (v, words.len(), *change))
+        })?;
+        // Only a device's name comes before the verb.
+        if (j..verb_at).any(|k| {
+            let gi = t[k];
+            (self.lex.kind(gi) == TokKind::Punct && !self.lex.quoted(gi))
+                || matches!(
+                    self.lex.word(gi),
+                    "and" | "then" | "if" | "when" | "only" | "at" | "is" | "are" | "turn" | "switch"
+                )
+        }) {
+            return None;
+        }
+        let end = verb_at + words;
+        let text = self.text_range(t, j, verb_at);
+        match self.index.resolve(&text) {
+            Pick::One(i) => {
+                let thing = &self.index.things[i];
+                if thing.reports_any(&[change.schema()]).is_none() {
+                    let what = change.sentence("it", crate::format::TempUnit::Celsius);
+                    self.ask(format!("{} can't tell the hub when {what}.", thing.label));
+                    return Some(end);
+                }
+                let trigger = ParsedTrigger::DeviceChange {
+                    target: thing.path.clone(),
+                    label: thing.label.clone(),
+                    change,
+                };
+                let source = self.text_range(t, j, end);
+                self.record_trigger(trigger, None, &source);
+            }
+            Pick::Many(list) => self.ask(self.ambiguous_question(&text, &list)),
+            Pick::None => self.ask(self.unknown_question(&text)),
+        }
+        Some(end)
     }
 
     fn try_motion(&mut self, t: &[usize], j: usize) -> Option<usize> {
@@ -2585,9 +3074,8 @@ impl Parser<'_> {
         }
         let word = self.lex.word(gi).to_owned();
         let mut start;
-        let end;
+        let mut end;
         let mut offset: i64 = 0;
-        let mut note: Option<&'static str> = None;
         let rise = matches!(word.as_str(), "sunrise" | "sunup")
             || (word == "sun" && matches!(self.w(t, j + 1), "rises" | "comes"));
         let event = if rise { "sunrise" } else { "sunset" };
@@ -2613,18 +3101,45 @@ impl Parser<'_> {
                             };
                         }
                         None => {
-                            start = j - 1;
-                            note = Some(if rise {
-                                "No minutes given, so it runs at sunrise"
-                            } else {
-                                "No minutes given, so it runs at sunset"
-                            });
+                            // "Before sunset" with no amount is not "at sunset": ask how long.
+                            start = self.absorb_schedule(t, j - 1);
+                            let sun = |offset_min: i16| {
+                                if rise {
+                                    ParsedTrigger::Sunrise { offset_min }
+                                } else {
+                                    ParsedTrigger::Sunset { offset_min }
+                                }
+                            };
+                            let step: i16 = if negative { -30 } else { 30 };
+                            let direction = if negative { "before" } else { "after" };
+                            self.ask_with(
+                                format!(
+                                    "How long {direction} {event} should it start? Say it like \"30 minutes {direction} {event}\"."
+                                ),
+                                vec![
+                                    ParsedChoice::trigger(format!("At {event}"), sun(0)),
+                                    ParsedChoice::trigger(
+                                        format!("30 minutes {direction} {event}"),
+                                        sun(step),
+                                    ),
+                                ],
+                            );
+                            return Some((start, j + 1));
                         }
                     }
                 }
                 _ => return None,
             }
             end = j + 1;
+            // `sunset plus 30 minutes`, `sunrise minus 15 minutes`.
+            if prev == "at"
+                && matches!(self.w(t, end), "plus" | "minus")
+                && let Some((value, next)) = self.read_duration(t, end + 1)
+            {
+                let value = i64::from(value);
+                offset = if self.w(t, end) == "minus" { -value } else { value };
+                end = next;
+            }
         } else if word == "sun" && self.w(t, j + 1) == "sets" {
             start = j;
             end = j + 2;
@@ -2674,8 +3189,7 @@ impl Parser<'_> {
             );
             return Some((start, end.max(j + 1)));
         }
-        let detail = note.map(str::to_owned);
-        self.record_trigger(sun(offset_min), detail, &source);
+        self.record_trigger(sun(offset_min), None, &source);
         Some((start, end.max(j + 1)))
     }
 
@@ -2694,16 +3208,25 @@ impl Parser<'_> {
                 let start = self.absorb_schedule(t, j);
                 let source = self.text_range(t, start, end);
                 self.record_trigger(ParsedTrigger::TimeOfDay { hour, minute }, None, &source);
+                // `at 7am and 8pm`: two times are two triggers.
+                if self.w(t, end) == "and"
+                    && let (ClockRead::Ok(h2, m2), second_end) = self.read_clock(t, end + 1)
+                {
+                    let second = self.text_range(t, end + 1, second_end);
+                    self.record_trigger(ParsedTrigger::TimeOfDay { hour: h2, minute: m2 }, None, &second);
+                    return Some((start, second_end));
+                }
                 Some((start, end.max(j + 1)))
             }
-            ClockRead::Ambiguous(hour) => {
+            ClockRead::Ambiguous(hour, minute) => {
                 let start = self.absorb_schedule(t, j);
-                let source = self.text_range(t, start, end);
-                let morning_hour = hour as u8;
-                let evening_hour = ((hour + 12) % 24) as u8;
-                let morning = format_time_12h(morning_hour, 0);
-                let evening = format_time_12h(evening_hour, 0);
-                let at = |hour: u8| ParsedTrigger::TimeOfDay { hour, minute: 0 };
+                let source = self.raw_range(t, start, end);
+                let minute = minute as u8;
+                let morning_hour = (hour % 12) as u8;
+                let evening_hour = (hour % 12 + 12) as u8;
+                let morning = format_time_12h(morning_hour, minute);
+                let evening = format_time_12h(evening_hour, minute);
+                let at = |hour: u8| ParsedTrigger::TimeOfDay { hour, minute };
                 self.ask_with(
                     format!(
                         "Do you mean {morning} or {evening}? \"{}\" is ambiguous.",
@@ -2718,7 +3241,7 @@ impl Parser<'_> {
             }
             ClockRead::Invalid => {
                 let start = self.absorb_schedule(t, j);
-                let source = self.text_range(t, start, end);
+                let source = self.raw_range(t, start, end);
                 self.ask(format!(
                     "What time does \"{}\" mean? I need a time like 7:30 PM or 19:30.",
                     clip(&display_phrase(&source), 24)
@@ -2729,6 +3252,23 @@ impl Parser<'_> {
     }
 
     fn try_vague_time(&mut self, t: &[usize], j: usize) -> Option<usize> {
+        let word = self.w(t, j).to_owned();
+        if !self.lex.quoted(t[j]) && matches!(word.as_str(), "tomorrow" | "today" | "tonight") {
+            self.ask(format!(
+                "A routine runs every day or on the days you name, not just {word}. Say a time, like \"At 7 AM\"."
+            ));
+            return Some(j + 1);
+        }
+        if word == "in"
+            && let Some((_, end)) = self.read_duration(t, j + 1)
+        {
+            let phrase = self.raw_range(t, j, end);
+            self.ask(format!(
+                "A routine can't start \"{}\". Say a time, like \"At 7 AM\".",
+                clip(&phrase, 24)
+            ));
+            return Some(end);
+        }
         for words in VAGUE_TIMES {
             if self.lex.seq(t, j, words) {
                 let end = j + words.len();
@@ -2817,11 +3357,13 @@ impl Parser<'_> {
         if matches!(w(k).as_str(), "is" | "are" | "has") {
             k += 1;
         }
+        // Only the readings that say exactly whether anyone is home: "someone is home" (or
+        // "nobody is home") and "everyone is away". "Everyone is home" and "someone is away"
+        // say something the hub can't check.
         match w(k).as_str() {
-            "home" | "in" => Some((someone || everyone, j + k + 1)),
-            "away" | "out" | "gone" => Some((false, j + k + 1)),
-            "left" => Some((false, j + k + 1)),
-            _ if nobody => Some((false, j + k)),
+            "home" | "in" if someone => Some((true, j + k + 1)),
+            "home" | "in" if nobody => Some((false, j + k + 1)),
+            "away" | "out" | "gone" | "left" if everyone => Some((false, j + k + 1)),
             _ => None,
         }
     }
@@ -2869,12 +3411,12 @@ impl Parser<'_> {
         let (h1, m1) = match r1 {
             ClockRead::Ok(h, m) => (h, m),
             ClockRead::Missing => return None,
-            ClockRead::Ambiguous(hour) => {
+            ClockRead::Ambiguous(hour, minute) => {
                 if !keyword {
                     return None;
                 }
-                let morning = format_time_12h(hour as u8, 0);
-                let evening = format_time_12h(((hour + 12) % 24) as u8, 0);
+                let morning = format_time_12h((hour % 12) as u8, minute as u8);
+                let evening = format_time_12h((hour % 12 + 12) as u8, minute as u8);
                 return Some(Err((
                     format!(
                         "Do you mean {morning} or {evening}? I need a start time for the window."
@@ -2903,9 +3445,9 @@ impl Parser<'_> {
         let (h2, m2) = match r2 {
             ClockRead::Ok(h, m) => (h, m),
             ClockRead::Missing => return None,
-            ClockRead::Ambiguous(hour) => {
-                let morning = format_time_12h(hour as u8, 0);
-                let evening = format_time_12h(((hour + 12) % 24) as u8, 0);
+            ClockRead::Ambiguous(hour, minute) => {
+                let morning = format_time_12h((hour % 12) as u8, minute as u8);
+                let evening = format_time_12h((hour % 12 + 12) as u8, minute as u8);
                 return Some(Err((
                     format!(
                         "Do you mean {morning} or {evening}? I need an end time for the window."
@@ -2938,7 +3480,7 @@ impl Parser<'_> {
             if !self.lex.quoted(gi)
                 && !self.lex.is_quote_tok(gi)
                 && self.lex.kind(gi) != TokKind::Punct
-                && matches!(self.lex.word(gi), "is" | "are")
+                && matches!(self.lex.word(gi), "is" | "are" | "isn't" | "aren't")
             {
                 break;
             }
@@ -2948,7 +3490,15 @@ impl Parser<'_> {
             return None;
         }
         let target_text = self.text_range(t, k, m);
-        let s = m + 1;
+        let mut negations: Vec<usize> = Vec::new();
+        if self.is_negation(t[m]) {
+            negations.push(t[m]);
+        }
+        let mut s = m + 1;
+        while s < n && self.is_negation(t[s]) {
+            negations.push(t[s]);
+            s += 1;
+        }
         if s >= n {
             return None;
         }
@@ -2984,6 +3534,7 @@ impl Parser<'_> {
                                 "What percentage should \"{}\" be compared with? \"{v}\" has no % sign.",
                                 clip(&display_phrase(&target_text), 24)
                             )),
+                            negations,
                         });
                     }
                     LevelRead::Missing => {
@@ -2993,17 +3544,10 @@ impl Parser<'_> {
                                 "What percentage should \"{}\" be compared with?",
                                 clip(&display_phrase(&target_text), 24)
                             )),
+                            negations,
                         });
                     }
                 }
-            }
-            "not" => {
-                return Some(DeviceTry {
-                    end: s + 1,
-                    outcome: Err(
-                        "I can't use \"not\" in a condition yet. What should the condition be?".to_owned(),
-                    ),
-                });
             }
             _ => return None,
         };
@@ -3039,10 +3583,15 @@ impl Parser<'_> {
             Pick::Many(list) => Err(self.ambiguous_question(&target_text, &list)),
             Pick::None => Err(self.unknown_question(&target_text)),
         };
-        Some(DeviceTry { end, outcome })
+        Some(DeviceTry { end, outcome, negations })
     }
 
-    fn try_sun_day(&self, t: &[usize], k: usize, n: usize) -> Option<(ParsedCondition, usize)> {
+    /// Daylight or dark: `it is dark`, `it's daytime`, `after sunset`, `the sun is up`, with
+    /// any `not` read between where the phrase starts and the word that says it.
+    fn try_sun_day(&self, t: &[usize], k: usize, n: usize) -> Option<(ParsedCondition, usize, Vec<usize>)> {
+        let negations_before = |i: usize| -> Vec<usize> {
+            (k..i).map(|j| t[j]).filter(|gi| self.is_negation(*gi)).collect()
+        };
         let mut i = k;
         while i < n {
             let gi = t[i];
@@ -3052,27 +3601,35 @@ impl Parser<'_> {
             }
             let word = self.lex.word(gi).to_owned();
             if word == "dark" {
-                return Some((ParsedCondition::AfterSunset, i + 1));
+                return Some((ParsedCondition::AfterSunset, i + 1, negations_before(i)));
             }
             if word == "daytime" || word == "daylight" {
-                return Some((ParsedCondition::Daytime, i + 1));
+                return Some((ParsedCondition::Daytime, i + 1, negations_before(i)));
             }
             if word == "day" {
                 let preceded = (k..i).any(|j| matches!(self.w(t, j), "during" | "in" | "the"));
                 if preceded {
-                    return Some((ParsedCondition::Daytime, i + 1));
+                    return Some((ParsedCondition::Daytime, i + 1, negations_before(i)));
                 }
             }
             if word == "sunset" {
                 if i > k && self.w(t, i - 1) == "after" {
-                    return Some((ParsedCondition::AfterSunset, i + 1));
+                    return Some((ParsedCondition::AfterSunset, i + 1, negations_before(i)));
                 }
                 return None;
             }
-            if word == "sun" && self.w(t, i + 1) == "is" {
-                match self.w(t, i + 2) {
-                    "up" | "above" => return Some((ParsedCondition::Daytime, i + 3)),
-                    "down" | "below" => return Some((ParsedCondition::AfterSunset, i + 3)),
+            if word == "sun" && matches!(self.w(t, i + 1), "is" | "isn't") {
+                let mut negations = negations_before(i);
+                let mut j = i + 1;
+                while j < n && (self.w(t, j) == "is" || self.is_negation(t[j])) {
+                    if self.is_negation(t[j]) {
+                        negations.push(t[j]);
+                    }
+                    j += 1;
+                }
+                match self.w(t, j) {
+                    "up" | "above" | "out" => return Some((ParsedCondition::Daytime, j + 1, negations)),
+                    "down" | "below" => return Some((ParsedCondition::AfterSunset, j + 1, negations)),
                     _ => {}
                 }
             }
@@ -3082,7 +3639,13 @@ impl Parser<'_> {
     }
 
     fn try_condition_prefix(&mut self, t: &[usize], p: usize, n: usize) -> Option<usize> {
-        let k = self.strip_filler(t, p, n);
+        let mut k = self.strip_filler(t, p, n);
+        // `not between 6am and 9am`, `it isn't dark`.
+        let mut negations: Vec<usize> = Vec::new();
+        while k < n && self.is_negation(t[k]) {
+            negations.push(t[k]);
+            k = self.strip_filler(t, k + 1, n);
+        }
         if k >= n {
             return None;
         }
@@ -3090,8 +3653,8 @@ impl Parser<'_> {
         if let Some(result) = self.try_window(t, k, n) {
             return Some(match result {
                 Ok((condition, end)) => {
-                    let source = self.text_range(t, p, end);
-                    self.push_condition(condition, None, &source);
+                    let source = self.raw_range(t, p, end);
+                    self.push_condition_negated(condition, None, &source, &negations);
                     end.max(p + 1)
                 }
                 Err((question, end)) => {
@@ -3101,28 +3664,56 @@ impl Parser<'_> {
             });
         }
 
+        // `someone is home`, `everyone is away`, `nobody is home`.
+        if let Some((occupied, end)) = self.household_words(t, k) {
+            let source = self.raw_range(t, p, end);
+            match self.household_path() {
+                Some(path) => {
+                    let condition = ParsedCondition::DeviceState {
+                        target: path,
+                        schema: "presence.house@1".to_owned(),
+                        field: "occupied".to_owned(),
+                        value: json!(occupied),
+                    };
+                    self.push_condition_negated(condition, None, &source, &negations);
+                }
+                None => {
+                    self.used_negations(&negations);
+                    self.ask("Nothing on your hub follows who is home, so I can't check that.".to_owned());
+                }
+            }
+            return Some(end.max(p + 1));
+        }
+
         if let Some(device) = self.try_device(t, k, n) {
+            let mut all = negations.clone();
+            all.extend(device.negations.iter().copied());
             match device.outcome {
                 Ok((condition, detail)) => {
-                    let source = self.text_range(t, p, device.end);
-                    self.push_condition(condition, detail, &source);
+                    let source = self.raw_range(t, p, device.end);
+                    self.push_condition_negated(condition, detail, &source, &all);
                     return Some(device.end.max(p + 1));
                 }
                 Err(question) => {
-                    if let Some((condition, end)) = self.try_sun_day(t, k, n) {
-                        let source = self.text_range(t, p, end);
-                        self.push_condition(condition, None, &source);
+                    if let Some((condition, end, inner)) = self.try_sun_day(t, k, n) {
+                        let mut all = negations.clone();
+                        all.extend(inner);
+                        let source = self.raw_range(t, p, end);
+                        self.push_condition_negated(condition, None, &source, &all);
                         return Some(end.max(p + 1));
                     }
+                    self.used_negations(&all);
                     self.ask(question);
                     return Some(device.end.max(p + 1));
                 }
             }
         }
 
-        if let Some((condition, end)) = self.try_sun_day(t, k, n) {
-            let source = self.text_range(t, p, end);
-            self.push_condition(condition, None, &source);
+        if let Some((condition, end, inner)) = self.try_sun_day(t, k, n) {
+            let mut all = negations.clone();
+            all.extend(inner);
+            let source = self.raw_range(t, p, end);
+            self.push_condition_negated(condition, None, &source, &all);
             return Some(end.max(p + 1));
         }
 
@@ -3149,8 +3740,32 @@ impl Parser<'_> {
         }
         if !leftovers.is_empty() {
             for chunk in self.split_actions(&leftovers) {
+                let before = (self.actions.len(), self.conditions.len(), self.questions.len());
                 self.handle_chunk(&chunk, false);
+                let after = (self.actions.len(), self.conditions.len(), self.questions.len());
+                // A phrase that became nothing is never dropped: the routine would then run
+                // without a condition the sentence gave it.
+                let trimmed = self.trim_chunk(&chunk);
+                if before == after && !trimmed.is_empty() {
+                    let question = self.cannot_check(&trimmed);
+                    self.ask(question);
+                }
             }
+        }
+    }
+
+    /// The refusal for a condition phrase this reader can't check.
+    fn cannot_check(&self, chunk: &[usize]) -> String {
+        let start = self.strip_filler(chunk, 0, chunk.len()).min(chunk.len().saturating_sub(1));
+        let phrase = clip(&display_phrase(&self.raw_range(chunk, start, chunk.len())), 32);
+        let one_sided = (0..chunk.len()).any(|i| {
+            matches!(self.w(chunk, i), "before" | "after")
+                && matches!(self.read_clock(chunk, i + 1).0, ClockRead::Ok(..) | ClockRead::Ambiguous(..))
+        });
+        if one_sided {
+            format!("I can't check \"{phrase}\" on its own. Say a window, like \"between 6 AM and 9 AM\".")
+        } else {
+            format!("I can't check \"{phrase}\" yet.")
         }
     }
 
@@ -3210,6 +3825,7 @@ impl Parser<'_> {
                     level_pct: level,
                     message: None,
                     colour: None,
+                    wait_seconds: None,
                 };
                 let detail = self.action_detail(verb, thing, &schema);
                 ChunkOut {
@@ -3271,13 +3887,21 @@ impl Parser<'_> {
                 return (Some(*verb), rest);
             }
         }
-        if body.len() >= 2 {
+        // `the guest mode is on` says how a device is, not what to do with it.
+        let says_state = body.iter().any(|gi| {
+            !self.lex.quoted(*gi) && matches!(self.lex.word(*gi), "is" | "are" | "isn't" | "aren't")
+        });
+        if body.len() >= 2 && !says_state {
             let last = self.lex.word(body[body.len() - 1]);
+            // `turn the fan off`, `switch the porch light on`, `porch light on`.
+            let lead = usize::from(
+                body.len() >= 3 && matches!(self.lex.word(body[0]), "turn" | "switch"),
+            );
             if last == "on" {
-                return (Some(ParsedVerb::TurnOn), body[..body.len() - 1].to_vec());
+                return (Some(ParsedVerb::TurnOn), body[lead..body.len() - 1].to_vec());
             }
             if last == "off" {
-                return (Some(ParsedVerb::TurnOff), body[..body.len() - 1].to_vec());
+                return (Some(ParsedVerb::TurnOff), body[lead..body.len() - 1].to_vec());
             }
         }
         (None, body.to_vec())
@@ -3331,6 +3955,7 @@ impl Parser<'_> {
                 level_pct: None,
                 message: None,
                 colour: None,
+                wait_seconds: None,
             }),
             verb: Some(ParsedVerb::Scene),
             ..ChunkOut::default()
@@ -3383,6 +4008,7 @@ impl Parser<'_> {
                             level_pct: None,
                             message: None,
                             colour: Some(colour.clone()),
+                            wait_seconds: None,
                         }),
                         verb: Some(ParsedVerb::Colour),
                         ..ChunkOut::default()
@@ -3485,6 +4111,7 @@ impl Parser<'_> {
                     level_pct: None,
                     message: Some(message),
                     colour: None,
+                    wait_seconds: None,
                 };
                 let detail = None;
                 Some(ChunkOut {
@@ -3509,6 +4136,102 @@ impl Parser<'_> {
     }
 
     fn parse_chunk(&self, toks: &[usize]) -> ChunkOut {
+        if let Some(out) = self.try_wait(toks) {
+            return out;
+        }
+        // `turn on the fan for 10 minutes`: on, a wait, then off again.
+        let Some((body, minutes)) = self.split_for_duration(toks) else {
+            return self.parse_chunk_inner(toks);
+        };
+        let mut out = self.parse_chunk_inner(&body);
+        let Some(action) = out.action.clone() else {
+            return out;
+        };
+        let opposite = match action.verb {
+            ParsedVerb::TurnOn => Some(ParsedVerb::TurnOff),
+            ParsedVerb::TurnOff => Some(ParsedVerb::TurnOn),
+            _ => None,
+        };
+        let seconds = minutes.saturating_mul(60);
+        let question = match opposite {
+            None => Some(format!(
+                "I can't keep \"{}\" for a set time yet. Say what to do afterwards instead.",
+                clip(&display_phrase(&self.raw_range(toks, 0, toks.len())), 32)
+            )),
+            Some(_) if seconds == 0 || seconds > crate::model::MAX_WAIT_SECONDS => {
+                Some("Totem can wait up to an hour at a time. How long should it stay that way?".to_owned())
+            }
+            Some(_) => None,
+        };
+        if let Some(question) = question {
+            return ChunkOut {
+                questions: vec![question],
+                ..ChunkOut::default()
+            };
+        }
+        let mut undo = action.clone();
+        undo.verb = opposite.unwrap_or(action.verb);
+        undo.level_pct = None;
+        out.then = vec![wait_action(seconds), undo];
+        out
+    }
+
+    /// `wait 5 minutes`, `wait for half an hour`.
+    fn try_wait(&self, toks: &[usize]) -> Option<ChunkOut> {
+        if self.w(toks, 0) != "wait" || self.lex.quoted(toks[0]) {
+            return None;
+        }
+        let k = if self.w(toks, 1) == "for" { 2 } else { 1 };
+        let question = match self.read_duration(toks, k) {
+            Some((minutes, end)) if end == toks.len() => {
+                let seconds = minutes.saturating_mul(60);
+                if seconds == 0 || seconds > crate::model::MAX_WAIT_SECONDS {
+                    "Totem can wait up to an hour at a time. How long should it wait?".to_owned()
+                } else {
+                    return Some(ChunkOut {
+                        action: Some(wait_action(seconds)),
+                        verb: Some(ParsedVerb::Wait),
+                        ..ChunkOut::default()
+                    });
+                }
+            }
+            _ => "How long should it wait? Say it like \"wait 5 minutes\".".to_owned(),
+        };
+        Some(ChunkOut {
+            questions: vec![question],
+            ..ChunkOut::default()
+        })
+    }
+
+    /// Splits `... for 10 minutes` off the end of an action: `(the action's words, minutes)`.
+    fn split_for_duration(&self, toks: &[usize]) -> Option<(Vec<usize>, u32)> {
+        let p = (1..toks.len()).rev().find(|p| {
+            self.w(toks, *p) == "for" && !self.lex.quoted(toks[*p])
+        })?;
+        let (minutes, end) = self.read_duration(toks, p + 1)?;
+        (end == toks.len()).then(|| (toks[..p].to_vec(), minutes))
+    }
+
+    /// The device of the last action, for `it` (`turn on the porch light, then turn it off`).
+    fn last_device(&self) -> Option<usize> {
+        let path = self.actions.iter().rev().find_map(|action| {
+            matches!(
+                action.verb,
+                ParsedVerb::TurnOn
+                    | ParsedVerb::TurnOff
+                    | ParsedVerb::SetLevel
+                    | ParsedVerb::Lock
+                    | ParsedVerb::Unlock
+                    | ParsedVerb::Open
+                    | ParsedVerb::Close
+            )
+            .then_some(action.target_path.as_deref())
+            .flatten()
+        })?;
+        self.index.things.iter().position(|thing| thing.path == path)
+    }
+
+    fn parse_chunk_inner(&self, toks: &[usize]) -> ChunkOut {
         if let Some(out) = self.try_notify(toks) {
             return out;
         }
@@ -3603,6 +4326,32 @@ impl Parser<'_> {
         }
 
         let text = self.lex.text(&target);
+        // `every light`, `all the lights`: the hub can't tell which devices those are, and
+        // one of them is not all of them.
+        if let Some(first) = target.first()
+            && !self.lex.quoted(*first)
+            && matches!(self.lex.word(*first), "all" | "every" | "each" | "any")
+        {
+            return ChunkOut {
+                questions: vec![format!(
+                    "I can't act on \"{}\" yet. Name each device instead.",
+                    clip(&self.raw_range(&target, 0, target.len()), 32)
+                )],
+                ..ChunkOut::default()
+            };
+        }
+        if clean_phrase(&text) == "it"
+            && let Some(idx) = self.last_device()
+        {
+            return match verb {
+                Some(v) => self.finish_action(idx, v, pct),
+                None => ChunkOut {
+                    bare: Some(idx),
+                    level: pct,
+                    ..ChunkOut::default()
+                },
+            };
+        }
         let idx = match self.index.resolve(&text) {
             Pick::One(i) => i,
             Pick::Many(list) => {
@@ -3632,6 +4381,14 @@ impl Parser<'_> {
                         questions: vec![format!(
                             "What should I do with \"{}\"?",
                             clip(&display_phrase(&source), 32)
+                        )],
+                        ..ChunkOut::default()
+                    };
+                }
+                if !cleaned.contains(' ') && category_of(&cleaned).is_some() {
+                    return ChunkOut {
+                        questions: vec![format!(
+                            "Which {cleaned} do you mean? Name it the way your hub lists it."
                         )],
                         ..ChunkOut::default()
                     };
@@ -3716,6 +4473,7 @@ impl Parser<'_> {
         }
         let source = self.lex.text(&trimmed);
         let out = self.parse_chunk(&trimmed);
+        let asked = !out.questions.is_empty();
         for (index, question) in out.questions.into_iter().enumerate() {
             if index == 0 {
                 self.ask_with(question, out.choices.clone());
@@ -3725,6 +4483,10 @@ impl Parser<'_> {
         }
         if let Some(action) = out.action {
             self.push_action(action, out.detail, out.verb, &source);
+            for action in out.then {
+                let verb = action.verb;
+                self.push_action(action, None, Some(verb), &source);
+            }
             return;
         }
         if let Some(idx) = out.bare {
@@ -3745,7 +4507,7 @@ impl Parser<'_> {
             }
             return;
         }
-        if allow_condition {
+        if allow_condition && !asked {
             self.parse_conditions(&trimmed);
         }
     }
@@ -3796,6 +4558,11 @@ impl Parser<'_> {
                     k += 1;
                     guard += 1;
                 }
+                if let Some(end) = self.try_device_change(t, k) {
+                    spans.push((i, end.max(i + 1)));
+                    i = end.max(i + 1);
+                    continue;
+                }
                 if let Some((start, end)) = self.try_trigger_at(t, k) {
                     let s = start.max(floor).min(i);
                     let e = end.max(s + 1);
@@ -3845,8 +4612,48 @@ impl Parser<'_> {
             self.parse_conditions(&clause.toks);
             return;
         }
-        let spans = self.scan(&clause.toks);
-        for run in self.runs(&clause.toks, &spans) {
+        if clause.marker == Marker::Unless {
+            // `unless it is dark`: the opposite of one condition. The opposite of two joined
+            // conditions ("unless it is dark and the fan is on") is an either-or the hub can't
+            // check, so it is refused.
+            let before = self.conditions.len();
+            let asked = self.questions.len();
+            self.unless = true;
+            self.parse_conditions(&clause.toks);
+            self.unless = false;
+            self.used_negations(&clause.marker_toks);
+            if self.conditions.len() > before + 1 {
+                self.conditions.truncate(before);
+                self.cond_details.truncate(before);
+                self.ask(
+                    "I can't use \"unless\" with more than one condition yet. Say what must be true instead.".to_owned(),
+                );
+            } else if self.conditions.len() == before && self.questions.len() == asked {
+                self.ask("I can't tell what should not be true after \"unless\".".to_owned());
+            }
+            return;
+        }
+        let mut toks: &[usize] = &clause.toks;
+        // `when the porch light is on` reads as a change only after `when`; after `if` it is
+        // a condition.
+        self.state_as_trigger = clause.marker == Marker::Soft
+            && clause
+                .marker_toks
+                .first()
+                .is_some_and(|gi| matches!(self.lex.word(*gi), "when" | "whenever" | "as"));
+        if clause.marker == Marker::Soft {
+            // `when the porch light turns on, ...`
+            let mut k = 0;
+            while k < toks.len() && k < 2 && DETERMINERS.contains(&self.w(toks, k)) {
+                k += 1;
+            }
+            if let Some(end) = self.try_device_change(toks, k) {
+                toks = &toks[end.min(toks.len())..];
+            }
+        }
+        self.state_as_trigger = false;
+        let spans = self.scan(toks);
+        for run in self.runs(toks, &spans) {
             for chunk in self.split_actions(&run) {
                 self.handle_chunk(&chunk, true);
             }
@@ -4390,6 +5197,7 @@ mod tests {
                 level_pct: level,
                 message: message.map(str::to_owned),
                 colour: None,
+                wait_seconds: None,
             }
         };
         assert_eq!(
