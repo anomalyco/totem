@@ -138,7 +138,7 @@ async fn sun_reducer_runs_under_the_host_with_zero_egress_and_causal_transitions
     let sunset_payload: SunTransition =
         serde_json::from_value(sunset.payload).expect("sun transition payload");
     assert_eq!(sunset_payload.transition, SolarTransitionKind::Sunset);
-    assert_eq!(sunset_payload.occurred_at, dusk_at);
+    assert_eq!(Some(sunset_payload.occurred_at), midday_pos.next_setting, "the sunset reported at midday");
     assert!(sunset_payload.elevation < 0.0);
 
     // --- 3. Dawn: above the horizon again -> sun@1 + sun.transition@1 (sunrise) -------
@@ -163,7 +163,8 @@ async fn sun_reducer_runs_under_the_host_with_zero_egress_and_causal_transitions
     let sunrise_payload: SunTransition =
         serde_json::from_value(sunrise.payload).expect("sun transition payload");
     assert_eq!(sunrise_payload.transition, SolarTransitionKind::Sunrise);
-    assert_eq!(sunrise_payload.occurred_at, dawn_at);
+    let dusk_pos: SunPosition = serde_json::from_value(dusk.payload.clone()).expect("sun position");
+    assert_eq!(Some(sunrise_payload.occurred_at), dusk_pos.next_rising, "the sunrise reported at dusk");
     assert!(sunrise_payload.elevation >= 0.0);
 
     // Both facts live on the same owned thing.

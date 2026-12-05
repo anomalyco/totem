@@ -6,8 +6,12 @@
 //! mutability, so the same tick sequence always replays to byte-identical output.
 //!
 //! Outputs:
-//! - one `sun@1` upsert ([`totem_adapter_sdk::SunPosition`]) per tick, and
-//! - one `sun.transition@1` event ([`SunTransition`]) whenever the sun crosses the horizon.
+//! - one `sun@1` upsert ([`totem_adapter_sdk::SunPosition`]) per tick, plus `"today"` when
+//!   the sun neither rises nor sets in the next day (`"no_sunrise"` in a polar night,
+//!   `"no_sunset"` in a polar day), and
+//! - one `sun.transition@1` event ([`SunTransition`]) on the first tick at or after the sunrise
+//!   or sunset the previous tick reported (`next_rising`, `next_setting`), so "at sunset"
+//!   happens when the sun device says sunset is, never at a different horizon.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -35,7 +39,8 @@ pub enum SolarTransitionKind {
     Sunset,
 }
 
-/// Payload for `sun.transition@1`, emitted when `above_horizon` flips between ticks.
+/// Payload for `sun.transition@1`, emitted on the first tick at or after the sunrise or sunset
+/// the sun reported on the tick before.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SunTransition {
     /// Direction of the crossing.
@@ -44,18 +49,42 @@ pub struct SunTransition {
     pub elevation: f64,
     /// Solar azimuth in degrees at the moment of the tick.
     pub azimuth: f64,
-    /// UTC instant the crossing was observed at.
+    /// When the sunrise or sunset was, as the sun reported it beforehand.
     pub occurred_at: DateTime<Utc>,
 }
 
 /// Everything the reducer remembers between ticks.
 ///
-/// `None` means "no observation yet": the first tick establishes the horizon state without
-/// claiming a crossing, exactly like the previous stateful adapter did.
+/// `None` means "no observation yet": the first tick establishes what is next without
+/// claiming a crossing.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SunState {
     /// Whether the sun was above the horizon on the previous tick.
     pub above_horizon: Option<bool>,
+    /// The next sunrise the previous tick reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_rising: Option<DateTime<Utc>>,
+    /// The next sunset the previous tick reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_setting: Option<DateTime<Utc>>,
+}
+
+/// What `"today"` says on a `sun@1` report when the sun does not rise in the next day.
+pub const NO_SUNRISE_TODAY: &str = "no_sunrise";
+
+/// What `"today"` says on a `sun@1` report when the sun does not set in the next day.
+pub const NO_SUNSET_TODAY: &str = "no_sunset";
+
+/// `"no_sunrise"` or `"no_sunset"` when the sun stays down or up for the whole day from `at`.
+pub fn polar_today(pos: &SunPosition, at: DateTime<Utc>) -> Option<&'static str> {
+    let within_a_day = |when: Option<DateTime<Utc>>| when.is_some_and(|w| w - at <= chrono::Duration::hours(24));
+    if pos.above_horizon && !within_a_day(pos.next_setting) {
+        Some(NO_SUNSET_TODAY)
+    } else if !pos.above_horizon && !within_a_day(pos.next_rising) {
+        Some(NO_SUNRISE_TODAY)
+    } else {
+        None
+    }
 }
 
 /// A pure NOAA solar reducer: `(SunState, ClockTick) -> (SunState, [ThingDelta])`.
@@ -97,30 +126,42 @@ impl PureReducer for SunReducer {
     type Output = ThingDelta;
 
     fn step(&self, state: &SunState, input: ClockTick) -> (SunState, Vec<ThingDelta>) {
-        let pos: SunPosition = compute_solar_position(self.coordinates, input.emitted_at);
+        let now = input.emitted_at;
+        let pos: SunPosition = compute_solar_position(self.coordinates, now);
 
-        let transition = match state.above_horizon {
-            Some(true) if !pos.above_horizon => Some(SolarTransitionKind::Sunset),
-            Some(false) if pos.above_horizon => Some(SolarTransitionKind::Sunrise),
-            _ => None,
-        };
+        // The sunrise and sunset the sun last reported, once their time has come. Both can
+        // have passed when ticks are far apart; they are told in the order they happened.
+        let mut crossings: Vec<(DateTime<Utc>, SolarTransitionKind)> = [
+            (state.next_rising, SolarTransitionKind::Sunrise),
+            (state.next_setting, SolarTransitionKind::Sunset),
+        ]
+        .into_iter()
+        .filter_map(|(when, kind)| when.filter(|when| *when <= now).map(|when| (when, kind)))
+        .collect();
+        crossings.sort_by_key(|(when, _)| *when);
         let next = SunState {
             above_horizon: Some(pos.above_horizon),
+            next_rising: pos.next_rising,
+            next_setting: pos.next_setting,
         };
 
-        let mut deltas = Vec::with_capacity(2);
+        let mut report = serde_json::to_value(&pos).expect("SunPosition serializes");
+        if let (Some(today), Some(fields)) = (polar_today(&pos, now), report.as_object_mut()) {
+            fields.insert("today".to_owned(), serde_json::Value::from(today));
+        }
+        let mut deltas = Vec::with_capacity(1 + crossings.len());
         deltas.push(ThingDelta::Upsert {
             key: self.thing_key.clone(),
             schemas: vec![SchemaTag::new(SUN_SCHEMA_TAG).expect("static sun@1 tag")],
-            state: serde_json::to_value(&pos).expect("SunPosition serializes"),
+            state: report,
         });
 
-        if let Some(kind) = transition {
+        for (when, kind) in crossings {
             let event = SunTransition {
                 transition: kind,
                 elevation: pos.elevation,
                 azimuth: pos.azimuth,
-                occurred_at: input.emitted_at,
+                occurred_at: when,
             };
             deltas.push(ThingDelta::Emit {
                 key: self.thing_key.clone(),
@@ -214,7 +255,12 @@ mod tests {
         assert_eq!(crossings.len(), 1);
         assert!(matches!(dusk[1], ThingDelta::Emit { .. }));
         assert_eq!(crossings[0].transition, SolarTransitionKind::Sunset);
-        assert_eq!(crossings[0].occurred_at, dusk_at);
+        assert_eq!(
+            Some(crossings[0].occurred_at),
+            midday_pos[0].next_setting,
+            "the sunset the sun reported at midday"
+        );
+        assert!(crossings[0].occurred_at <= dusk_at);
         assert_eq!(crossings[0].elevation, dusk_pos[0].elevation);
         assert_eq!(crossings[0].azimuth, dusk_pos[0].azimuth);
     }
@@ -239,7 +285,8 @@ mod tests {
         let crossings = transitions(&dawn);
         assert_eq!(crossings.len(), 1);
         assert_eq!(crossings[0].transition, SolarTransitionKind::Sunrise);
-        assert_eq!(crossings[0].occurred_at, dawn_at);
+        assert_eq!(crossings[0].occurred_at, dusk_state.next_rising.expect("reported at dusk"));
+        assert!(crossings[0].occurred_at <= dawn_at);
     }
 
     #[test]
