@@ -10,7 +10,36 @@ use std::path::Path;
 use totem_adapter_homekit::setup_uri::{
     format_setup_code, validate_setup_code_strength, SetupPayload,
 };
-use totem_adapter_homekit::{FilePairingStore, PairingStore};
+use totem_adapter_homekit::{FilePairingStore, PairingStore, PairingStoreError};
+
+/// Shown when Apple Home is not added to the hub.
+pub const NOT_ADDED: &str =
+    "Apple Home is not added to this hub. To add it, run: totem integrations add homekit";
+
+/// Shown when Apple Home was added from the app or the command line and then turned off.
+pub const TURNED_OFF: &str =
+    "Apple Home is turned off. To start it, run: totem integrations on homekit";
+
+/// Whether the pairing code may be shown: Apple Home must be added and on.
+///
+/// `section` is the merged `[homekit]` section, `from_app` whether it comes from the settings
+/// saved by the app or `totem integrations` (rather than totem.toml at `config_path`). Nothing
+/// is created when the answer is no.
+pub fn check_added(
+    section: Option<&crate::config::HomeKitSection>,
+    from_app: bool,
+    config_path: &Path,
+) -> Result<(), String> {
+    match section {
+        None => Err(NOT_ADDED.to_string()),
+        Some(section) if section.enabled => Ok(()),
+        Some(_) if from_app => Err(TURNED_OFF.to_string()),
+        Some(_) => Err(format!(
+            "Apple Home is turned off in {}. To start it, set enabled = true under [homekit] there, then restart the hub.",
+            config_path.display()
+        )),
+    }
+}
 
 /// Setup ID the bridge advertises (see `HomeKitBridgeConfig::default`).
 pub const BRIDGE_SETUP_ID: &str = "TOTM";
@@ -69,11 +98,15 @@ pub fn load_pairing_details(path: &Path, configured_code: &str) -> Result<Pairin
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         crate::access::create_private_dir(parent)?;
     }
-    let store = FilePairingStore::load_or_create(path, None, code).map_err(|err| {
-        format!(
-            "could not open the Apple Home pairing file {}: {err}",
+    let store = FilePairingStore::load_or_create(path, None, code).map_err(|err| match err {
+        PairingStoreError::Damaged => format!(
+            "The Apple Home pairing file {} is damaged. Delete it and restart the hub, then remove the bridge from the Home app and pair again.",
             path.display()
-        )
+        ),
+        other => format!(
+            "could not open the Apple Home pairing file {}: {other}",
+            path.display()
+        ),
     })?;
     let setup_code = store.setup_code();
     let device_id = store.bridge_identity().pairing_id;
@@ -111,6 +144,34 @@ mod tests {
             assert!(validate_setup_code_strength(numeric).is_ok());
             assert!(!REFUSED_CODES.contains(&numeric));
         }
+    }
+
+    #[test]
+    fn the_code_is_only_shown_for_a_bridge_that_is_added_and_on() {
+        let file = std::path::Path::new("totem.toml");
+        assert_eq!(check_added(None, false, file), Err(NOT_ADDED.to_string()));
+        let mut section = crate::config::HomeKitSection {
+            enabled: false,
+            ..Default::default()
+        };
+        assert_eq!(check_added(Some(&section), true, file), Err(TURNED_OFF.to_string()));
+        let in_file = check_added(Some(&section), false, file).unwrap_err();
+        assert!(in_file.contains("totem.toml") && in_file.contains("enabled = true"), "{in_file}");
+        section.enabled = true;
+        assert_eq!(check_added(Some(&section), true, file), Ok(()));
+    }
+
+    #[test]
+    fn a_damaged_pairing_file_gets_a_plain_sentence_and_is_kept() {
+        let dir = std::env::temp_dir().join(format!("totem-hk-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("homekit-pairings.json");
+        std::fs::write(&path, b"garbage not json").unwrap();
+        let err = load_pairing_details(&path, "").err().expect("refused");
+        assert!(err.contains("is damaged") && err.contains("Delete it"), "{err}");
+        assert!(!err.contains("serialization") && !err.contains("expected value"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"garbage not json");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

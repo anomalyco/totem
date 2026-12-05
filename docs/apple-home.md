@@ -102,7 +102,12 @@ totem integrations apple-home
 ## The pairing file
 
 The pairing lives in `<data_dir>/homekit-pairings.json`. Backups include it. If you delete it,
-remove the bridge from the Home app and pair again.
+remove the bridge from the Home app and pair again. If the file is damaged, the hub says so and
+leaves it alone: delete it, restart the hub, then remove the bridge from the Home app and pair
+again.
+
+`totemd homekit` shows the code only while Apple Home is added and on. It creates nothing
+otherwise.
 
 ## Other settings
 

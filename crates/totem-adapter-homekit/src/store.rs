@@ -51,6 +51,11 @@ pub enum PairingStoreError {
 
     #[error("serialization error in pairing store: {0}")]
     Serde(#[from] serde_json::Error),
+
+    /// The pairing file on disk cannot be read back: it is not a pairing file, or it was cut
+    /// short or edited by hand. The file is left as it is.
+    #[error("the Apple Home pairing file is damaged. Delete it and restart the hub, then remove the bridge from the Home app and pair again")]
+    Damaged,
 }
 
 /// Validates that `code` matches HAP setup code format `XXX-XX-XXX` (ASCII digits).
@@ -521,8 +526,10 @@ impl FilePairingStore {
         let path = path.as_ref().to_path_buf();
         if path.exists() {
             let bytes = std::fs::read(&path)?;
-            let mut persisted: PersistedState = serde_json::from_slice(&bytes)?;
-            validate_setup_code(persisted.setup_code.as_str())?;
+            let mut persisted: PersistedState =
+                serde_json::from_slice(&bytes).map_err(|_| PairingStoreError::Damaged)?;
+            validate_setup_code(persisted.setup_code.as_str())
+                .map_err(|_| PairingStoreError::Damaged)?;
             // HAP R2 Section 6.4.1: c# must stay inside 1..=65535 even if the file on disk
             // was hand-edited or written by an older build.
             persisted.config_number = normalize_config_number(persisted.config_number);
@@ -1108,6 +1115,22 @@ mod tests {
         assert!(store.record_failed_setup_attempt().is_err());
         assert_eq!(store.failed_setup_attempts(), 1);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A damaged file is reported in plain words and left as it is.
+    #[test]
+    fn a_damaged_pairing_file_is_reported_plainly_and_kept() {
+        let dir = temp_store_dir();
+        let path = dir.join("pairings.json");
+        std::fs::write(&path, b"garbage not json").unwrap();
+        let err = FilePairingStore::load_or_create(&path, None, "314-15-926")
+            .err()
+            .expect("a damaged file must not load");
+        assert!(matches!(err, PairingStoreError::Damaged), "{err:?}");
+        let text = err.to_string();
+        assert!(text.contains("damaged") && !text.contains("serialization"), "{text}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"garbage not json");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
