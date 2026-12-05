@@ -432,10 +432,11 @@ fn plan_setting(
             } else {
                 (doing.clone(), done.clone())
             };
+            // An action or a position, never both: Shelly and Zigbee refuse the pair.
             let payload = if value <= 0.5 {
-                json!({ "action": "close", "position": 0.0 })
+                json!({ "action": "close" })
             } else if value >= 99.5 {
-                json!({ "action": "open", "position": 1.0 })
+                json!({ "action": "open" })
             } else {
                 json!({ "position": fraction })
             };
@@ -531,12 +532,26 @@ mod tests {
         assert_eq!(half.payload, json!({"target_position": 50}));
         let door = device("Garage", "Garage Door", DeviceKind::GarageDoor);
         let open = plan(&door, &accepts(&["cover.request@1"]), Action::Open).unwrap();
-        assert_eq!(open.payload, json!({"action": "open", "position": 1.0}));
         assert_eq!(open.done, "Garage Door is open");
 
         let speaker = device("Den", "Speaker", DeviceKind::MediaPlayer);
         let vol = plan(&speaker, &accepts(&["media_player@1"]), Action::Set(Setting::Volume, 30.0)).unwrap();
         assert_eq!(vol.payload, json!({"action": "set_volume", "volume": 0.3}));
+    }
+
+    #[test]
+    fn open_and_close_name_an_action_alone_as_every_cover_integration_accepts() {
+        // Shelly and Zigbee refuse a cover command carrying both an action and a position.
+        let door = device("Garage", "Garage Door", DeviceKind::GarageDoor);
+        for schema in ["cover@1", "cover.request@1", "garage_door@1"] {
+            let list = accepts(&[schema]);
+            assert_eq!(plan(&door, &list, Action::Open).unwrap().payload, json!({"action": "open"}), "{schema}");
+            assert_eq!(plan(&door, &list, Action::Close).unwrap().payload, json!({"action": "close"}), "{schema}");
+            let full = plan(&door, &list, Action::Set(Setting::Position, 100.0)).unwrap();
+            assert_eq!(full.payload, json!({"action": "open"}), "{schema}");
+            let half = plan(&door, &list, Action::Set(Setting::Position, 40.0)).unwrap();
+            assert_eq!(half.payload, json!({"position": 0.4}), "{schema}");
+        }
     }
 
     #[test]
