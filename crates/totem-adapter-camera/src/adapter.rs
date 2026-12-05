@@ -1040,7 +1040,7 @@ fn report_down(state: &CameraState, rt: &AdapterRuntime<CameraState>, path: &str
     };
     match emit_availability(&thing, &Availability::down(reason)) {
         Ok(()) => state.availability_down.store(true, Ordering::Relaxed),
-        Err(err) => tracing::warn!(error = %err, "failed to emit a down availability event"),
+        Err(err) => tracing::warn!(error = %err, "Could not say that the camera stopped answering"),
     }
 }
 
@@ -1300,7 +1300,7 @@ async fn poll_loop(rt: AdapterRuntime<CameraState>, path: String, source_id: Str
                 match emit_availability(&thing, &Availability::up()) {
                     Ok(()) => state.availability_down.store(false, Ordering::Relaxed),
                     Err(err) => {
-                        tracing::warn!(error = %err, "failed to emit a recovery availability event")
+                        tracing::warn!(error = %err, "Could not say that the camera answers again")
                     }
                 }
             }
@@ -1309,7 +1309,7 @@ async fn poll_loop(rt: AdapterRuntime<CameraState>, path: String, source_id: Str
         refresh_stream_source(state, &rt, path.as_str(), bound).await;
 
         let Some(thing) = rt.thing(path.as_str()) else {
-            tracing::warn!("camera Thing is not mounted; skipping this poll");
+            tracing::warn!("The camera is not set up in the hub; skipping this check");
             continue;
         };
 
@@ -1317,7 +1317,7 @@ async fn poll_loop(rt: AdapterRuntime<CameraState>, path: String, source_id: Str
             tracing::warn!(
                 received = events.len(),
                 cap = MAX_EVENTS_PER_POLL,
-                "camera returned more events than one poll may emit; the excess is dropped"
+                "The camera reported more events at once than the hub takes; the rest were dropped"
             );
         }
 
@@ -1335,13 +1335,13 @@ async fn poll_loop(rt: AdapterRuntime<CameraState>, path: String, source_id: Str
                 Err(err) => {
                     tracing::warn!(
                         error = %safe_message(&err),
-                        "skipping a camera event whose payload could not be built"
+                        "Skipped a camera event the hub could not read"
                     );
                     continue;
                 }
             };
             if let Err(err) = thing.emit(schema, payload) {
-                tracing::warn!(error = %err, "failed to emit a camera event");
+                tracing::warn!(error = %err, "Could not publish a camera event");
             }
         }
     }

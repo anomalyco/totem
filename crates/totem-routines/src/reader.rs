@@ -4332,6 +4332,22 @@ impl Parser<'_> {
             && !self.lex.quoted(*first)
             && matches!(self.lex.word(*first), "all" | "every" | "each" | "any")
         {
+            // `every 47 minutes`, `every two hours`: a repeat, not a set of devices.
+            let repeats = target.iter().any(|gi| {
+                matches!(
+                    self.lex.word(*gi),
+                    "second" | "seconds" | "minute" | "minutes" | "min" | "mins" | "hour" | "hours"
+                )
+            });
+            if repeats {
+                return ChunkOut {
+                    questions: vec![format!(
+                        "I can't repeat a routine \"{}\" yet. Use a time of day, like \"At 7am\", or sunrise or sunset.",
+                        clip(&self.raw_range(&target, 0, target.len()), 32)
+                    )],
+                    ..ChunkOut::default()
+                };
+            }
             return ChunkOut {
                 questions: vec![format!(
                     "I can't act on \"{}\" yet. Name each device instead.",
@@ -5344,6 +5360,23 @@ mod tests {
         let night = parse("Lock Front Lock at night", &things);
         assert!(night.routine.trigger.is_none());
         assert!(night.unresolved.iter().any(|q| q.contains("at night")));
+    }
+
+    #[test]
+    fn a_repeat_every_few_minutes_says_the_frequency_is_not_understood() {
+        let things = fixtures();
+        for sentence in [
+            "Every forty-seven minutes, turn on Living Ceiling",
+            "Every 47 minutes, turn on Living Ceiling",
+            "Every 2 hours, turn on Living Ceiling",
+        ] {
+            let read = parse(sentence, &things);
+            assert!(read.routine.trigger.is_none(), "{sentence}");
+            let said = read.unresolved.join(" ");
+            assert!(!said.contains("Name each device"), "{sentence}: {said}");
+            assert!(said.contains("repeat"), "{sentence}: {said}");
+            assert!(said.contains("time of day"), "{sentence}: {said}");
+        }
     }
 
     #[test]

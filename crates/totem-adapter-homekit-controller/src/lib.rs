@@ -840,7 +840,7 @@ async fn handle_request(
         tracing::warn!(
             path = %path,
             error = %error,
-            "HomeKit write succeeded but the causally linked Fact was rejected"
+            "A HomeKit accessory did what was asked, but the hub refused to record it"
         );
     }
     Ok(HandlerResponse::json(plan.normalized))
@@ -1182,8 +1182,8 @@ async fn mount_and_subscribe(
             tracing::warn!(
                 stale_things = stale.len(),
                 paths = ?stale,
-                "HomeKit accessory no longer projects these Things; the adapter SDK has no \
-                 unmount, so they stay mounted as dead Things until this adapter is restarted"
+                "The HomeKit accessory no longer has these parts; they stay in the hub, not \
+                 answering, until the HomeKit accessories integration is restarted"
             );
         }
         registry.commit(&incoming);

@@ -1079,6 +1079,17 @@
               "null"
             ]
           },
+          "only_when": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/OnlyWhen",
+                "description": "Present for a field that applies to one type only: it is shown, asked for and\n`required` only while the select `field` in the same item has `value`. With nothing\nchosen, the select's first option counts."
+              }
+            ]
+          },
           "options": {
             "description": "Present only for `select` fields.",
             "items": {
@@ -1671,6 +1682,10 @@
       "IntegrationsResponse": {
         "description": "Response returned by `GET /v1/integrations`.",
         "properties": {
+          "hidden": {
+            "description": "`true` when the hub has integrations this access token may not see, so the list is\nempty because of the token, not because none are set up.",
+            "type": "boolean"
+          },
           "integrations": {
             "items": {
               "$ref": "#/components/schemas/IntegrationStatus"
@@ -1680,6 +1695,22 @@
         },
         "required": [
           "integrations"
+        ],
+        "type": "object"
+      },
+      "OnlyWhen": {
+        "description": "The type a field applies to: the select `field` beside it set to `value`.",
+        "properties": {
+          "field": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "field",
+          "value"
         ],
         "type": "object"
       },

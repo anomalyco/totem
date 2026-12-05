@@ -1323,7 +1323,7 @@ fn status_snapshot(state: &BackupState, inputs: StatusInputs) -> BackupStatus {
 /// Emits an updated `backup.status@1` fact caused by the incoming request.
 fn emit_status(req: &RequestContext<BackupState>, status: &BackupStatus) {
     if let Err(err) = req.emit_typed_fact_caused_by(status) {
-        tracing::warn!(error = %err, "failed to emit a backup.status@1 fact");
+        tracing::warn!(error = %err, "Could not publish the backup status");
     }
 }
 
@@ -1500,13 +1500,13 @@ async fn emit_initial_status(rt: &AdapterRuntime<BackupState>, thing_path: &str)
     match rt.thing(thing_path) {
         Some(handle) => {
             if let Err(err) = handle.emit_typed(&status) {
-                tracing::warn!(error = %err, "failed to emit the initial backup.status@1 fact");
+                tracing::warn!(error = %err, "Could not publish the first backup status");
             }
         }
         None => {
             tracing::warn!(
                 path = %thing_path,
-                "backup Thing is not mounted; initial backup.status@1 fact not emitted"
+                "The backups device is not set up in the hub, so its first status was not published"
             );
         }
     }

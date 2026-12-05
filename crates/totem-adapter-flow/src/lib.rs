@@ -971,8 +971,8 @@ impl FlowEngineAdapter {
         &self,
         req: &Event,
         parsed: &SceneActivateRequest,
-    ) -> Result<(SceneSpec, u64), SceneActivateResponse> {
-        let fail = |message: String| SceneActivateResponse {
+    ) -> Result<(SceneSpec, u64), Box<SceneActivateResponse>> {
+        let fail = |message: String| Box::new(SceneActivateResponse {
             ok: false,
             id: parsed.id.clone(),
             requested: 0,
@@ -982,7 +982,8 @@ impl FlowEngineAdapter {
             no_answer: 0,
             not_sent: 0,
             error: Some(message),
-        };
+            ..SceneActivateResponse::default()
+        });
         let scene = match self.scene_store.lock().get(&parsed.id).cloned() {
             Some(scene) => scene,
             None => return Err(fail(format!("unknown scene '{}'", parsed.id))),
@@ -1807,7 +1808,7 @@ fn spawn_script_run(
                         tracing::warn!(
                             flow_id = %spec.id,
                             outcome = ?other,
-                            "post-script transform steps did not produce an immediate emission"
+                            "A routine step that changes a reading produced nothing to send"
                         );
                         None
                     }
@@ -2486,7 +2487,7 @@ fn dispatch_outputs(
         tracing::warn!(
             flow_id = %spec.id,
             unresolved = built.unresolved_count,
-            "skipped flow emit action(s) because target path is not mounted"
+            "A routine skipped a step because its device is not in the hub"
         );
     }
 
@@ -2499,7 +2500,7 @@ fn dispatch_outputs(
                         .fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         flow_id = %spec.id,
-                        "dropped flow request due to max concurrent in-flight request cap"
+                        "A routine skipped a step because too many of its steps are already waiting"
                     );
                     continue;
                 };
@@ -2548,7 +2549,7 @@ fn dispatch_outputs(
                             tracing::warn!(
                                 flow_id = %flow_id,
                                 error = %err,
-                                "flow request submission failed"
+                                "A routine could not ask a device to act"
                             );
                         }
                     }
@@ -2571,7 +2572,7 @@ fn dispatch_outputs(
                     tracing::warn!(
                         flow_id = %spec.id,
                         error = %err,
-                        "flow fact emission failed"
+                        "A routine could not publish a change"
                     );
                 }
             },
@@ -2986,7 +2987,7 @@ impl Adapter for FlowEngineAdapter {
                         ) {
                             Ok(parsed) => match self.authorize_management(&req, "activate scenes") {
                                 Ok(()) => self.prepare_scene_activation(&req, &parsed),
-                                Err(msg) => Err(SceneActivateResponse {
+                                Err(msg) => Err(Box::new(SceneActivateResponse {
                                     ok: false,
                                     id: parsed.id.clone(),
                                     requested: 0,
@@ -2996,9 +2997,10 @@ impl Adapter for FlowEngineAdapter {
                                     no_answer: 0,
                                     not_sent: 0,
                                     error: Some(msg),
-                                }),
+                                    ..SceneActivateResponse::default()
+                                })),
                             },
-                            Err(err) => Err(SceneActivateResponse {
+                            Err(err) => Err(Box::new(SceneActivateResponse {
                                 ok: false,
                                 id: String::new(),
                                 requested: 0,
@@ -3010,7 +3012,8 @@ impl Adapter for FlowEngineAdapter {
                                 error: Some(format!(
                                     "invalid scene.activate.request@1 payload: {err}"
                                 )),
-                            }),
+                                ..SceneActivateResponse::default()
+                            })),
                         };
                         match prepared {
                             Ok((scene, deadline_ms)) => {
@@ -3037,6 +3040,7 @@ impl Adapter for FlowEngineAdapter {
                                             error: Some(
                                                 "scene activation already in progress".to_string(),
                                             ),
+                                            ..SceneActivateResponse::default()
                                         })
                                         .unwrap_or_default(),
                                         ctx.principal().clone(),
@@ -3390,6 +3394,10 @@ fn spawn_scene_activation(
                 unresolved: plan.unresolved,
                 no_answer: outcome.no_answer,
                 not_sent: outcome.not_sent,
+                refused_paths: outcome.refused_paths,
+                no_answer_paths: outcome.no_answer_paths,
+                not_sent_paths: outcome.not_sent_paths,
+                unresolved_paths: plan.unresolved_paths,
                 error: None,
             })
             .unwrap_or_default(),
@@ -3513,13 +3521,24 @@ enum SettingState {
     NoAnswer,
 }
 
-/// How a scene's settings went, one count per outcome.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// How a scene's settings went, one count per outcome, and the devices (by path) behind
+/// each outcome that did not go through.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct SceneOutcome {
     confirmed: usize,
     refused: usize,
     no_answer: usize,
     not_sent: usize,
+    refused_paths: Vec<String>,
+    no_answer_paths: Vec<String>,
+    not_sent_paths: Vec<String>,
+}
+
+/// Adds `path` to `paths` once, keeping them sorted.
+fn note_path(paths: &mut Vec<String>, path: &str) {
+    if let Err(at) = paths.binary_search_by(|known| known.as_str().cmp(path)) {
+        paths.insert(at, path.to_owned());
+    }
 }
 
 /// Submits every Scene activation Request with bounded concurrency and says, setting by
@@ -3535,6 +3554,7 @@ async fn dispatch_scene_activation(
     shutdown: &mut watch::Receiver<bool>,
 ) -> SceneOutcome {
     let states = Arc::new(parking_lot::Mutex::new(vec![SettingState::Waiting; events.len()]));
+    let paths: Vec<String> = events.iter().map(|event| event.path.as_str().to_owned()).collect();
     let mut set = JoinSet::new();
     for (index, event) in events.into_iter().enumerate() {
         let ctx = ctx.clone();
@@ -3607,18 +3627,27 @@ async fn dispatch_scene_activation(
         }
         changed = shutdown.changed() => {
             if changed.is_err() || *shutdown.borrow() {
-                tracing::warn!("scene activation aborted because the adapter is shutting down");
+                tracing::warn!("A scene stopped part way because the hub is shutting down");
                 set.abort_all();
             }
         }
     }
     let mut outcome = SceneOutcome::default();
-    for state in states.lock().iter() {
+    for (state, path) in states.lock().iter().zip(&paths) {
         match state {
             SettingState::Confirmed => outcome.confirmed += 1,
-            SettingState::Refused => outcome.refused += 1,
-            SettingState::NoAnswer | SettingState::Sent => outcome.no_answer += 1,
-            SettingState::Waiting => outcome.not_sent += 1,
+            SettingState::Refused => {
+                outcome.refused += 1;
+                note_path(&mut outcome.refused_paths, path);
+            }
+            SettingState::NoAnswer | SettingState::Sent => {
+                outcome.no_answer += 1;
+                note_path(&mut outcome.no_answer_paths, path);
+            }
+            SettingState::Waiting => {
+                outcome.not_sent += 1;
+                note_path(&mut outcome.not_sent_paths, path);
+            }
         }
     }
     outcome

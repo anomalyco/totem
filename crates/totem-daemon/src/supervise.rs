@@ -25,7 +25,7 @@ use totem_core::{
 };
 
 use crate::integrations::{
-    display_name, human_duration, plain_failure, running_health, Backoff, IntegrationState,
+    display_name, human_duration, integration_health, plain_failure, Backoff, IntegrationState,
     IntegrationStatus, BACKOFF_RESET_AFTER, INTEGRATION_STATUS_PREFIX, INTEGRATION_STATUS_SCHEMA,
 };
 use totem_adapter_sdk::HealthReport;
@@ -221,7 +221,7 @@ pub async fn supervise_integration(
                 // own connections decides what people see while its task runs.
                 let parts = attempt.principals.len();
                 let (state, message, retry_at) =
-                    running_health(&reports_for(&health, &attempt.principals), parts);
+                    integration_health(id, &reports_for(&health, &attempt.principals), parts);
                 update_board(&board, id, state, message.clone(), retry_at);
                 // After a failure, it is working again only once it stays up as long as the
                 // backoff takes to reset: a restart that fails again at once is the same failure
@@ -241,7 +241,7 @@ pub async fn supervise_integration(
                                 break Some(message);
                             }
                             let (state, message, retry_at) =
-                                running_health(&reports_for(&health, &attempt.principals), parts);
+                                integration_health(id, &reports_for(&health, &attempt.principals), parts);
                             let changed = set_board_if_changed(&board, id, state, message.clone(), retry_at);
                             if changed || (recovering && started.elapsed() >= BACKOFF_RESET_AFTER) {
                                 log_health(name, state, message.as_deref(), &mut last_logged);

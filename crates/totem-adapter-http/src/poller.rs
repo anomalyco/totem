@@ -370,7 +370,7 @@ async fn poll_single_target(
         ctx.principal().clone(),
     );
     if let Err(err) = ctx.emit(event) {
-        warn!(target = %target.config.name, error = %err, "failed to emit polled HTTP event");
+        warn!(target = %target.config.name, error = %err, "Could not publish a reading from a web address");
     }
 }
 

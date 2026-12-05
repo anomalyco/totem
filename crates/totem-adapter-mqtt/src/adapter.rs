@@ -419,13 +419,13 @@ impl MqttAdapter {
                             match ctx.register_thing(fallback.clone(), emitted, accepted) {
                                 Ok(tid) => (tid, fallback, Vec::new()),
                                 Err(err) => {
-                                    warn!(error = %err, "failed to register MQTT thing");
+                                    warn!(error = %err, "Could not add an MQTT device to the hub");
                                     return;
                                 }
                             }
                         }
                         Err(err) => {
-                            warn!(path = %desired_path, error = %err, "failed to register MQTT thing");
+                            warn!(path = %desired_path, error = %err, "Could not add an MQTT device to the hub");
                             return;
                         }
                     }
@@ -516,7 +516,7 @@ impl MqttAdapter {
             Origin::Adapter,
         );
         if let Err(err) = ctx.emit(event) {
-            warn!(error = %err, "failed to emit mqtt.thing.mounted@1");
+            warn!(error = %err, "Could not announce a new MQTT device");
         }
     }
 
@@ -712,7 +712,7 @@ impl MqttAdapter {
                 Origin::Adapter,
             );
             if let Err(err) = ctx.emit(resp) {
-                warn!(error = %err, "failed to emit MQTT command response");
+                warn!(error = %err, "Could not answer an MQTT command");
             }
         }
     }

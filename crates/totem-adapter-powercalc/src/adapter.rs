@@ -124,7 +124,7 @@ pub fn build_adapter(config: PowerCalcConfig) -> SdkResult<Arc<AdapterApp>> {
                     continue;
                 };
                 let Some(thing) = rt.thing(thing_path) else {
-                    tracing::warn!(path = %thing_path, "powercalc thing is not mounted");
+                    tracing::warn!(path = %thing_path, "The power estimate is not set up in the hub");
                     continue;
                 };
                 emit_baseline(&thing, &reading, now);
@@ -179,7 +179,7 @@ pub fn build_adapter(config: PowerCalcConfig) -> SdkResult<Arc<AdapterApp>> {
                         tracing::warn!(
                             path = %delivery.event.path,
                             at_ms,
-                            "discarding a Fact with an unrepresentable timestamp"
+                            "Skipped a reading with a time the hub cannot use"
                         );
                         continue;
                     };
@@ -266,11 +266,11 @@ fn emit_baseline(
         timestamp: Some(now),
     };
     if let Err(err) = thing.emit_typed(&power) {
-        tracing::warn!(path = %thing.path(), error = %err, "failed to emit baseline power");
+        tracing::warn!(path = %thing.path(), error = %err, "Could not publish the standby power estimate");
     }
     let energy = EnergyReading::cumulative(reading.kwh, now);
     if let Err(err) = thing.emit_typed(&energy) {
-        tracing::warn!(path = %thing.path(), error = %err, "failed to emit baseline energy");
+        tracing::warn!(path = %thing.path(), error = %err, "Could not publish the standby energy estimate");
     }
 }
 
@@ -286,11 +286,11 @@ fn emit_reading(
         timestamp: Some(when),
     };
     if let Err(err) = thing.emit_typed_caused_by(parent, &power) {
-        tracing::warn!(path = %thing.path(), error = %err, "failed to emit power reading");
+        tracing::warn!(path = %thing.path(), error = %err, "Could not publish a power estimate");
     }
     let energy = EnergyReading::cumulative(reading.kwh, when);
     if let Err(err) = thing.emit_typed_caused_by(parent, &energy) {
-        tracing::warn!(path = %thing.path(), error = %err, "failed to emit energy reading");
+        tracing::warn!(path = %thing.path(), error = %err, "Could not publish an energy estimate");
     }
 }
 

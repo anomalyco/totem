@@ -1301,7 +1301,11 @@
        "kind": "secret",
        "required": false,
        "help": "Only for a Frigate server that asks for one. Saved in the hub's vault.",
-       "default": null
+       "default": null,
+       "only_when": {
+        "field": "backend",
+        "value": "frigate"
+       }
       },
       {
        "key": "username",
@@ -1309,7 +1313,11 @@
        "kind": "text",
        "required": false,
        "help": "Only for Reolink cameras.",
-       "default": null
+       "default": null,
+       "only_when": {
+        "field": "backend",
+        "value": "reolink"
+       }
       },
       {
        "key": "password",
@@ -1317,7 +1325,11 @@
        "kind": "secret",
        "required": true,
        "help": "Only for Reolink cameras. Saved in the hub's vault.",
-       "default": null
+       "default": null,
+       "only_when": {
+        "field": "backend",
+        "value": "reolink"
+       }
       }
      ],
      "max_items": 32,

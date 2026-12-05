@@ -142,12 +142,12 @@ fn pick_device<'a>(devices: &'a [Device], words: &[String], verb: &str) -> Resul
 
 pub async fn status<W: Write>(hub: &Hub, out: &mut W) -> Done {
     let info = hub.client.hub().await.map_err(|e| hub.problem(&e))?;
-    let integrations = hub
+    let answer = hub
         .client
         .list_integrations()
         .await
-        .map_err(|e| hub.problem(&e))?
-        .integrations;
+        .map_err(|e| hub.problem(&e))?;
+    let (integrations, integrations_hidden) = (answer.integrations, answer.hidden);
     let devices = hub.devices().await?;
     let approvals = hub
         .client
@@ -182,7 +182,7 @@ pub async fn status<W: Write>(hub: &Hub, out: &mut W) -> Done {
                     "address": hub.conn.url,
                 },
                 "status": if degraded { "degraded" } else { "ok" },
-                "integrations": { "total": total, "running": running, "failed": failed },
+                "integrations": { "total": total, "running": running, "failed": failed, "hidden": integrations_hidden },
                 "devices": devices.len(),
                 "rooms": rooms.len(),
                 "approvals": approvals.len(),
@@ -208,7 +208,14 @@ pub async fn status<W: Write>(hub: &Hub, out: &mut W) -> Done {
                 "Running".to_owned()
             },
         ),
-        ("Integrations", text::integration_counts(running, failed, total)),
+        (
+            "Integrations",
+            if integrations_hidden {
+                text::INTEGRATIONS_HIDDEN.to_owned()
+            } else {
+                text::integration_counts(running, failed, total)
+            },
+        ),
         (
             "Devices",
             format!(
@@ -312,14 +319,21 @@ pub async fn rooms<W: Write>(hub: &Hub, out: &mut W) -> Done {
 }
 
 pub async fn integrations<W: Write>(hub: &Hub, out: &mut W) -> Done {
-    let list = hub
+    let answer = hub
         .client
         .list_integrations()
         .await
-        .map_err(|e| hub.problem(&e))?
-        .integrations;
+        .map_err(|e| hub.problem(&e))?;
+    let (list, hidden) = (answer.integrations, answer.hidden);
     if hub.json {
         return json_out(out, &json!({ "integrations": list }));
+    }
+    if list.is_empty() && hidden {
+        return Err(Problem::new(
+            Exit::NotAllowed,
+            "not_allowed",
+            "This access token is not allowed to see the hub's integrations. Ask the hub's owner for access.",
+        ));
     }
     if list.is_empty() {
         return print(
@@ -765,11 +779,7 @@ fn condition_words(condition: &Value, devices: &[Device]) -> String {
         },
         Some("time") => {
             let predicate = condition.get("predicate").cloned().unwrap_or(Value::Null);
-            if predicate.get("op").and_then(Value::as_str) == Some("day_of_week") {
-                "it's one of its days".to_owned()
-            } else {
-                "it's within its hours".to_owned()
-            }
+            time_words(&predicate)
         }
         Some("state") => {
             let name = device_name(condition.get("path").and_then(Value::as_str).unwrap_or_default());
@@ -793,10 +803,78 @@ fn condition_words(condition: &Value, devices: &[Device]) -> String {
                 (Some("less_than"), "celsius", _) => {
                     format!("{name} is below {:.0}°C", threshold.unwrap_or_default())
                 }
+                (Some("field_equals"), pointer, Some(value)) if !pointer.is_empty() => {
+                    format!("{name}'s {} is {}", field_words(pointer), value_words(value))
+                }
+                (Some("greater_than" | "greater_or_equal"), pointer, _) if !pointer.is_empty() => {
+                    format!("{name}'s {} is above {}", field_words(pointer), threshold.unwrap_or_default())
+                }
+                (Some("less_than" | "less_or_equal"), pointer, _) if !pointer.is_empty() => {
+                    format!("{name}'s {} is below {}", field_words(pointer), threshold.unwrap_or_default())
+                }
                 _ => format!("{name} is in its chosen state"),
             }
         }
         _ => "its conditions are met".to_owned(),
+    }
+}
+
+/// A time condition in words: `it's between 10:00 PM and 6:30 AM`, `it's Monday or Saturday`.
+fn time_words(predicate: &Value) -> String {
+    let number = |key: &str| predicate.get(key).and_then(Value::as_u64).and_then(|n| u8::try_from(n).ok());
+    let clock = |hour: u8, minute: u8| totem_routines::names::format_time_12h(hour, minute);
+    match predicate.get("op").and_then(Value::as_str) {
+        Some("day_of_week") => {
+            let days: Vec<&str> = predicate
+                .get("days")
+                .and_then(Value::as_array)
+                .map(|days| days.iter().filter_map(Value::as_str).filter_map(day_name).collect())
+                .unwrap_or_default();
+            match days.split_last() {
+                None => "it's one of its days".to_owned(),
+                Some((last, [])) => format!("it's {last}"),
+                Some((last, rest)) => format!("it's {} or {last}", rest.join(", ")),
+            }
+        }
+        Some("time_of_day") => match (number("hour"), number("minute"), number("end_hour")) {
+            (Some(hour), Some(minute), Some(end_hour)) => format!(
+                "it's between {} and {}",
+                clock(hour, minute),
+                clock(end_hour, number("end_minute").unwrap_or(0))
+            ),
+            (Some(hour), Some(minute), None) => format!("it's {}", clock(hour, minute)),
+            _ => "it's within its hours".to_owned(),
+        },
+        _ => "it's within its hours".to_owned(),
+    }
+}
+
+/// `mon` -> `Monday`.
+fn day_name(day: &str) -> Option<&'static str> {
+    Some(match day {
+        "mon" => "Monday",
+        "tue" => "Tuesday",
+        "wed" => "Wednesday",
+        "thu" => "Thursday",
+        "fri" => "Friday",
+        "sat" => "Saturday",
+        "sun" => "Sunday",
+        _ => return None,
+    })
+}
+
+/// A reading's field in words: `/target_celsius` -> `target celsius`.
+fn field_words(pointer: &str) -> String {
+    pointer.trim_start_matches('/').replace(['/', '.', '_'], " ")
+}
+
+/// A value a condition waits for, in words.
+fn value_words(value: &Value) -> String {
+    match value {
+        Value::String(text) => sanitize_terminal(text),
+        Value::Bool(true) => "on".to_owned(),
+        Value::Bool(false) => "off".to_owned(),
+        other => other.to_string(),
     }
 }
 
@@ -957,6 +1035,25 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
     let count = |key: &str| result.get(key).and_then(Value::as_u64).unwrap_or(0);
     let (requested, confirmed, rejected) = (count("requested"), count("confirmed"), count("rejected"));
     let (no_answer, not_sent) = (count("no_answer"), count("not_sent"));
+    let listed = ["refused_paths", "no_answer_paths", "not_sent_paths", "unresolved_paths"];
+    let devices = if listed.iter().any(|key| result.get(*key).is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()))) {
+        hub.devices().await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let names = |key: &str| names_for_paths(&devices, result.get(key).unwrap_or(&Value::Null));
+    let outcome = SceneOutcome {
+        requested,
+        confirmed,
+        rejected,
+        unresolved: count("unresolved"),
+        no_answer,
+        not_sent,
+        refused_names: names("refused_paths"),
+        no_answer_names: names("no_answer_paths"),
+        not_sent_names: names("not_sent_paths"),
+        gone_names: names("unresolved_paths"),
+    };
     if hub.json {
         return json_out(
             out,
@@ -970,11 +1067,14 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
                 "unresolved": count("unresolved"),
                 "no_answer": no_answer,
                 "not_sent": not_sent,
+                "refused_devices": outcome.refused_names,
+                "no_answer_devices": outcome.no_answer_names,
+                "not_sent_devices": outcome.not_sent_names,
+                "gone_devices": outcome.gone_names,
             }),
         );
     }
-    let outcome = SceneOutcome { requested, confirmed, rejected, unresolved: count("unresolved"), no_answer, not_sent };
-    print(out, &activated_line(&name, scene_devices(chosen), outcome))
+    print(out, &activated_line(&name, scene_devices(chosen), &outcome))
 }
 
 /// The first device a routine changes that the hub no longer has, by its path, or `None`
@@ -1016,8 +1116,30 @@ fn scene_devices(scene: &Value) -> usize {
         })
 }
 
+/// The names of the devices at `paths` (a JSON list of paths), as people know them. A device
+/// the hub no longer has is named by the last part of its path.
+fn names_for_paths(devices: &[Device], paths: &Value) -> Vec<String> {
+    paths
+        .as_array()
+        .map(|paths| {
+            paths
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|path| {
+                    devices
+                        .iter()
+                        .find(|device| device.path.as_str() == path)
+                        .map(|device| device.name.clone())
+                        .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path).to_owned())
+                })
+                .map(|name| sanitize_terminal(&name))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// What activating a scene did, setting by setting, as the routines engine answers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct SceneOutcome {
     /// Settings sent to devices.
     requested: u64,
@@ -1031,28 +1153,58 @@ struct SceneOutcome {
     no_answer: u64,
     /// Settings never sent because the scene ran out of time first.
     not_sent: u64,
+    /// The devices that refused, by name.
+    refused_names: Vec<String>,
+    /// The devices sent a setting that did not answer in time, by name.
+    no_answer_names: Vec<String>,
+    /// The devices never sent their setting, by name.
+    not_sent_names: Vec<String>,
+    /// The devices that are gone, by the last part of their path.
+    gone_names: Vec<String>,
+}
+
+/// ` (A, B)` when `names` has any, else nothing.
+fn named(names: &[String]) -> String {
+    if names.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", names.join(", "))
+    }
 }
 
 /// The line `totem scenes activate` prints: the devices set when everything went through, and
 /// settings only when part of it did not, because then it is truly per setting.
-fn activated_line(name: &str, devices: usize, outcome: SceneOutcome) -> String {
-    let SceneOutcome { requested, confirmed, rejected, unresolved, no_answer, not_sent } = outcome;
+fn activated_line(name: &str, devices: usize, outcome: &SceneOutcome) -> String {
+    let SceneOutcome {
+        requested,
+        confirmed,
+        rejected,
+        unresolved,
+        no_answer,
+        not_sent,
+        refused_names,
+        no_answer_names,
+        not_sent_names,
+        gone_names,
+    } = outcome;
+    let (requested, confirmed, rejected, unresolved, no_answer, not_sent) =
+        (*requested, *confirmed, *rejected, *unresolved, *no_answer, *not_sent);
     if confirmed == requested && rejected == 0 && unresolved == 0 && no_answer == 0 && not_sent == 0 {
         return format!("Activated {name}: {} set\n", text::count(devices, "device", "devices"));
     }
     let total = requested.saturating_add(unresolved);
     let mut line = format!("Activated {name}: {confirmed} of {total} settings applied");
     if rejected > 0 {
-        line.push_str(&format!(", {rejected} refused"));
+        line.push_str(&format!(", {rejected} refused{}", named(refused_names)));
     }
     if no_answer > 0 {
-        line.push_str(&format!(", {no_answer} sent with no answer in time"));
+        line.push_str(&format!(", {no_answer} sent with no answer in time{}", named(no_answer_names)));
     }
     if not_sent > 0 {
-        line.push_str(&format!(", {not_sent} not sent in time"));
+        line.push_str(&format!(", {not_sent} not sent in time{}", named(not_sent_names)));
     }
     if unresolved > 0 {
-        line.push_str(&format!(", {unresolved} for devices that are gone"));
+        line.push_str(&format!(", {unresolved} for devices that are gone{}", named(gone_names)));
     }
     line.push('\n');
     line
@@ -1175,6 +1327,31 @@ fn clock(at: DateTime<Utc>) -> String {
     at.with_timezone(&Local).format("%H:%M:%S").to_string()
 }
 
+/// The room `totem watch --room` follows: a room by name, or "No room" for the devices in no
+/// room, as `totem devices --room` reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WatchRoom {
+    Named(String),
+    NoRoom,
+}
+
+impl WatchRoom {
+    /// Whether a device in `room` (`None` for no room) is followed.
+    fn admits(&self, room: Option<&str>) -> bool {
+        match self {
+            Self::Named(name) => room == Some(name.as_str()),
+            Self::NoRoom => room.is_none(),
+        }
+    }
+}
+
+fn watch_room(rooms: &[totem_protocol::Room], query: &str) -> Result<WatchRoom, Problem> {
+    if find::normalize(query) == find::normalize(crate::rooms::NO_ROOM) {
+        return Ok(WatchRoom::NoRoom);
+    }
+    Ok(WatchRoom::Named(crate::rooms::pick_room(rooms, query)?.name.clone()))
+}
+
 pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mut W, err: &mut E) -> Done {
     let mut known: BTreeMap<String, Device> = hub
         .devices()
@@ -1185,7 +1362,7 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
     let room = match &args.room {
         Some(room) => {
             let rooms = hub.client.list_rooms().await.map_err(|e| hub.problem(&e))?.rooms;
-            Some(crate::rooms::pick_room(&rooms, room)?.name.clone())
+            Some(watch_room(&rooms, room)?)
         }
         None => None,
     };
@@ -1282,12 +1459,9 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
 
         let Some((value, human)) = line else { continue };
         if let Some(room) = &room {
-            let in_room = value
-                .get("device")
-                .and_then(|d| d.get("room"))
-                .and_then(Value::as_str)
-                .is_some_and(|r| r == room);
-            if !in_room {
+            // Only device changes have a room; the rest is not about this room.
+            let Some(device) = value.get("device") else { continue };
+            if !room.admits(device.get("room").and_then(Value::as_str)) {
                 continue;
             }
         }
@@ -1414,6 +1588,12 @@ async fn save_scene<W: Write>(hub: &Hub, scenes: &[Value], name: &str, out: &mut
 mod tests {
     use super::*;
 
+    fn device_named(path: &str, name: &str) -> Device {
+        let mut device = lamp(path, None);
+        device.name = name.to_owned();
+        device
+    }
+
     fn lamp(path: &str, room: Option<&str>) -> Device {
         serde_json::from_value(json!({
             "id": uuid::Uuid::now_v7(),
@@ -1476,16 +1656,16 @@ mod tests {
     #[test]
     fn activating_a_scene_says_devices_when_all_went_through_and_settings_when_some_did_not() {
         assert_eq!(
-            activated_line("Evening", 2, SceneOutcome { requested: 4, confirmed: 4, rejected: 0, unresolved: 0, no_answer: 0, not_sent: 0 }),
+            activated_line("Evening", 2, &SceneOutcome { requested: 4, confirmed: 4, rejected: 0, unresolved: 0, no_answer: 0, not_sent: 0, ..SceneOutcome::default() }),
             "Activated Evening: 2 devices set\n"
         );
         // Only part of it went through: which settings were refused is per setting.
         assert_eq!(
-            activated_line("Evening", 2, SceneOutcome { requested: 4, confirmed: 3, rejected: 1, unresolved: 0, no_answer: 0, not_sent: 0 }),
+            activated_line("Evening", 2, &SceneOutcome { requested: 4, confirmed: 3, rejected: 1, unresolved: 0, no_answer: 0, not_sent: 0, ..SceneOutcome::default() }),
             "Activated Evening: 3 of 4 settings applied, 1 refused\n"
         );
         assert_eq!(
-            activated_line("Evening", 2, SceneOutcome { requested: 2, confirmed: 2, rejected: 0, unresolved: 2, no_answer: 0, not_sent: 0 }),
+            activated_line("Evening", 2, &SceneOutcome { requested: 2, confirmed: 2, rejected: 0, unresolved: 2, no_answer: 0, not_sent: 0, ..SceneOutcome::default() }),
             "Activated Evening: 2 of 4 settings applied, 2 for devices that are gone\n"
         );
         // A device that took the setting but answered late is not counted as refusing it.
@@ -1493,9 +1673,71 @@ mod tests {
             activated_line(
                 "Evening",
                 3,
-                SceneOutcome { requested: 3, confirmed: 1, rejected: 0, unresolved: 0, no_answer: 1, not_sent: 1 }
+                &SceneOutcome { requested: 3, confirmed: 1, rejected: 0, unresolved: 0, no_answer: 1, not_sent: 1, ..SceneOutcome::default() }
             ),
             "Activated Evening: 1 of 3 settings applied, 1 sent with no answer in time, 1 not sent in time\n"
+        );
+    }
+
+    #[test]
+    fn watching_no_room_follows_the_devices_in_no_room() {
+        let none = watch_room(&[], "no room").expect("No room is a place to watch, as in totem devices");
+        assert!(none.admits(None));
+        assert!(!none.admits(Some("Kitchen")));
+        let missing = watch_room(&[], "Attic").expect_err("an unknown room");
+        assert!(format!("{missing:?}").contains("unknown_room"));
+    }
+
+    #[test]
+    fn a_skipped_routine_says_which_hours_days_or_state_it_waits_for() {
+        let time = |predicate: Value| json!({ "kind": "time", "predicate": predicate });
+        assert_eq!(
+            condition_words(&time(json!({"op": "time_of_day", "hour": 22, "minute": 0, "end_hour": 6, "end_minute": 30})), &[]),
+            "it's between 10:00 PM and 6:30 AM"
+        );
+        assert_eq!(
+            condition_words(&time(json!({"op": "time_of_day", "hour": 7, "minute": 15})), &[]),
+            "it's 7:15 AM"
+        );
+        assert_eq!(
+            condition_words(&time(json!({"op": "day_of_week", "days": ["mon", "sat"]})), &[]),
+            "it's Monday or Saturday"
+        );
+        assert_eq!(
+            condition_words(&time(json!({"op": "day_of_week", "days": ["mon", "tue", "wed"]})), &[]),
+            "it's Monday, Tuesday or Wednesday"
+        );
+        let devices = vec![device_named("/home/hall/sensor", "Hall sensor")];
+        let state = json!({"kind": "state", "path": "/home/hall/sensor",
+            "predicate": {"op": "greater_than", "pointer": "percent", "threshold": 40.0}});
+        assert_eq!(condition_words(&state, &devices), "Hall sensor's percent is above 40");
+        let state = json!({"kind": "state", "path": "/home/hall/sensor",
+            "predicate": {"op": "field_equals", "pointer": "mode", "value": "away"}});
+        assert_eq!(condition_words(&state, &devices), "Hall sensor's mode is away");
+    }
+
+    #[test]
+    fn activating_a_scene_names_the_devices_that_did_not_go_through() {
+        let outcome = SceneOutcome {
+            requested: 4,
+            confirmed: 1,
+            rejected: 1,
+            unresolved: 1,
+            no_answer: 1,
+            not_sent: 1,
+            refused_names: vec!["Front door".to_owned()],
+            no_answer_names: vec!["Porch light".to_owned()],
+            not_sent_names: vec!["Hall lamp".to_owned()],
+            gone_names: vec!["old-lamp".to_owned()],
+        };
+        assert_eq!(
+            activated_line("Evening", 4, &outcome),
+            "Activated Evening: 1 of 5 settings applied, 1 refused (Front door), 1 sent with no answer in time (Porch light), 1 not sent in time (Hall lamp), 1 for devices that are gone (old-lamp)\n"
+        );
+        let devices = vec![device_named("/home/porch", "Porch light")];
+        assert_eq!(
+            names_for_paths(&devices, &json!(["/home/porch", "/home/attic/old-lamp"])),
+            vec!["Porch light".to_owned(), "old-lamp".to_owned()]
         );
     }
 

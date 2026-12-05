@@ -99,6 +99,18 @@ pub struct FormField {
     /// Present only for `group` fields: the label of the button that adds an item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub add_label: Option<String>,
+    /// Present for a field that applies to one type only: it is shown, asked for and
+    /// `required` only while the select `field` in the same item has `value`. With nothing
+    /// chosen, the select's first option counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_when: Option<OnlyWhen>,
+}
+
+/// The type a field applies to: the select `field` beside it set to `value`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct OnlyWhen {
+    pub field: String,
+    pub value: String,
 }
 
 /// One step a person takes while pairing.

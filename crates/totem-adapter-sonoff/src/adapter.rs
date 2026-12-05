@@ -577,7 +577,7 @@ impl Shared {
                     let emitted = names(&emitted);
                     let accepted = names(&accepted);
                     if let Err(err) = rt.mount_thing(&path, emitted, accepted) {
-                        tracing::warn!(path = %path, error = %err, "failed to mount a Sonoff thing");
+                        tracing::warn!(path = %path, error = %err, "Could not add a Sonoff device to the hub");
                     }
                 }
                 SonoffEffect::EmitFact {
@@ -594,7 +594,7 @@ impl Shared {
                         Some(handle) => {
                             if let Ok(name) = schema_name(schema.as_str()) {
                                 if let Err(err) = handle.emit(name, payload) {
-                                    tracing::warn!(path = %path, error = %err, "failed to emit a Sonoff fact");
+                                    tracing::warn!(path = %path, error = %err, "Could not publish a Sonoff reading");
                                 }
                             }
                         }
@@ -613,7 +613,7 @@ impl Shared {
                     );
                 }
                 SonoffEffect::Diagnostic { code, message } => {
-                    tracing::warn!(code = %code, message = %message, "Sonoff adapter diagnostic");
+                    tracing::warn!(code = %code, message = %message, "The Sonoff device reported a problem");
                 }
                 SonoffEffect::Rejected { code, message } => {
                     tracing::warn!(code = %code, message = %message, "unexpected rejection during a poll");
@@ -748,7 +748,7 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
                 return Err(SdkError::handler(code, message));
             }
             SonoffEffect::Diagnostic { code, message } => {
-                tracing::warn!(code = %code, message = %message, "Sonoff command diagnostic");
+                tracing::warn!(code = %code, message = %message, "A Sonoff command ran into a problem");
             }
             other => tracing::debug!(effect = ?other, "ignoring an unexpected reply effect"),
         }

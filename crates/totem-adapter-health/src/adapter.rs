@@ -422,7 +422,7 @@ fn emit_outputs(
             HealthOutput::TimeInState(_) => time_in_state_thing_path(&state.owned_prefix),
         };
         let Some(thing) = rt.thing(&path) else {
-            tracing::warn!(path, "health output Thing is not mounted");
+            tracing::warn!(path, "The home health device is not set up in the hub");
             continue;
         };
         let result = match output {
@@ -437,7 +437,7 @@ fn emit_outputs(
                 path,
                 schema = output.schema_name(),
                 error = %err,
-                "failed to emit health output"
+                "Could not publish the home health reading"
             );
         }
     }

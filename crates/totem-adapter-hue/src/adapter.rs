@@ -293,7 +293,7 @@ fn emit_fact(handle: &ThingHandle, path: &str, fact: &HueFact) {
         HueFact::ColorTemp(state) => handle.emit_typed(state),
     };
     if let Err(err) = outcome {
-        tracing::warn!(path = %path, error = %err, "failed to emit Hue fact");
+        tracing::warn!(path = %path, error = %err, "Could not publish a Hue change");
     }
 }
 
@@ -355,7 +355,7 @@ async fn apply_effects(
                     tracing::warn!(
                         path = %path,
                         error = %err,
-                        "failed to mount Hue Thing; forgetting the path and continuing"
+                        "Could not add a Hue device to the hub; skipping it"
                     );
                     // `Forget` never produces effects, so there is nothing further to perform.
                     let _ = reduce_input(shell, HueInput::Forget { path });
@@ -366,7 +366,7 @@ async fn apply_effects(
                 Some(handle) => emit_fact(&handle, &path, &fact),
                 None => tracing::warn!(
                     path = %path,
-                    "no mounted Hue Thing handle for this fact; skipping"
+                    "A Hue change has no device in the hub; skipping it"
                 ),
             },
             HueEffect::PutClip {
@@ -385,7 +385,7 @@ async fn apply_effects(
             }
             HueEffect::Confirmed { fact } => {
                 let Some(req) = req else {
-                    tracing::warn!("Hue reducer confirmed a fact with no request context");
+                    tracing::warn!("The Hue bridge confirmed a change no one asked for");
                     continue;
                 };
                 return Ok(Some(confirm(req, &fact)?));

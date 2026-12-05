@@ -429,6 +429,13 @@ pub fn move_earlier_data(found: &[EarlierPlace]) -> Result<Vec<EarlierPlace>, St
                 name = place.from.file_name().unwrap_or_default().to_string_lossy(),
             )
         };
+        if place.database {
+            // A hub that stopped without closing the database (a crash, a power cut) leaves
+            // its write-ahead log beside it, holding changes it had saved. Fold them in: when
+            // nothing else has the database open, closing it removes the log, and the
+            // database alone then holds everything.
+            fold_write_ahead_log(&place.from);
+        }
         let sides: Vec<&str> = if place.database {
             ["-wal", "-shm", "-journal"]
                 .into_iter()
@@ -464,6 +471,32 @@ pub fn move_earlier_data(found: &[EarlierPlace]) -> Result<Vec<EarlierPlace>, St
         moved.push(place.clone());
     }
     Ok(moved)
+}
+
+/// Writes a SQLite database's write-ahead log into the database and closes it. When no other
+/// program has it open, SQLite then removes the `-wal` and `-shm` files; when one does, they
+/// stay, and the caller still sees them. Anything that fails leaves the files as they were.
+fn fold_write_ahead_log(database: &Path) {
+    if !with_suffix(database, "-wal").exists() && !with_suffix(database, "-shm").exists() {
+        return;
+    }
+    // Only a real SQLite database: anything else is left exactly as it is.
+    let mut header = [0u8; 16];
+    let is_sqlite = std::fs::File::open(database)
+        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut header))
+        .is_ok()
+        && &header == b"SQLite format 3\0";
+    if !is_sqlite {
+        return;
+    }
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return;
+    };
+    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    let _ = conn.close();
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {

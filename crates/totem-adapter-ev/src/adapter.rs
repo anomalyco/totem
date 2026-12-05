@@ -719,9 +719,49 @@ async fn resolve_lan_addr(host: &str, port: u16, cidrs: &[String]) -> SdkResult<
     Ok(first)
 }
 
+/// Most frames waiting to be written to one charger. A charger that stops reading cannot make
+/// the hub hold more than this; past it a frame is dropped and the log says so.
+const OUTBOX_CAPACITY: usize = 64;
+
+/// Why a frame was not queued for the charger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutboxRefusal {
+    /// The charger has not read the frames already waiting.
+    Full,
+    /// The session has ended.
+    Closed,
+}
+
+/// The bounded queue of frames the session's writer sends to the charger.
+#[derive(Clone)]
+struct Outbox {
+    tx: mpsc::Sender<ws::Frame>,
+}
+
+impl Outbox {
+    fn new() -> (Self, mpsc::Receiver<ws::Frame>) {
+        let (tx, rx) = mpsc::channel(OUTBOX_CAPACITY);
+        (Self { tx }, rx)
+    }
+
+    /// Queues `frame`, or drops it and says so in the log when the charger is not reading.
+    fn send(&self, frame: ws::Frame) -> Result<(), OutboxRefusal> {
+        match self.tx.try_send(frame) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!(
+                    "The EV charger is not reading what the hub sends, so the hub dropped a message to it. If this keeps happening, restart the charger"
+                );
+                Err(OutboxRefusal::Full)
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(OutboxRefusal::Closed),
+        }
+    }
+}
+
 /// The open charge-point session: an outbox of frames to write and the calls awaiting an answer.
 struct Session {
-    outbox: mpsc::UnboundedSender<ws::Frame>,
+    outbox: Outbox,
     pending: Arc<Mutex<BTreeMap<String, oneshot::Sender<OcppOutcome>>>>,
 }
 
@@ -762,7 +802,7 @@ impl Shared {
         &self,
         rt: &AdapterRuntime,
         effects: Vec<EvEffect>,
-        outbox: Option<&mpsc::UnboundedSender<ws::Frame>>,
+        outbox: Option<&Outbox>,
         stamp: Option<FenceStamp>,
     ) -> Option<(String, String)> {
         let mut close = None;
@@ -778,7 +818,7 @@ impl Shared {
                         continue;
                     }
                     if let Err(err) = rt.mount_thing(&path, names(&emitted), names(&accepted)) {
-                        tracing::warn!(path = %path, error = %err, "failed to mount an EV charger thing");
+                        tracing::warn!(path = %path, error = %err, "Could not add an EV charger device to the hub");
                     }
                 }
                 EvEffect::EmitFact {
@@ -796,7 +836,7 @@ impl Shared {
                         Some(handle) => {
                             if let Ok(name) = schema_name(schema.as_str()) {
                                 if let Err(err) = handle.emit(name, payload) {
-                                    tracing::warn!(path = %path, error = %err, "failed to emit an EV charger fact");
+                                    tracing::warn!(path = %path, error = %err, "Could not publish an EV charger reading");
                                 }
                             }
                         }
@@ -807,14 +847,14 @@ impl Shared {
                 }
                 EvEffect::SendOcppFrame { text } => {
                     if let Some(outbox) = outbox {
-                        if outbox.send(ws::Frame::text(text)).is_err() {
+                        if outbox.send(ws::Frame::text(text)) == Err(OutboxRefusal::Closed) {
                             tracing::debug!("the charge point session is gone; dropping a frame");
                         }
                     }
                 }
                 EvEffect::CloseSession { code, reason } => close = Some((code, reason)),
                 EvEffect::Diagnostic { code, message } => {
-                    tracing::warn!(code = %code, message = %message, "EV charger diagnostic");
+                    tracing::warn!(code = %code, message = %message, "The EV charger reported a problem");
                 }
                 EvEffect::Rejected { code, message } => {
                     tracing::warn!(code = %code, message = %message, "unexpected rejection on the message path");
@@ -932,7 +972,7 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
             }
             EvEffect::Rejected { code, message } => return Err(SdkError::handler(code, message)),
             EvEffect::Diagnostic { code, message } => {
-                tracing::warn!(code = %code, message = %message, "EV charger command diagnostic");
+                tracing::warn!(code = %code, message = %message, "An EV charger command ran into a problem");
             }
             other => tracing::debug!(effect = ?other, "ignoring an unexpected reply effect"),
         }
@@ -1002,13 +1042,23 @@ async fn send_call(shared: &Shared, id: String, text: String) -> SdkResult<OcppO
     };
 
     let (tx, rx) = oneshot::channel();
-    pending.lock().insert(id, tx);
-    if outbox.send(ws::Frame::text(text)).is_err() {
-        pending.lock().clear();
-        return Err(SdkError::handler(
-            "charger_offline",
-            "the charge point session ended before the command could be sent",
-        ));
+    pending.lock().insert(id.clone(), tx);
+    match outbox.send(ws::Frame::text(text)) {
+        Ok(()) => {}
+        Err(OutboxRefusal::Full) => {
+            pending.lock().remove(&id);
+            return Err(SdkError::handler(
+                "charger_busy",
+                "the charger is not reading what the hub sends, so the command was not sent",
+            ));
+        }
+        Err(OutboxRefusal::Closed) => {
+            pending.lock().remove(&id);
+            return Err(SdkError::handler(
+                "charger_offline",
+                "the charge point session ended before the command could be sent",
+            ));
+        }
     }
 
     match tokio::time::timeout(shared.timeout, rx).await {
@@ -1094,7 +1144,7 @@ async fn serve_connection(
     peer: SocketAddr,
 ) {
     if !ip_in_cidrs(peer.ip(), &shared.cidrs) {
-        tracing::warn!(peer = %peer, "refusing an OCPP connection from outside the declared CIDRs");
+        tracing::warn!(peer = %peer, "Refused a charger connection from an address outside the ones allowed for it");
         return;
     }
     if shared.session.lock().is_some() {
@@ -1129,7 +1179,7 @@ async fn serve_connection(
         return;
     }
 
-    let (outbox, outbox_rx) = mpsc::unbounded_channel::<ws::Frame>();
+    let (outbox, outbox_rx) = Outbox::new();
     let pending: Arc<Mutex<BTreeMap<String, oneshot::Sender<OcppOutcome>>>> =
         Arc::new(Mutex::new(BTreeMap::new()));
 
@@ -1220,7 +1270,7 @@ async fn pump_frames(
     rt: &AdapterRuntime,
     shared: &Shared,
     reader: &mut tokio::io::ReadHalf<TcpStream>,
-    outbox: &mpsc::UnboundedSender<ws::Frame>,
+    outbox: &Outbox,
     pending: &Arc<Mutex<BTreeMap<String, oneshot::Sender<OcppOutcome>>>>,
 ) -> String {
     let mut buffer: Vec<u8> = Vec::with_capacity(4096);
@@ -1719,6 +1769,23 @@ mod tests {
     fn the_timestamp_the_shell_supplies_is_one_the_codec_accepts() {
         let now = now_timestamp();
         assert!(ocpp::validate_timestamp(&now), "{now} must be accepted");
+    }
+
+    #[test]
+    fn a_charger_that_stops_reading_fills_a_bounded_outbox_and_the_rest_is_dropped() {
+        let (outbox, mut frames) = Outbox::new();
+        for n in 0..OUTBOX_CAPACITY {
+            assert_eq!(outbox.send(ws::Frame::text(format!("[2,\"{n}\",\"Heartbeat\",{{}}]"))), Ok(()));
+        }
+        assert_eq!(
+            outbox.send(ws::Frame::text("[2,\"late\",\"Heartbeat\",{}]")),
+            Err(OutboxRefusal::Full),
+            "a full outbox refuses the next frame instead of growing"
+        );
+        assert!(frames.try_recv().is_ok());
+        assert_eq!(outbox.send(ws::Frame::text("[2,\"x\",\"Heartbeat\",{}]")), Ok(()));
+        drop(frames);
+        assert_eq!(outbox.send(ws::Frame::text("[]")), Err(OutboxRefusal::Closed));
     }
 
     #[test]

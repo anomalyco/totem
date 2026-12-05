@@ -640,7 +640,7 @@ pub fn build_wled_adapter(config: WledConfig) -> SdkResult<AdapterApp<WledShared
             // A device that is not up yet must not stop the adapter from becoming ready: the
             // background task keeps retrying.
             if let Err(err) = sync_capabilities(&rt).await {
-                warn!(error = %err, "WLED capability sync failed; continuing");
+                warn!(error = %err, "Could not read what the WLED light can do; carrying on");
             }
             if let Err(err) = poll_state(&rt).await {
                 warn!(error = %err, "initial WLED poll failed; the push loop will retry");
@@ -804,7 +804,7 @@ async fn sync_capabilities(rt: &AdapterRuntime<WledShared>) -> SdkResult<()> {
         match decoded {
             Ok(()) => {}
             Err(err) => {
-                warn!(error = %err, "WLED list endpoint unusable; keeping the adapter bound")
+                warn!(error = %err, "The WLED light's list of effects could not be read; keeping it connected")
             }
         }
     }

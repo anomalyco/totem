@@ -691,7 +691,7 @@ pub fn install_with_store(
             let Some(thing) = rt.thing(&path) else {
                 tracing::error!(
                     path = %path,
-                    "timer thing is not mounted; skipping the initial state Fact"
+                    "A timer is not set up in the hub; skipping its first state"
                 );
                 return Ok(());
             };
@@ -751,7 +751,7 @@ pub fn install_with_store(
             let Some(thing) = rt.thing(&path) else {
                 tracing::error!(
                     path = %path,
-                    "timer thing is not mounted; clock ticks cannot advance it"
+                    "A timer is not set up in the hub, so it cannot count down"
                 );
                 return Ok(());
             };
@@ -791,7 +791,7 @@ pub fn install_with_store(
                                     tick = %tick_now(&delivery.event),
                                     wall = %wall,
                                     max_clock_skew_secs,
-                                    "ignoring a clock.tick@1 whose emitted_at is implausible relative to wall-clock time"
+                                    "Ignored a clock tick whose time is far from the hub's clock"
                                 );
                             } else {
                                 tracing::debug!(
@@ -809,11 +809,11 @@ pub fn install_with_store(
                             // Only a change of phase reaches here; keep it, still in order.
                             store.save(&path, kept_timer(state, now));
                             if let Err(err) = thing.emit_typed(state) {
-                                tracing::error!(error = %err, "failed to emit timer state Fact");
+                                tracing::error!(error = %err, "Could not publish a timer's state");
                             }
                             if let Some(finished) = finished {
                                 if let Err(err) = thing.emit_typed(finished) {
-                                    tracing::error!(error = %err, "failed to emit timer.finished Fact");
+                                    tracing::error!(error = %err, "Could not say that a timer finished");
                                 }
                             }
                         });

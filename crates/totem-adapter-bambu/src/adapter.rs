@@ -648,7 +648,7 @@ async fn pump(rt: AdapterRuntime<BambuShared>) -> SdkResult<()> {
     let shared = rt.state_arc();
     for filter in shared.codec.subscription_filters() {
         if let Err(err) = shared.transport.subscribe(&filter).await {
-            tracing::warn!(filter = %filter, error = %err, "bambu transport refused a subscription");
+            tracing::warn!(filter = %filter, error = %err, "The Bambu Lab printer refused to send its updates");
             rt.not_connected(&err);
         }
     }
@@ -683,7 +683,7 @@ async fn pump(rt: AdapterRuntime<BambuShared>) -> SdkResult<()> {
             }
             message = shared.transport.next_message() => {
                 let Some(message) = message else {
-                    tracing::warn!("bambu transport closed; stopping the adapter run loop");
+                    tracing::warn!("The connection to the Bambu Lab printer closed; the printer stops until the hub reconnects");
                     break;
                 };
                 let message = match message {
@@ -692,7 +692,7 @@ async fn pump(rt: AdapterRuntime<BambuShared>) -> SdkResult<()> {
                         message
                     }
                     Err(err) => {
-                        tracing::warn!(error = %err, "bambu transport reported a failure");
+                        tracing::warn!(error = %err, "The connection to the Bambu Lab printer failed");
                         rt.not_connected(&err);
                         continue;
                     }
@@ -758,7 +758,7 @@ fn apply_deltas(rt: &AdapterRuntime<BambuShared>, shell: &mut ShellState, deltas
                         tracing::warn!(
                             key = %key,
                             error = %err,
-                            "bambu state emit refused; a Critical thing must be pinned by the host"
+                            "The hub refused a Bambu Lab printer update: a protected device must be approved on the hub first"
                         );
                     }
                 }
@@ -776,7 +776,7 @@ fn apply_deltas(rt: &AdapterRuntime<BambuShared>, shell: &mut ShellState, deltas
                     continue;
                 };
                 if let Err(err) = mounted.handle.emit(schema_name, payload.clone()) {
-                    tracing::warn!(key = %key, error = %err, "bambu event emit refused");
+                    tracing::warn!(key = %key, error = %err, "The hub refused a Bambu Lab printer event");
                 }
             }
             ThingDelta::Remove { key } => {
@@ -811,7 +811,7 @@ fn ensure_mounted<'a>(
                 );
             }
             Err(err) => {
-                tracing::warn!(key = %key, error = %err, "bambu thing could not be mounted");
+                tracing::warn!(key = %key, error = %err, "Could not add a Bambu Lab printer device to the hub");
                 return None;
             }
         }

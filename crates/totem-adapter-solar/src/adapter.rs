@@ -717,7 +717,7 @@ impl Shared {
                         continue;
                     }
                     if let Err(err) = rt.mount_thing(&path, names(&emitted), Vec::new()) {
-                        tracing::warn!(path = %path, error = %err, "failed to mount a solar thing");
+                        tracing::warn!(path = %path, error = %err, "Could not add a solar or meter device to the hub");
                     }
                 }
                 SolarEffect::EmitFact {
@@ -730,11 +730,11 @@ impl Shared {
                         Some(handle) => match schema_name(schema.as_str()) {
                             Ok(name) => {
                                 if let Err(err) = handle.emit(name, payload) {
-                                    tracing::warn!(path = %path, error = %err, "failed to emit a solar fact");
+                                    tracing::warn!(path = %path, error = %err, "Could not publish a solar or meter reading");
                                 }
                             }
                             Err(err) => {
-                                tracing::warn!(path = %path, error = %err, "unusable schema tag");
+                                tracing::warn!(path = %path, error = %err, "Skipped a solar or meter reading of an unknown kind");
                             }
                         },
                         None => tracing::debug!(path = %path, "no mounted thing for a solar fact"),
@@ -744,10 +744,10 @@ impl Shared {
                     // Totem's adapter API has no unmount, so a withdrawn channel is reported
                     // rather than silently forgotten; the codec keeps describing the removal so a
                     // host that can unmount is able to.
-                    tracing::info!(path = %self.bus_path(&key), "a solar thing is no longer reported");
+                    tracing::info!(path = %self.bus_path(&key), "A solar or meter device no longer reports one of its parts");
                 }
                 SolarEffect::Diagnostic { code, message } => {
-                    tracing::warn!(code = %code, message = %message, "solar adapter diagnostic");
+                    tracing::warn!(code = %code, message = %message, "The solar or meter device reported a problem");
                 }
             }
         }

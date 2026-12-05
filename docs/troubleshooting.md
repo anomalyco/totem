@@ -57,7 +57,7 @@ and the app's Home screen tell you when one needs attention:
 ```text
 Hub           Totem 0.1.0 at http://127.0.0.1:8787
 Status        Running, something needs attention
-Integrations  2 integrations, 1 not working
+Integrations  2 integrations, 1 needs attention
 Devices       0 devices in 0 rooms
 Approvals     Nothing waiting
 Problem       MQTT: Could not connect: the device did not answer in time

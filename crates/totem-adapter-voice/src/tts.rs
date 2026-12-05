@@ -923,7 +923,7 @@ async fn run_loop(rt: AdapterRuntime<TtsState>) -> SdkResult<()> {
                         path = %log_path,
                         event_id = %log_event_id,
                         error = ?err,
-                        "voice reply was not produced; no voice.reply@1 emitted"
+                        "No spoken reply was made"
                     );
                 }
                 if let Some(handle) = ack.take() {

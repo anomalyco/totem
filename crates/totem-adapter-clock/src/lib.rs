@@ -186,13 +186,30 @@ enum TickCommand {
     },
 }
 
+/// Most ticks waiting for the clock at once. Past it a tick is not queued: a manual tick is
+/// refused with [`QUEUE_FULL`], and a timed tick is skipped with a warning in the log.
+pub const CLOCK_QUEUE_CAPACITY: usize = 64;
+
+/// Why a manual tick was refused when the queue was full.
+pub const QUEUE_FULL: &str =
+    "The clock has too many ticks waiting, so this one was not sent. Try again in a moment";
+
+fn queue_refusal(err: &mpsc::error::TrySendError<TickCommand>) -> CoreError {
+    match err {
+        mpsc::error::TrySendError::Full(_) => CoreError::Adapter(QUEUE_FULL.to_string()),
+        mpsc::error::TrySendError::Closed(_) => {
+            CoreError::Adapter("clock adapter is not running".to_string())
+        }
+    }
+}
+
 /// Deterministic manual tick handle paired with a [`ClockAdapter`].
 ///
 /// Allows tests and deterministic simulators to fire `clock.tick@1` events on
 /// demand and await their emission onto the bus.
 #[derive(Clone)]
 pub struct ClockDriver {
-    cmd_tx: mpsc::UnboundedSender<TickCommand>,
+    cmd_tx: mpsc::Sender<TickCommand>,
     ready_rx: watch::Receiver<bool>,
 }
 
@@ -217,11 +234,11 @@ impl ClockDriver {
     pub async fn tick(&self, schedule: impl Into<String>) -> Result<EventId, CoreError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
-            .send(TickCommand::Manual {
+            .try_send(TickCommand::Manual {
                 schedule: schedule.into(),
                 reply: reply_tx,
             })
-            .map_err(|_| CoreError::Adapter("clock adapter is not running".to_string()))?;
+            .map_err(|err| queue_refusal(&err))?;
         reply_rx
             .await
             .map_err(|_| CoreError::Adapter("clock adapter dropped tick reply".to_string()))?
@@ -232,8 +249,8 @@ impl ClockDriver {
     pub async fn tick_all(&self) -> Result<Vec<EventId>, CoreError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
-            .send(TickCommand::ManualAll { reply: reply_tx })
-            .map_err(|_| CoreError::Adapter("clock adapter is not running".to_string()))?;
+            .try_send(TickCommand::ManualAll { reply: reply_tx })
+            .map_err(|err| queue_refusal(&err))?;
         reply_rx
             .await
             .map_err(|_| CoreError::Adapter("clock adapter dropped tick_all reply".to_string()))?
@@ -254,8 +271,8 @@ struct RegisteredSchedule {
 pub struct ClockAdapter {
     manifest: AdapterManifest,
     config: ClockConfig,
-    cmd_tx: mpsc::UnboundedSender<TickCommand>,
-    cmd_rx: AsyncMutex<mpsc::UnboundedReceiver<TickCommand>>,
+    cmd_tx: mpsc::Sender<TickCommand>,
+    cmd_rx: AsyncMutex<mpsc::Receiver<TickCommand>>,
     sequences: SyncMutex<BTreeMap<String, u64>>,
     ready_tx: watch::Sender<bool>,
     ready_rx: watch::Receiver<bool>,
@@ -285,7 +302,7 @@ impl ClockAdapter {
         }
 
         let manifest = Self::build_manifest(&config)?;
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::channel(CLOCK_QUEUE_CAPACITY);
         let (ready_tx, ready_rx) = watch::channel(false);
 
         let driver = ClockDriver {
@@ -473,7 +490,7 @@ impl Adapter for ClockAdapter {
                     tracing::warn!(
                         schedule = %sched.spec.name,
                         error = %err,
-                        "failed to emit startup clock tick"
+                        "Could not send the clock's first tick"
                     );
                 }
             }
@@ -499,8 +516,14 @@ impl Adapter for ClockAdapter {
                                 }
                             }
                             _ = ticker.tick() => {
-                                if tx.send(TickCommand::Auto { schedule: name.clone() }).is_err() {
-                                    break;
+                                match tx.try_send(TickCommand::Auto { schedule: name.clone() }) {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        tracing::warn!(
+                                            "The clock fell behind, so the {name} tick was skipped. Timed routines on it run at its next tick"
+                                        );
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => break,
                                 }
                             }
                         }
@@ -533,7 +556,7 @@ impl Adapter for ClockAdapter {
                                     tracing::warn!(
                                         schedule = %schedule,
                                         error = %err,
-                                        "failed to emit automatic clock tick"
+                                        "Could not send a clock tick"
                                     );
                                 }
                             }

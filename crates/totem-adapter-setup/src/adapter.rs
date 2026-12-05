@@ -421,7 +421,7 @@ impl SetupAdapter {
             Origin::Adapter,
         );
         if let Err(err) = ctx.emit(response) {
-            warn!(error = %err, "failed to emit setup response");
+            warn!(error = %err, "Could not answer a setup request");
         }
     }
 
@@ -444,7 +444,7 @@ impl SetupAdapter {
             Origin::Adapter,
         );
         if let Err(err) = ctx.emit(fact) {
-            warn!(error = %err, "failed to emit setup.flow.completed@1");
+            warn!(error = %err, "Could not announce that a setup finished");
         }
     }
 
@@ -466,7 +466,7 @@ impl SetupAdapter {
         let payload: DiscoveryFoundPayload = match serde_json::from_value(event.payload.clone()) {
             Ok(payload) => payload,
             Err(err) => {
-                warn!(error = %err, "ignoring malformed discovery.found@1 payload");
+                warn!(error = %err, "Ignored a found device the hub could not read");
                 return;
             }
         };
@@ -486,7 +486,7 @@ impl SetupAdapter {
             Origin::Adapter,
         );
         if let Err(err) = ctx.emit(fact) {
-            warn!(error = %err, "failed to emit setup.flow.candidate@1");
+            warn!(error = %err, "Could not offer a found device for setup");
         }
     }
 
@@ -501,7 +501,7 @@ impl SetupAdapter {
         let payload: DiscoveryLostPayload = match serde_json::from_value(event.payload.clone()) {
             Ok(payload) => payload,
             Err(err) => {
-                warn!(error = %err, "ignoring malformed discovery.lost@1 payload");
+                warn!(error = %err, "Ignored a lost device the hub could not read");
                 return;
             }
         };
@@ -546,7 +546,7 @@ async fn run_pairing_task(
         Origin::Adapter,
     );
     if let Err(err) = ctx.emit(response_event) {
-        warn!(error = %err, "failed to emit setup pairing response");
+        warn!(error = %err, "Could not answer a pairing request");
     }
 
     if let Some(completed) = completed {
@@ -562,7 +562,7 @@ async fn run_pairing_task(
             Origin::Adapter,
         );
         if let Err(err) = ctx.emit(fact) {
-            warn!(error = %err, "failed to emit setup.flow.completed@1");
+            warn!(error = %err, "Could not announce that a setup finished");
         }
     }
 

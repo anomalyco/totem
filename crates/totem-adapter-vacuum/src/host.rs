@@ -608,7 +608,7 @@ pub fn build_vacuum_adapter_with_mqtt(
             // A robot that is not up yet must not stop the adapter from becoming ready: the
             // background loop keeps retrying.
             if let Err(err) = sync_capabilities(&rt).await {
-                warn!(error = %err, "Valetudo capability sync failed; continuing");
+                warn!(error = %err, "Could not read what the robot vacuum can do; carrying on");
             }
             if let Err(err) = poll_state(&rt).await {
                 warn!(error = %err, "initial Valetudo poll failed; the loop will retry");
@@ -850,7 +850,7 @@ async fn sync_capabilities(rt: &AdapterRuntime<VacuumShared>) -> SdkResult<()> {
             shared.codec.decode_fan_speed_capability(current, 200, &bytes)
         }) {
             Ok(deltas) => apply_deltas(rt, &deltas.unwrap_or_default()),
-            Err(err) => warn!(error = %err, "Valetudo fan speed capability unusable"),
+            Err(err) => warn!(error = %err, "The robot vacuum's fan speeds could not be read"),
         }
     }
 
@@ -862,7 +862,7 @@ async fn sync_capabilities(rt: &AdapterRuntime<VacuumShared>) -> SdkResult<()> {
                 .decode_map_segmentation_capability(current, 200, &bytes)
         }) {
             Ok(deltas) => apply_deltas(rt, &deltas.unwrap_or_default()),
-            Err(err) => warn!(error = %err, "Valetudo segmentation capability unusable"),
+            Err(err) => warn!(error = %err, "The robot vacuum's room cleaning could not be read"),
         }
     }
 

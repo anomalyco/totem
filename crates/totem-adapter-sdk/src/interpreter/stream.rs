@@ -392,7 +392,7 @@ where
                 tracing::warn!(
                     adapter = %self.bindings.name,
                     error = %err,
-                    "stream transport send failed"
+                    "Could not send a message to the device"
                 );
                 self.respond_error(
                     ctx,

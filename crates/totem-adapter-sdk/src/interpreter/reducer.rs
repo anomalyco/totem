@@ -193,7 +193,7 @@ where
                                     tracing::warn!(
                                         adapter = %self.bindings.name,
                                         error = %err,
-                                        "reducer output emit failed; continuing"
+                                        "Could not publish a reading; carrying on"
                                     );
                                 }
                             }
@@ -201,14 +201,14 @@ where
                                 tracing::warn!(
                                     adapter = %self.bindings.name,
                                     error = %err,
-                                    "reducer output mapping failed; continuing"
+                                    "Could not turn a device's message into a reading; carrying on"
                                 );
                             }
                         }
                     } else if !outputs.is_empty() {
                         tracing::warn!(
                             adapter = %self.bindings.name,
-                            "skipping reducer outputs for hop-exhausted input event"
+                            "Skipped a device message that came through too many steps"
                         );
                     }
                     if let Some(ack) = delivery.ack {

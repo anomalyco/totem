@@ -107,14 +107,18 @@ pub fn is_problem(status: &IntegrationStatus) -> bool {
     matches!(status.state, IntegrationState::Failed | IntegrationState::Retrying)
 }
 
-/// `6 integrations, 1 not working`.
+/// What `totem status` says about integrations to a token that may not see them.
+pub const INTEGRATIONS_HIDDEN: &str = "Not shown to this access token";
+
+/// `6 integrations, 1 needs attention`: one that is retrying on its own is not "not working".
 pub fn integration_counts(running: usize, failed: usize, total: usize) -> String {
     let noun = if total == 1 { "integration" } else { "integrations" };
     match (total, failed) {
         (0, _) => "None set up yet".to_owned(),
         (_, 0) if running == total => format!("{total} {noun}, all running"),
         (_, 0) => format!("{total} {noun}, {running} running"),
-        _ => format!("{total} {noun}, {failed} not working"),
+        (_, 1) => format!("{total} {noun}, 1 needs attention"),
+        _ => format!("{total} {noun}, {failed} need attention"),
     }
 }
 
@@ -192,8 +196,10 @@ mod tests {
         assert_eq!(integration_detail(&status(IntegrationState::Running, None, None), now), "");
         assert_eq!(integration_state(IntegrationState::Failed), "Not working");
         assert_eq!(integration_counts(6, 0, 6), "6 integrations, all running");
-        assert_eq!(integration_counts(5, 1, 6), "6 integrations, 1 not working");
+        assert_eq!(integration_counts(5, 1, 6), "6 integrations, 1 needs attention");
+        assert_eq!(integration_counts(4, 2, 6), "6 integrations, 2 need attention");
         assert_eq!(integration_counts(0, 0, 0), "None set up yet");
+        assert_eq!(INTEGRATIONS_HIDDEN, "Not shown to this access token");
         assert_eq!(time_until(now, now + 4 * 60_000), "in 4 min");
         assert_eq!(time_until(now, now - 1), "now");
     }

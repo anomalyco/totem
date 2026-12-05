@@ -486,7 +486,7 @@ async fn dispatch_notification(
                         channel = %channel,
                         sink = sink.kind(),
                         error = %err,
-                        "notification delivered but notify.delivery@1 fact emission failed"
+                        "A notification was sent, but the hub could not record that it was"
                     );
                 }
                 HandlerResponse::typed(&delivery)

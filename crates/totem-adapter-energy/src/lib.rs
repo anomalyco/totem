@@ -515,7 +515,7 @@ fn emit_summary_fact(
         engine,
     ));
     if let Err(err) = ctx.emit(fact) {
-        tracing::warn!(error = %err, "failed to emit energy summary fact");
+        tracing::warn!(error = %err, "Could not publish the energy summary");
     }
 }
 
@@ -604,7 +604,7 @@ fn handle_power_event(
     let reading: PowerReading = match serde_json::from_value(event.payload.clone()) {
         Ok(reading) => reading,
         Err(err) => {
-            tracing::warn!(path = %event.path, error = %err, "discarding malformed power@1 payload");
+            tracing::warn!(path = %event.path, error = %err, "Skipped a power reading the hub could not read");
             return;
         }
     };
@@ -618,7 +618,7 @@ fn handle_power_event(
         }
         Ok(None) => {}
         Err(err) => {
-            tracing::warn!(path = %event.path, error = %err, "discarding power@1 reading");
+            tracing::warn!(path = %event.path, error = %err, "Skipped a power reading");
         }
     }
 }
@@ -632,7 +632,7 @@ fn handle_energy_event(
     let reading: EnergyReading = match serde_json::from_value(event.payload.clone()) {
         Ok(reading) => reading,
         Err(err) => {
-            tracing::warn!(path = %event.path, error = %err, "discarding malformed energy@1 payload");
+            tracing::warn!(path = %event.path, error = %err, "Skipped an energy reading the hub could not read");
             return;
         }
     };
@@ -646,7 +646,7 @@ fn handle_energy_event(
         }
         Ok(None) => {}
         Err(err) => {
-            tracing::warn!(path = %event.path, error = %err, "discarding energy@1 reading");
+            tracing::warn!(path = %event.path, error = %err, "Skipped an energy reading");
         }
     }
 }

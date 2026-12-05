@@ -163,7 +163,7 @@ fn static_schema_name(raw: &'static str) -> SchemaName {
             tracing::error!(
                 schema = raw,
                 error = %err,
-                "static utility-meter source schema failed to parse"
+                "A utility meter could not read what its source reports"
             );
             SchemaName::adapter_health()
         }
@@ -765,7 +765,7 @@ pub fn install(
             let Some(thing) = rt.thing(&meter_path) else {
                 tracing::error!(
                     path = %meter_path,
-                    "utility meter thing is not mounted; skipping initial state"
+                    "A utility meter is not set up in the hub; skipping its first reading"
                 );
                 return Ok(());
             };
@@ -779,7 +779,7 @@ pub fn install(
                 Ok(_) => guard.needs_publish = false,
                 Err(err) => {
                     guard.needs_publish = true;
-                    tracing::warn!(path = %meter_path, error = %err, "failed to emit initial utility meter state");
+                    tracing::warn!(path = %meter_path, error = %err, "Could not publish a utility meter's first reading");
                 }
             }
             drop(guard);
@@ -839,7 +839,7 @@ pub fn install(
             let Some(thing) = rt.thing(&meter_path) else {
                 tracing::error!(
                     path = %meter_path,
-                    "utility meter thing is not mounted; source observer not started"
+                    "A utility meter is not set up in the hub, so it does not follow its source"
                 );
                 return Ok(());
             };
@@ -908,7 +908,7 @@ pub fn install(
                             tracing::warn!(
                                 path = %meter_path,
                                 error = %err,
-                                "failed to emit utility meter state"
+                                "Could not publish a utility meter's reading"
                             );
                         }
                     }
@@ -934,7 +934,7 @@ pub fn install(
             let Some(thing) = rt.thing(&meter_path) else {
                 tracing::error!(
                     path = %meter_path,
-                    "utility meter thing is not mounted; tick observer not started"
+                    "A utility meter is not set up in the hub, so it does not start new periods"
                 );
                 return Ok(());
             };
@@ -1002,7 +1002,7 @@ pub fn install(
                             tracing::warn!(
                                 path = %meter_path,
                                 error = %err,
-                                "failed to emit utility meter rollover state"
+                                "Could not publish a utility meter's new period"
                             );
                         }
                     }

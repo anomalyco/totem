@@ -706,7 +706,7 @@ fn emit_fact(handle: &ThingHandle, path: &str, fact: &GoveeFact) {
         GoveeFact::ColorTemp(state) => handle.emit_typed(state),
     };
     if let Err(err) = outcome {
-        tracing::warn!(path = %path, error = %err, "failed to emit a Govee fact");
+        tracing::warn!(path = %path, error = %err, "Could not publish a Govee reading");
     }
 }
 
@@ -762,7 +762,7 @@ async fn apply_effects(
                         tracing::warn!(
                             path = %path,
                             error = %err,
-                            "failed to mount Govee Thing; forgetting the path and continuing"
+                            "Could not add a Govee device to the hub; skipping it"
                         );
                         let _ = shell.reduce(GoveeInput::Forget { path });
                     }
@@ -772,7 +772,7 @@ async fn apply_effects(
                 Some(handle) => emit_fact(&handle, &path, &fact),
                 None => tracing::warn!(
                     path = %path,
-                    "no mounted Govee Thing handle for this fact; skipping"
+                    "A Govee reading has no device in the hub; skipping it"
                 ),
             },
             GoveeEffect::SendDatagram {
@@ -1014,7 +1014,7 @@ async fn run_init(rt: AdapterRuntime, shell: Arc<GoveeShell>) -> SdkResult<()> {
     tokio::spawn(async move {
         let report_rt = loop_rt.clone();
         if let Err(err) = run_io_loop(loop_rt, loop_shell).await {
-            tracing::warn!(error = %err, "Govee transport loop exited with error");
+            tracing::warn!(error = %err, "The connection to Govee devices stopped with an error");
             report_rt.not_connected(&err);
         }
     });

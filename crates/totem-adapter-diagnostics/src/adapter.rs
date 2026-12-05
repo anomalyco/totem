@@ -765,14 +765,14 @@ fn refresh_bus_view(ctx: &AdapterContext, state: &DiagnosticsState, now: DateTim
     ) {
         Ok(token) => token,
         Err(err) => {
-            tracing::warn!(error = %err, "diagnostics could not mint a capability token");
+            tracing::warn!(error = %err, "Diagnostics could not get access to the hub's devices");
             return;
         }
     };
     let session = match ctx.open_session(&token) {
         Ok(session) => session,
         Err(err) => {
-            tracing::warn!(error = %err, "diagnostics could not open a session");
+            tracing::warn!(error = %err, "Diagnostics could not connect to the hub");
             return;
         }
     };
@@ -787,14 +787,14 @@ fn refresh_bus_view(ctx: &AdapterContext, state: &DiagnosticsState, now: DateTim
             state.set_ephemeral_schemas(names);
         }
         Err(err) => {
-            tracing::warn!(error = %err, "diagnostics could not list the registered schemas");
+            tracing::warn!(error = %err, "Diagnostics could not list the kinds of readings the hub knows");
         }
     }
 
     match session.list_paths() {
         Ok(records) => state.reconcile(Some(&records), now),
         Err(err) => {
-            tracing::warn!(error = %err, "diagnostics could not list the mounted paths");
+            tracing::warn!(error = %err, "Diagnostics could not list the hub's devices");
             state.reconcile(None, now);
         }
     }
@@ -821,7 +821,7 @@ fn emit_device_health(thing: &ThingHandle, subject: &SubjectHealth, now: DateTim
             tracing::warn!(
                 subject = %subject.subject_path,
                 error = %err,
-                "failed to emit device.health@1; the transition stays pending"
+                "Could not publish a device's health; it is published once the hub can"
             );
             false
         }
@@ -831,7 +831,7 @@ fn emit_device_health(thing: &ThingHandle, subject: &SubjectHealth, now: DateTim
 /// Emits one retained `system.health@1` fact, logging and continuing on failure.
 fn emit_system_health(thing: &ThingHandle, state: &DiagnosticsState, now: DateTime<Utc>) {
     if let Err(err) = thing.emit_typed(&state.system_health(now)) {
-        tracing::warn!(error = %err, "failed to emit system.health@1");
+        tracing::warn!(error = %err, "Could not publish the hub's health");
     }
 }
 

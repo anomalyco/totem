@@ -182,6 +182,43 @@ pub fn running_health(
     (IntegrationState::Running, None, None)
 }
 
+/// Integrations that start one part per device in their list, where every part says on its
+/// first attempt whether its device answered. Until a device has answered, such an
+/// integration has not shown that it works, so it reads as still connecting.
+pub const DEVICE_LIST_INTEGRATIONS: &[&str] = &[
+    "camera", "tplink", "wled", "tuya", "frigate", "solar", "ev", "irrigation", "sonoff",
+    "meross", "bambu", "hvac",
+];
+
+/// What an integration whose task is alive shows: [`running_health`], except that an
+/// integration in [`DEVICE_LIST_INTEGRATIONS`] reads as working only once one of its devices
+/// has answered, and says how many have not answered yet.
+pub fn integration_health(
+    id: &str,
+    reports: &[totem_adapter_sdk::HealthReport],
+    parts: usize,
+) -> (IntegrationState, Option<String>, Option<i64>) {
+    use totem_adapter_sdk::HealthStatus;
+    let waiting = parts.saturating_sub(reports.len());
+    if !DEVICE_LIST_INTEGRATIONS.contains(&id) || waiting == 0 {
+        return running_health(reports, parts);
+    }
+    let answered = reports
+        .iter()
+        .any(|report| report.status != HealthStatus::Disconnected);
+    if !answered {
+        return (IntegrationState::Starting, None, None);
+    }
+    let (state, message, retry_at) = running_health(reports, parts);
+    let message = message.or_else(|| {
+        Some(format!(
+            "{waiting} of {parts} devices {} not answered yet",
+            if waiting == 1 { "has" } else { "have" }
+        ))
+    });
+    (state, message, retry_at)
+}
+
 /// Retry schedule: 5s, 10s, 20s, ... capped at 5 minutes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Backoff {
@@ -411,6 +448,10 @@ pub fn plain_failure(raw: &str) -> String {
         ("address already in use", "Its network port is already in use by another program"),
         ("unauthorized", "The device refused the saved sign-in"),
         ("403 forbidden", "The device refused the saved sign-in"),
+        ("holds no sealed", MISSING_SAVED_KEY_FAILURE),
+        ("credentials_unavailable", MISSING_SAVED_KEY_FAILURE),
+        ("credential could not be resolved", MISSING_SAVED_KEY_FAILURE),
+        ("error sending request", "Could not reach the device: the request to it failed"),
     ];
     for (needle, sentence) in known {
         if lower.contains(needle) {
@@ -429,6 +470,10 @@ pub fn plain_failure(raw: &str) -> String {
 /// Shown for a key-carrying integration pointed at an address outside the home network.
 pub const ADDRESS_NOT_LOCAL_FAILURE: &str =
     "Its address is not on your home network, so the hub will not send its saved key there. Use the device's address on your home network, like 192.168.1.20";
+
+/// Shown when a password or key an integration needs is not in the hub's vault.
+pub const MISSING_SAVED_KEY_FAILURE: &str =
+    "A password or key it needs is not in the hub's vault. Enter it again in the integration's settings, or, when it is set in totem.toml, save it with `totemd vault seal-secret`";
 
 /// Shown when a failure only has internal wording to offer.
 pub const UNREADABLE_FAILURE: &str =
@@ -790,6 +835,53 @@ mod tests {
             (IntegrationState::Running, Some("Some lights are not answering".to_string()), None)
         );
         assert_eq!(running_health(&[up], 1), (IntegrationState::Running, None, None));
+    }
+
+    #[test]
+    fn a_missing_saved_key_or_a_failed_request_reads_plainly_and_says_what_to_do() {
+        for raw in [
+            "adapter 'meross' failed: handler error (credentials_unavailable): the declared secret handle holds no sealed Meross device key",
+            "The declared alarm user pin_secret_handle holds no sealed PIN",
+            "The declared access_code_handle holds no sealed access code",
+            "Unifi credential could not be resolved",
+        ] {
+            let plain = plain_failure(raw);
+            assert_eq!(plain, MISSING_SAVED_KEY_FAILURE, "{raw}");
+        }
+        for raw in [
+            "Http transport error: error sending request",
+            "adapter 'tv' failed: transport error: Http transport error: error sending request for url",
+        ] {
+            let plain = plain_failure(raw);
+            assert_eq!(plain, "Could not reach the device: the request to it failed", "{raw}");
+        }
+        assert!(!reads_internal(MISSING_SAVED_KEY_FAILURE));
+    }
+
+    #[test]
+    fn a_device_integration_reads_working_only_once_a_device_answered() {
+        use totem_adapter_sdk::HealthReport;
+        // Two cameras started, neither has answered yet: still connecting, not working.
+        assert_eq!(integration_health("camera", &[], 2), (IntegrationState::Starting, None, None));
+        let down = HealthReport::disconnected("b", "timed out");
+        let (state, _, _) = integration_health("camera", std::slice::from_ref(&down), 2);
+        assert_eq!(state, IntegrationState::Starting, "one camera down, the other not heard from");
+        // One answered, one not yet: working, and it says what it is waiting for.
+        let up = HealthReport::running("a");
+        assert_eq!(
+            integration_health("camera", std::slice::from_ref(&up), 2),
+            (
+                IntegrationState::Running,
+                Some("1 of 2 devices has not answered yet".to_string()),
+                None
+            )
+        );
+        assert_eq!(integration_health("camera", &[up.clone(), up], 2), (IntegrationState::Running, None, None));
+        for id in DEVICE_LIST_INTEGRATIONS {
+            assert_eq!(integration_health(id, &[], 1).0, IntegrationState::Starting, "{id}");
+        }
+        // An integration whose parts never report keeps reading as working once started.
+        assert_eq!(integration_health("helpers", &[], 1).0, IntegrationState::Running);
     }
 
     #[test]

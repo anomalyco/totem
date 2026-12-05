@@ -340,6 +340,13 @@ fn flow_error(spec: &Spec, raw: &str) -> AdminError {
             catalog::HOST_NOT_LOCAL_MESSAGE,
         )
         .with_field("host"),
+        // The user name was left out, but a password was given: say how the two go together.
+        Some(field) if field.key == "username" && raw.contains("password") => err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_field",
+            "A password needs a user name. Give the user name too, or leave the password out.",
+        )
+        .with_field(field.key),
         Some(field) => err(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_field",
@@ -1264,6 +1271,13 @@ impl Inner {
             let moved: Vec<String> = saved_secrets.iter().filter_map(|key| rename.moved_key(key)).collect();
             saved_secrets.extend(moved);
         }
+        // A saved password only works at the address it was saved for: a device given a new
+        // address needs it again, said plainly, rather than a change that cannot connect.
+        if let Some((field, message)) =
+            catalog::address_moved_from_saved_secret(&spec, &saved.values, &saved_secrets, &submitted)
+        {
+            return Err(err(StatusCode::UNPROCESSABLE_ENTITY, "invalid_field", message).with_field(field));
+        }
         let cidrs = local_cidrs(&config);
         let ports = offered_serial_ports(&config);
         let validated = catalog::validate_values(
@@ -2124,6 +2138,17 @@ impl Adapter for FoundWatcher {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_password_without_a_user_name_says_a_password_needs_one() {
+        let spec = crate::catalog::spec("mqtt").expect("mqtt");
+        let refused = super::flow_error(&spec, "username: a username is required when a password is supplied");
+        assert_eq!(refused.field.as_deref(), Some("username"));
+        assert_eq!(
+            refused.message,
+            "A password needs a user name. Give the user name too, or leave the password out."
+        );
+    }
+
     #[test]
     fn a_part_of_the_hub_has_no_settings_rather_than_being_unknown() {
         let refused = super::settings_spec("discovery").expect_err("no settings");

@@ -474,7 +474,7 @@ fn emit_fact(handle: &ThingHandle, path: &str, fact: &FrigateFact) {
         FrigateFact::Availability(availability) => handle.emit_typed(availability),
     };
     if let Err(err) = outcome {
-        tracing::warn!(path = %path, error = %err, "failed to emit a camera fact");
+        tracing::warn!(path = %path, error = %err, "Could not publish a camera reading");
     }
 }
 
@@ -507,7 +507,7 @@ async fn apply_effects(
                         tracing::warn!(
                             path = %path,
                             error = %err,
-                            "failed to mount a camera Thing; forgetting the path and continuing"
+                            "Could not add a camera to the hub; skipping it"
                         );
                         let _ = shell.step(FrigateInput::Forget { path });
                     }
@@ -517,7 +517,7 @@ async fn apply_effects(
                 Some(handle) => emit_fact(&handle, &path, &fact),
                 None => tracing::warn!(
                     path = %path,
-                    "no mounted Thing handle for this fact; skipping"
+                    "A camera reading has no device in the hub; skipping it"
                 ),
             },
             FrigateEffect::SendRequest { request } => {
@@ -528,7 +528,7 @@ async fn apply_effects(
                 Box::pin(apply_effects(shell, rt, next)).await?;
             }
             FrigateEffect::Diagnostic { code, message } => {
-                tracing::warn!(code = %code, message = %message, "camera adapter diagnostic");
+                tracing::warn!(code = %code, message = %message, "The camera reported a problem");
             }
         }
     }
@@ -593,7 +593,7 @@ async fn run_init(rt: AdapterRuntime, shell: Arc<Shell>) -> SdkResult<()> {
     tokio::spawn(async move {
         let report_rt = loop_rt.clone();
         if let Err(err) = run_io_loop(loop_rt, loop_shell, mqtt_rx).await {
-            tracing::warn!(error = %err, "camera adapter loop exited with an error");
+            tracing::warn!(error = %err, "The camera connection stopped with an error");
             report_rt.not_connected(&err);
         }
     });

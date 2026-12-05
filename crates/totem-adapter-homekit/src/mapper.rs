@@ -2759,7 +2759,7 @@ impl BridgeMapper {
             tracing::warn!(
                 dropped_things = dropped_at_cap,
                 bridged_capacity = MAX_BRIDGED_AID - MIN_BRIDGED_AID + 1,
-                "HAP accessory cap reached: projectable Totem Things are not bridged"
+                "Apple Home takes no more accessories, so some devices are not shown there"
             );
         }
 

@@ -802,7 +802,7 @@ impl Shared {
                     let emitted = names(&emitted);
                     let accepted = names(&accepted);
                     if let Err(err) = rt.mount_thing(&path, emitted, accepted) {
-                        tracing::warn!(path = %path, error = %err, "failed to mount a Tuya thing");
+                        tracing::warn!(path = %path, error = %err, "Could not add a Tuya device to the hub");
                     }
                 }
                 TuyaEffect::EmitFact {
@@ -815,7 +815,7 @@ impl Shared {
                         Some(handle) => {
                             if let Ok(name) = schema_name(schema.as_str()) {
                                 if let Err(err) = handle.emit(name, payload) {
-                                    tracing::warn!(path = %path, error = %err, "failed to emit a Tuya fact");
+                                    tracing::warn!(path = %path, error = %err, "Could not publish a Tuya reading");
                                 }
                             }
                         }
@@ -828,10 +828,10 @@ impl Shared {
                     // Totem's adapter API has no unmount, so a vanished channel is reported rather
                     // than silently forgotten; the codec keeps describing the removal so a host
                     // that can unmount is able to.
-                    tracing::info!(path = %self.bus_path(&key), "a Tuya thing is no longer reported by the device");
+                    tracing::info!(path = %self.bus_path(&key), "A Tuya device no longer reports one of its parts");
                 }
                 TuyaEffect::Diagnostic { code, message } => {
-                    tracing::warn!(code = %code, message = %message, "Tuya adapter diagnostic");
+                    tracing::warn!(code = %code, message = %message, "The Tuya device reported a problem");
                 }
                 TuyaEffect::Rejected { code, message } => {
                     tracing::warn!(code = %code, message = %message, "unexpected rejection during a poll");
@@ -1021,7 +1021,7 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
                 return Err(SdkError::handler(code, message));
             }
             TuyaEffect::Diagnostic { code, message } => {
-                tracing::warn!(code = %code, message = %message, "Tuya command diagnostic");
+                tracing::warn!(code = %code, message = %message, "A Tuya command ran into a problem");
             }
             other => tracing::debug!(effect = ?other, "ignoring an unexpected reply effect"),
         }

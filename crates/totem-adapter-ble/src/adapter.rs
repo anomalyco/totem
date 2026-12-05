@@ -222,7 +222,7 @@ fn emit_fact(handle: &ThingHandle, path: &str, fact: &BleFact) {
         BleFact::Button(state) => handle.emit_typed(state),
     };
     if let Err(err) = outcome {
-        tracing::warn!(path = %path, error = %err, "failed to emit BLE fact");
+        tracing::warn!(path = %path, error = %err, "Could not publish a Bluetooth sensor reading");
     }
 }
 
@@ -246,7 +246,7 @@ async fn apply_effects(
                         tracing::warn!(
                             path = %path,
                             error = %err,
-                            "failed to mount BLE capability Thing; forgetting the path and continuing"
+                            "Could not add a Bluetooth sensor to the hub; skipping it"
                         );
                         let _ = shell.reduce(BleInput::Forget { path });
                     }
@@ -256,7 +256,7 @@ async fn apply_effects(
                 Some(handle) => emit_fact(&handle, &path, &fact),
                 None => tracing::warn!(
                     path = %path,
-                    "no mounted BLE Thing handle for this fact; skipping"
+                    "A Bluetooth sensor reading has no device in the hub; skipping it"
                 ),
             },
         }
@@ -310,7 +310,7 @@ async fn run_bus_feed(rt: &AdapterRuntime, shell: &BleShell, subscription: Subsc
             }
             delivery = subscription.recv() => {
                 let Some(delivery) = delivery else {
-                    tracing::warn!("BLE bus feed subscription closed; stopping that feed");
+                    tracing::warn!("The Bluetooth sensor feed closed; it stops until the hub restarts it");
                     break;
                 };
                 if let Some(ack) = delivery.ack {
@@ -345,7 +345,7 @@ async fn run_feeds(rt: AdapterRuntime, shell: Arc<BleShell>) -> SdkResult<()> {
                 },
             )
             .map_err(|err| {
-                tracing::warn!(glob = %glob, error = %err, "BLE bus feed could not subscribe");
+                tracing::warn!(glob = %glob, error = %err, "Could not start the Bluetooth sensor feed");
                 SdkError::for_people(
                     "It could not listen for Bluetooth proxies on this hub. Check the address pattern in the [ble] section of totem.toml",
                 )

@@ -366,6 +366,18 @@ pub struct SceneActivateResponse {
     /// Settings never sent, because the scene's time ran out (or the hub stopped) first.
     #[serde(default)]
     pub not_sent: usize,
+    /// The devices, by path, that refused a setting. Each is listed once, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_paths: Vec<String>,
+    /// The devices, by path, sent a setting whose answer did not come in time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub no_answer_paths: Vec<String>,
+    /// The devices, by path, never sent a setting because the time ran out first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_sent_paths: Vec<String>,
+    /// The devices, by path, that are no longer in the hub.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -671,6 +683,8 @@ impl SceneStore {
 pub struct SceneActivationPlan {
     pub events: Vec<Event>,
     pub unresolved: usize,
+    /// The paths of the entries that were skipped because their device is gone.
+    pub unresolved_paths: Vec<String>,
 }
 
 /// Builds one derived activation `Request` per resolvable Scene entry.
@@ -699,10 +713,15 @@ pub fn build_scene_activation_events(
     let total = scene.entries.len();
     let mut events: Vec<Event> = Vec::with_capacity(total.min(MAX_SCENE_ENTRIES));
     let mut unresolved = 0usize;
+    let mut unresolved_paths: Vec<String> = Vec::new();
 
     for entry in scene.entries.iter().take(MAX_SCENE_ENTRIES) {
         let Some(thing_id) = resolve_thing(&entry.target_path) else {
             unresolved = unresolved.saturating_add(1);
+            let gone = entry.target_path.as_str().to_owned();
+            if !unresolved_paths.contains(&gone) {
+                unresolved_paths.push(gone);
+            }
             tracing::debug!(
                 scene_id = %scene.id,
                 path = %entry.target_path,
@@ -745,7 +764,8 @@ pub fn build_scene_activation_events(
         );
     }
 
-    SceneActivationPlan { events, unresolved }
+    unresolved_paths.sort();
+    SceneActivationPlan { events, unresolved, unresolved_paths }
 }
 
 #[cfg(test)]

@@ -200,7 +200,7 @@ pub fn install_with_store(
                 let Some(thing) = rt.thing(&path) else {
                     tracing::error!(
                         path = %path,
-                        "input boolean thing was not mounted; initial state not published"
+                        "A switch in the hub is not set up; its first state was not published"
                     );
                     return Ok(());
                 };

@@ -195,7 +195,7 @@ pub fn build_alarm_adapter(config: AlarmConfig) -> SdkResult<Arc<AdapterApp>> {
         let path = init_path.clone();
         async move {
             let Some(thing) = rt.thing(&path) else {
-                tracing::error!(path = %path, "alarm panel thing was not mounted");
+                tracing::error!(path = %path, "The alarm panel is not set up in the hub");
                 return Ok(());
             };
             let payload = serde_json::to_value(crate::SecuritySystemState::initial())?;
@@ -255,7 +255,7 @@ pub fn build_alarm_adapter(config: AlarmConfig) -> SdkResult<Arc<AdapterApp>> {
         let targets = target_paths.clone();
         async move {
             let Some(panel) = rt.thing(&path) else {
-                tracing::error!(path = %path, "alarm panel thing is not mounted; sensors cannot drive it");
+                tracing::error!(path = %path, "The alarm panel is not set up in the hub, so its sensors cannot set it off");
                 return Ok(());
             };
 
@@ -443,7 +443,7 @@ where
             AlarmEffect::Siren { .. } | AlarmEffect::Notify { .. } => Ok(()),
         };
         if let Err(err) = emitted {
-            tracing::error!(error = %err, "failed to emit an alarm fact");
+            tracing::error!(error = %err, "Could not publish a change of the alarm panel");
         }
     }
 

@@ -324,7 +324,7 @@ impl DiscoveryAdapter {
                 Origin::ExternalUntrusted,
             );
             if let Err(err) = ctx.emit(event) {
-                warn!(error = %err, "failed to emit discovery.found@1");
+                warn!(error = %err, "Could not announce a device that was found");
             }
         }
     }
@@ -396,7 +396,7 @@ impl DiscoveryAdapter {
             Origin::ExternalUntrusted,
         );
         if let Err(err) = ctx.emit(event) {
-            warn!(error = %err, "failed to emit discovery.lost@1");
+            warn!(error = %err, "Could not announce a device that went away");
         }
     }
 }

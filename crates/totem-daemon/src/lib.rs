@@ -21,6 +21,7 @@ pub mod cert_pin;
 pub mod closed_pipe;
 pub mod config;
 pub mod config_report;
+pub mod connect;
 pub mod ha_readonly;
 pub mod homekit_setup;
 pub mod integrations;
