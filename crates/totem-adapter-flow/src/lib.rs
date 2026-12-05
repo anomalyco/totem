@@ -676,6 +676,14 @@ impl FlowShared {
         }
     }
 
+    /// The first condition that does not hold, when it is because the hub has no reading to
+    /// tell whether it does.
+    fn missing_reading(&self, spec: &FlowSpec, trigger: &Event) -> Option<conditions::StateCondition> {
+        let condition = self.unmet_condition(spec, trigger)?;
+        let unmet = spec.conditions.get(condition)?;
+        conditions::reading_missing(unmet, &*self.states.lock()).then(|| unmet.clone())
+    }
+
     /// Why a run by hand does not go ahead: the first condition that does not hold, said as
     /// a missing reading when the hub has none to tell.
     fn not_run_for(&self, spec: &FlowSpec, trigger: &Event) -> Option<FlowNotRun> {
@@ -1745,14 +1753,12 @@ impl FlowEngineAdapter {
             conditions::StateLookup::latest_of_schema(&*states, &sun_schema)
         };
         let Some(sun) = sun else { return };
-        let today = shared.zone.local_date(now);
         for running in active.values().filter(|r| r.spec.enabled) {
             let Some(event) = timing::sun_event_of(&running.spec) else { continue };
             let Some(reason) = timing::sun_not_today(event, &sun) else { continue };
-            let told_today = shared.runs.lock().get(&running.spec.id).is_some_and(|run| {
-                run.outcome == RunOutcome::NotToday && shared.zone.local_date(run.at) == today
-            });
-            if told_today {
+            // Once it ran, or was told, on the home's day, the day is not told again.
+            let tell = timing::tell_not_today(&shared.zone, shared.runs.lock().get(&running.spec.id), now);
+            if !tell {
                 continue;
             }
             shared.record(
@@ -2337,7 +2343,7 @@ fn skipped_for_conditions(
     match shared.unmet_condition(spec, trigger) {
         Some(index) => {
             stats.condition_skips.fetch_add(1, Ordering::Relaxed);
-            shared.record(ctx, spec, run_record(&shared.zone, spec, trigger, &[], true, None));
+            shared.record(ctx, spec, run_record(&shared.zone, spec, trigger, &[], Some(shared.missing_reading(spec, trigger).as_ref()), None));
             tracing::debug!(
                 flow_id = %spec.id,
                 condition = index,
@@ -2608,7 +2614,7 @@ async fn run_flow_loop(
                                 transform_prov,
                                 Some(RefusalSink { shared: shared.clone(), spec: spec.clone(), trigger: entry.trigger.id }),
                             );
-                            shared.record_run(&ctx, &spec, Some(entry.trigger.id), run_record(&shared.zone, &spec, &entry.trigger, &unresolved, false, None));
+                            shared.record_run(&ctx, &spec, Some(entry.trigger.id), run_record(&shared.zone, &spec, &entry.trigger, &unresolved, None, None));
                         }
                     }
                 }
@@ -2626,7 +2632,7 @@ async fn run_flow_loop(
                     None
                 };
                 if unmet.is_some() && !by_hand {
-                    shared.record(&ctx, &spec, run_record(&shared.zone, &spec, &run.request, &[], true, run.due));
+                    shared.record(&ctx, &spec, run_record(&shared.zone, &spec, &run.request, &[], Some(shared.missing_reading(&spec, &run.request).as_ref()), run.due));
                 }
                 let answer = match unmet {
                     Some(not_run) => Err(not_run),
@@ -2657,7 +2663,7 @@ async fn run_flow_loop(
                                 },
                             );
                             if started && !by_hand {
-                                shared.record(&ctx, &spec, run_record(&shared.zone, &spec, &run.request, &[], false, run.due));
+                                shared.record(&ctx, &spec, run_record(&shared.zone, &spec, &run.request, &[], None, run.due));
                             }
                             if started {
                                 Ok(())
@@ -2679,7 +2685,7 @@ async fn run_flow_loop(
                                 (!by_hand).then(|| RefusalSink { shared: shared.clone(), spec: spec.clone(), trigger: run.request.id }),
                             );
                             if !by_hand {
-                                shared.record_run(&ctx, &spec, Some(run.request.id), run_record(&shared.zone, &spec, &run.request, &unresolved, false, run.due));
+                                shared.record_run(&ctx, &spec, Some(run.request.id), run_record(&shared.zone, &spec, &run.request, &unresolved, None, run.due));
                             }
                             Ok(())
                         }
@@ -2758,7 +2764,7 @@ async fn run_flow_loop(
                             transform_prov,
                             Some(RefusalSink { shared: shared.clone(), spec: spec.clone(), trigger: incoming.id }),
                         );
-                        shared.record_run(&ctx, &spec, Some(incoming.id), run_record(&shared.zone, &spec, &incoming, &unresolved, false, None));
+                        shared.record_run(&ctx, &spec, Some(incoming.id), run_record(&shared.zone, &spec, &incoming, &unresolved, None, None));
                     }
                     TransformOutcome::Suppressed => {}
                     TransformOutcome::Deferred {
@@ -2845,7 +2851,7 @@ async fn run_flow_loop(
                             }
                             continue;
                         }
-                        shared.record(&ctx, &spec, run_record(&shared.zone, &spec, &incoming, &[], false, None));
+                        shared.record(&ctx, &spec, run_record(&shared.zone, &spec, &incoming, &[], None, None));
                         let _ = admit_or_queue_script_run(
                             &ctx,
                             &stats,
@@ -3176,13 +3182,13 @@ struct RefusalSink {
 
 /// What a run that its trigger (or a time it was due) started did, as the routine's last run:
 /// `unresolved` are the devices it could not reach, `skipped` is set when a condition did not
-/// hold.
+/// hold, with the condition the hub had no reading for when that is why.
 fn run_record(
     zone: &HomeZone,
     spec: &FlowSpec,
     trigger: &Event,
     unresolved: &[Path],
-    skipped: bool,
+    skipped: Option<Option<&conditions::StateCondition>>,
     due: Option<DueRun>,
 ) -> RoutineRun {
     let now = due.map_or_else(chrono::Utc::now, |due| due.now);
@@ -3213,10 +3219,10 @@ fn run_record(
         };
         return RoutineRun { outcome: RunOutcome::Failed, summary, at: now, due_at };
     }
-    if skipped {
+    if let Some(missing) = skipped {
         return RoutineRun {
             outcome: RunOutcome::Skipped,
-            summary: format!("Didn't run{at_words}: one of its conditions did not hold."),
+            summary: timing::skipped_summary(&at_words, missing),
             at: now,
             due_at,
         };
