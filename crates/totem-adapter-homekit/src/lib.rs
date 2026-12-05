@@ -18,6 +18,7 @@ pub mod adaptive_lighting;
 pub mod client;
 pub mod crypto;
 pub mod http;
+pub mod labels;
 pub mod mapper;
 pub mod mdns;
 pub mod pairing;

@@ -72,6 +72,18 @@ sudo -u totem totemd homekit --config /etc/totem/totem.toml
 - In Docker, the container needs the host's network. See
   [Install with Docker](install-docker.md#device-discovery-and-apple-home).
 
+## What the Home app shows
+
+Each device appears with the name you see in Totem: the name you gave it, or else its own.
+Rename a device in Totem and the Home app picks up the new name by itself, with no need to pair
+again, unless you already renamed it in the Home app. The maker and model are the ones the
+device's integration reports; when it reports none, the maker is Totem and the model is the kind
+of device, such as Light or Garage door. Each device has a short serial number that stays the
+same.
+
+Apple Home has no way for a bridge to say which room a device is in, so choose rooms in the Home
+app. Moving a device to another room in Totem does not move it there.
+
 ## Wrong codes
 
 Until the hub is paired, anyone on your network can try codes. After three wrong codes the

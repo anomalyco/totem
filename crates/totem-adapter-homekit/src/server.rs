@@ -635,6 +635,17 @@ impl BridgeState {
         session.list_paths().unwrap_or_default()
     }
 
+    /// Takes in a fact naming a device or its maker. Returns `true` when what Apple Home shows
+    /// may have changed.
+    pub(crate) fn apply_label_fact(&self, event: &Event) -> bool {
+        if !matches!(event.kind, EventKind::Fact) {
+            return false;
+        }
+        self.mapper
+            .write()
+            .apply_label_fact(event.thing_id, &event.schema, &event.payload)
+    }
+
     /// Tells the hub, as this integration's connection health, that the bridge stopped taking
     /// new pairings after too many wrong codes, and how the owner starts again.
     ///

@@ -207,6 +207,20 @@ impl HomeKitBridgeAdapter {
                     GrantEffect::Allow,
                     PrincipalId::root(),
                 ),
+                // The names people gave devices, whatever the scope.
+                Grant::new(
+                    principal.clone(),
+                    BusAction::Receive,
+                    GrantTarget::ExactPath(
+                        Path::new(crate::labels::LAYOUT_PATH).expect("static layout path valid"),
+                    ),
+                    SchemaPattern::Exact(
+                        SchemaName::parse(crate::labels::LAYOUT_SCHEMA)
+                            .expect("static layout schema valid"),
+                    ),
+                    GrantEffect::Allow,
+                    PrincipalId::root(),
+                ),
                 Grant::new(
                     principal.clone(),
                     BusAction::Emit,
@@ -309,6 +323,46 @@ impl Adapter for HomeKitBridgeAdapter {
 
         state.report_pairing_lock();
 
+        // What each device is called and who made it. The retained facts already on the hub
+        // are taken in before the first accessory list is built, so Apple Home never sees a
+        // name that is replaced a moment later.
+        let mut label_filters: Vec<RouteFilter> = [
+            crate::labels::NAME_SCHEMA,
+            crate::labels::CAMERA_INFO_SCHEMA,
+            crate::labels::ESPHOME_INFO_SCHEMA,
+        ]
+        .into_iter()
+        .filter_map(|name| SchemaName::parse(name).ok())
+        .map(|name| {
+            RouteFilter::new(
+                GrantTarget::PathGlob(self.config.scope.clone()),
+                SchemaPattern::Exact(name),
+            )
+            .with_retained(true)
+        })
+        .collect();
+        if let (Ok(path), Ok(name)) = (
+            Path::new(crate::labels::LAYOUT_PATH),
+            SchemaName::parse(crate::labels::LAYOUT_SCHEMA),
+        ) {
+            label_filters.push(
+                RouteFilter::new(GrantTarget::ExactPath(path), SchemaPattern::Exact(name))
+                    .with_retained(true),
+            );
+        }
+        let label_subs: Vec<_> = label_filters
+            .into_iter()
+            .map(|filter| ctx.subscribe_observer(filter, DeliveryClass::Latest { capacity: 64 }))
+            .collect();
+        for sub in &label_subs {
+            while let Some(delivery) = sub.try_recv() {
+                state.apply_label_fact(&delivery.event);
+                if let Some(ack) = delivery.ack {
+                    ack.ack();
+                }
+            }
+        }
+
         // Initial Thing discovery + mDNS advertisement publish.
         state.refresh_accessories().await;
         state.publish_advertisement().await;
@@ -360,6 +414,35 @@ impl Adapter for HomeKitBridgeAdapter {
                                 break;
                             };
                             event_state.handle_bus_event(&delivery.event).await;
+                            if let Some(ack) = delivery.ack {
+                                ack.ack();
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+
+        // A rename, a new name or a maker reported later: rebuild the accessories, which bumps
+        // `c#` when what Apple Home shows changed, so it reads the new name without re-pairing.
+        for sub in label_subs {
+            let label_state = Arc::clone(&state);
+            let mut label_shutdown = shutdown.clone();
+            event_tasks.push(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        changed = label_shutdown.changed() => {
+                            if changed.is_err() || *label_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        maybe_delivery = sub.recv() => {
+                            let Some(delivery) = maybe_delivery else {
+                                break;
+                            };
+                            if label_state.apply_label_fact(&delivery.event) {
+                                label_state.refresh_accessories().await;
+                            }
                             if let Some(ack) = delivery.ack {
                                 ack.ack();
                             }

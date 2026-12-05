@@ -2416,7 +2416,15 @@ struct LiveAccessory {
 /// a Thing that gains a capability (a bulb that starts speaking `color@1`) still
 /// bumps the HAP config number `c#` and controllers re-read `GET /accessories`
 /// (HAP R2 Section 6.6.3).
-type TopologySignature = Vec<(u64, Option<ThingId>, Vec<(u64, String, Vec<(u64, String)>)>)>;
+///
+/// It also carries the `Accessory Information` values (name, maker, model, serial), so renaming a
+/// device in Totem bumps `c#` and Apple Home reads the new name without pairing again.
+type TopologySignature = Vec<(
+    u64,
+    Option<ThingId>,
+    Vec<(u64, String, Vec<(u64, String)>)>,
+    Vec<Option<Value>>,
+)>;
 
 /// A `ThingId -> AID` persistence change recorded by [`BridgeMapper::sync_things`] that the
 /// caller must apply to its [`PairingStore`] **after** releasing the mapper write lock.
@@ -2481,6 +2489,8 @@ pub struct BridgeMapper {
     /// because every HAP accessory slot was taken. Read with
     /// [`BridgeMapper::dropped_thing_count`].
     dropped_things: usize,
+    /// Names, makers and models of the devices, from the facts that carry them.
+    labels: crate::labels::DeviceLabels,
 }
 
 impl BridgeMapper {
@@ -2509,6 +2519,7 @@ impl BridgeMapper {
             cached_values: HashMap::new(),
             pending_aid_writes: Vec::new(),
             dropped_things: 0,
+            labels: crate::labels::DeviceLabels::default(),
         };
         mapper.insert_root_for_mode();
         mapper
@@ -2556,6 +2567,7 @@ impl BridgeMapper {
             cached_values: HashMap::new(),
             pending_aid_writes: Vec::new(),
             dropped_things: 0,
+            labels: crate::labels::DeviceLabels::default(),
         };
         mapper.insert_root_for_mode();
         mapper
@@ -2575,6 +2587,13 @@ impl BridgeMapper {
             self.accessories
                 .insert(BRIDGE_ROOT_AID, self.build_root_accessory());
         }
+    }
+
+    /// Takes in a fact that says what a device is called or who made it (see
+    /// [`crate::labels::LABEL_SCHEMAS`]). Returns `true` when what Apple Home shows may have
+    /// changed; the caller then refreshes the accessories, which bumps `c#` if it did.
+    pub fn apply_label_fact(&mut self, thing_id: ThingId, schema: &SchemaName, payload: &Value) -> bool {
+        self.labels.apply(thing_id, schema.as_str(), payload)
     }
 
     /// Takes every [`PendingAidWrite`] recorded since the last call, leaving the queue empty.
@@ -2807,18 +2826,15 @@ impl BridgeMapper {
         rec: &ThingRecord,
         rules: &[&SchemaProjectionRule],
     ) -> LiveAccessory {
-        let display_name = rec
-            .primary_path
-            .segments()
-            .last()
-            .copied()
-            .unwrap_or("Thing")
-            .to_string();
-        let serial = rec.thing_id.to_string();
-        let model = rules
-            .first()
-            .map(|r| format!("Totem-{}", r.name))
-            .unwrap_or_else(|| "Totem-Thing".to_string());
+        // The kind comes from the main service: the first rule that is not the battery.
+        let kind = rules
+            .iter()
+            .find(|r| norm_hap_type(&r.service_type) != norm_hap_type(hap_uuid::BATTERY_SERVICE))
+            .or_else(|| rules.first())
+            .map_or_else(|| "Device".to_string(), |r| crate::labels::kind_words(&r.name));
+        let label = self
+            .labels
+            .label(rec.thing_id, rec.primary_path.as_str(), &kind);
 
         let mut services = Vec::with_capacity(1 + rules.len());
         services.push(LiveService {
@@ -2826,10 +2842,10 @@ impl BridgeMapper {
             hap_type: hap_uuid::ACCESSORY_INFORMATION.to_string(),
             characteristics: vec![
                 static_write_only(2, hap_uuid::IDENTIFY, HapFormat::Bool),
-                static_read_only(3, hap_uuid::MANUFACTURER, json!(self.metadata.manufacturer)),
-                static_read_only(4, hap_uuid::MODEL, json!(model)),
-                static_read_only(5, hap_uuid::NAME, json!(display_name)),
-                static_read_only(6, hap_uuid::SERIAL_NUMBER, json!(serial)),
+                static_read_only(3, hap_uuid::MANUFACTURER, json!(label.manufacturer)),
+                static_read_only(4, hap_uuid::MODEL, json!(label.model)),
+                static_read_only(5, hap_uuid::NAME, json!(label.name)),
+                static_read_only(6, hap_uuid::SERIAL_NUMBER, json!(label.serial_number)),
                 static_read_only(
                     7,
                     hap_uuid::FIRMWARE_REVISION,
@@ -2986,7 +3002,15 @@ impl BridgeMapper {
                         (s.iid, s.hap_type.clone(), chars)
                     })
                     .collect();
-                (a.aid, a.thing_id, svcs)
+                let info = a
+                    .services
+                    .iter()
+                    .filter(|s| {
+                        norm_hap_type(&s.hap_type) == norm_hap_type(hap_uuid::ACCESSORY_INFORMATION)
+                    })
+                    .flat_map(|s| s.characteristics.iter().map(|c| c.value.clone()))
+                    .collect();
+                (a.aid, a.thing_id, svcs, info)
             })
             .collect()
     }
@@ -3448,6 +3472,59 @@ mod tests {
             WriteResolution::TotemRequest(target) => target.payload,
             other => panic!("expected TotemRequest, got {other:?}"),
         }
+    }
+
+    fn info_value(mapper: &BridgeMapper, aid: u64, char_type: &str) -> Value {
+        let services = accessory_services(mapper, aid);
+        let info = service_of(&services, &short_type(hap_uuid::ACCESSORY_INFORMATION));
+        info["characteristics"]
+            .as_array()
+            .expect("characteristics")
+            .iter()
+            .find(|ch| ch["type"].as_str().map(short_type) == Some(short_type(char_type)))
+            .map(|ch| ch["value"].clone())
+            .expect("info characteristic")
+    }
+
+    /// Apple Home shows the name the person sees in Totem and plain maker, model and serial,
+    /// never the path slug, a schema name or the internal id; a rename in Totem changes the
+    /// accessory database (so `c#` moves) without changing the accessory's AID.
+    #[test]
+    fn bridged_accessories_carry_the_persons_name_and_plain_information() {
+        let tree = PathTree::new();
+        let porch = tree
+            .register(
+                Path::new("/helpers/porch-light").unwrap(),
+                vec![schema("switch@1"), schema("name@1")],
+                vec![schema("switch.request@1")],
+            )
+            .unwrap();
+        let mut mapper = BridgeMapper::new(BridgeMetadata::default(), ProjectionRegistry::with_builtins());
+        assert!(mapper.apply_label_fact(porch, &schema("name@1"), &json!({ "name": "Porch light" })));
+        mapper.sync_things(&tree.list());
+        let aid = mapper.aid_for_thing(porch).expect("bridged");
+
+        assert_eq!(info_value(&mapper, aid, hap_uuid::NAME), json!("Porch light"));
+        assert_eq!(info_value(&mapper, aid, hap_uuid::MANUFACTURER), json!("Totem"));
+        assert_eq!(info_value(&mapper, aid, hap_uuid::MODEL), json!("Switch"));
+        let serial = info_value(&mapper, aid, hap_uuid::SERIAL_NUMBER);
+        let serial = serial.as_str().expect("serial text");
+        assert!(!serial.contains(&porch.id.to_string()) && !serial.contains('#'), "{serial}");
+
+        // Nothing changed: no c# bump.
+        assert!(!mapper.sync_things(&tree.list()));
+
+        // The person renames the device in Totem: the name moves and c# must move with it.
+        let layout = json!({ "device_names": { "/helpers/porch-light": "Front porch" } });
+        assert!(mapper.apply_label_fact(porch, &schema("home.layout@1"), &layout));
+        assert!(mapper.sync_things(&tree.list()), "a rename must bump c#");
+        assert_eq!(mapper.aid_for_thing(porch), Some(aid));
+        assert_eq!(info_value(&mapper, aid, hap_uuid::NAME), json!("Front porch"));
+        assert_eq!(
+            info_value(&mapper, aid, hap_uuid::SERIAL_NUMBER).as_str(),
+            Some(serial),
+            "the serial survives a rename"
+        );
     }
 
     #[test]

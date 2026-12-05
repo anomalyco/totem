@@ -504,7 +504,12 @@ fn accessory_named(services: &[Value], accessory_name: &str) -> bool {
                     type_matches(
                         ch.get("type").and_then(Value::as_str).unwrap_or_default(),
                         hap_uuid::NAME,
-                    ) && ch.get("value").and_then(Value::as_str) == Some(accessory_name)
+                    ) && ch.get("value").and_then(Value::as_str).is_some_and(|shown| {
+                        // Test devices have no name of their own, so Apple Home shows words
+                        // made from the last part of their path (`front-lock` -> `Front Lock`).
+                        shown == accessory_name
+                            || shown == totem_adapter_homekit::labels::words_from_path(accessory_name)
+                    })
                 })
             })
     })
@@ -3435,6 +3440,71 @@ async fn critical_write_to_a_device_older_than_the_bridge_is_refused() {
         .unwrap();
         assert_eq!(put_status, 204, "pinned write failed: {put_body:?}");
         assert_eq!(owner.requests_received.load(Ordering::SeqCst), 1);
+
+        supervisor.shutdown_all();
+    })
+    .await;
+}
+
+/// Apple Home shows the name the device has in Totem, not its path, and renaming it in Totem
+/// changes the name Apple Home reads and bumps `c#` (HAP R2 Section 6.4) without re-pairing.
+#[tokio::test]
+async fn apple_home_shows_the_totem_name_and_a_rename_bumps_the_configuration_number() {
+    watchdog(async {
+        let bus = EventBus::new("homekit-test-bus-names");
+        register_all_schemas(&bus, false);
+        let _ = bus
+            .schemas()
+            .register(Schema::new(schema("name@1"), json!({ "type": "object" })).with_retained(true));
+        let supervisor = Supervisor::new(Arc::clone(&bus));
+
+        let owner = Arc::new(HomeThingsAdapter::new(
+            vec![ThingSpec::new(
+                "/rooms/porch/porch-light",
+                &["switch@1", "name@1"],
+                &["switch.request@1"],
+            )],
+            false,
+        ));
+        supervisor
+            .start_root_adapter(Arc::clone(&owner) as Arc<dyn Adapter>)
+            .expect("start owner adapter");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        owner.emit_fact("/rooms/porch/porch-light", "name@1", json!({ "name": "Porch light" }));
+
+        let setup_code = "246-80-135";
+        let store = Arc::new(InMemoryPairingStore::new("02:4E:00:00:00:01", setup_code).unwrap());
+        let advertiser = Arc::new(InMemoryAdvertiser::new());
+        let addr = start_bridge(&supervisor, store, advertiser.clone()).await;
+
+        let mut client = bounded(HapControllerClient::connect(
+            addr,
+            ControllerIdentity::generate(b"ios-names"),
+        ))
+        .await
+        .unwrap();
+        bounded(client.pair_setup(setup_code)).await.unwrap();
+        bounded(client.pair_verify()).await.unwrap();
+
+        let (_, accessories) = bounded(client.get_accessories()).await.unwrap();
+        let (aid, name) = find_char(&accessories, "Porch light", hap_uuid::NAME)
+            .expect("the accessory carries the device's own name");
+        assert_eq!(name["value"], json!("Porch light"));
+        let (_, model) = find_char(&accessories, "Porch light", hap_uuid::MODEL).unwrap();
+        assert_eq!(model["value"], json!("Switch"));
+        let before = advertiser.latest().expect("advertised").config_number;
+
+        // Renamed in Totem: the bridge rebuilds its accessories and bumps c#.
+        owner.emit_fact("/rooms/porch/porch-light", "name@1", json!({ "name": "Front porch" }));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while advertiser.latest().map(|ad| ad.config_number) == Some(before) {
+            assert!(Instant::now() < deadline, "c# never moved after a rename");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (_, accessories) = bounded(client.get_accessories()).await.unwrap();
+        let (renamed_aid, _) = find_char(&accessories, "Front porch", hap_uuid::NAME)
+            .expect("Apple Home reads the new name");
+        assert_eq!(renamed_aid, aid, "a rename keeps the accessory");
 
         supervisor.shutdown_all();
     })
