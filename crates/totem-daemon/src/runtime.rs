@@ -56,7 +56,7 @@ use totem_adapter_federation::{
 use totem_adapter_frigate::{
     CredentialKind, DeviceCredential, FrigateAdapter, FrigateAdapterConfig, VaultSecretResolver,
 };
-use totem_adapter_flow::{FlowEngineAdapter, FlowEngineConfig, FlowSpec};
+use totem_adapter_flow::{FlowEngineAdapter, FlowEngineConfig, FlowSpec, PrincipalCheck};
 use totem_adapter_govee::{GoveeAdapter, GoveeAdapterConfig};
 use totem_adapter_ha_bridge::{BridgeStatus, HaBridgeAdapter, HaBridgeConfig, SecretToken};
 use totem_adapter_health::build_health_app;
@@ -105,7 +105,7 @@ use totem_adapter_notify::{
 use totem_adapter_powercalc::build_adapter as build_powercalc_adapter;
 use totem_adapter_presence::{FusionConfig, PresenceAdapter, PresenceAdapterConfig, ZoneConfig};
 use totem_adapter_recorder::{
-    start_recorder, RecorderConfig, RecorderHandle, RecorderStorage, RetentionPolicy,
+    start_recorder, OwnerCheck, RecorderConfig, RecorderHandle, RecorderStorage, RetentionPolicy,
 };
 use totem_adapter_room_presence::RoomPresenceAdapter;
 use totem_adapter_scheduler::build_scheduler_adapter;
@@ -2031,6 +2031,7 @@ fn start_recorder_adapter(
     recorder: &crate::config::RecorderSection,
     data_dir: &FsPath,
 ) -> Result<RecorderHandle, DaemonError> {
+    let grants = Arc::clone(supervisor.bus().grants());
     let db_path = recorder
         .db_path
         .clone()
@@ -2052,7 +2053,9 @@ fn start_recorder_adapter(
     let config = RecorderConfig::new()
         .with_storage(RecorderStorage::SqliteFile(db_path))
         .with_retention(retention)
-        .with_query_principal_allowed(PrincipalId::root());
+        .with_query_principal_allowed(PrincipalId::root())
+        // Admins read activity history like the owner.
+        .with_owners(OwnerCheck::new(move |who| grants.acts_as_owner(who)));
     start_recorder(supervisor, config).map_err(|err| adapter_failed("recorder", err))
 }
 
@@ -2098,6 +2101,8 @@ async fn start_flow_adapter(
         merged.insert(flow.id.clone(), flow.clone());
     }
 
+    let owners = Arc::clone(grants);
+    let household = Arc::clone(grants);
     let config = FlowEngineConfig::new()
         .with_initial_flows(merged.into_values().collect())
         .with_initial_scenes(restore_report.scenes.clone())
@@ -2105,7 +2110,15 @@ async fn start_flow_adapter(
         .with_flow_access(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any)
         .with_manager(PrincipalId::root())
         // A routine or scene is written to the state database before it is answered as saved.
-        .with_store(Arc::new(StoredRoutines(Arc::clone(state_store))));
+        .with_store(Arc::new(StoredRoutines(Arc::clone(state_store))))
+        // Admins manage routines and scenes like the owner, tokens minted while the hub runs
+        // included.
+        .with_owners(PrincipalCheck::new(move |who| owners.acts_as_owner(who)))
+        // Everyone else in the household sees routines and scenes and may activate a scene;
+        // whoever may reach the routines engine at all is decided by their own access first.
+        .with_scene_users(PrincipalCheck::new(move |who| {
+            household.critical_rule(who).is_some() && !who.as_str().starts_with("/adapters/")
+        }));
     let adapter =
         Arc::new(FlowEngineAdapter::new(config).map_err(|err| adapter_failed("flow", err))?);
     // The routines engine starts before the integrations mount their devices, so every lock,

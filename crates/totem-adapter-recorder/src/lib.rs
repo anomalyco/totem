@@ -190,6 +190,28 @@ impl RecorderQueryPolicy {
     }
 }
 
+/// The host's answer to "does it trust this principal like its owner", asked at each query.
+#[derive(Clone)]
+pub struct OwnerCheck(Arc<dyn Fn(&PrincipalId) -> bool + Send + Sync>);
+
+impl OwnerCheck {
+    /// Answers with `check`.
+    pub fn new(check: impl Fn(&PrincipalId) -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(check))
+    }
+
+    /// Answers no for everyone.
+    pub fn nobody() -> Self {
+        Self::new(|_| false)
+    }
+}
+
+impl std::fmt::Debug for OwnerCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OwnerCheck")
+    }
+}
+
 /// Configuration for [`RecorderAdapter`] and its companion [`RecorderQueryAdapter`].
 #[derive(Debug, Clone)]
 pub struct RecorderConfig {
@@ -209,6 +231,9 @@ pub struct RecorderConfig {
     pub exclude_self: bool,
     /// Principals (in addition to `PrincipalId::root()`) authorized to query recorded history.
     pub query_policies: Vec<RecorderQueryPolicy>,
+    /// People the host trusts like its owner: they read all history, as `PrincipalId::root()`
+    /// does. Asked at each query, so trust given while the hub runs applies at once.
+    pub owners: OwnerCheck,
     /// How long a clean stop may spend writing what is still queued. Whatever is left when it
     /// runs out is counted in the [`RecorderStopReport`], never dropped silently.
     pub stop_budget: Duration,
@@ -271,8 +296,15 @@ impl RecorderConfig {
             delivery: DeliveryClass::Reliable { capacity: 4_096 },
             exclude_self: true,
             query_policies: Vec::new(),
+            owners: OwnerCheck::nobody(),
             stop_budget: DEFAULT_STOP_BUDGET,
         }
+    }
+
+    /// Lets whoever `owners` answers for read all history (see [`RecorderConfig::owners`]).
+    pub fn with_owners(mut self, owners: OwnerCheck) -> Self {
+        self.owners = owners;
+        self
     }
 
     /// Sets how long a clean stop may spend writing what is still queued.
@@ -809,7 +841,7 @@ impl RecorderQueryAdapter {
     }
 
     fn authorize_query(&self, requester: &PrincipalId) -> Result<QueryScope, String> {
-        if requester.is_root() {
+        if requester.is_root() || (self.config.owners.0)(requester) {
             return Ok(QueryScope::unrestricted());
         }
         if let Some(policy) = self
@@ -820,9 +852,7 @@ impl RecorderQueryAdapter {
         {
             return Ok(policy.scope.clone());
         }
-        Err(format!(
-            "unauthorized: principal '{requester}' is not permitted to query recorder history"
-        ))
+        Err("unauthorized: this access is not permitted to read activity history".to_string())
     }
 }
 

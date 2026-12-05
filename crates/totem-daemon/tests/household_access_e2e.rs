@@ -90,6 +90,9 @@ log_level = "warn"
 enabled = true
 max_concurrent_requests = 8
 definitions = []
+
+[recorder]
+enabled = true
 "#
     );
     DaemonConfig::from_toml_str_with_env(&toml, |name| {
@@ -606,3 +609,120 @@ async fn a_revoked_token_stops_an_event_stream_it_already_has_open() {
     assert_eq!(again.status(), 401);
     daemon.shutdown().await.expect("the hub stops");
 }
+
+/// The routines engine's answer to `schema` for `token`.
+async fn ask_routines(
+    client: &reqwest::Client,
+    addr: SocketAddr,
+    token: &str,
+    schema_name: &str,
+    payload: Value,
+) -> Value {
+    let (outcome, body) =
+        request(client, addr, token, "/adapters/flow", schema_name, payload).await;
+    assert_eq!(outcome, "response", "{schema_name}: {body}");
+    body.pointer("/outcome/payload").cloned().unwrap_or(Value::Null)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_admin_does_what_the_owner_does_and_others_see_routines_and_scenes() {
+    let dir = TempDir::new();
+    let daemon = DaemonRuntime::start(hub_config(&dir.0))
+        .await
+        .expect("the hub starts");
+    let client = reqwest::Client::new();
+    let addr = daemon.http_addr();
+    let _home = start_home(&daemon).await;
+    // Minted while the hub runs, as `totemd access mint` does.
+    let admin = mint(&daemon, "admin", PrincipalRole::Admin);
+    let family = mint(&daemon, "family", PrincipalRole::Family);
+    let agent = mint(&daemon, "agent", PrincipalRole::Agent);
+
+    // Routines and scenes: an admin manages them.
+    let saved = ask_routines(
+        &client,
+        addr,
+        &admin,
+        "flow.upsert.request@1",
+        serde_json::to_value(FlowUpsertRequest {
+            spec: FlowSpec {
+                id: "hall-on".to_string(),
+                name: Some("Hall on".to_string()),
+                enabled: true,
+                trigger_route: TriggerRoute::new(RouteFilter::new(
+                    GrantTarget::ExactPath(p("/home/never")),
+                    SchemaPattern::Exact(schema("clock.tick@1")),
+                )),
+                filter_predicates: Vec::new(),
+                transform: TransformSpec::Identity,
+                conditions: Vec::new(),
+                emit_actions: vec![EmitAction::EmitRequest {
+                    target_path: p(LIGHT),
+                    schema: schema("switch@1"),
+                    deadline_ms: 3_000,
+                    payload_override: Some(json!({ "on": true })),
+                    idempotency_key_template: None,
+                }],
+            },
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(saved["ok"], json!(true), "an admin saves a routine: {saved}");
+    for (token, who) in [(admin.as_str(), "admin"), (family.as_str(), "family"), (agent.as_str(), "agent")] {
+        let routines = ask_routines(&client, addr, token, "flow.list.request@1", json!({})).await;
+        assert_eq!(routines["ok"], json!(true), "{who} lists routines: {routines}");
+        assert_eq!(routines["flows"][0]["id"], json!("hall-on"), "{who}: {routines}");
+        let scenes = ask_routines(&client, addr, token, "scene.list.request@1", json!({})).await;
+        assert!(scenes.get("error").is_none_or(Value::is_null), "{who} lists scenes: {scenes}");
+    }
+    // Only the owner and admins change them; nobody's refusal names an internal id.
+    let refused = ask_routines(
+        &client,
+        addr,
+        &family,
+        "flow.remove.request@1",
+        json!({ "id": "hall-on" }),
+    )
+    .await;
+    assert_eq!(refused["ok"], json!(false), "{refused}");
+    assert!(
+        !refused.to_string().contains("/principals/"),
+        "a refusal names an internal id: {refused}"
+    );
+
+    // Activity history.
+    let (outcome, body) = request(
+        &client,
+        addr,
+        &admin,
+        "/adapters/recorder",
+        "recorder.query.request@1",
+        json!({ "limit": 3 }),
+    )
+    .await;
+    assert_eq!(outcome, "response", "{body}");
+    assert!(
+        body.pointer("/outcome/payload/error").is_none_or(Value::is_null),
+        "an admin reads activity history: {body}"
+    );
+
+    // Integrations.
+    let catalog = client
+        .get(format!("http://{addr}/v1/integrations/catalog"))
+        .bearer_auth(&admin)
+        .send()
+        .await
+        .expect("GET /v1/integrations/catalog");
+    assert_eq!(catalog.status(), 200, "an admin opens the integration catalog");
+    let catalog = client
+        .get(format!("http://{addr}/v1/integrations/catalog"))
+        .bearer_auth(&family)
+        .send()
+        .await
+        .expect("GET /v1/integrations/catalog");
+    assert_eq!(catalog.status(), 403, "a family member does not manage integrations");
+
+    daemon.shutdown().await.expect("the hub stops");
+}
+

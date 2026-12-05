@@ -9,8 +9,8 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use totem_adapter_sdk::totem_core::{
-    BusAction, CoreError, Grant, GrantConstraints, GrantEffect, GrantTarget, PathGlob,
-    PrincipalId, PrincipalKind, RateLimit, SchemaPattern, SubscriberClass,
+    BusAction, CoreError, Grant, GrantConstraints, GrantEffect, GrantTarget, Path, PathGlob,
+    PrincipalId, PrincipalKind, RateLimit, SchemaName, SchemaPattern, SubscriberClass,
 };
 
 /// Persisted household principal.
@@ -280,12 +280,9 @@ impl PrincipalRole {
             GrantEffect::Allow,
             true,
         ));
-        for denied_path in [
-            "/adapters/vault/**",
-            "/adapters/state/**",
-            "/adapters/flow/**",
-            "/system/**",
-        ] {
+        // The routines engine is readable so an assistant hears its answers about routines and
+        // scenes; it can only ask the questions granted below.
+        for denied_path in ["/adapters/vault/**", "/adapters/state/**", "/system/**"] {
             grants.push(rule(
                 principal,
                 BusAction::Receive,
@@ -323,6 +320,31 @@ impl PrincipalRole {
                     BusAction::Request,
                     any_target(),
                     SchemaPattern::Family(family.to_string()),
+                    GrantEffect::Allow,
+                    true,
+                )
+                .with_constraints(constraints.clone()),
+            );
+        }
+
+        // Seeing routines and scenes and activating a scene, as `docs/security.md` promises.
+        // The routines engine sends a scene's changes itself, so a lock or alarm in a scene
+        // still waits for a person's approval.
+        for schema in [
+            "flow.list.request@1",
+            "scene.list.request@1",
+            "scene.activate.request@1",
+        ] {
+            grants.push(
+                rule(
+                    principal,
+                    BusAction::Request,
+                    GrantTarget::ExactPath(
+                        Path::new("/adapters/flow").expect("static routines engine path is valid"),
+                    ),
+                    SchemaPattern::Exact(
+                        SchemaName::parse(schema).expect("static routines schema is valid"),
+                    ),
                     GrantEffect::Allow,
                     true,
                 )
@@ -369,7 +391,14 @@ impl PrincipalRole {
             Self::Family => {
                 grant.action == BusAction::Approve && grant.effect == GrantEffect::Allow && everywhere
             }
-            Self::Admin | Self::Guest | Self::Agent => false,
+            // The routines engine was unreadable, so an assistant never heard its answers.
+            Self::Agent => {
+                grant.action == BusAction::Receive
+                    && grant.effect == GrantEffect::Deny
+                    && grant.schema == SchemaPattern::Any
+                    && grant.target == glob_target("/adapters/flow/**")
+            }
+            Self::Admin | Self::Guest => false,
         }
     }
 }
