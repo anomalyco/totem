@@ -664,3 +664,44 @@ fn a_name_that_arrives_after_the_devices_were_read_is_the_one_shown() {
     let _ = app_update(&mut s, fact_event("/helpers/guest-mode", "name@1", json!({"name":"  "})));
     assert_eq!(s.device_name("/helpers/guest-mode"), "Guest mode");
 }
+
+#[test]
+fn routines_name_devices_by_the_names_they_were_given_in_any_language() {
+    // Two switches added with names their paths can't carry: an apostrophe, and Chinese (the
+    // hub makes `/helpers/device-...` of it). The hub lists them under those names.
+    let mut s = hub_state();
+    s.things.push(thing("d5", "/helpers/jo-s-lamp", "/adapters/helpers"));
+    s.things.push(thing("d6", "/helpers/device-3eb05537", "/adapters/helpers"));
+    let mut devices = devices_json();
+    let list = devices["devices"].as_array_mut().expect("a list");
+    list.push(json!({"id":"d5","path":"/helpers/jo-s-lamp","name":"Jo's lamp","own_name":"Jo's lamp",
+        "room":"Kitchen","room_id":"kitchen","room_source":"assigned"}));
+    list.push(json!({"id":"d6","path":"/helpers/device-3eb05537","name":"客厅灯","own_name":"客厅灯",
+        "room":null,"room_id":null,"room_source":null}));
+    hub(&mut s, RoomOp::Devices, devices);
+
+    // A sentence finds a device by its name, and the proposal says it.
+    app_update(&mut s, Msg::OpenNewRoutine);
+    s.routine_builder.prompt = rune::TextEdit::new("At 8pm, turn on 客厅灯");
+    app_update(&mut s, Msg::SubmitRoutinePrompt);
+    let proposal = s.routine_proposal.clone().expect("a proposal");
+    assert!(proposal.unresolved.is_empty(), "{:?}", proposal.unresolved);
+    assert_eq!(proposal.candidate.action_summary(), "Turn on 客厅灯");
+    let lamp = crate::routine_wire::compile(&s, &proposal.candidate, "evening", true).expect("compiles");
+
+    // The hub lists two routines; their rows name the devices as they were named.
+    s.routine_builder.prompt = rune::TextEdit::new("At 7am, turn on Jo's lamp");
+    app_update(&mut s, Msg::SubmitRoutinePrompt);
+    let proposal = s.routine_proposal.clone().expect("a proposal");
+    let jo = crate::routine_wire::compile(&s, &proposal.candidate, "morning", true).expect("compiles");
+    let mut flows = match layout_event(json!({})) {
+        Msg::EventReceived(event) => *event,
+        _ => unreachable!(),
+    };
+    flows.path = crate::protocol::FLOW_MANAGEMENT_PATH.to_owned();
+    flows.schema = crate::protocol::FLOW_LIST_RESPONSE_SCHEMA.to_owned();
+    flows.payload = json!({ "ok": true, "flows": [lamp, jo] });
+    app_update(&mut s, Msg::EventReceived(Box::new(flows)));
+    let summaries: Vec<&str> = s.flows.iter().map(|f| f.action_summary.as_str()).collect();
+    assert_eq!(summaries, ["Turn on 客厅灯", "Turn on Kitchen Jo's lamp"]);
+}

@@ -60,7 +60,7 @@ impl totem_routines::Home for State {
     /// What the person set, as the hub keeps it, so routines name the rooms and devices every
     /// other place shows.
     fn layout(&self) -> &totem_routines::rooms::HomeLayout {
-        &self.rooms.layout.home
+        self.rooms.layout.for_routines.as_ref().unwrap_or(&self.rooms.layout.home)
     }
 
     /// Connected to a hub, the devices are the hub's whole list (each connection reads it
@@ -4265,7 +4265,7 @@ fn build_routine_proposal(state: &State) -> Option<RoutineProposal> {
         .map(|scene| (scene.id.clone(), scene.name.clone()))
         .collect();
     let outcome =
-        crate::nl_parser::parse_in_home(&sentence, &state.things, &scenes, &state.rooms.layout.home);
+        crate::nl_parser::parse_in_home(&sentence, &state.things, &scenes, totem_routines::Home::layout(state));
     let mut proposal = crate::routine_edit::proposal_from(
         &state.routine_builder.spec,
         sentence,
@@ -4971,6 +4971,7 @@ fn trigger_room(state: &State, target: &str) -> Option<String> {
 /// that watches a room says that room's new name after a rename, and its sensor's name once
 /// the room is removed.
 pub(crate) fn refresh_routine_rooms(state: &mut State) {
+    state.rooms.layout.for_routines = Some(crate::rooms::routine_layout(&state.rooms.layout));
     let fresh: Vec<Option<(String, String, RoutineSpec)>> = state
         .flows
         .iter()

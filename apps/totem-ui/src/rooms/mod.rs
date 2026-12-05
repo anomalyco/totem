@@ -89,6 +89,23 @@ pub struct Layout {
     /// arrived). A hub without room routes lists rooms made from its paths, integrations'
     /// names among them, so its list is never shown.
     pub hub_rooms: bool,
+    /// [`Layout::home`] with each device's own name where its path can't give it ("Jo's lamp",
+    /// "客厅灯"), for the routines code, which names and finds devices only through a layout
+    /// ([`routine_layout`]). Made again whenever the rooms or names change.
+    pub for_routines: Option<HomeLayout>,
+}
+
+/// What the routines code reads as the home's layout: what the person set, and every name a
+/// device was given where it was set up that its path can't give back, as `totem` does for its
+/// sentences. A name the person gave in the app stays theirs.
+pub fn routine_layout(layout: &Layout) -> HomeLayout {
+    let mut home = layout.home.clone();
+    for (path, device) in &layout.devices {
+        if rooms::is_given_name(path, &device.own_name) {
+            home.device_names.entry(path.clone()).or_insert_with(|| device.own_name.clone());
+        }
+    }
+    home
 }
 
 /// One room in the order the app shows rooms.
@@ -296,7 +313,11 @@ pub fn apply_name_fact(state: &mut State, path: &str, payload: &Value) {
     else {
         return;
     };
-    state.rooms.layout.devices.entry(path.to_owned()).or_default().own_name = name.to_owned();
+    let device = state.rooms.layout.devices.entry(path.to_owned()).or_default();
+    if device.own_name != name {
+        device.own_name = name.to_owned();
+        crate::state::refresh_routine_rooms(state);
+    }
 }
 
 /// Applies the hub's retained `home.layout@1` fact.
