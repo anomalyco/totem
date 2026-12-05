@@ -120,6 +120,7 @@ async fn start_engine(
 fn delay_script_flow(id: &str, mode: ExecutionMode, delay_ms: u64, out_path: &str) -> FlowSpec {
     FlowSpec {
         id: id.to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::ExactPath(p("/sensors/zone-a")),
@@ -599,6 +600,7 @@ async fn e2e_script_delay_wait_for_event_and_condition_preserve_causality_and_pr
 
     let flow = FlowSpec {
         id: "script-causality".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::ExactPath(p("/sensors/zone-a")),
@@ -1250,6 +1252,7 @@ async fn e2e_scene_management_is_fail_closed_for_unauthorized_and_tainted_princi
 
     let sandbox_spec = FlowSpec {
         id: "sandbox-sim".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::PathGlob(pg("/sandbox/**")),
@@ -1417,6 +1420,7 @@ async fn e2e_scene_management_is_fail_closed_for_unauthorized_and_tainted_princi
 fn dry_run_script_spec() -> FlowSpec {
     FlowSpec {
         id: "dry-run-script".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::PathGlob(pg("/sensors/**")),
@@ -1601,6 +1605,7 @@ async fn e2e_dry_run_matches_live_run_for_the_same_input() {
 
     let spec = FlowSpec {
         id: "live-vs-dry".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::ExactPath(p("/sensors/zone-a")),
@@ -2020,6 +2025,7 @@ async fn e2e_a_removed_flow_never_fires_its_emit_actions_from_a_cancelled_script
     // A single trailing WaitForEvent step: the run can only end by cancellation.
     let flow = FlowSpec {
         id: "wait-then-remove".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::ExactPath(p("/sensors/zone-a")),

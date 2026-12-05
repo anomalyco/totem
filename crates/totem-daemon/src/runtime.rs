@@ -1475,7 +1475,7 @@ impl DaemonRuntime {
         }
 
         if config.flows.enabled {
-            match start_flow_adapter(&supervisor, grants.as_ref(), &config.flows, &restore_report).await {
+            match start_flow_adapter(&supervisor, grants.as_ref(), &config.flows, &restore_report, &state_store).await {
                 Ok(flow_principal) => {
                     soft_parts.push(SoftPart::running("flows", vec![flow_principal]));
                     enabled_adapters.push("flows");
@@ -2004,11 +2004,39 @@ fn start_recorder_adapter(
     start_recorder(supervisor, config).map_err(|err| adapter_failed("recorder", err))
 }
 
+/// The state database as the routines engine's storage.
+struct StoredRoutines(Arc<StateStore>);
+
+impl std::fmt::Debug for StoredRoutines {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StoredRoutines")
+    }
+}
+
+impl totem_adapter_flow::RoutineStore for StoredRoutines {
+    fn save_flow(&self, spec: &FlowSpec) -> Result<(), String> {
+        self.0.upsert_flow(spec).map_err(|err| err.to_string())
+    }
+
+    fn remove_flow(&self, id: &str) -> Result<(), String> {
+        self.0.remove_flow(id).map(|_| ()).map_err(|err| err.to_string())
+    }
+
+    fn save_scene(&self, scene: &totem_adapter_flow::SceneSpec) -> Result<(), String> {
+        self.0.upsert_scene(scene).map_err(|err| err.to_string())
+    }
+
+    fn remove_scene(&self, id: &str) -> Result<(), String> {
+        self.0.remove_scene(id).map(|_| ()).map_err(|err| err.to_string())
+    }
+}
+
 async fn start_flow_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     flows: &crate::config::FlowsSection,
     restore_report: &StartupRestoreReport,
+    state_store: &Arc<StateStore>,
 ) -> Result<PrincipalId, DaemonError> {
     let mut merged: BTreeMap<String, FlowSpec> = BTreeMap::new();
     for flow in &restore_report.flows {
@@ -2023,7 +2051,9 @@ async fn start_flow_adapter(
         .with_initial_scenes(restore_report.scenes.clone())
         .with_max_concurrent_requests(flows.max_concurrent_requests)
         .with_flow_access(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any)
-        .with_manager(PrincipalId::root());
+        .with_manager(PrincipalId::root())
+        // A routine or scene is written to the state database before it is answered as saved.
+        .with_store(Arc::new(StoredRoutines(Arc::clone(state_store))));
     let adapter =
         Arc::new(FlowEngineAdapter::new(config).map_err(|err| adapter_failed("flow", err))?);
     // The routines engine starts before the integrations mount their devices, so every lock,

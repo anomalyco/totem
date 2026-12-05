@@ -1,0 +1,215 @@
+//! A scene reports each device truthfully: a device that took the setting but answered after
+//! the deadline is "no answer in time", never "refused".
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use parking_lot::Mutex;
+use serde_json::json;
+use tokio::sync::watch;
+use totem_adapter_flow::{
+    FlowEngineAdapter, FlowEngineConfig, SceneActivateRequest, SceneActivateResponse, SceneEntry,
+    SceneSpec, scene_activate_request_schema_name,
+};
+use totem_core::{
+    Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, DeliveryClass, EgressRule,
+    Event, EventBus, Grant, GrantEffect, GrantTarget, Origin, Path, PathGlob, PrincipalId,
+    PrincipalKind, Provenance, RouteFilter, SandboxCapability, Schema, SchemaName, SchemaPattern,
+    SubscriberClass, Supervisor,
+};
+
+const QUICK: &str = "/home/quick-light";
+const SLOW: &str = "/home/slow-light";
+
+fn p(raw: &str) -> Path {
+    Path::new(raw).unwrap()
+}
+
+fn switch() -> SchemaName {
+    SchemaName::parse("switch@1").unwrap()
+}
+
+/// Two lights: one answers at once, the other takes the setting and answers `slow` later.
+struct Lights {
+    manifest: AdapterManifest,
+    slow: Duration,
+    received: Arc<Mutex<Vec<String>>>,
+    ready: watch::Sender<bool>,
+}
+
+impl Lights {
+    fn new(slow: Duration) -> Arc<Self> {
+        let me = PrincipalId::new("/adapters/lights").unwrap();
+        let own = GrantTarget::PathGlob(PathGlob::new("/home/**").unwrap());
+        let mut bus_grants = vec![Grant::new(
+            me.clone(),
+            BusAction::RegisterSchema,
+            GrantTarget::ExactPath(p("/system/bus")),
+            SchemaPattern::Exact(switch()),
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        )];
+        for action in [BusAction::Receive, BusAction::Emit] {
+            bus_grants.push(Grant::new(
+                me.clone(),
+                action,
+                own.clone(),
+                SchemaPattern::Exact(switch()),
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            ));
+        }
+        Arc::new(Self {
+            manifest: AdapterManifest {
+                name: "lights".to_string(),
+                version: "0.1.0".to_string(),
+                principal: me,
+                principal_kind: PrincipalKind::Adapter,
+                subscriber_class: SubscriberClass::Standard,
+                owned_prefix: p("/home"),
+                is_policy_adapter: false,
+                schemas_emitted: vec![switch()],
+                schemas_accepted: vec![switch()],
+                bus_grants,
+                sandbox: vec![SandboxCapability::Egress(EgressRule::None)],
+            },
+            slow,
+            received: Arc::new(Mutex::new(Vec::new())),
+            ready: watch::channel(false).0,
+        })
+    }
+}
+
+#[async_trait]
+impl Adapter for Lights {
+    fn manifest(&self) -> &AdapterManifest {
+        &self.manifest
+    }
+
+    async fn run(&self, ctx: AdapterContext, mut shutdown: watch::Receiver<bool>) -> Result<(), CoreError> {
+        ctx.register_schema(Schema::new(switch(), json!({ "type": "object" })))?;
+        let mut subs = Vec::new();
+        for path in [QUICK, SLOW] {
+            let thing = ctx.register_thing(p(path), vec![switch()], vec![switch()])?;
+            subs.push(ctx.subscribe(
+                RouteFilter::new(GrantTarget::Thing(thing), SchemaPattern::Exact(switch())).with_retained(false),
+                DeliveryClass::Reliable { capacity: 8 },
+            ));
+        }
+        let _ = self.ready.send(true);
+        let slow_sub = subs.pop().expect("slow");
+        let quick_sub = subs.pop().expect("quick");
+        loop {
+            let (delivery, delay) = tokio::select! {
+                _ = shutdown.changed() => break,
+                d = quick_sub.recv() => (d, Duration::ZERO),
+                d = slow_sub.recv() => (d, self.slow),
+            };
+            let Some(delivery) = delivery else { break };
+            self.received.lock().push(delivery.event.path.as_str().to_owned());
+            if let Some(ack) = delivery.ack {
+                ack.ack();
+            }
+            let ctx = ctx.clone();
+            let request = delivery.event;
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                let answer =
+                    Event::response_to(&request, switch(), json!({ "on": true }), ctx.principal().clone(), Origin::Adapter);
+                let _ = ctx.emit(answer);
+            });
+        }
+        Ok(())
+    }
+}
+
+fn evening() -> SceneSpec {
+    let entry = |path: &str| SceneEntry {
+        target_path: p(path),
+        schema: switch(),
+        payload: json!({ "on": true }),
+        provenance: Provenance::from_origin(Origin::Human),
+    };
+    SceneSpec {
+        id: "scene-evening".to_string(),
+        name: "Evening".to_string(),
+        entries: vec![entry(QUICK), entry(SLOW)],
+        captured_at: None,
+        captured_by: None,
+        capture_provenance: Provenance::from_origin(Origin::Human),
+    }
+}
+
+async fn activate(config: FlowEngineConfig, slow: Duration, deadline_ms: u64) -> (SceneActivateResponse, Vec<String>) {
+    let bus = EventBus::new("bus-scene-answers");
+    let supervisor = Supervisor::new(Arc::clone(&bus));
+    let admin = PrincipalId::new("/principals/admin").unwrap();
+    bus.grants().register_principal(admin.clone(), PrincipalKind::Human, SubscriberClass::Standard);
+    for action in [BusAction::Emit, BusAction::Receive, BusAction::Request] {
+        bus.grants()
+            .add_grant(Grant::new(
+                admin.clone(),
+                action,
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            ))
+            .unwrap();
+    }
+    let lights = Lights::new(slow);
+    supervisor.start_root_adapter(Arc::clone(&lights) as Arc<dyn Adapter>).unwrap();
+    let mut ready = lights.ready.subscribe();
+    while !*ready.borrow() {
+        ready.changed().await.unwrap();
+    }
+    let engine = Arc::new(
+        FlowEngineAdapter::new(
+            config
+                .with_manager(admin.clone())
+                .with_flow_access(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any)
+                .with_initial_scenes(vec![evening()]),
+        )
+        .unwrap(),
+    );
+    supervisor.start_root_adapter(Arc::clone(&engine) as Arc<dyn Adapter>).unwrap();
+    engine.wait_ready().await.unwrap();
+    let path = p("/adapters/flow");
+    let thing = bus.paths().resolve(&path).unwrap();
+    let request = Event::request(
+        thing,
+        path,
+        scene_activate_request_schema_name(),
+        serde_json::to_value(SceneActivateRequest { id: "scene-evening".to_string(), deadline_ms: Some(deadline_ms) }).unwrap(),
+        10_000,
+        admin,
+        Origin::Human,
+    );
+    let answer = bus.request(request).await.unwrap();
+    let response: SceneActivateResponse = serde_json::from_value(answer.payload).unwrap();
+    let received = lights.received.lock().clone();
+    supervisor.shutdown_all();
+    (response, received)
+}
+
+#[tokio::test]
+async fn a_device_that_answers_after_its_deadline_is_not_reported_as_refusing() {
+    let (response, received) = activate(FlowEngineConfig::new(), Duration::from_millis(300), 50).await;
+    assert!(received.contains(&SLOW.to_owned()), "the slow light was sent the setting: {received:?}");
+    assert_eq!(response.requested, 2, "{response:?}");
+    assert_eq!(response.confirmed, 1, "{response:?}");
+    assert_eq!(response.rejected, 0, "a late answer is not a refusal: {response:?}");
+    assert_eq!(response.no_answer, 1, "{response:?}");
+}
+
+#[tokio::test]
+async fn the_scenes_overall_deadline_reports_sent_settings_as_unanswered_not_failed() {
+    let config = FlowEngineConfig::new().with_scene_activate_total_ms(100);
+    let (response, received) = activate(config, Duration::from_millis(2_000), 5_000).await;
+    assert!(received.contains(&SLOW.to_owned()), "{received:?}");
+    assert_eq!(response.confirmed, 1, "{response:?}");
+    assert_eq!(response.rejected, 0, "{response:?}");
+    assert_eq!(response.no_answer, 1, "a setting that was sent is not counted as failed: {response:?}");
+    assert_eq!(response.not_sent, 0, "{response:?}");
+}

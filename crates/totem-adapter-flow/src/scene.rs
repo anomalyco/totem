@@ -355,9 +355,17 @@ pub struct SceneActivateResponse {
     pub ok: bool,
     pub id: String,
     pub requested: usize,
+    /// Settings a device confirmed.
     pub confirmed: usize,
+    /// Settings a device (or the hub) refused: they were not applied.
     pub rejected: usize,
     pub unresolved: usize,
+    /// Settings sent whose answer did not come in time: the device may have applied them.
+    #[serde(default)]
+    pub no_answer: usize,
+    /// Settings never sent, because the scene's time ran out (or the hub stopped) first.
+    #[serde(default)]
+    pub not_sent: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

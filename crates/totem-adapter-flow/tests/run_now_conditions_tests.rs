@@ -282,6 +282,7 @@ async fn start_home(supervisor: &Arc<Supervisor>, things: Vec<(&str, &str, bool)
 fn manual_routine(id: &str, conditions: Vec<StateCondition>, transform: TransformSpec, emit: Vec<EmitAction>) -> FlowSpec {
     FlowSpec {
         id: id.to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::ExactPath(p("/home/clock")),
@@ -418,6 +419,7 @@ async fn a_triggered_routine_only_acts_when_another_devices_state_allows() {
     .await;
     let routine = FlowSpec {
         id: "hall-light".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(
             RouteFilter::new(
@@ -613,6 +615,7 @@ async fn a_routine_cannot_unlock_without_approval_whichever_way_it_runs() {
     };
     let triggered = FlowSpec {
         id: "unlock-on-button".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(
             RouteFilter::new(

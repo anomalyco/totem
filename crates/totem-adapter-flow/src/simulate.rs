@@ -1815,6 +1815,7 @@ mod tests {
     fn flow(transform: TransformSpec, predicates: Vec<FilterPredicate>) -> FlowSpec {
         FlowSpec {
             id: "sim-flow".to_string(),
+            name: None,
             enabled: true,
             trigger_route: TriggerRoute::new(sensor_route()),
             filter_predicates: predicates,
@@ -2282,6 +2283,7 @@ mod tests {
     ) -> FlowSpec {
         FlowSpec {
             id: "routine".to_string(),
+            name: None,
             enabled: true,
             trigger_route: TriggerRoute::new(route),
             filter_predicates: predicates,

@@ -3030,7 +3030,9 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             let name = if editing.is_some() && renamed_from.is_none() {
                 current_name.unwrap_or(name)
             } else {
-                totem_routines::routine_name::name_from_id(&id)
+                // Kept as typed ("Anna's lamp"), with the number its id was given when
+                // another routine had that name.
+                totem_routines::routine_name::stored_name(&name, &id)
             };
             let previous_active = state
                 .flows
@@ -3047,7 +3049,11 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             // one made elsewhere is merged so nothing the editor can't show is lost.
             let merged = routine_save_spec(state, &spec, &id, previous_active);
             let merged = match merged {
-                Ok(value) => Some(value),
+                Ok(mut value) => {
+                    // The hub stores the name; it is no longer read back from the id.
+                    value["name"] = Value::from(name.clone());
+                    Some(value)
+                }
                 Err(reason) => {
                     state.routines_status = Some(reason);
                     return Vec::new();

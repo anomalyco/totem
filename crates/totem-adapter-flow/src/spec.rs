@@ -51,6 +51,9 @@ pub const MAX_PIPELINE_STEPS: usize = 32;
 /// Maximum number of emit actions permitted in a single `FlowSpec`.
 pub const MAX_EMIT_ACTIONS: usize = 64;
 
+/// Longest routine name, in characters.
+pub const MAX_FLOW_NAME_CHARS: usize = 80;
+
 /// Maximum number of filter predicates permitted in a single `FlowSpec`.
 pub const MAX_FILTER_PREDICATES: usize = 64;
 
@@ -542,6 +545,10 @@ impl EmitAction {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlowSpec {
     pub id: String,
+    /// The name a person gave the routine, as they typed it ("Anna's lamp"). Routines saved
+    /// before names were stored have none; their name is read from the id as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
     pub trigger_route: TriggerRoute,
@@ -563,6 +570,20 @@ impl FlowSpec {
     pub fn validate(&self) -> Result<(), String> {
         if self.id.trim().is_empty() {
             return Err("flow id must be non-empty".to_string());
+        }
+        if let Some(name) = &self.name {
+            if name.trim().is_empty() {
+                return Err(format!("flow '{}' name must not be blank", self.id));
+            }
+            if name.chars().count() > MAX_FLOW_NAME_CHARS {
+                return Err(format!(
+                    "flow '{}' name is longer than {MAX_FLOW_NAME_CHARS} characters",
+                    self.id
+                ));
+            }
+            if name.chars().any(char::is_control) {
+                return Err(format!("flow '{}' name has control characters", self.id));
+            }
         }
         if self.emit_actions.is_empty() && !transform_script_acts(&self.transform) {
             return Err(format!(

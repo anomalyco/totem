@@ -949,6 +949,7 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
     let result = manage(hub, SCENE_ACTIVATE, json!({ "id": id }), "Scenes").await?;
     let count = |key: &str| result.get(key).and_then(Value::as_u64).unwrap_or(0);
     let (requested, confirmed, rejected) = (count("requested"), count("confirmed"), count("rejected"));
+    let (no_answer, not_sent) = (count("no_answer"), count("not_sent"));
     if hub.json {
         return json_out(
             out,
@@ -960,10 +961,12 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
                 "confirmed": confirmed,
                 "rejected": rejected,
                 "unresolved": count("unresolved"),
+                "no_answer": no_answer,
+                "not_sent": not_sent,
             }),
         );
     }
-    let outcome = SceneOutcome { requested, confirmed, rejected, unresolved: count("unresolved") };
+    let outcome = SceneOutcome { requested, confirmed, rejected, unresolved: count("unresolved"), no_answer, not_sent };
     print(out, &activated_line(&name, scene_devices(chosen), outcome))
 }
 
@@ -994,19 +997,29 @@ struct SceneOutcome {
     rejected: u64,
     /// Settings not sent because their device is gone.
     unresolved: u64,
+    /// Settings sent whose answer did not come in time: the device may have applied them.
+    no_answer: u64,
+    /// Settings never sent because the scene ran out of time first.
+    not_sent: u64,
 }
 
 /// The line `totem scenes activate` prints: the devices set when everything went through, and
 /// settings only when part of it did not, because then it is truly per setting.
 fn activated_line(name: &str, devices: usize, outcome: SceneOutcome) -> String {
-    let SceneOutcome { requested, confirmed, rejected, unresolved } = outcome;
-    if confirmed == requested && rejected == 0 && unresolved == 0 {
+    let SceneOutcome { requested, confirmed, rejected, unresolved, no_answer, not_sent } = outcome;
+    if confirmed == requested && rejected == 0 && unresolved == 0 && no_answer == 0 && not_sent == 0 {
         return format!("Activated {name}: {} set\n", text::count(devices, "device", "devices"));
     }
     let total = requested.saturating_add(unresolved);
     let mut line = format!("Activated {name}: {confirmed} of {total} settings applied");
     if rejected > 0 {
         line.push_str(&format!(", {rejected} refused"));
+    }
+    if no_answer > 0 {
+        line.push_str(&format!(", {no_answer} sent with no answer in time"));
+    }
+    if not_sent > 0 {
+        line.push_str(&format!(", {not_sent} not sent in time"));
     }
     if unresolved > 0 {
         line.push_str(&format!(", {unresolved} for devices that are gone"));
@@ -1411,17 +1424,26 @@ mod tests {
     #[test]
     fn activating_a_scene_says_devices_when_all_went_through_and_settings_when_some_did_not() {
         assert_eq!(
-            activated_line("Evening", 2, SceneOutcome { requested: 4, confirmed: 4, rejected: 0, unresolved: 0 }),
+            activated_line("Evening", 2, SceneOutcome { requested: 4, confirmed: 4, rejected: 0, unresolved: 0, no_answer: 0, not_sent: 0 }),
             "Activated Evening: 2 devices set\n"
         );
         // Only part of it went through: which settings were refused is per setting.
         assert_eq!(
-            activated_line("Evening", 2, SceneOutcome { requested: 4, confirmed: 3, rejected: 1, unresolved: 0 }),
+            activated_line("Evening", 2, SceneOutcome { requested: 4, confirmed: 3, rejected: 1, unresolved: 0, no_answer: 0, not_sent: 0 }),
             "Activated Evening: 3 of 4 settings applied, 1 refused\n"
         );
         assert_eq!(
-            activated_line("Evening", 2, SceneOutcome { requested: 2, confirmed: 2, rejected: 0, unresolved: 2 }),
+            activated_line("Evening", 2, SceneOutcome { requested: 2, confirmed: 2, rejected: 0, unresolved: 2, no_answer: 0, not_sent: 0 }),
             "Activated Evening: 2 of 4 settings applied, 2 for devices that are gone\n"
+        );
+        // A device that took the setting but answered late is not counted as refusing it.
+        assert_eq!(
+            activated_line(
+                "Evening",
+                3,
+                SceneOutcome { requested: 3, confirmed: 1, rejected: 0, unresolved: 0, no_answer: 1, not_sent: 1 }
+            ),
+            "Activated Evening: 1 of 3 settings applied, 1 sent with no answer in time, 1 not sent in time\n"
         );
     }
 

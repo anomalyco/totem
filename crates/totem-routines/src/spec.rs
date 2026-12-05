@@ -617,7 +617,8 @@ impl RoutineSpec {
             sentence.push_str(", only if ");
             sentence.push_str(&condition.clause());
         }
-        sentence.push_str(", then ");
+        // "At sunset, turn on the porch light, then wait 5 min": "then" joins actions only.
+        sentence.push_str(", ");
         let then = self
             .actions()
             .iter()

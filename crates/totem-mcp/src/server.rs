@@ -1200,6 +1200,8 @@ impl McpServer {
                     "requested": result.get("requested"),
                     "confirmed": result.get("confirmed"),
                     "rejected": result.get("rejected"),
+                    "no_answer": result.get("no_answer"),
+                    "not_sent": result.get("not_sent"),
                 })),
             ),
             Err(result) => JsonRpcResponse::ok(id, result),
@@ -1570,7 +1572,9 @@ fn device_words(path: &Path) -> String {
         .replace(['-', '_'], " ")
 }
 
-/// A calm title from an id: `flow-garage-motion` -> `Garage Motion`.
+/// The name a routine or scene was saved with, or a calm title from its id. A routine saved
+/// before names were stored reads the way the app and `totem routines` show it
+/// (`flow-garage-motion` -> `Garage motion`).
 fn display_name(item: &Value) -> String {
     if let Some(name) = item
         .get("name")
@@ -1581,6 +1585,9 @@ fn display_name(item: &Value) -> String {
         return name.to_owned();
     }
     let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
+    if id.starts_with(totem_routines::routine_name::ROUTINE_ID_PREFIX) {
+        return totem_routines::routine_name::name_from_id(id);
+    }
     let id = id
         .strip_prefix("flow-")
         .or_else(|| id.strip_prefix("scene-"))
@@ -1739,6 +1746,15 @@ mod tests {
         let body = pending["content"][0]["text"].as_str().unwrap();
         assert!(body.contains("needs a person's approval"), "{body}");
         assert!(!body.contains("totem approvals"), "no ready-made approval command: {body}");
-        assert_eq!(display_name(&json!({"id": "flow-garage-motion"})), "Garage Motion");
+        assert_eq!(display_name(&json!({"id": "scene-movie-night"})), "Movie Night");
+    }
+
+    #[test]
+    fn routines_are_listed_by_their_stored_name_or_the_name_their_id_carries() {
+        let stored = json!({"id": "flow-anna-s-lamp", "name": "Anna's lamp"});
+        assert_eq!(display_name(&stored), "Anna's lamp");
+        // A routine saved before names were stored reads as the app and `totem routines` show it.
+        assert_eq!(display_name(&json!({"id": "flow-garage-motion"})), "Garage motion");
+        assert_eq!(display_name(&json!({"id": "flow-porch-light-at-10-30-pm"})), "Porch light at 10:30 PM");
     }
 }

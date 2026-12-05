@@ -252,8 +252,10 @@ async fn add<R: BufRead, W: Write, E: Write>(
     let reading = read_sentence(&asked.sentence, &home, &scenes)
         .map_err(|reason| Problem::usage("routine_not_understood", format!("{reason} Nothing was saved.")))?;
     let taken: Vec<&str> = flows.iter().filter_map(|f| f.get("id").and_then(Value::as_str)).collect();
-    let id = new_routine_id(chosen.as_deref().unwrap_or(&reading.name), &taken);
-    let name = display_name(&json!({ "id": id }));
+    let typed = chosen.as_deref().unwrap_or(&reading.name);
+    let id = new_routine_id(typed, &taken);
+    // Stored as typed ("Anna's lamp"), not read back from the id ("Anna s lamp").
+    let name = totem_routines::routine_name::stored_name(typed, &id);
     let summary = json!({
         "routine": { "id": id, "name": name },
         "when": reading.when(),
@@ -280,6 +282,7 @@ async fn add<R: BufRead, W: Write, E: Write>(
     }
     let mut wire = reading.wire;
     wire["id"] = Value::from(id.clone());
+    wire["name"] = Value::from(name.clone());
     manage(hub, ROUTINE_UPSERT, json!({ "spec": wire }), "Routines").await?;
     if hub.json {
         return json_out(out, &json!({ "ok": true, "saved": true, "reading": summary }));

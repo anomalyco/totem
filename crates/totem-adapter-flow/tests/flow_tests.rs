@@ -80,6 +80,7 @@ fn allow_all(bus: &EventBus, who: &PrincipalId) {
 fn flow_spec_serde_and_pure_transforms_work() {
     let spec = FlowSpec {
         id: "scale-and-format".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::PathGlob(pg("/sensors/**")),
@@ -302,6 +303,7 @@ fn flow_spec_validates_window_and_deadline_bounds() {
 
     let bad_zero_window = FlowSpec {
         id: "bad-w0".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::PathGlob(pg("/s/**")),
@@ -330,6 +332,7 @@ fn flow_spec_validates_window_and_deadline_bounds() {
 
     let bad_zero_deadline = FlowSpec {
         id: "bad-d0".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::PathGlob(pg("/s/**")),
@@ -545,6 +548,7 @@ async fn e2e_a_trigger_transform_request_confirmation_preserves_causality_and_pr
     // Dynamically register flow via `flow.upsert.request@1`.
     let spec = FlowSpec {
         id: "overheat-to-valve".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::PathGlob(pg("/sensors/**")),
@@ -884,6 +888,7 @@ async fn e2e_b_clock_tick_to_poller_to_flow_is_indistinguishable_from_push() {
     // 3. Start Flow Engine with a single flow listening to `/feeds/**` for `reading@1`.
     let flow = FlowSpec {
         id: "normalize-reading".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::PathGlob(pg("/feeds/**")),
@@ -988,6 +993,7 @@ async fn e2e_c_flow_cycle_a_to_b_to_a_is_cleanly_terminated_by_core_hop_count() 
     // Flow A: /cycle/a (ping@1) -> /cycle/b (pong@1)
     let flow_a = FlowSpec {
         id: "cycle-a".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::ExactPath(p("/cycle/a")),
@@ -1007,6 +1013,7 @@ async fn e2e_c_flow_cycle_a_to_b_to_a_is_cleanly_terminated_by_core_hop_count() 
     // Flow B: /cycle/b (pong@1) -> /cycle/a (ping@1)
     let flow_b = FlowSpec {
         id: "cycle-b".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::ExactPath(p("/cycle/b")),
@@ -1026,6 +1033,7 @@ async fn e2e_c_flow_cycle_a_to_b_to_a_is_cleanly_terminated_by_core_hop_count() 
     // Unrelated healthy flow to verify the engine remains completely healthy after loop termination.
     let healthy_flow = FlowSpec {
         id: "healthy".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::ExactPath(p("/healthy/in")),
@@ -1150,6 +1158,7 @@ async fn trailing_debounce_collapses_burst_and_preserves_latest_causality() {
 
     let flow = FlowSpec {
         id: "trailing-burst".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::ExactPath(p("/raw/in")),
@@ -1295,6 +1304,7 @@ async fn security_fable_1_rejects_unauthorized_and_llm_upsert_and_propagates_ins
 
     let sandbox_spec = FlowSpec {
         id: "llm-flow".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::ExactPath(p("/sandbox/in")),
@@ -1465,6 +1475,7 @@ async fn security_fable_2_coalesce_preserves_accumulated_taint_across_later_clea
 
     let flow = FlowSpec {
         id: "coalesce-taint-check".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::ExactPath(p("/state/in")),
@@ -1561,6 +1572,7 @@ async fn security_fable_5_unresolved_target_path_is_skipped_without_fallback() {
     // Target `/unmounted/ghost` is intentionally NOT registered in PathTree!
     let flow = FlowSpec {
         id: "unresolved-skip".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::ExactPath(p("/sensors/s1")),
@@ -1668,6 +1680,7 @@ fn time_of_day_predicate_supports_exact_utc_fixed_offset_and_overnight_windows()
     // Validation catches out-of-range hour, minute, offset, and unpaired end boundary.
     let base_flow = |pred: FilterPredicate| FlowSpec {
         id: "tod-check".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::PathGlob(pg("/adapters/clock/**")),
@@ -1722,6 +1735,7 @@ async fn hold_transform_fires_after_5m_and_cancels_cleanly_using_virtual_clock()
     // Hold condition: occupied == false for 5 minutes (300_000 ms).
     let hold_flow = FlowSpec {
         id: "garage-vacancy-off".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::ExactPath(p("/areas/garage/occupancy")),

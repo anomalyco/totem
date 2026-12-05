@@ -225,6 +225,61 @@ pub struct FlowEngineConfig {
     pub scene_capture_schemas: Vec<SchemaPattern>,
     /// Maximum concurrent in-flight Scene activation requests.
     pub scene_activate_concurrency: usize,
+    /// Where saved routines and scenes are written before the engine answers that they are
+    /// saved. `None` keeps them in memory only (tests and previews).
+    pub store: Option<Arc<dyn RoutineStore>>,
+    /// The longest one scene activation takes, in milliseconds.
+    pub scene_activate_total_ms: u64,
+}
+
+/// Durable storage for routines and scenes. The engine writes a change here, and only then
+/// installs it and answers that it is saved; a write that fails is answered as a failure and
+/// nothing changes.
+pub trait RoutineStore: Send + Sync + std::fmt::Debug + 'static {
+    /// Writes (or replaces) a routine.
+    fn save_flow(&self, spec: &FlowSpec) -> Result<(), String>;
+    /// Forgets a routine.
+    fn remove_flow(&self, id: &str) -> Result<(), String>;
+    /// Writes (or replaces) a scene.
+    fn save_scene(&self, scene: &SceneSpec) -> Result<(), String>;
+    /// Forgets a scene.
+    fn remove_scene(&self, id: &str) -> Result<(), String>;
+}
+
+/// One write to the [`RoutineStore`].
+enum StoreWrite {
+    SaveFlow(Box<FlowSpec>),
+    RemoveFlow(String),
+    SaveScene(Box<SceneSpec>),
+    RemoveScene(String),
+}
+
+/// What a person is told when the hub could not write a change to its storage.
+const NOT_WRITTEN: &str = "The hub couldn't write this to its storage, so nothing was saved.";
+
+/// Writes `write` to `store` off the async runtime. `Ok` without a store.
+async fn write_through(store: Option<&Arc<dyn RoutineStore>>, write: StoreWrite) -> Result<(), String> {
+    let Some(store) = store.cloned() else {
+        return Ok(());
+    };
+    let outcome = tokio::task::spawn_blocking(move || match write {
+        StoreWrite::SaveFlow(spec) => store.save_flow(&spec),
+        StoreWrite::RemoveFlow(id) => store.remove_flow(&id),
+        StoreWrite::SaveScene(scene) => store.save_scene(&scene),
+        StoreWrite::RemoveScene(id) => store.remove_scene(&id),
+    })
+    .await;
+    match outcome {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "a routine or scene change was not written to storage");
+            Err(NOT_WRITTEN.to_owned())
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "the storage write task failed");
+            Err(NOT_WRITTEN.to_owned())
+        }
+    }
 }
 
 impl Default for FlowEngineConfig {
@@ -248,7 +303,21 @@ impl FlowEngineConfig {
             scene_capture_target: GrantTarget::PathGlob(PathGlob::any()),
             scene_capture_schemas: Vec::new(),
             scene_activate_concurrency: DEFAULT_SCENE_ACTIVATE_CONCURRENCY,
+            store: None,
+            scene_activate_total_ms: MAX_SCENE_ACTIVATE_TOTAL_MS,
         }
+    }
+
+    /// Bounds one scene activation to `ms` (at most [`MAX_SCENE_ACTIVATE_TOTAL_MS`]).
+    pub fn with_scene_activate_total_ms(mut self, ms: u64) -> Self {
+        self.scene_activate_total_ms = ms.clamp(1, MAX_SCENE_ACTIVATE_TOTAL_MS);
+        self
+    }
+
+    /// Writes every saved routine and scene to `store` before answering that it is saved.
+    pub fn with_store(mut self, store: Arc<dyn RoutineStore>) -> Self {
+        self.store = Some(store);
+        self
     }
 
     /// Injects a custom [`FlowClock`] (e.g. [`VirtualFlowClock`] for millisecond hold timer tests).
@@ -770,6 +839,74 @@ impl FlowEngineAdapter {
         }
     }
 
+    /// Writes a captured scene before the capture is answered; a failed write puts the scene
+    /// back as it was (or forgets it) and answers with the failure.
+    async fn write_scene_change(
+        &self,
+        response: SceneCaptureResponse,
+        before: Option<SceneSpec>,
+    ) -> SceneCaptureResponse {
+        let Some(scene) = response.scene.clone().filter(|_| response.ok) else {
+            return response;
+        };
+        match write_through(self.config.store.as_ref(), StoreWrite::SaveScene(Box::new(scene))).await {
+            Ok(()) => response,
+            Err(msg) => {
+                self.restore_scene(&response.id, before);
+                SceneCaptureResponse {
+                    ok: false,
+                    entries: 0,
+                    scenes: self.scene_store.lock().len(),
+                    truncated: false,
+                    error: Some(msg),
+                    scene: None,
+                    ..response
+                }
+            }
+        }
+    }
+
+    /// Writes a renamed scene before the rename is answered, putting the old name back when
+    /// the write fails.
+    async fn write_scene_rename(
+        &self,
+        response: SceneRenameResponse,
+        before: Option<SceneSpec>,
+    ) -> SceneRenameResponse {
+        let Some(scene) = response.scene.clone().filter(|_| response.ok && response.renamed) else {
+            return response;
+        };
+        match write_through(self.config.store.as_ref(), StoreWrite::SaveScene(Box::new(scene))).await {
+            Ok(()) => response,
+            Err(msg) => {
+                self.restore_scene(&response.id, before);
+                SceneRenameResponse {
+                    ok: false,
+                    renamed: false,
+                    name: None,
+                    error: Some(msg),
+                    scene: None,
+                    ..response
+                }
+            }
+        }
+    }
+
+    /// Puts a scene back as it was before a change that could not be written.
+    fn restore_scene(&self, id: &str, before: Option<SceneSpec>) {
+        let mut store = self.scene_store.lock();
+        match before {
+            Some(scene) => {
+                if let Err(err) = store.upsert(scene) {
+                    tracing::warn!(scene = %id, error = %err, "a scene could not be put back");
+                }
+            }
+            None => {
+                store.remove(id);
+            }
+        }
+    }
+
     /// Authorizes and resolves a `scene.activate.request@1`, returning the Scene to
     /// activate plus the bounded per-entry deadline.
     fn prepare_scene_activation(
@@ -784,6 +921,8 @@ impl FlowEngineAdapter {
             confirmed: 0,
             rejected: 0,
             unresolved: 0,
+            no_answer: 0,
+            not_sent: 0,
             error: Some(message),
         };
         let scene = match self.scene_store.lock().get(&parsed.id).cloned() {
@@ -2562,7 +2701,18 @@ impl Adapter for FlowEngineAdapter {
                             Ok(parsed) => match parsed.spec.validate() {
                                 Ok(()) => {
                                     let existing = active.get(&parsed.spec.id);
-                                    match self.authorize_upsert(&req, &parsed.spec, existing) {
+                                    let authorized = self.authorize_upsert(&req, &parsed.spec, existing);
+                                    // Written before it is installed and answered: "saved"
+                                    // means a restart keeps it.
+                                    let written = match authorized {
+                                        Ok(()) => write_through(
+                                            self.config.store.as_ref(),
+                                            StoreWrite::SaveFlow(Box::new(parsed.spec.clone())),
+                                        )
+                                        .await,
+                                        Err(msg) => Err(msg),
+                                    };
+                                    match written {
                                         Ok(()) => {
                                             let id = parsed.spec.id.clone();
                                             let replaced = if let Some(prev) = active.remove(&id) {
@@ -2634,7 +2784,16 @@ impl Adapter for FlowEngineAdapter {
                         let response_payload = match serde_json::from_value::<FlowRemoveRequest>(req.payload.clone()) {
                             Ok(parsed) => {
                                 let existing = active.get(&parsed.id);
-                                match self.authorize_remove(&req, existing) {
+                                let authorized = self.authorize_remove(&req, existing);
+                                let written = match authorized {
+                                    Ok(()) => write_through(
+                                        self.config.store.as_ref(),
+                                        StoreWrite::RemoveFlow(parsed.id.clone()),
+                                    )
+                                    .await,
+                                    Err(msg) => Err(msg),
+                                };
+                                match written {
                                     Ok(()) => {
                                         let removed = if let Some(prev) = active.remove(&parsed.id) {
                                             Self::stop_running_flow(prev).await;
@@ -2736,7 +2895,11 @@ impl Adapter for FlowEngineAdapter {
                             Ok(()) => match serde_json::from_value::<SceneCaptureRequest>(
                                 req.payload.clone(),
                             ) {
-                                Ok(parsed) => self.handle_scene_capture(&ctx, &req, parsed),
+                                Ok(parsed) => {
+                                    let before = self.scene_store.lock().get(&parsed.id).cloned();
+                                    let response = self.handle_scene_capture(&ctx, &req, parsed);
+                                    self.write_scene_change(response, before).await
+                                }
                                 Err(err) => SceneCaptureResponse {
                                     ok: false,
                                     id: String::new(),
@@ -2780,6 +2943,8 @@ impl Adapter for FlowEngineAdapter {
                                     confirmed: 0,
                                     rejected: 0,
                                     unresolved: 0,
+                                    no_answer: 0,
+                                    not_sent: 0,
                                     error: Some(msg),
                                 }),
                             },
@@ -2790,6 +2955,8 @@ impl Adapter for FlowEngineAdapter {
                                 confirmed: 0,
                                 rejected: 0,
                                 unresolved: 0,
+                                no_answer: 0,
+                                not_sent: 0,
                                 error: Some(format!(
                                     "invalid scene.activate.request@1 payload: {err}"
                                 )),
@@ -2815,6 +2982,8 @@ impl Adapter for FlowEngineAdapter {
                                             confirmed: 0,
                                             rejected: 0,
                                             unresolved: 0,
+                                            no_answer: 0,
+                                            not_sent: 0,
                                             error: Some(
                                                 "scene activation already in progress".to_string(),
                                             ),
@@ -2832,7 +3001,7 @@ impl Adapter for FlowEngineAdapter {
                                         Arc::clone(&self.scene_activating),
                                         req.clone(),
                                         scene,
-                                        deadline_ms,
+                                        (deadline_ms, self.config.scene_activate_total_ms),
                                         shutdown.clone(),
                                     );
                                 }
@@ -2879,13 +3048,29 @@ impl Adapter for FlowEngineAdapter {
                                             )),
                                         }
                                     } else {
-                                        let removed = self.scene_store.lock().remove(&parsed.id);
-                                        SceneRemoveResponse {
-                                            ok: true,
-                                            id: parsed.id,
-                                            removed,
-                                            scenes: self.scene_store.lock().len(),
-                                            error: None,
+                                        let written = write_through(
+                                            self.config.store.as_ref(),
+                                            StoreWrite::RemoveScene(parsed.id.clone()),
+                                        )
+                                        .await;
+                                        match written {
+                                            Ok(()) => {
+                                                let removed = self.scene_store.lock().remove(&parsed.id);
+                                                SceneRemoveResponse {
+                                                    ok: true,
+                                                    id: parsed.id,
+                                                    removed,
+                                                    scenes: self.scene_store.lock().len(),
+                                                    error: None,
+                                                }
+                                            }
+                                            Err(msg) => SceneRemoveResponse {
+                                                ok: false,
+                                                id: parsed.id,
+                                                removed: false,
+                                                scenes: self.scene_store.lock().len(),
+                                                error: Some(msg),
+                                            },
                                         }
                                     }
                                 }
@@ -2932,7 +3117,13 @@ impl Adapter for FlowEngineAdapter {
                             }
                         }
                     } else if req.schema == scene_rename_schema {
-                        let response_payload = self.handle_scene_rename(&req);
+                        let before = req
+                            .payload
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .and_then(|id| self.scene_store.lock().get(id).cloned());
+                        let renamed = self.handle_scene_rename(&req);
+                        let response_payload = self.write_scene_rename(renamed, before).await;
                         let resp_ev = Event::response_to(
                             &req,
                             scene_rename_response_schema_name(),
@@ -3085,7 +3276,7 @@ fn spawn_scene_activation(
     activating: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
     req: Event,
     scene: SceneSpec,
-    deadline_ms: u64,
+    (deadline_ms, total_ms): (u64, u64),
     mut shutdown: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
@@ -3128,12 +3319,12 @@ fn spawn_scene_activation(
             .scene_entries_unresolved
             .fetch_add(plan.unresolved as u64, Ordering::Relaxed);
         let requested = plan.events.len();
-        let (confirmed, rejected) = dispatch_scene_activation(
+        let outcome = dispatch_scene_activation(
             &ctx,
             semaphore,
             Arc::clone(&stats),
             plan.events,
-            Duration::from_millis(MAX_SCENE_ACTIVATE_TOTAL_MS),
+            Duration::from_millis(total_ms),
             &mut shutdown,
         )
         .await;
@@ -3144,9 +3335,11 @@ fn spawn_scene_activation(
                 ok: true,
                 id: scene_id,
                 requested,
-                confirmed,
-                rejected,
+                confirmed: outcome.confirmed,
+                rejected: outcome.refused,
                 unresolved: plan.unresolved,
+                no_answer: outcome.no_answer,
+                not_sent: outcome.not_sent,
                 error: None,
             })
             .unwrap_or_default(),
@@ -3257,8 +3450,32 @@ fn spawn_simulation(
     });
 }
 
-/// Submits every Scene activation Request with bounded concurrency, returning
-/// `(confirmed, rejected)`.
+/// What happened to one setting of a scene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingState {
+    /// Waiting for its turn; never sent.
+    Waiting,
+    /// Sent; no answer seen yet.
+    Sent,
+    Confirmed,
+    Refused,
+    /// Sent, but the answer did not come before the setting's deadline.
+    NoAnswer,
+}
+
+/// How a scene's settings went, one count per outcome.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SceneOutcome {
+    confirmed: usize,
+    refused: usize,
+    no_answer: usize,
+    not_sent: usize,
+}
+
+/// Submits every Scene activation Request with bounded concurrency and says, setting by
+/// setting, what happened. Each setting records its own outcome as it happens, so one that
+/// was answered just before the scene's overall deadline is counted as answered, and one
+/// that was sent but not answered is never counted as refused.
 async fn dispatch_scene_activation(
     ctx: &AdapterContext,
     semaphore: Arc<Semaphore>,
@@ -3266,70 +3483,76 @@ async fn dispatch_scene_activation(
     events: Vec<Event>,
     total_deadline: Duration,
     shutdown: &mut watch::Receiver<bool>,
-) -> (usize, usize) {
+) -> SceneOutcome {
+    let states = Arc::new(parking_lot::Mutex::new(vec![SettingState::Waiting; events.len()]));
     let mut set = JoinSet::new();
-    for event in events {
+    for (index, event) in events.into_iter().enumerate() {
         let ctx = ctx.clone();
         let semaphore = Arc::clone(&semaphore);
         let stats = Arc::clone(&stats);
+        let states = Arc::clone(&states);
         set.spawn(async move {
             let Ok(permit) = semaphore.acquire_owned().await else {
-                return false;
+                states.lock()[index] = SettingState::Refused;
+                return;
             };
             let _permit = permit;
+            states.lock()[index] = SettingState::Sent;
             stats.requests_sent.fetch_add(1, Ordering::Relaxed);
-            match ctx.request(event).await {
+            let outcome = match ctx.request(event).await {
                 Ok(resp) => match resp.kind {
                     EventKind::Response { .. } => {
                         stats.requests_confirmed.fetch_add(1, Ordering::Relaxed);
-                        true
+                        SettingState::Confirmed
                     }
                     EventKind::Rejection {
                         reason: RejectionReason::LoopDetected { .. },
                         ..
                     } => {
                         stats.loop_terminations.fetch_add(1, Ordering::Relaxed);
-                        false
+                        SettingState::Refused
+                    }
+                    // The device may have applied it: only its answer is missing.
+                    EventKind::Rejection {
+                        reason: RejectionReason::Timeout,
+                        ..
+                    } => {
+                        stats.requests_rejected.fetch_add(1, Ordering::Relaxed);
+                        SettingState::NoAnswer
                     }
                     EventKind::Rejection { .. } => {
                         stats.requests_rejected.fetch_add(1, Ordering::Relaxed);
-                        false
+                        SettingState::Refused
                     }
-                    EventKind::Fact | EventKind::Request { .. } => false,
+                    EventKind::Fact | EventKind::Request { .. } => SettingState::Refused,
                 },
                 Err(CoreError::LoopDetected(_)) => {
                     stats.loop_terminations.fetch_add(1, Ordering::Relaxed);
-                    false
+                    SettingState::Refused
                 }
                 Err(err) => {
                     stats.emit_errors.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(error = %err, "scene activation request failed");
-                    false
+                    SettingState::Refused
                 }
-            }
+            };
+            states.lock()[index] = outcome;
         });
     }
 
-    let mut confirmed = 0usize;
-    let mut rejected = 0usize;
     // The whole activation is bounded by one overall deadline and by adapter shutdown,
     // so a Scene whose targets never answer can never stall the adapter.
     let drain = async {
         while let Some(joined) = set.join_next().await {
-            match joined {
-                Ok(true) => confirmed = confirmed.saturating_add(1),
-                Ok(false) => rejected = rejected.saturating_add(1),
-                Err(err) => {
-                    rejected = rejected.saturating_add(1);
-                    tracing::warn!(error = %err, "scene activation task failed");
-                }
+            if let Err(err) = joined {
+                tracing::warn!(error = %err, "scene activation task failed");
             }
         }
     };
     tokio::select! {
         _ = drain => {}
         _ = tokio::time::sleep(total_deadline) => {
-            tracing::warn!("scene activation exceeded its overall deadline; aborting remaining requests");
+            tracing::warn!("scene activation exceeded its overall deadline; settings still unanswered are reported as such");
             set.abort_all();
         }
         changed = shutdown.changed() => {
@@ -3339,5 +3562,14 @@ async fn dispatch_scene_activation(
             }
         }
     }
-    (confirmed, rejected)
+    let mut outcome = SceneOutcome::default();
+    for state in states.lock().iter() {
+        match state {
+            SettingState::Confirmed => outcome.confirmed += 1,
+            SettingState::Refused => outcome.refused += 1,
+            SettingState::NoAnswer | SettingState::Sent => outcome.no_answer += 1,
+            SettingState::Waiting => outcome.not_sent += 1,
+        }
+    }
+    outcome
 }
