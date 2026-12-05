@@ -971,8 +971,8 @@ impl FlowEngineAdapter {
         &self,
         req: &Event,
         parsed: &SceneActivateRequest,
-    ) -> Result<(SceneSpec, u64), SceneActivateResponse> {
-        let fail = |message: String| SceneActivateResponse {
+    ) -> Result<(SceneSpec, u64), Box<SceneActivateResponse>> {
+        let fail = |message: String| Box::new(SceneActivateResponse {
             ok: false,
             id: parsed.id.clone(),
             requested: 0,
@@ -983,7 +983,7 @@ impl FlowEngineAdapter {
             not_sent: 0,
             error: Some(message),
             ..SceneActivateResponse::default()
-        };
+        });
         let scene = match self.scene_store.lock().get(&parsed.id).cloned() {
             Some(scene) => scene,
             None => return Err(fail(format!("unknown scene '{}'", parsed.id))),
@@ -2987,7 +2987,7 @@ impl Adapter for FlowEngineAdapter {
                         ) {
                             Ok(parsed) => match self.authorize_management(&req, "activate scenes") {
                                 Ok(()) => self.prepare_scene_activation(&req, &parsed),
-                                Err(msg) => Err(SceneActivateResponse {
+                                Err(msg) => Err(Box::new(SceneActivateResponse {
                                     ok: false,
                                     id: parsed.id.clone(),
                                     requested: 0,
@@ -2998,9 +2998,9 @@ impl Adapter for FlowEngineAdapter {
                                     not_sent: 0,
                                     error: Some(msg),
                                     ..SceneActivateResponse::default()
-                                }),
+                                })),
                             },
-                            Err(err) => Err(SceneActivateResponse {
+                            Err(err) => Err(Box::new(SceneActivateResponse {
                                 ok: false,
                                 id: String::new(),
                                 requested: 0,
@@ -3013,7 +3013,7 @@ impl Adapter for FlowEngineAdapter {
                                     "invalid scene.activate.request@1 payload: {err}"
                                 )),
                                 ..SceneActivateResponse::default()
-                            }),
+                            })),
                         };
                         match prepared {
                             Ok((scene, deadline_ms)) => {
