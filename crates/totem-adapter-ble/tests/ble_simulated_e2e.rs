@@ -194,9 +194,20 @@ async fn a_retransmitted_bthome_packet_id_publishes_nothing() {
     harness.shutdown();
 }
 
-#[tokio::test]
-async fn an_advertisement_published_on_the_bus_becomes_a_fact() {
+/// Runs on the hub's kind of runtime, where the feed's task and the caller run side by side, and
+/// many times over, because an ordering gap shows up only on some runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_advertisement_published_on_the_bus_as_soon_as_it_is_ready_becomes_a_fact() {
+    for _ in 0..200 {
+        one_advertisement_as_soon_as_ready().await;
+    }
+}
+
+async fn one_advertisement_as_soon_as_ready() {
     let harness = TestHarness::new();
+    harness
+        .register_thing("/ble/raw/proxy", vec![ble_advertisement()], Vec::new())
+        .expect("the source thing registers");
     let (source, _sender) = ChannelSource::new(4).expect("channel builds");
     let adapter = BleAdapter::build(
         BleAdapterConfig::new().with_bus_source("/ble/raw/**"),
@@ -205,39 +216,23 @@ async fn an_advertisement_published_on_the_bus_becomes_a_fact() {
     .expect("adapter builds");
     harness.mount_app(adapter.app()).await.expect("mounts");
 
+    // Ready means its feed is already listening: one advertisement, sent at once, is enough.
     harness
-        .register_thing("/ble/raw/proxy", vec![ble_advertisement()], Vec::new())
-        .expect("the source thing registers");
-
-    // A passive subscriber joins when its feed starts, so the advertisement is re-published
-    // until the fact it implies is observed.
-    let mut observed = None;
-    for _ in 0..40 {
-        harness
-            .emit(
-                "/ble/raw/proxy",
-                ble_advertisement(),
-                json!({
-                    "address": "54:48:E6:8F:80:A5",
-                    "payload_hex": encode_hex(&bthome_payload(&[0x02, 0xC4, 0x09])),
-                    "rssi": -60,
-                    "source": "esphome-proxy"
-                }),
-            )
-            .expect("emits");
-        if let Ok(event) = harness
-            .next_fact_matching(
-                "/ble/kitchen-sensor/temperature",
-                temperature(),
-                Duration::from_millis(150),
-            )
-            .await
-        {
-            observed = Some(event);
-            break;
-        }
-    }
-    let fact = observed.expect("a temperature fact reached the bus");
+        .emit(
+            "/ble/raw/proxy",
+            ble_advertisement(),
+            json!({
+                "address": "54:48:E6:8F:80:A5",
+                "payload_hex": encode_hex(&bthome_payload(&[0x02, 0xC4, 0x09])),
+                "rssi": -60,
+                "source": "esphome-proxy"
+            }),
+        )
+        .expect("emits");
+    let fact = harness
+        .next_fact_matching("/ble/kitchen-sensor/temperature", temperature(), FACT_TIMEOUT)
+        .await
+        .expect("a temperature fact reached the bus");
     assert_eq!(fact.payload["celsius"].as_f64(), Some(25.0));
 
     harness.shutdown();

@@ -37,7 +37,7 @@ use tokio::sync::watch;
 use totem_adapter_sdk::{AdapterApp, AdapterRuntime, SdkError, SdkResult, ThingHandle};
 use totem_adapter_sdk::totem_core::{
     BusAction, CoreError, DeliveryClass, Grant, GrantEffect, GrantTarget, Path, PrincipalId,
-    SchemaName, SchemaPattern,
+    SchemaName, SchemaPattern, Subscription,
 };
 
 use crate::adv::RawAdvertisement;
@@ -313,21 +313,8 @@ async fn run_source_feed(rt: &AdapterRuntime, shell: &BleShell) {
     }
 }
 
-/// The feed fed by `ble.advertisement@1` facts on the bus.
-async fn run_bus_feed(rt: &AdapterRuntime, shell: &BleShell, glob: &str) {
-    let subscription = match rt.subscribe_observer(
-        glob,
-        SchemaPattern::Exact(ble_advertisement()),
-        DeliveryClass::Latest {
-            capacity: BUS_FEED_CAPACITY,
-        },
-    ) {
-        Ok(subscription) => subscription,
-        Err(err) => {
-            tracing::warn!(glob = %glob, error = %err, "BLE bus feed could not subscribe");
-            return;
-        }
-    };
+/// The feed fed by `ble.advertisement@1` facts on the bus, through `subscription`.
+async fn run_bus_feed(rt: &AdapterRuntime, shell: &BleShell, subscription: Subscription) {
     let mut shutdown = rt.shutdown();
     loop {
         tokio::select! {
@@ -358,15 +345,38 @@ async fn run_bus_feed(rt: &AdapterRuntime, shell: &BleShell, glob: &str) {
 }
 
 /// Starts every configured feed and stops them all on shutdown.
+///
+/// The bus feed subscribes here, before the first await: the adapter is ready once this runner
+/// has been polled once, and an advertisement published right after that must reach the feed.
+/// A feed that cannot subscribe stops the integration rather than leaving it half working.
 async fn run_feeds(rt: AdapterRuntime, shell: Arc<BleShell>) -> SdkResult<()> {
+    let subscription = match shell.config.bus_source_glob.as_deref() {
+        Some(glob) => Some(
+            rt.subscribe_observer(
+                glob,
+                SchemaPattern::Exact(ble_advertisement()),
+                DeliveryClass::Latest {
+                    capacity: BUS_FEED_CAPACITY,
+                },
+            )
+            .map_err(|err| {
+                tracing::warn!(glob = %glob, error = %err, "BLE bus feed could not subscribe");
+                SdkError::for_people(
+                    "It could not listen for Bluetooth proxies on this hub. Check the address pattern in the [ble] section of totem.toml",
+                )
+            })?,
+        ),
+        None => None,
+    };
+
     let source_rt = rt.clone();
     let source_shell = Arc::clone(&shell);
     let source_task = tokio::spawn(async move { run_source_feed(&source_rt, &source_shell).await });
 
-    let bus_task = shell.config.bus_source_glob.clone().map(|glob| {
+    let bus_task = subscription.map(|subscription| {
         let bus_rt = rt.clone();
         let bus_shell = Arc::clone(&shell);
-        tokio::spawn(async move { run_bus_feed(&bus_rt, &bus_shell, &glob).await })
+        tokio::spawn(async move { run_bus_feed(&bus_rt, &bus_shell, subscription).await })
     });
 
     let mut shutdown = rt.shutdown();
