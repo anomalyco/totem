@@ -124,6 +124,8 @@ export async function roomsFlow({ p, base, token, snap, expect, hubSays, cli: cl
   }
   async function signIn(tok) {
     await p.goto(`${base}/#token=${encodeURIComponent(tok)}`);
+    // A link opened in a tab already running the app: the fragment is gone at once.
+    await p.until("!location.href.includes('token=')", 'the sign-in link to leave the address bar', 2000);
     await p.eval('location.reload()');
     await p.until("document.querySelector('[data-rune-a11y]')", 'the app to start', 30000);
     await p.find('Settings', { role: 'tab', timeoutMs: 20000 });

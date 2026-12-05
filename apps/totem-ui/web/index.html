@@ -1,6 +1,24 @@
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
+<script>
+  // A one-click sign-in link (#token=...) leaves the address bar and this tab's history entry
+  // before anything else runs: the token waits in memory until the app has loaded and takes
+  // it. A link opened in a tab already running the app changes only the fragment, so the same
+  // happens on hashchange, before the app hears of it.
+  (() => {
+    const take = () => {
+      const pairs = location.hash.replace(/^#/, '').split('&');
+      const link = pairs.find((pair) => pair.startsWith('token='));
+      if (link === undefined) return;
+      const rest = pairs.filter((pair) => pair && !pair.startsWith('token=')).join('&');
+      history.replaceState(history.state, '', location.pathname + location.search + (rest ? '#' + rest : ''));
+      window.totemSignInLink = '#' + link;
+    };
+    take();
+    addEventListener('hashchange', take);
+  })();
+</script>
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
 <meta name="theme-color" content="#161616">

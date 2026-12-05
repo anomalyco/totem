@@ -17,6 +17,7 @@
 # Each run starts a new totemd in a fresh temporary HOME on a free port (and a second one for the
 # rooms steps), signs in with the hub's own access token (family and guest tokens are minted
 # with totemd access mint), and removes everything again when it ends. Needs Node 22 or later. check/real-hub.mjs,
+# check/sign-in-link.mjs,
 # check/rooms.mjs, check/routines.mjs and check/approvals.mjs hold the steps and what each one
 # checks.
 set -euo pipefail

@@ -3,8 +3,9 @@
 //! - Native: `connection.json` in the per-user config directory ([`crate::connection::config_dir`]),
 //!   written with mode 0600. `TOTEM_URL` / `TOTEM_TOKEN` override it for one run.
 //! - Web: the page's own origin is the hub; the access token comes from a one-time
-//!   `#token=` sign-in link, is kept in `localStorage`, and the fragment is removed from the
-//!   address bar so it is not bookmarked or shared.
+//!   `#token=` sign-in link, is kept in `localStorage`. The page's first script takes the
+//!   fragment out of the address bar before anything else runs (web/index.html), so it is not
+//!   bookmarked, shared or kept in history while the app loads.
 
 use crate::client::ConnectionConfig;
 use crate::connection::{Preferences, SavedConnection};
@@ -294,9 +295,19 @@ mod web {
         web_sys::window()?.local_storage().ok().flatten()
     }
 
-    /// Reads `#token=` once and removes it from the address bar and history entry.
+    /// Where the page's first script keeps a sign-in link's `#token=` once it has taken it out
+    /// of the address bar (web/index.html), until the app takes it.
+    const SIGN_IN_LINK: &str = "totemSignInLink";
+
+    /// Reads `#token=` once: from where the page's first script put it, or (a page without
+    /// that script) from the address bar, removing it from there and from the history entry.
     pub fn take_fragment_token() -> Option<String> {
         let window = web_sys::window()?;
+        let key = wasm_bindgen::JsValue::from_str(SIGN_IN_LINK);
+        if let Some(link) = js_sys::Reflect::get(&window, &key).ok().and_then(|v| v.as_string()) {
+            let _ = js_sys::Reflect::delete_property(&window, &key);
+            return token_from_fragment(&link);
+        }
         let location = window.location();
         let hash = location.hash().ok()?;
         let token = token_from_fragment(&hash)?;
