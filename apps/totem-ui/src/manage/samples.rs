@@ -1,7 +1,8 @@
 //! Hub answers in the hub's real shapes, for the demo home, tests and snapshot scenes.
 //!
 //! The catalog is the hub's own `GET /v1/integrations/catalog` answer (`hub_catalog.json`, from
-//! a fresh hub that sees no serial ports), with three entries marked as added. Names are
+//! a fresh hub that sees no serial ports, written and checked by the hub's `app_catalog_copy`
+//! test), with three entries marked as added. Names are
 //! invented and addresses come from the documentation range 192.0.2.0/24.
 
 use serde_json::{Value, json};
@@ -180,7 +181,10 @@ mod tests {
     #[test]
     fn every_sample_reads_back() {
         let catalog = catalog();
-        assert_eq!(catalog.len(), 51, "the hub's whole catalog");
+        // Every entry the hub lists reads; the hub's own test keeps the copy equal to it.
+        let listed = catalog_json()["integrations"].as_array().map_or(0, Vec::len);
+        assert!(listed > 50);
+        assert_eq!(catalog.len(), listed, "the hub's whole catalog");
         assert!(catalog.iter().find(|e| e.id == "mqtt").unwrap().is_added());
         let insteon = |body: Value| {
             catalog_from(&body).into_iter().find(|e| e.id == "insteon").unwrap().fields[0].options.len()

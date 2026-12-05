@@ -155,6 +155,8 @@ pub struct Rooms {
     /// Paths that reported in before the app knew them as devices; each one asks the hub for
     /// its devices again once.
     pub unknown_paths: BTreeSet<String>,
+    /// The hub all this came from (its bus id), so a reconnect to the same hub keeps it.
+    pub bus_id: String,
 }
 
 impl Rooms {
@@ -247,7 +249,19 @@ fn call(op: RoomOp, method: AdminMethod, path: String, body: Option<Value>) -> E
 
 /// The calls that load rooms after a hub answers its snapshot.
 pub fn on_connected(state: &mut State) -> Vec<Effect> {
-    state.rooms.clear_hub_state();
+    let bus_id = match &state.connection {
+        crate::state::ConnectionStatus::Connected { bus_id, .. } => bus_id.clone(),
+        _ => String::new(),
+    };
+    if bus_id.is_empty() || state.rooms.bus_id != bus_id {
+        state.rooms.clear_hub_state();
+        state.rooms.bus_id = bus_id;
+    } else {
+        // The same hub again (it restarted, or the network dropped): its device ids stay the
+        // same, so the rooms, moves still being answered, and an open room choice or rename
+        // stay until the hub's answers below replace them.
+        state.rooms.unknown_paths.clear();
+    }
     vec![
         call(RoomOp::Devices, AdminMethod::Get, "/v1/devices".to_owned(), None),
         call(RoomOp::List, AdminMethod::Get, "/v1/rooms".to_owned(), None),

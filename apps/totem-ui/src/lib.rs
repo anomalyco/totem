@@ -23,6 +23,8 @@ pub mod rooms;
 pub mod routine_choices;
 pub mod routine_edit;
 #[cfg(test)]
+mod hub_needs_tests;
+#[cfg(test)]
 mod routine_flow_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod sequence_tests;
@@ -289,8 +291,10 @@ pub const SCENES: &[SceneEntry] = &[
         let _ = update(s, Msg::ApprovalsLoaded(sample_hub_approvals()));
     }),
     ("home-integration-notice-dark", |s| {
-        // Zigbee lost its coordinator: Home says so once, above the devices it brings in.
+        // Zigbee lost its coordinator: Home says so once, above the devices it brings in. The
+        // demo's cameras answer here, so Zigbee is the only one.
         connected_demo_scene(s, ColorScheme::Dark);
+        s.values.retain(|(path, _), _| !path.ends_with("/camera"));
         let _ = update(
             s,
             Msg::IntegrationsLoaded(vec![serde_json::json!({
@@ -299,6 +303,8 @@ pub const SCENES: &[SceneEntry] = &[
             })]),
         );
     }),
+    ("home-two-cameras-dark", two_cameras_scene),
+    ("narrow-home-two-cameras-dark", two_cameras_scene),
     ("home-lock-pending-dark", |s| {
         // A connected hub: the lock is being unlocked, and the garage door refused to move.
         connected_demo_scene(s, ColorScheme::Dark);
@@ -384,6 +390,20 @@ fn connected_demo_scene(s: &mut State, scheme: ColorScheme) {
         principal: "/principals/root".to_owned(),
         grant_epoch: 1,
     };
+}
+
+/// Two cameras from the camera integration, in no room yet: the porch one answers, the garden
+/// one has stopped, and Home says so once.
+fn two_cameras_scene(s: &mut State) {
+    connected_demo_scene(s, ColorScheme::Dark);
+    let _ = update(
+        s,
+        Msg::IntegrationsLoaded(vec![serde_json::json!({
+            "id": "camera", "name": "Cameras", "state": "running",
+            "message": "1 of 2 devices is not answering: the device could not be reached"
+        })]),
+    );
+    s.selected_room = Some(crate::rooms::NO_ROOM_KEY.to_owned());
 }
 
 /// Two approvals as `GET /v1/approvals` lists them.
@@ -2314,5 +2334,96 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.selected_room.as_deref(), Some("kitchen"));
         assert!(!rt.state.room_picker_open, "choosing a room closes the sheet");
+    }
+
+    #[test]
+    fn two_cameras_each_have_a_row_and_the_one_not_answering_says_so() {
+        for (name, size) in [("home-two-cameras-dark", (1280.0, 800.0)), ("narrow-home-two-cameras-dark", (390.0, 844.0))] {
+            let (_, setup) = SCENES.iter().find(|(n, _)| *n == name).expect("the scene");
+            let mut s = State::default();
+            setup(&mut s);
+            let mut rt = Runtime::new(s, view::view, size, Env::new(true, 2.0));
+            rt.frame(0.0);
+            for path in [crate::fixtures::PORCH_CAMERA, crate::fixtures::GARDEN_CAMERA] {
+                assert!(rt.find(&format!("device-row-{path}")).is_some(), "{name}: {path} has a row");
+            }
+            let nodes: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).expect("a11y tree");
+            assert!(
+                nodes.iter().any(|n| n["t"] == "Cameras: 1 of 2 devices is not answering. Open integrations"),
+                "{name}: Home says one camera is not answering"
+            );
+            assert!(nodes.iter().any(|n| n["t"] == "Unavailable"), "{name}: the garden camera says it is unavailable");
+        }
+    }
+
+    #[test]
+    fn a_routine_can_be_opened_from_the_accessibility_tree() {
+        // The row was a button holding Run now and its switch, and a button inside a button is
+        // left out, so a screen reader (and the web check) could not open a routine to edit it.
+        let (_, setup) = all_scenes().iter().find(|(n, _)| *n == "routines-list-dark").expect("scene");
+        let mut s = State::default();
+        setup(&mut s);
+        let mut rt = Runtime::new(s, view::view, (1280.0, 800.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        let nodes: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).expect("a11y tree");
+        let edit = nodes
+            .iter()
+            .find(|n| n["k"] == "button" && n["t"] == "Edit Patio lights at sunset")
+            .expect("the routine's Edit button is in the accessibility tree");
+        let [x, y, w, h] = serde_json::from_value::<[f32; 4]>(edit["r"].clone()).expect("its place");
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.routine_builder.editing_id.as_deref(), Some("flow-patio-sunset"));
+    }
+
+    #[test]
+    fn disarm_cant_be_pressed_again_while_its_confirm_is_open() {
+        use crate::devices::command::{ArmMode, DeviceAction};
+        use crate::devices::ui::DeviceMsg;
+        const ALARM: &str = "/home/hallway/alarm";
+        let mut s = State::default();
+        let _ = update(&mut s, Msg::Device(DeviceMsg::Run { path: ALARM.to_owned(), action: DeviceAction::AlarmArm(ArmMode::Away) }));
+        let mut rt = Runtime::new(s, view::view, (1280.0, 800.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        let key = format!("alarm-disarm-{ALARM}");
+        // The accessibility tree, which says whether a button can be pressed.
+        let disabled = |rt: &Runtime<State>| {
+            let nodes: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).expect("a11y tree");
+            let button = nodes
+                .iter()
+                .find(|n| n["k"] == "button" && n["t"] == "Disarm")
+                .expect("the Disarm button");
+            button.get("dis") == Some(&serde_json::Value::Bool(true))
+        };
+        assert!(!disabled(&rt), "Disarm can be pressed");
+        let (x, y) = rt.find(&key).expect("Disarm shows while armed");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.devices.confirm.is_some(), "the first press opens the confirm");
+        assert!(disabled(&rt), "Disarm waits for the confirm's answer");
+    }
+
+    #[test]
+    fn the_room_sheet_closes_when_the_window_widens_and_stays_closed_when_it_narrows() {
+        let s = State::default();
+        let mut rt = Runtime::new(s, view::view, (390.0, 800.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        let (x, y) = rt.find("room-picker-btn").expect("the title opens the rooms");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("picker-room-Kitchen").is_some(), "the sheet is open");
+
+        rt.set_viewport((1280.0, 800.0), 2.0);
+        rt.frame(2.0 / 60.0);
+        rt.frame(3.0 / 60.0);
+        assert!(!rt.state.room_picker_open, "a wide window has the rail, not the sheet");
+
+        rt.set_viewport((390.0, 800.0), 2.0);
+        rt.frame(4.0 / 60.0);
+        rt.frame(5.0 / 60.0);
+        assert!(rt.find("picker-room-Kitchen").is_none(), "the sheet doesn't come back by itself");
     }
 }

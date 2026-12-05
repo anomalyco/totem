@@ -147,6 +147,39 @@ fn group_change(s: &mut State, dark: bool) {
     manage(s, ManageMsg::StartChange);
 }
 
+/// MQTT open for a change, its saved password to be forgotten on save.
+fn forget_secret(s: &mut State, dark: bool) {
+    details(s, dark, "mqtt");
+    manage(s, ManageMsg::StartChange);
+    manage(s, ManageMsg::ForgetSecret { target: FormTarget::Change, key: "password".to_owned() });
+}
+
+/// The camera form with two cameras, each with its own name and sign-in.
+fn two_cameras_form(s: &mut State, dark: bool) {
+    connected(s, dark);
+    manage(s, ManageMsg::OpenPicker);
+    manage(s, ManageMsg::Choose("camera".to_owned()));
+    type_in(s, "devices.0.name", "Porch");
+    type_in(s, "devices.0.host", "192.0.2.80");
+    type_in(s, "devices.0.username", "viewer");
+    manage(s, ManageMsg::AddItem { target: FormTarget::Add, key: "devices".to_owned() });
+    type_in(s, "devices.1.name", "Garden");
+    type_in(s, "devices.1.host", "192.0.2.81");
+}
+
+/// The list with two cameras added, one of which has stopped answering.
+fn cameras_health(s: &mut State, dark: bool) {
+    connected(s, dark);
+    let _ = update(
+        s,
+        Msg::IntegrationsLoaded(vec![serde_json::json!({
+            "id": "camera", "name": "Cameras", "state": "running",
+            "message": "1 of 2 devices is not answering: the device could not be reached",
+            "since_ms": crate::store::now_ms().saturating_sub(60_000)
+        })]),
+    );
+}
+
 fn serial_ports(s: &mut State, dark: bool, found: bool) {
     connected(s, dark);
     if found {
@@ -234,6 +267,10 @@ pub const SCENES: &[ManageScene] = &[
     ("integrations-group-light", false, WIDE, |s| group_form(s, false)),
     ("narrow-integrations-group-dark", true, PHONE, |s| group_form(s, true)),
     ("integrations-group-change-dark", true, WIDE, |s| group_change(s, true)),
+    ("integrations-change-forget-dark", true, WIDE, |s| forget_secret(s, true)),
+    ("integrations-two-cameras-dark", true, WIDE, |s| two_cameras_form(s, true)),
+    ("integrations-cameras-health-dark", true, WIDE, |s| cameras_health(s, true)),
+    ("narrow-integrations-group-change-dark", true, PHONE, |s| group_change(s, true)),
     ("integrations-lutron-pairing-dark", true, WIDE, |s| lutron_pairing(s, true)),
     ("integrations-serial-ports-dark", true, WIDE, |s| serial_ports(s, true, true)),
     ("integrations-serial-none-dark", true, WIDE, |s| serial_ports(s, true, false)),
@@ -298,9 +335,17 @@ mod tests {
             ("integrations-group-dark", "group-remove-devices.1"),
             ("integrations-group-dark", "field-error-devices.1.host"),
             ("integrations-group-change-dark", "field-input-devices.1.password"),
+            ("integrations-group-change-dark", "field-saved-devices.1.password"),
+            ("integrations-group-change-dark", "field-replace-devices.1.password"),
+            ("integrations-group-change-dark", "field-forget-devices.1.password"),
+            ("integrations-change-forget-dark", "field-keep-password"),
+            ("integrations-two-cameras-dark", "group-item-devices.1"),
+            ("integrations-two-cameras-dark", "group-add-devices"),
+            ("integrations-cameras-health-dark", "integration-state-camera"),
             ("integrations-lutron-pairing-dark", "pairing-continue"),
             ("integrations-serial-ports-dark", "field-choice-serial_port-/dev/ttyACM0"),
             ("integrations-serial-none-dark", "field-reload-serial_port"),
+            ("integrations-serial-ports-dark", "field-reload-serial_port"),
         ];
         for (name, key) in expect {
             let (_, dark, size, setup) = SCENES
