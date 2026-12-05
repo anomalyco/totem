@@ -15,7 +15,7 @@
 //! | [`crate::path::PathTree`] | [`KernelPathState`] | `register`, `mount_alias`, `rename`, `unmount`, `replace_hardware`, readers |
 //! | [`crate::schema::SchemaRegistry`] | [`KernelSchemaState`] | `register`, readers |
 //! | [`crate::grant::GrantTable`] | [`KernelGrantState`] | `evaluate*`, `add_grant*`, `revoke*`, `delegate_for_child`, epoch bumps |
-//! | [`crate::bus::EventBus`] | [`KernelState`] | [`decide_emit`], [`decide_retained_replay`], [`authorize_approval`], [`verify_approval_binding`], [`for_each_delivery`], [`for_each_request_delivery`], [`enforce_causality_and_provenance`], [`taints_session`], [`apply_retained_update`], [`KernelRateLimiter`], [`KernelCausalityRing`], [`KernelCorrelationRing`] |
+//! | [`crate::bus::EventBus`] | [`KernelState`] | [`decide_emit`], [`decide_retained_replay`], [`authorize_approval`], [`verify_approval_binding`], [`for_each_delivery`], [`for_each_request_delivery`], [`enforce_causality_and_provenance`], [`apply_retained_update`], [`KernelRateLimiter`], [`KernelCausalityRing`], [`KernelCorrelationRing`] |
 //!
 //! The shell supplies the three things the core refuses to do: read a clock, draw entropy,
 //! and hand an event to a waiting task. Nothing else is duplicated, so verifying
@@ -2411,15 +2411,13 @@ pub struct CausalityInputs<'a> {
     pub bus_id: &'a BusId,
     /// Authoritative kind of the emitter (C4: never caller-supplied).
     pub emitter_kind: PrincipalKind,
-    /// Whether the emitter's session is currently tainted (C4).
-    pub emitter_session_tainted: bool,
     /// The cached record for `event.causality.caused_by`, if it is still known.
     pub parent: Option<CausalityRecord>,
 }
 
-/// Enforces C4 (authoritative origin from `PrincipalKind`, sticky session taint, unknown
-/// `caused_by` treated as tainted) and M3 (bus-derived `hop_count`, `visited_buses` loop
-/// detection).
+/// Enforces C4 (authoritative origin from `PrincipalKind`, taint inherited from the causal
+/// parent, unknown `caused_by` treated as tainted) and M3 (bus-derived `hop_count`,
+/// `visited_buses` loop detection).
 ///
 /// Returns the `pre_dispatch_visited_buses` list to record for downstream causal children.
 pub fn enforce_causality_and_provenance(
@@ -2429,10 +2427,8 @@ pub fn enforce_causality_and_provenance(
     // C4: Stamp Origin strictly from the registered PrincipalKind.
     let stamped_origin = inputs.emitter_kind.origin();
     let mut prov = Provenance::from_origin(stamped_origin);
-    // C4: Inherit sticky session taint even when `caused_by: None`.
-    if inputs.emitter_session_tainted {
-        prov.tainted_by_external = true;
-    }
+    // Taint belongs to an event and what it causes, never to the principal that read or
+    // received it (decision 0007): nothing is inherited from earlier deliveries.
     // Allow callers to monotonically add taint flags, never strip them or forge Origin.
     prov.tainted_by_external |= event.provenance.tainted_by_external;
     prov.llm_derived |= event.provenance.llm_derived;
@@ -2525,39 +2521,11 @@ pub fn enforce_causality_and_provenance(
 }
 
 /// Builds the provenance a principal's own actions start from (C4).
-pub fn principal_base_provenance(kind: PrincipalKind, session_tainted: bool) -> Provenance {
-    let mut prov = Provenance::from_origin(kind.origin());
-    if session_tainted {
-        prov.tainted_by_external = true;
-    }
-    prov
-}
-
-/// Returns `true` if `event` could taint ANY session, independent of the recipient.
 ///
-/// Lets a caller skip resolving the recipient's kind (and its guard) on the common path
-/// where the event is not externally tainted at all.
-pub fn can_taint_session(event: &Event) -> bool {
-    event.provenance.tainted_by_external && !matches!(event.kind, EventKind::Rejection { .. })
-}
-
-/// Decides whether delivering `event` to a principal of `kind` taints that principal's
-/// session (C4).
-///
-/// Only a non-Human principal is tainted, only by a `tainted_by_external` event, and a
-/// synthetic `Rejection` never taints.
-pub fn taints_session(kind: PrincipalKind, event: &Event) -> bool {
-    can_taint_session(event) && kind != PrincipalKind::Human
-}
-
-/// Authorizes clearing sticky session taint: strictly restricted to registered Human actors.
-pub fn authorize_clear_taint(actor: &PrincipalId, actor_kind: PrincipalKind) -> Result<(), CoreError> {
-    if actor_kind != PrincipalKind::Human {
-        return Err(CoreError::Denied(format!(
-            "principal '{actor}' is registered as {actor_kind:?}, not Human; cannot clear session taint"
-        )));
-    }
-    Ok(())
+/// Only the principal's registered kind decides it: what the principal read or was answered
+/// before never marks its later actions (decision 0007).
+pub fn principal_base_provenance(kind: PrincipalKind) -> Provenance {
+    Provenance::from_origin(kind.origin())
 }
 
 /// Returns the copy handed to subscribers: hop budget spent, this bus recorded as visited.
@@ -2680,8 +2648,6 @@ pub struct DeliveryDecision {
     /// Index into the `routes` slice the decision was made over.
     pub route_index: usize,
     pub route_id: RouteId,
-    /// Whether an accepted delivery taints the subscriber's session (C4).
-    pub taints_subscriber: bool,
     /// Whether an accepted delivery counts as a request handler delivery (M4).
     pub counts_as_handler: bool,
 }
@@ -2703,9 +2669,8 @@ fn for_each_candidate<'a, E, I, F>(
         if !route.filter.matches(inputs.event) {
             continue;
         }
-        // One state read resolves both the effective subscriber class (C5) and the
-        // authoritative kind the sticky taint decision needs (C4).
-        let (subscriber_kind, registered_class) = grants.principal_meta_of(route.subscriber);
+        // The effective subscriber class (C5).
+        let (_, registered_class) = grants.principal_meta_of(route.subscriber);
         let effective_class =
             effective_subscriber_class(route.subscriber_class, registered_class);
         // To its registered owner a Thing is never newly mounted (as in `decide_emit`): the
@@ -2732,7 +2697,6 @@ fn for_each_candidate<'a, E, I, F>(
         on_delivery(DeliveryDecision {
             route_index,
             route_id: route.id,
-            taints_subscriber: taints_session(subscriber_kind, inputs.event),
             // The LIVE effective class decides, so a principal re-registered as `Storage`
             // after subscribing immediately stops counting as a request handler (M4).
             counts_as_handler: route_handles_request(
@@ -2746,8 +2710,8 @@ fn for_each_candidate<'a, E, I, F>(
 }
 
 /// Decides, for every route in `routes`, whether `event` may be delivered — and reports the
-/// decision through `on_delivery` so the caller can perform the effect (queue push, taint
-/// mark) without the decision logic living outside this module.
+/// decision through `on_delivery` so the caller can perform the effect (the queue push)
+/// without the decision logic living outside this module.
 ///
 /// `routes` is any iterator of borrowed [`RouteView`]s in the caller's own route order;
 /// [`DeliveryDecision::route_index`] indexes that same order. Grant evaluation and queue
@@ -2814,7 +2778,6 @@ pub fn normalize_route(mut route: Route, registered_class: Option<SubscriberClas
 #[derive(Debug, Clone, PartialEq)]
 pub struct RetainedDelivery {
     pub event: Arc<Event>,
-    pub taints_subscriber: bool,
 }
 
 /// The complete pure outcome of a retained replay.
@@ -2866,8 +2829,8 @@ where
     P: PathLookup + ?Sized,
     S: SchemaLookup + ?Sized,
 {
-    // One state read resolves the subscriber's authoritative kind and fixed class (C4, C5).
-    let (subscriber_kind, registered_class) = grants.principal_meta_of(&inputs.route.subscriber);
+    // The subscriber's fixed class (C5).
+    let (_, registered_class) = grants.principal_meta_of(&inputs.route.subscriber);
     let effective_class =
         effective_subscriber_class(inputs.route.subscriber_class, registered_class);
 
@@ -2920,10 +2883,8 @@ where
             &schema_desc,
             mounted_at,
         ) {
-            let taints_subscriber = taints_session(subscriber_kind, &replayed);
             plan.deliveries.push(RetainedDelivery {
                 event: Arc::new(replayed),
-                taints_subscriber,
             });
         }
     }
@@ -2979,7 +2940,6 @@ pub struct EmitInputs<'a> {
     pub resolved_thing_id: Option<ThingId>,
     pub emitter_kind: PrincipalKind,
     pub emitter_class: SubscriberClass,
-    pub emitter_session_tainted: bool,
     /// Cached record for `event.causality.caused_by`, if still known.
     pub parent: Option<CausalityRecord>,
     /// The pending request this event answers, looked up by its `correlation_id`.
@@ -3036,7 +2996,7 @@ pub fn precheck_emit(event: &Event) -> Result<(), CoreError> {
 /// Validates and authorizes an emit, enforcing:
 /// - C1: authoritative `paths.resolve(&event.path)` (rejects unknown paths / forged `thing_id`)
 /// - C3 / H2: non-bus `Rejection` events and reserved `grant.*` / `request.rejected@1` schemas
-/// - C4 / M3: bus-stamped origin, sticky session taint, hop budget & federation loop detection
+/// - C4 / M3: bus-stamped origin, taint from the causal parent, hop budget & federation loop detection
 /// - C5: registered schemas only
 /// - H2: a `Response` is accepted only from the authorized thing/path owner
 /// - H-1a: an `EventKind::Request` is refused outright — a Request must go through
@@ -3090,7 +3050,6 @@ pub fn decide_emit<E: GrantEvaluator + ?Sized>(
         CausalityInputs {
             bus_id: inputs.bus_id,
             emitter_kind: inputs.emitter_kind,
-            emitter_session_tainted: inputs.emitter_session_tainted,
             parent: inputs.parent,
         },
         &mut event,
@@ -3688,7 +3647,6 @@ pub struct MountInputs<'a> {
     pub principal: &'a PrincipalId,
     pub principal_kind: PrincipalKind,
     pub principal_class: SubscriberClass,
-    pub session_tainted: bool,
     pub thing_id: ThingId,
     pub source_path: &'a Path,
     pub destination_path: &'a Path,
@@ -3702,7 +3660,7 @@ pub fn authorize_mount<E: GrantEvaluator + ?Sized>(
     inputs: MountInputs<'_>,
 ) -> Result<(), CoreError> {
     let mount_schema = SchemaName::path_mount();
-    let provenance = principal_base_provenance(inputs.principal_kind, inputs.session_tainted);
+    let provenance = principal_base_provenance(inputs.principal_kind);
 
     let src_check = GrantCheck {
         principal: inputs.principal,
@@ -3760,7 +3718,6 @@ pub struct RegisterSchemaInputs<'a> {
     pub principal: &'a PrincipalId,
     pub principal_kind: PrincipalKind,
     pub principal_class: SubscriberClass,
-    pub session_tainted: bool,
     pub system_thing_id: ThingId,
     pub bus_path: &'a Path,
     pub thing_mounted_at: Option<DateTime<Utc>>,
@@ -3791,7 +3748,7 @@ pub fn authorize_register_schema<E: GrantEvaluator + ?Sized>(
         schema_ephemeral: schema.ephemeral,
         schema_safety: schema.safety,
         thing_mounted_at: inputs.thing_mounted_at,
-        provenance: principal_base_provenance(inputs.principal_kind, inputs.session_tainted),
+        provenance: principal_base_provenance(inputs.principal_kind),
         hop_count: 1,
         now: inputs.now,
     };
@@ -3947,12 +3904,10 @@ pub struct PendingAsk {
 /// touches I/O.
 #[derive(Debug, Clone, PartialEq)]
 pub enum KernelEffect {
-    /// Hand `event` to the route's queue. `taints_subscriber` reports the sticky session
-    /// taint decision (C4) so the shell can apply it once the enqueue is accepted.
+    /// Hand `event` to the route's queue.
     DeliverEvent {
         route_id: RouteId,
         event: Arc<Event>,
-        taints_subscriber: bool,
     },
     /// Resolve a pending request waiter with a response or a synthetic rejection.
     ResolveRequest {
@@ -4055,11 +4010,6 @@ pub enum KernelInput {
         approval: GrantApprovalPayload,
         caused_by: Option<EventId>,
     },
-    /// Clear sticky session taint on `target`; Human actors only (C4).
-    ClearSessionTaint {
-        actor: PrincipalId,
-        target: PrincipalId,
-    },
     /// Advance the virtual clock with no other input: expires every `Ask` and request waiter
     /// whose deadline has passed. Always succeeds, so a simulation can observe timeouts even
     /// while every other input would be rejected.
@@ -4082,7 +4032,6 @@ pub struct KernelState {
     routes: BTreeMap<RouteId, Route>,
     causality: KernelCausalityRing,
     seen_correlations: KernelCorrelationRing,
-    tainted_principals: BTreeSet<PrincipalId>,
     pending_requests: BTreeMap<CorrelationId, PendingRequest>,
     pending_asks: BTreeMap<Uuid, PendingAsk>,
     rate_limiter: KernelRateLimiter,
@@ -4130,7 +4079,6 @@ impl KernelState {
             routes: BTreeMap::new(),
             causality: KernelCausalityRing::default(),
             seen_correlations: KernelCorrelationRing::default(),
-            tainted_principals: BTreeSet::new(),
             pending_requests: BTreeMap::new(),
             pending_asks: BTreeMap::new(),
             rate_limiter: KernelRateLimiter::default(),
@@ -4194,11 +4142,6 @@ impl KernelState {
         &self.causality
     }
 
-    /// Sticky session taint set (C4).
-    pub fn tainted_principals(&self) -> &BTreeSet<PrincipalId> {
-        &self.tainted_principals
-    }
-
     /// Pending request waiters.
     pub fn pending_requests(&self) -> &BTreeMap<CorrelationId, PendingRequest> {
         &self.pending_requests
@@ -4222,11 +4165,6 @@ impl KernelState {
     /// The monotonic clock the core stamps bus-originated events with.
     pub fn clock(&self) -> MonotonicClock {
         self.clock
-    }
-
-    /// Returns `true` if `principal`'s session is currently tainted (C4).
-    pub fn is_session_tainted(&self, principal: &PrincipalId) -> bool {
-        self.tainted_principals.contains(principal)
     }
 
     /// Returns an owned snapshot of the retained value for `(thing_id, schema)`.
@@ -4259,8 +4197,8 @@ impl KernelState {
         self.clock.tick(now)
     }
 
-    /// Fans `event` out to every route the pure decision selects, recording sticky session
-    /// taint and reporting the per-route effects.
+    /// Fans `event` out to every route the pure decision selects and reports the per-route
+    /// effects.
     fn dispatch(
         &mut self,
         event: &Arc<Event>,
@@ -4294,14 +4232,9 @@ impl KernelState {
 
         let delivered = decisions.len();
         for decision in decisions {
-            if decision.taints_subscriber {
-                self.tainted_principals
-                    .insert(routes[decision.route_index].subscriber.clone());
-            }
             effects.push(KernelEffect::DeliverEvent {
                 route_id: decision.route_id,
                 event: Arc::clone(event),
-                taints_subscriber: decision.taints_subscriber,
             });
         }
         delivered
@@ -4421,7 +4354,6 @@ impl KernelState {
         let resolved_thing_id = self.paths.resolve(&event.path);
         let emitter_kind = self.grants.principal_kind(&event.emitter);
         let emitter_class = self.grants.subscriber_class(&event.emitter);
-        let emitter_session_tainted = self.tainted_principals.contains(&event.emitter);
         let parent = event
             .causality
             .caused_by
@@ -4449,7 +4381,6 @@ impl KernelState {
                 resolved_thing_id,
                 emitter_kind,
                 emitter_class,
-                emitter_session_tainted,
                 parent,
                 pending_request,
                 thing_mounted_at,
@@ -4519,12 +4450,6 @@ impl KernelState {
                     mounted_at,
                 ) {
                     Ok(()) => {
-                        if taints_session(
-                            self.grants.principal_kind(&waiter.requester),
-                            &dispatched,
-                        ) {
-                            self.tainted_principals.insert(waiter.requester.clone());
-                        }
                         effects.push(KernelEffect::ResolveRequest {
                             correlation_id,
                             event: (*dispatched).clone(),
@@ -4572,7 +4497,6 @@ impl KernelState {
 
         let emitter_kind = self.grants.principal_kind(&event.emitter);
         let emitter_class = self.grants.subscriber_class(&event.emitter);
-        let emitter_session_tainted = self.tainted_principals.contains(&event.emitter);
         let parent = event
             .causality
             .caused_by
@@ -4583,7 +4507,6 @@ impl KernelState {
             CausalityInputs {
                 bus_id: &self.bus_id,
                 emitter_kind,
-                emitter_session_tainted,
                 parent,
             },
             &mut event,
@@ -4814,17 +4737,12 @@ impl KernelState {
 
         let mut delivered_to_handler = 0usize;
         for decision in decisions {
-            if decision.taints_subscriber {
-                self.tainted_principals
-                    .insert(routes[decision.route_index].subscriber.clone());
-            }
             if decision.counts_as_handler {
                 delivered_to_handler += 1;
             }
             effects.push(KernelEffect::DeliverEvent {
                 route_id: decision.route_id,
                 event: Arc::clone(&dispatched),
-                taints_subscriber: decision.taints_subscriber,
             });
         }
 
@@ -5166,7 +5084,6 @@ fn apply_input(
                     principal: &principal,
                     principal_kind: state.grants.principal_kind(&principal),
                     principal_class: state.grants.subscriber_class(&principal),
-                    session_tainted: state.tainted_principals.contains(&principal),
                     system_thing_id: state.system_thing_id,
                     bus_path: &bus_path,
                     thing_mounted_at: mounted_at,
@@ -5210,7 +5127,6 @@ fn apply_input(
                     principal: &principal,
                     principal_kind: state.grants.principal_kind(&principal),
                     principal_class: state.grants.subscriber_class(&principal),
-                    session_tainted: state.tainted_principals.contains(&principal),
                     thing_id,
                     source_path: &source_path,
                     destination_path: &destination,
@@ -5233,7 +5149,6 @@ fn apply_input(
                     principal: &principal,
                     principal_kind: state.grants.principal_kind(&principal),
                     principal_class: state.grants.subscriber_class(&principal),
-                    session_tainted: state.tainted_principals.contains(&principal),
                     thing_id,
                     source_path: &from,
                     destination_path: &to,
@@ -5275,13 +5190,9 @@ fn apply_input(
                     },
                 );
                 for delivery in plan.deliveries {
-                    if delivery.taints_subscriber {
-                        state.tainted_principals.insert(route.subscriber.clone());
-                    }
                     effects.push(KernelEffect::DeliverEvent {
                         route_id: route.id,
                         event: delivery.event,
-                        taints_subscriber: delivery.taints_subscriber,
                     });
                 }
                 evict_stale_retained(&mut state.retained, &plan.stale, &state.paths);
@@ -5304,10 +5215,6 @@ fn apply_input(
             caused_by,
         } => {
             state.step_submit_approval(approver, approval, caused_by, now, effects)?;
-        }
-        KernelInput::ClearSessionTaint { actor, target } => {
-            authorize_clear_taint(&actor, state.grants.principal_kind(&actor))?;
-            state.tainted_principals.remove(&target);
         }
         KernelInput::Tick => {}
     }

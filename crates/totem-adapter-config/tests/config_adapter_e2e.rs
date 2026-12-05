@@ -20,8 +20,7 @@
 //! 4. An externally tainted LLM agent is refused by `totem-core` at the grant layer,
 //!    before delivery: the manifest declares `deny_tainted_llm` on **all nine** of its
 //!    `Receive` grants (the eight request schemas plus `config.changed@1`), so no adapter
-//!    Response is produced at all — not even for a read, because being delivered a
-//!    tainted event session-taints the Adapter itself. A non-LLM `ExternalUntrusted`
+//!    Response is produced at all, not even for a read. A non-LLM `ExternalUntrusted`
 //!    principal is not covered by that constraint, so the Adapter's own taint refusal is
 //!    what refuses its mutations — with `ok: false`, no revision and no Fact.
 //! 5. A mutation schema is `SafetyClass::Critical`. `totem-core` downgrades a
@@ -59,10 +58,9 @@
 //! 15. A tainted LLM agent's denied read and denied mutation leave the Adapter's session
 //!     clean, so a clean LLM agent can still apply two mutations in a row and both audit
 //!     Facts come back untainted.
-//! 16. A tainted read from a non-LLM `ExternalUntrusted` caller is still served, and that
-//!     session-taints the Adapter (a known `totem-core` gap, pinned here): a clean human
-//!     mutation still succeeds, while a clean LLM agent gets one mutation through — with a
-//!     tainted Response that session-taints it — and is refused from then on.
+//! 16. A tainted read from a non-LLM `ExternalUntrusted` caller is served, and marks only
+//!     its own Response: a clean human mutation succeeds, and a clean LLM agent applies two
+//!     mutations in a row with untainted Responses (decision 0007).
 //!
 //! `home.toml`, `rooms.toml` and `flows/*.toml` are machine-owned, and the store holds
 //! an exclusive lock on `<root>/.lock` for the Adapter's whole life, so these tests
@@ -1054,8 +1052,7 @@ async fn tainted_llm_agent_is_blocked_from_writing_config() {
     }
 
     // (b) The same tainted LLM caller may not read either: every Receive grant in the
-    // manifest declares `deny_tainted_llm`, because being delivered a tainted event
-    // session-taints the Adapter itself. The caller gets a denial or a bus Rejection —
+    // manifest declares `deny_tainted_llm`. The caller gets a denial or a bus Rejection,
     // never an adapter Response.
     {
         let rig = rig().await;
@@ -1325,19 +1322,15 @@ async fn a_clean_agent_can_still_mutate_after_a_tainted_llm_attempt() {
 }
 
 // ---------------------------------------------------------------------------
-// 4c. The residual `totem-core` gap: a non-LLM tainted delivery still taints
+// 4c. A non-LLM tainted read marks only its own answer
 // ---------------------------------------------------------------------------
 
-/// Pins a **known `totem-core` gap** and must be updated when core stops session-tainting a
-/// request handler merely for being delivered a Request.
-///
-/// `deny_tainted_llm` only covers tainted LLM callers. A tainted read from a non-LLM
-/// `ExternalUntrusted` principal is still delivered, and `totem-core`
-/// (`mark_session_tainted_if_non_human`) then session-taints the Adapter itself, so every
-/// Response and `config.changed@1` Fact it emits afterwards is stamped
-/// `tainted_by_external`. The consequences asserted here are what holds today.
+/// `deny_tainted_llm` only covers tainted LLM callers, so a tainted read from a non-LLM
+/// `ExternalUntrusted` principal is delivered and answered. `totem-core` carries the mark only
+/// through `caused_by` (decision 0007): the read's own Response is marked, and nothing the
+/// Adapter emits afterwards for anyone else is.
 #[tokio::test]
-async fn a_non_llm_tainted_delivery_still_taints_the_adapter_session() {
+async fn a_non_llm_tainted_read_never_marks_the_adapter_or_its_later_answers() {
     let rig = rig().await;
 
     let webhook = rig
@@ -1377,8 +1370,7 @@ async fn a_non_llm_tainted_delivery_still_taints_the_adapter_session() {
     read.provenance.tainted_by_external = true;
     read.provenance.llm_derived = false;
 
-    // Reads are allowed for a non-LLM tainted caller, so the Adapter serves it — and that
-    // delivery is what session-taints the Adapter.
+    // Reads are allowed for a non-LLM tainted caller, so the Adapter serves it.
     let response = rig
         .harness
         .bus()
@@ -1391,6 +1383,10 @@ async fn a_non_llm_tainted_delivery_still_taints_the_adapter_session() {
         "a non-LLM tainted read must be answered with a Response, got {:?}",
         response.kind
     );
+    assert!(
+        response.provenance.tainted_by_external,
+        "the answer to a tainted read is marked"
+    );
     let parsed: HomeGetResponse = parse(&response);
     assert!(
         parsed.ok,
@@ -1398,8 +1394,8 @@ async fn a_non_llm_tainted_delivery_still_taints_the_adapter_session() {
         parsed.error
     );
 
-    // (a) A clean HUMAN (root) mutation still succeeds: a Human session is never tainted,
-    // and the Adapter's own taint refusal only looks at the request's provenance.
+    // (a) A clean HUMAN (root) mutation succeeds: the Adapter's own taint refusal only looks
+    // at the request's provenance.
     let home_response: HomeSetResponse = parse(
         &send(
             &rig,
@@ -1421,12 +1417,9 @@ async fn a_non_llm_tainted_delivery_still_taints_the_adapter_session() {
     );
     assert!(rig.root.join("home.toml").is_file());
 
-    // (b) A clean LLM agent is locked out of configuration — but not by the Adapter's own
-    // taint refusal: an `LlmAgent` principal's events are always stamped `llm_derived`, so
-    // once its session is tainted `deny_tainted_llm` refuses delivery in core and the
-    // Adapter never sees the request. What happens instead is that the Adapter's tainted
-    // session stamps the Response to the agent's first mutation, which session-taints the
-    // agent, and every mutation after that is refused at the grant layer.
+    // (b) A clean LLM agent is not locked out: the earlier tainted read marked nothing about
+    // the Adapter, so its answers to the agent are unmarked and each mutation is judged on
+    // its own.
     let agent = rig
         .harness
         .register_principal(
@@ -1480,55 +1473,30 @@ async fn a_non_llm_tainted_delivery_still_taints_the_adapter_session() {
         request
     };
 
-    // The agent's session is still clean, so this mutation is delivered and applied — and
-    // the Response comes back stamped with the Adapter's session taint.
-    let first = rig
-        .harness
-        .bus()
-        .request(agent_request("agent-flow-1"))
-        .await
-        .expect("the agent's first mutation is answered");
-    assert!(
-        matches!(first.kind, EventKind::Response { .. }),
-        "the agent's first mutation must be answered with a Response, got {:?}",
-        first.kind
-    );
-    let first_parsed: FlowUpsertResponse = parse(&first);
-    assert!(
-        first_parsed.ok,
-        "a clean agent's first mutation is still applied: {:?}",
-        first_parsed.error
-    );
-    assert!(
-        first.provenance.tainted_by_external,
-        "the Adapter's tainted session must stamp every Response it emits: {:?}",
-        first.provenance
-    );
-    assert!(rig.root.join("flows/agent-flow-1.toml").is_file());
-
-    // Receiving that tainted Response session-taints the agent, so its next mutation is
-    // refused before the Adapter is called.
-    match rig
-        .harness
-        .bus()
-        .request(agent_request("agent-flow-2"))
-        .await
-    {
-        Err(CoreError::Denied(_)) => {}
-        Ok(event) => assert!(
-            matches!(event.kind, EventKind::Rejection { .. }),
-            "a mutation from the now-tainted agent must be refused, got {:?}",
-            event.kind
-        ),
-        Err(other) => {
-            panic!("a mutation from the now-tainted agent must be refused, got error {other}")
-        }
+    for id in ["agent-flow-1", "agent-flow-2"] {
+        let answer = rig
+            .harness
+            .bus()
+            .request(agent_request(id))
+            .await
+            .expect("the agent's mutation is answered");
+        assert!(
+            matches!(answer.kind, EventKind::Response { .. }),
+            "{id}: the agent's mutation must be answered with a Response, got {:?}",
+            answer.kind
+        );
+        let parsed: FlowUpsertResponse = parse(&answer);
+        assert!(parsed.ok, "{id}: a clean agent's mutation is applied: {:?}", parsed.error);
+        assert!(
+            !answer.provenance.tainted_by_external,
+            "{id}: an earlier tainted read must not mark a later answer: {:?}",
+            answer.provenance
+        );
     }
-    assert!(!rig.root.join("flows/agent-flow-2.toml").exists());
     assert_eq!(
         flow_files(&rig.root),
-        vec!["agent-flow-1.toml".to_string()],
-        "only the first agent mutation may have been written"
+        vec!["agent-flow-1.toml".to_string(), "agent-flow-2.toml".to_string()],
+        "both agent mutations are written"
     );
 
     rig.harness.shutdown();

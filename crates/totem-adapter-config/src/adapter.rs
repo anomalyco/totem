@@ -77,27 +77,13 @@
 //! non-causal root Fact: an intermediate revision whose Fact was lost is **not**
 //! re-announced.
 //!
-//! # Session taint, and the residual gap
+//! # Taint
 //!
-//! `totem-core` marks any non-Human subscriber's session tainted when a tainted event is
-//! enqueued to it (`EventBus::mark_session_tainted_if_non_human`), and that taint is sticky
-//! until a Human clears it. Serving a tainted read therefore taints **this Adapter's own
-//! session**, and everything the Adapter then emits — Responses and `config.changed@1`
-//! Facts — is stamped `tainted_by_external`, which in turn session-taints every non-Human
-//! recipient and gets that recipient's next mutation denied by core or refused here.
-//!
-//! That is why the manifest declares `deny_tainted_llm` on **every** `Receive` grant it
-//! holds, reads included: `totem-core` refuses to deliver an
-//! `llm_derived && tainted_by_external` Request to this Adapter at all, so a tainted LLM
-//! agent can no longer poison the Adapter's session through a read.
-//!
-//! The residual gap needs a `totem-core` change and is **not** closed here: a non-LLM
-//! `ExternalUntrusted` caller is not covered by `deny_tainted_llm` and its reads are still
-//! served, and a Request whose causal parent was evicted from the causality ring is stamped
-//! tainted by core before the Adapter ever sees it. Either one still session-taints the
-//! Adapter. The real fix belongs in `totem-core`: a request handler must not be
-//! session-tainted merely for being delivered a Request, because taint already propagates
-//! causally through `caused_by`.
+//! `totem-core` carries taint only through `caused_by` (decision 0007): serving a tainted read
+//! marks that read's Response, and nothing else this Adapter emits afterwards. The manifest
+//! still declares `deny_tainted_llm` on **every** `Receive` grant it holds, reads included, so
+//! `totem-core` refuses to deliver an `llm_derived && tainted_by_external` Request to this
+//! Adapter at all.
 //!
 //! # Grants and the Critical mutation schemas
 //!
@@ -290,8 +276,7 @@ impl ConfigAdapter {
     /// everything it accepts. All nine `Receive` grants — the eight request schemas plus the
     /// `config.changed@1` grant the restart path needs — declare `deny_tainted_llm`, so
     /// `totem-core` refuses to deliver an `llm_derived && tainted_by_external` event to this
-    /// Adapter at all: serving a tainted read would session-taint the Adapter (see the
-    /// module documentation), and that must not be reachable from a tainted LLM caller. The
+    /// Adapter at all (see the module documentation). The
     /// `Emit` and `RegisterSchema` grants are unconstrained. The sandbox declares no network
     /// egress, no hardware and no direct secrets: the Adapter only touches its own
     /// configuration root.
@@ -334,8 +319,7 @@ impl ConfigAdapter {
                     GrantEffect::Allow,
                     PrincipalId::root(),
                 )
-                // Reads included: a tainted LLM agent must never reach this Adapter at all,
-                // because being delivered a tainted event session-taints the Adapter.
+                // Reads included: a tainted LLM agent must never reach this Adapter at all.
                 .with_constraints(GrantConstraints {
                     deny_tainted_llm: true,
                     ..GrantConstraints::default()

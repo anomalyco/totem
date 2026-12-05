@@ -127,7 +127,6 @@ fn shell_modules_route_their_decisions_through_the_pure_core() {
         "kernel::for_each_delivery",
         "kernel::for_each_request_delivery",
         "kernel::enforce_causality_and_provenance",
-        "kernel::taints_session",
         "kernel::prepare_dispatched_copy",
         "kernel::decide_response_delivery",
         "kernel::decide_retained_update",
@@ -142,7 +141,6 @@ fn shell_modules_route_their_decisions_through_the_pure_core() {
         "kernel::check_pending_request_cap",
         "kernel::authorize_mount",
         "kernel::authorize_register_schema",
-        "kernel::authorize_clear_taint",
         "kernel::build_synthetic_rejection",
         "kernel::build_system_event",
         // orchestration decisions that used to live inline in the shell
