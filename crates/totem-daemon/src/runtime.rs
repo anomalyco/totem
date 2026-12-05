@@ -716,6 +716,13 @@ impl IntegrationRuntime {
         retired_owners
     }
 
+    /// Moves what each switch, number, choice, counter or timer in the hub held to the path a
+    /// rename in its settings gives it (`(from, to)`), while the helpers integration is stopped.
+    pub(crate) fn carry_helper_state(&self, moved: &[(String, String)]) {
+        let file = self.config().daemon.data_dir.join(HELPERS_STATE_FILE);
+        totem_adapter_helpers::store::HelperStore::open(file).carry(moved);
+    }
+
     /// The primary paths of every device integration `id` has, mounted now or remembered
     /// from an earlier start.
     pub(crate) fn device_paths(&self, id: &str) -> Vec<String> {

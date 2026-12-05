@@ -92,6 +92,19 @@ pub(crate) fn set_layout(rooms: &mut RoomsConfig, layout: &HomeLayout) {
     rooms.device_names = layout.device_names.clone();
 }
 
+/// The path `path` has once each segment named `from` in `renames` is named `to` instead.
+pub(crate) fn renamed_path(path: &str, renames: &[(String, String)]) -> String {
+    let mut renamed = path.to_owned();
+    for (from, to) in renames {
+        renamed = renamed
+            .split('/')
+            .map(|segment| if segment == from { to.as_str() } else { segment })
+            .collect::<Vec<_>>()
+            .join("/");
+    }
+    renamed
+}
+
 /// Carries what the person set for devices renamed in their integration's settings: each of
 /// `paths` (the integration's devices) with a segment named `from` in `renames` is the same
 /// device at the path with `to` instead, so its room and the name the person gave it move
@@ -99,14 +112,7 @@ pub(crate) fn set_layout(rooms: &mut RoomsConfig, layout: &HomeLayout) {
 pub(crate) fn carry_renamed(layout: &mut HomeLayout, paths: &[String], renames: &[(String, String)]) -> bool {
     let mut moved = false;
     for path in paths {
-        let mut renamed = path.clone();
-        for (from, to) in renames {
-            renamed = renamed
-                .split('/')
-                .map(|segment| if segment == from { to.as_str() } else { segment })
-                .collect::<Vec<_>>()
-                .join("/");
-        }
+        let renamed = renamed_path(path, renames);
         if renamed == *path {
             continue;
         }

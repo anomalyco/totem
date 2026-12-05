@@ -1008,6 +1008,7 @@ impl Inner {
         values: &Validated,
         handles: &BTreeMap<String, String>,
         enabled: bool,
+        moved: &[(String, String)],
     ) -> AdminResult<IntegrationChangeResponse> {
         let id = static_id(spec.id).ok_or_else(unknown_integration)?;
         let current = self.runtime.config();
@@ -1036,6 +1037,11 @@ impl Inner {
         }
         managed::write_file(&current.daemon.data_dir, id, &contents).map_err(internal)?;
         self.runtime.stop(id).await;
+        // A switch in the hub renamed in these settings keeps what it held: moved while the
+        // integration is stopped, so it starts with it under the new path.
+        if id == "helpers" && !moved.is_empty() {
+            self.runtime.carry_helper_state(moved);
+        }
         // Whatever it mounted goes with it: a device the new settings leave out (or rename)
         // is not left listed, and a turned-off integration lists nothing. The devices that
         // stay mount again with the same ids when it starts.
@@ -1196,7 +1202,7 @@ impl Inner {
             return Err(vault_off());
         }
         let handles = self.secret_handles(&spec, &validated, &BTreeMap::new())?;
-        let result = self.apply(&mut books, &spec, &validated, &handles, true).await;
+        let result = self.apply(&mut books, &spec, &validated, &handles, true, &[]).await;
         if result.is_err() {
             self.forget_secrets(spec.id, &handles, &BTreeMap::new());
         }
@@ -1266,6 +1272,12 @@ impl Inner {
         let carried = self.carry_secrets(&spec, &renames, &saved_handles, &validated)?;
         // The renamed devices' paths before the change, while the integration still has them.
         let device_paths = if renames.is_empty() { Vec::new() } else { self.runtime.device_paths(id) };
+        let pairs: Vec<(String, String)> = renames.iter().map(|r| (r.from.clone(), r.to.clone())).collect();
+        let moved: Vec<(String, String)> = device_paths
+            .iter()
+            .map(|path| (path.clone(), crate::rooms::renamed_path(path, &pairs)))
+            .filter(|(from, to)| from != to)
+            .collect();
         let handles = if submitted.is_empty() && request.clear_secrets.is_empty() {
             saved.handles.clone()
         } else {
@@ -1279,7 +1291,7 @@ impl Inner {
                 }
             }
         };
-        let response = match self.apply(&mut books, &spec, &validated, &handles, enabled).await {
+        let response = match self.apply(&mut books, &spec, &validated, &handles, enabled, &moved).await {
             Ok(response) => response,
             Err(problem) => {
                 // The saved settings still name the old copies; drop the new ones.
@@ -1640,7 +1652,7 @@ impl Inner {
                         code: problem.code,
                         message: problem.message,
                     }),
-                    Ok(()) => match self.apply(&mut books, &spec, &values, &handles, true).await {
+                    Ok(()) => match self.apply(&mut books, &spec, &values, &handles, true, &[]).await {
                         Ok(added) => Ok(from_wire(&added.integration)),
                         Err(problem) => {
                             self.forget_secrets(integration, &handles, &BTreeMap::new());

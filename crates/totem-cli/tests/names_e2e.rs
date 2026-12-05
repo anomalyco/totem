@@ -142,6 +142,7 @@ async fn a_typed_name_is_kept_exactly_and_follows_its_device_through_a_rename() 
     hub.ok(&["--json", "rooms", "add", "Kitchen"]).await;
     hub.ok(&["--json", "devices", "move", "Bob's lamp", "--to", "Kitchen"]).await;
     hub.ok(&["--json", "devices", "rename", "Café", "--to", "Espresso"]).await;
+    hub.ok(&["--json", "on", "Bob's lamp"]).await;
     hub.ok(&[
         "--json", "integrations", "change", "helpers",
         "--set", "switches.1.name=Bob's reading lamp",
@@ -153,4 +154,13 @@ async fn a_typed_name_is_kept_exactly_and_follows_its_device_through_a_rename() 
         &[("Bob's reading lamp", Some("Kitchen")), ("Espresso", None), ("غرفة النوم", None), ("客厅", None)],
     )
     .await;
+    // A switch in the hub keeps its state through the rename: the lamp that was on is on.
+    let listed = hub.ok(&["--json", "devices"]).await;
+    let lamp = listed["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|device| device["name"] == "Bob's reading lamp")
+        .unwrap_or_else(|| panic!("{listed}"));
+    assert_eq!(lamp["state"]["on"], Value::Bool(true), "{lamp}");
 }

@@ -123,6 +123,26 @@ impl HelperStore {
         }
     }
 
+    /// Moves the value kept for each helper renamed from one path to another (`(from, to)`),
+    /// writing the store when that changed anything. A helper renamed in its settings is the
+    /// same helper: a switch that was on stays on. A value already kept at `to` is not replaced.
+    pub fn carry(&self, renamed: &[(String, String)]) {
+        let mut saved = self.saved.lock();
+        let mut moved = false;
+        for (from, to) in renamed {
+            if from == to || saved.contains_key(to) {
+                continue;
+            }
+            if let Some(value) = saved.remove(from) {
+                saved.insert(to.clone(), value);
+                moved = true;
+            }
+        }
+        if moved {
+            self.write_locked(&saved);
+        }
+    }
+
     /// Writes `saved` to the file, while the caller holds the store's lock.
     fn write_locked(&self, saved: &BTreeMap<String, Value>) {
         let Some(file) = &self.file else {
@@ -227,6 +247,27 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn a_renamed_helper_keeps_its_value_under_its_new_path() {
+        let scratch = Scratch::new("carry");
+        let store = HelperStore::open(scratch.file());
+        store.save("/helpers/bob-s-lamp", json!({ "on": true }));
+        store.save("/helpers/visits", json!({ "value": 3 }));
+        store.save("/helpers/taken", json!({ "value": 1 }));
+        store.carry(&[
+            ("/helpers/bob-s-lamp".to_owned(), "/helpers/bob-s-reading-lamp".to_owned()),
+            ("/helpers/visits".to_owned(), "/helpers/taken".to_owned()),
+        ]);
+        drop(store);
+
+        let again = HelperStore::open(scratch.file());
+        assert_eq!(again.saved("/helpers/bob-s-lamp"), None);
+        assert_eq!(again.saved("/helpers/bob-s-reading-lamp"), Some(json!({ "on": true })));
+        // A value already kept at the new path is never replaced.
+        assert_eq!(again.saved("/helpers/taken"), Some(json!({ "value": 1 })));
+        assert_eq!(again.saved("/helpers/visits"), Some(json!({ "value": 3 })));
     }
 
     #[test]
