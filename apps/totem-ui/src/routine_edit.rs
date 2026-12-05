@@ -5,7 +5,7 @@
 //!
 //! [`update`] is the only entry point; `state.rs` forwards [`RoutineMsg`]s here.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rune::TextEdit;
 use serde_json::{Value, json};
@@ -42,6 +42,11 @@ pub struct RoutineUi {
     pub recapture_armed: bool,
     /// Routines asked to run and not answered yet: id, and whether conditions were checked.
     pub running: Vec<(String, bool)>,
+    /// Renamed routines sent to the hub under their new id: new id to old id.
+    pub renames: BTreeMap<String, String>,
+    /// Old ids of renamed routines the hub has under their new id, being removed: old id to
+    /// new id.
+    pub retiring: BTreeMap<String, String>,
 }
 
 /// One open question on a sentence proposal, with the answers a person can tap.
@@ -395,7 +400,6 @@ pub fn proposal_from(
     RoutineProposal {
         items: diff_routine(draft, &candidate, &Default::default()),
         candidate,
-        name_hint: outcome.routine.name_hint.clone(),
         unresolved: outcome.unresolved,
         questions: outcome.questions.into_iter().map(ProposalQuestion::from).collect(),
         parsed_actions,

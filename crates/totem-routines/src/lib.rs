@@ -18,6 +18,7 @@ pub mod names;
 pub mod payload;
 pub mod reader;
 pub mod rooms;
+pub mod routine_name;
 pub mod spec;
 pub mod thing;
 pub mod wire;

@@ -24,6 +24,8 @@ pub mod routine_choices;
 pub mod routine_edit;
 #[cfg(test)]
 mod routine_flow_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod sequence_tests;
 pub use totem_routines::model as routine_model;
 pub mod routine_snaps;
 pub use totem_routines::wire as routine_wire;
@@ -206,6 +208,8 @@ pub const SCENES: &[SceneEntry] = &[
     ("home-lock-confirm-dark", |s| {
         demo_scene(s, ColorScheme::Dark);
         s.section = Section::Home;
+        // The lock's room, so the confirm is on screen rather than below the fold.
+        s.selected_room = s.room_key_for("Entry");
         let _ = update(
             s,
             Msg::ArmLockConfirm {

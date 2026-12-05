@@ -1022,7 +1022,7 @@ fn describe(
                 parts.push(format!("Now {}", format::temp(c, unit)));
             }
             if let Some(h) = t.humidity {
-                parts.push(format::percent(h));
+                parts.push(format!("{} humidity", format::percent(h)));
             }
             match (t.mode, &t.other_mode, &t.action) {
                 (Some(ThermoMode::Off), _, _) => parts.push("Off".to_owned()),
@@ -1304,7 +1304,7 @@ fn sensor_readings(f: &DeviceFacts<'_>) -> (Vec<String>, Option<Alert>) {
     }
     if let Some(h) = f64_at(f.get("humidity@1"), "percent").or_else(|| f64_at(weather, "humidity_pct"))
     {
-        parts.push(format::percent(h));
+        parts.push(format!("{} humidity", format::percent(h)));
     }
     if let Some(l) = f64_at(f.get("illuminance@1"), "lux") {
         parts.push(format::lux(l));
@@ -1448,7 +1448,7 @@ mod tests {
         .view("Porch");
         assert_eq!(
             room.readout.as_deref(),
-            Some("Motion, vacant, 21.4°C, 46%, 320 lx")
+            Some("Motion, vacant, 21.4°C, 46% humidity, 320 lx")
         );
     }
 
@@ -1583,7 +1583,7 @@ mod tests {
                 }),
             )
             .view("Upstairs");
-        assert_eq!(nest.subtitle.as_deref(), Some("Now 22.0°C, 41%, idle"));
+        assert_eq!(nest.subtitle.as_deref(), Some("Now 22.0°C, 41% humidity, idle"));
         let Detail::Thermostat(t) = nest.detail else {
             panic!()
         };
@@ -1601,7 +1601,7 @@ mod tests {
         );
         hk.unit = TempUnit::Fahrenheit;
         let hk = hk.view("Den");
-        assert_eq!(hk.subtitle.as_deref(), Some("Now 70°F, 38%, auto"));
+        assert_eq!(hk.subtitle.as_deref(), Some("Now 70°F, 38% humidity, auto"));
         let Detail::Thermostat(t) = hk.detail else {
             panic!()
         };

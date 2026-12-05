@@ -96,7 +96,8 @@ impl IntegrationStatus {
         let mut status: Self = serde_json::from_value(payload).ok()?;
         status.message = status
             .message
-            .and_then(|m| crate::hub_error::plain_server_message(&m));
+            .and_then(|m| crate::hub_error::plain_server_message(&m))
+            .map(|m| split_reason(&m));
         Some(status)
     }
 
@@ -139,6 +140,23 @@ impl IntegrationStatus {
             (None, Some(retry)) => Some(retry),
             _ => None,
         }
+    }
+}
+
+/// "1 of 2 devices is not answering: could not connect: ..." as two sentences: how many are
+/// not answering, then why.
+fn split_reason(message: &str) -> String {
+    const LEAD: &str = " not answering: ";
+    match message.split_once(LEAD) {
+        Some((count, reason)) if !reason.trim().is_empty() => {
+            let mut chars = reason.trim().chars();
+            let reason: String = chars
+                .next()
+                .map(|first| first.to_uppercase().chain(chars).collect())
+                .unwrap_or_default();
+            format!("{count} not answering. {reason}")
+        }
+        _ => message.to_owned(),
     }
 }
 
@@ -345,7 +363,14 @@ mod tests {
             "message": "1 of 2 devices is not answering: Could not connect" }));
         assert_eq!(partly.health(), Health::PartlyWorking);
         assert_eq!(partly.health().label(), "Partly working");
-        assert_eq!(partly.detail(0).as_deref(), Some("1 of 2 devices is not answering: Could not connect."));
+        assert_eq!(partly.detail(0).as_deref(), Some("1 of 2 devices is not answering. Could not connect."));
+        // The hub's own words (integrations-health-dark): one sentence per thought.
+        let hub = read(json!({ "name": "Shelly", "state": "running",
+            "message": "1 of 2 devices is not answering: could not connect: the device did not answer in time" }));
+        assert_eq!(
+            hub.detail(0).as_deref(),
+            Some("1 of 2 devices is not answering. Could not connect: the device did not answer in time.")
+        );
         let fine = read(json!({ "state": "running", "retry_at_ms": 30_000 }));
         assert_eq!(fine.detail(0), None, "working says nothing more");
         for (state, word) in [("starting", "Starting"), ("running", "Working"), ("failed", "Not working"),

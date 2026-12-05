@@ -629,43 +629,10 @@ impl RoutineSpec {
         sentence
     }
 
-    /// Auto-suggested routine title when the user leaves the name blank.
+    /// The name a routine gets when the person leaves the name blank (see
+    /// [`crate::routine_name::routine_name`]).
     pub fn suggested_name(&self) -> String {
-        if matches!(self.trigger_kind, TriggerKind::Device | TriggerKind::Presence)
-            && self.subject.is_some()
-        {
-            return self.trigger_summary();
-        }
-        let target = if self.target.trim().is_empty() {
-            "Routine".to_owned()
-        } else {
-            self.target.clone()
-        };
-        match (self.trigger_kind, self.action_kind) {
-            (TriggerKind::Sunset, ActionKind::Light) if self.turn_on => {
-                format!("{} at sunset", self.target)
-            }
-            (TriggerKind::Sunrise, ActionKind::Light) => {
-                format!("{} at sunrise", self.target)
-            }
-            (_, ActionKind::Wait | ActionKind::Notify) => {
-                format!("{} routine", self.trigger_kind.label())
-            }
-            (TriggerKind::TimeOfDay, ActionKind::Light) if !self.turn_on => {
-                format!(
-                    "{} off at {}",
-                    self.target,
-                    format_time_12h(self.time_hour, self.time_minute)
-                )
-            }
-            (TriggerKind::Motion, ActionKind::Light) if self.turn_on => {
-                format!("{} on motion", self.target)
-            }
-            (TriggerKind::VacantFor, ActionKind::Light) if !self.turn_on => {
-                format!("{} off after {} min vacant", self.target, self.vacant_minutes)
-            }
-            _ => format!("{target}, {}", lowercase_first(&self.trigger_summary())),
-        }
+        crate::routine_name::routine_name(self)
     }
 }
 

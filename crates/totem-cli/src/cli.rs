@@ -293,6 +293,10 @@ pub enum RoutinesCommand {
         #[arg(required = true, num_args = 1.., value_name = "SENTENCE")]
         sentence: Vec<String>,
 
+        /// Its name; without it, the routine is named from what it does
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+
         /// Save it without asking
         #[arg(long)]
         yes: bool,

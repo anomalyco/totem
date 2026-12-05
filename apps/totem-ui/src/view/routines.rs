@@ -24,7 +24,7 @@ use crate::state::{
 };
 use crate::view::controls::pill_action_button_compact;
 use crate::view::{
-    GUTTER, error_banner, ty_device_title, ty_mono_sm, ty_mono_strong, ty_overline,
+    error_banner, ty_device_title, ty_mono_sm, ty_mono_strong, ty_overline,
     ty_section_title, workspace_header,
 };
 
@@ -68,7 +68,7 @@ fn routines_body(s: &State, body: El) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .px(GUTTER)
+        .px(super::page_gutter())
         .py(20.0);
     if !builder_open {
         pane = pane.scroll(ScrollSpec::default());
@@ -170,13 +170,14 @@ fn routines_tabs(s: &State, k: &Kit) -> El {
 fn status_strip(s: &State, k: &Kit) -> El {
     let live = s.routines_live && s.connection.is_connected();
 
-    row()
+    // Where the list is from, then, on a line of its own, what just happened: one muted
+    // label and one sentence the person reads, never run together.
+    col()
         .key("routines-status-strip")
         .w_full()
-        .px(GUTTER)
+        .px(super::page_gutter())
         .py(7.0)
-        .center_y()
-        .gap(8.0)
+        .gap(4.0)
         .child(
             text(if s.preview_mode {
                 "Sample routines and scenes in the demo home"
@@ -192,20 +193,12 @@ fn status_strip(s: &State, k: &Kit) -> El {
             .color(k.c.text_muted),
         )
         .children(s.routines_status.as_deref().map(|status| {
-            row()
-                .key("routines-status-note")
-                .center_y()
-                .gap(8.0)
-                .min_w(0.0)
-                .child(
-                    text(status)
-                        .key("routines-status-text")
-                        .font(k.ty.text_xsmall)
-                        .color(k.c.text_muted)
-                        .min_w(0.0)
-                        .truncate()
-                        .shrink(),
-                )
+            text(status)
+                .key("routines-status-text")
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_base)
+                .w_full()
+                .wrap()
         }))
 }
 

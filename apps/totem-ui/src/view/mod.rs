@@ -32,6 +32,14 @@ pub(super) const RAIL_WIDTH: f32 = 224.0;
 pub(super) const HEADER_HEIGHT: f32 = 52.0;
 pub(super) const INSPECTOR_WIDTH: f32 = 388.0;
 pub(super) const GUTTER: f32 = 28.0;
+/// The side margin of a narrow window, its header's and its pages' alike.
+pub(super) const NARROW_GUTTER: f32 = 14.0;
+
+/// The side margin of a page: [`GUTTER`], or [`NARROW_GUTTER`] in a narrow window, so the
+/// content lines up with the header above it.
+pub(super) fn page_gutter() -> f32 {
+    if is_narrow() { NARROW_GUTTER } else { GUTTER }
+}
 
 /// Top inset reserved for the macOS window controls.
 ///
@@ -908,7 +916,7 @@ fn compact_header(k: &Kit, chrome: Chrome, title: &str, trailing: El) -> El {
         .w_full()
         .h(44.0 + TITLEBAR_INSET)
         .pt(TITLEBAR_INSET)
-        .px(14.0)
+        .px(NARROW_GUTTER)
         .center_y()
         .justify_between()
         .window_drag()
@@ -986,7 +994,7 @@ fn compact_header(k: &Kit, chrome: Chrome, title: &str, trailing: El) -> El {
                 .key("compact-title-row")
                 .w_full()
                 .h(40.0)
-                .px(14.0)
+                .px(NARROW_GUTTER)
                 .center_y()
                 .child(title_el),
         )
@@ -995,7 +1003,7 @@ fn compact_header(k: &Kit, chrome: Chrome, title: &str, trailing: El) -> El {
             row()
                 .key("compact-controls-row")
                 .w_full()
-                .px(14.0)
+                .px(NARROW_GUTTER)
                 .pb(10.0)
                 .center_y()
                 .flex_wrap()
@@ -1040,7 +1048,7 @@ fn offline_banner(s: &State, k: &Kit) -> Option<El> {
             .child(
                 row()
                     .w_full()
-                    .px(GUTTER)
+                    .px(page_gutter())
                     .py(10.0)
                     .center_y()
                     .justify_between()
@@ -1093,7 +1101,7 @@ fn error_strip(k: &Kit, msg: &str) -> El {
         .child(
             row()
                 .w_full()
-                .px(GUTTER)
+                .px(page_gutter())
                 .py(8.0)
                 .center_y()
                 .justify_between()

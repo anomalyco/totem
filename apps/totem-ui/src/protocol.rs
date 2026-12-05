@@ -57,18 +57,30 @@ pub fn is_management_traffic(path: &str, schema: &str) -> bool {
     on_management_thing && (schema.starts_with("flow.") || schema.starts_with("scene."))
 }
 
-/// Plain-English label for a versioned schema name (`thermostat@1` -> `"Thermostat"`).
+/// Plain-English label for a versioned schema name (`thermostat@1` -> `"Thermostat"`,
+/// `grant.ask@1` -> `"Approval request"`): no version number, and the words a person uses
+/// rather than the hub's internal ones.
 pub fn human_schema_label(schema: &str) -> String {
-    let words: Vec<String> = schema
-        .split(['@', '.', '_', '-'])
+    let base = schema.split('@').next().unwrap_or_default();
+    let words: Vec<&str> = base
+        .split(['.', '_', '-'])
         .filter(|part| !part.is_empty())
-        .map(title_case_word)
+        .map(|part| match part {
+            "grant" => "approval",
+            "ask" => "request",
+            "adapter" => "integration",
+            "thing" => "device",
+            "bus" => "hub",
+            other => other,
+        })
         .collect();
-    if words.is_empty() {
-        "Update".to_owned()
-    } else {
-        words.join(" ")
-    }
+    let Some((first, rest)) = words.split_first() else {
+        return "Update".to_owned();
+    };
+    std::iter::once(title_case_word(first))
+        .chain(rest.iter().map(|word| word.to_ascii_lowercase()))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Response returned by `GET /v1/paths`.
@@ -607,4 +619,19 @@ pub fn format_wrapped_json(value: &Value, max_cols: usize) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::human_schema_label;
+
+    #[test]
+    fn a_message_type_reads_as_words_without_its_version_or_internal_names() {
+        // Seen in Activity > Technical details as "grant.ask@1 (Grant Ask 1)".
+        assert_eq!(human_schema_label("grant.ask@1"), "Approval request");
+        assert_eq!(human_schema_label("thermostat@1"), "Thermostat");
+        assert_eq!(human_schema_label("switch.request@1"), "Switch request");
+        assert_eq!(human_schema_label("adapter.health@1"), "Integration health");
+        assert_eq!(human_schema_label("@2"), "Update");
+    }
 }

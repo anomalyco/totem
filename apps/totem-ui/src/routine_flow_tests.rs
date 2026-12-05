@@ -30,8 +30,11 @@ fn connected() -> State {
 }
 
 fn hub_answer(schema: &str, payload: Value) -> Msg {
+    // Every answer is its own event: the app drops an event id it has already seen.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Msg::EventReceived(Box::new(Event {
-        id: "0196a1ee-0000-7000-8000-0000000000e1".to_owned(),
+        id: format!("0196a1ee-0000-7000-8000-{n:012x}"),
         thing_id: ThingId {
             id: "0196a100-0000-7000-8000-0000000000f1".to_owned(),
             generation: 1,
@@ -605,4 +608,99 @@ fn what_the_hub_cannot_run_is_still_refused_with_a_sentence() {
         "{:?}",
         proposal.questions
     );
+}
+
+fn hub_lists(s: &mut State, specs: Vec<Value>) {
+    let _ = update(
+        s,
+        hub_answer(
+            crate::protocol::FLOW_LIST_RESPONSE_SCHEMA,
+            json!({ "ok": true, "flows": specs }),
+        ),
+    );
+}
+
+#[test]
+fn a_routine_from_a_sentence_is_named_from_what_it_does_and_keeps_that_name() {
+    let mut s = connected();
+    let _ = update(&mut s, Msg::OpenNewRoutine);
+    propose(&mut s, "At sunset, turn on Studio Desk Lamp");
+    let _ = update(&mut s, Msg::ApplyRoutineProposal);
+    // The name field is left for the person; what it will be called shows as its placeholder.
+    assert_eq!(s.routine_builder.name.text, "");
+    assert_eq!(s.routine_builder.spec.suggested_name(), "Studio desk lamp at sunset");
+    let spec = upsert_spec(&update(&mut s, Msg::SaveRoutine));
+    assert_eq!(spec["id"], "flow-studio-desk-lamp-at-sunset");
+    assert_eq!(s.flows.last().map(|f| f.name.as_str()), Some("Studio desk lamp at sunset"));
+    // The hub keeps no name: the list it sends back reads the same name from the id.
+    hub_lists(&mut s, vec![spec]);
+    assert_eq!(s.flows[0].name, "Studio desk lamp at sunset");
+}
+
+#[test]
+fn renaming_a_routine_saves_it_under_the_new_name_and_then_retires_the_old_one() {
+    let mut s = connected();
+    let _ = update(&mut s, Msg::OpenNewRoutine);
+    propose(&mut s, "At sunset, turn on Studio Desk Lamp");
+    let _ = update(&mut s, Msg::ApplyRoutineProposal);
+    let spec = upsert_spec(&update(&mut s, Msg::SaveRoutine));
+    hub_lists(&mut s, vec![spec]);
+    let old = "flow-studio-desk-lamp-at-sunset";
+
+    let _ = update(&mut s, Msg::EditRoutine(old.to_owned()));
+    assert_eq!(s.routine_builder.name.text, "Studio desk lamp at sunset");
+    s.routine_builder.name = TextEdit::new("Desk lamp at dusk");
+    let renamed = upsert_spec(&update(&mut s, Msg::SaveRoutine));
+    assert_eq!(renamed["id"], "flow-desk-lamp-at-dusk");
+    assert_eq!(s.flows.len(), 1, "one row while the hub saves it: {:?}", s.flows);
+    assert_eq!(s.flows[0].name, "Desk lamp at dusk");
+
+    // Only once the hub has the new one is the old one removed.
+    let effects = update(
+        &mut s,
+        hub_answer(
+            FLOW_UPSERT_RESPONSE_SCHEMA,
+            json!({ "ok": true, "id": "flow-desk-lamp-at-dusk" }),
+        ),
+    );
+    match effects.as_slice() {
+        [Effect::SendManagementRequest { body }] => {
+            assert_eq!(body.schema, crate::protocol::FLOW_REMOVE_REQUEST_SCHEMA);
+            assert_eq!(body.payload["id"], old);
+        }
+        other => panic!("expected the old routine to be removed, got {other:?}"),
+    }
+    let _ = update(
+        &mut s,
+        hub_answer(
+            crate::protocol::FLOW_REMOVE_RESPONSE_SCHEMA,
+            json!({ "ok": true, "id": old }),
+        ),
+    );
+    assert_eq!(s.routines_status.as_deref(), Some("Desk lamp at dusk is saved on your hub."));
+    assert_eq!(s.flows.len(), 1);
+}
+
+#[test]
+fn a_rename_the_hub_refuses_puts_the_old_routine_back() {
+    let mut s = connected();
+    let _ = update(&mut s, Msg::OpenNewRoutine);
+    propose(&mut s, "At sunset, turn on Studio Desk Lamp");
+    let _ = update(&mut s, Msg::ApplyRoutineProposal);
+    let spec = upsert_spec(&update(&mut s, Msg::SaveRoutine));
+    hub_lists(&mut s, vec![spec]);
+    let _ = update(&mut s, Msg::EditRoutine("flow-studio-desk-lamp-at-sunset".to_owned()));
+    s.routine_builder.name = TextEdit::new("Desk lamp at dusk");
+    let _ = upsert_spec(&update(&mut s, Msg::SaveRoutine));
+    let effects = update(
+        &mut s,
+        hub_answer(
+            FLOW_UPSERT_RESPONSE_SCHEMA,
+            json!({ "ok": false, "id": "flow-desk-lamp-at-dusk", "error": "no" }),
+        ),
+    );
+    assert!(effects.is_empty(), "{effects:?}");
+    let ids: Vec<&str> = s.flows.iter().map(|f| f.id.as_str()).collect();
+    assert_eq!(ids, ["flow-studio-desk-lamp-at-sunset"]);
+    assert_eq!(s.flows[0].name, "Studio desk lamp at sunset");
 }
