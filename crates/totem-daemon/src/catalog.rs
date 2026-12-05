@@ -719,11 +719,18 @@ const SOLAR_ITEMS: &[FieldSpec] = &[
 const EV_ITEMS: &[FieldSpec] = &[
     DEVICE_NAME,
     host("Address", "The charger's address, for example 192.168.1.75."),
+    text(
+        "username",
+        "User name",
+        "Only if the charger's web page asks you to sign in. It is usually admin.",
+    )
+    .feeds_secret(),
     secret(
         "password",
         "Password",
-        "Only if the charger's web page has a password. Saved in the hub's vault.",
-    ),
+        "Only if the charger's web page asks you to sign in. Saved in the hub's vault.",
+    )
+    .sealed(Seal::WithUser("username")),
 ];
 
 const IRRIGATION_ITEMS: &[FieldSpec] = &[
@@ -3181,6 +3188,31 @@ mod tests {
         let ha = check("ha_bridge", json!({"host":"192.168.1.40","token":"t","watch_only":false})).unwrap();
         let forced = build_section("ha_bridge", &ha, &handles_for("ha_bridge", &ha), true, &ctx(true)).unwrap();
         assert_eq!(forced["read_only"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn an_ev_charger_form_asks_for_the_user_name_and_password_its_web_page_needs() {
+        // The charger's web page signs in with a user name and a password; the form asks for
+        // each in its own field and seals them as the pair the integration reads.
+        let ev = spec("ev").unwrap();
+        let user = ev.field_at("devices.driveway.username").expect("a user name field");
+        assert_eq!(user.kind, FieldKind::Text);
+        assert!(user.feeds_secret, "the user name is kept with the password, not in the file");
+        let checked = check(
+            "ev",
+            json!({"devices": [{"name": "Driveway", "host": "192.168.1.75", "username": "admin", "password": "evpass"}]}),
+        )
+        .unwrap();
+        let sealed = secret_value(&ev, "devices.driveway.password", &checked).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&sealed).unwrap(),
+            json!({"username": "admin", "password": "evpass"})
+        );
+        // A password on its own is asked to come with its user name, before anything is saved.
+        let half = check("ev", json!({"devices": [{"name": "Driveway", "host": "192.168.1.75", "password": "evpass"}]}));
+        assert_eq!(half.unwrap_err().field, "devices.0.username");
+        // A charger with no password needs neither.
+        assert!(check("ev", sample("ev")).unwrap().secrets.is_empty());
     }
 
     #[test]

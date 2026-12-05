@@ -61,6 +61,16 @@ impl SdkError {
         }
     }
 
+    /// An error already worded for the person who owns the device: the hub shows `message` as
+    /// written when the integration cannot start or reach its device.
+    ///
+    /// Use it for a reason the person can act on (a sign-in that is missing, a key in a form
+    /// the device cannot use); say what is wrong and what to do, in the hub's own words, and
+    /// never include a secret.
+    pub fn for_people(message: impl Into<String>) -> Self {
+        Self::Core(CoreError::Adapter(message.into()))
+    }
+
     /// Returns a concise machine-readable error code for correlated error responses.
     pub fn error_code(&self) -> &str {
         match self {
