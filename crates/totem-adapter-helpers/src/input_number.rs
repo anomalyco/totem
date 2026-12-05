@@ -246,6 +246,14 @@ fn next_value(
             }
             Ok(snap_to_step(value, min, max, step))
         }
+        // A number moves by its own step; an amount given with a step is refused rather than
+        // silently ignored.
+        NumberAction::Increment | NumberAction::Decrement if request.value.is_some() => {
+            Err(HelpersError::Invalid(
+                "a value is only taken with set: increment and decrement move by the number's own step"
+                    .to_owned(),
+            ))
+        }
         NumberAction::Increment => {
             let candidate = current + step;
             // An overflowing sum cannot be snapped meaningfully; saturate at the top bound.

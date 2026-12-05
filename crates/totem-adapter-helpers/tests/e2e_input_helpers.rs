@@ -1172,3 +1172,23 @@ async fn a_scene_puts_back_a_number_a_choice_and_a_counter_from_what_they_report
     let refused = harness.request("/helpers/visits", schemas::helper_counter(), over).await.expect("sent");
     assert_adapter_error(&refused, "out_of_range", "a kept count outside the bounds");
 }
+
+/// A number moves by its own step: an amount given with increment or decrement is refused, not
+/// silently ignored.
+#[tokio::test]
+async fn a_number_refuses_an_amount_given_with_a_step() {
+    let harness = boot(
+        HelpersConfig::new("/helpers")
+            .with_input_number(InputNumberConfig::new("/helpers/volume", "Volume", 0.0, 100.0, 1.0, 40.0)),
+    )
+    .await
+    .expect("helpers boot");
+    for action in ["increment", "decrement"] {
+        let refused = harness
+            .request("/helpers/volume", schemas::helper_number_request(), json!({"action": action, "value": 5}))
+            .await
+            .expect("sent");
+        assert_adapter_error(&refused, "invalid_request", action);
+    }
+    assert_eq!(number(&retained(&harness, "/helpers/volume", &schemas::helper_number()), "value"), 40.0);
+}
