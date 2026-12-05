@@ -26,7 +26,7 @@ use tokio::net::TcpListener;
 
 use totem_adapter_nest::{
     build_nest_adapter_with_broker, encode_base64, NestConfig, DOORBELL_RING_SCHEMA_TAG,
-    HUMIDITY_SCHEMA_TAG, TEMPERATURE_SCHEMA_TAG,
+    HUMIDITY_SCHEMA_TAG, MIN_POLL_INTERVAL, TEMPERATURE_SCHEMA_TAG,
 };
 use totem_adapter_sdk::schemas;
 use totem_adapter_sdk::totem_core::{EventKind, PrincipalId, SchemaName};
@@ -49,6 +49,9 @@ struct Mock {
     acks: Mutex<Vec<Value>>,
     pulls: AtomicUsize,
     token_hits: AtomicUsize,
+    /// Pub/Sub messages the next pull delivers.
+    queued: Mutex<Vec<Value>>,
+    hold: Hold,
 }
 
 impl Mock {
@@ -60,6 +63,8 @@ impl Mock {
             acks: Mutex::new(Vec::new()),
             pulls: AtomicUsize::new(0),
             token_hits: AtomicUsize::new(0),
+            queued: Mutex::new(Vec::new()),
+            hold: Hold::new(),
         }
     }
 
@@ -119,7 +124,12 @@ fn devices_document() -> Value {
 
 async fn get_devices(State(mock): State<Arc<Mock>>, headers: HeaderMap) -> Json<Value> {
     mock.record_auth(&headers);
-    Json(mock.devices.lock().expect("devices lock").clone())
+    // Worked out when the read arrives, so a held reply describes the devices at that moment.
+    let reply = mock.devices.lock().expect("devices lock").clone();
+    if mock.hold.gate(Some(HoldTarget::PollReply)).await {
+        mock.hold.written();
+    }
+    Json(reply)
 }
 
 async fn execute_command(
@@ -141,20 +151,26 @@ async fn execute_command(
         .expect("commands lock")
         .push(document.clone());
 
-    let mut devices = mock.devices.lock().expect("devices lock");
-    let array = devices["devices"]
-        .as_array_mut()
-        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-    let device = array
-        .iter_mut()
-        .find(|device| {
-            device["name"]
-                .as_str()
-                .is_some_and(|name| name.ends_with(device_id))
-        })
-        .ok_or(StatusCode::NOT_FOUND)?;
-    apply_command(device, &document)?;
-    Ok(Json(device.clone()))
+    let reply = {
+        let mut devices = mock.devices.lock().expect("devices lock");
+        let array = devices["devices"]
+            .as_array_mut()
+            .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+        let device = array
+            .iter_mut()
+            .find(|device| {
+                device["name"]
+                    .as_str()
+                    .is_some_and(|name| name.ends_with(device_id))
+            })
+            .ok_or(StatusCode::NOT_FOUND)?;
+        apply_command(device, &document)?;
+        device.clone()
+    };
+    if mock.hold.gate(Some(HoldTarget::CommandReply)).await {
+        mock.hold.written();
+    }
+    Ok(Json(reply))
 }
 
 fn apply_command(device: &mut Value, document: &Value) -> Result<(), StatusCode> {
@@ -223,6 +239,10 @@ async fn subscription(
         let before = mock.pulls.fetch_add(1, Ordering::SeqCst);
         if before == 0 {
             return Ok(Json(pull_answer()));
+        }
+        let queued: Vec<Value> = std::mem::take(&mut *mock.queued.lock().expect("queue lock"));
+        if !queued.is_empty() {
+            return Ok(Json(json!({ "receivedMessages": queued })));
         }
         return Ok(Json(json!({})));
     }
@@ -502,6 +522,335 @@ async fn an_expiring_token_is_refreshed_before_the_first_poll() {
             .iter()
             .all(|value| value != &format!("Bearer {}", "expired-access-token")),
         "the expired token must never reach the API"
+    );
+    harness.shutdown();
+}
+
+// ---------------------------------------------------------------------------------------------
+// An older answer never overwrites a newer one.
+// ---------------------------------------------------------------------------------------------
+
+/// Which reply the fake cloud holds back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldTarget {
+    /// The reply to the next device list read (a poll).
+    PollReply,
+    /// The reply to the next command.
+    CommandReply,
+}
+
+/// Where the fake cloud is in holding back one reply.
+///
+/// This is how a test forces an answer to reach the integration only after a later command was
+/// confirmed: the cloud works out its reply when the held request arrives (so it describes
+/// the cloud at that moment), keeps it, and writes it when the test calls
+/// [`Hold::release`]. Ordering is decided by the cloud and the test, never by a timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldStage {
+    /// Every request is answered at once.
+    Idle,
+    /// The next request of the target kind will be answered late.
+    Armed(HoldTarget),
+    /// A reply is held back.
+    Holding,
+    /// The held reply was written.
+    Released,
+}
+
+struct Hold {
+    stage: tokio::sync::watch::Sender<HoldStage>,
+    release: tokio::sync::Notify,
+    /// Requests received so far, and that count when the held reply was written.
+    requests: tokio::sync::watch::Sender<(usize, usize)>,
+}
+
+impl Hold {
+    fn new() -> Self {
+        Self {
+            stage: tokio::sync::watch::channel(HoldStage::Idle).0,
+            release: tokio::sync::Notify::new(),
+            requests: tokio::sync::watch::channel((0, 0)).0,
+        }
+    }
+
+    /// Makes the cloud hold back the reply to the next request of `target`.
+    fn arm(&self, target: HoldTarget) {
+        self.stage.send_replace(HoldStage::Armed(target));
+    }
+
+    /// Writes the held reply now.
+    fn release(&self) {
+        self.release.notify_one();
+    }
+
+    /// Called by the cloud for every request, with the kind of reply it is about to write.
+    /// Returns once the reply may be written; `true` means it was held.
+    async fn gate(&self, kind: Option<HoldTarget>) -> bool {
+        self.requests.send_modify(|(seen, _)| *seen += 1);
+        let held = match kind {
+            Some(kind) => self.stage.send_if_modified(|stage| {
+                let armed = *stage == HoldStage::Armed(kind);
+                if armed {
+                    *stage = HoldStage::Holding;
+                }
+                armed
+            }),
+            None => false,
+        };
+        if held {
+            self.release.notified().await;
+        }
+        held
+    }
+
+    /// Called by the cloud once a held reply is on its way.
+    fn written(&self) {
+        self.requests
+            .send_modify(|(seen, at_release)| *at_release = *seen);
+        self.stage.send_replace(HoldStage::Released);
+    }
+
+    /// Waits, bounded, until the hold reaches `stage`.
+    async fn reached(&self, stage: HoldStage) {
+        let mut rx = self.stage.subscribe();
+        tokio::time::timeout(Duration::from_secs(45), rx.wait_for(|now| *now == stage))
+            .await
+            .unwrap_or_else(|_| panic!("the fake cloud never reached {stage:?}"))
+            .expect("the fake cloud is running");
+    }
+}
+
+const THERMOSTAT_PATH: &str = "/nest/thermostat/0";
+
+/// A thermostat event, as Pub/Sub delivers it, that sets the heat setpoint, reported at `at`.
+fn setpoint_event(ack: &str, at: chrono::DateTime<Utc>, heat: f64) -> Value {
+    let stamp = at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let data = json!({
+        "eventId": format!("aaaabbbb-cccc-dddd-eeee-{:012}", heat as u64),
+        "timestamp": stamp,
+        "resourceUpdate": {
+            "name": format!("enterprises/{PROJECT}/devices/{THERMOSTAT_ID}"),
+            "traits": {
+                "sdm.devices.traits.ThermostatTemperatureSetpoint": { "heatCelsius": heat }
+            }
+        }
+    })
+    .to_string();
+    json!({
+        "ackId": ack,
+        "message": {
+            "data": encode_base64(data.as_bytes()),
+            "messageId": ack,
+            "publishTime": stamp
+        }
+    })
+}
+
+/// Every heat setpoint still queued for the thermostat, oldest first.
+async fn queued_setpoints(harness: &TestHarness) -> Vec<Value> {
+    let mut setpoints = Vec::new();
+    while let Ok(fact) = harness
+        .next_fact_matching(THERMOSTAT_PATH, schemas::thermostat(), Duration::ZERO)
+        .await
+    {
+        setpoints.push(fact.payload["heat_celsius"].clone());
+    }
+    setpoints
+}
+
+/// Boots the adapter and waits for the first thermostat fact.
+async fn start(config: NestConfig) -> (TestHarness, Arc<Mock>) {
+    let (base, mock) = spawn_mock().await;
+    let store = Arc::new(VaultStore::in_memory());
+    let broker = broker_with_static_token(&store);
+    let app = build_nest_adapter_with_broker(
+        config
+            .with_api_base_url(format!("{base}/v1"))
+            .with_pubsub_base_url(format!("{base}/v1")),
+        broker,
+    )
+    .expect("build the adapter");
+    let harness = TestHarness::new();
+    let _handle = harness.mount_app(app).await.expect("mount the adapter");
+    let first = harness
+        .next_fact_matching(THERMOSTAT_PATH, schemas::thermostat(), WAIT)
+        .await
+        .expect("a thermostat fact from the first poll");
+    assert_eq!(first.payload["heat_celsius"], 20.0);
+    (harness, mock)
+}
+
+/// Waits until the cloud has received an acknowledgement naming `ack`. The integration
+/// acknowledges a pull only after it applied what the pull delivered.
+async fn acknowledged(mock: &Mock, ack: &str) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if mock.acks().iter().any(|document| {
+                document["ackIds"]
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|id| id == ack))
+            }) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the integration acknowledges the pull");
+}
+
+/// A device-list poll reads the thermostat (heat 20) before a command sets 23, and its reply
+/// reaches the integration only after the command was confirmed. That reply describes the
+/// thermostat before the command; publishing it would show the setpoint bouncing back.
+///
+/// The shortest poll interval is 30 seconds, so this test waits for one poll.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_poll_reply_requested_before_a_command_never_overwrites_its_confirmation() {
+    let (harness, mock) =
+        start(config("http://127.0.0.1:1").with_poll_interval(MIN_POLL_INTERVAL)).await;
+
+    // A second thermostat appears in the held reply: its first fact comes after the commanded
+    // thermostat's in the same reply, so seeing it means the held reply was handled.
+    {
+        let mut devices = mock.devices.lock().expect("devices lock");
+        let mut second = devices["devices"][0].clone();
+        second["name"] = json!(format!("enterprises/{PROJECT}/devices/thermo-2"));
+        devices["devices"]
+            .as_array_mut()
+            .expect("a device list")
+            .push(second);
+    }
+    mock.hold.arm(HoldTarget::PollReply);
+    mock.hold.reached(HoldStage::Holding).await;
+    let response = harness
+        .request(
+            THERMOSTAT_PATH,
+            schemas::thermostat(),
+            json!({ "mode": "heat", "target_celsius": 23.0 }),
+        )
+        .await
+        .expect("a correlated response");
+    assert_eq!(
+        response.payload["target_celsius"], 23.0,
+        "{}",
+        response.payload
+    );
+    mock.hold.release();
+    mock.hold.reached(HoldStage::Released).await;
+    harness
+        .next_fact_matching(
+            "/nest/thermostat/2",
+            schemas::thermostat(),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("the held reply was handled");
+
+    let setpoints = queued_setpoints(&harness).await;
+    let confirmed = setpoints
+        .iter()
+        .position(|heat| *heat == json!(23.0))
+        .unwrap_or_else(|| panic!("the confirmation was published: {setpoints:?}"));
+    assert!(
+        setpoints[confirmed..]
+            .iter()
+            .all(|heat| *heat == json!(23.0)),
+        "after the confirmed 23 the setpoint was published as {setpoints:?}"
+    );
+    harness.shutdown();
+}
+
+/// Two setpoint commands race: the cloud answers the newer one (24) first and the older one (22)
+/// last. The thermostat is at 24; publishing the older answer last would show 22.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_older_of_two_racing_commands_never_has_the_last_word() {
+    let (harness, mock) = start(config("http://127.0.0.1:1")).await;
+
+    mock.hold.arm(HoldTarget::CommandReply);
+    let older = harness.request(
+        THERMOSTAT_PATH,
+        schemas::thermostat(),
+        json!({ "mode": "heat", "target_celsius": 22.0 }),
+    );
+    let newer_then_release = async {
+        mock.hold.reached(HoldStage::Holding).await;
+        let newer = harness
+            .request(
+                THERMOSTAT_PATH,
+                schemas::thermostat(),
+                json!({ "mode": "heat", "target_celsius": 24.0 }),
+            )
+            .await
+            .expect("the newer command is answered");
+        mock.hold.release();
+        newer
+    };
+    let (older, newer) = tokio::join!(older, newer_then_release);
+    assert_eq!(newer.payload["target_celsius"], 24.0, "{}", newer.payload);
+    older.expect("the older command is answered");
+
+    let setpoints = queued_setpoints(&harness).await;
+    assert_eq!(
+        setpoints.last(),
+        Some(&json!(24.0)),
+        "the thermostat is at 24, yet the setpoints published were {setpoints:?}"
+    );
+    harness.shutdown();
+}
+
+/// A Pub/Sub event published before a command (heat 20) is delivered only after the command
+/// set 23 and was confirmed. It describes the thermostat before the command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_published_before_a_command_never_overwrites_its_confirmation() {
+    let (harness, mock) = start(config("http://127.0.0.1:1")).await;
+
+    let before_command = Utc::now() - ChronoDuration::seconds(2);
+    let response = harness
+        .request(
+            THERMOSTAT_PATH,
+            schemas::thermostat(),
+            json!({ "mode": "heat", "target_celsius": 23.0 }),
+        )
+        .await
+        .expect("a correlated response");
+    assert_eq!(
+        response.payload["target_celsius"], 23.0,
+        "{}",
+        response.payload
+    );
+    mock.queued
+        .lock()
+        .expect("queue lock")
+        .push(setpoint_event("late", before_command, 20.0));
+    acknowledged(&mock, "late").await;
+
+    let setpoints = queued_setpoints(&harness).await;
+    assert_eq!(
+        setpoints.last(),
+        Some(&json!(23.0)),
+        "after the confirmed 23 the setpoint was published as {setpoints:?}"
+    );
+    harness.shutdown();
+}
+
+/// Pub/Sub delivers two events out of order: the newer (heat 25) first, the older (heat 21)
+/// last. The thermostat is at 25.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_event_delivered_after_a_newer_one_never_overwrites_it() {
+    let (harness, mock) = start(config("http://127.0.0.1:1")).await;
+
+    let now = Utc::now();
+    mock.queued.lock().expect("queue lock").extend([
+        setpoint_event("newer", now - ChronoDuration::seconds(1), 25.0),
+        setpoint_event("older", now - ChronoDuration::seconds(3), 21.0),
+    ]);
+    acknowledged(&mock, "older").await;
+
+    let setpoints = queued_setpoints(&harness).await;
+    assert_eq!(
+        setpoints.last(),
+        Some(&json!(25.0)),
+        "the thermostat is at 25, yet the setpoints published were {setpoints:?}"
     );
     harness.shutdown();
 }

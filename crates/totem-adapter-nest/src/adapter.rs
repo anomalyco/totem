@@ -28,6 +28,22 @@
 //! rule. A deployment that uses only the REST list can leave `pubsub_subscription` unset; the
 //! Pub/Sub origin is then unused, but it remains in the allowlist so enabling events later is a
 //! configuration change rather than a manifest change.
+//!
+//! # An older answer never overwrites a newer one
+//!
+//! The device poll, the Pub/Sub pull and request handlers run side by side, so what they learn
+//! can arrive out of order:
+//!
+//! - A device-list poll sent before a command can be answered after the command was confirmed.
+//!   Polls and commands are stamped per thermostat in the SDK's [`StateFence`], and a fact from
+//!   a poll the fence calls stale is not published. An applied Pub/Sub event counts as a write
+//!   too, so a poll that left before it does not overwrite it.
+//! - Of two commands to one thermostat the older one can be answered last; its answer is not
+//!   applied.
+//! - Pub/Sub does not deliver events in order. The codec applies an event field by field, only
+//!   where it is at least as new as what is known, and a confirmed command marks every field of
+//!   its thermostat with the moment it was sent (on this host's clock), so an event from before
+//!   the command, delivered late, is not applied.
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -38,6 +54,7 @@ use totem_adapter_sdk::pure::{SchemaTag, ThingKey};
 use totem_adapter_sdk::totem_core::{EgressRule, SafetyClass, Schema, SchemaName, SchemaPattern};
 use totem_adapter_sdk::{
     schemas, AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult,
+    StateFence,
 };
 use totem_adapter_vault::{is_valid_secret_name, EgressBroker, EgressRequest};
 use url::Url;
@@ -489,6 +506,8 @@ struct Shared {
     config: NestConfig,
     broker: Arc<EgressBroker>,
     state: Mutex<NestState>,
+    /// Orders polls, commands and applied events per thermostat; see the module documentation.
+    fence: Mutex<StateFence>,
 }
 
 impl Shared {
@@ -614,10 +633,19 @@ impl Shared {
     /// Performs one full device-list poll and reports whether it succeeded.
     async fn poll_devices_once(&self, rt: &AdapterRuntime) -> bool {
         let request = self.codec.devices_request();
+        // Taken before the read goes out: a command sent after this makes its answer stale.
+        let stamp = self.fence.lock().read_started();
         match self.request(rt, &request).await {
             Ok(body) => {
                 rt.connected();
-                let effects = self.reduce(NestInput::Devices { body });
+                let mut effects = self.reduce(NestInput::Devices { body });
+                {
+                    let fence = self.fence.lock();
+                    effects.retain(|effect| match effect {
+                        NestEffect::EmitFact { key, .. } => fence.is_current(key.as_str(), stamp),
+                        _ => true,
+                    });
+                }
                 self.apply_effects(rt, effects);
                 true
             }
@@ -664,6 +692,16 @@ impl Shared {
             }
         };
         let effects = self.reduce(NestInput::PubSubPull { body });
+        {
+            // An applied event is the thermostat's own word: a poll that left before it is stale.
+            let mut fence = self.fence.lock();
+            for effect in &effects {
+                if let NestEffect::EmitFact { key, .. } = effect {
+                    let stamp = fence.command_started(key.as_str());
+                    let _ = fence.command_settled(key.as_str(), stamp);
+                }
+            }
+        }
         let ack_ids = self.apply_effects(rt, effects);
         if !ack_ids.is_empty() {
             match self.codec.pubsub_ack_request(subscription, &ack_ids) {
@@ -732,8 +770,21 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
         ));
     }
 
+    let sent_at_ms = unix_millis_now();
+    let stamp = shared.fence.lock().command_started(key.as_str());
     for plan in plans {
-        let body = shared.request(&req.runtime, &plan.request).await?;
+        let body = match shared.request(&req.runtime, &plan.request).await {
+            Ok(body) => body,
+            Err(err) => {
+                let _ = shared.fence.lock().command_settled(key.as_str(), stamp);
+                return Err(err);
+            }
+        };
+        // A newer command to this thermostat went out meanwhile: its answer, not this one,
+        // describes the thermostat now, so this one is answered but not applied.
+        if !shared.fence.lock().is_current(key.as_str(), stamp) {
+            continue;
+        }
         let effects = shared.reduce(NestInput::CommandReply { plan, body });
         for effect in effects {
             match effect {
@@ -750,6 +801,7 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
                     }
                 }
                 NestEffect::Rejected { code, message } => {
+                    let _ = shared.fence.lock().command_settled(key.as_str(), stamp);
                     return Err(SdkError::handler(code, message));
                 }
                 NestEffect::Diagnostic { code, message } => {
@@ -758,6 +810,13 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
                 other => tracing::debug!(effect = ?other, "ignoring an unexpected reply effect"),
             }
         }
+    }
+
+    if shared.fence.lock().command_settled(key.as_str(), stamp) {
+        let _ = shared.reduce(NestInput::CommandSettled {
+            key: key.clone(),
+            sent_at_ms,
+        });
     }
 
     let payload = shared.command_response(&key).ok_or_else(|| {
@@ -770,6 +829,15 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
         schema_name(THERMOSTAT_SCHEMA_TAG)?,
         payload,
     ))
+}
+
+/// This host's clock, as Unix milliseconds.
+fn unix_millis_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        })
 }
 
 async fn sleep_or_shutdown(rt: &AdapterRuntime, duration: Duration) -> bool {
@@ -882,6 +950,7 @@ pub fn build_nest_adapter_with_broker(
         config,
         broker,
         state: Mutex::new(NestState::default()),
+        fence: Mutex::new(StateFence::new()),
     });
 
     // A loopback origin is only reachable under `LocalOnly`: the broker blocks a restricted
