@@ -65,6 +65,15 @@ async function waitRow(name, state, timeoutMs = 20000) {
   throw new Error(`${name} should read "${state}" in the list; it reads ${JSON.stringify(seen)}`);
 }
 
+// Anything the hub's content security policy blocks, on every page load.
+await session.send('Page.addScriptToEvaluateOnNewDocument', {
+  source: "window.__blocked = []; document.addEventListener('securitypolicyviolation', (e) => window.__blocked.push(`${e.effectiveDirective} ${e.blockedURI}`));",
+});
+async function nothingBlocked() {
+  const blocked = await p.eval('window.__blocked');
+  expect(blocked.length === 0, `the hub's content security policy blocked: ${blocked.join(', ')}`);
+}
+
 try {
   // 1. Sign in with the one-click link totemd token prints. The loading cover is dark.
   await p.goto(`${base}/#token=${encodeURIComponent(token)}`);
@@ -74,6 +83,10 @@ try {
   await p.find('Settings', { role: 'tab', timeoutMs: 20000 });
   await p.waitText('Add an integration', 20000);
   expect(!(await p.eval('location.hash')).includes('token'), 'the token stays in the address bar');
+  // The app runs under the hub's policy: no framing, and nothing it needs was blocked.
+  const policy = await p.eval("fetch('/').then((r) => r.headers.get('content-security-policy'))");
+  expect(policy?.includes("frame-ancestors 'none'"), `the app is served without frame protection: ${policy}`);
+  await nothingBlocked();
   await snap('signed-in-home');
 
   // 2. Settings > Integrations: the hub's own list.
@@ -292,6 +305,7 @@ try {
   await session.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
   await p.find('Switch to dark theme', { role: 'button', timeoutMs: 30000 });
   await snap('light-after-reload');
+  await nothingBlocked();
 
   console.log(`\nAll steps passed. ${shots.length} screenshots in ${out}`);
 } catch (error) {
