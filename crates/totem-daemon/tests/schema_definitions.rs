@@ -204,6 +204,7 @@ fn sources() -> Vec<Source> {
                 sdk::switch_schema(),
                 sdk::brightness_schema(),
                 sdk::occupancy_schema(),
+                totem_adapter_helpers::names::name_schema(),
             ]);
             all
         }),
