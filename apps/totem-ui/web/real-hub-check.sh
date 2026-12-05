@@ -2,8 +2,10 @@
 # Runs the web app against a real hub and walks through adding, changing, turning off and
 # removing integrations, then rooms: Helpers' switches in No room, a room made from a device's
 # row, renamed, a device renamed and given its own name back, a reload, the room removed, and a
-# family and a guest token, in headless Chrome, saving a screenshot of every step. The `totem`
-# command runs beside the app on the same hub and has to agree with it at every rooms step.
+# family and a guest token, then routines: one made from a sentence, renamed to a name with an
+# apostrophe and an accent, the same after a reload, and a sentence the hub can't run refused
+# with its reason, in headless Chrome, saving a screenshot of every step. The `totem` command
+# runs beside the app on the same hub and has to agree with it at every rooms and routines step.
 #
 # Usage: apps/totem-ui/web/real-hub-check.sh [screenshot-folder]
 #
@@ -15,7 +17,8 @@
 # Each run starts a new totemd in a fresh temporary HOME on a free port (and a second one for the
 # rooms steps), signs in with the hub's own access token (family and guest tokens are minted
 # with totemd access mint), and removes everything again when it ends. Needs Node 22 or later. check/real-hub.mjs,
-# check/rooms.mjs and check/approvals.mjs hold the steps and what each one checks.
+# check/rooms.mjs, check/routines.mjs and check/approvals.mjs hold the steps and what each one
+# checks.
 set -euo pipefail
 
 ui_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -118,6 +121,11 @@ for role in family guest; do
 done
 CHROME=$chrome TOTEM_CLI=$totem FAMILY_TOKEN_FILE=$home/family-token GUEST_TOKEN_FILE=$home/guest-token \
     CHECK_HOME=$home node "$ui_dir/web/check/rooms.mjs" "$base" "$home/data/access-token" "$out" || status=$?
+[[ $status -eq 0 ]] || hub_failed $status
+
+# Routines on a hub of their own: one in-hub switch and no Sunrise and sunset.
+start_hub
+CHROME=$chrome TOTEM_CLI=$totem node "$ui_dir/web/check/routines.mjs" "$base" "$home/data/access-token" "$out" || status=$?
 [[ $status -eq 0 ]] || hub_failed $status
 
 # A fresh hub has no device a member's request would need approval for, so the approval
