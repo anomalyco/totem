@@ -18,6 +18,38 @@ these, which you set up and control yourself:
 Either way, the app still needs an access token, and every token keeps the limits of its role
 (see [Security in plain words](security.md)).
 
+## Behind a reverse proxy
+
+The hub answers only to names it knows (see
+[Which names the hub answers to](security.md#which-names-the-hub-answers-to)), and refuses
+changes sent from pages on any other name. Behind a proxy that means:
+
+- **List the name people type.** If the app is opened at `https://hub.example.com`, add it:
+
+  ```toml
+  [daemon]
+  allowed_hosts = ["hub.example.com"]
+  ```
+
+  This is needed whether or not the proxy passes that name on. When it does (Caddy does by
+  default; nginx with `proxy_set_header Host $host;`), the hub checks the name itself. When the
+  proxy sends its own name for the hub instead, such as `127.0.0.1:8787`, every request looks
+  local to the hub, and the listed name is still what lets the app's own changes through: the
+  browser marks each change with the page's address, and the hub compares it with this list.
+- **The proxy answers the outside world.** Make it serve only your name, and refuse requests
+  for any other. A proxy that forwards whatever name it is sent, while rewriting it to
+  `127.0.0.1`, would undo the hub's own check.
+- **The proxy does the HTTPS.** The hub speaks plain HTTP. Run the proxy on the same machine, or
+  keep the hop between them on a network you trust, and keep `bind_addr` on `127.0.0.1` when
+  they share a machine.
+- **Leave the hub's headers alone.** The hub sends its own framing, content security and
+  caching headers. Do not add CORS headers such as `Access-Control-Allow-Origin` in the proxy:
+  they would let other websites read your hub's answers.
+- **Event streams stay open.** The app keeps one live connection for updates. Turn off response
+  buffering for `/v1/events` (in nginx, `proxy_buffering off;`) and allow long reads.
+- **The hub's limits still apply.** Every request through the proxy arrives on the proxy's
+  connections, which count towards the hub's limit of 512 open connections.
+
 ## How the opt-in relay works
 
 The Totem source also contains a relay (`crates/totem-relay`) for reaching a hub from outside
