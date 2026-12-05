@@ -307,6 +307,8 @@ impl Adapter for HomeKitBridgeAdapter {
         state.bound_port.store(local_addr.port(), Ordering::Relaxed);
         *state.bridge_thing_id.write() = bridge_thing_id;
 
+        state.report_pairing_lock();
+
         // Initial Thing discovery + mDNS advertisement publish.
         state.refresh_accessories().await;
         state.publish_advertisement().await;

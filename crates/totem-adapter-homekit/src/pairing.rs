@@ -35,60 +35,79 @@ use crate::crypto::{
 use crate::store::{PairedController, PairingStore, PairingStoreError};
 use crate::tlv8::{PairingMethod, PairingPermissions, TlvErrorCode, TlvList, TlvTag};
 
-/// Maximum consecutive failed Pair-Setup attempts before returning `MaxTries`
-/// (HAP R2 Section 4.7.2 / 5.6.2 step 2: "more than 100 unsuccessful authentication attempts").
+/// Wrong setup codes after which Pair-Setup answers `MaxTries` for good
+/// (HAP R2 Section 5.6.2, M1 step 2: "more than 100 unsuccessful authentication attempts").
 ///
-/// The count is windowed by [`PAIR_SETUP_ATTEMPT_QUIET_PERIOD_SECS`]: it is a single counter shared
-/// by every `POST /pair-setup` connection, so a peer looping M1 with an invalid M3 must not be
-/// able to answer a legitimate controller with `MaxTries` for the life of the process.
+/// The count lives in the [`PairingStore`] next to the pairing, so it does not decay with time
+/// and a restart does not clear it. Only a successful pairing clears it, or the owner starting
+/// again with a new pairing file: removing Apple Home and adding it again
+/// (`totem integrations remove homekit`, then `totem integrations add homekit`), which also
+/// picks a new code.
 pub const MAX_PAIR_SETUP_ATTEMPTS: u32 = 100;
 
-/// Quiet period after which the shared Pair-Setup failure count is treated as empty.
-///
-/// [`MAX_PAIR_SETUP_ATTEMPTS`] is enforced inside this window: a peer that keeps failing keeps
-/// the window open and still gets `MaxTries`, but a counter that has not moved for this long
-/// starts again from zero. Inferred value (HAP R2 states no decay interval); it is a trade-off
-/// between a lockout that can be made permanent and the cost of 100 SRP verifications per
-/// window, which the per-peer M1 cooldown and the single Pair-Setup lease in `server.rs`
-/// already bound.
-pub const PAIR_SETUP_ATTEMPT_QUIET_PERIOD_SECS: u32 = 30;
+/// Wrong codes that may be retried at once, so a typo costs nothing.
+pub const FREE_PAIR_SETUP_ATTEMPTS: u32 = 3;
 
-/// Bits of the packed failure counter used for the count itself.
-///
-/// The remaining high bits hold the second in which the most recent failure was recorded, so
-/// the one `AtomicU32` the server shares between connections carries both the count and the
-/// instant it has to decay from. `2^7 - 1 = 127 >= MAX_PAIR_SETUP_ATTEMPTS`.
-const ATTEMPT_COUNT_BITS: u32 = 7;
-const ATTEMPT_COUNT_MASK: u32 = (1 << ATTEMPT_COUNT_BITS) - 1;
+/// Wait after the first wrong code past [`FREE_PAIR_SETUP_ATTEMPTS`]; it doubles with each one.
+pub const FIRST_PAIR_SETUP_BACKOFF_SECS: u64 = 5;
 
-// The packed representation must be able to hold the HAP limit itself.
-const _: () = assert!(ATTEMPT_COUNT_MASK >= MAX_PAIR_SETUP_ATTEMPTS);
+/// Longest wait between two attempts.
+pub const MAX_PAIR_SETUP_BACKOFF_SECS: u64 = 3_600;
 
-/// Seconds elapsed on a monotonic clock anchored at first use, in whole seconds.
+/// Seconds a controller must wait after the latest of `failures` wrong codes before trying again.
 ///
-/// Only the low `32 - ATTEMPT_COUNT_BITS` bits survive packing, so this wraps after roughly
-/// 388 days of process uptime; [`decode_attempt_count`] compares with `wrapping_sub`, so a wrap
-/// reads as "long ago" and empties the counter instead of extending a lockout.
-fn attempt_clock_secs() -> u32 {
-    static ANCHOR: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let anchor = *ANCHOR.get_or_init(std::time::Instant::now);
-    u32::try_from(anchor.elapsed().as_secs()).unwrap_or(u32::MAX)
+/// Free for the first [`FREE_PAIR_SETUP_ATTEMPTS`], then 5 s, 10 s, 20 s, ... up to an hour, so
+/// reaching [`MAX_PAIR_SETUP_ATTEMPTS`] takes days instead of seconds while a person who mistyped
+/// the code a few times is never kept waiting long.
+pub fn pair_setup_backoff_secs(failures: u32) -> u64 {
+    if failures <= FREE_PAIR_SETUP_ATTEMPTS {
+        return 0;
+    }
+    let doublings = (failures - FREE_PAIR_SETUP_ATTEMPTS - 1).min(20);
+    (FIRST_PAIR_SETUP_BACKOFF_SECS << doublings).min(MAX_PAIR_SETUP_BACKOFF_SECS)
 }
 
-/// Returns the failure count still in force at `now`, given a packed counter.
-fn decode_attempt_count(packed: u32, now: u32) -> u32 {
-    let count = packed & ATTEMPT_COUNT_MASK;
-    let last_failure = packed >> ATTEMPT_COUNT_BITS;
-    if now.wrapping_sub(last_failure) >= PAIR_SETUP_ATTEMPT_QUIET_PERIOD_SECS {
-        0
-    } else {
-        count
+/// When the latest wrong setup code was tried, shared by every Pair-Setup connection.
+///
+/// The count itself is in the [`PairingStore`]. Only the instant is kept in memory, and it starts
+/// at the moment the bridge starts: a restart therefore never shortens a wait, it starts the
+/// whole wait again.
+pub struct SetupAttempts {
+    last_failure: parking_lot::Mutex<std::time::Instant>,
+}
+
+impl Default for SetupAttempts {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-/// Packs a failure count together with the second it was recorded in.
-fn encode_attempt_count(now: u32, count: u32) -> u32 {
-    (now << ATTEMPT_COUNT_BITS) | (count.min(ATTEMPT_COUNT_MASK))
+impl SetupAttempts {
+    /// Starts counting the wait from now.
+    pub fn new() -> Self {
+        Self::since(std::time::Instant::now())
+    }
+
+    /// Starts counting the wait from `last_failure`.
+    pub fn since(last_failure: std::time::Instant) -> Self {
+        Self {
+            last_failure: parking_lot::Mutex::new(last_failure),
+        }
+    }
+
+    /// Seconds left before another attempt is accepted after `failures` wrong codes, if any.
+    pub fn retry_after(&self, failures: u32, now: std::time::Instant) -> Option<u64> {
+        let wait = pair_setup_backoff_secs(failures);
+        let waited = now
+            .saturating_duration_since(*self.last_failure.lock())
+            .as_secs();
+        (waited < wait).then(|| wait - waited)
+    }
+
+    /// Records that a wrong code was tried now.
+    fn failed_now(&self) {
+        *self.last_failure.lock() = std::time::Instant::now();
+    }
 }
 
 /// Maximum accepted length of an SRP public key (`A` or `B`) on the wire.
@@ -235,7 +254,7 @@ impl PairSetupState {
         &mut self,
         request_tlv: &[u8],
         store: &dyn PairingStore,
-        failed_attempts: &std::sync::atomic::AtomicU32,
+        attempts: &SetupAttempts,
     ) -> PairSetupReply {
         let Ok(tlv) = TlvList::decode(request_tlv) else {
             self.step = PairSetupStep::Idle;
@@ -251,8 +270,8 @@ impl PairSetupState {
         };
 
         match state {
-            0x01 => self.handle_m1(&tlv, store, failed_attempts).await,
-            0x03 => self.handle_m3(&tlv, failed_attempts).await,
+            0x01 => self.handle_m1(&tlv, store, attempts).await,
+            0x03 => self.handle_m3(&tlv, store, attempts).await,
             0x05 => self.handle_m5(&tlv, store),
             // 0x02/0x04/0x06 are accessory-side states and 0x00 is not a state at all:
             // reject, and drop any in-flight handshake so a peer cannot re-enter it later.
@@ -267,20 +286,28 @@ impl PairSetupState {
         &mut self,
         tlv: &TlvList,
         store: &dyn PairingStore,
-        failed_attempts: &std::sync::atomic::AtomicU32,
+        attempts: &SetupAttempts,
     ) -> PairSetupReply {
         if store.is_paired() {
             return error_reply(0x02, TlvErrorCode::Unavailable);
         }
-        // A count that has not moved for the quiet period reads as empty, so a peer looping
-        // M1 with an invalid M3 can lock the bridge out inside a window but never for the
-        // life of the process.
-        let failures = decode_attempt_count(
-            failed_attempts.load(std::sync::atomic::Ordering::Relaxed),
-            attempt_clock_secs(),
-        );
+        // HAP R2 Section 5.6.2 step 2: the limit is a hard cap kept with the pairing; time and
+        // restarts do not clear it.
+        let failures = store.failed_setup_attempts();
         if failures >= MAX_PAIR_SETUP_ATTEMPTS {
             return error_reply(0x02, TlvErrorCode::MaxTries);
+        }
+        // Between wrong codes the controller waits, told how long with `kTLVType_RetryDelay`
+        // (HAP R2 Table 5-6 `kTLVError_Backoff`).
+        if let Some(retry) = attempts.retry_after(failures, std::time::Instant::now()) {
+            let mut resp = TlvList::new();
+            resp.push_u8(TlvTag::STATE, 0x02)
+                .push_u8(TlvTag::ERROR, TlvErrorCode::Backoff as u8)
+                .push(TlvTag::RETRY_DELAY, retry_delay_bytes(retry));
+            return PairSetupReply {
+                tlv_bytes: resp.encode(),
+                newly_paired: false,
+            };
         }
 
         let method = match tlv
@@ -322,7 +349,8 @@ impl PairSetupState {
     async fn handle_m3(
         &mut self,
         tlv: &TlvList,
-        failed_attempts: &std::sync::atomic::AtomicU32,
+        store: &dyn PairingStore,
+        attempts: &SetupAttempts,
     ) -> PairSetupReply {
         let prev = std::mem::replace(&mut self.step, PairSetupStep::Idle);
         let PairSetupStep::AwaitingM3 { srp } = prev else {
@@ -344,17 +372,10 @@ impl PairSetupState {
         let proof = match verify_res {
             Ok(Ok(p)) => p,
             Ok(Err(_)) => {
-                // Re-read, add one and store atomically so a stale count is dropped on the
-                // way: a failure recorded before the quiet period must not extend the window.
-                let now = attempt_clock_secs();
-                let _ = failed_attempts.try_update(
-                    std::sync::atomic::Ordering::Relaxed,
-                    std::sync::atomic::Ordering::Relaxed,
-                    |packed| {
-                        let count = decode_attempt_count(packed, now);
-                        Some(encode_attempt_count(now, count.saturating_add(1)))
-                    },
-                );
+                attempts.failed_now();
+                if let Err(err) = store.record_failed_setup_attempt() {
+                    tracing::warn!(error = %err, "could not save the count of wrong Apple Home pairing codes; it is still counted until the hub restarts");
+                }
                 return error_reply(0x04, TlvErrorCode::Authentication);
             }
             Err(_) => return error_reply(0x04, TlvErrorCode::Unknown),
@@ -451,6 +472,10 @@ impl PairSetupState {
         {
             return error_reply(0x06, TlvErrorCode::Unknown);
         }
+        // A successful pairing clears the count of wrong codes (HAP R2 Section 5.6.2).
+        if let Err(err) = store.reset_failed_setup_attempts() {
+            tracing::warn!(error = %err, "could not clear the count of wrong Apple Home pairing codes");
+        }
 
         // 4. Construct M6 AccessoryInfo = AccessoryX || AccessoryPairingID || AccessoryLTPK
         //    (HAP R2 Section 4.7.6.2 / 5.6.6.2 step 3).
@@ -502,6 +527,14 @@ fn error_reply(state: u8, code: TlvErrorCode) -> PairSetupReply {
         tlv_bytes: resp.encode(),
         newly_paired: false,
     }
+}
+
+/// `kTLVType_RetryDelay` value: seconds as a little-endian integer in as few bytes as it needs
+/// (HAP R2 Section 14.1, integers in TLV8).
+fn retry_delay_bytes(secs: u64) -> Vec<u8> {
+    let bytes = secs.to_le_bytes();
+    let len = bytes.iter().rposition(|b| *b != 0).map_or(1, |last| last + 1);
+    bytes[..len].to_vec()
 }
 
 /// Result of handling one Pair-Verify step.
@@ -968,7 +1001,6 @@ mod tests {
     };
     use ed25519_dalek::SigningKey;
     use std::collections::HashMap;
-    use std::sync::atomic::AtomicU32;
     use totem_adapter_sdk::totem_core::ThingId;
     use x25519_dalek::StaticSecret;
 
@@ -1036,6 +1068,19 @@ mod tests {
         fn remove_aid_assignment(&self, _aid: u64) -> Result<(), PairingStoreError> {
             Err(write_failure())
         }
+
+        fn failed_setup_attempts(&self) -> u32 {
+            self.inner.failed_setup_attempts()
+        }
+
+        fn record_failed_setup_attempt(&self) -> Result<u32, PairingStoreError> {
+            let _ = self.inner.record_failed_setup_attempt();
+            Err(write_failure())
+        }
+
+        fn reset_failed_setup_attempts(&self) -> Result<(), PairingStoreError> {
+            Err(write_failure())
+        }
     }
 
     fn paired(id: &[u8], permissions: PairingPermissions) -> PairedController {
@@ -1087,7 +1132,7 @@ mod tests {
         store: &InMemoryPairingStore,
         controller_id: &[u8],
     ) -> (SigningKey, TlvList) {
-        let attempts = AtomicU32::new(0);
+        let attempts = SetupAttempts::default();
 
         // M1 -> M2
         let mut m1 = TlvList::new();
@@ -1259,7 +1304,7 @@ mod tests {
     #[tokio::test]
     async fn pair_setup_cannot_skip_steps() {
         let store = store();
-        let attempts = AtomicU32::new(0);
+        let attempts = SetupAttempts::default();
 
         // M3 on a fresh connection: no SRP challenge exists.
         let mut state = PairSetupState::new();
@@ -1292,7 +1337,7 @@ mod tests {
         assert!(!state.is_active());
 
         // Replaying M5 after M6 must not be accepted.
-        let attempts = AtomicU32::new(0);
+        let attempts = SetupAttempts::default();
         let mut m5 = TlvList::new();
         m5.push_u8(TlvTag::STATE, 0x05)
             .push(TlvTag::ENCRYPTED_DATA, vec![0u8; 64]);
@@ -1319,7 +1364,7 @@ mod tests {
     #[tokio::test]
     async fn pair_setup_rejects_duplicate_and_oversized_fields() {
         let store = store();
-        let attempts = AtomicU32::new(0);
+        let attempts = SetupAttempts::default();
 
         // Two STATE items separated by 0xFF: ambiguous, must be rejected.
         let mut req = TlvList::new();
@@ -1372,7 +1417,7 @@ mod tests {
     #[tokio::test]
     async fn pair_setup_rejects_wrong_setup_code() {
         let store = store();
-        let attempts = AtomicU32::new(0);
+        let attempts = SetupAttempts::default();
         let mut state = PairSetupState::new();
 
         let mut m1 = TlvList::new();
@@ -1393,15 +1438,7 @@ mod tests {
         let tlv = decode(&reply.tlv_bytes);
         assert_eq!(tlv.require_u8(TlvTag::STATE).unwrap(), 0x04);
         assert_eq!(error_code(&tlv), Some(TlvErrorCode::Authentication as u8));
-        // The counter now packs the failure count with the second it was recorded in, so the
-        // raw atomic is not the count; decode it the way `handle_m1` does.
-        assert_eq!(
-            decode_attempt_count(
-                attempts.load(std::sync::atomic::Ordering::Relaxed),
-                attempt_clock_secs()
-            ),
-            1
-        );
+        assert_eq!(store.failed_setup_attempts(), 1);
         assert!(!state.is_active());
         assert!(!store.is_paired());
     }
@@ -1412,7 +1449,7 @@ mod tests {
         let mut state = PairSetupState::new();
         complete_pair_setup(&mut state, &store, b"controller-c").await;
 
-        let attempts = AtomicU32::new(0);
+        let attempts = SetupAttempts::default();
         let mut m1 = TlvList::new();
         m1.push_u8(TlvTag::STATE, 0x01)
             .push_u8(TlvTag::METHOD, PairingMethod::PairSetup as u8);
@@ -1898,6 +1935,16 @@ mod tests {
             fn remove_aid_assignment(&self, aid: u64) -> Result<(), PairingStoreError> {
                 self.inner.remove_aid_assignment(aid)
             }
+
+            fn failed_setup_attempts(&self) -> u32 {
+                self.inner.failed_setup_attempts()
+            }
+            fn record_failed_setup_attempt(&self) -> Result<u32, PairingStoreError> {
+                self.inner.record_failed_setup_attempt()
+            }
+            fn reset_failed_setup_attempts(&self) -> Result<(), PairingStoreError> {
+                self.inner.reset_failed_setup_attempts()
+            }
         }
 
         let inner = store();
@@ -1924,7 +1971,7 @@ mod tests {
     async fn a_pair_setup_that_cannot_be_stored_leaves_the_bridge_unpaired() {
         let inner = store();
         let store = FailingWriteStore { inner };
-        let attempts = AtomicU32::new(0);
+        let attempts = SetupAttempts::default();
         let mut state = PairSetupState::new();
 
         // Drive M1..M4 against the failing store, then M5.
@@ -1995,71 +2042,128 @@ mod tests {
         );
     }
 
-    /// A peer looping M1 with an invalid M3 must not be able to answer `MaxTries` for the life
-    /// of the process: once the quiet period has passed with no new failure, the same shared
-    /// counter reads as empty and a legitimate controller is served again.
-    #[tokio::test]
-    async fn pair_setup_max_tries_lockout_is_not_permanent() {
-        let store = store();
-        let attempts = AtomicU32::new(0);
+    fn m1() -> TlvList {
         let mut m1 = TlvList::new();
         m1.push_u8(TlvTag::STATE, 0x01)
             .push_u8(TlvTag::METHOD, PairingMethod::PairSetup as u8);
+        m1
+    }
 
-        // The attacker filled the counter inside the current window: still locked out.
-        let now = attempt_clock_secs();
-        attempts.store(
-            encode_attempt_count(now, MAX_PAIR_SETUP_ATTEMPTS),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+    /// Tries one wrong code: M1, then an M3 with a proof for another code.
+    async fn try_wrong_code(store: &dyn PairingStore, attempts: &SetupAttempts) -> TlvList {
         let mut state = PairSetupState::new();
-        let reply = state.handle(&m1.encode(), &store, &attempts).await;
+        let reply = state.handle(&m1().encode(), store, attempts).await;
+        let m2 = decode(&reply.tlv_bytes);
+        if error_code(&m2).is_some() {
+            return m2;
+        }
+        let server_pk = m2.require(TlvTag::PUBLIC_KEY).unwrap().to_vec();
+        let salt = m2.require(TlvTag::SALT).unwrap().to_vec();
+        let srp = crate::crypto::SrpClient::respond("999-99-999", &salt, &server_pk)
+            .expect("client respond");
+        let mut m3 = TlvList::new();
+        m3.push_u8(TlvTag::STATE, 0x03)
+            .push(TlvTag::PUBLIC_KEY, srp.public_key_bytes())
+            .push(TlvTag::PROOF, srp.client_proof().to_vec());
+        decode(&state.handle(&m3.encode(), store, attempts).await.tlv_bytes)
+    }
+
+    /// The limit is a hard cap (HAP R2 Section 5.6.2): it neither decays with time nor clears on
+    /// a restart. Here the 100 failures are already in the store and a fresh [`SetupAttempts`]
+    /// whose last failure was long ago stands for a hub restarted after waiting.
+    #[tokio::test]
+    async fn pair_setup_max_tries_is_a_hard_cap_that_does_not_decay() {
+        let store = store();
+        for _ in 0..MAX_PAIR_SETUP_ATTEMPTS {
+            store.record_failed_setup_attempt().unwrap();
+        }
+        let long_ago = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(MAX_PAIR_SETUP_BACKOFF_SECS * 24))
+            .unwrap_or_else(std::time::Instant::now);
+        let attempts = SetupAttempts::since(long_ago);
+        let mut state = PairSetupState::new();
+        let reply = state.handle(&m1().encode(), &store, &attempts).await;
         assert_eq!(
             error_code(&decode(&reply.tlv_bytes)),
             Some(TlvErrorCode::MaxTries as u8)
         );
         assert!(!state.is_active());
 
-        // Same counter, but the last failure is older than the quiet period: recovered.
-        attempts.store(
-            encode_attempt_count(
-                now.wrapping_sub(PAIR_SETUP_ATTEMPT_QUIET_PERIOD_SECS),
-                MAX_PAIR_SETUP_ATTEMPTS,
-            ),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        // Only the owner starting again (a new pairing file, so no count) lets pairing resume.
+        let fresh = InMemoryPairingStore::new("02:00:00:00:00:02", SETUP_CODE).unwrap();
         let mut state = PairSetupState::new();
-        let reply = state.handle(&m1.encode(), &store, &attempts).await;
-        let tlv = decode(&reply.tlv_bytes);
-        assert_eq!(error_code(&tlv), None);
-        assert_eq!(tlv.require_u8(TlvTag::STATE).unwrap(), 0x02);
+        let reply = state.handle(&m1().encode(), &fresh, &attempts).await;
+        assert_eq!(error_code(&decode(&reply.tlv_bytes)), None);
+    }
+
+    /// Wrong codes past the free ones make the next attempt wait, and say how long; once the
+    /// wait has passed, M1 is served again.
+    #[tokio::test]
+    async fn pair_setup_backs_off_between_wrong_codes() {
+        let store = store();
+        let attempts = SetupAttempts::default();
+        for n in 1..=FREE_PAIR_SETUP_ATTEMPTS + 1 {
+            let reply = try_wrong_code(&store, &attempts).await;
+            assert_eq!(
+                error_code(&reply),
+                Some(TlvErrorCode::Authentication as u8),
+                "attempt {n} is answered"
+            );
+        }
+        assert_eq!(store.failed_setup_attempts(), FREE_PAIR_SETUP_ATTEMPTS + 1);
+
+        let mut state = PairSetupState::new();
+        let reply = decode(&state.handle(&m1().encode(), &store, &attempts).await.tlv_bytes);
+        assert_eq!(reply.require_u8(TlvTag::STATE).unwrap(), 0x02);
+        assert_eq!(error_code(&reply), Some(TlvErrorCode::Backoff as u8));
+        let delay = reply.require(TlvTag::RETRY_DELAY).unwrap();
+        assert_eq!(delay, [FIRST_PAIR_SETUP_BACKOFF_SECS as u8].as_slice());
+        assert!(!state.is_active());
+
+        let after_wait = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(FIRST_PAIR_SETUP_BACKOFF_SECS))
+            .expect("the clock has run long enough");
+        let waited = SetupAttempts::since(after_wait);
+        let mut state = PairSetupState::new();
+        let reply = decode(&state.handle(&m1().encode(), &store, &waited).await.tlv_bytes);
+        assert_eq!(error_code(&reply), None);
         assert!(state.is_active());
     }
 
-    /// The packed counter keeps `MaxTries` for a genuinely repeated attacker inside the window,
-    /// decays after it, and still treats the server's `store(0)` on a successful pairing as
-    /// "no failures".
+    /// A restart starts the wait again instead of skipping it.
     #[test]
-    fn packed_attempt_counter_decays_after_the_quiet_period() {
-        let now = 10_000u32;
-        let packed = encode_attempt_count(now, MAX_PAIR_SETUP_ATTEMPTS);
-        assert_eq!(decode_attempt_count(packed, now), MAX_PAIR_SETUP_ATTEMPTS);
+    fn a_restart_does_not_shorten_the_wait() {
+        let fresh = SetupAttempts::new();
+        let failures = FREE_PAIR_SETUP_ATTEMPTS + 2;
         assert_eq!(
-            decode_attempt_count(packed, now + PAIR_SETUP_ATTEMPT_QUIET_PERIOD_SECS - 1),
-            MAX_PAIR_SETUP_ATTEMPTS,
-            "a repeated attacker inside the window must still be refused"
+            fresh.retry_after(failures, std::time::Instant::now()),
+            Some(pair_setup_backoff_secs(failures))
         );
-        assert_eq!(
-            decode_attempt_count(packed, now + PAIR_SETUP_ATTEMPT_QUIET_PERIOD_SECS),
-            0,
-            "a counter that has been quiet for the whole period must start again from zero"
-        );
-        // The count saturates instead of overflowing into the timestamp bits.
-        assert_eq!(
-            decode_attempt_count(encode_attempt_count(now, u32::MAX), now),
-            ATTEMPT_COUNT_MASK
-        );
-        // `server.rs` resets the counter with `store(0)` after a successful pairing.
-        assert_eq!(decode_attempt_count(0, now), 0);
+    }
+
+    #[test]
+    fn the_wait_doubles_up_to_an_hour() {
+        assert_eq!(pair_setup_backoff_secs(0), 0);
+        assert_eq!(pair_setup_backoff_secs(FREE_PAIR_SETUP_ATTEMPTS), 0);
+        assert_eq!(pair_setup_backoff_secs(FREE_PAIR_SETUP_ATTEMPTS + 1), 5);
+        assert_eq!(pair_setup_backoff_secs(FREE_PAIR_SETUP_ATTEMPTS + 2), 10);
+        assert_eq!(pair_setup_backoff_secs(FREE_PAIR_SETUP_ATTEMPTS + 3), 20);
+        assert_eq!(pair_setup_backoff_secs(MAX_PAIR_SETUP_ATTEMPTS), MAX_PAIR_SETUP_BACKOFF_SECS);
+        assert_eq!(pair_setup_backoff_secs(u32::MAX), MAX_PAIR_SETUP_BACKOFF_SECS);
+        assert_eq!(retry_delay_bytes(5), vec![5]);
+        assert_eq!(retry_delay_bytes(3_600), vec![0x10, 0x0E]);
+        assert_eq!(retry_delay_bytes(0), vec![0]);
+    }
+
+    /// A successful pairing clears the count.
+    #[tokio::test]
+    async fn a_successful_pairing_clears_the_count() {
+        let store = store();
+        store.record_failed_setup_attempt().unwrap();
+        store.record_failed_setup_attempt().unwrap();
+        let mut state = PairSetupState::new();
+        complete_pair_setup(&mut state, &store, b"controller-ok").await;
+        assert!(store.is_paired());
+        assert_eq!(store.failed_setup_attempts(), 0);
     }
 }

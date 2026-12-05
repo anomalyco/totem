@@ -72,6 +72,21 @@ sudo -u totem totemd homekit --config /etc/totem/totem.toml
 - In Docker, the container needs the host's network. See
   [Install with Docker](install-docker.md#device-discovery-and-apple-home).
 
+## Wrong codes
+
+Until the hub is paired, anyone on your network can try codes. After three wrong codes the
+bridge makes each next try wait, starting at 5 seconds and doubling up to an hour. After 100
+wrong codes it stops accepting new pairings for good: waiting or restarting the hub does not
+change that. `totem integrations` then shows it under Apple Home.
+
+To start again, remove Apple Home and add it again. This picks a new code:
+
+```sh
+totem integrations remove homekit --yes
+totem integrations add homekit
+totem integrations apple-home
+```
+
 ## The pairing file
 
 The pairing lives in `<data_dir>/homekit-pairings.json`. Backups include it. If you delete it,
