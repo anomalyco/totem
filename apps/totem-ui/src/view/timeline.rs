@@ -6,6 +6,9 @@ use rune::{Align, Color, El, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, TextInput};
 use rune_theme_opencode::icons;
 
+/// What the routines engine says when a routine did not run as planned.
+const ROUTINE_RUN_SCHEMA: &str = "routine.run@1";
+
 use crate::protocol::{
     Event, EventKind, format_wrapped_json, human_schema_label, human_time_12h, human_time_12h_secs,
 };
@@ -119,28 +122,25 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         rail_list = rail_list.child(empty_or_no_results(s, k));
     } else {
         let pending_new = s.pending_timeline_count();
+        // Days are the home's: the hub's time zone, the one routines run by.
         let offset = crate::protocol::local_utc_offset_minutes();
-        let today = crate::activity::today(crate::store::now_ms(), offset);
-        let mut current_day: Option<crate::activity::Day> = None;
+        let zone = s.home_zone.as_ref();
+        let stamps: Vec<&str> = filtered.iter().map(|ev| ev.timestamp.as_str()).collect();
+        let headers = crate::activity::day_headers(&stamps, crate::store::now_ms(), zone, offset);
+        let day_of = |ts: &str| crate::activity::home_day(ts, zone, offset);
         let mut first_header = true;
         let total = filtered.len();
         for (idx, ev) in filtered.iter().enumerate() {
-            let day = crate::activity::local_day(&ev.timestamp, offset);
-            if day != current_day || idx == 0 {
-                current_day = day;
-                let label = day.map_or_else(
-                    || "Earlier".to_owned(),
-                    |day| crate::activity::day_label(day, today),
-                );
-                rail_list = rail_list.child(day_header(k, &label, idx, first_header.then_some(pending_new)));
+            let day = day_of(&ev.timestamp);
+            if let Some(Some(label)) = headers.get(idx) {
+                rail_list = rail_list.child(day_header(k, label, idx, first_header.then_some(pending_new)));
                 first_header = false;
             }
             let is_selected = s.selected_event_id.as_deref() == Some(ev.id.as_str());
             let next_same_day = filtered
                 .get(idx + 1)
-                .is_some_and(|next| crate::activity::local_day(&next.timestamp, offset) == day);
-            let prev_same_day = idx > 0
-                && crate::activity::local_day(&filtered[idx - 1].timestamp, offset) == day;
+                .is_some_and(|next| day_of(&next.timestamp) == day);
+            let prev_same_day = idx > 0 && day_of(&filtered[idx - 1].timestamp) == day;
             rail_list = rail_list.child(timeline_node_row(
                 s,
                 k,
@@ -304,8 +304,16 @@ fn timeline_node_row(
     let id = ev.id.clone();
     let dot_col = node_color(k, dark, ev);
     let narrow = super::is_narrow();
-    let time_label = human_time_12h(&ev.timestamp);
-    let subject = s.device_name(&ev.path);
+    // The time in the home's zone, like the day it sits under.
+    let time_label = match s.home_zone.as_ref() {
+        Some(zone) => crate::protocol::human_time_12h_at(&ev.timestamp, zone.offset_for(&ev.timestamp)),
+        None => human_time_12h(&ev.timestamp),
+    };
+    // A routine that did not run as planned is told under its own name.
+    let subject = match ev.payload.get("routine_name").and_then(serde_json::Value::as_str) {
+        Some(name) if ev.schema == ROUTINE_RUN_SCHEMA => name.to_owned(),
+        _ => s.device_name(&ev.path),
+    };
     let action = human_event_headline(ev);
     let context = human_event_context(s, ev);
 
