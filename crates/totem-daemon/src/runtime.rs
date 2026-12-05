@@ -724,7 +724,9 @@ impl IntegrationRuntime {
     /// devices are gone and adding it again later makes new devices.
     ///
     /// Call it after [`Self::stop`], like [`Self::retire_things`].
-    pub(crate) fn unmount_things(&self, id: &str) {
+    ///
+    /// Returns the paths of the devices it forgot.
+    pub(crate) fn unmount_things(&self, id: &str) -> Vec<totem_core::Path> {
         let mut owners = self.retire_things(id);
         // Devices it mounted before this hub started, or before it was last turned off, are
         // remembered under its Adapters' names too.
@@ -736,10 +738,13 @@ impl IntegrationRuntime {
                 }
             }
         }
+        let mut all = Vec::new();
         for owner in owners {
             let forgotten = paths.forget_owned_by(&owner);
             tracing::debug!(principal = %owner, count = forgotten.len(), "forgot a removed integration's devices");
+            all.extend(forgotten);
         }
+        all
     }
 
     /// Waits until `id` leaves `starting`, for at most `limit`, and returns its status.

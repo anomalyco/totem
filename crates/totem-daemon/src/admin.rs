@@ -1337,7 +1337,8 @@ impl Inner {
         let config = self.runtime.config();
         let saved = catalog::values_from_config(id, &config).unwrap_or_default();
         self.runtime.stop(id).await;
-        self.runtime.unmount_things(id);
+        let forgotten = self.runtime.unmount_things(id);
+        self.forget_layout_of(id, &forgotten).await;
         managed::remove_file(&config.daemon.data_dir, id).map_err(internal)?;
         self.forget_secrets(id, &saved.handles, &BTreeMap::new());
         let pairing_files: Vec<std::path::PathBuf> = match id {
@@ -1368,6 +1369,32 @@ impl Inner {
             id: id.to_string(),
             removed: true,
         })
+    }
+
+    /// Forgets the names and rooms the person gave the devices at `paths`, which belonged to
+    /// the integration `id` being removed: added again later, its devices are called what is
+    /// typed then. Undoing a removal is what backups are for.
+    async fn forget_layout_of(&self, id: &str, paths: &[totem_core::Path]) {
+        let Some(rooms) = self.rooms.get() else {
+            return;
+        };
+        let forgotten: std::collections::BTreeSet<&str> = paths.iter().map(totem_core::Path::as_str).collect();
+        let mut layout = match totem_server::RoomsStore::load(rooms.as_ref()).await {
+            Ok(layout) => layout,
+            Err(problem) => {
+                tracing::warn!("Could not forget the rooms and names of {}'s devices: {problem}", display_name(id));
+                return;
+            }
+        };
+        let before = (layout.device_rooms.len(), layout.device_names.len());
+        layout.device_rooms.retain(|path, _| !forgotten.contains(path.as_str()));
+        layout.device_names.retain(|path, _| !forgotten.contains(path.as_str()));
+        if before == (layout.device_rooms.len(), layout.device_names.len()) {
+            return;
+        }
+        if let Err(problem) = totem_server::RoomsStore::save(rooms.as_ref(), layout, &root()).await {
+            tracing::warn!("Could not forget the rooms and names of {}'s devices: {problem}", display_name(id));
+        }
     }
 
     fn pairing_active(&self, id: &str) -> bool {
