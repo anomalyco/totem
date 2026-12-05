@@ -692,3 +692,63 @@ async fn a_routine_sets_a_scene_saved_before_the_hub_restarted() {
     wait_for("the scene to be forgotten", || stored_scene_names(&daemon).is_empty()).await;
     daemon.shutdown().await.expect("the hub stops");
 }
+
+/// "Saved" means written: the state database has a routine the moment the hub answers, and a
+/// database that can't be written to is answered as a failure, never as saved and then lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_routine_is_saved_only_once_it_is_written() {
+    let dir = TempDir::new();
+    let client = reqwest::Client::new();
+    let daemon = DaemonRuntime::start(hub_config(dir.path()))
+        .await
+        .expect("the hub starts");
+    let addr = daemon.http_addr();
+    let _home = start_home(&daemon).await;
+
+    save_routine(&client, addr, when_unlocked()).await;
+    let written = daemon
+        .state_store()
+        .get_flow(&when_unlocked().id)
+        .expect("the state database reads");
+    assert!(written.is_some(), "the hub said saved before writing it");
+
+    // Another program holds the database, so nothing can be written to it.
+    let holder = rusqlite::Connection::open(dir.path().join("state.db")).expect("open the database");
+    holder.execute_batch("BEGIN EXCLUSIVE").expect("hold the database");
+    let mut routine = when_unlocked();
+    routine.id = "not-written".to_string();
+    let answer: Value = client
+        .post(format!("http://{addr}/v1/requests"))
+        .bearer_auth(ROOT_TOKEN)
+        .json(&json!({
+            "path": "/adapters/flow",
+            "schema": "flow.upsert.request@1",
+            "payload": serde_json::to_value(FlowUpsertRequest { spec: routine }).unwrap(),
+            "deadline_ms": 20_000,
+        }))
+        .send()
+        .await
+        .expect("POST /v1/requests")
+        .json()
+        .await
+        .expect("JSON body");
+    holder.execute_batch("ROLLBACK").expect("let the database go");
+    assert_eq!(
+        answer.pointer("/outcome/payload/ok"),
+        Some(&json!(false)),
+        "a routine that was not written was answered as saved: {answer}"
+    );
+    assert!(
+        answer.pointer("/outcome/payload/error").and_then(Value::as_str).is_some_and(|e| e.contains("nothing was saved")),
+        "{answer}"
+    );
+    let listed = ask_hub(&client, addr, "flow.list.request@1", json!({})).await;
+    let ids: Vec<&str> = listed["flows"]
+        .as_array()
+        .expect("flows")
+        .iter()
+        .filter_map(|flow| flow["id"].as_str())
+        .collect();
+    assert!(!ids.contains(&"not-written"), "the hub runs a routine it could not keep: {ids:?}");
+    daemon.shutdown().await.expect("the hub stops");
+}

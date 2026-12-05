@@ -225,6 +225,59 @@ pub struct FlowEngineConfig {
     pub scene_capture_schemas: Vec<SchemaPattern>,
     /// Maximum concurrent in-flight Scene activation requests.
     pub scene_activate_concurrency: usize,
+    /// Where saved routines and scenes are written before the engine answers that they are
+    /// saved. `None` keeps them in memory only (tests and previews).
+    pub store: Option<Arc<dyn RoutineStore>>,
+}
+
+/// Durable storage for routines and scenes. The engine writes a change here, and only then
+/// installs it and answers that it is saved; a write that fails is answered as a failure and
+/// nothing changes.
+pub trait RoutineStore: Send + Sync + std::fmt::Debug + 'static {
+    /// Writes (or replaces) a routine.
+    fn save_flow(&self, spec: &FlowSpec) -> Result<(), String>;
+    /// Forgets a routine.
+    fn remove_flow(&self, id: &str) -> Result<(), String>;
+    /// Writes (or replaces) a scene.
+    fn save_scene(&self, scene: &SceneSpec) -> Result<(), String>;
+    /// Forgets a scene.
+    fn remove_scene(&self, id: &str) -> Result<(), String>;
+}
+
+/// One write to the [`RoutineStore`].
+enum StoreWrite {
+    SaveFlow(Box<FlowSpec>),
+    RemoveFlow(String),
+    SaveScene(Box<SceneSpec>),
+    RemoveScene(String),
+}
+
+/// What a person is told when the hub could not write a change to its storage.
+const NOT_WRITTEN: &str = "The hub couldn't write this to its storage, so nothing was saved.";
+
+/// Writes `write` to `store` off the async runtime. `Ok` without a store.
+async fn write_through(store: Option<&Arc<dyn RoutineStore>>, write: StoreWrite) -> Result<(), String> {
+    let Some(store) = store.cloned() else {
+        return Ok(());
+    };
+    let outcome = tokio::task::spawn_blocking(move || match write {
+        StoreWrite::SaveFlow(spec) => store.save_flow(&spec),
+        StoreWrite::RemoveFlow(id) => store.remove_flow(&id),
+        StoreWrite::SaveScene(scene) => store.save_scene(&scene),
+        StoreWrite::RemoveScene(id) => store.remove_scene(&id),
+    })
+    .await;
+    match outcome {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "a routine or scene change was not written to storage");
+            Err(NOT_WRITTEN.to_owned())
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "the storage write task failed");
+            Err(NOT_WRITTEN.to_owned())
+        }
+    }
 }
 
 impl Default for FlowEngineConfig {
@@ -248,7 +301,14 @@ impl FlowEngineConfig {
             scene_capture_target: GrantTarget::PathGlob(PathGlob::any()),
             scene_capture_schemas: Vec::new(),
             scene_activate_concurrency: DEFAULT_SCENE_ACTIVATE_CONCURRENCY,
+            store: None,
         }
+    }
+
+    /// Writes every saved routine and scene to `store` before answering that it is saved.
+    pub fn with_store(mut self, store: Arc<dyn RoutineStore>) -> Self {
+        self.store = Some(store);
+        self
     }
 
     /// Injects a custom [`FlowClock`] (e.g. [`VirtualFlowClock`] for millisecond hold timer tests).
@@ -767,6 +827,74 @@ impl FlowEngineAdapter {
                 }
             }
             Err(msg) => fail(parsed.id, msg),
+        }
+    }
+
+    /// Writes a captured scene before the capture is answered; a failed write puts the scene
+    /// back as it was (or forgets it) and answers with the failure.
+    async fn write_scene_change(
+        &self,
+        response: SceneCaptureResponse,
+        before: Option<SceneSpec>,
+    ) -> SceneCaptureResponse {
+        let Some(scene) = response.scene.clone().filter(|_| response.ok) else {
+            return response;
+        };
+        match write_through(self.config.store.as_ref(), StoreWrite::SaveScene(Box::new(scene))).await {
+            Ok(()) => response,
+            Err(msg) => {
+                self.restore_scene(&response.id, before);
+                SceneCaptureResponse {
+                    ok: false,
+                    entries: 0,
+                    scenes: self.scene_store.lock().len(),
+                    truncated: false,
+                    error: Some(msg),
+                    scene: None,
+                    ..response
+                }
+            }
+        }
+    }
+
+    /// Writes a renamed scene before the rename is answered, putting the old name back when
+    /// the write fails.
+    async fn write_scene_rename(
+        &self,
+        response: SceneRenameResponse,
+        before: Option<SceneSpec>,
+    ) -> SceneRenameResponse {
+        let Some(scene) = response.scene.clone().filter(|_| response.ok && response.renamed) else {
+            return response;
+        };
+        match write_through(self.config.store.as_ref(), StoreWrite::SaveScene(Box::new(scene))).await {
+            Ok(()) => response,
+            Err(msg) => {
+                self.restore_scene(&response.id, before);
+                SceneRenameResponse {
+                    ok: false,
+                    renamed: false,
+                    name: None,
+                    error: Some(msg),
+                    scene: None,
+                    ..response
+                }
+            }
+        }
+    }
+
+    /// Puts a scene back as it was before a change that could not be written.
+    fn restore_scene(&self, id: &str, before: Option<SceneSpec>) {
+        let mut store = self.scene_store.lock();
+        match before {
+            Some(scene) => {
+                if let Err(err) = store.upsert(scene) {
+                    tracing::warn!(scene = %id, error = %err, "a scene could not be put back");
+                }
+            }
+            None => {
+                store.remove(id);
+            }
         }
     }
 
@@ -2562,7 +2690,18 @@ impl Adapter for FlowEngineAdapter {
                             Ok(parsed) => match parsed.spec.validate() {
                                 Ok(()) => {
                                     let existing = active.get(&parsed.spec.id);
-                                    match self.authorize_upsert(&req, &parsed.spec, existing) {
+                                    let authorized = self.authorize_upsert(&req, &parsed.spec, existing);
+                                    // Written before it is installed and answered: "saved"
+                                    // means a restart keeps it.
+                                    let written = match authorized {
+                                        Ok(()) => write_through(
+                                            self.config.store.as_ref(),
+                                            StoreWrite::SaveFlow(Box::new(parsed.spec.clone())),
+                                        )
+                                        .await,
+                                        Err(msg) => Err(msg),
+                                    };
+                                    match written {
                                         Ok(()) => {
                                             let id = parsed.spec.id.clone();
                                             let replaced = if let Some(prev) = active.remove(&id) {
@@ -2634,7 +2773,16 @@ impl Adapter for FlowEngineAdapter {
                         let response_payload = match serde_json::from_value::<FlowRemoveRequest>(req.payload.clone()) {
                             Ok(parsed) => {
                                 let existing = active.get(&parsed.id);
-                                match self.authorize_remove(&req, existing) {
+                                let authorized = self.authorize_remove(&req, existing);
+                                let written = match authorized {
+                                    Ok(()) => write_through(
+                                        self.config.store.as_ref(),
+                                        StoreWrite::RemoveFlow(parsed.id.clone()),
+                                    )
+                                    .await,
+                                    Err(msg) => Err(msg),
+                                };
+                                match written {
                                     Ok(()) => {
                                         let removed = if let Some(prev) = active.remove(&parsed.id) {
                                             Self::stop_running_flow(prev).await;
@@ -2736,7 +2884,11 @@ impl Adapter for FlowEngineAdapter {
                             Ok(()) => match serde_json::from_value::<SceneCaptureRequest>(
                                 req.payload.clone(),
                             ) {
-                                Ok(parsed) => self.handle_scene_capture(&ctx, &req, parsed),
+                                Ok(parsed) => {
+                                    let before = self.scene_store.lock().get(&parsed.id).cloned();
+                                    let response = self.handle_scene_capture(&ctx, &req, parsed);
+                                    self.write_scene_change(response, before).await
+                                }
                                 Err(err) => SceneCaptureResponse {
                                     ok: false,
                                     id: String::new(),
@@ -2879,13 +3031,29 @@ impl Adapter for FlowEngineAdapter {
                                             )),
                                         }
                                     } else {
-                                        let removed = self.scene_store.lock().remove(&parsed.id);
-                                        SceneRemoveResponse {
-                                            ok: true,
-                                            id: parsed.id,
-                                            removed,
-                                            scenes: self.scene_store.lock().len(),
-                                            error: None,
+                                        let written = write_through(
+                                            self.config.store.as_ref(),
+                                            StoreWrite::RemoveScene(parsed.id.clone()),
+                                        )
+                                        .await;
+                                        match written {
+                                            Ok(()) => {
+                                                let removed = self.scene_store.lock().remove(&parsed.id);
+                                                SceneRemoveResponse {
+                                                    ok: true,
+                                                    id: parsed.id,
+                                                    removed,
+                                                    scenes: self.scene_store.lock().len(),
+                                                    error: None,
+                                                }
+                                            }
+                                            Err(msg) => SceneRemoveResponse {
+                                                ok: false,
+                                                id: parsed.id,
+                                                removed: false,
+                                                scenes: self.scene_store.lock().len(),
+                                                error: Some(msg),
+                                            },
                                         }
                                     }
                                 }
@@ -2932,7 +3100,13 @@ impl Adapter for FlowEngineAdapter {
                             }
                         }
                     } else if req.schema == scene_rename_schema {
-                        let response_payload = self.handle_scene_rename(&req);
+                        let before = req
+                            .payload
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .and_then(|id| self.scene_store.lock().get(id).cloned());
+                        let renamed = self.handle_scene_rename(&req);
+                        let response_payload = self.write_scene_rename(renamed, before).await;
                         let resp_ev = Event::response_to(
                             &req,
                             scene_rename_response_schema_name(),
