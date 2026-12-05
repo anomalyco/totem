@@ -652,11 +652,12 @@ async fn the_first_poll_projects_the_robot_and_its_battery() {
 
 #[tokio::test]
 async fn a_command_reaches_the_robot_and_is_acknowledged_without_device_json() {
-    let fixture = boot(fixture_state(), None, CommandTransport::Rest).await;
+    // Polled often, so the poll that teaches the bus below comes after the command. With the
+    // default interval only a poll overlapping the command could, and such a poll's answer is
+    // not published because it may describe the robot before the command.
+    let fixture = boot_polled(Duration::from_millis(100)).await;
     let harness = &fixture.harness;
     let robot = &fixture.robot;
-
-    fact(harness, "/vacuum/robot", vacuum()).await;
     harness.drain_events();
 
     let response = harness
