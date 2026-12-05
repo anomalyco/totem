@@ -19,7 +19,9 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use totem_adapter_ev::{base64, build_ev_adapter, ocpp, ws, EvConfig, OpenEvseCredentials};
+use totem_adapter_ev::{
+    base64, build_ev_adapter, ocpp, ws, EvConfig, OpenEvseCredentials, MIN_POLL_INTERVAL,
+};
 use totem_adapter_sdk::schemas;
 use totem_adapter_sdk::totem_core::{EventKind, SchemaName};
 use totem_adapter_sdk::TestHarness;
@@ -235,6 +237,110 @@ fn ocpp_config(port: u16) -> EvConfig {
 struct FakeOpenEvse {
     port: u16,
     state: Arc<Mutex<FakeOpenEvseState>>,
+    hold: Arc<Hold>,
+}
+/// Which reply the fake device holds back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldTarget {
+    /// The reply to the next status read (a poll).
+    PollReply,
+    /// The reply to the next command.
+    CommandReply,
+}
+
+/// Where the fake device is in holding back one reply.
+///
+/// This is how a test forces an answer to reach the integration only after a later command was
+/// confirmed: the device works out its reply when the held request arrives (so it describes the
+/// device at that moment), keeps it, and writes it when the test calls [`Hold::release`].
+/// Ordering is decided by the device and the test, never by a timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldStage {
+    /// Every request is answered at once.
+    Idle,
+    /// The next request of the target kind will be answered late.
+    Armed(HoldTarget),
+    /// A reply is held back.
+    Holding,
+    /// The held reply was written.
+    Released,
+}
+
+struct Hold {
+    stage: tokio::sync::watch::Sender<HoldStage>,
+    release: tokio::sync::Notify,
+    /// Requests received so far, and that count when the held reply was written.
+    requests: tokio::sync::watch::Sender<(usize, usize)>,
+}
+
+impl Hold {
+    fn new() -> Self {
+        Self {
+            stage: tokio::sync::watch::channel(HoldStage::Idle).0,
+            release: tokio::sync::Notify::new(),
+            requests: tokio::sync::watch::channel((0, 0)).0,
+        }
+    }
+
+    /// Makes the device hold back the reply to the next request of `target`.
+    fn arm(&self, target: HoldTarget) {
+        self.stage.send_replace(HoldStage::Armed(target));
+    }
+
+    /// Writes the held reply now.
+    fn release(&self) {
+        self.release.notify_one();
+    }
+
+    /// Called by the device for every request, with the kind of reply it is about to write.
+    /// Returns once the reply may be written; `true` means it was held.
+    async fn gate(&self, kind: Option<HoldTarget>) -> bool {
+        self.requests.send_modify(|(seen, _)| *seen += 1);
+        let held = match kind {
+            Some(kind) => self.stage.send_if_modified(|stage| {
+                let armed = *stage == HoldStage::Armed(kind);
+                if armed {
+                    *stage = HoldStage::Holding;
+                }
+                armed
+            }),
+            None => false,
+        };
+        if held {
+            self.release.notified().await;
+        }
+        held
+    }
+
+    /// Called by the device once a held reply has been written.
+    fn written(&self) {
+        self.requests
+            .send_modify(|(seen, at_release)| *at_release = *seen);
+        self.stage.send_replace(HoldStage::Released);
+    }
+
+    /// Waits, bounded, until the hold reaches `stage`.
+    async fn reached(&self, stage: HoldStage) {
+        let mut rx = self.stage.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|now| *now == stage))
+            .await
+            .unwrap_or_else(|_| panic!("the fake device never reached {stage:?}"))
+            .expect("the fake device is running");
+    }
+
+    /// Waits, bounded, until the device receives a request sent after the held reply was
+    /// written. The integration reads and handles one reply before it sends its next poll
+    /// request, so by then the held reply has been handled.
+    async fn handled(&self) {
+        let mut rx = self.requests.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            rx.wait_for(|(seen, at_release)| seen > at_release),
+        )
+        .await
+        .expect("the integration sends another request after the held reply")
+        .expect("the fake device is running");
+    }
 }
 
 /// One request the fake unit received: method, target, headers, body.
@@ -274,15 +380,18 @@ impl FakeOpenEvse {
             rapi_ok: true,
         }));
 
+        let hold = Arc::new(Hold::new());
         let task_state = Arc::clone(&state);
+        let task_hold = Arc::clone(&hold);
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let state = Arc::clone(&task_state);
-                tokio::spawn(async move { serve_openevse(&mut stream, state).await });
+                let hold = Arc::clone(&task_hold);
+                tokio::spawn(async move { serve_openevse(&mut stream, state, &hold).await });
             }
         });
 
-        Self { port, state }
+        Self { port, state, hold }
     }
 
     fn requests(&self) -> Vec<RecordedRequest> {
@@ -294,6 +403,11 @@ impl FakeOpenEvse {
             .into_iter()
             .map(|(_, target, _, _)| target)
             .collect()
+    }
+
+    fn charging_enabled(&self) -> bool {
+        let code = self.state.lock().expect("state lock").status["state"].clone();
+        code != json!(254) && code != json!(255)
     }
 
     fn set_state(&self, code: u16) {
@@ -362,7 +476,7 @@ async fn write_http_response(stream: &mut TcpStream, status: u16, body: &[u8]) {
     let _ = stream.flush().await;
 }
 
-async fn serve_openevse(stream: &mut TcpStream, state: Arc<Mutex<FakeOpenEvseState>>) {
+async fn serve_openevse(stream: &mut TcpStream, state: Arc<Mutex<FakeOpenEvseState>>, hold: &Hold) {
     while let Some((method, target, headers, body)) = read_http_request(stream).await {
         let (status_document, override_supported, auth_required, rapi_ok) = {
             let mut guard = state.lock().expect("state lock");
@@ -390,10 +504,28 @@ async fn serve_openevse(stream: &mut TcpStream, state: Arc<Mutex<FakeOpenEvseSta
 
         if target.starts_with("/status") {
             let document = status_document.to_string();
+            let held = hold.gate(Some(HoldTarget::PollReply)).await;
             write_http_response(stream, 200, document.as_bytes()).await;
+            if held {
+                hold.written();
+            }
         } else if target.starts_with("/override") {
             if override_supported {
+                // The unit pauses (255, disabled) or resumes (3, charging) as asked.
+                let asked = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+                let code = match asked["state"].as_str() {
+                    Some("disabled") => Some(255),
+                    Some("active") => Some(3),
+                    _ => None,
+                };
+                if let Some(code) = code {
+                    state.lock().expect("state lock").status["state"] = json!(code);
+                }
+                let held = hold.gate(Some(HoldTarget::CommandReply)).await;
                 write_http_response(stream, 200, br#"{"msg":"Updated"}"#).await;
+                if held {
+                    hold.written();
+                }
             } else {
                 write_http_response(stream, 404, b"").await;
             }
@@ -406,6 +538,8 @@ async fn serve_openevse(stream: &mut TcpStream, state: Arc<Mutex<FakeOpenEvseSta
         }
     }
 }
+
+const CHARGER_PATH: &str = "/ev-sim/charger/1";
 
 fn openevse_config(port: u16) -> EvConfig {
     EvConfig::openevse("127.0.0.1")
@@ -911,4 +1045,89 @@ async fn an_openevse_state_change_is_reflected_on_the_next_poll() {
         .expect("a fact after the state changed");
     assert_eq!(suspended.payload["state"], json!("suspended"));
     assert_eq!(suspended.payload["raw_status"], json!("sleeping"));
+}
+
+/// Every switch fact still queued for `path`, oldest first.
+async fn queued_switch_facts(harness: &TestHarness, path: &str) -> Vec<Value> {
+    let mut published = Vec::new();
+    while let Ok(fact) = harness
+        .next_fact_matching(path, schemas::switch(), Duration::ZERO)
+        .await
+    {
+        published.push(fact.payload["on"].clone());
+    }
+    published
+}
+
+/// A poll's status read goes out before a command, and its reply (still `on`) reaches the
+/// integration only after the command was confirmed `off`. That reply describes the charger before
+/// the command; publishing it would show the charger bouncing back on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_poll_reply_requested_before_a_command_never_overwrites_its_confirmation() {
+    let device = FakeOpenEvse::spawn(true, false).await;
+    let app = build_ev_adapter(openevse_config(device.port).with_poll_interval(MIN_POLL_INTERVAL))
+        .expect("build the adapter");
+    let harness = TestHarness::new();
+    let _handle = harness.mount_app(app).await.expect("mount the adapter");
+    let start_up = harness
+        .next_fact_matching(CHARGER_PATH, schemas::switch(), Duration::from_secs(5))
+        .await
+        .expect("the start-up switch fact");
+    assert_eq!(start_up.payload["on"], json!(true));
+
+    device.hold.arm(HoldTarget::PollReply);
+    device.hold.reached(HoldStage::Holding).await;
+    let response = harness
+        .request(CHARGER_PATH, schemas::switch(), json!({ "on": false }))
+        .await
+        .expect("a correlated response");
+    assert_eq!(response.payload["on"], json!(false));
+    device.hold.release();
+    device.hold.reached(HoldStage::Released).await;
+    device.hold.handled().await;
+
+    let published = queued_switch_facts(&harness, CHARGER_PATH).await;
+    assert!(!published.is_empty(), "the confirmation was published");
+    assert!(
+        published.iter().all(|on| *on == json!(false)),
+        "after the confirmed off the charger was published as {published:?}"
+    );
+    assert!(!device.charging_enabled());
+}
+
+/// Two switch commands race: the device answers the newer one (`on`) first and the older one
+/// (`off`) last. The charger is on; publishing the older answer last would show it off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_older_of_two_racing_commands_never_has_the_last_word() {
+    let device = FakeOpenEvse::spawn(true, false).await;
+    let app = build_ev_adapter(openevse_config(device.port)).expect("build the adapter");
+    let harness = TestHarness::new();
+    let _handle = harness.mount_app(app).await.expect("mount the adapter");
+    harness
+        .next_fact_matching(CHARGER_PATH, schemas::switch(), Duration::from_secs(5))
+        .await
+        .expect("the start-up switch fact");
+
+    device.hold.arm(HoldTarget::CommandReply);
+    let older = harness.request(CHARGER_PATH, schemas::switch(), json!({ "on": false }));
+    let newer_then_release = async {
+        device.hold.reached(HoldStage::Holding).await;
+        let newer = harness
+            .request(CHARGER_PATH, schemas::switch(), json!({ "on": true }))
+            .await
+            .expect("the newer command is answered");
+        device.hold.release();
+        newer
+    };
+    let (older, newer) = tokio::join!(older, newer_then_release);
+    assert_eq!(newer.payload["on"], json!(true));
+    older.expect("the older command is answered");
+
+    // The charger was on before both commands, so nothing needs publishing, and `off` never may.
+    let published = queued_switch_facts(&harness, CHARGER_PATH).await;
+    assert!(
+        published.iter().all(|on| *on == json!(true)),
+        "the charger is on, yet the switch facts published were {published:?}"
+    );
+    assert!(device.charging_enabled());
 }
