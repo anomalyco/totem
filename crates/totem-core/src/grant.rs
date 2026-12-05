@@ -851,6 +851,12 @@ pub enum DenyReason {
     MaxHopsExceeded { grant_id: Uuid, max_hops: u8 },
     PolicyUnavailable,
     NoMatchingGrant,
+    /// The principal's [`CriticalRule::Never`] refuses every request on a
+    /// `SafetyClass::Critical` schema, whatever its grants say.
+    CriticalRefused,
+    /// The principal's [`CriticalRule`] says it must ask, or may never act, so it may
+    /// never answer an approval either.
+    NotAnApprover,
 }
 
 impl fmt::Display for DenyReason {
@@ -870,7 +876,41 @@ impl fmt::Display for DenyReason {
                 write!(f, "policy adapter unavailable; failing closed on Ask")
             }
             Self::NoMatchingGrant => write!(f, "no matching grant (default deny)"),
+            Self::CriticalRefused => {
+                write!(f, "this principal may never act on a Critical Thing")
+            }
+            Self::NotAnApprover => write!(f, "this principal may not answer approvals"),
         }
+    }
+}
+
+/// What a principal may do with Critical Things: every `SafetyClass::Critical` schema, the
+/// ones whose actions reach the physical world in ways a household protects.
+///
+/// Set only by the host, from the household role it gave a person or from what one of its own
+/// parts is for ([`GrantTable::set_critical_rule`]); no grant, manifest or API call can
+/// set it. It is applied after the principal's grants have chosen a winner, so it holds whatever
+/// those grants say and however specific they are (a grant pinned to one Thing included). A
+/// principal without a rule keeps the plain grant decision and the newly-mounted protection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CriticalRule {
+    /// The hub's owner, or someone the owner trusts like themselves: reads, acts on and approves
+    /// Critical Things under its grants, including Things mounted after those grants were
+    /// written. The person deciding is the one acting, so nobody else is asked.
+    Owner,
+    /// Every request on a Critical Thing waits for a person's approval, and the principal may
+    /// never answer an approval itself.
+    AskFirst,
+    /// Every request on a Critical Thing is refused, and the principal may never answer an
+    /// approval.
+    Never,
+}
+
+impl CriticalRule {
+    /// Whether this rule lets the principal answer approvals at all.
+    pub fn may_approve(self) -> bool {
+        matches!(self, Self::Owner)
     }
 }
 
@@ -879,6 +919,9 @@ impl fmt::Display for DenyReason {
 pub enum AskReason {
     ExplicitAsk,
     NewThingOnProtectedGrant,
+    /// The principal's [`CriticalRule::AskFirst`] makes every request on a
+    /// `SafetyClass::Critical` schema wait for a person's approval.
+    CriticalAskFirst,
 }
 
 impl fmt::Display for AskReason {
@@ -890,6 +933,9 @@ impl fmt::Display for AskReason {
                     f,
                     "newly mounted Thing matched non-pinned grant on protected schema or follow_new=false"
                 )
+            }
+            Self::CriticalAskFirst => {
+                write!(f, "a person must approve this request on a Critical Thing first")
             }
         }
     }
@@ -1102,6 +1148,28 @@ impl GrantTable {
     /// Thing (the routines engine); people, agents and other adapters never get it.
     pub fn allow_reading_new_critical(&self, principal: PrincipalId) {
         self.state.write().kernel.allow_reading_new_critical(principal);
+    }
+
+    /// Sets what `principal` may do with Critical Things (see [`CriticalRule`]).
+    /// Only the host calls this, from the household role it gave a person or from what one of
+    /// its own parts is for.
+    pub fn set_critical_rule(&self, principal: PrincipalId, rule: CriticalRule) {
+        self.state
+            .write()
+            .kernel
+            .set_critical_rule(principal, rule);
+    }
+
+    /// The rule the host set for `principal`, if any.
+    pub fn critical_rule(&self, principal: &PrincipalId) -> Option<CriticalRule> {
+        self.state.read().kernel.critical_rule(principal)
+    }
+
+    /// Whether `principal` acts with the owner's authority: the hub's own principal, or one the
+    /// host gave [`CriticalRule::Owner`].
+    pub fn acts_as_owner(&self, principal: &PrincipalId) -> bool {
+        principal.is_root()
+            || self.critical_rule(principal) == Some(CriticalRule::Owner)
     }
 
     /// Returns whether a policy adapter is currently active.

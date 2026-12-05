@@ -37,7 +37,8 @@ pub use grant::{
     intersect_sandbox_capabilities, is_strictly_local_cidr, validate_sandbox_capabilities,
     AskReason, BusAction, DenyReason, EffectiveChildGrants, EgressRule, Grant, GrantCheck,
     GrantConstraints, GrantDecision, GrantEffect, GrantEpoch, GrantTable, GrantTarget, PrincipalId,
-    PrincipalKind, RateLimit, SandboxCapability, SecretMode, StreamCapabilityToken,
+    PrincipalKind, CriticalRule, RateLimit, SandboxCapability, SecretMode,
+    StreamCapabilityToken,
 };
 pub use kernel::{
     critical_protects, fit_first_hand_hop_budget, step, ApprovalBindingError, ApprovalInputs, CausalityInputs, CausalityRecord, DeliveryDecision,

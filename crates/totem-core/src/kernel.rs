@@ -36,7 +36,7 @@ use crate::event::{
 use crate::grant::{
     intersect_sandbox_capabilities, AskReason, BusAction, DenyReason, EffectiveChildGrants, Grant,
     GrantCheck, GrantConstraints, GrantDecision, GrantEffect, GrantEpoch, GrantTarget, PrincipalId,
-    PrincipalKind, RateLimit, SandboxCapability,
+    PrincipalKind, CriticalRule, RateLimit, SandboxCapability,
 };
 use crate::path::{KnownThing, Path, PathGlob, ReplacementResult, ThingId, ThingRecord};
 use crate::route::{Route, RouteFilter, RouteId, RouteRole};
@@ -969,6 +969,9 @@ pub struct KernelGrantState {
     /// Principals the host trusts to read newly mounted Critical Things (see
     /// [`critical_protects`]). Only the host adds to it; no grant or manifest can.
     new_critical_readers: std::collections::BTreeSet<PrincipalId>,
+    /// What each principal may do with Critical Things (see [`CriticalRule`]). Only
+    /// the host sets it; no grant or manifest can.
+    protected_rules: BTreeMap<PrincipalId, CriticalRule>,
 }
 
 impl Default for KernelGrantState {
@@ -1001,6 +1004,7 @@ impl KernelGrantState {
             child_principals: HashMap::new(),
             parent_of: HashMap::new(),
             new_critical_readers: std::collections::BTreeSet::new(),
+            protected_rules: BTreeMap::new(),
         }
     }
 
@@ -1153,6 +1157,17 @@ impl KernelGrantState {
     /// Whether `principal` was let read newly mounted Critical Things.
     pub fn reads_new_critical(&self, principal: &PrincipalId) -> bool {
         self.new_critical_readers.contains(principal)
+    }
+
+    /// Sets what `principal` may do with Critical Things (see [`CriticalRule`]). For
+    /// the host only, from a person's household role or from what one of its parts is for.
+    pub fn set_critical_rule(&mut self, principal: PrincipalId, rule: CriticalRule) {
+        self.protected_rules.insert(principal, rule);
+    }
+
+    /// The rule the host set for `principal`, if any.
+    pub fn critical_rule(&self, principal: &PrincipalId) -> Option<CriticalRule> {
+        self.protected_rules.get(principal).copied()
     }
 
     /// Returns `true` if `principal` is a registered policy adapter.
@@ -1668,6 +1683,20 @@ impl KernelGrantState {
             return (GrantDecision::Deny(DenyReason::EphemeralRestricted), Vec::new());
         }
 
+        // A principal that must ask before it acts on a Critical Thing, or may never act on one,
+        // never answers an approval: otherwise it could allow what it was told to ask for.
+        let protected_rule = self.protected_rules.get(req.principal).copied();
+        if req.action == BusAction::Approve
+            && protected_rule.is_some_and(|rule| !rule.may_approve())
+        {
+            return (GrantDecision::Deny(DenyReason::NotAnApprover), Vec::new());
+        }
+        let on_critical =
+            req.action == BusAction::Request && req.schema_safety == SafetyClass::Critical;
+        if on_critical && protected_rule == Some(CriticalRule::Never) {
+            return (GrantDecision::Deny(DenyReason::CriticalRefused), Vec::new());
+        }
+
         // Only this principal's grants can match, in the same order the flat grant list
         // would have yielded them.
         let candidates = match self.by_principal.get(req.principal) {
@@ -1766,21 +1795,38 @@ impl KernelGrantState {
             None => true,
         };
 
+        // The owner (and whoever the host trusts like the owner) is the person an approval
+        // would go to, and may not approve its own request, so the protection would only ever
+        // shut it out of a Thing it just added.
+        let owner_lifts_protection = protected_rule == Some(CriticalRule::Owner)
+            && matches!(
+                req.action,
+                BusAction::Request | BusAction::Receive | BusAction::Approve
+            );
         let downgraded_to_ask = req.action != BusAction::Spawn
             && winner.effect == GrantEffect::Allow
             && !winner.target.is_thing_pinned()
             && is_newly_mounted
-            && (critical_protects(req.action, req.schema_safety, self.reads_new_critical(req.principal))
+            && ((critical_protects(req.action, req.schema_safety, self.reads_new_critical(req.principal))
+                && !owner_lifts_protection)
                 || !winner.follow_new);
+        // A principal that must ask does so on every Critical Thing, whatever grant won: a
+        // schema-family Ask that misses a Thing's real schema name, or an Allow pinned to one
+        // Thing, can never turn its request into a silent allow.
+        let asks_first = on_critical
+            && winner.effect == GrantEffect::Allow
+            && protected_rule == Some(CriticalRule::AskFirst);
 
-        if winner.effect == GrantEffect::Ask || downgraded_to_ask {
+        if winner.effect == GrantEffect::Ask || downgraded_to_ask || asks_first {
             if !self.policy_active {
                 return (GrantDecision::Deny(DenyReason::PolicyUnavailable), Vec::new());
             }
-            let reason = if downgraded_to_ask {
-                AskReason::NewThingOnProtectedGrant
-            } else {
+            let reason = if winner.effect == GrantEffect::Ask {
                 AskReason::ExplicitAsk
+            } else if asks_first {
+                AskReason::CriticalAskFirst
+            } else {
+                AskReason::NewThingOnProtectedGrant
             };
             return (
                 GrantDecision::Ask {
@@ -3931,6 +3977,11 @@ pub enum KernelInput {
     SetPolicyActive { active: bool },
     /// Let the host's own `principal` read newly mounted Critical Things (only read).
     AllowReadingNewCritical { principal: PrincipalId },
+    /// Set what `principal` may do with Critical Things (see [`CriticalRule`]).
+    SetCriticalRule {
+        principal: PrincipalId,
+        rule: CriticalRule,
+    },
     /// Add a grant, deriving authority from `grant.issued_by`.
     AddGrant { grant: Grant },
     /// Add a grant, deriving `issued_by` strictly from `actor` (M2).
@@ -5046,6 +5097,9 @@ fn apply_input(
         }
         KernelInput::AllowReadingNewCritical { principal } => {
             state.grants.allow_reading_new_critical(principal);
+        }
+        KernelInput::SetCriticalRule { principal, rule } => {
+            state.grants.set_critical_rule(principal, rule);
         }
         KernelInput::AddGrant { grant } => {
             // The stamp advances the virtual clock past the grant, so a mount in the same

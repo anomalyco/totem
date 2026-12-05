@@ -1,0 +1,227 @@
+//! Who may act on protected devices (every `SafetyClass::Critical` schema: locks, garage doors,
+//! covers, valves, the alarm).
+//!
+//! The host sets a [`CriticalRule`] per principal from its household role. These tests
+//! pin what each rule does whatever the principal's grants say.
+
+use std::sync::Arc;
+
+use chrono::Utc;
+use serde_json::json;
+use totem_core::{
+    AskReason, BusAction, DenyReason, EventBus, Grant, GrantCheck, GrantDecision, GrantEffect,
+    GrantTarget, Origin, Path, PathGlob, PrincipalId, PrincipalKind, CriticalRule,
+    Provenance, SafetyClass, Schema, SchemaName, SchemaPattern, SubscriberClass, ThingId,
+};
+
+fn p(raw: &str) -> Path {
+    Path::new(raw).unwrap()
+}
+
+fn principal(raw: &str) -> PrincipalId {
+    PrincipalId::new(raw).unwrap()
+}
+
+fn schema(raw: &str) -> SchemaName {
+    SchemaName::parse(raw).unwrap()
+}
+
+fn grant(who: &PrincipalId, action: BusAction, target: GrantTarget, effect: GrantEffect) -> Grant {
+    Grant::new(
+        who.clone(),
+        action,
+        target,
+        SchemaPattern::Any,
+        effect,
+        PrincipalId::root(),
+    )
+}
+
+fn any() -> GrantTarget {
+    GrantTarget::PathGlob(PathGlob::any())
+}
+
+/// A bus with one Critical alarm Thing mounted BEFORE the person's grants, so the
+/// newly-mounted protection plays no part unless a test asks for it.
+struct Home {
+    bus: Arc<EventBus>,
+    alarm: ThingId,
+    control: SchemaName,
+}
+
+fn home() -> Home {
+    let bus = EventBus::new("protected-devices");
+    // The real alarm request schema: its family is `alarm.control`, not `alarm`, which is
+    // exactly the name a role's family-pattern rule missed.
+    let control = schema("alarm.control@1");
+    bus.schemas()
+        .register(Schema::new(control.clone(), json!({})).with_safety(SafetyClass::Critical))
+        .unwrap();
+    let alarm = bus
+        .paths()
+        .register(p("/security/panel"), vec![], vec![control.clone()])
+        .unwrap();
+    bus.grants().set_policy_active(true);
+    Home { bus, alarm, control }
+}
+
+fn person(home: &Home, raw: &str, rule: Option<CriticalRule>) -> PrincipalId {
+    let who = principal(raw);
+    home.bus
+        .grants()
+        .register_principal(who.clone(), PrincipalKind::Human, SubscriberClass::Standard);
+    for action in [BusAction::Request, BusAction::Receive, BusAction::Approve] {
+        home.bus
+            .grants()
+            .add_grant(grant(&who, action, any(), GrantEffect::Allow))
+            .unwrap();
+    }
+    // The most specific grant there is: an Allow pinned to the alarm itself, as the hub's
+    // restore writes for devices a person could already use before a restart.
+    home.bus
+        .grants()
+        .add_grant(grant(
+            &who,
+            BusAction::Request,
+            GrantTarget::Thing(home.alarm),
+            GrantEffect::Allow,
+        ))
+        .unwrap();
+    if let Some(rule) = rule {
+        home.bus.grants().set_critical_rule(who.clone(), rule);
+    }
+    who
+}
+
+fn check<'a>(
+    home: &'a Home,
+    who: &'a PrincipalId,
+    action: BusAction,
+    mounted_at: Option<chrono::DateTime<Utc>>,
+) -> GrantCheck<'a> {
+    GrantCheck {
+        principal: who,
+        subscriber_class: SubscriberClass::Standard,
+        action,
+        thing_id: home.alarm,
+        path: Box::leak(Box::new(p("/security/panel"))),
+        schema: &home.control,
+        schema_ephemeral: false,
+        schema_safety: SafetyClass::Critical,
+        thing_mounted_at: mounted_at,
+        provenance: Provenance::from_origin(Origin::Human),
+        hop_count: 16,
+        now: Utc::now(),
+    }
+}
+
+fn mounted(home: &Home) -> Option<chrono::DateTime<Utc>> {
+    home.bus.paths().mounted_at(home.alarm, &p("/security/panel"))
+}
+
+#[test]
+fn a_person_who_must_ask_asks_for_every_protected_device_whatever_grant_wins() {
+    let home = home();
+    let member = person(&home, "/principals/member", Some(CriticalRule::AskFirst));
+    let decision = home
+        .bus
+        .grants()
+        .evaluate(&check(&home, &member, BusAction::Request, mounted(&home)));
+    assert!(
+        matches!(
+            decision,
+            GrantDecision::Ask {
+                reason: AskReason::CriticalAskFirst,
+                ..
+            }
+        ),
+        "a member's alarm request must wait for a person, got {decision:?}"
+    );
+
+    // With nobody to answer, the request is refused, never let through.
+    home.bus.grants().set_policy_active(false);
+    let decision = home
+        .bus
+        .grants()
+        .evaluate(&check(&home, &member, BusAction::Request, mounted(&home)));
+    assert_eq!(decision, GrantDecision::Deny(DenyReason::PolicyUnavailable));
+}
+
+#[test]
+fn a_person_who_must_ask_never_answers_an_approval() {
+    let home = home();
+    let member = person(&home, "/principals/member", Some(CriticalRule::AskFirst));
+    let decision = home
+        .bus
+        .grants()
+        .evaluate(&check(&home, &member, BusAction::Approve, mounted(&home)));
+    assert_eq!(decision, GrantDecision::Deny(DenyReason::NotAnApprover));
+}
+
+#[test]
+fn a_never_rule_refuses_protected_devices_and_approvals_whatever_grant_wins() {
+    let home = home();
+    let guest = person(&home, "/principals/guest", Some(CriticalRule::Never));
+    for action in [BusAction::Request, BusAction::Approve] {
+        let decision = home
+            .bus
+            .grants()
+            .evaluate(&check(&home, &guest, action, mounted(&home)));
+        assert!(
+            matches!(
+                decision,
+                GrantDecision::Deny(DenyReason::CriticalRefused | DenyReason::NotAnApprover)
+            ),
+            "{action:?}: {decision:?}"
+        );
+    }
+    // Reading the device follows the grants: the rule is about acting on it.
+    assert!(matches!(
+        home.bus
+            .grants()
+            .evaluate(&check(&home, &guest, BusAction::Receive, mounted(&home))),
+        GrantDecision::Allow { .. }
+    ));
+}
+
+#[test]
+fn the_owner_acts_on_reads_and_approves_a_protected_device_that_appeared_after_its_grants() {
+    let home = home();
+    let owner = person(&home, "/principals/owner-like", Some(CriticalRule::Owner));
+    let plain = person(&home, "/principals/plain", None);
+    // A device mounted after both people's grants.
+    let later = Some(Utc::now() + chrono::Duration::seconds(5));
+    for action in [BusAction::Request, BusAction::Receive, BusAction::Approve] {
+        let mut req = check(&home, &owner, action, later);
+        // Away from the pinned grant, so only the broad grants match.
+        req.thing_id = ThingId::mint();
+        let decision = home.bus.grants().evaluate(&req);
+        assert!(
+            matches!(decision, GrantDecision::Allow { .. }),
+            "owner {action:?} on a new protected device: {decision:?}"
+        );
+        // Without the rule the protection still holds.
+        let mut req = check(&home, &plain, action, later);
+        req.thing_id = ThingId::mint();
+        let decision = home.bus.grants().evaluate(&req);
+        assert!(
+            !matches!(decision, GrantDecision::Allow { .. }),
+            "plain {action:?} on a new protected device: {decision:?}"
+        );
+    }
+}
+
+#[test]
+fn a_standard_device_is_untouched_by_the_rules() {
+    let home = home();
+    let member = person(&home, "/principals/member", Some(CriticalRule::AskFirst));
+    let guest = person(&home, "/principals/guest", Some(CriticalRule::Never));
+    for who in [&member, &guest] {
+        let mut req = check(&home, who, BusAction::Request, mounted(&home));
+        req.schema_safety = SafetyClass::Standard;
+        assert!(matches!(
+            home.bus.grants().evaluate(&req),
+            GrantDecision::Allow { .. }
+        ));
+    }
+}
