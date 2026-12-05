@@ -19,13 +19,18 @@ You can also type what you want in plain words, such as "At sunset on weekdays, 
 patio lights", and select **Fill in**. The app fills in the steps for you to check before you
 save. It reads the sentence on your own device; no assistant is involved.
 
-From a terminal, `totem routines add` reads a sentence the same way, shows the steps and asks
-before it saves. `totem routines off`, `on` and `remove` change one later. See
-[The command line](cli.md#routines-and-scenes).
+From a terminal, `totem routines add` reads a sentence the same way and shows the steps. In a
+terminal you type at, it asks before it saves; anywhere else (a script, a pipe) it saves
+nothing until you run it again with `--yes`. `totem routines off`, `on`, `rename` and `remove`
+change one later. See [The command line](cli.md#routines-and-scenes).
 
 ```sh
 totem routines add "At sunset on weekdays, turn on the patio lights"
+totem routines rename "Patio lights at sunset" --to "Evening patio"
 ```
+
+A renamed routine is the same routine: what it does, whether it is on, and its history stay as
+they were.
 
 ### When
 
@@ -118,10 +123,82 @@ totem scenes activate "movie night"
 totem scenes rename "movie night" --to "Film night"
 ```
 
+## When routines run
+
+### The home's time zone
+
+"At 7 AM", weekdays and **only between** are read in the home's time zone, and so are the days in
+Activity and in `totem`. It is the zone of the computer the hub runs on, unless you set
+`time_zone` under `[daemon]` (see [Configuration](configuration.md#hub)). `totem status` shows
+it:
+
+```text
+Time zone     Europe/Amsterdam (UTC+01:00)
+```
+
+### When the hub starts
+
+Routines wait until the hub has finished starting: every integration has had its first try at
+starting, or 35 seconds have passed. Nothing a routine does is sent before then, so a routine is
+never left asking for a device whose integration is still starting.
+
+A routine whose device is still not in the hub when it runs does not finish. It says so where
+you see routines (the **Last run** column of `totem routines`) and in Activity:
+
+```text
+Didn't finish at 7:00 AM: a device it changes is not in the hub (/helpers/porch), so that step was not done.
+```
+
+### A time that came while the hub was down
+
+A routine at a time of day whose time came while the hub was stopped or starting:
+
+- **Runs late** when the hub is back within 15 minutes of that time, its conditions checked
+  then: `Ran at 7:04 AM instead of 7:00 AM: the hub was not running at 7:00 AM.`
+- **Is recorded as missed** when the hub is back later than that, and does not run:
+  `Didn't run at 7:00 AM: the hub was not running then. It runs at its next time.`
+
+Only its latest missed time is told, from the past 8 days. A routine never runs twice for one
+time: the hub keeps the last time each one was due (see
+[Configuration](configuration.md#routines-and-scenes)), so a hub restarted in the minute a
+routine ran does not run it again. On the first start with nothing kept, no time counts as
+missed.
+
+A sunrise or sunset routine whose moment came while the hub was down does not run late. One
+that starts before sunrise or sunset could run twice if the hub restarts in the two minutes
+before it.
+
+### Clocks going forward or back
+
+For a routine at a time that the clock change touches, such as 2:30 AM:
+
+- On the night the clocks **go forward** past it (2:00 becomes 3:00), 2:30 does not happen. The
+  routine runs once, at the moment the clocks jump (3:00 AM), and says so:
+  `Ran at 3:00 AM: 2:30 AM did not happen today because the clocks went forward.`
+- On the night the clocks **go back** (3:00 becomes 2:00), 2:30 happens twice. The routine runs
+  once, the first time.
+
+**Only between** follows the clock on the wall: on the night the clocks go back, 1:00 to 3:00
+lasts three hours.
+
+### Sunrise and sunset
+
+A routine at sunrise or sunset runs on the first clock tick (each minute) at or after the next
+sunrise or sunset the sun device shows.
+
+Far enough north or south, the sun can stay up or down all day. The sun device then says
+"no sunset today" or "no sunrise today", and a routine at (or before or after) the sunrise or
+sunset that does not happen is recorded once that day as not running, with why:
+`Won't run today: the sun does not rise here today.`
+
+### Where you see it
+
+- `totem routines` has a **Last run** column once a routine has been due since the hub started.
+- Activity shows a routine that ran late, was missed, did not finish or will not run today, under
+  the routine's name. `totem watch` shows the same as a `Routine` line.
+
 ## Limits in this version
 
-- A routine that starts before sunrise or sunset could run twice if the hub restarts in the two
-  minutes before it.
 - **Fill in** understands day names in full or short ("Monday" or "Mon", "weekdays",
   "weekends", "Monday to Friday"). When it cannot build a routine from a sentence, it says so
   and saves nothing.
