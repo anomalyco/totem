@@ -76,6 +76,13 @@ pub enum VaultError {
     #[error("cryptographic operation failed: {0}")]
     Crypto(String),
 
+    /// The key given does not open what the vault already holds. Nothing was read or written.
+    #[error(
+        "this is not the key that sealed this vault ({path}); nothing was read from it or written \
+         to it. Put back the vault key or passphrase that sealed it, for example from a backup"
+    )]
+    WrongKey { path: String },
+
     #[error("vault storage I/O failed: {0}")]
     StorageIo(String),
 

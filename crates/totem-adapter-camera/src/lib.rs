@@ -104,6 +104,7 @@ pub mod mock;
 pub mod onvif;
 pub mod schemas;
 pub mod stream;
+pub mod unavailable;
 
 pub use adapter::{CameraAdapter, CameraAdapterConfig, CameraState};
 pub use backend::{
@@ -113,6 +114,7 @@ pub use backend::{
 pub use error::{CameraError, CameraResult};
 pub use mock::MockCameraBackend;
 pub use onvif::{normalize_codec, OnvifBackend, OnvifConfig};
+pub use unavailable::UnavailableCameraBackend;
 pub use schemas::{
     availability, availability_schema, camera_info, camera_info_schema, camera_schemas,
     camera_schemas_with_privacy, camera_stream_offer, camera_stream_offer_schema,

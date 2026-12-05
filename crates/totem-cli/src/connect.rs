@@ -12,7 +12,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use totem_daemon::locate::{self, Located};
-use totem_daemon::{access, banner, DaemonConfig};
+use totem_daemon::{access, banner, config_report, DaemonConfig};
 
 /// The address used when nothing else names one.
 pub const DEFAULT_URL: &str = "http://127.0.0.1:8787";
@@ -39,6 +39,21 @@ pub struct HubLookup {
     pub token: Option<(String, TokenSource)>,
     /// Why the hub's own token could not be used, as a sentence.
     pub problem: Option<String>,
+    /// The hub's configuration file did not load: the same report `totemd check` shows.
+    pub config_problem: Option<String>,
+    /// A hub was found running through its data folder although its configuration did not
+    /// load; `url` is where it answers.
+    pub found_running: bool,
+}
+
+/// A configuration file that did not load, and whether the command can still go ahead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigProblem {
+    /// What to show: the problem, where it is, and what happens now.
+    pub message: String,
+    /// `true` when no hub address is known, so the command stops here (exit 2) instead of
+    /// trying an address that was only guessed.
+    pub stop: bool,
 }
 
 /// The address and token a command uses.
@@ -49,6 +64,8 @@ pub struct Connection {
     pub source: Option<TokenSource>,
     /// Why no token is available, when that is known.
     pub problem: Option<String>,
+    /// The hub's configuration file did not load.
+    pub config_problem: Option<ConfigProblem>,
 }
 
 fn non_empty(value: Option<&str>) -> Option<String> {
@@ -94,16 +111,42 @@ pub fn is_this_machine(url: &str, configured: Option<&str>) -> bool {
 
 /// Decides the address and token. Pure.
 pub fn resolve(given_url: Option<&str>, given_token: Option<&str>, hub: &HubLookup) -> Connection {
-    let url = non_empty(given_url)
+    let named_url = non_empty(given_url);
+    let url = named_url
+        .clone()
         .or_else(|| hub.url.clone())
         .map(|u| trim_url(&u))
         .unwrap_or_else(|| DEFAULT_URL.to_owned());
+    let config_problem = hub.config_problem.as_ref().map(|report| {
+        let stop = named_url.is_none() && !hub.found_running;
+        let next = if stop {
+            "No running hub could be found without it. Fix the file (run `totemd check` to \
+             check it), or pass --url."
+                .to_owned()
+        } else if named_url.is_none() {
+            format!(
+                "The hub running at {url} was found through its data folder and keeps the \
+                 settings it started with. Fix the file before the hub restarts (run `totemd \
+                 check` to check it)."
+            )
+        } else {
+            "Fix the file before the hub restarts (run `totemd check` to check it).".to_owned()
+        };
+        let message = if stop {
+            // Printed as one line by the error path, so join the report's lines plainly.
+            format!("{} {next}", one_line(report))
+        } else {
+            format!("The hub's configuration file has a problem.\n{report}\n{next}")
+        };
+        ConfigProblem { message, stop }
+    });
     if let Some(token) = non_empty(given_token) {
         return Connection {
             url,
             token: Some(token),
             source: Some(TokenSource::Given),
             problem: None,
+            config_problem,
         };
     }
     match &hub.token {
@@ -112,6 +155,7 @@ pub fn resolve(given_url: Option<&str>, given_token: Option<&str>, hub: &HubLook
             token: Some(token.clone()),
             source: Some(source.clone()),
             problem: None,
+            config_problem,
         },
         Some(_) => Connection {
             problem: Some(format!(
@@ -121,12 +165,14 @@ pub fn resolve(given_url: Option<&str>, given_token: Option<&str>, hub: &HubLook
             url,
             token: None,
             source: None,
+            config_problem,
         },
         None => Connection {
             url,
             token: None,
             source: None,
             problem: hub.problem.clone(),
+            config_problem,
         },
     }
 }
@@ -148,7 +194,18 @@ pub fn discover(config_flag: Option<&Path>) -> HubLookup {
     lookup.config = Some(path.clone());
     let config = match DaemonConfig::load(&path) {
         Ok(config) => config,
-        Err(_) => {
+        Err(err) => {
+            lookup.config_problem = Some(config_report::render(&path, &err));
+            // A hub that started before the file broke still answers: find it through its
+            // data folder, where it records its address while it runs.
+            for guess in locate::guess_hub_paths(&path) {
+                if let Some(url) = locate::running_hub_address(&guess.data_dir) {
+                    lookup.url = Some(url);
+                    lookup.found_running = true;
+                    read_token_file(&mut lookup, guess.token_file);
+                    return lookup;
+                }
+            }
             lookup.problem = Some(format!(
                 "The hub's configuration at {} has a problem, so its token could not be found \
                  (run `totemd check` to see it).",
@@ -170,36 +227,59 @@ pub fn discover(config_flag: Option<&Path>) -> HubLookup {
                 lookup.token = Some((token.to_owned(), TokenSource::HubConfig(path)));
             }
         }
-        Some(file) => match std::fs::read_to_string(&file) {
-            Ok(text) if !text.trim().is_empty() => {
-                lookup.token = Some((text.trim().to_owned(), TokenSource::HubFile(file)));
-            }
-            Ok(_) => {
-                lookup.problem = Some(format!("The hub's token file {} is empty.", file.display()));
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                lookup.problem = Some(format!(
-                    "The hub has not created its access token yet ({}); start it once with \
-                     `totemd`.",
-                    file.display()
-                ));
-            }
-            Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-                lookup.problem = Some(format!(
-                    "You don't have permission to read the hub's access token at {}; try \
-                     `sudo totemd token`.",
-                    file.display()
-                ));
-            }
-            Err(_) => {
-                lookup.problem = Some(format!(
-                    "The hub's access token at {} could not be read.",
-                    file.display()
-                ));
-            }
-        },
+        Some(file) => read_token_file(&mut lookup, file),
     }
     lookup
+}
+
+/// Reads the hub's token file into `lookup`, or says why it could not.
+fn read_token_file(lookup: &mut HubLookup, file: PathBuf) {
+    match std::fs::read_to_string(&file) {
+        Ok(text) if !text.trim().is_empty() => {
+            lookup.token = Some((text.trim().to_owned(), TokenSource::HubFile(file)));
+        }
+        Ok(_) => {
+            lookup.problem = Some(format!("The hub's token file {} is empty.", file.display()));
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            lookup.problem = Some(format!(
+                "The hub has not created its access token yet ({}); start it once with \
+                 `totemd`.",
+                file.display()
+            ));
+        }
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            lookup.problem = Some(format!(
+                "You don't have permission to read the hub's access token at {}; try \
+                 `sudo totemd token`.",
+                file.display()
+            ));
+        }
+        Err(_) => {
+            lookup.problem = Some(format!(
+                "The hub's access token at {} could not be read.",
+                file.display()
+            ));
+        }
+    }
+}
+
+/// `Problem in <file>` / `  <setting>: <problem>` / `  Fix: <fix>` as one sentence run.
+fn one_line(report: &str) -> String {
+    let mut out = String::new();
+    for (index, line) in report.lines().map(str::trim).filter(|l| !l.is_empty()).enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        out.push_str(line);
+        let ends = out.ends_with(['.', ':', '!', '?']);
+        if index == 0 && !ends {
+            out.push(':');
+        } else if !ends {
+            out.push('.');
+        }
+    }
+    out
 }
 
 fn first_sentence(message: &str) -> String {
@@ -223,7 +303,7 @@ mod tests {
                 "totem_root_example".to_owned(),
                 TokenSource::HubFile(PathBuf::from("access-token")),
             )),
-            problem: None,
+            ..HubLookup::default()
         }
     }
 
@@ -262,6 +342,37 @@ mod tests {
         assert!(resolve(Some("http://localhost:8787"), None, &lan).token.is_some());
         assert!(resolve(Some("http://[::1]:8787"), None, &lan).token.is_some());
         assert!(resolve(Some("http://127.0.0.1.example:8787"), None, &lan).token.is_none());
+    }
+
+    #[test]
+    fn a_broken_configuration_stops_only_when_no_hub_is_known() {
+        let report = "Problem in /etc/totem/totem.toml\n  [daemon] bind_addr: invalid socket address syntax\n  Fix: correct the value";
+        let broken = HubLookup {
+            config: Some(PathBuf::from("/etc/totem/totem.toml")),
+            config_problem: Some(report.to_owned()),
+            ..HubLookup::default()
+        };
+        let stop = resolve(None, None, &broken).config_problem.expect("said");
+        assert!(stop.stop);
+        assert_eq!(
+            stop.message,
+            "Problem in /etc/totem/totem.toml: [daemon] bind_addr: invalid socket address syntax. \
+             Fix: correct the value. No running hub could be found without it. Fix the file (run \
+             `totemd check` to check it), or pass --url."
+        );
+        // A hub found running through its data folder is used, with the problem said.
+        let found = HubLookup {
+            url: Some("http://127.0.0.1:18803".to_owned()),
+            found_running: true,
+            ..broken.clone()
+        };
+        let conn = resolve(None, None, &found);
+        assert_eq!(conn.url, "http://127.0.0.1:18803");
+        let warn = conn.config_problem.expect("said");
+        assert!(!warn.stop);
+        assert!(warn.message.contains("bind_addr"), "{}", warn.message);
+        // An address given on the command line is used too.
+        assert!(!resolve(Some("http://127.0.0.1:9000"), None, &broken).config_problem.expect("said").stop);
     }
 
     #[test]

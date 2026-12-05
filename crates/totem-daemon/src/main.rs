@@ -191,6 +191,10 @@ struct BackupRestoreArgs {
     /// Where to write the restored configuration file (default: <target-dir>/totem.toml).
     #[arg(long, value_name = "PATH")]
     config_out: Option<PathBuf>,
+    /// Write over files already in the target folder (without this, a folder that is not
+    /// empty is refused).
+    #[arg(long)]
+    replace: bool,
     #[command(flatten)]
     passphrase: PassphraseArgs,
     /// Print the result as JSON.
@@ -383,6 +387,9 @@ async fn run_hub(flag: Option<&Path>, args: RunArgs) -> CliResult {
     });
     let vault_key = access::vault_key_file(&config);
     let vault_key_existed = vault_key.exists();
+    // A hub that has run before keeps its state database; a credential file made now on such a
+    // hub replaces one that went missing, which is not a first start.
+    let established = config.daemon.state_db.exists();
     let homekit_on = config.homekit.as_ref().is_some_and(|hk| hk.enabled);
 
     // Install shutdown signal listeners BEFORE startup so PID 1 catches SIGTERM
@@ -426,14 +433,35 @@ async fn run_hub(flag: Option<&Path>, args: RunArgs) -> CliResult {
         other => CliError::Runtime(other.to_string()),
     })?;
 
-    if let TokenSource::File {
-        path,
-        created: true,
-    } = daemon.token_source()
-    {
-        first_run.token_file = Some(path.clone());
+    // Say where this hub answers, so `totem` can find it even if totem.toml is later broken.
+    if let Err(err) = locate::record_running_address(
+        &config.daemon.data_dir,
+        &banner::open_url(daemon.http_addr()),
+    ) {
+        tracing::warn!(error = %err, "could not record the hub's address in its lock file");
     }
-    if uses_vault_key && !vault_key_existed && vault_key.exists() {
+    let new_vault_key = uses_vault_key && !vault_key_existed && vault_key.exists();
+    match daemon.token_source() {
+        TokenSource::File {
+            path,
+            created: true,
+        } if established => {
+            tracing::warn!(
+                path = %path.display(),
+                "the access token file was missing, so the hub made a new one; every app must sign in again"
+            );
+            eprint!("{}", replaced_token_notice(path));
+        }
+        TokenSource::File {
+            path,
+            created: true,
+        } => first_run.token_file = Some(path.clone()),
+        _ => {}
+    }
+    if new_vault_key && established {
+        eprintln!("The hub made a new vault key: {}", vault_key.display());
+        eprintln!("  Keep it private and include it in your backups.");
+    } else if new_vault_key {
         first_run.vault_key = Some(vault_key);
     }
     if !first_run.is_empty() {
@@ -494,12 +522,50 @@ async fn run_hub(flag: Option<&Path>, args: RunArgs) -> CliResult {
     };
 
     eprintln!("Stopping Totem...");
-    daemon.shutdown().await?;
+    // The activity history writes what is still queued as it stops; the process must not exit
+    // under it, or a burst just before the stop is lost.
+    let recorder_stopped = daemon.recorder_handle().map(|handle| handle.stop_watch());
+    let stopped = daemon.shutdown().await;
+    if let Some(watch) = recorder_stopped {
+        let limit = totem_adapter_recorder::DEFAULT_STOP_BUDGET + std::time::Duration::from_secs(5);
+        match watch.wait(limit).await {
+            Some(report) if report.out_of_time => eprintln!(
+                "  Activity history: {} recent events were not saved because stopping took \
+                 longer than {} seconds",
+                report.left_behind,
+                totem_adapter_recorder::DEFAULT_STOP_BUDGET.as_secs()
+            ),
+            Some(report) if report.left_behind > 0 => eprintln!(
+                "  Activity history: {} recent events could not be saved (see the log)",
+                report.left_behind
+            ),
+            Some(_) => {}
+            None => eprintln!(
+                "  Activity history: saving recent events did not finish within {} seconds, \
+                 so some may be missing",
+                limit.as_secs()
+            ),
+        }
+    }
+    stopped?;
     eprintln!("Totem stopped");
     match failure {
         Some(reason) => Err(CliError::Runtime(format!("the hub stopped because {reason}"))),
         None => Ok(()),
     }
+}
+
+/// What the hub says when it had to make a new access token for a hub that has run before.
+fn replaced_token_notice(path: &Path) -> String {
+    format!(
+        "The hub's access token file was missing, so the hub made a new one\n\
+         \x20 Token     {}\n\
+         \x20 Every app, phone and browser that was signed in must sign in again: run \
+         `totemd token` for a one-click link.\n\
+         \x20 To keep the old sign-ins instead, stop the hub, put the access-token file back \
+         from a backup, and start the hub again.\n",
+        path.display()
+    )
 }
 
 /// Plain name for one of the hub's own parts.
@@ -570,6 +636,17 @@ fn run_check(flag: Option<&Path>) -> CliResult {
     let report = totem_daemon::managed::merge_managed(&base);
     let config = report.config;
     let integrations = configured_integrations(&config);
+    // A vault key that does not open the vault is a problem the hub would only show later as
+    // integrations failing one by one, so check it here before saying everything is fine.
+    if let Some(section) = config
+        .vault
+        .as_ref()
+        .filter(|section| section.enabled && section.path.exists())
+    {
+        access::vault_passphrase(&config)
+            .and_then(|passphrase| access::open_vault(&config, section, &passphrase))
+            .map_err(|problem| CliError::Runtime(format!("Problem with the vault: {problem}")))?;
+    }
     println!("Configuration OK: {}", path.display());
     println!(
         "  {:<11}{}",
@@ -737,42 +814,20 @@ async fn run_backup_create(flag: Option<&Path>, args: BackupCreateArgs) -> CliRe
         };
         extra_key_files.push((name.to_string(), PathBuf::from(path)));
     }
-    // The hub's own key files travel with the backup, so a restore can open the vault.
-    for (name, file) in [
-        ("vault.key", access::vault_key_file(&config)),
-        ("access-token", config.daemon.data_dir.join(access::ACCESS_TOKEN_FILE)),
-    ] {
-        if file.exists() && !extra_key_files.iter().any(|(existing, _)| existing == name) {
-            extra_key_files.push((name.to_string(), file));
-        }
-    }
-    // Integrations added from the app live next to the data, not in totem.toml.
-    for (id, _) in totem_daemon::managed::read_files(&config.daemon.data_dir) {
-        let name = format!("integration-{id}.toml");
+    // Everything the hub keeps in its data folder that a restore needs (one checked list).
+    let sources = totem_daemon::backup::hub_backup_sources(&config);
+    for (name, file) in sources.extra_files {
         if !extra_key_files.iter().any(|(existing, _)| *existing == name) {
-            let file = totem_daemon::managed::managed_file(&config.daemon.data_dir, &id);
             extra_key_files.push((name, file));
         }
     }
-
-    let pairing_store = config.homekit_pairing_store();
-    // The home's rooms, kept in the configuration tree.
-    let rooms_file = totem_daemon::runtime::configuration_root(&config).join("rooms.toml");
     let request = BackupCreateRequest {
         config_path: Some(config_path.clone()),
-        rooms_path: rooms_file.exists().then_some(rooms_file),
-        state_db_path: config
-            .daemon
-            .state_db
-            .exists()
-            .then(|| config.daemon.state_db.clone()),
+        rooms_path: sources.rooms_path,
+        state_db_path: sources.state_db_path,
         active_flows: load_persisted_flows(&config)?,
-        vault_path: config
-            .vault
-            .as_ref()
-            .filter(|section| section.enabled && section.path.exists())
-            .map(|section| section.path.clone()),
-        homekit_pairing_path: pairing_store.exists().then_some(pairing_store),
+        vault_path: sources.vault_path,
+        homekit_pairing_path: sources.homekit_pairing_path,
         extra_key_files,
         kdf_params: BackupKdfParams::default(),
     };
@@ -955,6 +1010,25 @@ async fn run_backup_restore(flag: Option<&Path>, args: BackupRestoreArgs) -> Cli
         }
     }
 
+    if !args.replace {
+        let mut present = totem_daemon::backup::restore_target_contents(&args.target_dir).map_err(
+            |err| {
+                CliError::Runtime(format!(
+                    "could not read {}: {}",
+                    args.target_dir.display(),
+                    access::plain_io(&err)
+                ))
+            },
+        )?;
+        if let Some(config_out) = args.config_out.as_ref().filter(|path| path.exists()) {
+            present.push(config_out.display().to_string());
+        }
+        if !present.is_empty() {
+            return Err(CliError::Runtime(
+                totem_daemon::backup::restore_target_not_empty(&args.target_dir, &present),
+            ));
+        }
+    }
     let passphrase = read_passphrase(&args.passphrase).await?;
     std::fs::create_dir_all(&args.target_dir)?;
     let targets = BackupRestoreTargets {

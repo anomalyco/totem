@@ -205,6 +205,180 @@ impl BackupKdfParams {
     }
 }
 
+/// What a backup of a hub takes from its data folder (and the files it names elsewhere).
+///
+/// This is the one list `totemd backup create` uses. A test starts a real hub, has it write
+/// everything it writes, and fails when a file in the data folder is neither taken here nor
+/// named in [`LEFT_OUT_OF_BACKUPS`] with a reason.
+#[derive(Debug, Clone, Default)]
+pub struct HubBackupSources {
+    /// The home's rooms, kept in the configuration tree.
+    pub rooms_path: Option<PathBuf>,
+    /// The state database (devices, routines, scenes, access tokens).
+    pub state_db_path: Option<PathBuf>,
+    /// The sealed vault.
+    pub vault_path: Option<PathBuf>,
+    /// The Apple Home pairing store.
+    pub homekit_pairing_path: Option<PathBuf>,
+    /// Other files, each with the name it is restored under in `keys/`.
+    pub extra_files: Vec<(String, PathBuf)>,
+}
+
+impl HubBackupSources {
+    /// Every file this backup reads, for checking coverage.
+    pub fn files(&self) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = [
+            &self.rooms_path,
+            &self.state_db_path,
+            &self.vault_path,
+            &self.homekit_pairing_path,
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+        files.extend(self.extra_files.iter().map(|(_, path)| path.clone()));
+        files
+    }
+}
+
+/// Files and folders in the data folder a backup leaves out on purpose, relative to the data
+/// folder (a trailing `/` means the whole folder), each with the reason.
+///
+/// SQLite's own side files (`-wal`, `-shm`, `-journal`) go with their database: the state
+/// database is copied through SQLite, which includes what is still in its side files.
+pub const LEFT_OUT_OF_BACKUPS: &[(&str, &str)] = &[
+    (
+        "hub.lock",
+        "it only marks that a hub is running and where it answers; a restored hub makes its own",
+    ),
+    (
+        "recorder.db",
+        "activity history can be very large and is not needed to rebuild the hub; it starts \
+         again empty after a restore",
+    ),
+    ("backups/", "backups are not put inside other backups"),
+    (
+        "config/history/",
+        "earlier versions of the home's configuration; the current files are in the backup",
+    ),
+    (
+        "config/.lock",
+        "it only marks that the configuration is being changed",
+    ),
+];
+
+/// Where an integration added from the app keeps its pairings with Apple Home accessories.
+pub const HOMEKIT_CONTROLLER_PAIRINGS_FILE: &str = "homekit-controller-pairings.json";
+
+/// The files a backup of the hub described by `config` takes, beyond its configuration file.
+///
+/// Only files that exist are listed.
+pub fn hub_backup_sources(config: &crate::config::DaemonConfig) -> HubBackupSources {
+    let data_dir = &config.daemon.data_dir;
+    let mut extra_files: Vec<(String, PathBuf)> = Vec::new();
+    // The hub's own key files travel with the backup, so a restore can open the vault.
+    for (name, file) in [
+        ("vault.key", crate::access::vault_key_file(config)),
+        ("access-token", data_dir.join(crate::access::ACCESS_TOKEN_FILE)),
+    ] {
+        if file.exists() {
+            extra_files.push((name.to_string(), file));
+        }
+    }
+    // Integrations added from the app live next to the data, not in totem.toml.
+    for (id, _) in crate::managed::read_files(data_dir) {
+        extra_files.push((
+            format!("integration-{id}.toml"),
+            crate::managed::managed_file(data_dir, &id),
+        ));
+    }
+    // Saved state of the hub's own helpers (switches, numbers, counters, timers).
+    // Pairings with Apple Home accessories this hub controls.
+    for name in [
+        crate::runtime::HELPERS_STATE_FILE,
+        HOMEKIT_CONTROLLER_PAIRINGS_FILE,
+    ] {
+        let file = data_dir.join(name);
+        if file.exists() {
+            extra_files.push((name.to_string(), file));
+        }
+    }
+    // The rest of the home's configuration tree: rooms.toml has its own place, and the
+    // history of earlier versions is left out (see LEFT_OUT_OF_BACKUPS).
+    let config_root = crate::runtime::configuration_root(config);
+    let home_file = config_root.join("home.toml");
+    if home_file.exists() {
+        extra_files.push(("config-home.toml".to_string(), home_file));
+    }
+    if let Ok(entries) = std::fs::read_dir(config_root.join("flows")) {
+        let mut flows: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_file())
+            .filter_map(|path| {
+                let file_name = path.file_name()?.to_str()?.to_string();
+                let name = format!("config-flow-{file_name}");
+                validate_entry_name(&name).ok()?;
+                Some((name, path))
+            })
+            .collect();
+        flows.sort();
+        extra_files.extend(flows);
+    }
+    let pairing_store = config.homekit_pairing_store();
+    let rooms_file = config_root.join("rooms.toml");
+    HubBackupSources {
+        rooms_path: rooms_file.exists().then_some(rooms_file),
+        state_db_path: config
+            .daemon
+            .state_db
+            .exists()
+            .then(|| config.daemon.state_db.clone()),
+        vault_path: config
+            .vault
+            .as_ref()
+            .filter(|section| section.enabled && section.path.exists())
+            .map(|section| section.path.clone()),
+        homekit_pairing_path: pairing_store.exists().then_some(pairing_store),
+        extra_files,
+    }
+}
+
+/// Names of what is already in `dir`, sorted; empty when `dir` is empty or does not exist.
+pub fn restore_target_contents(dir: &Path) -> std::io::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let mut name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            name.push('/');
+        }
+        names.push(name);
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// The refusal for a restore into a folder that already has files in it.
+pub fn restore_target_not_empty(dir: &Path, present: &[String]) -> String {
+    const SHOWN: usize = 10;
+    let mut listed = present.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ");
+    if present.len() > SHOWN {
+        listed.push_str(&format!(" and {} more", present.len() - SHOWN));
+    }
+    format!(
+        "{} is not empty, so nothing was restored. It has: {listed}. Fix: choose an empty or \
+         new folder with --target-dir, or add --replace to write the backup's files over these",
+        dir.display()
+    )
+}
+
 /// Inputs to [`create_encrypted_backup`].
 ///
 /// Every path is optional except the Flow definitions: absent paths are simply

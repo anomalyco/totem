@@ -124,6 +124,43 @@ pub fn vault_passphrase(config: &DaemonConfig) -> Result<Zeroizing<String>, Stri
     load_or_create_secret_file(&key_path, generate_vault_key).map(|(key, _)| key)
 }
 
+/// Opens the vault a configuration describes with `passphrase`, proving the key first.
+///
+/// A key that does not open what the vault already holds is refused before anything is read
+/// or written, and the refusal names where the key came from (the key file or the passphrase).
+pub fn open_vault(
+    config: &DaemonConfig,
+    section: &crate::config::VaultSection,
+    passphrase: &str,
+) -> Result<totem_adapter_vault::VaultStore, String> {
+    totem_adapter_vault::VaultStore::encrypted_file(section.path.clone(), passphrase.as_bytes())
+        .map_err(|err| match err {
+            totem_adapter_vault::VaultError::WrongKey { .. } => {
+                let uses_key_file = section
+                    .passphrase
+                    .as_deref()
+                    .is_none_or(|passphrase| passphrase.trim().is_empty());
+                let source = if uses_key_file {
+                    format!(
+                        "the vault key in {} is not the key that sealed this vault",
+                        vault_key_file(config).display()
+                    )
+                } else {
+                    "[vault] passphrase is not the key that sealed this vault".to_string()
+                };
+                format!(
+                    "{source} ({}). Nothing was read from it or written to it. Fix: put back the \
+                     key that sealed it (restore it from a backup), then try again",
+                    section.path.display()
+                )
+            }
+            other => format!(
+                "the vault at {} could not be opened: {other}",
+                section.path.display()
+            ),
+        })
+}
+
 /// A fresh access token: `totem_root_` plus 256 random bits.
 pub fn generate_access_token() -> Result<String, String> {
     Ok(format!("totem_root_{}", random_b64(32)?))

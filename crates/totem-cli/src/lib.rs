@@ -121,6 +121,14 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
     // `totem dev adapter` never touches the hub, so it never looks for one either.
     let offline = matches!(&cli.command, Command::Dev(d) if matches!(d.command, cli::DevCommand::Adapter(_)));
     let conn = (!offline).then(|| connection(&cli));
+    // A hub configuration file that does not load is said plainly, never hidden behind
+    // "can't reach the hub": it stops the command when no hub address is known at all.
+    if let Some(config_problem) = conn.as_ref().and_then(|c| c.config_problem.as_ref()) {
+        if config_problem.stop {
+            return Err(Problem::usage("config_problem", config_problem.message.clone()));
+        }
+        let _ = writeln!(err, "{}", config_problem.message);
+    }
 
     if let Command::Dev(args) = cli.command {
         let make = || -> Result<TotemClient, CliError> {

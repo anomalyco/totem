@@ -36,6 +36,7 @@ pub mod store;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -45,7 +46,7 @@ use totem_adapter_sdk::totem_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, Delivery, DeliveryClass,
     EgressRule, Event, Grant, GrantEffect, GrantTarget, Origin, Path, PathGlob, PrincipalId,
     PrincipalKind, Provenance, RouteFilter, SafetyClass, SandboxCapability, Schema, SchemaName,
-    SchemaPattern, SubscriberClass, Supervisor,
+    SchemaPattern, SubscriberClass, Subscription, Supervisor,
 };
 
 pub use store::{
@@ -208,6 +209,44 @@ pub struct RecorderConfig {
     pub exclude_self: bool,
     /// Principals (in addition to `PrincipalId::root()`) authorized to query recorded history.
     pub query_policies: Vec<RecorderQueryPolicy>,
+    /// How long a clean stop may spend writing what is still queued. Whatever is left when it
+    /// runs out is counted in the [`RecorderStopReport`], never dropped silently.
+    pub stop_budget: Duration,
+}
+
+/// How long a clean stop may spend writing queued activity by default.
+pub const DEFAULT_STOP_BUDGET: Duration = Duration::from_secs(10);
+
+/// What the recorder wrote while it stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RecorderStopReport {
+    /// Queued events written to storage after the stop was asked for.
+    pub written: u64,
+    /// Queued events that could not be written before [`RecorderConfig::stop_budget`] ran out.
+    pub left_behind: u64,
+    /// `true` when the stop budget ran out before the queue was empty.
+    pub out_of_time: bool,
+}
+
+/// Waits for the recorder to finish stopping and reports what it wrote.
+///
+/// Take it with [`RecorderHandle::stop_watch`] before stopping the hub: the hub process must
+/// not exit until the recorder has written what was queued.
+#[derive(Clone)]
+pub struct RecorderStopWatch {
+    rx: watch::Receiver<Option<RecorderStopReport>>,
+}
+
+impl RecorderStopWatch {
+    /// Waits up to `limit` for the recorder to stop. `None` means it did not finish in time
+    /// (or never ran).
+    pub async fn wait(mut self, limit: Duration) -> Option<RecorderStopReport> {
+        let finished = tokio::time::timeout(limit, self.rx.wait_for(Option::is_some)).await;
+        match finished {
+            Ok(Ok(report)) => *report,
+            _ => None,
+        }
+    }
 }
 
 impl Default for RecorderConfig {
@@ -232,7 +271,14 @@ impl RecorderConfig {
             delivery: DeliveryClass::Reliable { capacity: 4_096 },
             exclude_self: true,
             query_policies: Vec::new(),
+            stop_budget: DEFAULT_STOP_BUDGET,
         }
+    }
+
+    /// Sets how long a clean stop may spend writing what is still queued.
+    pub fn with_stop_budget(mut self, budget: Duration) -> Self {
+        self.stop_budget = budget;
+        self
     }
 
     pub fn with_prefix(mut self, principal: PrincipalId, owned_prefix: Path) -> Self {
@@ -320,6 +366,7 @@ pub struct RecorderAdapter {
     ready_rx: watch::Receiver<bool>,
     linked_stop_tx: watch::Sender<bool>,
     linked_stop_rx: watch::Receiver<bool>,
+    stopped_tx: watch::Sender<Option<RecorderStopReport>>,
 }
 
 impl RecorderAdapter {
@@ -329,6 +376,7 @@ impl RecorderAdapter {
         let manifest = Self::build_manifest(&config)?;
         let (ready_tx, ready_rx) = watch::channel(false);
         let (linked_stop_tx, linked_stop_rx) = watch::channel(false);
+        let (stopped_tx, _) = watch::channel(None);
         Ok(Self {
             manifest,
             config,
@@ -338,7 +386,15 @@ impl RecorderAdapter {
             ready_rx,
             linked_stop_tx,
             linked_stop_rx,
+            stopped_tx,
         })
+    }
+
+    /// A watch that resolves once this recorder has stopped and written what was queued.
+    pub fn stop_watch(&self) -> RecorderStopWatch {
+        RecorderStopWatch {
+            rx: self.stopped_tx.subscribe(),
+        }
     }
 
     /// Creates the paired least-privilege [`RecorderQueryAdapter`] sharing this recorder's
@@ -544,9 +600,102 @@ impl Adapter for RecorderAdapter {
             }
         }
 
+        // A clean stop writes what is still queued before the recorder lets go of it, within
+        // the stop budget; anything left is counted and logged, never dropped silently.
+        let report = self.drain_on_stop(&capture_sub).await;
+        if report.out_of_time {
+            tracing::warn!(
+                written = report.written,
+                left_behind = report.left_behind,
+                budget_ms = self.config.stop_budget.as_millis() as u64,
+                "activity history: the stop time limit ran out with events still queued; \
+                 those events were not saved"
+            );
+        } else if report.written > 0 {
+            tracing::info!(written = report.written, "activity history: saved queued events before stopping");
+        }
         let _ = self.ready_tx.send(false);
         let _ = self.linked_stop_tx.send(true);
+        self.stopped_tx.send_replace(Some(report));
         Ok(())
+    }
+}
+
+impl RecorderAdapter {
+    /// Writes every delivery still queued on `capture_sub`, acknowledging each once written,
+    /// until the queue is empty or [`RecorderConfig::stop_budget`] runs out.
+    async fn drain_on_stop(&self, capture_sub: &Subscription) -> RecorderStopReport {
+        const BATCH: usize = 256;
+        let deadline = std::time::Instant::now() + self.config.stop_budget;
+        let mut report = RecorderStopReport::default();
+        loop {
+            let mut batch = Vec::with_capacity(BATCH);
+            while batch.len() < BATCH {
+                match capture_sub.try_recv() {
+                    Some(delivery) => batch.push(delivery),
+                    None => break,
+                }
+            }
+            if batch.is_empty() {
+                return report;
+            }
+            if std::time::Instant::now() >= deadline {
+                report.out_of_time = true;
+                report.left_behind += batch.len() as u64;
+                while capture_sub.try_recv().is_some() {
+                    report.left_behind += 1;
+                }
+                return report;
+            }
+            let batch_len = batch.len() as u64;
+            let store = Arc::clone(&self.store);
+            let policy = self.config.retention.clone();
+            let exclude_self = self.config.exclude_self;
+            let owned_prefix = self.config.owned_prefix.clone();
+            let written = tokio::task::spawn_blocking(move || {
+                let mut outcomes = Vec::with_capacity(batch.len());
+                for delivery in batch {
+                    let ev = &delivery.event;
+                    let outcome = if exclude_self && ev.path.is_under(&owned_prefix) {
+                        Ok(None)
+                    } else {
+                        store.record(ev, &policy, Utc::now()).map(Some)
+                    };
+                    outcomes.push((delivery, outcome));
+                }
+                outcomes
+            })
+            .await;
+            let outcomes = match written {
+                Ok(outcomes) => outcomes,
+                Err(join_err) => {
+                    tracing::warn!(error = %join_err, "recorder write blocking task panicked while stopping");
+                    report.left_behind += batch_len;
+                    continue;
+                }
+            };
+            for (delivery, outcome) in outcomes {
+                match outcome {
+                    Ok(Some(purged)) => {
+                        report.written += 1;
+                        self.stats.events_recorded.fetch_add(1, Ordering::Relaxed);
+                        if purged > 0 {
+                            self.stats
+                                .events_purged
+                                .fetch_add(purged as u64, Ordering::Relaxed);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        report.left_behind += 1;
+                        tracing::warn!(event_id = %delivery.event.id, error = %err, "failed to record event while stopping");
+                    }
+                }
+                if let Some(ack) = delivery.ack {
+                    ack.ack();
+                }
+            }
+        }
     }
 }
 
@@ -981,6 +1130,11 @@ impl RecorderHandle {
 
     pub fn purge_at(&self, now: DateTime<Utc>) -> Result<usize, CoreError> {
         self.recorder.purge_at(now)
+    }
+
+    /// A watch that resolves once the recorder has stopped and written what was queued.
+    pub fn stop_watch(&self) -> RecorderStopWatch {
+        self.recorder.stop_watch()
     }
 
     /// Stops both the capture sink and query handler under `supervisor`.

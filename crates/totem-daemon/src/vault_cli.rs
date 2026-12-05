@@ -163,7 +163,7 @@ pub fn open_vault_for(config: &DaemonConfig) -> Result<VaultStore, Box<dyn std::
         .filter(|section| section.enabled)
         .ok_or("the vault is turned off. Fix: set enabled = true under [vault]")?;
     let passphrase = crate::access::vault_passphrase(config)?;
-    VaultStore::encrypted_file(section.path.clone(), passphrase.as_bytes()).map_err(Into::into)
+    crate::access::open_vault(config, section, &passphrase).map_err(Into::into)
 }
 
 fn adapter_principal(adapter: &str) -> Result<PrincipalId, Box<dyn std::error::Error>> {

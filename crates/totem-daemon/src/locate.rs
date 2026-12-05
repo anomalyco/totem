@@ -132,9 +132,114 @@ pub fn missing_message(searched: &[PathBuf]) -> String {
     )
 }
 
+/// Writes the address a running hub answers on into its lock file in `data_dir`.
+///
+/// Tools on this machine read it back with [`running_hub_address`], so they can still find the
+/// hub when its configuration file has since been changed or broken.
+pub fn record_running_address(data_dir: &Path, url: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(data_dir.join(crate::runtime::HUB_LOCK_FILE))?;
+    file.write_all(format!("{url}\n").as_bytes())
+}
+
+/// The address of the hub running with `data_dir`, when one is running and has said where.
+pub fn running_hub_address(data_dir: &Path) -> Option<String> {
+    if !crate::runtime::hub_is_running(data_dir) {
+        return None;
+    }
+    let text = std::fs::read_to_string(data_dir.join(crate::runtime::HUB_LOCK_FILE)).ok()?;
+    let url = text.lines().next()?.trim();
+    (url.starts_with("http://") || url.starts_with("https://")).then(|| url.to_string())
+}
+
+/// Where a hub may keep its data and its token file, read as far as possible from a
+/// configuration file that does not load, then the default data folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubPathsGuess {
+    /// A data folder the hub may be using.
+    pub data_dir: PathBuf,
+    /// The access-token file that goes with it.
+    pub token_file: PathBuf,
+}
+
+/// Best guesses at a hub's data folder for a configuration file that does not load, so a
+/// running hub can still be found. Values that cannot be read plainly are skipped.
+pub fn guess_hub_paths(config_path: &Path) -> Vec<HubPathsGuess> {
+    let mut guesses = Vec::new();
+    let daemon = std::fs::read_to_string(config_path)
+        .ok()
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .and_then(|table| table.get("daemon").and_then(|d| d.as_table()).cloned());
+    let plain_path = |key: &str| {
+        daemon
+            .as_ref()
+            .and_then(|d| d.get(key))
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.contains('$') && !value.trim().is_empty())
+            .map(PathBuf::from)
+    };
+    let token_file = plain_path("root_token_file");
+    if let Some(data_dir) = plain_path("data_dir") {
+        guesses.push(HubPathsGuess {
+            token_file: token_file
+                .clone()
+                .unwrap_or_else(|| data_dir.join(crate::access::ACCESS_TOKEN_FILE)),
+            data_dir,
+        });
+    }
+    if let Some(home) = home_dir() {
+        let data_dir = first_run_paths(&home).1;
+        if !guesses.iter().any(|guess| guess.data_dir == data_dir) {
+            guesses.push(HubPathsGuess {
+                token_file: token_file
+                    .unwrap_or_else(|| data_dir.join(crate::access::ACCESS_TOKEN_FILE)),
+                data_dir,
+            });
+        }
+    }
+    guesses
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_broken_configuration_still_names_its_data_folder() {
+        let dir = std::env::temp_dir().join(format!("totem-locate-guess-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let config = dir.join("totem.toml");
+        std::fs::write(
+            &config,
+            "[daemon]\nbind_addr = \"127.0.0.1:oops\"\ndata_dir = \"/srv/totem\"\n",
+        )
+        .expect("write");
+        let guesses = guess_hub_paths(&config);
+        assert_eq!(
+            guesses.first(),
+            Some(&HubPathsGuess {
+                data_dir: PathBuf::from("/srv/totem"),
+                token_file: PathBuf::from("/srv/totem/access-token"),
+            })
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_running_hub_can_be_found_through_its_lock_file() {
+        let dir = std::env::temp_dir().join(format!("totem-locate-lock-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        assert_eq!(running_hub_address(&dir), None);
+        let lock = crate::runtime::acquire_hub_lock(&dir).expect("lock");
+        record_running_address(&dir, "http://127.0.0.1:18803").expect("record");
+        assert_eq!(running_hub_address(&dir).as_deref(), Some("http://127.0.0.1:18803"));
+        drop(lock);
+        assert_eq!(running_hub_address(&dir), None, "a stopped hub is not running");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn lookup_follows_the_documented_order() {
