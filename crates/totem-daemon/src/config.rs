@@ -1487,7 +1487,7 @@ max_active_candidates = 32
         }
 
         if let Some(section) = &self.camera {
-            validate_camera_section(section)?;
+            validate_camera_section(section, &mut adapter_names)?;
         }
 
         if let Some(section) = &self.voice {
@@ -3298,9 +3298,13 @@ fn validate_calendar_section(
     Ok(())
 }
 
-fn validate_camera_section(section: &CameraSection) -> Result<(), ConfigError> {
+fn validate_camera_section(
+    section: &CameraSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
     let mut paths: HashSet<&str> = HashSet::new();
     let mut source_ids: HashSet<&str> = HashSet::new();
+    let mut unnamed: Option<usize> = None;
     for (index, camera) in section.cameras.iter().enumerate() {
         let field = format!("camera.cameras[{index}]");
         require_secret_handle(
@@ -3321,6 +3325,18 @@ fn validate_camera_section(section: &CameraSection) -> Result<(), ConfigError> {
         )?;
         if !section.enabled {
             continue;
+        }
+        // Each camera runs as its own Adapter, so each needs its own principal.
+        match camera.name.as_deref() {
+            Some(name) => require_adapter_name(name, &format!("{field}.name"), adapter_names)?,
+            None => {
+                if let Some(first) = unnamed {
+                    return Err(ConfigError::Validation(format!(
+                        "{field}.name must be set: camera.cameras[{first}] already has no name, and each camera needs its own, like name = \"camera-porch\""
+                    )));
+                }
+                unnamed = Some(index);
+            }
         }
         require_totem_path(&camera.path, &format!("{field}.path"))?;
         let segments = camera
@@ -3446,12 +3462,6 @@ fn validate_camera_section(section: &CameraSection) -> Result<(), ConfigError> {
     if section.enabled && section.cameras.is_empty() {
         return Err(ConfigError::Validation(
             "camera.cameras must not be empty when the camera Adapter is enabled".to_string(),
-        ));
-    }
-    if section.enabled && section.cameras.len() != 1 {
-        return Err(ConfigError::Validation(
-            "camera.cameras must declare exactly one camera: the camera Adapter runs as the fixed principal /adapters/totem-adapter-camera, so a second instance could never be registered"
-                .to_string(),
         ));
     }
     Ok(())
@@ -6593,6 +6603,10 @@ impl Default for CalendarSection {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct CameraDevice {
+    /// Name this camera's Adapter runs as (`/adapters/<name>`), for example `camera-porch`.
+    /// One camera may leave it out and keeps the name `totem-adapter-camera`; every other
+    /// camera needs its own, unique across the hub.
+    pub name: Option<String>,
     /// Absolute Thing path of this camera (2 to 16 segments).
     pub path: String,
     /// Media-proxy source id (`[A-Za-z0-9_-]{1,64}`).
@@ -6634,6 +6648,7 @@ pub struct CameraDevice {
 impl Default for CameraDevice {
     fn default() -> Self {
         Self {
+            name: None,
             path: String::new(),
             source_id: String::new(),
             proxy_base: String::new(),
@@ -6658,6 +6673,7 @@ impl Default for CameraDevice {
 impl fmt::Debug for CameraDevice {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CameraDevice")
+            .field("name", &self.name)
             .field("path", &self.path)
             .field("source_id", &self.source_id)
             .field("proxy_base", &self.proxy_base)
@@ -6679,10 +6695,22 @@ impl fmt::Debug for CameraDevice {
     }
 }
 
-/// Camera Adapter settings.
+impl CameraDevice {
+    /// Name of the Adapter this camera runs as: its own `name`, or `totem-adapter-camera`
+    /// for the one camera that has none.
+    pub fn adapter_name(&self) -> &str {
+        self.name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(totem_adapter_camera::adapter::ADAPTER_NAME)
+    }
+}
+
+/// Camera Adapter settings: any number of cameras, each running as its own Adapter.
 ///
-/// The camera crate builds every instance as the fixed principal
-/// `/adapters/totem-adapter-camera`, so exactly one camera may be declared.
+/// One camera may go without a `name` and runs as `/adapters/totem-adapter-camera`, as a
+/// single camera always has; every other camera names its own Adapter.
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct CameraSection {
@@ -10642,6 +10670,18 @@ schema = "notification@1"
         }
     }
 
+    /// A home has several cameras: the one camera a file always had keeps its old name, and
+    /// each further camera runs under its own.
+    #[test]
+    fn several_cameras_are_accepted_each_with_its_own_name() {
+        let body = "[camera]\nenabled = true\n\n[[camera.cameras]]\npath = \"/cameras/porch\"\nsource_id = \"porch\"\nproxy_base = \"http://127.0.0.1:8081\"\ndevice_service_url = \"http://192.168.0.30/onvif/device_service\"\nallowed_cidrs = [\"192.168.0.30/32\"]\n\n[[camera.cameras]]\nname = \"camera-garden\"\npath = \"/cameras/garden\"\nsource_id = \"garden\"\nproxy_base = \"http://127.0.0.1:8081\"\ndevice_service_url = \"http://192.168.0.31/onvif/device_service\"\nallowed_cidrs = [\"192.168.0.31/32\"]\n";
+        let config = DaemonConfig::from_toml_str_with_env(&minimal_toml(body), secret_env_lookup)
+            .expect("two cameras, each with its own name, are accepted");
+        let cameras = &config.camera.as_ref().expect("camera section").cameras;
+        let names: Vec<&str> = cameras.iter().map(CameraDevice::adapter_name).collect();
+        assert_eq!(names, ["totem-adapter-camera", "camera-garden"]);
+    }
+
     #[test]
     fn safety_profile_side_by_side_readonly_requires_read_only_bridge() {
         let raw = r#"
@@ -11512,14 +11552,24 @@ secret_handle = "secret://camera_unit"
             );
         }
 
-        // A second camera, a second satellite, a colliding Adapter name, a reserved
-        // owned prefix, an empty secret handle and a non-loopback stream bridge all
+        // Two cameras without names, two cameras with one name, a colliding Adapter name, a
+        // reserved owned prefix, an empty secret handle and a non-loopback stream bridge all
         // fail closed.
         for (label, body, fragment) in [
             (
-                "two cameras",
+                "two cameras without names",
                 "[camera]\nenabled = true\n\n[[camera.cameras]]\npath = \"/cameras/one\"\nsource_id = \"one\"\nproxy_base = \"http://127.0.0.1:8081\"\ndevice_service_url = \"http://192.168.0.30/onvif/device_service\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n\n[[camera.cameras]]\npath = \"/cameras/two\"\nsource_id = \"two\"\nproxy_base = \"http://127.0.0.1:8081\"\ndevice_service_url = \"http://192.168.0.31/onvif/device_service\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
-                "exactly one camera",
+                "camera.cameras[1].name",
+            ),
+            (
+                "two cameras with one name",
+                "[camera]\nenabled = true\n\n[[camera.cameras]]\nname = \"camera-one\"\npath = \"/cameras/one\"\nsource_id = \"one\"\nproxy_base = \"http://127.0.0.1:8081\"\ndevice_service_url = \"http://192.168.0.30/onvif/device_service\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n\n[[camera.cameras]]\nname = \"camera-one\"\npath = \"/cameras/two\"\nsource_id = \"two\"\nproxy_base = \"http://127.0.0.1:8081\"\ndevice_service_url = \"http://192.168.0.31/onvif/device_service\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+                "duplicates another Adapter name",
+            ),
+            (
+                "a named camera taking the unnamed camera's name",
+                "[camera]\nenabled = true\n\n[[camera.cameras]]\nname = \"totem-adapter-camera\"\npath = \"/cameras/one\"\nsource_id = \"one\"\nproxy_base = \"http://127.0.0.1:8081\"\ndevice_service_url = \"http://192.168.0.30/onvif/device_service\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
+                "built-in Adapter",
             ),
             (
                 "colliding adapter names",

@@ -634,6 +634,7 @@ const BAMBU_ITEMS: &[FieldSpec] = &[
 const CAMERA_ITEMS: &[FieldSpec] = &[
     DEVICE_NAME,
     host("Address", "The camera's address, for example 192.168.1.80."),
+    port(80.0, "It is usually 80. Some cameras use another, such as 8000 or 2020."),
     text("username", "User name", "The camera's sign-in. Leave empty if it has none."),
     secret(
         "password",
@@ -799,10 +800,10 @@ const VACUUM_FIELDS: &[FieldSpec] = device_group!(VACUUM_ITEMS, "One entry per r
 const HVAC_FIELDS: &[FieldSpec] = device_group!(HVAC_ITEMS, "One entry per thermostat or air conditioner.");
 const CAMERA_FIELDS: &[FieldSpec] = &[group(
     "devices",
-    "Camera",
-    "One ONVIF camera. The media proxy must run on the hub's computer to carry the video. For more cameras, use Frigate or UniFi.",
+    "Cameras",
+    "One entry per ONVIF camera, each with its own name and sign-in. The media proxy must run on the hub's computer to carry the video.",
     CAMERA_ITEMS,
-    1,
+    MAX_DEVICES,
 )];
 const UPS_FIELDS: &[FieldSpec] = &[group(
     "servers",
@@ -1708,9 +1709,12 @@ pub fn secret_target(id: &str, key: &str) -> Option<SecretTarget> {
     let item = parts.next();
     let field = parts.next().unwrap_or(first);
     if hub_resolved_secret(id, field) {
-        let scope = match id {
-            "camera" => "totem-adapter-camera".to_string(),
-            other => other.replace('_', "-"),
+        // Each camera runs as its own adapter and keeps its sign-in in its own place, so one
+        // camera's password can never be read for another camera's address.
+        let scope = match (id, item) {
+            ("camera", Some(item)) => device_adapter_name(id, item),
+            ("camera", None) => totem_adapter_camera::adapter::ADAPTER_NAME.to_string(),
+            (other, _) => other.replace('_', "-"),
         };
         let name = format!("{id}.app.{field}");
         return Some(SecretTarget {
@@ -1997,34 +2001,14 @@ pub fn build_section(
         }
         "camera" => {
             let devices = values.items("devices");
-            let camera = devices.first()?;
-            let name = camera.get("name")?.as_str()?;
-            let camera_host = camera.get("host")?.as_str()?;
-            let mut entry = toml::Table::new();
-            entry.insert("path".into(), toml::Value::String(format!("/cameras/{name}")));
-            entry.insert("source_id".into(), toml::Value::String(name.to_string()));
-            entry.insert("proxy_base".into(), toml::Value::String("http://127.0.0.1:8081".into()));
-            let password = handle(&format!("devices.{name}.password"));
-            let scheme = if password.is_some() { "https" } else { "http" };
-            entry.insert(
-                "device_service_url".into(),
-                toml::Value::String(format!("{scheme}://{}/onvif/device_service", url_host(camera_host))),
-            );
-            if let (Some(user), Some(password)) = (
-                camera.get("username").and_then(Value::as_str).filter(|u| !u.is_empty()),
-                password,
-            ) {
-                entry.insert("username".into(), toml::Value::String(user.to_string()));
-                entry.insert("password".into(), toml::Value::String(password));
-                entry.insert(
-                    "secret_handle".into(),
-                    toml::Value::String("secret://camera-credential".into()),
-                );
+            if devices.is_empty() {
+                return None;
             }
-            let mut cidrs = vec!["127.0.0.1/32".to_string()];
-            cidrs.extend(pinned_cidrs(camera_host, ctx.local_cidrs));
-            entry.insert("allowed_cidrs".into(), strings(cidrs));
-            table.insert("cameras".into(), toml::Value::Array(vec![toml::Value::Table(entry)]));
+            let mut entries = Vec::new();
+            for camera in &devices {
+                entries.push(toml::Value::Table(camera_entry(camera, handles, ctx)?));
+            }
+            table.insert("cameras".into(), toml::Value::Array(entries));
         }
         id if per_device(id) => {
             let devices = values.items("devices");
@@ -2069,6 +2053,62 @@ fn strings(values: Vec<String>) -> toml::Value {
 
 fn item_hosts<'a>(items: &'a [&'a serde_json::Map<String, Value>]) -> impl Iterator<Item = &'a str> {
     items.iter().filter_map(|item| item.get("host").and_then(Value::as_str))
+}
+
+/// Port the camera form uses when none is given.
+const CAMERA_DEFAULT_PORT: u64 = 80;
+
+/// One camera's entry: its own adapter name, path, address and sign-in. The address it may
+/// be reached on is pinned to its own host, and its password handle names its own place in
+/// the vault, so nothing of one camera is ever used for another.
+fn camera_entry(
+    camera: &serde_json::Map<String, Value>,
+    handles: &BTreeMap<String, String>,
+    ctx: &SectionContext<'_>,
+) -> Option<toml::Table> {
+    let name = camera.get("name")?.as_str()?;
+    let camera_host = camera.get("host")?.as_str()?;
+    let port = item_port(camera).unwrap_or(CAMERA_DEFAULT_PORT);
+    let adapter = device_adapter_name("camera", name);
+    let text = |value: String| toml::Value::String(value);
+    let mut entry = toml::Table::new();
+    entry.insert("name".into(), text(adapter.clone()));
+    entry.insert("path".into(), text(format!("/cameras/{name}")));
+    entry.insert("source_id".into(), text(name.to_string()));
+    entry.insert("proxy_base".into(), text("http://127.0.0.1:8081".into()));
+    let password = handles.get(&format!("devices.{name}.password")).cloned();
+    let scheme = if password.is_some() { "https" } else { "http" };
+    // The usual port means the scheme's own (80, or 443 for a secure connection).
+    let authority = if port == CAMERA_DEFAULT_PORT {
+        url_host(camera_host)
+    } else {
+        format!("{}:{port}", url_host(camera_host))
+    };
+    entry.insert(
+        "device_service_url".into(),
+        text(format!("{scheme}://{authority}/onvif/device_service")),
+    );
+    if let (Some(user), Some(password)) = (
+        camera.get("username").and_then(Value::as_str).filter(|u| !u.is_empty()),
+        password,
+    ) {
+        entry.insert("username".into(), text(user.to_string()));
+        entry.insert("password".into(), text(password));
+        entry.insert("secret_handle".into(), text(format!("secret://{adapter}-credential")));
+    }
+    let mut cidrs = vec!["127.0.0.1/32".to_string()];
+    cidrs.extend(pinned_cidrs(camera_host, ctx.local_cidrs));
+    cidrs.dedup();
+    entry.insert("allowed_cidrs".into(), strings(cidrs));
+    Some(entry)
+}
+
+/// A group item's port, whether it was sent as `80` or `80.0`.
+fn item_port(item: &serde_json::Map<String, Value>) -> Option<u64> {
+    let port = item.get("port")?;
+    port.as_u64()
+        .or_else(|| port.as_f64().filter(|p| p.fract() == 0.0 && *p >= 1.0).map(|p| p as u64))
+        .filter(|port| (1..=65535).contains(port))
 }
 
 /// One device's entry of a per-device integration.
@@ -2438,10 +2478,18 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
         "camera" => {
             let section = config.camera.as_ref()?;
             for camera in &section.cameras {
-                let name = camera.source_id.clone();
+                // A camera added from the app is named `camera-<name>`; one without a name (as
+                // a single camera always was) is known by its source id.
+                let name = match camera.name.as_deref() {
+                    Some(adapter) => device_slug(id, adapter).to_string(),
+                    None => camera.source_id.clone(),
+                };
                 let mut item = serde_json::json!({"name": name});
                 if let Some(host) = url_host_of(&camera.device_service_url) {
                     item["host"] = Value::from(host);
+                }
+                if let Ok(url) = url::Url::parse(&camera.device_service_url) {
+                    item["port"] = Value::from(url.port().map_or(CAMERA_DEFAULT_PORT, u64::from));
                 }
                 if let Some(user) = &camera.username {
                     item["username"] = Value::from(user.clone());
@@ -2676,7 +2724,9 @@ mod tests {
             "sonoff" => json!({"devices": [{"name": "Basement", "host": "192.168.1.101", "device_id": "1000abcdef", "key": "k"}]}),
             "tuya" => json!({"devices": [{"name": "Fan", "host": "192.168.1.95", "device_id": "bf0123456789abcdef", "local_key": "k", "version": "3.3"}]}),
             "bambu" => json!({"devices": [{"name": "X1", "host": "192.168.1.96", "serial": "01S00A000000001", "access_code": "12345678"}]}),
-            "camera" => json!({"devices": [{"name": "Porch", "host": "192.168.1.80", "username": "viewer", "password": "pw"}]}),
+            "camera" => json!({"devices": [
+                {"name": "Porch", "host": "192.168.1.80", "username": "viewer", "password": "pw"},
+                {"name": "Garden", "host": "192.168.1.81", "port": 2020}]}),
             "ups" => json!({"servers": [{"host": "192.168.1.5"}]}),
             "appletv" => json!({"devices": [{"name": "Living room", "host": "192.168.1.92"}]}),
             "cast" => json!({"devices": [{"name": "Kitchen speaker", "host": "192.168.1.93"}]}),
@@ -2875,12 +2925,89 @@ mod tests {
         assert_eq!(check("wled", json!({"devices": []})).unwrap_err().field, "devices");
         let many: Vec<Value> = (0..33).map(|n| json!({"name": format!("d{n}"), "host": "192.168.1.91"})).collect();
         assert_eq!(check("wled", json!({"devices": many})).unwrap_err().field, "devices");
-        assert_eq!(check("camera", json!({"devices": [
-            {"name": "a", "host": "192.168.1.80"}, {"name": "b", "host": "192.168.1.81"}]})).unwrap_err().field, "devices");
+        let cameras: Vec<Value> = (0..33).map(|n| json!({"name": format!("c{n}"), "host": "192.168.1.80"})).collect();
+        assert_eq!(check("camera", json!({"devices": cameras})).unwrap_err().field, "devices");
         let missing_key = check("meross", json!({"devices": [{"name": "Garage", "host": "192.168.1.102", "family": "garage"}]})).unwrap_err();
         assert_eq!(missing_key.field, "devices.0.key");
         assert_eq!(slug("  Kitchen  relay #2 "), Some("kitchen-relay-2".to_string()));
         assert_eq!(slug("!!!"), None);
+    }
+
+    /// A home has several cameras. Each added camera runs under its own name, at its own
+    /// address and port, may be reached only there, and keeps its password in its own place.
+    #[test]
+    fn cameras_added_together_each_keep_their_own_name_address_and_password() {
+        let spec = spec("camera").unwrap();
+        let group = serde_json::to_value(spec.fields[0].form_field()).unwrap();
+        assert_eq!(group["max_items"], 32);
+        assert_eq!(group["add_label"], ADD_ANOTHER_LABEL);
+        assert!(!group["help"].as_str().unwrap().contains("One ONVIF camera."), "{group}");
+
+        let two = json!({"devices": [
+            {"name": "Porch", "host": "192.168.1.80", "username": "viewer", "password": "porch-pw"},
+            {"name": "Garden", "host": "192.168.1.81", "port": 2020, "username": "viewer", "password": "garden-pw"}]});
+        let checked = check("camera", two).unwrap();
+        let porch = secret_target("camera", "devices.porch.password").unwrap();
+        let garden = secret_target("camera", "devices.garden.password").unwrap();
+        assert_ne!(porch.owner, garden.owner, "each camera's password has its own place");
+        assert_ne!(porch.handle, garden.handle);
+
+        let handles = handles_for("camera", &checked);
+        let section = build_section("camera", &checked, &handles, true, &ctx(false)).unwrap();
+        let cameras = section["cameras"].as_array().unwrap();
+        let field = |index: usize, key: &str| cameras[index][key].as_str().unwrap_or_default().to_string();
+        assert_eq!(cameras.len(), 2);
+        assert_eq!((field(0, "name"), field(1, "name")), ("camera-porch".into(), "camera-garden".into()));
+        assert_eq!((field(0, "path"), field(1, "path")), ("/cameras/porch".into(), "/cameras/garden".into()));
+        assert_eq!(field(0, "device_service_url"), "https://192.168.1.80/onvif/device_service");
+        assert_eq!(field(1, "device_service_url"), "https://192.168.1.81:2020/onvif/device_service");
+        assert_eq!(field(0, "password"), porch.handle);
+        assert_eq!(field(1, "password"), garden.handle);
+        assert_ne!(field(0, "secret_handle"), field(1, "secret_handle"));
+        let cidrs = |index: usize| -> Vec<String> {
+            cameras[index]["allowed_cidrs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|cidr| cidr.as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(cidrs(0), ["127.0.0.1/32", "192.168.1.80/32"]);
+        assert_eq!(cidrs(1), ["127.0.0.1/32", "192.168.1.81/32"]);
+
+        // The hub accepts it, and the settings screen reads both cameras back.
+        let file = render_managed_file("camera", section);
+        let config = crate::config::DaemonConfig::from_toml_str(&format!("{}{file}", base("/tmp/catalog-test", false)))
+            .unwrap_or_else(|err| panic!("{err}\n{file}"));
+        let saved = values_from_config("camera", &config).unwrap();
+        let names: Vec<&str> = saved.values["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["porch", "garden"]);
+        assert_eq!(saved.handles.get("devices.porch.password"), Some(&porch.handle));
+        assert_eq!(saved.handles.get("devices.garden.password"), Some(&garden.handle));
+    }
+
+    /// A camera set up before cameras had names keeps running as it did, and the settings
+    /// screen knows it by its source id.
+    #[test]
+    fn a_camera_without_a_name_reads_back_as_before() {
+        let file = "[camera]\nenabled = true\n\n[[camera.cameras]]\npath = \"/cameras/porch\"\nsource_id = \"porch\"\nproxy_base = \"http://127.0.0.1:8081\"\ndevice_service_url = \"https://192.168.1.80/onvif/device_service\"\nusername = \"viewer\"\npassword = \"secret://adapters/totem-adapter-camera/camera.app.password\"\nsecret_handle = \"secret://camera-credential\"\nallowed_cidrs = [\"127.0.0.1/32\", \"192.168.1.80/32\"]\n";
+        let config = crate::config::DaemonConfig::from_toml_str(&format!("{}{file}", base("/tmp/catalog-test", false)))
+            .unwrap_or_else(|err| panic!("{err}\n{file}"));
+        assert_eq!(config.camera.as_ref().unwrap().cameras[0].adapter_name(), "totem-adapter-camera");
+        let saved = values_from_config("camera", &config).unwrap();
+        assert_eq!(
+            saved.values["devices"],
+            json!([{"name": "porch", "host": "192.168.1.80", "port": 80, "username": "viewer"}])
+        );
+        assert_eq!(
+            saved.handles.get("devices.porch.password").map(String::as_str),
+            Some("secret://adapters/totem-adapter-camera/camera.app.password")
+        );
     }
 
     #[test]
@@ -2918,7 +3045,8 @@ mod tests {
         let zigbee = secret_target("zigbee", "password").unwrap();
         assert_eq!(zigbee.handle, "secret://adapters/zigbee/zigbee.app.password");
         let camera = secret_target("camera", "devices.porch.password").unwrap();
-        assert_eq!(camera.owner, "/adapters/totem-adapter-camera");
+        assert_eq!(camera.owner, "/adapters/camera-porch");
+        assert_eq!(camera.handle, "secret://adapters/camera-porch/camera.app.password");
 
         let tplink = check("tplink", sample("tplink")).unwrap();
         let joined = secret_value(&spec("tplink").unwrap(), "devices.lamp.password", &tplink).unwrap();

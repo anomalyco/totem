@@ -500,6 +500,9 @@ struct IntegrationContext {
     ha_bridge: Arc<StdMutex<Option<HaBridgeStartup>>>,
     /// The one store for the home's configuration tree, shared with the rooms routes.
     config_store: Option<Arc<ConfigStore>>,
+    /// Every principal each integration has started (the same map as
+    /// [`IntegrationRuntime::principals`]).
+    started: Arc<StdMutex<BTreeMap<&'static str, std::collections::BTreeSet<PrincipalId>>>>,
 }
 
 impl IntegrationContext {
@@ -507,6 +510,41 @@ impl IntegrationContext {
         match self.config.read() {
             Ok(config) => Arc::clone(&config),
             Err(poisoned) => Arc::clone(&poisoned.into_inner()),
+        }
+    }
+
+    /// Unmounts the devices of `id`'s stopped Adapters that the current settings no longer
+    /// start (a device removed from the integration, or one that now runs under another
+    /// name), so a removed device is gone and a renamed one can mount its path again.
+    /// Adapters in `keep`, and any still running, are left alone.
+    fn retire_dropped_devices(&self, id: &'static str, keep: &[PrincipalId]) {
+        let Ok(mut started) = self.started.lock() else {
+            return;
+        };
+        let Some(known) = started.get_mut(id) else {
+            return;
+        };
+        let dropped: Vec<PrincipalId> = known
+            .iter()
+            .filter(|principal| !keep.contains(principal))
+            .filter(|principal| {
+                !matches!(
+                    self.supervisor.status(principal),
+                    Some(totem_core::AdapterStatus::Running | totem_core::AdapterStatus::Starting)
+                )
+            })
+            .cloned()
+            .collect();
+        for principal in dropped {
+            match self.supervisor.retire_owned_things(&principal) {
+                Ok(retired) => {
+                    tracing::debug!(principal = %principal, count = retired.len(), "unmounted a removed device");
+                    known.remove(&principal);
+                }
+                Err(err) => {
+                    tracing::warn!(principal = %principal, error = %err, "a removed device could not be unmounted");
+                }
+            }
         }
     }
 }
@@ -1006,7 +1044,16 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
         "shelly" => start_shelly_adapters(supervisor, grants, section!(shelly), vault).await,
         "media" => start_media_adapter(supervisor, grants, section!(media), vault).await,
         "calendar" => start_calendar_adapter(supervisor, grants, section!(calendar), vault).await,
-        "camera" => start_camera_adapters(supervisor, grants, section!(camera), vault),
+        "camera" => {
+            let section = section!(camera);
+            let keep: Vec<PrincipalId> = section
+                .cameras
+                .iter()
+                .filter_map(|camera| PrincipalId::new(format!("/adapters/{}", camera.adapter_name())).ok())
+                .collect();
+            ctx.retire_dropped_devices("camera", &keep);
+            start_camera_adapters(supervisor, grants, section, vault)
+        }
         "voice" => start_voice_adapters(supervisor, grants, section!(voice)).await,
         "zigbee" => {
             let mut zigbee = section!(zigbee).clone();
@@ -1413,6 +1460,9 @@ impl DaemonRuntime {
             },
             None => None,
         };
+        let started_principals: Arc<
+            StdMutex<BTreeMap<&'static str, std::collections::BTreeSet<PrincipalId>>>,
+        > = Arc::default();
         let context = Arc::new(IntegrationContext {
             supervisor: Arc::clone(&supervisor),
             grants: Arc::clone(&grants),
@@ -1420,10 +1470,8 @@ impl DaemonRuntime {
             vault_store: vault_store.clone(),
             ha_bridge: Arc::clone(&ha_bridge),
             config_store: config_store.clone(),
+            started: Arc::clone(&started_principals),
         });
-        let started_principals: Arc<
-            StdMutex<BTreeMap<&'static str, std::collections::BTreeSet<PrincipalId>>>,
-        > = Arc::default();
         let start_fn: StartFn = {
             let context = Arc::clone(&context);
             let started_principals = Arc::clone(&started_principals);
@@ -4075,17 +4123,16 @@ fn parse_url(raw: &str, adapter: &'static str, field: &str) -> Result<Url, Daemo
         .map_err(|err| adapter_failed(adapter, format!("{field} is not a valid URL: {err}")))
 }
 
-/// Starts the camera Adapter.
+/// Starts one camera Adapter per declared camera.
 ///
-/// The camera crate builds every instance as the fixed principal
-/// `/adapters/totem-adapter-camera`, so configuration validation refuses more
-/// than one declared camera rather than letting the second start abort the boot.
+/// Each camera runs as its own Adapter (`/adapters/<name>`, or `totem-adapter-camera` for
+/// the one camera without a name), with its own grants and its own credential: a camera's
+/// password is resolved from its own handle and handed only to its own backend, which dials
+/// only its own address.
 ///
-/// Readiness is deliberately not awaited: a camera's startup probe dials the
-/// device, and one unreachable camera must never keep the whole node from
-/// booting. A camera that cannot be probed ends up as a `Failed` Adapter the
-/// supervisor reports; only a camera that probed successfully and then stops
-/// answering emits `availability@1 { status: "down" }`. Cameras are not critical
+/// Readiness is deliberately not awaited, and a camera that does not answer never fails its
+/// Adapter: it reads as down with the reason and keeps trying on its own, so one camera that
+/// is off or refuses its password never stops the others. Cameras are not critical
 /// Adapters, so a failure never takes the node down.
 fn start_camera_adapters(
     supervisor: &Arc<Supervisor>,
@@ -4095,13 +4142,10 @@ fn start_camera_adapters(
 ) -> Result<(), DaemonError> {
     for camera in &section.cameras {
         let proxy_base = parse_url(&camera.proxy_base, "camera", "camera.proxy_base")?;
-        let device_url = parse_url(
-            &camera.device_service_url,
-            "camera",
-            "camera.device_service_url",
-        )?;
         let mut config =
             CameraAdapterConfig::new(camera.path.trim(), camera.source_id.trim(), proxy_base)
+                .map_err(|err| adapter_failed("camera", err))?
+                .with_adapter_name(camera.adapter_name())
                 .map_err(|err| adapter_failed("camera", err))?
                 .with_poll_interval(Duration::from_millis(camera.poll_interval_ms))
                 .map_err(|err| adapter_failed("camera", err))?
@@ -4127,38 +4171,7 @@ fn start_camera_adapters(
                 .map_err(|err| adapter_failed("camera", err))?;
         }
 
-        let mut onvif =
-            OnvifConfig::new(device_url).map_err(|err| adapter_failed("camera", err))?;
-        if let (Some(username), Some(password)) = (
-            camera.username.as_deref(),
-            camera
-                .password
-                .as_deref()
-                .filter(|value| !value.trim().is_empty()),
-        ) {
-            // Added from the app, the password is a vault handle; set by hand, `${VAR}`.
-            let password = resolve_config_secret(
-                vault,
-                "camera.password",
-                "/adapters/totem-adapter-camera",
-                password,
-            )?;
-            onvif = onvif
-                .with_credentials(username, &password)
-                .map_err(|err| adapter_failed("camera", err))?;
-        }
-        if let Some(token) = camera.profile_token.as_deref() {
-            onvif = onvif
-                .with_profile_token(token)
-                .map_err(|err| adapter_failed("camera", err))?;
-        }
-        if let Some(bridge) = camera.stream_bridge_url.as_deref() {
-            onvif = onvif
-                .with_stream_bridge(parse_url(bridge, "camera", "camera.stream_bridge_url")?)
-                .map_err(|err| adapter_failed("camera", err))?;
-        }
-        onvif = onvif.with_rtsp_probe(camera.rtsp_probe);
-
+        let onvif = camera_onvif_config(camera, vault)?;
         let backend: Arc<dyn CameraBackend> = Arc::new(
             OnvifBackend::from_adapter_config(&config, onvif)
                 .map_err(|err| adapter_failed("camera", err))?,
@@ -4170,6 +4183,47 @@ fn start_camera_adapters(
         start_guarded_root_adapter(supervisor, grants, Arc::new(app) as Arc<dyn Adapter>)?;
     }
     Ok(())
+}
+
+/// How the hub talks to one camera: its own address and, when it has one, its own sign-in.
+///
+/// Added from the app, the password is a vault handle naming the camera's own place in the
+/// vault (`secret://adapters/camera-<name>/...`); written by hand it is `${VAR}`, or a flat
+/// `secret://<name>` sealed under the camera's own Adapter.
+fn camera_onvif_config(
+    camera: &crate::config::CameraDevice,
+    vault: Option<&Arc<VaultStore>>,
+) -> Result<OnvifConfig, DaemonError> {
+    let device_url = parse_url(
+        &camera.device_service_url,
+        "camera",
+        "camera.device_service_url",
+    )?;
+    let mut onvif = OnvifConfig::new(device_url).map_err(|err| adapter_failed("camera", err))?;
+    if let (Some(username), Some(password)) = (
+        camera.username.as_deref(),
+        camera
+            .password
+            .as_deref()
+            .filter(|value| !value.trim().is_empty()),
+    ) {
+        let owner = format!("/adapters/{}", camera.adapter_name());
+        let password = resolve_config_secret(vault, "camera.password", &owner, password)?;
+        onvif = onvif
+            .with_credentials(username, &password)
+            .map_err(|err| adapter_failed("camera", err))?;
+    }
+    if let Some(token) = camera.profile_token.as_deref() {
+        onvif = onvif
+            .with_profile_token(token)
+            .map_err(|err| adapter_failed("camera", err))?;
+    }
+    if let Some(bridge) = camera.stream_bridge_url.as_deref() {
+        onvif = onvif
+            .with_stream_bridge(parse_url(bridge, "camera", "camera.stream_bridge_url")?)
+            .map_err(|err| adapter_failed("camera", err))?;
+    }
+    Ok(onvif.with_rtsp_probe(camera.rtsp_probe))
 }
 
 async fn start_voice_adapters(
@@ -6518,6 +6572,110 @@ mod tests {
         .await
         .expect("the alarm adapter starts with a resolved PIN slot");
         harness.supervisor().shutdown_all();
+    }
+
+    /// Two cameras added together from the app, each with its own password: each camera's
+    /// connection carries its own sign-in to its own address, and never the other's.
+    #[test]
+    fn each_camera_signs_in_only_to_its_own_address_with_its_own_password() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use totem_adapter_vault::{SecretEntry, SecretKind, SecretValue};
+
+        let cidrs = vec!["192.168.0.0/16".to_string()];
+        let spec = crate::catalog::spec("camera").expect("camera form");
+        let values: serde_json::Map<String, serde_json::Value> = serde_json::from_value(serde_json::json!({"devices": [
+            {"name": "Porch", "host": "192.168.1.80", "username": "porch-user", "password": "porch-password"},
+            {"name": "Garden", "host": "192.168.1.81", "port": 2020, "username": "garden-user", "password": "garden-password"}]}))
+        .expect("values");
+        let checked = crate::catalog::validate_values(
+            &spec,
+            &values,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &crate::catalog::FormContext { local_cidrs: &cidrs, serial_ports: &[] },
+        )
+        .expect("the form is accepted");
+
+        // Seal each password where the app seals it.
+        let vault = Arc::new(VaultStore::in_memory());
+        let mut handles = BTreeMap::new();
+        for key in checked.secrets.keys() {
+            let target = crate::catalog::secret_target("camera", key).expect("a vault place");
+            let value = crate::catalog::secret_value(&spec, key, &checked).expect("a value");
+            vault
+                .put(SecretEntry::new(
+                    PrincipalId::new(&target.owner).expect("owner"),
+                    target.name.clone(),
+                    Vec::new(),
+                    SecretKind::StaticToken,
+                    SecretValue::from_utf8(value.as_str()),
+                    None,
+                ))
+                .expect("sealed");
+            handles.insert(key.clone(), target.handle);
+        }
+        let ctx = crate::catalog::SectionContext {
+            data_dir: std::path::Path::new("/var/lib/totem"),
+            local_cidrs: &cidrs,
+            watch_only: false,
+        };
+        let section = crate::catalog::build_section("camera", &checked, &handles, true, &ctx).expect("section");
+        let file = crate::catalog::render_managed_file("camera", section);
+        let config = DaemonConfig::from_toml_str(&format!(
+            "[daemon]\ndata_dir = \"/tmp/camera-test\"\nstate_db = \"/tmp/camera-test/state.db\"\n[vault]\nenabled = true\npath = \"/tmp/camera-test/vault.bin\"\n{file}"
+        ))
+        .unwrap_or_else(|err| panic!("{err}\n{file}"));
+        let cameras = &config.camera.as_ref().expect("cameras").cameras;
+        assert_eq!(cameras.len(), 2);
+
+        let signed: Vec<(String, Option<String>, Option<String>)> = cameras
+            .iter()
+            .map(|camera| {
+                let onvif = camera_onvif_config(camera, Some(&vault)).expect("each camera resolves its own sign-in");
+                (
+                    onvif.device_service_url.authority().to_string(),
+                    onvif.username.clone(),
+                    onvif.password.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            signed,
+            [
+                ("192.168.1.80".to_string(), Some("porch-user".to_string()), Some("porch-password".to_string())),
+                ("192.168.1.81:2020".to_string(), Some("garden-user".to_string()), Some("garden-password".to_string())),
+            ]
+        );
+    }
+
+    /// A camera set up by hand with a flat `secret://` password keeps finding it where it
+    /// always did, under the one camera's old name.
+    #[test]
+    fn a_camera_without_a_name_finds_its_password_where_it_always_did() {
+        use totem_adapter_vault::{SecretEntry, SecretKind, SecretValue};
+        let vault = Arc::new(VaultStore::in_memory());
+        vault
+            .put(SecretEntry::new(
+                PrincipalId::new("/adapters/totem-adapter-camera").expect("owner"),
+                "door-camera",
+                Vec::new(),
+                SecretKind::StaticToken,
+                SecretValue::from_utf8("door-password"),
+                None,
+            ))
+            .expect("sealed");
+        let camera = crate::config::CameraDevice {
+            path: "/cameras/door".to_string(),
+            source_id: "door".to_string(),
+            proxy_base: "http://127.0.0.1:8081".to_string(),
+            device_service_url: "https://192.168.1.82/onvif/device_service".to_string(),
+            username: Some("door-user".to_string()),
+            password: Some("secret://door-camera".to_string()),
+            secret_handle: Some("secret://camera-credential".to_string()),
+            ..crate::config::CameraDevice::default()
+        };
+        let onvif = camera_onvif_config(&camera, Some(&vault)).expect("resolves");
+        assert_eq!(onvif.password.as_deref(), Some("door-password"));
     }
 
     /// An unparsable schema name or path in the `[http]` section fails the build
