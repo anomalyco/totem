@@ -343,10 +343,13 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
     // The name and summary are the row's Edit button: Run now and the switch beside them are
     // buttons of their own, and a button inside a button is left out of the accessibility tree.
     let edit_from_text = edit_id.clone();
+    let described = if flow.active { summary.clone() } else { format!("Off. {summary}") };
     let mut text_col = col()
         .key(format!("routine-edit-{}", flow.id))
         .role("button")
         .label(format!("Edit {}", flow.name))
+        // What it does, read after its name: the summary drawn under it is part of the button.
+        .description(described)
         .checked(selected)
         .focusable(true)
         .on_press_tx(move |s: &mut State, tx| dispatch(s, Msg::EditRoutine(edit_from_text.clone()), tx))
@@ -385,6 +388,8 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
                 dispatch(s, Msg::Routine(RoutineMsg::RunNow(run_id.clone())), tx);
             })
             .build(k)
+            // Every row has one: its name says which routine runs.
+            .label(format!("Run {} now", flow.name))
             .key(format!("routine-run-{}", flow.id)),
     );
     if has_conditions {
@@ -396,6 +401,7 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
                     dispatch(s, Msg::Routine(RoutineMsg::RunNowIfConditions(checked_id.clone())), tx);
                 })
                 .build(k)
+                .label(format!("Run {} if its conditions are met", flow.name))
                 .key(format!("routine-run-checked-{}", flow.id)),
         );
     }

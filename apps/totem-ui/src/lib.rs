@@ -2410,6 +2410,27 @@ mod tests {
     }
 
     #[test]
+    fn a_routine_row_tells_a_screen_reader_what_it_does_and_which_routine_runs() {
+        // The summary under a routine's name was drawn but not read out, and every row's Run
+        // now was the same "Run now".
+        let (_, setup) = all_scenes().iter().find(|(n, _)| *n == "routines-list-dark").expect("scene");
+        let mut s = State::default();
+        setup(&mut s);
+        let mut rt = Runtime::new(s, view::view, (1280.0, 800.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        let nodes: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).expect("a11y tree");
+        let edit = nodes
+            .iter()
+            .find(|n| n["k"] == "button" && n["t"] == "Edit Patio lights at sunset")
+            .expect("the routine's Edit button");
+        let described = edit.get("d").and_then(|d| d.as_str()).unwrap_or_default();
+        assert!(described.to_lowercase().contains("sunset"), "{edit}");
+        let runs: Vec<&str> = nodes.iter().filter_map(|n| n["t"].as_str()).filter(|t| t.starts_with("Run ")).collect();
+        assert!(runs.contains(&"Run Patio lights at sunset now"), "{runs:?}");
+        assert!(!runs.contains(&"Run now"), "{runs:?}");
+    }
+
+    #[test]
     fn a_routine_can_be_opened_from_the_accessibility_tree() {
         // The row was a button holding Run now and its switch, and a button inside a button is
         // left out, so a screen reader (and the web check) could not open a routine to edit it.
