@@ -263,7 +263,7 @@ async fn listed(spec: Spec, group: &'static FieldSpec) -> (Vec<(String, String, 
 /// for one of them is not listed until it answers. Each is a known gap to close, and leaves this
 /// list when it is: the test fails for any integration not named here.
 const NOT_LISTED_UNTIL_IT_ANSWERS: &[&str] =
-    &["tplink", "tv", "frigate", "solar", "irrigation", "meross", "bambu"];
+    &["tplink", "frigate", "solar", "meross", "bambu"];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_list_integration_lists_its_devices_by_the_names_given() {

@@ -1412,7 +1412,7 @@ async fn the_older_of_two_racing_commands_never_has_the_last_word() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// A television that never answers is never listed.
+// A television that never answers is listed as entered, with nothing said about its state.
 // ---------------------------------------------------------------------------------------------
 
 /// A local address where nothing listens: the port was free a moment ago and is closed now.
@@ -1423,6 +1423,18 @@ async fn a_closed_port() -> SocketAddr {
     let addr = listener.local_addr().expect("its address");
     drop(listener);
     addr
+}
+
+/// Whether any state is retained for the television at `path`.
+fn retained_any(harness: &TestHarness, path: &str) -> bool {
+    let path = totem_adapter_sdk::totem_core::Path::new(path).expect("a valid path");
+    let bus = harness.bus();
+    bus.paths().resolve(&path).is_some_and(|thing| {
+        ["media_player@1", "tv@1", "switch@1"]
+            .iter()
+            .filter_map(|name| SchemaName::parse(name).ok())
+            .any(|schema| bus.retained_event(thing, &schema).is_some())
+    })
 }
 
 /// Whether anything is mounted at `path`.
@@ -1444,35 +1456,32 @@ async fn health_status(harness: &TestHarness) -> Value {
     fact.payload["status"].clone()
 }
 
-/// A Samsung television at an address where nothing answers: the integration is not working, and
-/// neither the television nor a status device is listed, because neither was ever heard from.
+/// A Samsung television at an address where nothing answers: the integration is not working; the
+/// television the person entered is listed, with nothing said about its state, and no status
+/// device is listed for nothing heard.
 #[tokio::test]
-async fn a_tizen_television_that_never_answers_is_not_working_and_lists_no_device() {
+async fn a_tizen_television_that_never_answers_is_not_working_and_is_listed_without_a_state() {
     let addr = a_closed_port().await;
     let (harness, _adapter) = start_adapter(config(vec![tizen_endpoint(addr)])).await;
 
     assert_eq!(health_status(&harness).await, "disconnected");
-    assert!(
-        !mounted(&harness, TV_PATH),
-        "a television nobody heard from is listed"
-    );
+    assert!(mounted(&harness, TV_PATH), "the television entered is not listed");
+    assert!(!retained_any(&harness, TV_PATH), "a state was told for a television nobody heard from");
     assert!(
         !mounted(&harness, STATUS_PATH),
         "a status device is listed for nothing heard"
     );
 }
 
-/// The same for a Roku television: a failing poll says so, and lists nothing.
+/// The same for a Roku television: a failing poll says so, and nothing is told of its state.
 #[tokio::test]
-async fn a_roku_television_that_never_answers_lists_no_device() {
+async fn a_roku_television_that_never_answers_is_listed_without_a_state() {
     let addr = a_closed_port().await;
     let (harness, _adapter) = start_adapter(config(vec![roku_endpoint(addr)])).await;
 
     assert_eq!(health_status(&harness).await, "disconnected");
-    assert!(
-        !mounted(&harness, TV_PATH),
-        "a television nobody heard from is listed"
-    );
+    assert!(mounted(&harness, TV_PATH), "the television entered is not listed");
+    assert!(!retained_any(&harness, TV_PATH), "a state was told for a television nobody heard from");
     assert!(
         !mounted(&harness, STATUS_PATH),
         "a status device is listed for nothing heard"

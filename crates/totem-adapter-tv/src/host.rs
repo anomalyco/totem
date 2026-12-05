@@ -731,6 +731,7 @@ pub fn build_tv_adapter(config: TvConfig) -> SdkResult<TvAdapter> {
     builder = builder.on_init(move |runtime: AdapterRuntime<Arc<Shell>>| {
         let shell = Arc::clone(&init_shell);
         async move {
+            mount_entered(&shell, &runtime);
             let configured: Vec<TvUpdate> = shell.endpoints.values().map(configured).collect();
             fold_and_publish(&shell, &runtime, configured).await?;
             let _ = poll_round(&shell, &runtime).await;
@@ -751,6 +752,28 @@ pub fn build_tv_adapter(config: TvConfig) -> SdkResult<TvAdapter> {
 }
 
 /// The update that says how a television is configured.
+/// Mounts every television the person entered, under the name they gave it, before any has
+/// answered: it can be renamed, put in a room and used in a routine while it is off. Nothing is
+/// said about its state until it answers (see [`Listing`]), so it reads as having no data, never
+/// as off or idle.
+fn mount_entered(shell: &Arc<Shell>, runtime: &AdapterRuntime<Arc<Shell>>) {
+    // What its configuration alone would mount, worked out on a copy: the state is untouched.
+    let scratch = shell.lock_state().clone();
+    for tv in shell.endpoints.values() {
+        let (_, produced) = shell.codec.step(&scratch, configured(tv));
+        for delta in produced {
+            let ThingDelta::Upsert { key, schemas, .. } = delta else {
+                continue;
+            };
+            if key.as_str() == codec::STATUS_KEY {
+                continue;
+            }
+            // A mount refused here is tried again when the television first answers.
+            let _ = ensure_mounted(shell, runtime, &key, &schemas);
+        }
+    }
+}
+
 fn configured(tv: &TvEndpoint) -> TvUpdate {
     TvUpdate::Configured {
         id: tv.id.clone(),

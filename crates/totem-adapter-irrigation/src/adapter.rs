@@ -661,6 +661,19 @@ impl Shared {
         format!("{}/{}", self.prefix, key.as_str())
     }
 
+    /// Mounts the controller itself, as its first answer would; its zones follow from that.
+    fn mount_entered_controller(&self, rt: &AdapterRuntime) {
+        let path = self.bus_path(&crate::codec::controller_key());
+        if rt.thing(&path).is_some() {
+            return;
+        }
+        let emitted = schema_names(&[IRRIGATION_STATUS_SCHEMA_TAG]);
+        let accepted = schema_names(&[IRRIGATION_CONTROL_SCHEMA_TAG]);
+        if let Err(err) = rt.mount_thing(&path, emitted, accepted) {
+            tracing::warn!(path = %path, error = %err, "Could not add an irrigation controller to the hub");
+        }
+    }
+
     /// Reports an effect the shell could not perform, so the codec retries it on the next poll.
     fn report_failure(&self, input: IrrigationInput) {
         for effect in self.reduce(input) {
@@ -789,6 +802,11 @@ impl Shared {
             }
         }
     }
+}
+
+/// The schema names of `tags`, constants of this crate.
+fn schema_names(tags: &[&str]) -> Vec<SchemaName> {
+    tags.iter().filter_map(|tag| SchemaName::parse(tag).ok()).collect()
 }
 
 fn names(tags: &[SchemaTag]) -> Vec<SchemaName> {
@@ -1009,6 +1027,9 @@ pub fn build_irrigation_adapter_with_vault(
         .on_init(move |rt| {
             let shared = Arc::clone(&init_shared);
             async move {
+                // The controller the person entered exists from the start, under the name they
+                // gave it, whether or not it answers.
+                shared.mount_entered_controller(&rt);
                 // A controller that is offline at start-up must not stop the adapter from
                 // becoming ready: the poll loop retries with backoff and the operator sees a
                 // diagnostic.
