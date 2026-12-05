@@ -1594,8 +1594,8 @@ fn not_for_this_type(field: &FieldSpec, group: &FieldSpec) -> String {
             .map(|(_, label)| *label)
     });
     match option_label {
-        Some(label) => format!("Leave the {} empty: it is only for the {label} type.", field.label.to_lowercase()),
-        None => format!("Leave the {} empty for this type.", field.label.to_lowercase()),
+        Some(label) => format!("Leave the {} empty: it is only for the {label} type.", in_sentence(field.label)),
+        None => format!("Leave the {} empty for this type.", in_sentence(field.label)),
     }
 }
 
@@ -1626,14 +1626,14 @@ fn check_secret_users(
             (true, false) => {
                 return Err(FieldError::invalid(
                     field.key,
-                    format!("Enter the {} too.", field.label.to_lowercase()),
+                    format!("Enter the {} too.", in_sentence(field.label)),
                 )
                 .at(group.key, index));
             }
             (false, true) => {
                 return Err(FieldError::invalid(
                     user,
-                    format!("Enter the {} too.", user_label.to_lowercase()),
+                    format!("Enter the {} too.", in_sentence(user_label)),
                 )
                 .at(group.key, index));
             }
@@ -1641,6 +1641,20 @@ fn check_secret_users(
         }
     }
     Ok(())
+}
+
+/// A field's label inside a sentence: "User name" reads "user name", but a name with its
+/// own capitals, like "TP-Link account email", keeps them.
+pub(crate) fn in_sentence(label: &str) -> String {
+    let first_word = label.split(' ').next().unwrap_or_default();
+    if first_word.chars().filter(|c| c.is_uppercase()).count() > 1 {
+        return label.to_string();
+    }
+    let mut chars = label.chars();
+    chars
+        .next()
+        .map(|first| first.to_lowercase().chain(chars).collect())
+        .unwrap_or_default()
 }
 
 fn is_blank(value: &Value) -> bool {
@@ -1657,7 +1671,7 @@ fn missing(field: &FieldSpec) -> FieldError {
         FieldKind::Select if field.serial_ports => {
             "Choose the serial port the device is plugged into.".to_string()
         }
-        _ => format!("Enter the {}.", field.label.to_lowercase()),
+        _ => format!("Enter the {}.", in_sentence(field.label)),
     };
     FieldError::invalid(field.key, message)
 }
@@ -1667,12 +1681,12 @@ fn check_value(field: &FieldSpec, value: &Value, ctx: &FormContext<'_>) -> Resul
         FieldKind::Text => {
             let text = value
                 .as_str()
-                .ok_or_else(|| FieldError::invalid(field.key, format!("Enter the {} as text.", field.label.to_lowercase())))?
+                .ok_or_else(|| FieldError::invalid(field.key, format!("Enter the {} as text.", in_sentence(field.label))))?
                 .trim();
             if text.chars().count() > MAX_TEXT_CHARS || text.chars().any(char::is_control) {
                 return Err(FieldError::invalid(
                     field.key,
-                    format!("The {} is too long or has characters the hub can't use.", field.label.to_lowercase()),
+                    format!("The {} is too long or has characters the hub can't use.", in_sentence(field.label)),
                 ));
             }
             Ok(Value::from(text))
@@ -1690,14 +1704,14 @@ fn check_value(field: &FieldSpec, value: &Value, ctx: &FormContext<'_>) -> Resul
                 _ => None,
             }
             .filter(|number| number.is_finite())
-            .ok_or_else(|| FieldError::invalid(field.key, format!("Enter the {} as a number.", field.label.to_lowercase())))?;
+            .ok_or_else(|| FieldError::invalid(field.key, format!("Enter the {} as a number.", in_sentence(field.label))))?;
             if let Some((min, max)) = field.range {
                 if !(min..=max).contains(&number) {
                     return Err(FieldError::invalid(
                         field.key,
                         format!(
                             "Enter a {} between {} and {}.",
-                            field.label.to_lowercase(),
+                            in_sentence(field.label),
                             number_value(min),
                             number_value(max)
                         ),
@@ -1711,7 +1725,7 @@ fn check_value(field: &FieldSpec, value: &Value, ctx: &FormContext<'_>) -> Resul
         }
         FieldKind::Toggle => match value {
             Value::Bool(flag) => Ok(Value::Bool(*flag)),
-            _ => Err(FieldError::invalid(field.key, format!("Turn {} on or off.", field.label.to_lowercase()))),
+            _ => Err(FieldError::invalid(field.key, format!("Turn {} on or off.", in_sentence(field.label)))),
         },
         FieldKind::Select => {
             let chosen = value.as_str().unwrap_or_default();
@@ -1730,7 +1744,7 @@ fn check_value(field: &FieldSpec, value: &Value, ctx: &FormContext<'_>) -> Resul
             } else {
                 Err(FieldError::invalid(
                     field.key,
-                    format!("Choose one of the options for {}.", field.label.to_lowercase()),
+                    format!("Choose one of the options for {}.", in_sentence(field.label)),
                 ))
             }
         }
@@ -1743,14 +1757,14 @@ fn check_secret(field: &FieldSpec, value: &Value) -> Result<Zeroizing<String>, F
     let Some(text) = value.as_str() else {
         return Err(FieldError::invalid(
             field.key,
-            format!("Enter the {} as text.", field.label.to_lowercase()),
+            format!("Enter the {} as text.", in_sentence(field.label)),
         ));
     };
     let text = text.trim();
     if text.len() > MAX_SECRET_BYTES || text.chars().any(char::is_control) {
         return Err(FieldError::invalid(
             field.key,
-            format!("The {} is too long or has characters the hub can't use.", field.label.to_lowercase()),
+            format!("The {} is too long or has characters the hub can't use.", in_sentence(field.label)),
         ));
     }
     if field.key == "setup_code" {
@@ -3620,6 +3634,14 @@ mod tests {
         assert_eq!(only("solar", "token"), Some(("dialect", "envoy")));
         assert_eq!(only("tplink", "email"), Some(("transport", "klap")));
         assert_eq!(only("tplink", "password"), Some(("transport", "klap")));
+    }
+
+    #[test]
+    fn a_label_inside_a_sentence_keeps_the_capitals_of_a_name() {
+        let lamp = json!({"devices": [{"name": "Lamp", "host": "192.168.1.24", "transport": "klap", "password": "pw"}]});
+        assert_eq!(check("tplink", lamp).unwrap_err().message, "Enter the TP-Link account email too.");
+        let door = json!({"devices": [{"name": "Door", "host": "192.168.1.98", "backend": "reolink", "password": "pw"}]});
+        assert_eq!(check("frigate", door).unwrap_err().message, "Enter the user name too.");
     }
 
     #[test]

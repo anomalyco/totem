@@ -350,7 +350,7 @@ fn flow_error(spec: &Spec, raw: &str) -> AdminError {
         Some(field) => err(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_field",
-            format!("Check the {} and try again.", field.label.to_lowercase()),
+            format!("Check the {} and try again.", catalog::in_sentence(field.label)),
         )
         .with_field(field.key),
         None => err(
