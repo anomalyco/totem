@@ -91,6 +91,32 @@ impl Problem {
     }
 }
 
+/// The one JSON document a `--json` run prints, from what the command `printed` and the
+/// problem it ended with.
+///
+/// A command that printed an object and then failed (a routine read but not saved) prints
+/// that object with the `error` added and `"ok": false`, so a script reads one document and
+/// still sees what was read. Anything else that failed prints the error alone. A command
+/// that succeeded without printing anything prints `{"ok": true}`.
+pub fn one_document(printed: &[u8], problem: Option<&Problem>) -> Vec<u8> {
+    let parsed: Option<Value> = serde_json::from_slice(printed).ok();
+    let document = match (problem, parsed) {
+        (None, _) if !printed.iter().all(u8::is_ascii_whitespace) => return printed.to_vec(),
+        (None, _) => json!({ "ok": true }),
+        (Some(problem), Some(Value::Object(mut object))) => {
+            object.insert("ok".into(), Value::Bool(false));
+            if let Some(error) = problem.to_json().get("error") {
+                object.insert("error".into(), error.clone());
+            }
+            Value::Object(object)
+        }
+        (Some(problem), _) => return format!("{}\n", problem.to_json()).into_bytes(),
+    };
+    let mut out = serde_json::to_vec_pretty(&document).unwrap_or_default();
+    out.push(b'\n');
+    out
+}
+
 /// How to sign in, added to every "not signed in" problem.
 pub const SIGN_IN_HINT: &str = "On the hub's machine, run `totemd token` to see the access \
      token, then pass it with --token or set TOTEM_TOKEN.";
@@ -209,6 +235,21 @@ fn sentence(message: &str, fallback: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_json_run_prints_one_document_whatever_happened() {
+        let refused = Problem::usage("confirm_routine", "Nothing was saved.");
+        let read: Value = serde_json::from_slice(&one_document(b"{\"saved\": false}\n", Some(&refused))).unwrap();
+        assert_eq!(read["saved"], json!(false));
+        assert_eq!(read["ok"], json!(false));
+        assert_eq!(read["error"]["code"], json!("confirm_routine"));
+
+        let alone: Value = serde_json::from_slice(&one_document(b"half a line", Some(&refused))).unwrap();
+        assert_eq!(alone, refused.to_json());
+        let nothing: Value = serde_json::from_slice(&one_document(b"", None)).unwrap();
+        assert_eq!(nothing, json!({"ok": true}));
+        assert_eq!(one_document(b"{\"a\":1}\n", None), b"{\"a\":1}\n");
+    }
 
     fn api(status: u16, code: &str, message: &str) -> ClientError {
         ClientError::Api {

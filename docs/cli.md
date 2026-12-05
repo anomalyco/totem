@@ -363,7 +363,11 @@ An error about one setting of an integration names it in `field`:
 {"error":{"code":"host_not_local","field":"host","message":"Enter an address on your home network, like 192.168.1.20."}}
 ```
 
-`totem --json watch` prints one JSON object per line.
+Every other command prints exactly one JSON document, errors included. When a command
+printed something and then stopped (a routine read but not saved without `--yes`), that one
+document holds both: what it read, `"ok": false` and the `error`.
+
+`totem --json watch` and `totem --json dev watch` print one JSON object per line.
 
 Exit codes:
 

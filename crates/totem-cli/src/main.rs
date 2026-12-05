@@ -10,7 +10,7 @@ use std::io::{self, Write as _};
 use std::process::ExitCode;
 
 use clap::Parser;
-use totem_cli::cli::Cli;
+use totem_cli::cli::{Cli, Command, DevCommand};
 use totem_cli::format::sanitize_terminal;
 use totem_cli::problem::{Exit, Problem};
 
@@ -77,9 +77,25 @@ async fn main() -> ExitCode {
     let mut stdout = totem_cli::closed_pipe::ExitOnClosedPipe(io::stdout());
     let mut stderr = totem_cli::closed_pipe::ExitOnClosedPipe(io::stderr());
 
+    // With `--json`, a run prints one document: what the command printed, or its error, or
+    // both in one object. Only the watches stream, one document per line, as they arrive.
+    if json && !streams(&cli.command) {
+        let mut printed = Vec::new();
+        let result = totem_cli::run(cli, &mut input, &mut printed, &mut stderr).await;
+        let problem = result.err().map(|mut problem| {
+            if problem.raw_exit.is_some() {
+                problem.message = totem_cli::adapter::sanitize_untrusted(&problem.message);
+            }
+            problem
+        });
+        let _ = stdout.write_all(&totem_cli::problem::one_document(&printed, problem.as_ref()));
+        let _ = stdout.flush();
+        return problem.map_or(ExitCode::SUCCESS, |problem| ExitCode::from(problem.exit_code()));
+    }
+
     match totem_cli::run(cli, &mut input, &mut stdout, &mut stderr).await {
         Ok(()) => ExitCode::SUCCESS,
-        Err(problem) if problem.raw_exit.is_some() => {
+        Err(problem) if problem.raw_exit.is_some() && !json => {
             // `totem dev adapter` keeps its earlier output, with its report on stdout untouched.
             // Its errors quote names read from the artifact, so they are cleaned like its report.
             let message = totem_cli::adapter::sanitize_untrusted(&problem.message);
@@ -95,5 +111,14 @@ async fn main() -> ExitCode {
             }
             ExitCode::from(problem.exit_code())
         }
+    }
+}
+
+/// Whether `command` streams what it sees, one document per line, until it is stopped.
+fn streams(command: &Command) -> bool {
+    match command {
+        Command::Watch(_) => true,
+        Command::Dev(dev) => matches!(dev.command, DevCommand::Watch(_)),
+        _ => false,
     }
 }

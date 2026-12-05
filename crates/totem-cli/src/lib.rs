@@ -114,8 +114,19 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
     let json = cli.json;
     if let Command::Completions(args) = &cli.command {
         let mut command = Cli::command();
-        clap_complete::generate(args.shell, &mut command, "totem", out);
-        return Ok(());
+        if !json {
+            clap_complete::generate(args.shell, &mut command, "totem", out);
+            return Ok(());
+        }
+        // A script asked for JSON: the completion script is its one string value.
+        let mut script = Vec::new();
+        clap_complete::generate(args.shell, &mut command, "totem", &mut script);
+        let document = serde_json::json!({
+            "shell": args.shell.to_string(),
+            "script": String::from_utf8_lossy(&script),
+        });
+        return format::write_json(out, &document)
+            .map_err(|e| Problem::failed("output_failed", format!("Couldn't write the output: {e}.")));
     }
 
     // `totem dev adapter` never touches the hub, so it never looks for one either.
