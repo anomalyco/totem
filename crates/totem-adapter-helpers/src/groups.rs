@@ -132,17 +132,16 @@ const SKIPPED_READ_ONLY: &str = "member is read-only";
 /// `brightness@1` Request.
 const SKIPPED_NO_LEVEL: &str = "member reports no brightness level";
 
-/// Reported for a member whose Request was submitted but never produced an outcome before the
-/// fan-out budget ran out.
-const TIMED_OUT: &str = "timed out";
+/// Reported for a member whose Request was sent but whose answer did not come before the
+/// fan-out budget ran out. The member may well have acted, so it is not a failure.
+const NO_ANSWER: &str = "sent, but its answer did not come in time; it may have acted";
 
 /// Reported for a member that was never attempted at all because the fan-out budget expired
 /// while it was still queued behind the concurrency limiter.
 ///
-/// Distinct from [`TIMED_OUT`] on purpose: an attempted-and-unanswered member is a real failure
-/// of that member, while a never-attempted member was simply not reached, so retrying the whole
-/// fan-out is safe.
-const NOT_ATTEMPTED: &str = "not attempted";
+/// Distinct from [`NO_ANSWER`] on purpose: a sent-and-unanswered member may have acted, while a
+/// never-attempted member was simply not reached, so retrying the whole fan-out is safe.
+const NOT_ATTEMPTED: &str = "not sent: the time ran out first";
 
 /// Placeholder path used only when a fan-out task fails so badly its identity is unknown.
 const UNKNOWN_MEMBER: &str = "<unknown member>";
@@ -833,6 +832,8 @@ enum MemberOutcomeKind {
     Delivered,
     /// The member could not be commanded; carries a short, bounded reason.
     Failed(String),
+    /// The member was sent the command but its answer did not come in time: it may have acted.
+    NoAnswer,
     /// The member was deliberately not fanned out to; carries the short, bounded reason.
     Skipped(String),
 }
@@ -863,6 +864,14 @@ impl MemberOutcome {
         }
     }
 
+    /// Builds the outcome of a member that was sent the command and did not answer in time.
+    fn no_answer(path: &str) -> Self {
+        Self {
+            path: path.to_owned(),
+            kind: MemberOutcomeKind::NoAnswer,
+        }
+    }
+
     /// Builds the outcome of a member that was deliberately not commanded.
     ///
     /// A skipped member is *not* a failure of the fan-out machinery: it is a member this
@@ -886,6 +895,12 @@ impl MemberOutcome {
                 ("path", Value::String(self.path.clone())),
                 ("ok", Value::Bool(false)),
                 ("error", Value::String(error.clone())),
+            ]),
+            MemberOutcomeKind::NoAnswer => json_object(vec![
+                ("path", Value::String(self.path.clone())),
+                ("ok", Value::Bool(false)),
+                ("answered", Value::Bool(false)),
+                ("error", Value::String(NO_ANSWER.to_owned())),
             ]),
             MemberOutcomeKind::Skipped(reason) => json_object(vec![
                 ("path", Value::String(self.path.clone())),
@@ -1357,10 +1372,14 @@ fn fanout_plan(
 /// `attempted` distinguishes the two cases a caller must be able to tell apart: a member whose
 /// Request really was submitted and never answered (retrying at once is unlikely to help) from
 /// a member that never got a concurrency permit and so was never attempted at all (retrying the
-/// fan-out is safe). Both are reported as failures — the member was a legal target and did not
-/// come back — and only the bounded reason differs.
+/// fan-out is safe). A sent member is reported as not answering, never as failed, because it may
+/// have acted; a member never sent is reported as failed with [`NOT_ATTEMPTED`].
 fn budget_expired_outcome(path: &str, attempted: bool) -> MemberOutcome {
-    MemberOutcome::failed(path, if attempted { TIMED_OUT } else { NOT_ATTEMPTED })
+    if attempted {
+        MemberOutcome::no_answer(path)
+    } else {
+        MemberOutcome::failed(path, NOT_ATTEMPTED)
+    }
 }
 
 /// Clamps a forwarded event's hop count to [`MAX_FANOUT_HOPS`].
@@ -1428,7 +1447,7 @@ fn classify_reply(reply: &Event) -> Result<(), String> {
 /// Builds the deterministic fan-out summary answered to the caller.
 ///
 /// Every configured member appears exactly once in `results`, so
-/// `delivered + failed + skipped == member_count` always holds, and the entries are sorted by
+/// `delivered + failed + skipped + no_answer == member_count` always holds, and the entries are sorted by
 /// member path so two identical fan-outs answer with byte-identical summaries.
 fn fanout_summary(
     group_path: &str,
@@ -1449,19 +1468,24 @@ fn fanout_summary(
         .iter()
         .filter(|outcome| matches!(outcome.kind, MemberOutcomeKind::Skipped(_)))
         .count();
+    let no_answer = outcomes
+        .iter()
+        .filter(|outcome| outcome.kind == MemberOutcomeKind::NoAnswer)
+        .count();
     let results = outcomes
         .iter()
         .map(MemberOutcome::to_json)
         .collect::<Vec<Value>>();
 
     json_object(vec![
-        ("ok", Value::Bool(failed == 0 && skipped == 0)),
+        ("ok", Value::Bool(failed == 0 && skipped == 0 && no_answer == 0)),
         ("group", Value::String(group_path.to_owned())),
         ("schema", Value::String(schema.as_str().to_owned())),
         ("member_count", Value::from(outcomes.len())),
         ("delivered", Value::from(delivered)),
         ("failed", Value::from(failed)),
         ("skipped", Value::from(skipped)),
+        ("no_answer", Value::from(no_answer)),
         ("results", Value::Array(results)),
     ])
 }
@@ -1507,6 +1531,18 @@ async fn run_fanout_job(job: FanoutJob) -> MemberOutcome {
 
     job.attempted.store(true, Ordering::Relaxed);
     let outcome = match job.ctx.request(event).await {
+        // The bus gave up waiting for the member's answer: it may still have acted.
+        Ok(reply)
+            if matches!(
+                reply.kind,
+                EventKind::Rejection {
+                    reason: RejectionReason::Timeout,
+                    ..
+                }
+            ) =>
+        {
+            return MemberOutcome::no_answer(&path);
+        }
         Ok(reply) => classify_reply(&reply),
         Err(err) => Err(err.to_string()),
     };
@@ -1663,13 +1699,20 @@ async fn handle_command(
             }
             // Every task reported: the fan-out is complete.
             Ok(None) => break,
-            // The budget ran out. Abort whatever is still running and report every member
-            // that never produced an outcome as failed, so the caller still receives a
-            // complete per-member summary instead of a bare `Timeout`. A member whose Request
-            // was submitted is reported as timed out; one that never got a permit is reported
-            // as not attempted, so the caller can tell whether a retry is safe.
+            // The budget ran out. Abort whatever is still running, keep the outcome of every
+            // member that finished before the abort took hold, and report the rest, so the
+            // caller still receives a complete per-member summary instead of a bare
+            // `Timeout`. A member whose Request was sent is reported as not answering (it may
+            // have acted); one that never got a permit as not sent, so the caller can tell
+            // whether a retry is safe.
             Err(_) => {
                 set.abort_all();
+                while let Some(joined) = set.join_next_with_id().await {
+                    if let Ok((id, outcome)) = joined {
+                        pending.retain(|(pending_id, _, _)| *pending_id != id);
+                        outcomes.push(outcome);
+                    }
+                }
                 for (_, path, attempted) in std::mem::take(&mut pending) {
                     outcomes.push(budget_expired_outcome(
                         &path,
@@ -3189,10 +3232,7 @@ mod tests {
         let attempted = budget_expired_outcome("/home/outside/a", true);
         let queued = budget_expired_outcome("/home/outside/b", false);
 
-        assert_eq!(
-            attempted.kind,
-            MemberOutcomeKind::Failed(TIMED_OUT.to_owned())
-        );
+        assert_eq!(attempted.kind, MemberOutcomeKind::NoAnswer);
         assert_eq!(
             queued.kind,
             MemberOutcomeKind::Failed(NOT_ATTEMPTED.to_owned())
@@ -3206,15 +3246,17 @@ mod tests {
             vec![attempted, queued],
         );
         assert_eq!(summary["member_count"], Value::from(2_usize));
-        assert_eq!(summary["failed"], Value::from(2_usize));
+        assert_eq!(summary["failed"], Value::from(1_usize));
+        assert_eq!(summary["no_answer"], Value::from(1_usize));
         assert_eq!(summary["delivered"], Value::from(0_usize));
         let results = summary["results"].as_array().unwrap();
         assert_eq!(results.len(), 2);
         assert_eq!(results[0]["path"], Value::String("/home/outside/a".into()));
-        assert_eq!(results[0]["error"], Value::String(TIMED_OUT.to_owned()));
+        assert_eq!(results[0]["error"], Value::String(NO_ANSWER.to_owned()));
+        assert_eq!(results[0]["answered"], Value::Bool(false));
         assert_eq!(results[1]["path"], Value::String("/home/outside/b".into()));
         assert_eq!(results[1]["error"], Value::String(NOT_ATTEMPTED.to_owned()));
-        assert_ne!(NOT_ATTEMPTED, TIMED_OUT);
+        assert_ne!(NOT_ATTEMPTED, NO_ANSWER);
     }
 
     #[test]

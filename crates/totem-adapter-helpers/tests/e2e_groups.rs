@@ -710,3 +710,44 @@ async fn a_group_chain_is_allowed() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_member_sent_but_not_answered_in_time_is_reported_as_not_answering_never_as_failed() {
+    let harness = TestHarness::new();
+    // The lamps take longer to answer than the caller gives the group: each one acts, but its
+    // answer comes after the group must reply.
+    let (stub_app, stub_state, _stub_principal) = common::stub_device_with_delay(
+        "stub-devices",
+        "/home/outside",
+        &[LAMP_A, LAMP_B],
+        Duration::from_millis(900),
+    )
+    .expect("stub device builds");
+    let app = common::helpers_app(HelpersConfig::new("/helpers").with_group(two_light_group()))
+        .expect("helpers adapter builds");
+    common::mount_helpers(&harness, app)
+        .await
+        .expect("helpers adapter mounts");
+    harness
+        .mount_app(stub_app)
+        .await
+        .expect("stub device mounts");
+
+    let event = harness
+        .request_as(&PrincipalId::root(), GROUP, switch(), json!({ "on": true }), 600)
+        .await
+        .expect("the group request is submitted");
+    let summary = response_payload(&event).clone();
+
+    assert_eq!(summary["failed"], json!(0), "{summary}");
+    assert_eq!(summary["no_answer"], json!(2), "{summary}");
+    assert_eq!(summary["member_count"], json!(2), "{summary}");
+    for lamp in [LAMP_A, LAMP_B] {
+        let entry = result_for(&summary, lamp);
+        assert_eq!(entry["answered"], json!(false), "{entry}");
+        let error = entry["error"].as_str().unwrap_or_default();
+        assert!(error.contains("may have acted"), "{entry}");
+        // The command did reach the lamp.
+        assert_eq!(stub_state.count_for(lamp), 1, "{lamp}");
+    }
+}
