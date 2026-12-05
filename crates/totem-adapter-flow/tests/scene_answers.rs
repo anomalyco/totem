@@ -110,12 +110,30 @@ impl Adapter for Lights {
                 d = slow_sub.recv() => (d, self.slow, self.slow_answer.clone()),
             };
             let Some(delivery) = delivery else { break };
+            // A light answers what it is asked; what it says itself is not a question.
+            if !matches!(delivery.event.kind, totem_core::EventKind::Request { .. }) {
+                if let Some(ack) = delivery.ack {
+                    ack.ack();
+                }
+                continue;
+            }
             self.received.lock().push(delivery.event.path.as_str().to_owned());
             if let Some(ack) = delivery.ack {
                 ack.ack();
             }
             let ctx = ctx.clone();
             let request = delivery.event;
+            if request.path.as_str() == QUICK && matches!(request.kind, totem_core::EventKind::Request { .. }) {
+                // The light's new state, as a real light reports it.
+                let _ = ctx.emit(Event::fact(
+                    request.thing_id,
+                    request.path.clone(),
+                    switch(),
+                    json!({ "on": true }),
+                    ctx.principal().clone(),
+                    Origin::Adapter,
+                ));
+            }
             tokio::spawn(async move {
                 tokio::time::sleep(delay).await;
                 let answer = Event::response_to(&request, switch(), payload, ctx.principal().clone(), Origin::Adapter);
@@ -251,4 +269,78 @@ async fn a_device_its_integration_cannot_reach_is_told_as_not_answering_never_as
     let (response, _) = activate_answering(FlowEngineConfig::new(), Duration::ZERO, 5_000, refused).await;
     assert_eq!(response.confirmed, 1, "{response:?}");
     assert_eq!(response.refused_paths, vec![SLOW.to_owned()], "{response:?}");
+}
+
+/// A routine: when the quick light is on, turn the slow light on.
+fn follow_quick() -> totem_adapter_flow::FlowSpec {
+    use totem_adapter_flow::{EmitAction, FlowSpec, TransformSpec, TriggerRoute};
+    FlowSpec {
+        id: "follow".to_string(),
+        name: Some("Follow".to_string()),
+        enabled: true,
+        trigger_route: TriggerRoute::new(
+            RouteFilter::new(GrantTarget::ExactPath(p(QUICK)), SchemaPattern::Exact(switch())).with_retained(false),
+        ),
+        filter_predicates: Vec::new(),
+        transform: TransformSpec::Identity,
+        conditions: Vec::new(),
+        emit_actions: vec![EmitAction::EmitRequest {
+            target_path: p(SLOW),
+            schema: switch(),
+            deadline_ms: 5_000,
+            payload_override: Some(json!({ "on": true })),
+            idempotency_key_template: None,
+        }],
+    }
+}
+
+#[tokio::test]
+async fn one_change_of_a_device_sets_a_routine_off_once() {
+    // The quick light is asked to turn on: the request, its new state and its answer are three
+    // events on it, but only one change.
+    let config = FlowEngineConfig::new().with_initial_flows(vec![follow_quick()]);
+    let bus = EventBus::new("bus-routine-once");
+    let supervisor = Supervisor::new(Arc::clone(&bus));
+    let admin = PrincipalId::new("/principals/admin").unwrap();
+    bus.grants().register_principal(admin.clone(), PrincipalKind::Human, SubscriberClass::Standard);
+    for action in [BusAction::Emit, BusAction::Receive, BusAction::Request] {
+        bus.grants()
+            .add_grant(Grant::new(
+                admin.clone(),
+                action,
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            ))
+            .unwrap();
+    }
+    let lights = Lights::new(Duration::ZERO, json!({ "on": true }));
+    supervisor.start_root_adapter(Arc::clone(&lights) as Arc<dyn Adapter>).unwrap();
+    let mut ready = lights.ready.subscribe();
+    while !*ready.borrow() {
+        ready.changed().await.unwrap();
+    }
+    let engine = Arc::new(
+        FlowEngineAdapter::new(
+            config
+                .with_manager(admin.clone())
+                .with_flow_access(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any),
+        )
+        .unwrap(),
+    );
+    supervisor.start_root_adapter(Arc::clone(&engine) as Arc<dyn Adapter>).unwrap();
+    engine.wait_ready().await.unwrap();
+
+    let thing = bus.paths().resolve(&p(QUICK)).unwrap();
+    let request = Event::request(thing, p(QUICK), switch(), json!({ "on": true }), 5_000, admin, Origin::Human);
+    bus.request(request).await.unwrap();
+    // Long enough for every run the change sets off to have asked the slow light.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let asked = lights.received.lock().iter().filter(|path| path.as_str() == SLOW).count();
+    supervisor.shutdown_all();
+    assert_eq!(asked, 1, "the routine ran once for one change");
 }

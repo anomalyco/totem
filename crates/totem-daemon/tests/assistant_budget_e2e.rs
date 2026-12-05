@@ -456,7 +456,7 @@ async fn a_routine_an_assistant_sets_off_never_reaches_a_protected_device_and_ac
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     let summary = last_run["summary"].as_str().unwrap_or_default();
-    assert!(summary.starts_with("Didn't finish") && summary.contains("assistant") && summary.contains(VALVE), "{last_run}");
+    assert!(summary.starts_with("Didn't finish") && summary.contains("assistant") && summary.contains("the change to Valve"), "{last_run}");
 
     // The owner's own change sets off the same routine, whose valve waits for a person as ever.
     set(&client, addr, &daemon, PORCH, false).await;

@@ -21,7 +21,7 @@ pub mod timing;
 pub mod toggle;
 pub mod zone;
 
-use totem_protocol::answer::Refusal;
+use totem_adapter_sdk::totem_core::answer::Refusal;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -581,10 +581,10 @@ impl FlowShared {
         let run = {
             let mut runs = self.runs.lock();
             let mut steps = self.steps.lock();
-            let refused = steps.refused.remove(&spec.id);
-            let run = match (trigger, refused) {
-                (Some(id), Some((by, words))) if by == id => refused_run(run, &words),
-                _ => run,
+            let refused = trigger.and_then(|id| steps.refused.remove(&(spec.id.clone(), id)));
+            let run = match refused {
+                Some(words) => refused_run(run, &words),
+                None => run,
             };
             match trigger {
                 Some(id) => steps.trigger.insert(spec.id.clone(), id),
@@ -612,7 +612,11 @@ impl FlowShared {
                     _ => None,
                 }
             } else {
-                steps.refused.insert(spec.id.clone(), (trigger, words.to_owned()));
+                // Heard before its run is kept: kept for it, the first reason first.
+                if steps.refused.len() >= MAX_EARLY_REFUSALS {
+                    steps.refused.pop_first();
+                }
+                steps.refused.entry((spec.id.clone(), trigger)).or_insert_with(|| words.to_owned());
                 None
             }
         };
@@ -2695,6 +2699,16 @@ async fn run_flow_loop(
                 stats.events_received.fetch_add(1, Ordering::Relaxed);
                 let incoming = delivery.event;
 
+                // A routine starts on a change of state: a request to a device and its answer
+                // are not changes of their own, so one change sets it off once.
+                if !matches!(incoming.kind, EventKind::Fact) {
+                    stats.events_filtered_out.fetch_add(1, Ordering::Relaxed);
+                    if let Some(ack) = delivery.ack {
+                        ack.ack();
+                    }
+                    continue;
+                }
+
                 if !evaluate_predicates_in(&spec.filter_predicates, &incoming, &shared.zone) {
                     stats.events_filtered_out.fetch_add(1, Ordering::Relaxed);
                     if let Some(ack) = delivery.ack {
@@ -3069,8 +3083,13 @@ fn dispatch_outputs(
 #[derive(Debug, Default)]
 struct StepBook {
     trigger: BTreeMap<String, EventId>,
-    refused: BTreeMap<String, (EventId, String)>,
+    /// By routine and the event that set the run off: one run's refusal never stands in for
+    /// another's, when two runs of a routine overlap.
+    refused: BTreeMap<(String, EventId), String>,
 }
+
+/// Most refusals kept for runs not kept yet, across every routine.
+const MAX_EARLY_REFUSALS: usize = 256;
 
 /// `run`, which sent its steps, as a run that did not finish because one was refused.
 fn refused_run(run: RoutineRun, words: &str) -> RoutineRun {
@@ -3093,7 +3112,31 @@ fn device_name(ctx: &AdapterContext, path: &Path) -> String {
         .and_then(|delivery| {
             delivery.event.payload.get("name").and_then(Value::as_str).map(str::to_owned)
         });
-    named.unwrap_or_else(|| path.to_string())
+    named.unwrap_or_else(|| name_from_path(path))
+}
+
+/// The name the device list gives a device that was given none: its path's own word, in
+/// words (`/lifx/porch-bulb` is `Porch Bulb`; a numbered channel takes its device's word).
+fn name_from_path(path: &Path) -> String {
+    let segments: Vec<&str> = path.as_str().split('/').filter(|segment| !segment.is_empty()).collect();
+    let numbered = |segment: &str| segment.chars().all(|c| c.is_ascii_digit());
+    let mut word = segments.last().copied();
+    if let [.., device, _kind, last] = segments.as_slice() {
+        if numbered(last) {
+            word = Some(device);
+        }
+    }
+    let Some(word) = word.filter(|word| !numbered(word)) else {
+        return path.to_string();
+    };
+    word.split(['-', '_', '.'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Why the device called `name` did not do a routine's change, from what it answered.

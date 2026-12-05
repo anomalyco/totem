@@ -19,10 +19,6 @@ tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
-# How a client reads a device's answer (`answer::Refusal`), so a routine or a scene tells a
-# device that did not do it the way the app and `totem` do.
-totem-protocol = { path = "../totem-protocol" }
-
 [dev-dependencies]
 totem-core = { path = "../totem-core" }
 totem-adapter-clock = { path = "../totem-adapter-clock" }

@@ -22,7 +22,7 @@ use totem_core::{GrantTarget, Origin, Path, Provenance, RouteFilter, SchemaName,
 use totem_daemon::cert_pin::CertificateLearner;
 use totem_daemon::config::DaemonConfig;
 use totem_daemon::runtime::{DaemonOptions, DaemonRuntime, RunningDaemon};
-use totem_protocol::answer::Refusal;
+use totem_protocol::answer::{Refusal, RefusalWords};
 
 const ROOT_TOKEN: &str = "totem_e2e_root_token_not_answering_0123456789";
 const VAULT_PASSPHRASE: &str = "totem-e2e-not-answering-vault-passphrase";

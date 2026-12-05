@@ -154,11 +154,11 @@ off by something an assistant did never reaches a lock, garage door, cover, valv
 (see [security](security.md)), so its last run reads:
 
 ```text
-Didn't finish: the change to /garden/valve was refused, because it follows from something an assistant did and only a person may allow it.
+Didn't finish: the change to Garden valve was refused, because it follows from something an assistant did and only a person may allow it.
 ```
 
 A device that does not answer (switched off, unplugged or off the network) does not do the
-change, so the run does not finish either, and names the device:
+change, so the run does not finish either. Each names the device as the device list does:
 
 ```text
 Didn't finish: Desk strip did not answer.

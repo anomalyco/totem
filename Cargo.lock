@@ -3843,7 +3843,6 @@ dependencies = [
  "totem-adapter-clock",
  "totem-adapter-sdk",
  "totem-core",
- "totem-protocol",
  "tracing",
  "uuid",
 ]
