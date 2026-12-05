@@ -2317,4 +2317,26 @@ mod tests {
         assert_eq!(rt.state.selected_room.as_deref(), Some("kitchen"));
         assert!(!rt.state.room_picker_open, "choosing a room closes the sheet");
     }
+
+    #[test]
+    fn the_room_sheet_closes_when_the_window_widens_and_stays_closed_when_it_narrows() {
+        let s = State::default();
+        let mut rt = Runtime::new(s, view::view, (390.0, 800.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        let (x, y) = rt.find("room-picker-btn").expect("the title opens the rooms");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("picker-room-Kitchen").is_some(), "the sheet is open");
+
+        rt.set_viewport((1280.0, 800.0), 2.0);
+        rt.frame(2.0 / 60.0);
+        rt.frame(3.0 / 60.0);
+        assert!(!rt.state.room_picker_open, "a wide window has the rail, not the sheet");
+
+        rt.set_viewport((390.0, 800.0), 2.0);
+        rt.frame(4.0 / 60.0);
+        rt.frame(5.0 / 60.0);
+        assert!(rt.find("picker-room-Kitchen").is_none(), "the sheet doesn't come back by itself");
+    }
 }

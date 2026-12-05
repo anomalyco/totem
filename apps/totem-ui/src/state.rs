@@ -1019,6 +1019,8 @@ pub enum Msg {
     ApprovalsLoaded(Vec<crate::integrations::HubApproval>),
     /// Opens or closes the room list of a narrow window.
     ToggleRoomPicker,
+    /// Closes the narrow window's room sheet (the window became wide).
+    CloseRoomPicker,
     // Multi-home switcher
     OpenHomeSwitcher,
     CloseHomeSwitcher,
@@ -1856,6 +1858,10 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
         }
         Msg::ToggleRoomPicker => {
             state.room_picker_open = !state.room_picker_open;
+            Vec::new()
+        }
+        Msg::CloseRoomPicker => {
+            state.room_picker_open = false;
             Vec::new()
         }
         Msg::SelectRoom(room) => {
