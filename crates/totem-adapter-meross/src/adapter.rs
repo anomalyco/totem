@@ -23,6 +23,16 @@
 //! enforces the same list on the actual dial: every address a name resolves to must fall inside
 //! it, so a DNS answer cannot redirect the adapter to a public or cloud-metadata address after
 //! configuration time. The socket is then opened against the validated address, not the name.
+//!
+//! # An older answer never overwrites a newer one
+//!
+//! Polls run in their own task while Request handlers send commands, each exchange on its own
+//! connection, so answers can arrive in any order: a poll read sent before a command can be
+//! answered after the command was confirmed, and of two commands to one Thing the older one can
+//! be answered last. Each describes the device before the newer change. Every read and command is
+//! stamped in the SDK's [`StateFence`] when it goes out, and a fact the fence calls stale is not
+//! published. A superseded command is still answered; only its fact is withheld, and the next
+//! poll publishes the device's state again.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -34,7 +44,8 @@ use tokio::net::TcpStream;
 use totem_adapter_sdk::pure::{SchemaTag, ThingKey};
 use totem_adapter_sdk::totem_core::{PrincipalId, SafetyClass, Schema, SchemaName};
 use totem_adapter_sdk::{
-    schemas, AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult,
+    schemas, AdapterApp, AdapterRuntime, FenceStamp, HandlerResponse, RequestContext, SdkError,
+    SdkResult, StateFence,
 };
 use totem_adapter_vault::network::ip_in_cidrs;
 use totem_adapter_vault::{is_valid_secret_name, normalize_secret_name, VaultStore};
@@ -574,6 +585,9 @@ struct Shared {
     link: Link,
     device_key: String,
     prefix: String,
+    /// Orders polls and commands per Thing so an older answer is never published over a newer
+    /// one; see the module documentation.
+    fence: Mutex<StateFence>,
 }
 
 impl Shared {
@@ -605,7 +619,12 @@ impl Shared {
     }
 
     /// Performs the effects of a poll: mounts, Facts and diagnostics.
-    fn apply_poll_effects(&self, rt: &AdapterRuntime, effects: Vec<MerossEffect>) {
+    fn apply_poll_effects(
+        &self,
+        rt: &AdapterRuntime,
+        stamp: FenceStamp,
+        effects: Vec<MerossEffect>,
+    ) {
         for effect in effects {
             match effect {
                 MerossEffect::MountThing {
@@ -618,6 +637,10 @@ impl Shared {
                     schema,
                     payload,
                 } => {
+                    if !self.fence.lock().is_current(key.as_str(), stamp) {
+                        tracing::debug!(key = %key.as_str(), "dropping a stale poll answer");
+                        continue;
+                    }
                     let path = self.bus_path(&key);
                     match rt.thing(&path) {
                         Some(handle) => {
@@ -659,6 +682,8 @@ impl Shared {
         };
         let mut failure: Option<String> = None;
         for request in requests {
+            // Taken before the read goes out: a command sent after this makes its answer stale.
+            let stamp = self.fence.lock().read_started();
             let input = match self.link.exchange(&request.request, &self.device_key).await {
                 Ok(body) => MerossInput::Poll {
                     purpose: request.purpose,
@@ -674,7 +699,7 @@ impl Shared {
                 }
             };
             let effects = self.reduce(input);
-            self.apply_poll_effects(rt, effects);
+            self.apply_poll_effects(rt, stamp, effects);
         }
         match failure {
             None => {
@@ -729,14 +754,39 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
         SdkError::Protocol("the codec produced no request for this command".to_string())
     })?;
 
-    let body = shared
+    let stamp = shared.fence.lock().command_started(key.as_str());
+    let body = match shared
         .link
         .exchange(&plan.request, &shared.device_key)
-        .await?;
+        .await
+    {
+        Ok(body) => body,
+        Err(err) => {
+            let _ = shared.fence.lock().command_settled(key.as_str(), stamp);
+            return Err(err);
+        }
+    };
     let effects = shared.reduce(MerossInput::CommandReply {
         plan: plan.clone(),
         body,
     });
+    // A command that still has to observe its end state stays in flight until it does; any
+    // other is settled by this reply. Its facts are published only while no newer command to
+    // this Thing went out, whose answer would describe the device now.
+    let fenced = if effects
+        .iter()
+        .any(|effect| matches!(effect, MerossEffect::AwaitVerification { .. }))
+    {
+        Fenced {
+            stamp,
+            publish: shared.fence.lock().is_current(key.as_str(), stamp),
+        }
+    } else {
+        Fenced {
+            stamp,
+            publish: shared.fence.lock().command_settled(key.as_str(), stamp),
+        }
+    };
 
     let mut verification: Option<GarageVerification> = None;
     let mut response: Option<HandlerResponse> = None;
@@ -749,7 +799,7 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
                 payload,
             } => {
                 let answer = payload.clone();
-                apply_command_fact(&req, &shared, &key, &fact_key, &schema, payload)?;
+                apply_command_fact(&req, &shared, fenced, &key, &fact_key, &schema, payload)?;
                 response = Some(HandlerResponse::with_schema(
                     schema_name(schema.as_str())?,
                     answer,
@@ -760,7 +810,15 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
                 schema,
                 payload,
             } => {
-                apply_command_fact(&req, &shared, &key, &fact_key, &schema, payload.clone())?;
+                apply_command_fact(
+                    &req,
+                    &shared,
+                    fenced,
+                    &key,
+                    &fact_key,
+                    &schema,
+                    payload.clone(),
+                )?;
                 response = Some(HandlerResponse::with_schema(
                     schema_name(schema.as_str())?,
                     payload,
@@ -770,7 +828,7 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
                 key: fact_key,
                 schema,
                 payload,
-            } => apply_command_fact(&req, &shared, &key, &fact_key, &schema, payload)?,
+            } => apply_command_fact(&req, &shared, fenced, &key, &fact_key, &schema, payload)?,
             MerossEffect::MountThing {
                 key,
                 emitted,
@@ -787,16 +845,26 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
     }
 
     if let Some(plan) = verification {
-        return verify_garage(&req, &shared, &plan).await;
+        let verified = verify_garage(&req, &shared, stamp, &plan).await;
+        let _ = shared.fence.lock().command_settled(key.as_str(), stamp);
+        return verified;
     }
     response.ok_or_else(|| {
         SdkError::Protocol("the codec produced no response for this command".to_string())
     })
 }
 
+/// A command's fence stamp, and whether its own Thing's facts may be published.
+#[derive(Clone, Copy)]
+struct Fenced {
+    stamp: FenceStamp,
+    publish: bool,
+}
+
 fn apply_command_fact(
     req: &RequestContext,
     shared: &Shared,
+    fenced: Fenced,
     command_key: &ThingKey,
     fact_key: &ThingKey,
     schema: &SchemaTag,
@@ -804,7 +872,15 @@ fn apply_command_fact(
 ) -> SdkResult<()> {
     let name = schema_name(schema.as_str())?;
     if fact_key == command_key {
-        req.emit_fact_caused_by(name, payload)?;
+        if fenced.publish {
+            req.emit_fact_caused_by(name, payload)?;
+        }
+    } else if !shared
+        .fence
+        .lock()
+        .is_current(fact_key.as_str(), fenced.stamp)
+    {
+        return Ok(());
     } else if let Some(handle) = req.runtime.thing(shared.bus_path(fact_key)) {
         handle.emit(name, payload)?;
     }
@@ -818,6 +894,7 @@ fn apply_command_fact(
 async fn verify_garage(
     req: &RequestContext,
     shared: &Shared,
+    stamp: FenceStamp,
     plan: &GarageVerification,
 ) -> SdkResult<HandlerResponse> {
     let started = Instant::now();
@@ -836,6 +913,11 @@ async fn verify_garage(
                 .verification_request(&state, plan, unix_timestamp())
         };
         let body = shared.link.exchange(&request, &shared.device_key).await?;
+        // Published only while no newer command to this door went out.
+        let fenced = Fenced {
+            stamp,
+            publish: shared.fence.lock().is_current(plan.key.as_str(), stamp),
+        };
         let effects = shared.reduce(MerossInput::Verification {
             plan: plan.clone(),
             attempt: VerificationAttempt {
@@ -851,13 +933,21 @@ async fn verify_garage(
                     key,
                     schema,
                     payload,
-                } => apply_command_fact(req, shared, &plan.key, &key, &schema, payload)?,
+                } => apply_command_fact(req, shared, fenced, &plan.key, &key, &schema, payload)?,
                 MerossEffect::Confirmed {
                     key,
                     schema,
                     payload,
                 } => {
-                    apply_command_fact(req, shared, &plan.key, &key, &schema, payload.clone())?;
+                    apply_command_fact(
+                        req,
+                        shared,
+                        fenced,
+                        &plan.key,
+                        &key,
+                        &schema,
+                        payload.clone(),
+                    )?;
                     return Ok(HandlerResponse::with_schema(
                         schema_name(schema.as_str())?,
                         payload,
@@ -971,6 +1061,7 @@ pub fn build_meross_adapter_with_vault(
         link: Link::new(&config),
         device_key,
         prefix,
+        fence: Mutex::new(StateFence::new()),
     });
 
     let mut builder = AdapterApp::builder(&config.name, &config.owned_prefix)?

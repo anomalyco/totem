@@ -24,7 +24,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use totem_adapter_hvac::{
     build_hvac_adapter, http, midea, MideaFan, MideaKeys, MideaMode, MideaStatus, MideaVersion,
-    VenstarUnit, HvacConfig,
+    VenstarUnit, HvacConfig, MIN_POLL_INTERVAL,
 };
 use totem_adapter_sdk::schemas;
 use totem_adapter_sdk::totem_core::SchemaName;
@@ -175,6 +175,110 @@ struct FakeVenstar {
     port: u16,
     requests: Arc<Mutex<Vec<http::HttpRequest>>>,
     _task: JoinHandle<()>,
+    hold: Arc<Hold>,
+}
+/// Which reply the fake device holds back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldTarget {
+    /// The reply to the next status read (a poll).
+    PollReply,
+    /// The reply to the next command.
+    CommandReply,
+}
+
+/// Where the fake device is in holding back one reply.
+///
+/// This is how a test forces an answer to reach the integration only after a later command was
+/// confirmed: the device works out its reply when the held request arrives (so it describes the
+/// device at that moment), keeps it, and writes it when the test calls [`Hold::release`].
+/// Ordering is decided by the device and the test, never by a timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldStage {
+    /// Every request is answered at once.
+    Idle,
+    /// The next request of the target kind will be answered late.
+    Armed(HoldTarget),
+    /// A reply is held back.
+    Holding,
+    /// The held reply was written.
+    Released,
+}
+
+struct Hold {
+    stage: tokio::sync::watch::Sender<HoldStage>,
+    release: tokio::sync::Notify,
+    /// Requests received so far, and that count when the held reply was written.
+    requests: tokio::sync::watch::Sender<(usize, usize)>,
+}
+
+impl Hold {
+    fn new() -> Self {
+        Self {
+            stage: tokio::sync::watch::channel(HoldStage::Idle).0,
+            release: tokio::sync::Notify::new(),
+            requests: tokio::sync::watch::channel((0, 0)).0,
+        }
+    }
+
+    /// Makes the device hold back the reply to the next request of `target`.
+    fn arm(&self, target: HoldTarget) {
+        self.stage.send_replace(HoldStage::Armed(target));
+    }
+
+    /// Writes the held reply now.
+    fn release(&self) {
+        self.release.notify_one();
+    }
+
+    /// Called by the device for every request, with the kind of reply it is about to write.
+    /// Returns once the reply may be written; `true` means it was held.
+    async fn gate(&self, kind: Option<HoldTarget>) -> bool {
+        self.requests.send_modify(|(seen, _)| *seen += 1);
+        let held = match kind {
+            Some(kind) => self.stage.send_if_modified(|stage| {
+                let armed = *stage == HoldStage::Armed(kind);
+                if armed {
+                    *stage = HoldStage::Holding;
+                }
+                armed
+            }),
+            None => false,
+        };
+        if held {
+            self.release.notified().await;
+        }
+        held
+    }
+
+    /// Called by the device once a held reply has been written.
+    fn written(&self) {
+        self.requests
+            .send_modify(|(seen, at_release)| *at_release = *seen);
+        self.stage.send_replace(HoldStage::Released);
+    }
+
+    /// Waits, bounded, until the hold reaches `stage`.
+    async fn reached(&self, stage: HoldStage) {
+        let mut rx = self.stage.subscribe();
+        tokio::time::timeout(Duration::from_secs(20), rx.wait_for(|now| *now == stage))
+            .await
+            .unwrap_or_else(|_| panic!("the fake device never reached {stage:?}"))
+            .expect("the fake device is running");
+    }
+
+    /// Waits, bounded, until the device receives a request sent after the held reply was
+    /// written. The integration reads and handles one reply before it sends its next poll
+    /// request, so by then the held reply has been handled.
+    async fn handled(&self) {
+        let mut rx = self.requests.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            rx.wait_for(|(seen, at_release)| seen > at_release),
+        )
+        .await
+        .expect("the integration sends another request after the held reply")
+        .expect("the fake device is running");
+    }
 }
 
 impl FakeVenstar {
@@ -197,9 +301,11 @@ impl FakeVenstar {
             }),
         }));
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let hold = Arc::new(Hold::new());
 
         let task_state = Arc::clone(&state);
         let task_requests = Arc::clone(&requests);
+        let task_hold = Arc::clone(&hold);
         let task = tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
@@ -207,6 +313,7 @@ impl FakeVenstar {
                 };
                 let state = Arc::clone(&task_state);
                 let requests = Arc::clone(&task_requests);
+                let hold = Arc::clone(&task_hold);
                 tokio::spawn(async move {
                     let Some(raw) = read_http_request(&mut stream).await else {
                         return;
@@ -250,8 +357,17 @@ impl FakeVenstar {
                         }
                         _ => http::encode_response(200, "application/json", b"{}"),
                     };
+                    let kind = match (request.method.as_str(), request.target.as_str()) {
+                        ("GET", "/query/info") => Some(HoldTarget::PollReply),
+                        ("POST", "/control") => Some(HoldTarget::CommandReply),
+                        _ => None,
+                    };
+                    let held = hold.gate(kind).await;
                     let _ = stream.write_all(&response).await;
                     let _ = stream.flush().await;
+                    if held {
+                        hold.written();
+                    }
                 });
             }
         });
@@ -259,6 +375,7 @@ impl FakeVenstar {
         Self {
             port,
             requests,
+            hold,
             _task: task,
         }
     }
@@ -450,4 +567,100 @@ async fn a_public_controller_address_is_refused_before_any_socket() {
     let error = HvacConfig::venstar("203.0.113.7").expect_err("a public literal must fail");
     let rendered = error.to_string();
     assert!(rendered.contains("not a private"), "{rendered}");
+}
+
+const VENSTAR_PATH: &str = "/hvac-venstar/climate/0";
+
+async fn boot_venstar(poll_interval: Duration) -> (TestHarness, FakeVenstar) {
+    let harness = TestHarness::new();
+    let device = FakeVenstar::spawn().await;
+    let config = HvacConfig::venstar("127.0.0.1")
+        .expect("config validates")
+        .with_port(device.port)
+        .with_venstar_unit(VenstarUnit::Fahrenheit)
+        .with_poll_interval(poll_interval);
+    let app = build_hvac_adapter(config).expect("adapter builds");
+    harness.mount_app(app).await.expect("adapter mounts");
+    let start_up = harness
+        .next_fact_matching(VENSTAR_PATH, schemas::thermostat(), Duration::from_secs(4))
+        .await
+        .expect("the start-up thermostat fact");
+    assert!((target_of(&start_up.payload) - 21.1).abs() < 0.1);
+    (harness, device)
+}
+
+fn target_of(payload: &Value) -> f64 {
+    payload["target_celsius"]
+        .as_f64()
+        .expect("a numeric target")
+}
+
+/// Every target temperature still queued for the thermostat, oldest first.
+async fn queued_targets(harness: &TestHarness) -> Vec<f64> {
+    let mut published = Vec::new();
+    while let Ok(fact) = harness
+        .next_fact_matching(VENSTAR_PATH, schemas::thermostat(), Duration::ZERO)
+        .await
+    {
+        published.push(target_of(&fact.payload));
+    }
+    published
+}
+
+/// A poll read goes out before a command, and its reply (the old 21.1 degree target) reaches the
+/// integration only after the command was confirmed at 23. That reply describes the thermostat
+/// before the command; publishing it would show the target jumping back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_poll_reply_requested_before_a_command_never_overwrites_its_confirmation() {
+    let (harness, device) = boot_venstar(MIN_POLL_INTERVAL).await;
+
+    device.hold.arm(HoldTarget::PollReply);
+    device.hold.reached(HoldStage::Holding).await;
+    let response = harness
+        .request(VENSTAR_PATH, schemas::thermostat(), json!({ "target_celsius": 23.0 }))
+        .await
+        .expect("a correlated response");
+    assert_eq!(response.payload["target_celsius"], 23.0);
+    device.hold.release();
+    device.hold.reached(HoldStage::Released).await;
+    device.hold.handled().await;
+
+    let published = queued_targets(&harness).await;
+    assert!(!published.is_empty(), "the confirmation was published");
+    assert!(
+        published.iter().all(|target| (target - 23.0).abs() < 0.2),
+        "after the confirmed 23 degrees the target was published as {published:?}"
+    );
+}
+
+/// Two commands race: the device answers the newer one (23 degrees) first and the older one (25)
+/// last. The thermostat is at 23; publishing the older answer last would show 25.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_older_of_two_racing_commands_never_has_the_last_word() {
+    let (harness, device) = boot_venstar(Duration::from_secs(600)).await;
+
+    device.hold.arm(HoldTarget::CommandReply);
+    let older = harness.request(
+        VENSTAR_PATH,
+        schemas::thermostat(),
+        json!({ "target_celsius": 25.0 }),
+    );
+    let newer_then_release = async {
+        device.hold.reached(HoldStage::Holding).await;
+        let newer = harness
+            .request(VENSTAR_PATH, schemas::thermostat(), json!({ "target_celsius": 23.0 }))
+            .await
+            .expect("the newer command is answered");
+        device.hold.release();
+        newer
+    };
+    let (older, newer) = tokio::join!(older, newer_then_release);
+    assert_eq!(newer.payload["target_celsius"], 23.0);
+    older.expect("the older command is answered");
+
+    let published = queued_targets(&harness).await;
+    assert!(
+        published.last().is_some_and(|target| (target - 23.0).abs() < 0.2),
+        "the thermostat is at 23 degrees, yet the targets published were {published:?}"
+    );
 }

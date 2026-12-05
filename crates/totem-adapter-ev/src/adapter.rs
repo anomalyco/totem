@@ -35,6 +35,17 @@
 //! socket is opened, and every *inbound* OCPP connection must come from inside it before the
 //! handshake is even read. Failing closed on both directions is what keeps a DNS answer or a
 //! stray host from moving this adapter off the operator's network.
+//!
+//! # An older answer never overwrites a newer one
+//!
+//! For OpenEVSE the poll task and Request handlers each open their own connection, so a
+//! `/status` read sent before a command can be answered after the command was confirmed, and of
+//! two commands to one Thing the older one can be answered last. Each describes the unit before
+//! the newer change. Every read and command is stamped in the SDK's [`StateFence`] when it goes
+//! out, and a fact the fence calls stale is not published. A superseded command is still
+//! answered; only its fact is withheld, and the next poll publishes the unit's state again.
+//! OCPP reports are not stamped: a charge point's reports and its answers to calls arrive in
+//! order on its one session.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -48,7 +59,8 @@ use tokio::sync::{mpsc, oneshot};
 use totem_adapter_sdk::pure::{SchemaTag, ThingKey};
 use totem_adapter_sdk::totem_core::{PrincipalId, SafetyClass, Schema, SchemaName};
 use totem_adapter_sdk::{
-    schemas, AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult,
+    schemas, AdapterApp, AdapterRuntime, FenceStamp, HandlerResponse, RequestContext, SdkError,
+    SdkResult, StateFence,
 };
 use totem_adapter_vault::network::ip_in_cidrs;
 use totem_adapter_vault::{is_valid_secret_name, normalize_secret_name, VaultStore};
@@ -723,6 +735,8 @@ struct Shared {
     link: Option<Link>,
     listener: Mutex<Option<TcpListener>>,
     session: Mutex<Option<Session>>,
+    /// Orders OpenEVSE polls and commands per Thing; see the module documentation.
+    fence: Mutex<StateFence>,
 }
 
 impl Shared {
@@ -741,11 +755,15 @@ impl Shared {
     ///
     /// `outbox` is the open session's writer, when there is one. Returns the close request, when
     /// the codec asked for one.
+    ///
+    /// `stamp` is the fence stamp of the poll read the effects answer, when they answer one: a
+    /// fact for a Thing commanded since that read left is not published.
     fn apply_message_effects(
         &self,
         rt: &AdapterRuntime,
         effects: Vec<EvEffect>,
         outbox: Option<&mpsc::UnboundedSender<ws::Frame>>,
+        stamp: Option<FenceStamp>,
     ) -> Option<(String, String)> {
         let mut close = None;
         for effect in effects {
@@ -768,6 +786,11 @@ impl Shared {
                     schema,
                     payload,
                 } => {
+                    if stamp.is_some_and(|stamp| !self.fence.lock().is_current(key.as_str(), stamp))
+                    {
+                        tracing::debug!(key = %key.as_str(), "dropping a stale poll answer");
+                        continue;
+                    }
                     let path = self.bus_path(&key);
                     match rt.thing(&path) {
                         Some(handle) => {
@@ -815,6 +838,8 @@ impl Shared {
         let Some(plan) = self.codec.poll_request() else {
             return true;
         };
+        // Taken before the read goes out: a command sent after this makes its answer stale.
+        let stamp = self.fence.lock().read_started();
         let input = match link.exchange(&plan.request).await {
             Ok((_status, body)) => EvInput::OpenEvseStatus { body },
             Err(err) => {
@@ -822,13 +847,13 @@ impl Shared {
                 let effects = self.reduce(EvInput::TransportFailed {
                     message: err.to_string(),
                 });
-                self.apply_message_effects(rt, effects, None);
+                self.apply_message_effects(rt, effects, None, Some(stamp));
                 return false;
             }
         };
         rt.connected();
         let effects = self.reduce(input);
-        self.apply_message_effects(rt, effects, None);
+        self.apply_message_effects(rt, effects, None, Some(stamp));
         true
     }
 }
@@ -857,7 +882,7 @@ fn next_step(effects: &[EvEffect]) -> Option<CommandStep> {
 async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<HandlerResponse> {
     let key = relative_key(req.path().as_str(), &shared.prefix)?;
     let schema = schema_tag(req.schema())?;
-    let mut effects = shared.reduce(EvInput::Command {
+    let effects = shared.reduce(EvInput::Command {
         key: key.clone(),
         schema,
         payload: req.payload().clone(),
@@ -871,6 +896,55 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
         return Err(SdkError::handler(code.clone(), message.clone()));
     }
 
+    // Stamped before the first exchange and settled once the command is answered (or failed), so
+    // a poll read that overlapped it, or an older command answered after it, is not published.
+    let stamp = shared.fence.lock().command_started(key.as_str());
+    let settled = exchange_command(&shared, effects).await;
+    let publish = shared.fence.lock().command_settled(key.as_str(), stamp);
+    let effects = settled?;
+
+    let mut response: Option<HandlerResponse> = None;
+    for effect in effects {
+        match effect {
+            EvEffect::EmitFact {
+                key: fact_key,
+                schema,
+                payload,
+            } => {
+                let name = schema_name(schema.as_str())?;
+                if fact_key == key {
+                    if publish {
+                        req.emit_fact_caused_by(name, payload)?;
+                    }
+                } else if !shared.fence.lock().is_current(fact_key.as_str(), stamp) {
+                    continue;
+                } else if let Some(handle) = req.runtime.thing(shared.bus_path(&fact_key)) {
+                    handle.emit(name, payload)?;
+                }
+            }
+            EvEffect::Respond {
+                schema, payload, ..
+            } => {
+                response = Some(HandlerResponse::with_schema(
+                    schema_name(schema.as_str())?,
+                    payload,
+                ));
+            }
+            EvEffect::Rejected { code, message } => return Err(SdkError::handler(code, message)),
+            EvEffect::Diagnostic { code, message } => {
+                tracing::warn!(code = %code, message = %message, "EV charger command diagnostic");
+            }
+            other => tracing::debug!(effect = ?other, "ignoring an unexpected reply effect"),
+        }
+    }
+
+    response.ok_or_else(|| {
+        SdkError::Protocol("the codec produced no response for this command".to_string())
+    })
+}
+
+/// Performs every exchange a Request asks for and returns the effects of the last reply.
+async fn exchange_command(shared: &Shared, mut effects: Vec<EvEffect>) -> SdkResult<Vec<EvEffect>> {
     let mut exchanges = 0usize;
     while let Some(step) = next_step(&effects) {
         exchanges += 1;
@@ -881,7 +955,7 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
         }
         effects = match step {
             CommandStep::Ocpp(call) => {
-                let outcome = send_call(&shared, call.id.clone(), call.text.clone()).await?;
+                let outcome = send_call(shared, call.id.clone(), call.text.clone()).await?;
                 shared.reduce(EvInput::OcppCommandResult {
                     id: call.id,
                     outcome,
@@ -911,41 +985,7 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
             }
         };
     }
-
-    let mut response: Option<HandlerResponse> = None;
-    for effect in effects {
-        match effect {
-            EvEffect::EmitFact {
-                key: fact_key,
-                schema,
-                payload,
-            } => {
-                let name = schema_name(schema.as_str())?;
-                if fact_key == key {
-                    req.emit_fact_caused_by(name, payload)?;
-                } else if let Some(handle) = req.runtime.thing(shared.bus_path(&fact_key)) {
-                    handle.emit(name, payload)?;
-                }
-            }
-            EvEffect::Respond {
-                schema, payload, ..
-            } => {
-                response = Some(HandlerResponse::with_schema(
-                    schema_name(schema.as_str())?,
-                    payload,
-                ));
-            }
-            EvEffect::Rejected { code, message } => return Err(SdkError::handler(code, message)),
-            EvEffect::Diagnostic { code, message } => {
-                tracing::warn!(code = %code, message = %message, "EV charger command diagnostic");
-            }
-            other => tracing::debug!(effect = ?other, "ignoring an unexpected reply effect"),
-        }
-    }
-
-    response.ok_or_else(|| {
-        SdkError::Protocol("the codec produced no response for this command".to_string())
-    })
+    Ok(effects)
 }
 
 /// Sends one call on the open session and waits for its answer.
@@ -1096,7 +1136,7 @@ async fn serve_connection(
     let effects = shared.reduce(EvInput::OcppSessionOpened {
         charge_point_id: upgrade.identity.clone(),
     });
-    if let Some((code, reason)) = shared.apply_message_effects(&rt, effects, Some(&outbox)) {
+    if let Some((code, reason)) = shared.apply_message_effects(&rt, effects, Some(&outbox), None) {
         tracing::warn!(peer = %peer, code = %code, reason = %reason, "closing an OCPP session");
         let close = ws::Frame::control(ws::Opcode::Close, ws::close_payload(1008, &reason));
         if let Ok(bytes) = ws::encode_frame(&close, None) {
@@ -1143,7 +1183,7 @@ async fn serve_connection(
     let effects = shared.reduce(EvInput::OcppSessionClosed {
         reason: reason.clone(),
     });
-    shared.apply_message_effects(&rt, effects, Some(&outbox));
+    shared.apply_message_effects(&rt, effects, Some(&outbox), None);
     for (_, waiting) in std::mem::take(&mut *pending.lock()) {
         let _ = waiting.send(OcppOutcome::Timeout);
     }
@@ -1245,7 +1285,7 @@ async fn pump_frames(
                         now: now_timestamp(),
                     });
                     if let Some((code, reason)) =
-                        shared.apply_message_effects(rt, effects, Some(outbox))
+                        shared.apply_message_effects(rt, effects, Some(outbox), None)
                     {
                         return format!("{code}: {reason}");
                     }
@@ -1356,6 +1396,7 @@ pub fn build_ev_adapter_with_vault(
         link,
         listener: Mutex::new(None),
         session: Mutex::new(None),
+        fence: Mutex::new(StateFence::new()),
     });
 
     let mut builder = AdapterApp::builder(&config.name, &config.owned_prefix)?

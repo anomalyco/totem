@@ -38,6 +38,17 @@
 //! all: there is no handle to leak. A deployment that puts a reverse proxy with a static
 //! credential in front of a device must not use this adapter for it.
 //!
+//! # An older answer never overwrites a newer one
+//!
+//! Polls run in the background task while Request handlers send commands on their own
+//! connections, so answers can arrive in any order: a poll read sent before a command can be
+//! answered after the command's reply, and of two commands to one Thing the older one can be
+//! answered last. Each describes the device before the newer change. Every read and command is
+//! stamped in the SDK's [`StateFence`] when it goes out, and a delta the fence calls stale is not
+//! applied. A superseded command is still acknowledged; the next poll or push publishes the
+//! device's state again. A pushed frame carries no sequence, so one the device sent before a
+//! command but that arrives after its reply cannot be told from a later change, and is applied.
+//!
 //! # Provenance
 //!
 //! The adapter declares [`PrincipalKind::ExternalUntrusted`], so every fact and every command
@@ -56,8 +67,8 @@ use totem_adapter_sdk::http::{EgressPolicy, HttpClient, HttpClientConfig};
 use totem_adapter_sdk::totem_core::{is_strictly_local_cidr, Path, PrincipalKind, SchemaName};
 use totem_adapter_sdk::{
     adapter_ack_name, adapter_ack_schema, schemas, AdapterApp, AdapterRuntime, AlgebraError,
-    HandlerResponse, HttpSpec, RequestContext, SchemaTag, SdkError, SdkResult, ThingDelta,
-    ThingKey,
+    FenceStamp, HandlerResponse, HttpSpec, RequestContext, SchemaTag, SdkError, SdkResult,
+    StateFence, ThingDelta, ThingKey,
 };
 use tracing::{info, warn};
 use url::Url;
@@ -395,6 +406,8 @@ pub struct WledShared {
     client: HttpClient,
     source: Option<Arc<dyn WledFrameSource>>,
     shell: Mutex<ShellState>,
+    /// Orders reads, pushed frames and commands per Thing; see the module documentation.
+    fence: Mutex<StateFence>,
 }
 
 impl WledShared {
@@ -523,6 +536,7 @@ pub fn build_wled_adapter(config: WledConfig) -> SdkResult<AdapterApp<WledShared
         client,
         source,
         shell: Mutex::new(shell),
+        fence: Mutex::new(StateFence::new()),
     };
 
     let prefix = config.owned_prefix.trim_end_matches('/').to_string();
@@ -613,8 +627,12 @@ async fn handle_command(
         None => Value::Null,
     };
 
-    let fetched = fetch(shared, method, &url, Some(&body)).await?;
-    let bytes = match fetched {
+    let stamp = shared.fence.lock().command_started(key.as_str());
+    let fetched = fetch(shared, method, &url, Some(&body)).await;
+    // False when a newer command to this Thing went out meanwhile: its reply, not this one,
+    // describes the device now.
+    let publish = shared.fence.lock().command_settled(key.as_str(), stamp);
+    let bytes = match fetched? {
         Fetched::Body(bytes) => bytes,
         Fetched::Status(status) => return Err(device_status_error(shared, &state, &key, status)),
     };
@@ -627,7 +645,13 @@ async fn handle_command(
         let mut shell = shared.shell.lock();
         shell.codec_state = next;
     }
-    apply_deltas(&req.runtime, &deltas);
+    apply_fenced(&req.runtime, &deltas, |delta_key| {
+        if *delta_key == key {
+            publish
+        } else {
+            shared.fence.lock().is_current(delta_key.as_str(), stamp)
+        }
+    });
 
     // The device's reply body is never echoed back onto the bus: an accepted command is
     // acknowledged on the non-retained `adapter.ack@1`.
@@ -658,6 +682,8 @@ fn device_status_error(
 async fn poll_state(rt: &AdapterRuntime<WledShared>) -> SdkResult<()> {
     let shared = rt.state();
     let url = shared.url_for(&shared.codec.poll_spec())?;
+    // Taken before the read goes out: a command sent after this makes its answer stale.
+    let stamp = shared.fence.lock().read_started();
     let fetched = fetch(shared, Method::GET, &url, None::<&Value>).await?;
     let state = shared.codec_state();
 
@@ -678,7 +704,7 @@ async fn poll_state(rt: &AdapterRuntime<WledShared>) -> SdkResult<()> {
         let mut shell = shared.shell.lock();
         shell.codec_state = next;
     }
-    apply_deltas(rt, &deltas);
+    apply_read(rt, stamp, &deltas);
     Ok(())
 }
 
@@ -856,6 +882,30 @@ async fn wait_or_shutdown(shutdown: &mut watch::Receiver<bool>, delay: Duration)
 /// Doubles `current` up to `max`.
 fn next_backoff(current: Duration, max: Duration) -> Duration {
     current.saturating_mul(2).min(max)
+}
+
+/// Applies the deltas a read or a pushed frame stamped `stamp` produced, leaving out those for a
+/// Thing commanded since (see the module documentation).
+fn apply_read(rt: &AdapterRuntime<WledShared>, stamp: FenceStamp, deltas: &[ThingDelta]) {
+    let fence = &rt.state().fence;
+    apply_fenced(rt, deltas, |key| fence.lock().is_current(key.as_str(), stamp));
+}
+
+/// Applies the deltas for which `current` holds; a removal is always applied.
+fn apply_fenced(
+    rt: &AdapterRuntime<WledShared>,
+    deltas: &[ThingDelta],
+    current: impl Fn(&ThingKey) -> bool,
+) {
+    let fresh: Vec<ThingDelta> = deltas
+        .iter()
+        .filter(|delta| matches!(delta, ThingDelta::Remove { .. }) || current(delta.key()))
+        .cloned()
+        .collect();
+    if fresh.len() < deltas.len() {
+        tracing::debug!("dropping deltas older than a command");
+    }
+    apply_deltas(rt, &fresh);
 }
 
 /// Applies a batch of deltas, reporting per-delta failures without abandoning the batch.

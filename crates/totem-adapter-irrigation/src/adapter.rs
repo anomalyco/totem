@@ -38,6 +38,16 @@
 //! [`validate_schemas`] refuses a schema set that would register one below that class. A Critical
 //! Thing cannot emit until a host pins a grant to its `ThingId`; until then this shell reports the
 //! failed publish to the codec and republishes on the next poll rather than dropping the state.
+//!
+//! # An older answer never overwrites a newer one
+//!
+//! Polls run in their own task while Request handlers send commands, each exchange on its own
+//! connection, so answers can arrive in any order: a poll read sent before a command can be
+//! answered after the command was confirmed, and of two commands to one Thing the older one can
+//! be answered last. Each describes the device before the newer change. Every read and command is
+//! stamped in the SDK's [`StateFence`] when it goes out, and a fact the fence calls stale is not
+//! published. A superseded command is still answered; only its fact is withheld, and the next
+//! poll publishes the device's state again.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -49,7 +59,8 @@ use tokio::net::TcpStream;
 use totem_adapter_sdk::pure::{SchemaTag, ThingKey};
 use totem_adapter_sdk::totem_core::{PrincipalId, SafetyClass, Schema, SchemaName};
 use totem_adapter_sdk::{
-    AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult,
+    AdapterApp, AdapterRuntime, FenceStamp, HandlerResponse, RequestContext, SdkError, SdkResult,
+    StateFence,
 };
 use totem_adapter_vault::network::ip_in_cidrs;
 use totem_adapter_vault::{is_valid_secret_name, normalize_secret_name, VaultStore};
@@ -633,6 +644,9 @@ struct Shared {
     link: Link,
     codec: IrrigationCodec,
     prefix: String,
+    /// Orders polls and commands per Thing so an older answer is never published over a newer
+    /// one; see the module documentation.
+    fence: Mutex<StateFence>,
 }
 
 impl Shared {
@@ -657,7 +671,12 @@ impl Shared {
     }
 
     /// Performs the effects of a poll: mounts, Facts and diagnostics.
-    fn apply_poll_effects(&self, rt: &AdapterRuntime, effects: Vec<IrrigationEffect>) {
+    fn apply_poll_effects(
+        &self,
+        rt: &AdapterRuntime,
+        stamp: FenceStamp,
+        effects: Vec<IrrigationEffect>,
+    ) {
         let mut publish_failures: Vec<(ThingKey, SchemaTag)> = Vec::new();
         let mut mount_failures: Vec<ThingKey> = Vec::new();
 
@@ -682,6 +701,10 @@ impl Shared {
                     schema,
                     payload,
                 } => {
+                    if !self.fence.lock().is_current(key.as_str(), stamp) {
+                        tracing::debug!(key = %key.as_str(), "dropping a stale poll answer");
+                        continue;
+                    }
                     let path = self.bus_path(&key);
                     let published = match rt.thing(&path) {
                         Some(handle) => match schema_name(schema.as_str()) {
@@ -737,6 +760,8 @@ impl Shared {
         };
         let mut failure: Option<String> = None;
         for request in requests {
+            // Taken before the read goes out: a command sent after this makes its answer stale.
+            let stamp = self.fence.lock().read_started();
             let input = match self.link.exchange(&request).await {
                 Ok(body) => IrrigationInput::Poll {
                     purpose: request.purpose,
@@ -751,7 +776,7 @@ impl Shared {
                 }
             };
             let effects = self.reduce(input);
-            self.apply_poll_effects(rt, effects);
+            self.apply_poll_effects(rt, stamp, effects);
         }
         match failure {
             None => {
@@ -802,8 +827,20 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
         }
     }
 
+    // The command's stamp, and whether its answer may still be published: false when a newer
+    // command to this Thing went out meanwhile, whose answer describes the device now.
+    let mut fenced: Option<(FenceStamp, bool)> = None;
     if let Some(plan) = plan {
-        let body = shared.link.exchange(&plan.request).await?;
+        let stamp = shared.fence.lock().command_started(key.as_str());
+        let body = match shared.link.exchange(&plan.request).await {
+            Ok(body) => body,
+            Err(err) => {
+                let _ = shared.fence.lock().command_settled(key.as_str(), stamp);
+                return Err(err);
+            }
+        };
+        let publish = shared.fence.lock().command_settled(key.as_str(), stamp);
+        fenced = Some((stamp, publish));
         settled.extend(shared.reduce(IrrigationInput::CommandReply { plan, body }));
     }
 
@@ -815,6 +852,14 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
                 schema,
                 payload,
             } => {
+                let current = match fenced {
+                    None => true,
+                    Some((_, publish)) if fact_key == key => publish,
+                    Some((stamp, _)) => shared.fence.lock().is_current(fact_key.as_str(), stamp),
+                };
+                if !current {
+                    continue;
+                }
                 let name = schema_name(schema.as_str())?;
                 let emitted = if fact_key == key {
                     req.emit_fact_caused_by(name, payload).map(|_| ())
@@ -929,6 +974,7 @@ pub fn build_irrigation_adapter_with_vault(
         link: Link::new(&config, password_hash),
         codec: config.codec(),
         prefix,
+        fence: Mutex::new(StateFence::new()),
     });
 
     let mut builder = AdapterApp::builder(&config.name, &config.owned_prefix)?

@@ -22,6 +22,17 @@
 //! construction rather than by a lock held across I/O. A Request handler sends its datagram and
 //! then waits on a one-shot channel the receive loop resolves, which is why a command is
 //! confirmed from the device's own reply instead of from an optimistic guess.
+//!
+//! # An older answer never overwrites a newer one
+//!
+//! Commands run in Request handlers while refresh queries go out from the loop, so answers can
+//! arrive in any order: the reply to a refresh sent before a command can land after the reply that
+//! confirmed it, and of two commands to one light the older one's reply can land last. Each
+//! describes the light before the newer change. The shell stamps every query and command in a
+//! [`StateFence`] keyed by the device, keeps the stamp of each query by the sequence number its
+//! reply will echo, and drops a reply the fence calls stale instead of publishing the light
+//! bouncing back. A superseded command is still answered with what the device reported; only the
+//! published state is withheld.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,7 +44,8 @@ use tokio::net::UdpSocket;
 use tokio::sync::{oneshot, watch, OnceCell};
 use totem_adapter_sdk::schemas::{self as sdk_schemas, BrightnessState, ColorTempState, SwitchState};
 use totem_adapter_sdk::{
-    AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult, ThingHandle,
+    AdapterApp, AdapterRuntime, FenceStamp, HandlerResponse, RequestContext, SdkError, SdkResult,
+    StateFence, ThingHandle,
 };
 use totem_adapter_sdk::totem_core::SchemaName;
 
@@ -290,8 +302,9 @@ fn socket_addr_of(endpoint: &LifxEndpoint) -> SdkResult<SocketAddr> {
 
 /// What a command's reply resolved to.
 enum CommandOutcome {
-    /// The device confirmed the command with this fact.
-    Confirmed(LifxFact),
+    /// The device confirmed the command with this fact; `publish` is false when a newer command
+    /// to the same device was sent meanwhile, so the fact is no longer the device's state.
+    Confirmed { fact: LifxFact, publish: bool },
     /// The command failed with this code and message.
     Rejected { code: String, message: String },
 }
@@ -303,6 +316,8 @@ struct PendingCommand {
     endpoint: LifxEndpoint,
     sequence: u8,
     ticket: CommandTicket,
+    /// Fence key and stamp taken when the command went out.
+    fence: (String, FenceStamp),
     slot: Arc<Mutex<Option<oneshot::Sender<CommandOutcome>>>>,
 }
 
@@ -310,8 +325,8 @@ struct PendingCommand {
 enum Applied {
     /// Effects were performed and nothing needs answering.
     None,
-    /// A Request was confirmed with this fact.
-    Confirmed(LifxFact),
+    /// A Request was confirmed with this fact, published only when `publish` is true.
+    Confirmed { fact: LifxFact, publish: bool },
     /// A Request was rejected with this code and message.
     Rejected { code: String, message: String },
 }
@@ -335,6 +350,12 @@ struct LifxShell {
     next_command_id: AtomicU64,
     static_targets: Vec<LifxEndpoint>,
     discovered_tx: watch::Sender<bool>,
+    /// Orders queries and commands per device; see the module documentation.
+    fence: Mutex<StateFence>,
+    /// For each sequence number, the device and stamp of the latest query sent with it. A reply
+    /// echoes its query's sequence, so this is how a reply finds when its question left.
+    /// Indexed by the sequence number, one slot per possible value.
+    query_stamps: Mutex<Vec<Option<(String, FenceStamp)>>>,
 }
 
 impl LifxShell {
@@ -356,7 +377,36 @@ impl LifxShell {
             next_command_id: AtomicU64::new(1),
             static_targets,
             discovered_tx,
+            fence: Mutex::new(StateFence::new()),
+            query_stamps: Mutex::new(vec![None; usize::from(u8::MAX) + 1]),
         }
+    }
+
+    /// A query with `sequence` is about to go to the device `mac`.
+    fn query_sent(&self, mac: MacAddress, sequence: u8) {
+        let stamp = self.fence.lock().read_started();
+        if let Some(slot) = self.query_stamps.lock().get_mut(usize::from(sequence)) {
+            *slot = Some((fence_key(mac), stamp));
+        }
+    }
+
+    /// `sequence` now belongs to a datagram that is not a query of one device.
+    fn forget_sequence(&self, sequence: u8) {
+        if let Some(slot) = self.query_stamps.lock().get_mut(usize::from(sequence)) {
+            *slot = None;
+        }
+    }
+
+    /// Whether a reply from `mac` echoing `sequence` still describes the device's latest state.
+    ///
+    /// A reply that answers no query this shell sent (an unsolicited state report) is current.
+    fn reply_is_current(&self, mac: MacAddress, sequence: u8) -> bool {
+        let key = fence_key(mac);
+        let stamp = match self.query_stamps.lock().get(usize::from(sequence)) {
+            Some(Some((queried, stamp))) if *queried == key => *stamp,
+            _ => return true,
+        };
+        self.fence.lock().is_current(&key, stamp)
     }
 
     fn reduce(&self, input: LifxInput) -> Vec<LifxEffect> {
@@ -397,6 +447,7 @@ impl LifxShell {
         endpoint: LifxEndpoint,
         sequence: u8,
         ticket: CommandTicket,
+        fence: (String, FenceStamp),
         slot: Arc<Mutex<Option<oneshot::Sender<CommandOutcome>>>>,
     ) -> SdkResult<u64> {
         let mut guard = self.pending.lock();
@@ -412,6 +463,7 @@ impl LifxShell {
             endpoint,
             sequence,
             ticket,
+            fence,
             slot,
         });
         Ok(id)
@@ -594,22 +646,37 @@ fn emit_fact(handle: &ThingHandle, path: &str, fact: &LifxFact) {
     }
 }
 
-fn confirm(req: &RequestContext, fact: &LifxFact) -> SdkResult<HandlerResponse> {
+/// The key a device's queries and commands are fenced under: commands to a device and to its
+/// zones change what every query of that device reports.
+fn fence_key(mac: MacAddress) -> String {
+    mac.to_hex()
+}
+
+/// Answers a confirmed Request, publishing the confirmed fact only when `publish` is true.
+fn confirm(req: &RequestContext, fact: &LifxFact, publish: bool) -> SdkResult<HandlerResponse> {
     match fact {
         LifxFact::Switch(state) => {
-            let _ = req.emit_typed_fact_caused_by(state);
+            if publish {
+                let _ = req.emit_typed_fact_caused_by(state);
+            }
             HandlerResponse::typed(state)
         }
         LifxFact::Brightness(state) => {
-            let _ = req.emit_typed_fact_caused_by(state);
+            if publish {
+                let _ = req.emit_typed_fact_caused_by(state);
+            }
             HandlerResponse::typed(state)
         }
         LifxFact::Color(state) => {
-            let _ = req.emit_typed_fact_caused_by(state);
+            if publish {
+                let _ = req.emit_typed_fact_caused_by(state);
+            }
             HandlerResponse::typed(state)
         }
         LifxFact::ColorTemp(state) => {
-            let _ = req.emit_typed_fact_caused_by(state);
+            if publish {
+                let _ = req.emit_typed_fact_caused_by(state);
+            }
             HandlerResponse::typed(state)
         }
     }
@@ -680,6 +747,11 @@ async fn apply_effects(
                             );
                         }
                         let socket = shell.socket().await?;
+                        match (mac, &command) {
+                            // Recorded before the send, so a reply can never precede its stamp.
+                            (Some(mac), None) => shell.query_sent(mac, sequence),
+                            _ => shell.forget_sequence(sequence),
+                        }
                         if let Err(err) = send_datagram(&socket, &endpoint, &bytes).await {
                             tracing::warn!(
                                 endpoint = %endpoint.key(),
@@ -690,7 +762,12 @@ async fn apply_effects(
                     }
                 }
             }
-            LifxEffect::Confirmed { fact } => return Ok(Applied::Confirmed(fact)),
+            LifxEffect::Confirmed { fact } => {
+                return Ok(Applied::Confirmed {
+                    fact,
+                    publish: true,
+                })
+            }
             LifxEffect::Rejected { code, message } => {
                 return Ok(Applied::Rejected { code, message })
             }
@@ -716,13 +793,23 @@ async fn run_command(
     let socket = shell.socket().await?;
     let (tx, mut rx) = oneshot::channel::<CommandOutcome>();
     let slot = Arc::new(Mutex::new(Some(tx)));
-    let id = shell.register_pending(
+    let key = mac.map_or_else(|| ticket.path.clone(), fence_key);
+    shell.forget_sequence(sequence);
+    let stamp = shell.fence.lock().command_started(&key);
+    let id = match shell.register_pending(
         mac,
         endpoint.clone(),
         sequence,
         ticket.clone(),
+        (key.clone(), stamp),
         Arc::clone(&slot),
-    )?;
+    ) {
+        Ok(id) => id,
+        Err(err) => {
+            let _ = shell.fence.lock().command_settled(&key, stamp);
+            return Err(err);
+        }
+    };
 
     let mut attempt = 0u8;
     let outcome = loop {
@@ -748,10 +835,13 @@ async fn run_command(
 
     if let Some(outcome) = outcome {
         return Ok(match outcome {
-            CommandOutcome::Confirmed(fact) => Applied::Confirmed(fact),
+            CommandOutcome::Confirmed { fact, publish } => Applied::Confirmed { fact, publish },
             CommandOutcome::Rejected { code, message } => Applied::Rejected { code, message },
         });
     }
+    // No reply: the device may or may not have applied the command, so a query that overlapped
+    // it says nothing reliable either.
+    let _ = shell.fence.lock().command_settled(&key, stamp);
 
     let effects = shell.reduce(LifxInput::CommandFailed {
         path: ticket.path.clone(),
@@ -791,13 +881,20 @@ async fn handle_datagram(
             tracing::debug!("LIFX command reply carried no state; leaving the command pending");
             return;
         };
-        let effects = shell.reduce(LifxInput::CommandReply {
+        let (key, stamp) = &pending.fence;
+        let publish = shell.fence.lock().command_settled(key, *stamp);
+        let mut effects = shell.reduce(LifxInput::CommandReply {
             path: pending.ticket.path.clone(),
             intent: pending.ticket.intent.clone(),
             observed,
         });
+        if !publish {
+            // A newer command to this device went out after this one: its reply, not this one,
+            // describes the device now.
+            effects.retain(|effect| !matches!(effect, LifxEffect::EmitFact { .. }));
+        }
         let outcome = match apply_effects(shell, rt, ApplyMode::Loop, effects).await {
-            Ok(Applied::Confirmed(fact)) => CommandOutcome::Confirmed(fact),
+            Ok(Applied::Confirmed { fact, .. }) => CommandOutcome::Confirmed { fact, publish },
             Ok(Applied::Rejected { code, message }) => CommandOutcome::Rejected { code, message },
             Ok(Applied::None) => CommandOutcome::Rejected {
                 code: CommandFailure::Timeout.code().to_string(),
@@ -818,6 +915,13 @@ async fn handle_datagram(
     let Some(mac) = mac else {
         return;
     };
+    if !shell.reply_is_current(mac, decoded.header.sequence) {
+        tracing::debug!(
+            sequence = decoded.header.sequence,
+            "dropping a LIFX reply to a query sent before a newer command"
+        );
+        return;
+    }
     let Some(input) = input_from_frame(mac, &endpoint, decoded.payload) else {
         return;
     };
@@ -930,7 +1034,7 @@ async fn handle_request(
 ) -> SdkResult<HandlerResponse> {
     let effects = shell.reduce(input);
     match apply_effects(shell, &req.runtime, ApplyMode::Handler, effects).await? {
-        Applied::Confirmed(fact) => confirm(&req, &fact),
+        Applied::Confirmed { fact, publish } => confirm(&req, &fact, publish),
         Applied::Rejected { code, message } => Err(SdkError::handler(code, message)),
         Applied::None => Err(SdkError::Protocol(
             "lifx request produced no confirmation".to_string(),

@@ -16,6 +16,9 @@
 //! - [`schemas`]: Standard reusable versioned schemas (`switch@1`, `brightness@1`, `color_temp@1`,
 //!   `temperature@1`, `humidity@1`, `occupancy@1`, `cover@1` [`totem_core::SafetyClass::Critical`],
 //!   `thermostat@1`, `sun@1`, `clock.tick@1`) and typed payload structs.
+//! - [`fence`]: [`StateFence`], per-key bookkeeping that keeps an answer to an older read or an
+//!   older command from being published over a newer confirmed state, for integrations whose
+//!   reads and commands overlap.
 //! - [`health`]: connection health an adapter reports about itself (`adapter.health@1`),
 //!   with a pure [`HealthTracker`] that reports changes only.
 //! - [`app`] & [`thing`]: Fluent [`AdapterApp`] builder with typed shared state
@@ -38,6 +41,8 @@
 
 pub mod app;
 pub mod error;
+#[deny(missing_docs)]
+pub mod fence;
 pub mod health;
 pub mod http;
 #[cfg(feature = "interpreter")]
@@ -75,6 +80,7 @@ pub use pure::{
     AlgebraError, CommandVerification, HttpMethod, HttpSpec, PollAdapter, PureReducer, SchemaTag,
     StreamAdapter, ThingDelta, ThingKey, VerificationAttempt, VerificationStep,
 };
+pub use fence::{FenceStamp, StateFence};
 pub use schemas::{
     AdapterErrorPayload, BrightnessState, ClockTick, ColorTempState, CoverState, HumidityReading,
     OccupancyState, SunPosition, SwitchState, TemperatureReading, ThermostatState, TypedSchema,
