@@ -83,7 +83,13 @@ pub struct PairingDetails {
     pub qr: Option<String>,
     /// `X-HM://` setup link the QR code encodes.
     pub setup_uri: Option<String>,
+    /// Pairing is locked after too many wrong codes: no Home app can add the hub with this
+    /// code until Apple Home is removed and added again.
+    pub locked: bool,
 }
+
+/// Shown instead of the code while pairing is locked after too many wrong codes.
+pub const LOCKED: &str = "Apple Home pairing is locked after too many wrong codes, so no Home app can add the hub with its code. To get a new code, run totem integrations remove homekit, then totem integrations add homekit.";
 
 /// Opens (or creates) the pairing store at `path` and returns its pairing details.
 ///
@@ -111,6 +117,7 @@ pub fn load_pairing_details(path: &Path, configured_code: &str) -> Result<Pairin
     let setup_code = store.setup_code();
     let device_id = store.bridge_identity().pairing_id;
     let paired = store.is_paired();
+    let locked = store.failed_setup_attempts() >= totem_adapter_homekit::pairing::MAX_PAIR_SETUP_ATTEMPTS;
     let payload = totem_adapter_homekit::setup_uri::parse_setup_code(&setup_code)
         .ok()
         .and_then(|numeric| SetupPayload::bridge(numeric, BRIDGE_SETUP_ID).ok());
@@ -124,6 +131,7 @@ pub fn load_pairing_details(path: &Path, configured_code: &str) -> Result<Pairin
         paired,
         qr,
         setup_uri,
+        locked,
     })
 }
 
@@ -171,6 +179,20 @@ mod tests {
         assert!(err.contains("is damaged") && err.contains("Delete it"), "{err}");
         assert!(!err.contains("serialization") && !err.contains("expected value"), "{err}");
         assert_eq!(std::fs::read(&path).unwrap(), b"garbage not json");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pairing_locked_after_too_many_wrong_codes_says_so() {
+        let dir = std::env::temp_dir().join(format!("totem-hk-{}", uuid::Uuid::now_v7()));
+        let path = dir.join("homekit-pairings.json");
+        assert!(!load_pairing_details(&path, "").expect("created").locked);
+        let store = FilePairingStore::load_or_create(&path, None, String::new()).expect("opens");
+        for _ in 0..totem_adapter_homekit::pairing::MAX_PAIR_SETUP_ATTEMPTS {
+            store.record_failed_setup_attempt().expect("counted");
+        }
+        drop(store);
+        assert!(load_pairing_details(&path, "").expect("reused").locked);
         let _ = std::fs::remove_dir_all(dir);
     }
 

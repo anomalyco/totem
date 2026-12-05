@@ -1496,6 +1496,10 @@
       "HomekitPairingResponse": {
         "description": "Response returned by `GET /v1/integrations/homekit/pairing`.\n\nThe only route that returns a code: the person types it or scans `setup_uri` as a QR code\nin the Home app.",
         "properties": {
+          "locked": {
+            "description": "Pairing is locked after too many wrong codes: no Home app can add the hub with this\ncode until Apple Home is removed and added again, which makes a new one.",
+            "type": "boolean"
+          },
           "paired": {
             "description": "Whether a Home app already added the hub.",
             "type": "boolean"

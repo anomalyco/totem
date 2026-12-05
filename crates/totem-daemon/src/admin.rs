@@ -2012,6 +2012,7 @@ impl IntegrationAdmin for HubIntegrationAdmin {
             setup_code: details.setup_code,
             setup_uri: details.setup_uri.ok_or_else(|| internal("no setup link"))?,
             paired: details.paired,
+            locked: details.locked,
         })
     }
 }

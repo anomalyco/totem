@@ -882,6 +882,9 @@ fn run_homekit(flag: Option<&Path>) -> CliResult {
     let details =
         homekit_setup::load_pairing_details(&config.homekit_pairing_store(), &configured)
             .map_err(CliError::Runtime)?;
+    if details.locked {
+        return Err(CliError::Runtime(homekit_setup::LOCKED.to_string()));
+    }
 
     println!("Apple Home pairing code: {}", details.setup_code);
     if let Some(qr) = &details.qr {

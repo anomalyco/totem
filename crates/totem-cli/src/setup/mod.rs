@@ -15,8 +15,8 @@ use serde_json::{json, Value};
 use totem_client::AdminCallError;
 use totem_protocol::{
     AddIntegrationRequest, AddMethod, CatalogEntry, CatalogState, ChangeIntegrationRequest,
-    ContinuePairingRequest, IntegrationChangeResponse, IntegrationState, IntegrationStatus,
-    PairingIntegration, PairingResponse, PairingState, SettingsSource,
+    ContinuePairingRequest, HomekitPairingResponse, IntegrationChangeResponse, IntegrationState,
+    IntegrationStatus, PairingIntegration, PairingResponse, PairingState, SettingsSource,
 };
 
 use crate::cli::{IntegrationName, IntegrationsCommand, SettingArgs};
@@ -876,6 +876,17 @@ fn apple_home_not_listening(status: Option<&IntegrationStatus>) -> Option<String
     }
 }
 
+/// Shown instead of the code while pairing is locked after too many wrong codes: the code
+/// would not work, so it is not offered.
+fn apple_home_locked(details: &HomekitPairingResponse) -> Option<Problem> {
+    details.locked.then(|| {
+        Problem::failed(
+            "pairing_locked",
+            "Apple Home pairing is locked after too many wrong codes, so no Home app can add the hub with its code. To get a new code, run totem integrations remove homekit, then totem integrations add homekit.",
+        )
+    })
+}
+
 async fn apple_home<W: Write>(hub: &Hub, out: &mut W) -> Done {
     let details = match hub.client.homekit_pairing().await {
         Ok(details) => details,
@@ -897,6 +908,9 @@ async fn apple_home<W: Write>(hub: &Hub, out: &mut W) -> Done {
     };
     if hub.json {
         return json_out(out, &json!(details));
+    }
+    if let Some(locked) = apple_home_locked(&details) {
+        return Err(locked);
     }
     let status = hub
         .client
@@ -1016,6 +1030,21 @@ mod tests {
         retrying.name = "Apple Home".into();
         let warning = apple_home_not_listening(Some(&retrying)).expect("a warning");
         assert!(warning.contains("not working yet") && warning.contains("already in use"), "{warning}");
+    }
+
+    #[test]
+    fn a_code_is_not_offered_while_pairing_is_locked() {
+        let details = |locked| HomekitPairingResponse {
+            setup_code: "764-10-825".into(),
+            setup_uri: "X-HM://0023ISYWYTOTM".into(),
+            paired: false,
+            locked,
+        };
+        assert!(apple_home_locked(&details(false)).is_none());
+        let refused = apple_home_locked(&details(true)).expect("refused");
+        assert!(refused.message.contains("locked after too many wrong codes"), "{}", refused.message);
+        assert!(refused.message.contains("totem integrations remove homekit"), "{}", refused.message);
+        assert!(!refused.message.contains("764-10-825"), "the code is not shown");
     }
 
     #[test]

@@ -138,6 +138,7 @@ impl IntegrationAdmin for FakeAdmin {
             setup_code: "482-91-375".into(),
             setup_uri: "X-HM://0023ISYWYTOTM".into(),
             paired: false,
+            locked: false,
         })
     }
 }

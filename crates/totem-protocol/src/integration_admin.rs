@@ -321,6 +321,10 @@ pub struct HomekitPairingResponse {
     pub setup_uri: String,
     /// Whether a Home app already added the hub.
     pub paired: bool,
+    /// Pairing is locked after too many wrong codes: no Home app can add the hub with this
+    /// code until Apple Home is removed and added again, which makes a new one.
+    #[serde(default)]
+    pub locked: bool,
 }
 
 /// Response returned by `DELETE /v1/integrations/{id}`.
