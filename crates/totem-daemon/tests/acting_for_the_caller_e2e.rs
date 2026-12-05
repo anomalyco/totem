@@ -68,6 +68,10 @@ fn schema(raw: &str) -> SchemaName {
 }
 
 fn hub_config(dir: &FsPath) -> DaemonConfig {
+    hub_config_with(dir, "")
+}
+
+fn hub_config_with(dir: &FsPath, more: &str) -> DaemonConfig {
     let dir = dir.display();
     let toml = format!(
         r#"
@@ -82,6 +86,7 @@ log_level = "warn"
 [flows]
 enabled = true
 definitions = []
+{more}
 "#
     );
     DaemonConfig::from_toml_str_with_env(&toml, |name| {
@@ -613,4 +618,52 @@ fn a_guest_asks_the_routines_engine_for_a_toggle_and_nothing_else() {
         );
         assert!(PrincipalRole::Guest.retired_grant(&old), "{action:?} {target}");
     }
+}
+
+/// "All the yard lights": a group in the hub that passes a change on to each of its lights.
+const YARD_LIGHTS: &str = r#"
+[helpers]
+enabled = true
+owned_prefix = "/helpers"
+
+[[helpers.groups]]
+path = "/helpers/yard-lights"
+name = "Yard lights"
+kind = "switch"
+
+[[helpers.groups.members]]
+path = "/yard/light"
+state_schema = "switch@1"
+
+[[helpers.groups.members]]
+path = "/yard/buttons/one"
+state_schema = "switch@1"
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_passes_a_change_on_as_the_one_who_made_it() {
+    let dir = TempDir::new();
+    let daemon = DaemonRuntime::start(hub_config_with(&dir.0, YARD_LIGHTS)).await.expect("the hub starts");
+    let client = reqwest::Client::new();
+    let addr = daemon.http_addr();
+    let yard = start_yard(&daemon).await;
+    let assistant = mint(&daemon, "assistant", PrincipalRole::Agent);
+    let guest = mint(&daemon, "guest", PrincipalRole::Guest);
+
+    for (who, id, token, marked) in [
+        ("assistant", "/principals/assistant", assistant.as_str(), true),
+        ("guest", "/principals/guest", guest.as_str(), false),
+        ("owner", PrincipalId::root().as_str(), ROOT_TOKEN, false),
+    ] {
+        let before = (yard.count(LIGHT), yard.count(BUTTON));
+        let (outcome, body) = request(&client, addr, token, "/helpers/yard-lights", "switch@1", json!({ "on": false })).await;
+        assert_eq!(outcome, "response", "{who} turns the yard lights off: {body}");
+        assert_eq!((yard.count(LIGHT), yard.count(BUTTON)), (before.0 + 1, before.1 + 1), "{who}: {body}");
+        for path in [LIGHT, BUTTON] {
+            let heard = yard.last(path);
+            assert_eq!(heard.emitter, id, "{who}: {path} heard the group's change from them");
+            assert_eq!(heard.llm_derived, marked, "{who}: {path} the mark is theirs");
+        }
+    }
+    daemon.shutdown().await.expect("the hub stops");
 }

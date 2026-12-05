@@ -19,7 +19,10 @@
 //!   member can actually answer*, so a group can never reach a Thing it was not configured
 //!   with. A member flagged non-commandable — declared read-only, or reached through a
 //!   read-only binary-sensor group — is observed but never granted and never commanded.
-//! - **No confused deputy.** A fan-out `Request` grant always carries
+//! - **No confused deputy.** Each member Request is sent for the caller
+//!   (`AdapterContext::request_for_caller`, decision 0008): it is decided as the caller's own
+//!   change of that member, with their access, mark and rate limit, so a group never reaches
+//!   what its caller could not change directly. On top of that, a fan-out `Request` grant always carries
 //!   `deny_tainted_llm` and a small `max_hops` bound, and the forwarded member Request's hop
 //!   budget is clamped to the same bound, so a tainted-LLM chain is refused at the member
 //!   exactly as it would be directly and a member Fact -> group Fact -> Flow -> member
@@ -1530,7 +1533,9 @@ async fn run_fanout_job(job: FanoutJob) -> MemberOutcome {
     }
 
     job.attempted.store(true, Ordering::Relaxed);
-    let outcome = match job.ctx.request(event).await {
+    // Each member's change is the caller's own, with their access, mark and rate limit
+    // (decision 0008): a group reaches only what its caller may change directly.
+    let outcome = match job.ctx.request_for_caller(event).await {
         // The bus gave up waiting for the member's answer: it may still have acted.
         Ok(reply)
             if matches!(

@@ -33,6 +33,11 @@ pub fn helpers_app(config: HelpersConfig) -> SdkResult<Arc<AdapterApp>> {
 
 /// Mounts a Helpers adapter and waits until it is fully ready.
 pub async fn mount_helpers(harness: &TestHarness, app: Arc<AdapterApp>) -> SdkResult<()> {
+    // As the hub does: a group passes a change on as the one who made it.
+    harness
+        .bus()
+        .grants()
+        .allow_acting_for_callers(totem_adapter_sdk::totem_core::Adapter::manifest(&*app).principal.clone());
     harness.mount_app(app).await?;
     Ok(())
 }

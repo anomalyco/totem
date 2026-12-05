@@ -3441,6 +3441,8 @@ async fn start_helpers_adapter(
     }
 
     let app = build_helpers_adapter(config).map_err(|err| adapter_failed("helpers", err))?;
+    // A group passes a change on to its members as the one who made it (decision 0008).
+    grants.allow_acting_for_callers(app.manifest().principal.clone());
     let principal =
         start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
     wait_adapter_ready(

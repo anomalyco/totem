@@ -55,8 +55,10 @@ Option 3:
 - The deputy's waiter still counts against the deputy's own cap of requests waiting at once, so
   a toggle storm by one person is bounded by the engine's limits as before.
 
-The hub names the routines engine. It sends a toggle, every change of a scene activated through
-it, and every change of a routine run by hand with `request_for_caller`. A routine that runs on
+The hub names the routines engine and the helpers (whose groups, such as "all the yard lights",
+pass a change on to each member). The engine sends a toggle, every change of a scene activated
+through it, and every change of a routine run by hand with `request_for_caller`; a group sends
+each member's change that way. A routine that runs on
 its own trigger was asked by nobody, so it acts as the engine, and its unlock still waits for a
 person.
 
