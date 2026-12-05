@@ -1748,11 +1748,11 @@ fn check_secret(field: &FieldSpec, value: &Value) -> Result<Zeroizing<String>, F
             format!("The {} is too long or has characters the hub can't use.", field.label.to_lowercase()),
         ));
     }
-    if field.key == "setup_code" && !is_setup_code_shape(text) {
-        return Err(FieldError::invalid(
-            field.key,
-            "Enter the 8-digit setup code, like 482-91-375.",
-        ));
+    if field.key == "setup_code" {
+        // Taken as printed on the accessory (`482-91-375`) or as typed without the dashes.
+        return setup_code(text).map(Zeroizing::new).ok_or_else(|| {
+            FieldError::invalid(field.key, "Enter the 8-digit setup code, like 482-91-375 or 48291375.")
+        });
     }
     // Checked now, with the rule the Tuya integration reads it by, so a key it cannot use is
     // never saved.
@@ -1766,16 +1766,14 @@ fn check_secret(field: &FieldSpec, value: &Value) -> Result<Zeroizing<String>, F
 const TUYA_LOCAL_KEY_MESSAGE: &str =
     "Enter the 16-character local key, exactly as the Tuya developer site shows it.";
 
-/// `XXX-XX-XXX` (strength is checked again by the guided setup).
-fn is_setup_code_shape(code: &str) -> bool {
-    let bytes = code.as_bytes();
-    bytes.len() == 10
-        && bytes[3] == b'-'
-        && bytes[6] == b'-'
-        && bytes
-            .iter()
-            .enumerate()
-            .all(|(index, byte)| index == 3 || index == 6 || byte.is_ascii_digit())
+/// A setup code as `XXX-XX-XXX`, from eight digits typed with the dashes, without them or
+/// with spaces between the groups (strength is checked again by the guided setup).
+fn setup_code(typed: &str) -> Option<String> {
+    let digits: String = typed.chars().filter(|c| !matches!(c, '-' | ' ')).collect();
+    let grouped = typed.trim().split(['-', ' ']).map(str::len).collect::<Vec<_>>();
+    let shape_ok = grouped == [8] || grouped == [3, 2, 3];
+    (shape_ok && digits.len() == 8 && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| format!("{}-{}-{}", &digits[..3], &digits[3..5], &digits[5..]))
 }
 
 /// Checks an address: a bare host on the home network, never a URL.
@@ -3548,6 +3546,19 @@ mod tests {
         assert!(!format!("{with_secret:?}").contains("abc"));
         let code = check("homekit_controller", json!({"host":"192.168.1.60","port":5001,"setup_code":"1234"}));
         assert_eq!(code.unwrap_err().field, "setup_code");
+    }
+
+    #[test]
+    fn a_setup_code_is_taken_with_or_without_its_dashes() {
+        for typed in ["48291375", "482-91-375", " 482 91 375 "] {
+            let checked = check("homekit_controller", json!({"host":"192.168.1.60","port":5001,"setup_code": typed}))
+                .unwrap_or_else(|err| panic!("{typed:?} was refused: {}", err.message));
+            assert_eq!(checked.secrets["setup_code"].as_str(), "482-91-375", "{typed:?}");
+        }
+        for wrong in ["4829137", "482913755", "482-913-75", "48291a75"] {
+            let refused = check("homekit_controller", json!({"host":"192.168.1.60","port":5001,"setup_code": wrong}));
+            assert_eq!(refused.unwrap_err().message, "Enter the 8-digit setup code, like 482-91-375 or 48291375.", "{wrong:?}");
+        }
     }
 
     #[test]
