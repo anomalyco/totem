@@ -98,37 +98,26 @@ pub fn read_sentence(sentence: &str, home: &HomeSnapshot, scenes: &[(String, Str
         ));
     }
     let wire = totem_routines::wire::compile(home, &spec, "draft", true)?;
-    let name = parsed
-        .name_hint
-        .clone()
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| spec.suggested_name());
+    let name = totem_routines::routine_name::routine_name(&spec);
     Ok(Reading { spec, name, wire })
 }
 
-/// The id a new routine is saved under, the way the app picks one: `flow-<name>-<n>`, with the
-/// first `n` no routine has.
+/// The id a new routine called `name` is saved under, the way the app picks one: its name as
+/// words, with a number only when another routine already has that id.
 pub fn new_routine_id(name: &str, taken: &[&str]) -> String {
-    let mut slug = String::new();
-    let mut dash = false;
-    for c in name.chars().take(48) {
-        if c.is_ascii_alphanumeric() {
-            if dash && !slug.is_empty() {
-                slug.push('-');
-            }
-            dash = false;
-            slug.push(c.to_ascii_lowercase());
-        } else {
-            dash = true;
-        }
+    totem_routines::routine_name::routine_id(name, taken)
+}
+
+/// The name a person gave with `--name`, or the problem that says why it can't be used.
+pub fn chosen_name(name: &str) -> Result<String, Problem> {
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !name.chars().any(|c| c.is_ascii_alphanumeric()) {
+        return Err(Problem::usage(
+            "routine_name",
+            "Give the routine a name with letters or numbers, like --name \"Porch light\". Nothing was saved.",
+        ));
     }
-    if slug.is_empty() {
-        slug.push_str("routine");
-    }
-    (1u32..)
-        .map(|n| format!("flow-{slug}-{n}"))
-        .find(|id| !taken.contains(&id.as_str()))
-        .expect("some number is free")
+    Ok(name)
 }
 
 /// The reading as lines a person reads.
@@ -155,8 +144,9 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
     let payload = manage(hub, ROUTINE_LIST, json!({}), "Routines").await?;
     let flows = payload.get("flows").and_then(Value::as_array).cloned().unwrap_or_default();
     match command {
-        RoutinesCommand::Add { sentence, yes } => {
-            add(hub, &flows, &sentence.join(" "), *yes, input, interactive, out, err).await
+        RoutinesCommand::Add { sentence, name, yes } => {
+            let asked = AddAsked { sentence: sentence.join(" "), name: name.clone(), yes: *yes };
+            add(hub, &flows, &asked, input, interactive, out, err).await
         }
         RoutinesCommand::Remove { routine, yes } => {
             remove(hub, &flows, &routine.join(" "), *yes, input, interactive, out, err).await
@@ -230,22 +220,29 @@ fn read_answer<R: BufRead>(input: &mut R) -> Result<bool, Problem> {
     Ok(line.trim().eq_ignore_ascii_case("yes"))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What `totem routines add` was asked to do.
+struct AddAsked {
+    sentence: String,
+    name: Option<String>,
+    yes: bool,
+}
+
 async fn add<R: BufRead, W: Write, E: Write>(
     hub: &Hub,
     flows: &[Value],
-    sentence: &str,
-    yes: bool,
+    asked: &AddAsked,
     input: &mut R,
     interactive: bool,
     out: &mut W,
     err: &mut E,
 ) -> Done {
+    let chosen = asked.name.as_deref().map(chosen_name).transpose()?;
+    let yes = asked.yes;
     let (home, scenes) = home(hub).await?;
-    let reading = read_sentence(sentence, &home, &scenes)
+    let reading = read_sentence(&asked.sentence, &home, &scenes)
         .map_err(|reason| Problem::usage("routine_not_understood", format!("{reason} Nothing was saved.")))?;
     let taken: Vec<&str> = flows.iter().filter_map(|f| f.get("id").and_then(Value::as_str)).collect();
-    let id = new_routine_id(&reading.name, &taken);
+    let id = new_routine_id(chosen.as_deref().unwrap_or(&reading.name), &taken);
     let name = display_name(&json!({ "id": id }));
     let summary = json!({
         "routine": { "id": id, "name": name },
@@ -444,13 +441,51 @@ mod tests {
     }
 
     #[test]
-    fn new_routines_take_the_first_free_number_like_the_app() {
-        assert_eq!(new_routine_id("Porch Light at sunset", &[]), "flow-porch-light-at-sunset-1");
+    fn a_routine_from_a_sentence_is_named_from_what_it_does() {
+        let reading = read_sentence(
+            "At sunset, turn on the porch light only if guest mode is on",
+            &home(),
+            &[],
+        )
+        .expect("understood");
+        let id = new_routine_id(&reading.name, &[]);
+        assert_eq!(display_name(&json!({ "id": id })), "Porch light at sunset");
+    }
+
+    #[test]
+    fn new_routines_take_a_number_only_when_the_name_is_taken_like_the_app() {
+        assert_eq!(new_routine_id("Porch light at sunset", &[]), "flow-porch-light-at-sunset");
         assert_eq!(
-            new_routine_id("Porch Light at sunset", &["flow-porch-light-at-sunset-1"]),
+            new_routine_id("Porch light at sunset", &["flow-porch-light-at-sunset"]),
             "flow-porch-light-at-sunset-2"
         );
-        assert_eq!(new_routine_id("!!!", &[]), "flow-routine-1");
+        assert_eq!(display_name(&json!({ "id": "flow-porch-light-at-sunset-2" })), "Porch light at sunset 2");
+        assert_eq!(new_routine_id("!!!", &[]), "flow-routine");
+    }
+
+    #[test]
+    fn a_name_given_with_name_is_used_and_an_empty_one_is_refused() {
+        let name = chosen_name("  Evening   porch ").expect("a name");
+        assert_eq!(name, "Evening porch");
+        assert_eq!(display_name(&json!({ "id": new_routine_id(&name, &[]) })), "Evening porch");
+        assert!(chosen_name("   ").is_err());
+        assert!(chosen_name("!!").is_err());
+    }
+
+    #[test]
+    fn renaming_a_device_or_room_keeps_the_routine_its_name_and_its_device() {
+        let sentence = "At sunset, turn on the porch light";
+        let before = read_sentence(sentence, &home(), &[]).expect("understood");
+        let id = new_routine_id(&before.name, &[]);
+        let mut renamed = home();
+        renamed.layout.rooms.push(LayoutRoom { id: "porch".to_owned(), name: "Porch".to_owned() });
+        renamed.layout.device_rooms.insert("/helpers/porch-light".to_owned(), Some("porch".to_owned()));
+        renamed.layout.device_names.insert("/helpers/porch-light".to_owned(), "Lantern".to_owned());
+        // The saved routine still compiles against the renamed home and still acts on the same
+        // device; its name is the one it was saved with.
+        let wire = totem_routines::wire::compile(&renamed, &before.spec, &id, true).expect("still runs");
+        assert_eq!(wire["emit_actions"][0]["target_path"], "/helpers/porch-light");
+        assert_eq!(display_name(&json!({ "id": id })), "Porch light at sunset");
     }
 
     #[test]

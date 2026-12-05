@@ -216,7 +216,7 @@ async fn routines_run_respects_conditions_only_when_asked() {
     assert!(checked.status.success(), "{}", text(&checked.stderr));
     assert_eq!(
         text(&checked.stdout),
-        "Evening Lamp 1 didn't run: it only runs when it's dark, and right now that isn't so.\n"
+        "Evening lamp didn't run: it only runs when it's dark, and right now that isn't so.\n"
     );
     assert_eq!(hub.lamp_requests(), 0);
 
@@ -232,7 +232,7 @@ async fn routines_run_respects_conditions_only_when_asked() {
     }
 
     let plain = hub.totem(&["routines", "run", "evening lamp 1"]).await;
-    assert_eq!(text(&plain.stdout), "Ran Evening Lamp 1.\n");
+    assert_eq!(text(&plain.stdout), "Ran Evening lamp.\n");
 
     let unknown = hub.totem(&["routines", "run", "porch"]).await;
     assert_eq!(unknown.status.code(), Some(5));
@@ -337,7 +337,7 @@ async fn routines_add_reads_a_sentence_saves_it_and_on_off_and_remove_change_it(
     let said = text(&saved.stdout);
     assert!(said.starts_with("Totem read this as:\n"), "{said}");
     assert!(
-        said.ends_with("Saved the routine At 1030 Pm Turn On The Den Lamp 1. It is on. See it with: totem routines\n"),
+        said.ends_with("Saved the routine Den lamp at 10:30 PM. It is on. See it with: totem routines\n"),
         "{said}"
     );
 
@@ -348,7 +348,8 @@ async fn routines_add_reads_a_sentence_saves_it_and_on_off_and_remove_change_it(
     let added = routines.iter().find(|r| r["id"] != json!("flow-evening-lamp-1")).unwrap();
     let id = added["id"].as_str().unwrap().to_owned();
     let name = added["name"].as_str().unwrap().to_owned();
-    assert!(id.starts_with("flow-") && id.ends_with("-1"), "{id}");
+    assert_eq!(id, "flow-den-lamp-at-10-30-pm");
+    assert_eq!(name, "Den lamp at 10:30 PM");
     assert_eq!(added["enabled"], json!(true));
 
     // The hub runs it: run it now and the lamp is asked to turn on.

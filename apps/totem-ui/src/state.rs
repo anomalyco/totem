@@ -442,7 +442,6 @@ pub struct RoutineProposal {
     pub sentence: String,
     /// The full routine this proposal would produce if applied.
     pub candidate: RoutineSpec,
-    pub name_hint: Option<String>,
     /// Clause-by-clause diff against the pinned draft.
     pub items: Vec<ProposalItem>,
     /// Phrases the parser could not resolve, phrased as questions.
@@ -1103,7 +1102,6 @@ pub struct State {
     pub routine_builder: RoutineBuilderState,
     /// The natural-language proposal awaiting review, if any.
     pub routine_proposal: Option<RoutineProposal>,
-    pub next_flow_seq: u64,
     /// Active Routines sub-view.
     pub routines_tab: RoutinesTab,
     /// Captured scenes reported by the hub.
@@ -1256,7 +1254,6 @@ impl State {
             adapters: bundle.adapters,
             routine_builder: RoutineBuilderState::default(),
             routine_proposal: None,
-            next_flow_seq: 1,
             routines_tab: RoutinesTab::Routines,
             scenes: Vec::new(),
             scene_inspector: SceneInspector::default(),
@@ -2984,11 +2981,8 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             }
             state.routine_builder.spec = proposal.candidate;
             state.routine_builder.sync_notify_texts();
-            if state.routine_builder.name.text.trim().is_empty()
-                && let Some(name) = proposal.name_hint
-            {
-                state.routine_builder.name = TextEdit::new(&name);
-            }
+            // The name field stays the person's: left empty, the routine is named from what it
+            // does, which the field shows as its placeholder.
             state.routine_builder.prompt = TextEdit::new("");
             state.routines_status = None;
             Vec::new()
@@ -3009,28 +3003,39 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             let trigger_summary = spec.trigger_summary();
             let action_summary = spec.action_summary();
 
-            let id = match state.routine_builder.editing_id.clone() {
-                Some(existing) => existing,
-                None => {
-                    // Pick the first free id so a new routine can never collide with a flow
-                    // already on the hub and silently overwrite it.
-                    let taken: HashSet<&str> =
-                        state.flows.iter().map(|flow| flow.id.as_str()).collect();
-                    let slug = slugify(&name);
-                    let mut seq = state.next_flow_seq.max(1);
-                    let mut candidate = format!("flow-{slug}-{seq}");
-                    while taken.contains(candidate.as_str()) {
-                        seq = seq.saturating_add(1);
-                        candidate = format!("flow-{slug}-{seq}");
-                    }
-                    state.next_flow_seq = seq.saturating_add(1);
-                    candidate
+            // The hub keeps a routine's id and no other name, so the id carries the name. A new
+            // routine, or one given a new name, is saved under the id its name gives, with a
+            // number only when another routine already has it.
+            let editing = state.routine_builder.editing_id.clone();
+            let current_name = editing
+                .as_deref()
+                .and_then(|existing| state.flows.iter().find(|f| f.id == existing))
+                .map(|flow| flow.name.clone());
+            let renamed_from = editing
+                .clone()
+                .filter(|_| !custom_name.is_empty() && current_name.as_deref() != Some(custom_name));
+            let id = match (&editing, &renamed_from) {
+                (Some(existing), None) => existing.clone(),
+                _ => {
+                    let taken: Vec<&str> = state
+                        .flows
+                        .iter()
+                        .map(|flow| flow.id.as_str())
+                        .filter(|id| Some(*id) != renamed_from.as_deref())
+                        .collect();
+                    totem_routines::routine_name::routine_id(&name, &taken)
                 }
+            };
+            let renamed_from = renamed_from.filter(|old| *old != id);
+            let name = if editing.is_some() && renamed_from.is_none() {
+                current_name.unwrap_or(name)
+            } else {
+                totem_routines::routine_name::name_from_id(&id)
             };
             let previous_active = state
                 .flows
                 .iter()
-                .find(|f| f.id == id)
+                .find(|f| Some(f.id.as_str()) == renamed_from.as_deref() || f.id == id)
                 .map(|f| f.active)
                 .unwrap_or(true);
             // The live FlowSpec this edit started from. Everything the editor cannot express
@@ -3048,7 +3053,20 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                     return Vec::new();
                 }
             };
-            let is_new = !state.flows.iter().any(|f| f.id == id);
+            // A renamed routine takes its old row; the old one is kept aside until the hub has
+            // the new one, then removed, and put back if the hub refuses the new one.
+            if let Some(old) = &renamed_from
+                && let Some(index) = state.flows.iter().position(|f| f.id == *old)
+            {
+                let summary = state.flows[index].clone();
+                state.flows[index].id = id.clone();
+                state.flows[index].raw_spec = None;
+                state
+                    .flow_removed
+                    .insert(old.clone(), RemovedFlow { index, summary });
+                state.routine_ui.renames.insert(id.clone(), old.clone());
+            }
+            let is_new = renamed_from.is_some() || !state.flows.iter().any(|f| f.id == id);
 
             // Optimistic local result: the routine list always reflects the edit immediately.
             if let Some(existing) = state.flows.iter_mut().find(|f| f.id == id) {
@@ -3089,6 +3107,15 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                     )]
                 }
                 _ => {
+                    // Without a hub nothing is saved, so a rename is not either.
+                    if let Some(old) = &renamed_from {
+                        state.routine_ui.renames.remove(&id);
+                        if let Some(removed) = state.flow_removed.remove(old)
+                            && let Some(row) = state.flows.iter_mut().find(|f| f.id == id)
+                        {
+                            row.id = removed.summary.id;
+                        }
+                    }
                     state.routines_status = Some(LOCAL_ONLY_STATUS.to_owned());
                     Vec::new()
                 }
@@ -4416,9 +4443,33 @@ fn apply_management_response(state: &mut State, event: &Event) -> Vec<Effect> {
                     Some(flow) if !flow.active => format!("{name} is saved and off."),
                     _ => format!("{name} is saved on your hub."),
                 });
+                if let Some(old) = state.routine_ui.renames.remove(&id) {
+                    // The hub has the routine under its new name: retire the old one.
+                    state.routine_ui.retiring.insert(old.clone(), id);
+                    return vec![management_effect(
+                        FLOW_REMOVE_REQUEST_SCHEMA,
+                        json!({ "id": old }),
+                    )];
+                }
             } else {
                 let _ = error;
-                if state.routine_ui.unconfirmed.remove(&id) {
+                if let Some(old) = state.routine_ui.renames.remove(&id) {
+                    // The new name was refused: the routine is as it was, under its old name.
+                    state.routine_ui.unconfirmed.remove(&id);
+                    state.flow_rollback.remove(&id);
+                    if let Some(removed) = state.flow_removed.remove(&old) {
+                        match state.flows.iter().position(|f| f.id == id) {
+                            Some(index) => state.flows[index] = removed.summary,
+                            None => {
+                                let index = removed.index.min(state.flows.len());
+                                state.flows.insert(index, removed.summary);
+                            }
+                        }
+                    }
+                    state.routines_status = Some(
+                        "The hub didn't save the new name. The routine is as it was.".to_owned(),
+                    );
+                } else if state.routine_ui.unconfirmed.remove(&id) {
                     // The hub refused a routine it never had: take the row away again.
                     state.flows.retain(|f| f.id != id);
                     state.flow_rollback.remove(&id);
@@ -4442,10 +4493,29 @@ fn apply_management_response(state: &mut State, event: &Event) -> Vec<Effect> {
         }
         FLOW_REMOVE_RESPONSE_SCHEMA => {
             let id = str_field(payload, "id").unwrap_or_default().to_owned();
+            let retired = state.routine_ui.retiring.remove(&id);
             if ok {
                 state.flow_removed.remove(&id);
                 state.flow_rollback.remove(&id);
-                state.routines_status = Some("Routine deleted.".to_owned());
+                // Retiring a renamed routine's old id is part of the rename, not a delete.
+                if retired.is_none() {
+                    state.routines_status = Some("Routine deleted.".to_owned());
+                }
+            } else if let Some(new_id) = retired {
+                // The hub kept the old one too: show both, as the hub has them.
+                if let Some(removed) = state.flow_removed.remove(&id) {
+                    let index = removed.index.min(state.flows.len());
+                    state.flows.insert(index, removed.summary);
+                }
+                let name = state
+                    .flows
+                    .iter()
+                    .find(|f| f.id == new_id)
+                    .map(|f| f.name.clone())
+                    .unwrap_or_else(|| "The routine".to_owned());
+                state.routines_status = Some(format!(
+                    "{name} is saved, but the hub kept the routine under its old name too. Delete the one you don't want."
+                ));
             } else {
                 if let Some(removed) = state.flow_removed.remove(&id) {
                     let index = removed.index.min(state.flows.len());
@@ -4591,7 +4661,7 @@ fn flow_summary_from_spec(state: &State, spec: &Value) -> Option<FlowSummary> {
             .map(str::trim)
             .filter(|name| !name.is_empty())
             .map(str::to_owned)
-            .unwrap_or_else(|| humanise_id(&id)),
+            .unwrap_or_else(|| totem_routines::routine_name::name_from_id(&id)),
         active: bool_field(spec, "enabled").unwrap_or(true),
         trigger_summary: read
             .as_ref()
@@ -5079,30 +5149,6 @@ fn provenance_summary(value: Option<&Value>) -> String {
     serde_json::from_value::<Provenance>(value.clone())
         .map(|provenance| provenance.summary().to_owned())
         .unwrap_or_else(|_| "Integration".to_owned())
-}
-
-/// Lowercase, dash-separated slug bounded in length (`"Movie Night"` -> `"movie-night"`).
-fn slugify(raw: &str) -> String {
-    const MAX_SLUG_CHARS: usize = 48;
-    let bounded: String = raw.chars().take(MAX_SLUG_CHARS).collect();
-    let mut out = String::with_capacity(bounded.len());
-    let mut pending_dash = false;
-    for ch in bounded.chars() {
-        if ch.is_ascii_alphanumeric() {
-            if pending_dash && !out.is_empty() {
-                out.push('-');
-            }
-            pending_dash = false;
-            out.push(ch.to_ascii_lowercase());
-        } else {
-            pending_dash = true;
-        }
-    }
-    if out.is_empty() {
-        "routine".to_owned()
-    } else {
-        out
-    }
 }
 
 /// Wire description of one resolved trigger.
@@ -6410,7 +6456,7 @@ mod tests {
 
         let first = &s.flows[0];
         assert_eq!(first.id, "flow-garage-motion");
-        assert_eq!(first.name, "Garage Motion");
+        assert_eq!(first.name, "Garage motion");
         assert!(first.active);
         assert!(first.raw_spec.is_some());
         assert_eq!(first.trigger_summary, "Motion in Garage");

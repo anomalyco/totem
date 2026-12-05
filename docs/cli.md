@@ -144,6 +144,7 @@ totem approvals allow 3f9c2a1b
 
 ```sh
 totem routines add "At sunset, turn on the porch light"
+totem routines add "At 10 pm, turn off the porch light" --name "Porch off for the night"
 totem routines off "porch light at sunset"
 totem routines on "porch light at sunset"
 totem routines remove "porch light at sunset" --yes
@@ -162,7 +163,8 @@ Saved Porch on: 4 settings. Bring it back with: totem scenes activate "Porch on"
 ```
 
 `totem routines add` reads the sentence the way **Fill in** does in the app, against your own
-devices, prints the steps it understood and asks before it saves. `--yes` saves without asking;
+devices, prints the steps it understood and asks before it saves. The routine is named from what
+it does, like "Porch light at sunset"; `--name` gives it your own name. `--yes` saves without asking;
 with `--json` it prints the steps as JSON. When it cannot place a word, or the hub cannot run
 what the sentence asks, it says so in one sentence, saves nothing and exits with code 2:
 
@@ -170,7 +172,7 @@ what the sentence asks, it says so in one sentence, saves nothing and exits with
 Totem read this as:
   When     At sunset
   Then     Turn on Porch Light
-Saved the routine Porch Light At Sunset 1. It is on. See it with: totem routines
+Saved the routine Porch light at sunset. It is on. See it with: totem routines
 ```
 
 `--check-conditions` runs the routine only if its conditions are met, and says which one was

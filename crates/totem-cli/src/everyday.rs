@@ -655,6 +655,9 @@ pub(crate) async fn manage(hub: &Hub, schema: &str, payload: Value, what: &str) 
 
 /// A calm title from an id: `flow-garage-motion` -> `Garage Motion`.
 fn title_from_id(id: &str) -> String {
+    if id.starts_with(totem_routines::routine_name::ROUTINE_ID_PREFIX) {
+        return totem_routines::routine_name::name_from_id(id);
+    }
     let trimmed = id
         .strip_prefix("flow-")
         .or_else(|| id.strip_prefix("scene-"))
@@ -695,7 +698,11 @@ pub(crate) fn pick_named<'a>(items: &'a [Value], query: &str, what: &str) -> Res
     let matches = if exact.is_empty() {
         items
             .iter()
-            .filter(|item| without_number(&display_name(item)) == wanted)
+            .filter(|item| {
+                let name = display_name(item);
+                // `Evening Lamp 1` still finds a routine the app now names `Evening lamp`.
+                without_number(&name) == wanted || find::normalize(&name) == without_number(query)
+            })
             .collect()
     } else {
         exact
@@ -1339,7 +1346,7 @@ mod tests {
 
     #[test]
     fn routine_and_scene_titles_read_as_words() {
-        assert_eq!(title_from_id("flow-garage-motion"), "Garage Motion");
+        assert_eq!(title_from_id("flow-garage-motion"), "Garage motion");
         assert_eq!(title_from_id("movie_night"), "Movie Night");
         assert_eq!(display_name(&json!({"id": "x", "name": " Good night "})), "Good night");
         assert_eq!(display_name(&json!({"id": "scene-wake-up"})), "Wake Up");
