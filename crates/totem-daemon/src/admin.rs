@@ -1073,7 +1073,7 @@ impl Inner {
         }
         .unwrap_or_else(|| IntegrationStatus::starting(id, crate::supervise::now_ms()));
         tracing::info!(
-            "{} was {} from the app",
+            "{} was {} from the app or the totem command",
             display_name(id),
             if enabled { "set up" } else { "turned off" }
         );
@@ -1363,7 +1363,7 @@ impl Inner {
         self.runtime.swap_config(managed::without_section(&config, id));
         books.managed.remove(id);
         self.runtime.forget(id).await;
-        tracing::info!("{} was removed from the app", display_name(id));
+        tracing::info!("{} was removed from the app or the totem command", display_name(id));
         Ok(RemovedIntegrationResponse {
             id: id.to_string(),
             removed: true,

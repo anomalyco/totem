@@ -483,7 +483,7 @@ async fn a_hub_set_in_totem_toml_keeps_control_of_its_sections() {
     // The unusable saved file marks only Weather failed; the rest of the hub runs.
     let weather = api.status_of("weather").await.expect("weather reports its problem");
     assert_eq!(weather["state"], "failed");
-    assert!(weather["message"].as_str().unwrap().starts_with("The settings saved from the app could not be used"));
+    assert!(weather["message"].as_str().unwrap().starts_with("The settings saved from the app or the totem command could not be used"));
     assert_eq!(api.status_of("sun").await.unwrap()["state"], "running");
     // Removing it from the app clears it.
     let (status, _) = api.call(reqwest::Method::DELETE, "/v1/integrations/weather", None).await;

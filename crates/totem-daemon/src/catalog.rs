@@ -2551,8 +2551,9 @@ pub fn render_managed_file(id: &str, section: toml::Table, names: &BTreeMap<Stri
     }
     let body = toml::to_string(&doc).unwrap_or_default();
     format!(
-        "# Saved by the Totem app. Change it from the app, or remove this file and add the\n\
-         # same section to totem.toml to manage it there.\n{body}"
+        "# Saved by the hub when this integration was set up from the Totem app or the totem\n\
+         # command. Change it there, or remove this file and add the same section to totem.toml\n\
+         # to manage it there.\n{body}"
     )
 }
 
@@ -3695,6 +3696,25 @@ mod tests {
         for id in ["camera", "mqtt", "zigbee"] {
             assert!(walked.contains(&id), "{id} was not walked: {walked:?}");
         }
+    }
+
+    /// Integrations are added from the app and from the command line alike, and the hub
+    /// cannot tell which: the saved file never says only the app saved it.
+    #[test]
+    fn the_saved_file_names_both_ways_it_is_written() {
+        let section = build_section("sun", &check("sun", sample("sun")).unwrap(), &BTreeMap::new(), true, &ctx(false)).unwrap();
+        let file = render_managed_file("sun", section, &BTreeMap::new());
+        let header: Vec<&str> = file.lines().take_while(|line| line.starts_with('#')).collect();
+        assert_eq!(
+            header,
+            [
+                "# Saved by the hub when this integration was set up from the Totem app or the totem",
+                "# command. Change it there, or remove this file and add the same section to totem.toml",
+                "# to manage it there.",
+            ]
+        );
+        assert!(crate::managed::problem_text(&crate::config::ConfigError::Validation("x".into()))
+            .starts_with("The settings saved from the app or the totem command could not be used"));
     }
 
     #[test]

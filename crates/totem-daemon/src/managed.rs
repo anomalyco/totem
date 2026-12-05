@@ -260,7 +260,7 @@ where
 pub fn problem_text(err: &ConfigError) -> String {
     let explanation = crate::config_report::explain(err);
     format!(
-        "The settings saved from the app could not be used: {}",
+        "The settings saved from the app or the totem command could not be used: {}",
         explanation.problem
     )
 }
@@ -286,7 +286,7 @@ pub fn read_files(data_dir: &Path) -> Vec<(String, String)> {
             Ok(raw) => files.push((id.to_string(), raw)),
             Err(err) => {
                 tracing::warn!(
-                    "Could not read the settings saved from the app for {}: {}",
+                    "Could not read the settings saved from the app or the totem command for {}: {}",
                     crate::integrations::display_name(id),
                     crate::access::plain_io(&err)
                 );
@@ -306,7 +306,7 @@ pub fn merge_managed(base: &DaemonConfig) -> MergeReport {
     );
     for id in &report.shadowed {
         tracing::info!(
-            "{} is set in totem.toml, so the settings saved from the app are not used.",
+            "{} is set in totem.toml, so the settings saved from the app or the totem command are not used.",
             crate::integrations::display_name(id)
         );
     }
@@ -407,7 +407,7 @@ mod tests {
             let entry = &report.managed[id];
             assert!(!entry.enabled, "{id}");
             let problem = entry.problem.as_deref().unwrap_or_default();
-            assert!(problem.starts_with("The settings saved from the app could not be used"), "{id}: {problem}");
+            assert!(problem.starts_with("The settings saved from the app or the totem command could not be used"), "{id}: {problem}");
             assert!(!problem.contains("plain-text-key"));
         }
         assert!(report.config.mqtt.is_none());

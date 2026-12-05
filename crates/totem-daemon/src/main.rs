@@ -779,7 +779,7 @@ fn run_check(flag: Option<&Path>) -> CliResult {
         println!("Integrations that will start ({}):", starting.len());
         for id in starting {
             if report.managed.contains_key(id) {
-                println!("  {} (added from the app)", display_name(id));
+                println!("  {} (added from the app or the totem command)", display_name(id));
             } else {
                 println!("  {}", display_name(id));
             }
@@ -792,20 +792,20 @@ fn run_check(flag: Option<&Path>) -> CliResult {
         .map(|(id, _)| display_name(id))
         .collect();
     if !turned_off.is_empty() {
-        println!("Added from the app but turned off: {}", turned_off.join(", "));
+        println!("Added from the app or the totem command, but turned off: {}", turned_off.join(", "));
     }
     for (id, entry) in &report.managed {
         if let Some(problem) = &entry.problem {
             println!("  Problem   {}: {problem}", display_name(id));
             println!(
-                "            Fix: change or remove it in the app, or delete {}",
+                "            Fix: change or remove it in the app or with totem integrations, or delete {}",
                 totem_daemon::managed::managed_file(&config.daemon.data_dir, id).display()
             );
         }
     }
     for id in &report.shadowed {
         println!(
-            "  Note      {} is set in totem.toml, so the settings saved from the app are not used.",
+            "  Note      {} is set in totem.toml, so the settings saved from the app or the totem command are not used.",
             display_name(id)
         );
     }
