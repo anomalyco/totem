@@ -876,6 +876,18 @@ fn project_readings(facts: &Facts<'_>, p: &mut Projection, lead: bool) {
                 p.part(format!("{}°", number_text(degrees)));
             }
         }
+        // A polar day or night: the sun neither sets nor rises in the next day.
+        let today = match facts.str("sun", "today") {
+            Some("no_sunset") => Some("no sunset today"),
+            Some("no_sunrise") => Some("no sunrise today"),
+            _ => None,
+        };
+        if let Some(today) = today {
+            p.set("today", sentence_word(today));
+            if lead {
+                p.part(today.to_owned());
+            }
+        }
     }
     if let Some(lux) = facts.num("illuminance", "lux") {
         p.set("illuminance_lux", lux);
@@ -1452,6 +1464,19 @@ mod tests {
             )],
         );
         assert_eq!(down.summary, "Below the horizon, -13°");
+
+        // Far enough north or south, the sun can stay up or down all day: said in words.
+        let midnight_sun = device(
+            &sun,
+            &[("sun", json!({"elevation": 22.47, "azimuth": 10.0, "above_horizon": true, "today": "no_sunset"}))],
+        );
+        assert_eq!(midnight_sun.summary, "Above the horizon, 22°, no sunset today");
+        assert_eq!(midnight_sun.state.get("today"), Some(&json!("No sunset today")));
+        let polar_night = device(
+            &sun,
+            &[("sun", json!({"elevation": -22.41, "azimuth": 10.0, "above_horizon": false, "today": "no_sunrise"}))],
+        );
+        assert_eq!(polar_night.summary, "Below the horizon, -22°, no sunrise today");
 
         assert_eq!(device(&sun, &[]).summary, NO_DATA);
     }
