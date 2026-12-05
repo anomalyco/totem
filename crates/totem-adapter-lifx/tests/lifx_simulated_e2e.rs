@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use serde_json::json;
 use tokio::net::UdpSocket;
+use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 
 use totem_adapter_lifx::packet::{
@@ -24,7 +25,7 @@ use totem_adapter_lifx::schemas::color;
 use totem_adapter_lifx::{LifxAdapter, LifxAdapterConfig};
 use totem_adapter_sdk::schemas::{brightness, color_temp, switch};
 use totem_adapter_sdk::TestHarness;
-use totem_core::{PrincipalId, PrincipalKind, SubscriberClass};
+use totem_core::{Event, PrincipalId, PrincipalKind, SchemaName, SubscriberClass};
 
 /// A synthetic device address in LIFX's vendor range; no real device is addressed.
 const DEVICE_MAC: MacAddress = MacAddress::new([0xd0, 0x73, 0xd5, 0x00, 0x00, 0x01]);
@@ -56,9 +57,46 @@ struct DeviceState {
     zones: BTreeMap<u8, Hsbk>,
 }
 
+/// Which reply the fake device holds back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldTarget {
+    /// The reply to the next `GetColor` (a refresh query).
+    RefreshReply,
+    /// The reply to the next `SetPower` (a command).
+    PowerReply,
+}
+
+/// Where the fake device is in holding back one reply.
+///
+/// This is how a test forces an answer to reach the adapter only after the reply that confirms a
+/// later command: the device reads its state when the held message arrives and keeps the answer.
+/// A held refresh reply is sent straight after the reply to the next `SetPower`; a held `SetPower`
+/// reply is sent when the test calls [`FakeDevice::release`]. Ordering is decided by the device
+/// and the test, never by a timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldStage {
+    /// Every message is answered at once.
+    Idle,
+    /// The next message of the target kind will be answered late.
+    Armed(HoldTarget),
+    /// An answer describing the state at that moment is held back.
+    Holding,
+    /// The held answer was sent.
+    Released,
+}
+
+struct Hold {
+    stage: HoldStage,
+    target: Option<HoldTarget>,
+    reply: Option<(Vec<u8>, SocketAddr)>,
+}
+
 struct FakeDevice {
     addr: SocketAddr,
     state: Arc<Mutex<DeviceState>>,
+    hold: Arc<Mutex<Hold>>,
+    stage_tx: watch::Sender<HoldStage>,
+    release: Arc<Notify>,
     task: JoinHandle<()>,
 }
 
@@ -78,12 +116,34 @@ impl FakeDevice {
             zones,
         }));
         let loop_state = Arc::clone(&state);
+        let hold = Arc::new(Mutex::new(Hold {
+            stage: HoldStage::Idle,
+            target: None,
+            reply: None,
+        }));
+        let loop_hold = Arc::clone(&hold);
+        let (stage_tx, _) = watch::channel(HoldStage::Idle);
+        let loop_stage_tx = stage_tx.clone();
+        let release = Arc::new(Notify::new());
+        let loop_release = Arc::clone(&release);
 
         let task = tokio::spawn(async move {
             let mut buffer = vec![0u8; MAX_DATAGRAM_LEN];
             loop {
-                let Ok((len, from)) = socket.recv_from(&mut buffer).await else {
-                    break;
+                let (len, from) = tokio::select! {
+                    received = socket.recv_from(&mut buffer) => match received {
+                        Ok(received) => received,
+                        Err(_) => break,
+                    },
+                    () = loop_release.notified() => {
+                        let held = loop_hold.lock().reply.take();
+                        if let Some((late, to)) = held {
+                            let _ = socket.send_to(&late, to).await;
+                            loop_hold.lock().stage = HoldStage::Released;
+                            loop_stage_tx.send_replace(HoldStage::Released);
+                        }
+                        continue;
+                    }
                 };
                 let Some(bytes) = buffer.get(..len) else {
                     continue;
@@ -221,11 +281,74 @@ impl FakeDevice {
                 let Ok(bytes) = encode_packet_vec(&header, &payload) else {
                     continue;
                 };
+
+                let target = match decoded.header.message_type {
+                    MessageType::GetColor => Some(HoldTarget::RefreshReply),
+                    MessageType::SetPower => Some(HoldTarget::PowerReply),
+                    _ => None,
+                };
+                let mut late = None;
+                {
+                    let mut hold = loop_hold.lock();
+                    match (hold.stage, target) {
+                        (HoldStage::Armed(armed), Some(target)) if armed == target => {
+                            hold.stage = HoldStage::Holding;
+                            hold.reply = Some((bytes, from));
+                            loop_stage_tx.send_replace(HoldStage::Holding);
+                            continue;
+                        }
+                        (HoldStage::Holding, Some(HoldTarget::PowerReply))
+                            if hold.target == Some(HoldTarget::RefreshReply) =>
+                        {
+                            hold.stage = HoldStage::Released;
+                            late = hold.reply.take();
+                        }
+                        _ => {}
+                    }
+                }
                 let _ = socket.send_to(&bytes, from).await;
+                if let Some((late, to)) = late {
+                    let _ = socket.send_to(&late, to).await;
+                    loop_stage_tx.send_replace(HoldStage::Released);
+                }
             }
         });
 
-        Self { addr, state, task }
+        Self {
+            addr,
+            state,
+            hold,
+            stage_tx,
+            release,
+            task,
+        }
+    }
+
+    /// Makes the device answer the next message of `target` late (see [`HoldStage`]).
+    fn hold_next(&self, target: HoldTarget) {
+        let mut hold = self.hold.lock();
+        hold.stage = HoldStage::Armed(target);
+        hold.target = Some(target);
+        hold.reply = None;
+        self.stage_tx.send_replace(hold.stage);
+    }
+
+    /// Sends a held `SetPower` reply now.
+    fn release(&self) {
+        self.release.notify_one();
+    }
+
+    /// Waits, bounded, until the hold reaches `stage`.
+    async fn reached(&self, stage: HoldStage) {
+        let mut rx = self.stage_tx.subscribe();
+        tokio::time::timeout(Duration::from_secs(3), rx.wait_for(|now| *now == stage))
+            .await
+            .unwrap_or_else(|_| panic!("the fake device never reached {stage:?}"))
+            .expect("the fake device is running");
+    }
+
+    fn set_brightness(&self, brightness: u16) {
+        self.state.lock().hsbk.brightness = brightness;
     }
 
     fn snapshot(&self) -> DeviceState {
@@ -480,5 +603,143 @@ async fn an_ungranted_principal_cannot_switch_the_light() {
     harness
         .assert_request_denied(&stranger, DEVICE_PATH, switch(), json!({ "on": false }))
         .await;
+    harness.shutdown();
+}
+
+/// Awaits the next fact of `schema` on the device's path that satisfies `wanted`, within one
+/// bounded wait. Facts that do not satisfy it are consumed.
+async fn next_fact_where(
+    harness: &TestHarness,
+    schema: SchemaName,
+    wanted: impl Fn(&Event) -> bool,
+) -> Event {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let fact = harness
+            .next_fact_matching(DEVICE_PATH, schema.clone(), left)
+            .await
+            .expect("the awaited fact");
+        if wanted(&fact) {
+            return fact;
+        }
+    }
+}
+
+/// Boots against a device refreshed every `refresh`, and waits until the start-up state (`on`)
+/// has been published.
+async fn boot_refreshing(refresh: Duration) -> (TestHarness, LifxAdapter, FakeDevice) {
+    let device = FakeDevice::start_with(FakeDeviceConfig::default()).await;
+    let harness = TestHarness::new();
+    let adapter = LifxAdapter::build(
+        config(&device)
+            .with_request_budget(Duration::from_secs(2), 0)
+            .with_intervals(Duration::from_secs(30), refresh),
+    )
+    .expect("adapter builds");
+    harness
+        .mount_app(adapter.app())
+        .await
+        .expect("adapter becomes ready");
+    adapter
+        .wait_discovered()
+        .await
+        .expect("the fake device is discovered");
+    let start_up = harness
+        .next_fact_matching(DEVICE_PATH, switch(), Duration::from_secs(3))
+        .await
+        .expect("the start-up switch fact");
+    assert_eq!(start_up.payload["on"], json!(true));
+    (harness, adapter, device)
+}
+
+/// Waits until a refresh reply carrying `raw` brightness has been published. The receive loop
+/// handles datagrams in the order they arrive, so every datagram the device sent before that
+/// reply has been handled by then.
+async fn wait_until_handled_through(harness: &TestHarness, device: &FakeDevice, raw: u16) {
+    device.set_brightness(raw);
+    let expected = f64::from(raw) / 65_535.0;
+    next_fact_where(harness, brightness(), |fact| {
+        fact.payload["level"]
+            .as_f64()
+            .is_some_and(|level| (level - expected).abs() <= 0.001)
+    })
+    .await;
+}
+
+/// Every switch fact still queued for the device, oldest first.
+async fn queued_switch_facts(harness: &TestHarness) -> Vec<serde_json::Value> {
+    let mut published = Vec::new();
+    while let Ok(fact) = harness
+        .next_fact_matching(DEVICE_PATH, switch(), Duration::ZERO)
+        .await
+    {
+        published.push(fact.payload["on"].clone());
+    }
+    published
+}
+
+/// A refresh query goes out before a command, and its reply (still `on`) reaches the adapter only
+/// after the reply that confirmed `off`. That late reply describes the light before the command;
+/// publishing it would show the light bouncing back on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refresh_reply_requested_before_a_command_never_overwrites_its_confirmation() {
+    // Refreshes every 20ms, so one is in flight whenever a command goes out.
+    let (harness, _adapter, device) = boot_refreshing(Duration::from_millis(20)).await;
+
+    device.hold_next(HoldTarget::RefreshReply);
+    device.reached(HoldStage::Holding).await;
+
+    let response = harness
+        .request(DEVICE_PATH, switch(), json!({ "on": false }))
+        .await
+        .expect("a correlated response");
+    assert_eq!(response.payload["on"], json!(false));
+
+    device.reached(HoldStage::Released).await;
+    wait_until_handled_through(&harness, &device, 50_000).await;
+
+    let published = queued_switch_facts(&harness).await;
+    assert!(!published.is_empty(), "the confirmation was published");
+    assert!(
+        published.iter().all(|on| *on == json!(false)),
+        "after the confirmed off the light was published as {published:?}"
+    );
+    assert_eq!(device.snapshot().power, 0);
+    harness.shutdown();
+}
+
+/// Two switch commands race: the device answers the newer one (`on`) first and the older one
+/// (`off`) last. The light is on; publishing the older answer last would show it off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_older_of_two_racing_commands_never_has_the_last_word() {
+    // No refresh during the test, so every switch fact comes from a command reply.
+    let (harness, _adapter, device) = boot_refreshing(Duration::from_secs(30)).await;
+
+    device.hold_next(HoldTarget::PowerReply);
+    let older = harness.request(DEVICE_PATH, switch(), json!({ "on": false }));
+    let newer_then_release = async {
+        device.reached(HoldStage::Holding).await;
+        let newer = harness
+            .request(DEVICE_PATH, switch(), json!({ "on": true }))
+            .await
+            .expect("the newer command is answered");
+        // The newer command is confirmed and published; only now does the older answer arrive.
+        device.release();
+        newer
+    };
+    let (older, newer) = tokio::join!(older, newer_then_release);
+    assert_eq!(newer.payload["on"], json!(true));
+    // The older Request is answered once its late reply has been handled.
+    older.expect("the older command is answered");
+    device.reached(HoldStage::Released).await;
+
+    let published = queued_switch_facts(&harness).await;
+    assert_eq!(
+        published.last(),
+        Some(&json!(true)),
+        "the light is on, yet the switch facts published were {published:?}"
+    );
+    assert_eq!(device.snapshot().power, 65_535);
     harness.shutdown();
 }
