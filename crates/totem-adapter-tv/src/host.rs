@@ -46,13 +46,22 @@
 //! command is still answered; only its updates are withheld, and the next poll reports the
 //! television again.
 //!
+//! # Only what answered is listed
+//!
+//! A configured television is not a device until it has answered: an address where nothing
+//! answers lists nothing, and the integration reads as not working. The shell folds the
+//! configuration in at start, but publishes a television's facts, and the integration's own
+//! status, only once that television (or, for the status, any television) answered a request.
+//! A Tizen remote channel is write-only, so a Tizen television is asked for its device
+//! description at [`tizen::DEVICE_INFO_PATH`] instead.
+//!
 //! # Taint
 //!
 //! Application names, input labels and device names are written by whoever controls the
 //! television. Every fact this shell emits therefore carries `Origin::ExternalUntrusted`, so vendor
 //! text can never be laundered into trustworthy local state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -69,12 +78,12 @@ use totem_adapter_sdk::app::{
 };
 use totem_adapter_sdk::error::{SdkError, SdkResult};
 use totem_adapter_sdk::http::EgressPolicy;
-use totem_adapter_sdk::{FenceStamp, StateFence};
 use totem_adapter_sdk::pure::{AlgebraError, PureReducer, SchemaTag, ThingDelta, ThingKey};
 use totem_adapter_sdk::totem_core::{
     Adapter, AdapterContext, AdapterManifest, CoreError, Event, Origin, SafetyClass, Schema,
     SchemaName, SchemaPattern,
 };
+use totem_adapter_sdk::{FenceStamp, StateFence};
 use totem_adapter_vault::{
     is_valid_secret_name, normalize_secret_name, SecretEntry, SecretKind, SecretValue, VaultStore,
 };
@@ -545,6 +554,29 @@ struct Shell {
     /// Orders poll rounds and commands per television so an older answer is never folded in over
     /// a newer one; see the module documentation.
     fence: Mutex<StateFence>,
+    /// Which televisions have answered, and which of those are listed; see the module
+    /// documentation.
+    listing: Mutex<Listing>,
+}
+
+/// Which televisions have answered, and which are listed.
+#[derive(Debug, Default)]
+struct Listing {
+    /// Televisions that answered at least one request.
+    heard: BTreeSet<String>,
+    /// Televisions whose facts are published: those heard, from the next fold on.
+    listed: BTreeSet<String>,
+}
+
+impl Listing {
+    /// Whether a delta for `key` may be published: a television once listed, and the status once
+    /// any television is.
+    fn lists(&self, key: &ThingKey) -> bool {
+        if key.as_str() == codec::STATUS_KEY {
+            return !self.listed.is_empty();
+        }
+        codec::tv_id_of(key).is_none_or(|id| self.listed.contains(id))
+    }
 }
 
 impl Shell {
@@ -556,6 +588,12 @@ impl Shell {
     /// Locks the fence.
     fn lock_fence(&self) -> std::sync::MutexGuard<'_, StateFence> {
         self.fence.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// Records that a television answered.
+    fn hear(&self, id: &str) {
+        let mut listing = self.listing.lock().unwrap_or_else(|err| err.into_inner());
+        listing.heard.insert(id.to_owned());
     }
 
     /// The endpoint of one television.
@@ -647,6 +685,7 @@ pub fn build_tv_adapter(config: TvConfig) -> SdkResult<TvAdapter> {
         broadcast_host: config.broadcast_host.clone(),
         broadcast_port: config.broadcast_port,
         fence: Mutex::new(StateFence::new()),
+        listing: Mutex::new(Listing::default()),
     });
 
     let mut builder: AdapterAppBuilder<Arc<Shell>> =
@@ -669,22 +708,11 @@ pub fn build_tv_adapter(config: TvConfig) -> SdkResult<TvAdapter> {
         builder = builder.accept_schema(name);
     }
 
-    // Televisions and the adapter's own status exist before readiness, so a thing is declared up
-    // front rather than discovered by a poll. A dialect that reports nothing — a Tizen remote
-    // channel is write-only — would otherwise never be mounted at all.
+    // Televisions and the adapter's own status are mounted when they are first published, which
+    // is once a television answered; see the module documentation.
     for tv in &config.tvs {
-        let key = codec::tv_key(&tv.id).map_err(algebra)?;
-        builder = builder.mount_thing(
-            format!("{}/{}", config.owned_prefix, key.as_str()),
-            vec![media_player_schema_name()?, tv_schema_name()?],
-            accepted.clone(),
-        )?;
+        codec::tv_key(&tv.id).map_err(algebra)?;
     }
-    builder = builder.mount_thing(
-        format!("{}/{}", config.owned_prefix, codec::STATUS_KEY),
-        vec![status_schema_name()?],
-        Vec::new(),
-    )?;
 
     let tv_glob = format!("{}/tvs/*", config.owned_prefix);
     builder = builder
@@ -703,17 +731,7 @@ pub fn build_tv_adapter(config: TvConfig) -> SdkResult<TvAdapter> {
     builder = builder.on_init(move |runtime: AdapterRuntime<Arc<Shell>>| {
         let shell = Arc::clone(&init_shell);
         async move {
-            let configured: Vec<TvUpdate> = shell
-                .endpoints
-                .values()
-                .map(|tv| TvUpdate::Configured {
-                    id: tv.id.clone(),
-                    dialect: tv.dialect,
-                    name: tv.friendly_name.clone(),
-                    mac: tv.mac,
-                    secure: tv.secure,
-                })
-                .collect();
+            let configured: Vec<TvUpdate> = shell.endpoints.values().map(configured).collect();
             fold_and_publish(&shell, &runtime, configured).await?;
             let _ = poll_round(&shell, &runtime).await;
             Ok(())
@@ -730,6 +748,17 @@ pub fn build_tv_adapter(config: TvConfig) -> SdkResult<TvAdapter> {
         app: builder.build()?,
         config,
     })
+}
+
+/// The update that says how a television is configured.
+fn configured(tv: &TvEndpoint) -> TvUpdate {
+    TvUpdate::Configured {
+        id: tv.id.clone(),
+        dialect: tv.dialect,
+        name: tv.friendly_name.clone(),
+        mac: tv.mac,
+        secure: tv.secure,
+    }
 }
 
 /// Handles a `media_player@1` request.
@@ -750,7 +779,12 @@ async fn handle_media_request(req: RequestContext<Arc<Shell>>) -> SdkResult<Hand
         .to_owned();
 
     let stamp = shell.lock_fence().command_started(&id);
-    let updates = settle(&shell, &id, stamp, perform_all(&shell, &runtime, &id, &calls).await)?;
+    let updates = settle(
+        &shell,
+        &id,
+        stamp,
+        perform_all(&shell, &runtime, &id, &calls).await,
+    )?;
     if let Some(updates) = updates.filter(|updates| !updates.is_empty()) {
         fold_and_publish(&shell, &runtime, updates).await?;
     }
@@ -780,7 +814,12 @@ async fn handle_tv_request(req: RequestContext<Arc<Shell>>) -> SdkResult<Handler
         .to_owned();
 
     let stamp = shell.lock_fence().command_started(&id);
-    let updates = settle(&shell, &id, stamp, perform_all(&shell, &runtime, &id, &calls).await)?;
+    let updates = settle(
+        &shell,
+        &id,
+        stamp,
+        perform_all(&shell, &runtime, &id, &calls).await,
+    )?;
 
     // The thing reflects what was asked for before the next poll confirms it. This is an
     // acknowledgement of the request, not a claim about the television's state; see
@@ -922,7 +961,20 @@ async fn perform_http(
         .policy
         .check_host_only(&endpoint.host)
         .map_err(|err| SdkError::EgressDenied(err.to_string()))?;
-    let url = endpoint.http_url(path)?;
+    // A secure Tizen television serves TLS on its remote-channel port; its device description is
+    // plain HTTP on the dialect's clear port.
+    let url = if endpoint.dialect == TvDialect::Tizen && endpoint.secure {
+        let (path_only, query) = split_query(path);
+        endpoint::http_url_with_query(
+            &endpoint.host,
+            TvDialect::Tizen.default_port(),
+            path_only,
+            query,
+        )
+        .map_err(|err| SdkError::Protocol(err.to_string()))?
+    } else {
+        endpoint.http_url(path)?
+    };
 
     let mut request = match method {
         WireMethod::Get => shell.client.get(&url),
@@ -946,6 +998,7 @@ async fn perform_http(
         .send()
         .await
         .map_err(|err| SdkError::HttpTransport(err.without_url().to_string()))?;
+    shell.hear(id);
     let status = response.status().as_u16();
     let bytes = read_capped(response, MAX_RESPONSE_BYTES).await?;
     Ok((status, bytes))
@@ -1026,6 +1079,23 @@ fn read_http_reply(
                 _ => Ok(Vec::new()),
             }
         }
+        TvDialect::Tizen => {
+            if !(200..300).contains(&status) {
+                return Err(SdkError::HttpStatus {
+                    status,
+                    detail: "the television refused the request".to_owned(),
+                });
+            }
+            let info = tizen::parse_device_info(bytes).map_err(algebra)?;
+            Ok(info
+                .power
+                .map(|on| TvUpdate::Power {
+                    id: id.to_owned(),
+                    on,
+                })
+                .into_iter()
+                .collect())
+        }
         other => Err(SdkError::Protocol(format!(
             "the {other} dialect does not speak plain http"
         ))),
@@ -1052,6 +1122,7 @@ async fn run_webos(
 
     let stored = secret_for(shell, runtime, id)?;
     let (mut channel, _response) = connect(&url, shell.request_timeout).await?;
+    shell.hear(id);
 
     channel
         .send(Message::Text(
@@ -1153,6 +1224,7 @@ async fn run_tizen(
     let url = endpoint.ws_url(path, &query)?;
 
     let (mut channel, _response) = connect(&url, shell.request_timeout).await?;
+    shell.hear(id);
 
     // The channel announces itself before it accepts a key.
     let mut connected = false;
@@ -1399,26 +1471,58 @@ async fn poll_round(shell: &Arc<Shell>, runtime: &AdapterRuntime<Arc<Shell>>) ->
     if ok {
         runtime.connected();
     } else {
-        runtime.not_connected(reason.as_deref().unwrap_or("the device did not answer as expected"));
+        runtime.not_connected(
+            reason
+                .as_deref()
+                .unwrap_or("the device did not answer as expected"),
+        );
     }
 
     fold_and_publish(shell, runtime, updates).await.is_ok() && ok
 }
 
 /// Folds updates into the pure state and publishes the deltas they produced.
+///
+/// A television heard from for the first time is listed here: its configuration is folded in
+/// again first, so everything known about it is published. A delta for a television not listed
+/// yet, or the status before any television is, is not published, and the codec forgets it sent
+/// it, so it is published once the television answers.
 async fn fold_and_publish(
     shell: &Arc<Shell>,
     runtime: &AdapterRuntime<Arc<Shell>>,
-    updates: Vec<TvUpdate>,
+    mut updates: Vec<TvUpdate>,
 ) -> SdkResult<()> {
     let deltas = {
         let mut state = shell.lock_state();
+        let mut listing = shell.listing.lock().unwrap_or_else(|err| err.into_inner());
+        let newly: Vec<String> = listing.heard.difference(&listing.listed).cloned().collect();
+        for id in newly {
+            if let Some(tv) = shell.endpoints.get(&id) {
+                updates.insert(0, configured(tv));
+            }
+            listing.listed.insert(id);
+        }
         let mut all: Vec<ThingDelta> = Vec::new();
         for update in updates {
             let (next, produced) = shell.codec.step(&state, update);
             *state = next;
             all.extend(produced);
         }
+        all.retain(|delta| match delta {
+            ThingDelta::Upsert { key, schemas, .. } => {
+                let listed = listing.lists(key);
+                if !listed {
+                    for schema in schemas {
+                        state
+                            .emitted
+                            .remove(&format!("{}#{}", key.as_str(), schema.as_str()));
+                    }
+                }
+                listed
+            }
+            ThingDelta::Emit { key, .. } => listing.lists(key),
+            ThingDelta::Remove { .. } => true,
+        });
         all
     };
     publish(shell, runtime, deltas)

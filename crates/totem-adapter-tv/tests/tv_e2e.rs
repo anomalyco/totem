@@ -529,7 +529,40 @@ impl FakeTizen {
     }
 }
 
-async fn serve_tizen(stream: TcpStream, tizen: Arc<FakeTizen>) {
+/// The device description an older Tizen model serves: it says the television is there, and
+/// nothing about whether it is on.
+const TIZEN_DEVICE_INFO: &str =
+    r#"{"device":{"name":"Living Room","type":"Samsung SmartTV"},"type":"Samsung SmartTV"}"#;
+
+/// Whether a connection asks for a WebSocket, read from its request head without consuming it.
+async fn asks_for_websocket(stream: &TcpStream) -> bool {
+    let mut head = vec![0u8; 4096];
+    loop {
+        let Ok(read) = stream.peek(&mut head).await else {
+            return false;
+        };
+        let text = String::from_utf8_lossy(&head[..read]).to_ascii_lowercase();
+        if text.contains("\r\n\r\n") || read == head.len() {
+            return text.contains("upgrade: websocket");
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn serve_tizen(mut stream: TcpStream, tizen: Arc<FakeTizen>) {
+    if !asks_for_websocket(&stream).await {
+        // The device description, on the same port as the remote channel.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut head = vec![0u8; 4096];
+        let _ = stream.read(&mut head).await;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{TIZEN_DEVICE_INFO}",
+            TIZEN_DEVICE_INFO.len()
+        );
+        let _ = stream.write_all(reply.as_bytes()).await;
+        let _ = stream.shutdown().await;
+        return;
+    }
     let Ok(channel) = tokio_tungstenite::accept_async(stream).await else {
         return;
     };
@@ -1301,10 +1334,9 @@ async fn queued_levels(harness: &TestHarness) -> Vec<Value> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_poll_reply_requested_before_a_command_never_overwrites_its_confirmation() {
     let (bravia, addr) = start_fake_bravia().await;
-    let (harness, _adapter) = start_adapter(
-        config(vec![bravia_endpoint(addr)]).with_poll_interval(MIN_POLL_INTERVAL),
-    )
-    .await;
+    let (harness, _adapter) =
+        start_adapter(config(vec![bravia_endpoint(addr)]).with_poll_interval(MIN_POLL_INTERVAL))
+            .await;
     let _ = await_fact_where(
         &harness,
         TV_PATH,
@@ -1377,4 +1409,72 @@ async fn the_older_of_two_racing_commands_never_has_the_last_word() {
         "the volume is 60, yet the levels published were {levels:?}"
     );
     assert_eq!(*bravia.volume.lock().expect("volume"), 60);
+}
+
+// ---------------------------------------------------------------------------------------------
+// A television that never answers is never listed.
+// ---------------------------------------------------------------------------------------------
+
+/// A local address where nothing listens: the port was free a moment ago and is closed now.
+async fn a_closed_port() -> SocketAddr {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("a free port");
+    let addr = listener.local_addr().expect("its address");
+    drop(listener);
+    addr
+}
+
+/// Whether anything is mounted at `path`.
+fn mounted(harness: &TestHarness, path: &str) -> bool {
+    let path = totem_adapter_sdk::totem_core::Path::new(path).expect("a valid path");
+    harness.bus().paths().resolve(&path).is_some()
+}
+
+/// The integration's own `adapter.health@1` status, once it publishes one.
+async fn health_status(harness: &TestHarness) -> Value {
+    let fact = harness
+        .next_fact_matching(
+            "/tv/connection",
+            SchemaName::parse("adapter.health@1").expect("schema"),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("the integration says whether its device answers");
+    fact.payload["status"].clone()
+}
+
+/// A Samsung television at an address where nothing answers: the integration is not working, and
+/// neither the television nor a status device is listed, because neither was ever heard from.
+#[tokio::test]
+async fn a_tizen_television_that_never_answers_is_not_working_and_lists_no_device() {
+    let addr = a_closed_port().await;
+    let (harness, _adapter) = start_adapter(config(vec![tizen_endpoint(addr)])).await;
+
+    assert_eq!(health_status(&harness).await, "disconnected");
+    assert!(
+        !mounted(&harness, TV_PATH),
+        "a television nobody heard from is listed"
+    );
+    assert!(
+        !mounted(&harness, STATUS_PATH),
+        "a status device is listed for nothing heard"
+    );
+}
+
+/// The same for a Roku television: a failing poll says so, and lists nothing.
+#[tokio::test]
+async fn a_roku_television_that_never_answers_lists_no_device() {
+    let addr = a_closed_port().await;
+    let (harness, _adapter) = start_adapter(config(vec![roku_endpoint(addr)])).await;
+
+    assert_eq!(health_status(&harness).await, "disconnected");
+    assert!(
+        !mounted(&harness, TV_PATH),
+        "a television nobody heard from is listed"
+    );
+    assert!(
+        !mounted(&harness, STATUS_PATH),
+        "a status device is listed for nothing heard"
+    );
 }

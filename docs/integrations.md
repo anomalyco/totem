@@ -1259,7 +1259,8 @@ device** for each one after the first. The configuration file below is the alter
 **You need:** each TV's address and brand. LG and Samsung TVs ask you to accept the hub on the TV
 screen the first time; Sony needs a pre-shared key.
 
-**Devices that appear:** each TV as a media player with power, volume, input and playback.
+**Devices that appear:** each TV as a media player with power, volume, input and playback, once
+it has answered. A TV that does not answer is not listed, and Smart TVs shows as not working.
 
 ```toml
 [tv]

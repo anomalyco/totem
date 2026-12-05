@@ -44,6 +44,13 @@ use super::endpoint;
 /// WebSocket path a Samsung Tizen television serves its remote channel on.
 pub const REMOTE_CONTROL_PATH: &str = "/api/v2/channels/samsung.remote.control";
 
+/// HTTP path a Samsung Tizen television answers with its device description, on the same port as
+/// its remote channel. Reading it opens no remote channel, so it never asks the viewer anything.
+pub const DEVICE_INFO_PATH: &str = "/api/v2/";
+
+/// Largest device description accepted, in bytes.
+pub const MAX_DEVICE_INFO_BYTES: usize = 64 * 1024;
+
 /// Name this adapter announces itself as, before base64 encoding.
 pub const DEFAULT_REMOTE_NAME: &str = "Totem";
 
@@ -367,6 +374,54 @@ pub fn parse_message(text: &str) -> Result<TizenMessage, AlgebraError> {
             event: clean_text(other),
         },
     })
+}
+
+/// What a Tizen television says about itself at [`DEVICE_INFO_PATH`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TizenDeviceInfo {
+    /// Whether the panel is on, when the model reports `device.PowerState` (`on` or `standby`).
+    pub power: Option<bool>,
+}
+
+/// Reads the device description a Tizen television serves at [`DEVICE_INFO_PATH`].
+///
+/// Only the power state is kept; older models do not report it, and then the answer still says
+/// the television is there.
+///
+/// # Errors
+///
+/// [`AlgebraError::Decode`] when the body is over [`MAX_DEVICE_INFO_BYTES`] or is not a JSON
+/// object.
+///
+/// # Example
+///
+/// ```
+/// use totem_adapter_tv::tizen;
+///
+/// let info = tizen::parse_device_info(br#"{"device":{"PowerState":"standby"}}"#)?;
+/// assert_eq!(info.power, Some(false));
+/// # Ok::<(), totem_adapter_sdk::pure::AlgebraError>(())
+/// ```
+pub fn parse_device_info(bytes: &[u8]) -> Result<TizenDeviceInfo, AlgebraError> {
+    if bytes.len() > MAX_DEVICE_INFO_BYTES {
+        return Err(decode("device description is over the length cap"));
+    }
+    let value: Value = serde_json::from_slice(bytes).map_err(|err| AlgebraError::Decode {
+        message: err.to_string(),
+    })?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| decode("device description is not a json object"))?;
+    let power = object
+        .get("device")
+        .and_then(|device| device.get("PowerState"))
+        .and_then(Value::as_str)
+        .and_then(|state| match state.to_ascii_lowercase().as_str() {
+            "on" => Some(true),
+            "standby" | "off" => Some(false),
+            _ => None,
+        });
+    Ok(TizenDeviceInfo { power })
 }
 
 /// Validates a pairing token before it is written into a URL.
