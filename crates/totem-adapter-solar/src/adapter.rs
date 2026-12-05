@@ -569,10 +569,9 @@ impl Link {
             .as_ref()
             .ok_or_else(|| SdkError::Protocol("no HTTP client for this dialect".to_string()))?;
         let url = format!("{}{}", self.base_url, path);
-        // The response is re-encoded rather than handed over raw: the codec parses JSON either
-        // way, and this keeps the shell free of any HTTP client type of its own.
-        let document: serde_json::Value = client.get_json(&url).await?;
-        Ok(serde_json::to_vec(&document).unwrap_or_else(|_| b"null".to_vec()))
+        // The body is handed over as it came: the codec parses it, so an answer that is not
+        // what the type entered gives (a web page) reads as that, not as no answer.
+        client.get_bytes(&url).await
     }
 
     /// Performs one Modbus Read Holding Registers exchange on an open connection.
@@ -799,7 +798,10 @@ impl Shared {
 
         match failure {
             None => {
-                rt.connected();
+                match self.codec.answered_otherwise(&self.state.lock()) {
+                    Some(sentence) => rt.answered_otherwise(sentence),
+                    None => rt.connected(),
+                }
                 true
             }
             Some(reason) => {
@@ -952,6 +954,9 @@ pub fn build_solar_adapter_with_vault(
         .on_init(move |rt| {
             let shared = Arc::clone(&init_shared);
             async move {
+                // The device the person entered exists from the start, under the name they
+                // gave it, whether or not it answers.
+                shared.apply_effects(&rt, shared.codec.entered_mounts());
                 // A device that is offline at start-up must not stop the adapter from becoming
                 // ready: the poll loop retries with backoff and the operator sees a diagnostic.
                 if !shared.poll_once(&rt).await {

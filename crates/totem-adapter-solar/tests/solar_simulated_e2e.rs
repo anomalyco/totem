@@ -635,3 +635,59 @@ async fn a_device_that_is_not_there_does_not_stop_the_adapter_becoming_ready() {
         .await
         .expect("the adapter must become ready even with no device");
 }
+
+/// Whether a device is listed at `path` on the harness's hub.
+fn listed(harness: &TestHarness, path: &str) -> bool {
+    let path = totem_adapter_sdk::totem_core::Path::new(path).expect("a path");
+    harness.bus().paths().resolve(&path).is_some()
+}
+
+#[tokio::test]
+async fn an_entered_device_is_listed_before_it_answers_with_the_reading_its_type_always_has() {
+    for (dialect, path) in [
+        (SolarDialect::Envoy, "/solar-sim/production"),
+        (SolarDialect::SunSpec, "/solar-sim/production"),
+        (SolarDialect::Dsmr, "/solar-sim/grid-import"),
+    ] {
+        let config = sim_config(dialect, 1).with_request_timeout(Duration::from_millis(250));
+        let app = build_solar_adapter(config).expect("build the adapter");
+        let harness = TestHarness::new();
+        let _handle = harness.mount_app(app).await.expect("mount the adapter");
+        assert!(listed(&harness, path), "{dialect:?}: {path} is listed before it answers");
+    }
+}
+
+#[tokio::test]
+async fn a_device_that_answers_as_another_type_says_so_in_its_status() {
+    // Something answers at the address, but not as an Envoy: a web page.
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("local address").port();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let _ = read_http_request(&mut stream).await;
+            let body = "<html>router</html>";
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+        }
+    });
+    let config = sim_config(SolarDialect::Envoy, port).with_scheme("http");
+    let app = build_solar_adapter(config).expect("build the adapter");
+    let harness = TestHarness::new();
+    let _handle = harness.mount_app(app).await.expect("mount the adapter");
+
+    let health = harness
+        .next_fact_matching("/solar-sim/connection", SchemaName::adapter_health(), Duration::from_secs(5))
+        .await
+        .expect("a status after the first poll");
+    assert_eq!(health.payload["status"], json!("degraded"), "{}", health.payload);
+    assert_eq!(
+        health.payload["reason"],
+        json!("It answered, but not as an Enphase Envoy: check its type in the integration's settings")
+    );
+    server.abort();
+}

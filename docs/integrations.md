@@ -928,7 +928,11 @@ is the alternative.
 the vault.
 
 **Devices that appear:** power and energy readings for production, consumption and the grid,
-and battery level where there is one.
+and battery level where there is one. From the moment a device is added, before it answers, it
+is listed with the reading every device of its type has: production for an Envoy or an
+inverter, what is taken from the grid for a smart meter reader. Its other readings follow when
+it answers. A device that answers but not as the type chosen says so on the integration's
+status line.
 
 ```toml
 [solar]

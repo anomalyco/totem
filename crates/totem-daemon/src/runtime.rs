@@ -5587,6 +5587,7 @@ async fn start_solar_adapters(
     let vault = vault_store
         .cloned()
         .unwrap_or_else(|| Arc::new(VaultStore::in_memory()));
+    let mut started = Vec::new();
     for device in &section.devices {
         let dialect = match device.dialect.trim() {
             "envoy" => SolarDialect::Envoy,
@@ -5648,6 +5649,11 @@ async fn start_solar_adapters(
             .map_err(|err| adapter_failed("solar", err))?;
         let principal =
             start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+        started.push((principal, app));
+    }
+    // Every device is started before any is waited for, so each one the person entered is
+    // listed at once, not only after the ones before it have answered or given up.
+    for (principal, app) in started {
         wait_adapter_ready(
             supervisor,
             &principal,

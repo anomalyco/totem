@@ -428,6 +428,12 @@ impl HttpClient {
             .await
     }
 
+    /// Sends an HTTP `GET` request and returns the capped response body as it came, for a
+    /// caller that tells a device answering with something else apart from one not answering.
+    pub async fn get_bytes(&self, url: &str) -> SdkResult<Vec<u8>> {
+        self.request_bytes::<()>(Method::GET, url, None, None).await
+    }
+
     /// Sends an HTTP `POST` request with a JSON body and deserializes the JSON response.
     pub async fn post_json<B: Serialize, T: DeserializeOwned>(
         &self,

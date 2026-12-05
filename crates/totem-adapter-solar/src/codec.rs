@@ -457,6 +457,9 @@ pub struct SolarState {
     pub scan: SunSpecScan,
     /// Device identity, once a device has told us.
     pub identity: Option<DeviceIdentity>,
+    /// Whether the last answer was not one the type entered gives (a web page where an Envoy
+    /// was entered, a unit without the SunSpec signature, bytes that are not a meter telegram).
+    pub answered_otherwise: bool,
 }
 
 /// One input the shell hands to the codec.
@@ -689,9 +692,59 @@ impl SolarCodec {
             .collect()
     }
 
+    /// The device the person entered, mounted before it answers so it is listed at once: the
+    /// reading every device of its type has (what an inverter or gateway produces, what a meter
+    /// takes from the grid). Its other readings follow when it answers.
+    #[must_use]
+    pub fn entered_mounts(&self) -> Vec<SolarEffect> {
+        let channel = match self.dialect {
+            SolarDialect::Envoy | SolarDialect::SunSpec => SolarChannel::Production,
+            SolarDialect::Dsmr => SolarChannel::GridImport,
+        };
+        channel_key(channel)
+            .map(|key| SolarEffect::MountThing { key, emitted: tags(channel.emitted_tags()) })
+            .into_iter()
+            .collect()
+    }
+
+    /// What the device answered as, in one sentence starting with "It", when its answer is not
+    /// one the type it was entered as gives.
+    #[must_use]
+    pub fn answered_otherwise(&self, state: &SolarState) -> Option<String> {
+        let entered = match self.dialect {
+            SolarDialect::Envoy => "an Enphase Envoy",
+            SolarDialect::SunSpec => "a SunSpec inverter",
+            SolarDialect::Dsmr => "a smart meter reader",
+        };
+        state.answered_otherwise.then(|| {
+            format!("It answered, but not as {entered}: check its type in the integration's settings")
+        })
+    }
+
     /// Folds one input into the next state and the effects it implies.
     #[must_use]
     pub fn reduce(&self, state: &SolarState, input: SolarInput) -> (SolarState, Vec<SolarEffect>) {
+        let (mut next, effects) = self.fold(state, input);
+        let unlike = effects.iter().any(|effect| {
+            matches!(
+                effect,
+                SolarEffect::Diagnostic {
+                    code: "envoy_production_unusable"
+                        | "sunspec_signature_missing"
+                        | "dsmr_telegram_unusable",
+                    ..
+                }
+            )
+        });
+        if unlike {
+            next.answered_otherwise = true;
+        } else if effects.iter().any(|effect| matches!(effect, SolarEffect::EmitFact { .. })) {
+            next.answered_otherwise = false;
+        }
+        (next, effects)
+    }
+
+    fn fold(&self, state: &SolarState, input: SolarInput) -> (SolarState, Vec<SolarEffect>) {
         let mut next = state.clone();
         match input {
             SolarInput::EnvoyProduction { body } => {
