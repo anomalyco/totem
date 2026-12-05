@@ -1805,9 +1805,14 @@ fn check_secret(field: &FieldSpec, value: &Value) -> Result<Zeroizing<String>, F
     }
     if field.key == "setup_code" {
         // Taken as printed on the accessory (`482-91-375`) or as typed without the dashes.
-        return setup_code(text).map(Zeroizing::new).ok_or_else(|| {
+        let code = setup_code(text).ok_or_else(|| {
             FieldError::invalid(field.key, "Enter the 8-digit setup code, like 482-91-375 or 48291375.")
-        });
+        })?;
+        // A sample code from the documentation, or one digit repeated, is never an accessory's.
+        if totem_adapter_setup::flows::is_sample_setup_code(&code) {
+            return Err(FieldError::invalid(field.key, SAMPLE_SETUP_CODE_MESSAGE));
+        }
+        return Ok(Zeroizing::new(code));
     }
     // Checked now, with the rule the Tuya integration reads it by, so a key it cannot use is
     // never saved.
@@ -1816,6 +1821,10 @@ fn check_secret(field: &FieldSpec, value: &Value) -> Result<Zeroizing<String>, F
     }
     Ok(Zeroizing::new(text.to_string()))
 }
+
+/// Shown for a setup code no accessory has.
+pub const SAMPLE_SETUP_CODE_MESSAGE: &str = "That is a sample code from the documentation, not one an \
+     accessory has. Enter the setup code printed on the accessory or its box.";
 
 /// Shown for a Tuya local key the integration could not use.
 const TUYA_LOCAL_KEY_MESSAGE: &str =
@@ -3748,6 +3757,14 @@ mod tests {
         assert_eq!(check("tplink", lamp).unwrap_err().message, "Enter the TP-Link account email too.");
         let door = json!({"devices": [{"name": "Door", "host": "192.168.1.98", "backend": "reolink", "password": "pw"}]});
         assert_eq!(check("frigate", door).unwrap_err().message, "Enter the user name too.");
+    }
+
+    #[test]
+    fn a_sample_setup_code_is_refused_and_says_why() {
+        for sample in ["123-45-678", "031-45-154", "111-11-111", "12345678"] {
+            let refused = check("homekit_controller", json!({"host":"192.168.1.60","port":5001,"setup_code": sample}));
+            assert_eq!(refused.unwrap_err().message, SAMPLE_SETUP_CODE_MESSAGE, "{sample:?}");
+        }
     }
 
     #[test]

@@ -42,6 +42,16 @@ pub fn category_label(category: &str) -> &str {
 
 /// The catalog entries whose name, id, category or summary hold every word.
 pub fn search<'a>(catalog: &'a [CatalogEntry], words: &[String]) -> Vec<&'a CatalogEntry> {
+    // The words name one integration exactly, by id or by name: that one, not every integration
+    // whose description mentions it.
+    let query = find::normalize(&words.join(" "));
+    let exact: Vec<&CatalogEntry> = catalog
+        .iter()
+        .filter(|entry| find::normalize(&entry.id) == query || find::normalize(&entry.name) == query)
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
     let wanted: Vec<String> = words
         .iter()
         .flat_map(|w| find::normalize(w).split(' ').map(str::to_owned).collect::<Vec<_>>())
@@ -729,6 +739,26 @@ mod tests {
                 field("password", FieldKind::Secret, false),
             ],
         )
+    }
+
+    #[test]
+    fn an_integration_named_exactly_is_the_one_found_not_those_that_mention_it() {
+        let esphome = entry("esphome", "ESPHome", Vec::new());
+        let mut ble = entry("ble", "Bluetooth sensors", Vec::new());
+        ble.summary = "Bluetooth sensors heard by the hub or an ESPHome proxy.".into();
+        let mut ev = entry("ev", "EV chargers", Vec::new());
+        ev.summary = "OpenEVSE chargers.".into();
+        let mut calendar = entry("calendar", "Calendar", Vec::new());
+        calendar.summary = "Events from a calendar.".into();
+        let all = [esphome, ble, ev, calendar];
+        for words in [&["esphome"][..], &["ESPHome"], &["ev"]] {
+            let words: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+            let found: Vec<&str> = search(&all, &words).iter().map(|e| e.id.as_str()).collect();
+            assert_eq!(found.len(), 1, "{words:?} found {found:?}");
+        }
+        // A word that names none of them still finds every one that mentions it.
+        let found = search(&all, &["bluetooth".to_owned()]);
+        assert_eq!(found.len(), 1);
     }
 
     #[test]

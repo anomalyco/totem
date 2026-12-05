@@ -3833,6 +3833,13 @@ pub fn validate_setup_code(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `code` (as `XXX-XX-XXX`) is one no accessory has: a sample code from the HomeKit
+/// documentation, or one digit repeated.
+pub fn is_sample_setup_code(code: &str) -> bool {
+    let digits: Vec<u8> = code.bytes().filter(u8::is_ascii_digit).collect();
+    PROHIBITED_SETUP_CODES.contains(&code) || digits.first().is_some_and(|first| digits.iter().all(|d| d == first))
+}
+
 /// Validates printable ASCII text of bounded length.
 pub fn validate_printable_ascii(
     field_name: &str,
