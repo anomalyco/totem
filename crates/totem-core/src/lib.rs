@@ -22,7 +22,7 @@ pub mod schema;
 
 pub use adapter::{
     Adapter, AdapterContext, AdapterHandle, AdapterHealth, AdapterManifest, AdapterStatus, Flow,
-    PrincipalSession, Supervisor,
+    PrincipalSession, Supervisor, ADAPTER_PANIC_REASON,
 };
 pub use bus::{
     EventBus, Subscription, MAX_PENDING_ASKS_PER_PRINCIPAL, MAX_PENDING_REQUESTS_PER_PRINCIPAL,
