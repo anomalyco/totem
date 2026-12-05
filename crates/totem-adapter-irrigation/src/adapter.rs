@@ -730,7 +730,7 @@ impl Shared {
                     payload,
                 } => {
                     if !self.fence.lock().is_current(key.as_str(), stamp) {
-                        tracing::debug!(key = %key.as_str(), "dropping a irrigation poll answer older than a command");
+                        tracing::debug!(key = %key.as_str(), "dropping a stale poll answer");
                         continue;
                     }
                     let path = self.bus_path(&key);
