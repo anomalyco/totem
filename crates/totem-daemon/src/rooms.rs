@@ -92,6 +92,36 @@ pub(crate) fn set_layout(rooms: &mut RoomsConfig, layout: &HomeLayout) {
     rooms.device_names = layout.device_names.clone();
 }
 
+/// Carries what the person set for devices renamed in their integration's settings: each of
+/// `paths` (the integration's devices) with a segment named `from` in `renames` is the same
+/// device at the path with `to` instead, so its room and the name the person gave it move
+/// there. Returns whether anything moved.
+pub(crate) fn carry_renamed(layout: &mut HomeLayout, paths: &[String], renames: &[(String, String)]) -> bool {
+    let mut moved = false;
+    for path in paths {
+        let mut renamed = path.clone();
+        for (from, to) in renames {
+            renamed = renamed
+                .split('/')
+                .map(|segment| if segment == from { to.as_str() } else { segment })
+                .collect::<Vec<_>>()
+                .join("/");
+        }
+        if renamed == *path {
+            continue;
+        }
+        if let Some(room) = layout.device_rooms.remove(path) {
+            layout.device_rooms.entry(renamed.clone()).or_insert(room);
+            moved = true;
+        }
+        if let Some(name) = layout.device_names.remove(path) {
+            layout.device_names.entry(renamed).or_insert(name);
+            moved = true;
+        }
+    }
+    moved
+}
+
 /// The hub's rooms: kept in the configuration tree, published as `home.layout@1`.
 pub(crate) struct HubRooms {
     store: Arc<ConfigStore>,
@@ -295,6 +325,31 @@ impl Adapter for HomeLayoutAdapter {
                 _ = shutdown.changed() => return Ok(()),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod carry_tests {
+    use super::*;
+
+    #[test]
+    fn a_device_renamed_in_its_settings_keeps_its_room_and_given_name() {
+        let mut layout = HomeLayout::default();
+        layout.device_rooms.insert("/helpers/bob-s-lamp".into(), Some("kitchen".into()));
+        layout.device_names.insert("/wled/strip/strip".into(), "Shelf glow".into());
+        layout.device_rooms.insert("/helpers/porch".into(), None);
+        let paths = vec!["/helpers/bob-s-lamp".to_owned(), "/wled/strip/strip".to_owned(), "/helpers/porch".to_owned()];
+        let renames = vec![
+            ("bob-s-lamp".to_owned(), "bob-s-reading-lamp".to_owned()),
+            ("strip".to_owned(), "shelf".to_owned()),
+        ];
+        assert!(carry_renamed(&mut layout, &paths, &renames));
+        assert_eq!(layout.device_rooms.get("/helpers/bob-s-reading-lamp"), Some(&Some("kitchen".to_owned())));
+        assert!(!layout.device_rooms.contains_key("/helpers/bob-s-lamp"));
+        assert_eq!(layout.device_names.get("/wled/shelf/shelf").map(String::as_str), Some("Shelf glow"));
+        assert_eq!(layout.device_rooms.get("/helpers/porch"), Some(&None), "an untouched device stays");
+        // Nothing of the person's is left to carry: nothing moves.
+        assert!(!carry_renamed(&mut layout, &paths, &renames));
     }
 }
 

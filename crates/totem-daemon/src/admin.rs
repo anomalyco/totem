@@ -434,6 +434,9 @@ struct Inner {
     pairings: StdMutex<BTreeMap<String, PairingSession>>,
     /// Learns a printer's certificate the first time it is added (trust on first use).
     certificates: Arc<dyn crate::cert_pin::CertificateLearner>,
+    /// Where the person's rooms and device names are kept, so a device renamed in its
+    /// integration's settings keeps them.
+    rooms: std::sync::OnceLock<Arc<crate::rooms::HubRooms>>,
 }
 
 /// Feeds the found-on-network table.
@@ -635,8 +638,19 @@ impl HubIntegrationAdmin {
                 pairings: StdMutex::new(BTreeMap::new()),
                 certificates: certificates
                     .unwrap_or_else(|| Arc::new(crate::cert_pin::RealCertificateLearner)),
+                rooms: std::sync::OnceLock::new(),
             }),
         }
+    }
+
+    /// Keeps the person's rooms and device names with a device renamed in its integration's
+    /// settings, in `rooms`.
+    #[must_use]
+    pub(crate) fn with_rooms(self, rooms: Option<Arc<crate::rooms::HubRooms>>) -> Self {
+        if let Some(rooms) = rooms {
+            let _ = self.inner.rooms.set(rooms);
+        }
+        self
     }
 
     /// The handle [`FoundWatcher`] feeds.
@@ -1250,6 +1264,8 @@ impl Inner {
             return Err(vault_off());
         }
         let carried = self.carry_secrets(&spec, &renames, &saved_handles, &validated)?;
+        // The renamed devices' paths before the change, while the integration still has them.
+        let device_paths = if renames.is_empty() { Vec::new() } else { self.runtime.device_paths(id) };
         let handles = if submitted.is_empty() && request.clear_secrets.is_empty() {
             saved.handles.clone()
         } else {
@@ -1272,7 +1288,33 @@ impl Inner {
             }
         };
         self.forget_secrets(id, &saved.handles, &handles);
+        self.carry_layout(&renames, &device_paths).await;
         Ok(response)
+    }
+
+    /// Moves the room and the given name of each renamed device to its new path. A failure is
+    /// logged: the settings are already saved, and the person can put the device back.
+    async fn carry_layout(&self, renames: &[catalog::Renamed], device_paths: &[String]) {
+        let Some(rooms) = self.rooms.get() else {
+            return;
+        };
+        if renames.is_empty() {
+            return;
+        }
+        let pairs: Vec<(String, String)> = renames.iter().map(|r| (r.from.clone(), r.to.clone())).collect();
+        let mut layout = match totem_server::RoomsStore::load(rooms.as_ref()).await {
+            Ok(layout) => layout,
+            Err(err) => {
+                tracing::warn!(error = %err, "Couldn't read the home's rooms to keep a renamed device in its room.");
+                return;
+            }
+        };
+        if !crate::rooms::carry_renamed(&mut layout, device_paths, &pairs) {
+            return;
+        }
+        if let Err(err) = totem_server::RoomsStore::save(rooms.as_ref(), layout, &root()).await {
+            tracing::warn!(error = %err, "Couldn't keep a renamed device in its room.");
+        }
     }
 
     async fn remove(&self, id: &str) -> AdminResult<RemovedIntegrationResponse> {

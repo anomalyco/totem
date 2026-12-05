@@ -113,7 +113,7 @@ async fn helpers_become(hub: &Hub, want: &[(&str, Option<&str>)]) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_typed_name_is_kept_exactly() {
+async fn a_typed_name_is_kept_exactly_and_follows_its_device_through_a_rename() {
     let hub = Hub::start().await;
     hub.ok(&[
         "--json", "integrations", "add", "helpers",
@@ -136,4 +136,21 @@ async fn a_typed_name_is_kept_exactly() {
     let out = hub.totem(&["integrations", "change", "helpers", "--set", "switches.5.name=\u{200b}"]).await;
     assert_ne!(out.status.code(), Some(0));
     assert!(text(&out.stderr).contains("Give the device a name"), "{}", text(&out.stderr));
+
+    // Put Bob's lamp in a room and give Café a name of the person's own; then rename both in
+    // the integration's settings. Each keeps its room and the name it was given.
+    hub.ok(&["--json", "rooms", "add", "Kitchen"]).await;
+    hub.ok(&["--json", "devices", "move", "Bob's lamp", "--to", "Kitchen"]).await;
+    hub.ok(&["--json", "devices", "rename", "Café", "--to", "Espresso"]).await;
+    hub.ok(&[
+        "--json", "integrations", "change", "helpers",
+        "--set", "switches.1.name=Bob's reading lamp",
+        "--set", "switches.2.name=Café bar",
+    ])
+    .await;
+    helpers_become(
+        &hub,
+        &[("Bob's reading lamp", Some("Kitchen")), ("Espresso", None), ("غرفة النوم", None), ("客厅", None)],
+    )
+    .await;
 }

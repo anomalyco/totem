@@ -716,6 +716,24 @@ impl IntegrationRuntime {
         retired_owners
     }
 
+    /// The primary paths of every device integration `id` has, mounted now or remembered
+    /// from an earlier start.
+    pub(crate) fn device_paths(&self, id: &str) -> Vec<String> {
+        let paths = self.context.bus.paths();
+        let mut found: std::collections::BTreeSet<String> = paths
+            .list()
+            .into_iter()
+            .filter(|record| record.owner.as_ref().is_some_and(|owner| integration_owns(id, owner)))
+            .map(|record| record.primary_path.to_string())
+            .collect();
+        for (path, known) in paths.known_identities() {
+            if known.owner.as_ref().is_some_and(|owner| integration_owns(id, owner)) {
+                found.insert(path.to_string());
+            }
+        }
+        found.into_iter().collect()
+    }
+
     /// Unmounts every Thing the removed integration `id` mounted and forgets their ids, so its
     /// devices are gone and adding it again later makes new devices.
     ///
@@ -1660,7 +1678,7 @@ impl DaemonRuntime {
             )
             .map_err(|err| http_failed(bind_addr, err.into()))?
             .with_ui(web_app.assets())
-            .with_integration_admin(Arc::new(admin))
+            .with_integration_admin(Arc::new(admin.with_rooms(hub_rooms.clone())))
             .with_rooms(hub_rooms.map(|rooms| rooms as Arc<dyn totem_server::RoomsStore>)),
         );
         let mut bound_addr = http_adapter.bound_addr_watcher();
