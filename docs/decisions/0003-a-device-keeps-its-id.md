@@ -54,8 +54,8 @@ integration off and on, a change to its integration's settings, and a backup res
 the same or another hub. A device removed from its integration's list and later added back
 under the same name, in the same integration, is the same device again, with its id; its
 room and routines follow its path the same way. A device renamed in its integration's
-settings has a new path, and so a new id. Removing the whole integration forgets its
-devices.
+settings keeps its path, and so its id (see the amendment below). Removing the whole
+integration forgets its devices.
 
 ## What it costs
 
@@ -72,3 +72,24 @@ devices.
   only with paths a person created, and removing an integration empties its part.
 - `/system/bus` is mounted before the store opens and still gets a new id per start; it is
   the hub's own Thing, not a device.
+
+## Amendment (2026-12-05): a rename in place keeps the id
+
+The first version said a device renamed in its integration's settings gets a new path and so
+a new id. That was the wrong call for a rename in place: the hub then carried the device's
+room, given name and state to the new path, but every routine, scene and access rule that
+named the old path or id stopped with "device gone", and its history stayed behind.
+
+Now each device in an integration's list has an id of its own, made from the name it was first
+given (`Café Strip` is `cafe-strip`; a name in another script gets a short word with a code).
+The id names the device's path, the part of the integration that runs it and its saved
+passwords, and it never changes while the device stays in the list. The name is kept exactly
+as typed beside the settings (the app's saved file keeps it under `[device_names]`) and may
+change freely: a renamed device is the same Thing at the same path, so its id, its place in
+routines and scenes, its room and its history stay. The settings give each listed device's
+`id`, and the app and `totem integrations change` send it back with the device.
+
+What stays: a device taken off the list and a different one added is a new device, even in
+the same change, and an item sent without an id is a new device unless its name is the name
+of a listed device (the rule above for a device added back under its old name). No change to
+`crates/totem-core` was needed: a path that does not change keeps its identity already.

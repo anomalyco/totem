@@ -667,19 +667,12 @@ async fn settings<W: Write>(hub: &Hub, name: &IntegrationName, out: &mut W) -> D
         ),
         ("Turned", if saved.enabled { "On" } else { "Off" }.to_owned()),
     ];
-    let lines = form::settings_lines(&saved.values);
+    let lines = form::settings_lines_with_secrets(&saved.values, &saved.secrets);
     let mut text = text::pairs(&pairs);
-    if !lines.is_empty() || !saved.secrets.is_empty() {
+    if !lines.is_empty() {
         text.push_str("\nSettings\n");
-        let rows: Vec<Vec<String>> = lines
-            .into_iter()
-            .chain(saved.secrets.iter().map(|(key, state)| {
-                (form::cli_field(key), if state.saved { "Saved, not shown" } else { "Not saved" }.to_owned())
-            }))
-            .map(|(k, v)| vec![format!("  {k}"), v])
-            .collect();
-        for row in rows {
-            text.push_str(&format!("{} = {}\n", row[0], sanitize_terminal(&row[1])));
+        for (key, value) in lines {
+            text.push_str(&format!("  {key} = {}\n", sanitize_terminal(&value)));
         }
     }
     print(out, &text)

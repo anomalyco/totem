@@ -446,7 +446,7 @@
         "description": "Body of `PATCH /v1/integrations/{id}`: new values, or turning it off or on.",
         "properties": {
           "clear_secrets": {
-            "description": "Saved secrets to forget, by the key the settings list them under\n(`devices.porch.password`). A secret the form needs must be given again in `values`.",
+            "description": "Saved secrets to forget, by the key the settings list them under\n(`devices.porch.password`, by the item's `id`). A secret the form needs must be given\nagain in `values`.",
             "items": {
               "type": "string"
             },
@@ -1601,7 +1601,7 @@
             "additionalProperties": {
               "$ref": "#/components/schemas/SecretState"
             },
-            "description": "One entry per secret field. A secret of a group item is keyed\n`<group key>.<item name>.<field key>`, for example `devices.kitchen.password`.",
+            "description": "One entry per secret field. A secret of a group item is keyed\n`<group key>.<item id>.<field key>`, for example `devices.kitchen.password`, and only\nfor the secrets the item's type takes. `saved` is `true` only while the secret can be\nused: kept in the hub's vault for the device at its address.",
             "propertyNames": {
               "type": "string"
             },
@@ -1611,7 +1611,7 @@
             "$ref": "#/components/schemas/SettingsSource"
           },
           "values": {
-            "description": "Current values of every non-secret field.",
+            "description": "Current values of every non-secret field. Each item of a group whose items have a\n`name` also carries `id`: the id the hub keeps that device by (its path, its saved\nsecrets). The name is shown exactly as it was typed; the id never changes while the\ndevice stays in the list. Send `id` back unchanged with the item, so a renamed device\nstays the same device; an item without one is a new device unless its name is a\nlisted device's name.",
             "type": "object"
           }
         },

@@ -1023,7 +1023,6 @@ impl Inner {
         values: &Validated,
         handles: &BTreeMap<String, String>,
         enabled: bool,
-        moved: &[(String, String)],
     ) -> AdminResult<IntegrationChangeResponse> {
         let id = static_id(spec.id).ok_or_else(unknown_integration)?;
         let current = self.runtime.config();
@@ -1032,7 +1031,7 @@ impl Inner {
         let section = catalog::build_section(id, values, handles, enabled, &ctx)
             .ok_or_else(|| internal("missing value for the section"))?;
         let section = self.pin_certificates(id, section, &current).await?;
-        let contents = catalog::render_managed_file(id, section);
+        let contents = catalog::render_managed_file(id, section, &values.names);
         let fragment = managed::parse_managed(id, &contents, |_| None).map_err(internal)?;
         let candidate = managed::with_section(&managed::without_section(&current, id), id, fragment)
             .map_err(|problem| {
@@ -1052,14 +1051,9 @@ impl Inner {
         }
         managed::write_file(&current.daemon.data_dir, id, &contents).map_err(internal)?;
         self.runtime.stop(id).await;
-        // A switch in the hub renamed in these settings keeps what it held: moved while the
-        // integration is stopped, so it starts with it under the new path.
-        if id == "helpers" && !moved.is_empty() {
-            self.runtime.carry_helper_state(moved);
-        }
-        // Whatever it mounted goes with it: a device the new settings leave out (or rename)
-        // is not left listed, and a turned-off integration lists nothing. The devices that
-        // stay mount again with the same ids when it starts.
+        // Whatever it mounted goes with it: a device the new settings leave out is not left
+        // listed, and a turned-off integration lists nothing. The devices that stay (renamed
+        // or not: a rename keeps a device's id) mount again with the same ids when it starts.
         self.runtime.retire_things(id);
         self.runtime.swap_config(candidate);
         books.managed.insert(
@@ -1067,6 +1061,7 @@ impl Inner {
             ManagedEntry {
                 enabled,
                 problem: None,
+                names: values.names.clone(),
             },
         );
         let status = if enabled {
@@ -1088,59 +1083,81 @@ impl Inner {
         })
     }
 
-    /// Copies the saved secrets of each renamed device to where the device's new name keeps
-    /// them, unless a new value was sent. Returns the new places (value key -> handle); the
-    /// old copies go once the new settings are in use.
-    ///
-    /// Each place is tied to the device: a device that runs as its own Adapter can only read
-    /// secrets sealed under its own name, so moving the handle alone would not do.
-    fn carry_secrets(
+    /// Binds each kept secret to the address its device has now. A saved password or key
+    /// follows its device through any change of its settings: a device given a new address
+    /// on the home network keeps using it there, rather than failing on the old binding.
+    /// Returns the entries as they were, to put back if the new settings are not used.
+    fn rebind_secrets(
         &self,
         spec: &Spec,
-        renames: &[catalog::Renamed],
-        saved: &BTreeMap<String, String>,
         values: &Validated,
-    ) -> AdminResult<BTreeMap<String, String>> {
-        let mut carried = BTreeMap::new();
-        if renames.is_empty() || spec.engine != Engine::Generic {
-            return Ok(carried);
-        }
+        handles: &BTreeMap<String, String>,
+    ) -> AdminResult<Vec<SecretEntry>> {
+        let mut before = Vec::new();
         let Some(vault) = self.vault() else {
-            return Ok(carried);
+            return Ok(before);
         };
-        for rename in renames {
-            for (key, handle) in saved {
-                let Some(new_key) = rename.moved_key(key) else {
+        if spec.engine != Engine::Generic {
+            return Ok(before);
+        }
+        for (key, handle) in handles.iter().filter(|(key, _)| !values.secrets.contains_key(*key)) {
+            let Some(host) = catalog::secret_host(key, values) else {
+                continue;
+            };
+            for (owner, name) in Self::secret_places(spec.id, key, handle) {
+                let Ok(Some(entry)) = vault.get(&owner, &name) else {
                     continue;
                 };
-                if values.secrets.contains_key(&new_key) {
+                if entry.metadata.allows_host(&host) {
                     continue;
                 }
-                let found = Self::secret_places(spec.id, key, handle)
-                    .into_iter()
-                    .find_map(|(owner, name)| vault.get(&owner, &name).ok().flatten());
-                let Some(entry) = found else {
-                    continue;
-                };
-                let target = catalog::secret_target(spec.id, &new_key)
-                    .ok_or_else(|| internal(format!("no vault place for {new_key}")))?;
-                let owner = PrincipalId::new(&target.owner).map_err(internal)?;
                 let moved = SecretEntry::new(
                     owner,
-                    target.name.clone(),
-                    catalog::secret_host(&new_key, values).into_iter().collect(),
-                    entry.metadata.kind,
+                    name,
+                    vec![host.clone()],
+                    entry.metadata.kind.clone(),
                     entry.value.clone(),
                     entry.metadata.expires_at,
                 );
                 if let Err(problem) = vault.put(moved) {
-                    self.forget_secrets(spec.id, &carried, &BTreeMap::new());
+                    self.restore_secrets(before);
                     return Err(internal(problem));
                 }
-                carried.insert(new_key, target.handle);
+                before.push(entry);
             }
         }
-        Ok(carried)
+        Ok(before)
+    }
+
+    /// Puts back secrets as [`Self::rebind_secrets`] found them.
+    fn restore_secrets(&self, before: Vec<SecretEntry>) {
+        let Some(vault) = self.vault() else {
+            return;
+        };
+        for entry in before {
+            if let Err(problem) = vault.put(entry) {
+                tracing::warn!("Could not put back a saved secret: {problem}");
+            }
+        }
+    }
+
+    /// Whether the secret saved at `key` under `handle` can be used: it is in the vault and,
+    /// when its device has an address, it may be used there. A secret that cannot be used is
+    /// never reported as saved, so the settings ask for it again.
+    fn secret_usable(&self, id: &str, key: &str, handle: &str, host: Option<&str>) -> bool {
+        let Some(vault) = self.vault() else {
+            return true;
+        };
+        let places = Self::secret_places(id, key, handle);
+        if places.is_empty() {
+            return true;
+        }
+        places.into_iter().any(|(owner, name)| match vault.get(&owner, &name) {
+            Ok(Some(entry)) => host.is_none_or(|host| entry.metadata.allows_host(host)),
+            Ok(None) => false,
+            // Unreadable now: say what the settings say rather than guess.
+            Err(_) => true,
+        })
     }
 
     /// Where the secret saved at `key` under `handle` is sealed.
@@ -1217,7 +1234,7 @@ impl Inner {
             return Err(vault_off());
         }
         let handles = self.secret_handles(&spec, &validated, &BTreeMap::new())?;
-        let result = self.apply(&mut books, &spec, &validated, &handles, true, &[]).await;
+        let result = self.apply(&mut books, &spec, &validated, &handles, true).await;
         if result.is_err() {
             self.forget_secrets(spec.id, &handles, &BTreeMap::new());
         }
@@ -1238,7 +1255,9 @@ impl Inner {
             return Err(pairing_in_progress(id));
         }
         let config = self.runtime.config();
-        let saved = catalog::values_from_config(id, &config).unwrap_or_default();
+        let mut saved = catalog::values_from_config(id, &config).unwrap_or_default();
+        let names = books.managed.get(id).map(|entry| entry.names.clone()).unwrap_or_default();
+        catalog::with_typed_names(&mut saved, &names);
         let enabled = request.enabled.unwrap_or(saved.enabled || books.managed.get(id).is_some_and(|entry| entry.problem.is_some()));
         if enabled && Self::watch_only(&config) && spec.controls_devices {
             return Err(watch_only());
@@ -1258,26 +1277,15 @@ impl Inner {
             }
             saved_handles.remove(key);
         }
-        // A renamed device is the same device: its saved passwords and keys count as saved
-        // under its new name, so a rename neither drops them nor asks for them again.
-        let renames = catalog::renamed_items(&spec, &saved.values, &submitted);
-        let mut saved_secrets: BTreeSet<String> = saved
+        // A device keeps its id through any change of its settings, a rename included, so the
+        // passwords and keys saved under that id stay saved: a change neither drops them nor
+        // asks for them again.
+        let saved_secrets: BTreeSet<String> = saved
             .secrets
             .iter()
             .filter(|(key, present)| **present && !request.clear_secrets.contains(key))
             .map(|(key, _)| key.clone())
             .collect();
-        for rename in &renames {
-            let moved: Vec<String> = saved_secrets.iter().filter_map(|key| rename.moved_key(key)).collect();
-            saved_secrets.extend(moved);
-        }
-        // A saved password only works at the address it was saved for: a device given a new
-        // address needs it again, said plainly, rather than a change that cannot connect.
-        if let Some((field, message)) =
-            catalog::address_moved_from_saved_secret(&spec, &saved.values, &saved_secrets, &submitted)
-        {
-            return Err(err(StatusCode::UNPROCESSABLE_ENTITY, "invalid_field", message).with_field(field));
-        }
         let cidrs = local_cidrs(&config);
         let ports = offered_serial_ports(&config);
         let validated = catalog::validate_values(
@@ -1291,64 +1299,29 @@ impl Inner {
         if !validated.secrets.is_empty() && self.vault().is_none() {
             return Err(vault_off());
         }
-        let carried = self.carry_secrets(&spec, &renames, &saved_handles, &validated)?;
-        // The renamed devices' paths before the change, while the integration still has them.
-        let device_paths = if renames.is_empty() { Vec::new() } else { self.runtime.device_paths(id) };
-        let pairs: Vec<(String, String)> = renames.iter().map(|r| (r.from.clone(), r.to.clone())).collect();
-        let moved: Vec<(String, String)> = device_paths
-            .iter()
-            .map(|path| (path.clone(), crate::rooms::renamed_path(path, &pairs)))
-            .filter(|(from, to)| from != to)
-            .collect();
         let handles = if submitted.is_empty() && request.clear_secrets.is_empty() {
             saved.handles.clone()
         } else {
-            let mut kept = saved_handles.clone();
-            kept.extend(carried.iter().map(|(key, handle)| (key.clone(), handle.clone())));
-            match self.secret_handles(&spec, &validated, &kept) {
-                Ok(handles) => handles,
-                Err(problem) => {
-                    self.forget_secrets(id, &carried, &BTreeMap::new());
-                    return Err(problem);
-                }
+            self.secret_handles(&spec, &validated, &saved_handles)?
+        };
+        let rebound = match self.rebind_secrets(&spec, &validated, &handles) {
+            Ok(rebound) => rebound,
+            Err(problem) => {
+                self.forget_secrets(id, &handles, &saved.handles);
+                return Err(problem);
             }
         };
-        let response = match self.apply(&mut books, &spec, &validated, &handles, enabled, &moved).await {
+        let response = match self.apply(&mut books, &spec, &validated, &handles, enabled).await {
             Ok(response) => response,
             Err(problem) => {
-                // The saved settings still name the old copies; drop the new ones.
-                self.forget_secrets(id, &carried, &BTreeMap::new());
+                // The saved settings still name the old secrets, bound as they were.
+                self.restore_secrets(rebound);
+                self.forget_secrets(id, &handles, &saved.handles);
                 return Err(problem);
             }
         };
         self.forget_secrets(id, &saved.handles, &handles);
-        self.carry_layout(&renames, &device_paths).await;
         Ok(response)
-    }
-
-    /// Moves the room and the given name of each renamed device to its new path. A failure is
-    /// logged: the settings are already saved, and the person can put the device back.
-    async fn carry_layout(&self, renames: &[catalog::Renamed], device_paths: &[String]) {
-        let Some(rooms) = self.rooms.get() else {
-            return;
-        };
-        if renames.is_empty() {
-            return;
-        }
-        let pairs: Vec<(String, String)> = renames.iter().map(|r| (r.from.clone(), r.to.clone())).collect();
-        let mut layout = match totem_server::RoomsStore::load(rooms.as_ref()).await {
-            Ok(layout) => layout,
-            Err(err) => {
-                tracing::warn!(error = %err, "Couldn't read the home's rooms to keep a renamed device in its room.");
-                return;
-            }
-        };
-        if !crate::rooms::carry_renamed(&mut layout, device_paths, &pairs) {
-            return;
-        }
-        if let Err(err) = totem_server::RoomsStore::save(rooms.as_ref(), layout, &root()).await {
-            tracing::warn!(error = %err, "Couldn't keep a renamed device in its room.");
-        }
     }
 
     async fn remove(&self, id: &str) -> AdminResult<RemovedIntegrationResponse> {
@@ -1674,7 +1647,7 @@ impl Inner {
                         code: problem.code,
                         message: problem.message,
                     }),
-                    Ok(()) => match self.apply(&mut books, &spec, &values, &handles, true, &[]).await {
+                    Ok(()) => match self.apply(&mut books, &spec, &values, &handles, true).await {
                         Ok(added) => Ok(from_wire(&added.integration)),
                         Err(problem) => {
                             self.forget_secrets(integration, &handles, &BTreeMap::new());
@@ -1916,7 +1889,9 @@ impl IntegrationAdmin for HubIntegrationAdmin {
         } else {
             return Err(not_added(id));
         };
-        let saved = catalog::values_from_config(id, &config).unwrap_or_default();
+        let mut saved = catalog::values_from_config(id, &config).unwrap_or_default();
+        let names = books.managed.get(id).map(|entry| entry.names.clone()).unwrap_or_default();
+        catalog::with_typed_names(&mut saved, &names);
         let enabled = match source {
             SettingsSource::ConfigFile => managed::section_enabled(&config, id),
             SettingsSource::App => saved.enabled,
@@ -1926,34 +1901,45 @@ impl IntegrationAdmin for HubIntegrationAdmin {
             .into_iter()
             .filter(|(key, _)| spec.field(key).is_some_and(|field| field.kind != totem_protocol::FieldKind::Secret))
             .collect();
+        // A secret counts as saved only while it can be used: in the vault, and allowed at the
+        // address its device has.
+        let usable = |key: &str, host: Option<&str>| {
+            saved.secrets.get(key).copied().unwrap_or(false)
+                && saved
+                    .handles
+                    .get(key)
+                    .is_none_or(|handle| self.inner.secret_usable(id, key, handle, host))
+        };
+        // The guided setups bind what they seal their own way; only the hub's own sealing is
+        // checked against the address.
+        let generic = spec.engine == Engine::Generic;
+        let top_host = values.get("host").and_then(Value::as_str).filter(|_| generic);
         let mut secrets = BTreeMap::new();
         for field in spec.fields {
             match field.kind {
                 totem_protocol::FieldKind::Secret => {
-                    secrets.insert(
-                        field.key.to_string(),
-                        SecretState {
-                            saved: saved.secrets.get(field.key).copied().unwrap_or(false),
-                        },
-                    );
+                    let saved = usable(field.key, top_host);
+                    secrets.insert(field.key.to_string(), SecretState { saved });
                 }
-                // One entry per secret of every listed device: `devices.kitchen.password`.
+                // One entry per secret of every listed device, by its id: `devices.kitchen.password`,
+                // only for the secrets its type takes.
                 totem_protocol::FieldKind::Group => {
-                    let names: Vec<String> = values
-                        .get(field.key)
-                        .and_then(Value::as_array)
-                        .map(|items| {
-                            items
-                                .iter()
-                                .filter_map(|item| item.get("name").and_then(Value::as_str))
-                                .map(str::to_string)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    for name in names {
-                        for item in field.items.iter().filter(|item| item.kind == totem_protocol::FieldKind::Secret) {
-                            let key = format!("{}.{name}.{}", field.key, item.key);
-                            let saved = saved.secrets.get(&key).copied().unwrap_or(false);
+                    let items = values.get(field.key).and_then(Value::as_array).cloned().unwrap_or_default();
+                    for item in items.iter().filter_map(Value::as_object) {
+                        let Some(device) = item
+                            .get(catalog::ITEM_ID_KEY)
+                            .or_else(|| item.get("name"))
+                            .and_then(Value::as_str)
+                        else {
+                            continue;
+                        };
+                        let host = item.get("host").and_then(Value::as_str).filter(|_| generic);
+                        for sub in field.items.iter().filter(|sub| sub.kind == totem_protocol::FieldKind::Secret) {
+                            if !catalog::applies(sub, field, item) {
+                                continue;
+                            }
+                            let key = format!("{}.{device}.{}", field.key, sub.key);
+                            let saved = usable(&key, host);
                             secrets.insert(key, SecretState { saved });
                         }
                     }

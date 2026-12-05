@@ -1172,8 +1172,8 @@ impl FieldError {
 /// Checked values: non-secret values and secrets kept apart.
 ///
 /// A group's items are an array under the group's key, each item an object of its
-/// non-secret values with its `name` already turned into a [`slug`]. A secret inside an
-/// item is keyed `<group>.<item name>.<field>`.
+/// non-secret values with its `name` already turned into the item's id (see [`item_ids`]).
+/// A secret inside an item is keyed `<group>.<id>.<field>`.
 #[derive(Default, Clone)]
 pub struct Validated {
     /// Non-secret values, keyed by field key.
@@ -1186,7 +1186,7 @@ pub struct Validated {
     /// keyed like a secret: they are dropped, never used with the new settings.
     pub dropped_secrets: BTreeSet<String>,
     /// The names people typed for a group's items, keyed `<group>.<id>`: each item's `name`
-    /// in `values` is its id ([`slug`]), never shown; this is the name that is.
+    /// in `values` is its id ([`item_ids`]), never shown; this is the name that is.
     pub names: BTreeMap<String, String>,
 }
 
@@ -1262,128 +1262,6 @@ pub fn slug(name: &str) -> Option<String> {
 const CLOSE_NAME_MESSAGE: &str =
     "Give each device a name that differs by more than spaces and punctuation.";
 
-/// One device renamed in a change: in list `group`, the item saved as `from` is sent as `to`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Renamed {
-    pub group: &'static str,
-    pub from: String,
-    pub to: String,
-}
-
-impl Renamed {
-    /// The key `key` (`<group>.<from>.<field>`) has after the rename, if it belongs to the
-    /// renamed device.
-    pub fn moved_key(&self, key: &str) -> Option<String> {
-        let field = key.strip_prefix(&format!("{}.{}.", self.group, self.from))?;
-        Some(format!("{}.{}.{field}", self.group, self.to))
-    }
-}
-
-/// The devices a change renames, found by position: an item whose name changed, where the old
-/// name is gone from the new list and the new name was not in the saved list, is the same
-/// device under a new name. That is how both the app and `totem integrations change
-/// --set devices.2.name=...` rename one: in place.
-pub fn renamed_items(spec: &Spec, saved: &BTreeMap<String, Value>, submitted: &FieldValues) -> Vec<Renamed> {
-    let mut out = Vec::new();
-    for group in spec.fields.iter().filter(|field| field.kind == FieldKind::Group) {
-        if !group.items.iter().any(|item| item.key == "name") {
-            continue;
-        }
-        // Saved names are ids or typed names (a switch in the hub keeps its typed name), and
-        // sent ones are typed: both are compared as the ids they make.
-        let names = |items: Option<&Value>| -> Vec<Option<String>> {
-            items
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .map(|item| slug(item.get("name").and_then(Value::as_str)?))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let Some(sent) = submitted.get(group.key) else {
-            continue;
-        };
-        let before = names(saved.get(group.key));
-        let after = names(Some(sent));
-        for (old, new) in before.iter().zip(after.iter()) {
-            let (Some(old), Some(new)) = (old, new) else {
-                continue;
-            };
-            if old != new
-                && !after.iter().any(|name| name.as_deref() == Some(old.as_str()))
-                && !before.iter().any(|name| name.as_deref() == Some(new.as_str()))
-            {
-                out.push(Renamed {
-                    group: group.key,
-                    from: old.clone(),
-                    to: new.clone(),
-                });
-            }
-        }
-    }
-    out
-}
-
-/// A device given a new address while a password or key saved for it is kept: that secret
-/// only works at the address it was saved for, so the change must give it again. Returns the
-/// field to give and the sentence that says so, or `None` when nothing is in that state.
-pub fn address_moved_from_saved_secret(
-    spec: &Spec,
-    saved: &BTreeMap<String, Value>,
-    saved_secrets: &BTreeSet<String>,
-    submitted: &FieldValues,
-) -> Option<(String, String)> {
-    for group in spec.fields.iter().filter(|field| field.kind == FieldKind::Group) {
-        if !group.items.iter().any(|item| item.key == "host") {
-            continue;
-        }
-        let (Some(before), Some(after)) = (
-            saved.get(group.key).and_then(Value::as_array),
-            submitted.get(group.key).and_then(Value::as_array),
-        ) else {
-            continue;
-        };
-        let text = |item: &Value, key: &str| {
-            item.get(key).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned)
-        };
-        for (index, item) in after.iter().enumerate() {
-            let Some(shown) = text(item, "name") else {
-                continue;
-            };
-            let Some(name) = slug(&shown) else {
-                continue;
-            };
-            let Some(old) = before
-                .iter()
-                .find(|old| text(old, "name").and_then(|n| slug(&n)).as_deref() == Some(name.as_str()))
-            else {
-                continue;
-            };
-            let (Some(was), Some(now)) = (text(old, "host"), text(item, "host")) else {
-                continue;
-            };
-            if was == now {
-                continue;
-            }
-            for secret in group.items.iter().filter(|field| field.kind == FieldKind::Secret) {
-                let kept = saved_secrets.contains(&format!("{}.{name}.{}", group.key, secret.key));
-                if kept && text(item, secret.key).is_none() {
-                    let label = secret.label.to_lowercase();
-                    return Some((
-                        format!("{}.{index}.{}", group.key, secret.key),
-                        format!(
-                            "The saved {label} for {shown} only works at its old address, {was}. Give the {label} again with the new address."
-                        ),
-                    ));
-                }
-            }
-        }
-    }
-    None
-}
-
 /// Checks `submitted` against `spec`.
 ///
 /// `current` holds the saved non-secret values (on a change, unsent fields keep them) and
@@ -1411,7 +1289,7 @@ pub fn validate_values(
                 Some(value) => value.clone(),
                 None => current.get(field.key).cloned().unwrap_or(Value::Array(Vec::new())),
             };
-            check_group(field, &items, saved_secrets, ctx, &mut out)?;
+            check_group(field, &items, current.get(field.key), saved_secrets, ctx, &mut out)?;
             continue;
         }
         check_field(field, sent, current.get(field.key), saved_secrets, ctx, field.key, &mut out)?;
@@ -1468,10 +1346,88 @@ fn check_field(
     }
 }
 
+/// Key an item of a list may carry besides its form's fields: the id the hub keeps it by, as
+/// the settings gave it. It is never a setting; it only says which saved device this is.
+pub const ITEM_ID_KEY: &str = "id";
+
+/// The ids the items of a list are kept by, for items with the names `typed` (and the ids
+/// `sent_ids` the settings gave them, if any), given the `saved` items as `(id, name)`.
+///
+/// The id names the device's path, its adapter and its saved secrets, so it never changes
+/// while the device stays in the list: a device renamed in place keeps it, because the app
+/// and the command line send each listed device back with the id its settings gave it. An
+/// item is the saved device whose id it carries, else the saved device with the same name.
+/// Anything else is a new device, with an id made from its name ([`slug`]) that no other
+/// item of the list has, so a device taken off and a different one added is a new device.
+pub fn item_ids(typed: &[String], sent_ids: &[Option<String>], saved: &[(String, String)]) -> Vec<String> {
+    let key = |name: &str| totem_routines::rooms::name_id(name);
+    let mut claimed: BTreeSet<&str> = BTreeSet::new();
+    let mut ids: Vec<Option<String>> = vec![None; typed.len()];
+    for (slot, sent) in ids.iter_mut().zip(sent_ids) {
+        if let Some((id, _)) = sent.as_deref().and_then(|sent| saved.iter().find(|(id, _)| id == sent)) {
+            if claimed.insert(id) {
+                *slot = Some(id.clone());
+            }
+        }
+    }
+    for (slot, name) in ids.iter_mut().zip(typed) {
+        if slot.is_some() {
+            continue;
+        }
+        let same = saved.iter().find(|(id, was)| {
+            !claimed.contains(id.as_str()) && (key(was) == key(name) || *id == key(name))
+        });
+        if let Some((id, _)) = same {
+            claimed.insert(id);
+            *slot = Some(id.clone());
+        }
+    }
+    let mut taken: BTreeSet<String> = ids.iter().flatten().cloned().collect();
+    ids.into_iter()
+        .zip(typed)
+        .map(|(id, name)| {
+            id.unwrap_or_else(|| {
+                let base = key(name);
+                let mut id = base.clone();
+                let mut number = 2;
+                while taken.contains(&id) {
+                    id = format!("{base}-{number}");
+                    number += 1;
+                }
+                taken.insert(id.clone());
+                id
+            })
+        })
+        .collect()
+}
+
+/// The saved items of a list as `(id, name)`: the id the settings give each, or for settings
+/// written before ids were given, the one its name makes.
+fn saved_items(saved: Option<&Value>) -> Vec<(String, String)> {
+    saved
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let name = item.get("name").and_then(Value::as_str)?.to_string();
+                    let id = item
+                        .get(ITEM_ID_KEY)
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| totem_routines::rooms::name_id(&name));
+                    Some((id, name))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Checks a group's items: each item against the group's sub-form, names unique.
 fn check_group(
     group: &FieldSpec,
     items: &Value,
+    saved: Option<&Value>,
     saved_secrets: &BTreeSet<String>,
     ctx: &FormContext<'_>,
     out: &mut Validated,
@@ -1489,32 +1445,48 @@ fn check_group(
         ));
     }
     let named = group.items.iter().any(|item| item.key == "name");
-    let mut names = BTreeSet::new();
-    let mut checked_items = Vec::with_capacity(items.len());
+    let mut objects = Vec::with_capacity(items.len());
     for (index, raw) in items.iter().enumerate() {
         let Some(item) = raw.as_object() else {
             return Err(FieldError::invalid(group.key, "Fill in each device's details."));
         };
-        if let Some(unknown) = item.keys().find(|key| !group.items.iter().any(|f| f.key == key.as_str())) {
+        let known = |key: &str| group.items.iter().any(|f| f.key == key) || (named && key == ITEM_ID_KEY);
+        if let Some(unknown) = item.keys().find(|key| !known(key)) {
             return Err(FieldError::invalid(
                 unknown,
                 "That setting is not part of this form. Update the app and try again.",
             )
             .at(group.key, index));
         }
-        let name = if named {
+        objects.push(item);
+    }
+    // Names first, all of them, so each item's id can be told from the whole list.
+    let mut typed_names = Vec::new();
+    if named {
+        let mut seen: BTreeMap<String, String> = BTreeMap::new();
+        for (index, item) in objects.iter().enumerate() {
             let raw_name = item.get("name").and_then(Value::as_str).unwrap_or_default();
             let typed = totem_routines::rooms::check_name(raw_name)
                 .map_err(|problem| FieldError::invalid("name", problem.message("device")).at(group.key, index))?;
-            let name = totem_routines::rooms::name_id(&typed);
-            let key = format!("{}.{name}", group.key);
-            if !names.insert(name.clone()) {
-                let same = out.names.get(&key).is_some_and(|earlier| earlier.to_lowercase() == typed.to_lowercase());
+            if let Some(earlier) = seen.insert(totem_routines::rooms::name_id(&typed), typed.clone()) {
+                let same = earlier.to_lowercase() == typed.to_lowercase();
                 let message = if same { DUPLICATE_NAME_MESSAGE } else { CLOSE_NAME_MESSAGE };
                 return Err(FieldError::invalid("name", message).at(group.key, index));
             }
-            out.names.insert(key, typed);
-            Some(name)
+            typed_names.push(typed);
+        }
+    }
+    let sent_ids: Vec<Option<String>> = objects
+        .iter()
+        .map(|item| item.get(ITEM_ID_KEY).and_then(Value::as_str).map(str::to_string))
+        .collect();
+    let ids = item_ids(&typed_names, &sent_ids, &saved_items(saved));
+    let mut checked_items = Vec::with_capacity(items.len());
+    for (index, item) in objects.into_iter().enumerate() {
+        let name = if named {
+            let id = ids[index].clone();
+            out.names.insert(format!("{}.{id}", group.key), typed_names[index].clone());
+            Some(id)
         } else {
             None
         };
@@ -1564,7 +1536,7 @@ fn check_group(
 }
 
 /// Whether `field` applies to `item` with the option its select has now ([`FieldSpec::only_when`]).
-fn applies(field: &FieldSpec, group: &FieldSpec, item: &serde_json::Map<String, Value>) -> bool {
+pub fn applies(field: &FieldSpec, group: &FieldSpec, item: &serde_json::Map<String, Value>) -> bool {
     let Some((select, option)) = field.only_when else {
         return true;
     };
@@ -2508,13 +2480,24 @@ fn frigate_secret_field(backend: &str) -> &'static str {
 pub const TUYA_SWITCH_DP_MAP: &str = r#"{"bindings": [{"dp": 1, "surface": "switch", "channel": 0}]}"#;
 
 /// Renders a section as the managed file's contents.
-pub fn render_managed_file(id: &str, section: toml::Table) -> String {
+///
+/// `names` are the names devices were given, as typed, by `<group>.<id>` ([`Validated::names`]):
+/// kept beside the section under [`crate::managed::NAMES_KEY`], since the section itself
+/// only holds ids.
+pub fn render_managed_file(id: &str, section: toml::Table, names: &BTreeMap<String, String>) -> String {
     let mut doc = toml::Table::new();
     let key = section_key(id).to_string();
     if id == "homekit_controller" {
         doc.insert(key, toml::Value::Array(vec![toml::Value::Table(section)]));
     } else {
         doc.insert(key, toml::Value::Table(section));
+    }
+    if !names.is_empty() {
+        let names = names
+            .iter()
+            .map(|(key, name)| (key.clone(), toml::Value::String(name.clone())))
+            .collect();
+        doc.insert(crate::managed::NAMES_KEY.to_string(), toml::Value::Table(names));
     }
     let body = toml::to_string(&doc).unwrap_or_default();
     format!(
@@ -2709,12 +2692,10 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
             let under = format!("{}/", section.owned_prefix.trim_end_matches('/'));
             for switch in &section.input_booleans {
                 let id = switch.path.strip_prefix(&under).unwrap_or(&switch.path);
-                // The name as typed, when it still makes this switch's id; otherwise the id,
-                // so the settings always pass the form again as the same switch.
-                let name = Some(switch.name.trim())
-                    .filter(|name| slug(name).as_deref() == Some(id))
-                    .unwrap_or(id);
-                items.push(serde_json::json!({"name": name}));
+                // The name as typed, and the id it is kept by: a switch renamed in place keeps
+                // its id, so its name need not make it.
+                let name = Some(switch.name.trim()).filter(|name| !name.is_empty()).unwrap_or(id);
+                items.push(serde_json::json!({"name": name, ITEM_ID_KEY: id}));
             }
             put(values, "switches", Value::Array(std::mem::take(&mut items)));
             section.enabled
@@ -2956,44 +2937,30 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
     Some(saved)
 }
 
+/// Gives each item of every list in `saved` its id ([`ITEM_ID_KEY`]: the one its section
+/// keeps it by) and, where `names` has it, the name it was given as typed.
+pub fn with_typed_names(saved: &mut SavedValues, names: &BTreeMap<String, String>) {
+    for (group, value) in saved.values.iter_mut() {
+        let Some(items) = value.as_array_mut() else {
+            continue;
+        };
+        for item in items.iter_mut().filter_map(Value::as_object_mut) {
+            let Some(id) = item.get("name").and_then(Value::as_str).map(str::to_string) else {
+                continue;
+            };
+            if !item.contains_key(ITEM_ID_KEY) {
+                item.insert(ITEM_ID_KEY.to_string(), Value::from(id.clone()));
+            }
+            let id = item.get(ITEM_ID_KEY).and_then(Value::as_str).unwrap_or(&id).to_string();
+            if let Some(typed) = names.get(&format!("{group}.{id}")) {
+                item.insert("name".to_string(), Value::from(typed.clone()));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_device_moved_to_a_new_address_needs_its_saved_password_again() {
-        let shelly = spec("shelly").expect("shelly");
-        let saved: BTreeMap<String, Value> = [(
-            "devices".to_string(),
-            serde_json::json!([{ "name": "kitchen", "host": "192.168.1.21", "family": "switch" }]),
-        )]
-        .into_iter()
-        .collect();
-        let secrets: BTreeSet<String> = ["devices.kitchen.password".to_string()].into_iter().collect();
-        let moved: FieldValues = [(
-            "devices".to_string(),
-            serde_json::json!([{ "name": "Kitchen", "host": "192.168.1.22", "family": "switch" }]),
-        )]
-        .into_iter()
-        .collect();
-        let (field, message) = address_moved_from_saved_secret(&shelly, &saved, &secrets, &moved)
-            .expect("the saved password only works at the old address");
-        assert_eq!(field, "devices.0.password");
-        assert_eq!(
-            message,
-            "The saved password for Kitchen only works at its old address, 192.168.1.21. Give the password again with the new address."
-        );
-        // Given again with the new address, it goes through.
-        let again: FieldValues = [(
-            "devices".to_string(),
-            serde_json::json!([{ "name": "Kitchen", "host": "192.168.1.22", "family": "switch", "password": "new" }]),
-        )]
-        .into_iter()
-        .collect();
-        assert_eq!(address_moved_from_saved_secret(&shelly, &saved, &secrets, &again), None);
-        // The same address, or no saved password: nothing to say.
-        assert_eq!(address_moved_from_saved_secret(&shelly, &saved, &secrets, &saved.clone().into_iter().collect()), None);
-        assert_eq!(address_moved_from_saved_secret(&shelly, &saved, &BTreeSet::new(), &moved), None);
-    }
-
     use super::*;
     use serde_json::json;
 
@@ -3179,6 +3146,7 @@ mod tests {
                 &ctx(false),
             )
             .unwrap(),
+            &BTreeMap::new(),
         );
         let config = crate::config::DaemonConfig::from_toml_str(&format!("{}{file}", base("/tmp/hk", false))).unwrap();
         let saved = values_from_config("homekit", &config).expect("read back");
@@ -3206,7 +3174,7 @@ mod tests {
                     table.insert("pinned_cert_sha256".into(), toml::Value::String("ab".repeat(32)));
                 }
             }
-            let file = render_managed_file(id, section);
+            let file = render_managed_file(id, section, &BTreeMap::new());
             assert!(!file.contains("pw\"") && !file.contains("\"k\"") && !file.contains("opendoor"), "{id} holds a secret: {file}");
             let config = crate::config::DaemonConfig::from_toml_str(&format!("{}{file}", base(dir, false)))
                 .unwrap_or_else(|err| panic!("{id}: {err}\n{file}"));
@@ -3234,7 +3202,7 @@ mod tests {
         let switches: Vec<Value> = typed.iter().map(|name| json!({"name": name})).collect();
         let checked = check("helpers", json!({"switches": switches})).unwrap();
         let section = build_section("helpers", &checked, &BTreeMap::new(), true, &ctx(false)).unwrap();
-        let file = render_managed_file("helpers", section);
+        let file = render_managed_file("helpers", section, &BTreeMap::new());
         let config = crate::config::DaemonConfig::from_toml_str(&format!("{}{file}", base("/tmp/catalog-test", false)))
             .unwrap_or_else(|err| panic!("{err}\n{file}"));
         let helpers = config.helpers.as_ref().expect("a helpers section");
@@ -3268,7 +3236,7 @@ mod tests {
 
         let checked = check("helpers", sample("helpers")).unwrap();
         let section = build_section("helpers", &checked, &BTreeMap::new(), true, &ctx(false)).unwrap();
-        let file = render_managed_file("helpers", section);
+        let file = render_managed_file("helpers", section, &BTreeMap::new());
         let config = crate::config::DaemonConfig::from_toml_str(&format!("{}{file}", base("/tmp/catalog-test", false)))
             .unwrap_or_else(|err| panic!("{err}\n{file}"));
         let helpers = config.helpers.as_ref().expect("a helpers section");
@@ -3298,7 +3266,7 @@ mod tests {
             let spec = spec(id).unwrap();
             let checked = check(id, sample(id)).unwrap();
             let section = build_section(id, &checked, &handles_for(id, &checked), true, &ctx(true)).unwrap();
-            let file = render_managed_file(id, section);
+            let file = render_managed_file(id, section, &BTreeMap::new());
             let result = crate::config::DaemonConfig::from_toml_str(&format!("{}{file}", base(dir, true)));
             assert_eq!(result.is_err(), spec.controls_devices, "{id}: {result:?}");
         }
@@ -3381,7 +3349,7 @@ mod tests {
         assert_eq!(cidrs(1), ["127.0.0.1/32", "192.168.1.81/32"]);
 
         // The hub accepts it, and the settings screen reads both cameras back.
-        let file = render_managed_file("camera", section);
+        let file = render_managed_file("camera", section, &BTreeMap::new());
         let config = crate::config::DaemonConfig::from_toml_str(&format!("{}{file}", base("/tmp/catalog-test", false)))
             .unwrap_or_else(|err| panic!("{err}\n{file}"));
         let saved = values_from_config("camera", &config).unwrap();
@@ -3662,7 +3630,7 @@ mod tests {
         let mqtt = check("mqtt", json!({"host":"192.168.1.20","username":"totem","password":"hunter2"})).unwrap();
         let handles: BTreeMap<String, String> = [("password".to_string(), "secret://adapters/mqtt/mqtt.x.password".to_string())].into_iter().collect();
         let section = build_section("mqtt", &mqtt, &handles, true, &ctx(false)).unwrap();
-        let file = render_managed_file("mqtt", section);
+        let file = render_managed_file("mqtt", section, &BTreeMap::new());
         assert!(file.contains("[mqtt]"));
         assert!(file.contains("allowed_cidrs = [\"192.168.1.20/32\"]"));
         assert!(file.contains("password = \"secret://adapters/mqtt/mqtt.x.password\""));
@@ -3792,38 +3760,116 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_device_renamed_in_place_is_told_apart_from_one_removed_and_one_added() {
-        let spec = spec("shelly").unwrap();
-        let saved: BTreeMap<String, Value> = [(
-            "devices".to_string(),
-            serde_json::json!([{"name": "kitchen"}, {"name": "hall"}, {"name": "porch"}]),
-        )]
-        .into_iter()
-        .collect();
-        let sent = |names: &[&str]| -> FieldValues {
-            let items: Vec<Value> = names.iter().map(|name| serde_json::json!({"name": name})).collect();
-            [("devices".to_string(), Value::Array(items))].into_iter().collect()
-        };
-        let renamed = |names: &[&str]| -> Vec<(String, String)> {
-            renamed_items(&spec, &saved, &sent(names))
-                .into_iter()
-                .map(|renamed| (renamed.from, renamed.to))
-                .collect()
-        };
-        // Renamed in place: the second device is now "Front hall".
-        assert_eq!(renamed(&["Kitchen", "Front hall", "Porch"]), vec![("hall".into(), "front-hall".into())]);
-        // Reordered, or one removed: nobody was renamed.
-        assert!(renamed(&["Porch", "Kitchen", "Hall"]).is_empty());
-        assert!(renamed(&["Kitchen", "Porch"]).is_empty());
-        // One removed and a new one added at the end is not a rename of the last.
-        assert!(renamed(&["Kitchen", "Hall", "Porch", "Garage"]).is_empty());
-        // A new name that was another device's is not a rename.
-        assert!(renamed(&["Kitchen", "Porch", "Porch light"]).is_empty());
-        let moved = Renamed { group: "devices", from: "hall".into(), to: "front-hall".into() };
-        assert_eq!(moved.moved_key("devices.hall.password").as_deref(), Some("devices.front-hall.password"));
-        assert_eq!(moved.moved_key("devices.hallway.password"), None);
-        // Nothing sent for the list: nothing renamed.
-        assert!(renamed_items(&spec, &saved, &FieldValues::new()).is_empty());
+    /// Saves `checked` the way the hub does (its section and the names as typed, in one file)
+    /// and reads the settings back as the settings screen gets them.
+    fn saved_again(id: &str, checked: &Validated) -> (SavedValues, toml::Table) {
+        saved_again_with(id, checked, &BTreeMap::new())
     }
-}
+
+    /// [`saved_again`], keeping the secrets saved before (`kept`, by key) as the hub does.
+    fn saved_again_with(id: &str, checked: &Validated, kept: &BTreeMap<String, String>) -> (SavedValues, toml::Table) {
+        let mut handles = kept.clone();
+        handles.extend(handles_for(id, checked));
+        let mut section = build_section(id, checked, &handles, true, &ctx(false)).unwrap_or_else(|| panic!("{id}: no section"));
+        if let Some(toml::Value::Array(printers)) = section.get_mut("printers") {
+            // The add flow pins each printer's certificate (`cert_pin`).
+            for printer in printers.iter_mut().filter_map(toml::Value::as_table_mut) {
+                printer.insert("pinned_cert_sha256".into(), toml::Value::String("ab".repeat(32)));
+            }
+        }
+        let file = render_managed_file(id, section.clone(), &checked.names);
+        let (only_section, names) = crate::managed::split_names(&file).unwrap_or_else(|err| panic!("{id}: {err}\n{file}"));
+        let config = crate::config::DaemonConfig::from_toml_str(&format!("{}{only_section}", base("/tmp/catalog-test", false)))
+            .unwrap_or_else(|err| panic!("{id}: {err}\n{file}"));
+        let mut saved = values_from_config(id, &config).unwrap_or_else(|| panic!("{id}: no read-back"));
+        with_typed_names(&mut saved, &names);
+        (saved, section)
+    }
+
+    /// The integrations whose form is a list of named devices, with that list's key.
+    fn named_lists() -> Vec<(&'static str, &'static str)> {
+        addable_ids()
+            .filter_map(|id| {
+                let spec = spec(id)?;
+                let group = spec.fields.iter().find(|field| field.kind == FieldKind::Group)?;
+                group.items.iter().any(|item| item.key == "name").then_some((id, group.key))
+            })
+            .collect()
+    }
+
+    /// Every list integration keeps the names its devices were given exactly as typed, in any
+    /// script; only the id the hub keeps them by is simplified.
+    #[test]
+    fn every_list_keeps_device_names_exactly_as_typed() {
+        let lists = named_lists();
+        for id in ["wled", "shelly", "camera", "frigate", "helpers", "tuya"] {
+            assert!(lists.iter().any(|(listed, _)| *listed == id), "{id} is not a named list: {lists:?}");
+        }
+        for (id, group) in lists {
+            let mut raw = sample(id);
+            let items = raw[group].as_array_mut().unwrap();
+            items[0]["name"] = json!("Café Strip");
+            if items.len() > 1 {
+                items[1]["name"] = json!("غرفة");
+            }
+            let count = items.len();
+            let checked = check(id, raw).unwrap_or_else(|err| panic!("{id}: {err:?}"));
+            let (saved, _) = saved_again(id, &checked);
+            let shown: Vec<&str> = saved.values[group].as_array().unwrap().iter().map(|item| item["name"].as_str().unwrap()).collect();
+            let typed = ["Café Strip", "غرفة"];
+            assert_eq!(shown, typed[..count], "{id}: {:?}", saved.values);
+            let ids: Vec<&str> = saved.values[group].as_array().unwrap().iter().map(|item| item["id"].as_str().unwrap()).collect();
+            assert_eq!(ids[0], "cafe-strip", "{id}");
+            // The settings pass the form again unchanged.
+            let secrets: BTreeSet<String> = saved.secrets.iter().filter(|(_, saved)| **saved).map(|(key, _)| key.clone()).collect();
+            let again = check_with(id, json!({}), &saved.values, &secrets).unwrap_or_else(|err| panic!("{id}: {err:?}"));
+            assert_eq!(again.values, checked.values, "{id}");
+            assert_eq!(again.names, checked.names, "{id}");
+        }
+    }
+
+    /// A device renamed in its integration's list is the same device: the id its path, its
+    /// adapter and its saved secrets are kept by does not change. The app and the command line
+    /// send each device back with its id; a renamed item without one is a different device.
+    #[test]
+    fn a_device_renamed_in_place_keeps_its_id() {
+        for (id, group) in named_lists() {
+            let checked = check(id, sample(id)).unwrap_or_else(|err| panic!("{id}: {err:?}"));
+            let (saved, section) = saved_again(id, &checked);
+            let secrets: BTreeSet<String> = saved.secrets.iter().filter(|(_, saved)| **saved).map(|(key, _)| key.clone()).collect();
+            let listed = saved.values[group].as_array().unwrap().clone();
+            let first_id = listed[0]["id"].as_str().unwrap().to_string();
+            let mut sent = listed.clone();
+            sent[0]["name"] = json!("Front Porch");
+            let renamed = check_with(id, json!({ group: sent }), &saved.values, &secrets)
+                .unwrap_or_else(|err| panic!("{id}: {err:?}"));
+            assert_eq!(renamed.items(group)[0]["name"].as_str(), Some(first_id.as_str()), "{id}");
+            assert_eq!(renamed.names[&format!("{group}.{first_id}")], "Front Porch", "{id}");
+            let kept: BTreeMap<String, String> =
+                saved.handles.iter().filter(|(key, _)| secret_in_use(key, &renamed)).map(|(k, v)| (k.clone(), v.clone())).collect();
+            let (again, renamed_section) = saved_again_with(id, &renamed, &kept);
+            assert_eq!(renamed_section, {
+                let mut same = section.clone();
+                if id == "helpers" {
+                    same["input_booleans"][0]["name"] = toml::Value::String("Front Porch".into());
+                }
+                same
+            }, "{id}: the rename changed more than the name");
+            assert_eq!(again.values[group][0]["name"], json!("Front Porch"), "{id}");
+            assert_eq!(again.secrets, saved.secrets, "{id}: a rename changed the saved secrets");
+            // Taking a device off and adding a different one is a new device, even when it
+            // has the name the first one had before it was renamed.
+            let mut sent = listed.clone();
+            sent[0]["name"] = json!("Front Porch");
+            let mut fresh = sample(id)[group][0].clone();
+            fresh["name"] = listed[0]["name"].clone();
+            if let Some(host) = fresh.get_mut("host") {
+                *host = json!("192.168.1.120");
+            }
+            sent.push(fresh);
+            let both = check_with(id, json!({ group: sent }), &saved.values, &secrets).unwrap_or_else(|err| panic!("{id}: {err:?}"));
+            let ids: Vec<&str> = both.items(group).iter().map(|item| item["name"].as_str().unwrap()).collect();
+            assert_eq!(ids[0], first_id, "{id}");
+            assert_ne!(*ids.last().unwrap(), first_id, "{id}: a new device took the renamed one's id");
+        }
+    }}

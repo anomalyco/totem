@@ -2,8 +2,9 @@
 //!
 //! - Taking a device off the list, or turning the integration off, leaves nothing of it
 //!   listed: no device that stays until the hub restarts and can no longer be controlled.
-//! - Renaming a device keeps the password or key saved for it, and a change never drops a
-//!   saved secret the person did not remove.
+//! - A password or key saved for a device follows it through a change of any of its other
+//!   settings (its name, its address, its type, ...): still saved, still usable at the
+//!   device's address, never dropped unless the person removed it.
 //!
 //! Devices are given addresses in 10.255.255.0/24, where nothing answers, so each integration
 //! mounts only what it mounts before it reaches its device.
@@ -149,11 +150,50 @@ fn item(group: &FieldSpec, n: u8, name: &str) -> Value {
             item.insert(field.key.to_string(), value);
         }
     }
-    // A password the form requires is sealed with its user name.
-    if item.contains_key("password") && group.items.iter().any(|field| field.key == "username") {
-        item.insert("username".to_string(), json!(format!("user{n}")));
+    // A list whose devices come in types takes the type a required secret belongs to, so the
+    // secrets below belong to the type chosen.
+    for field in group.items.iter().filter(|field| field.kind == FieldKind::Secret) {
+        if let Some((select, option)) = field.only_when.filter(|_| field.required) {
+            item.insert(select.to_string(), json!(option));
+        }
+    }
+    item.retain(|key, _| {
+        group.items.iter().find(|field| field.key == key).is_none_or(|field| {
+            field.only_when.is_none_or(|(select, option)| item_option(group, select) == option)
+        })
+    });
+    // A secret sealed with its user name is given with it.
+    let users: Vec<&str> = group
+        .items
+        .iter()
+        .filter(|field| item.contains_key(field.key))
+        .filter_map(|field| match field.seal {
+            catalog::Seal::WithUser(user) => Some(user),
+            _ => None,
+        })
+        .collect();
+    for user in users {
+        item.insert(user.to_string(), json!(format!("user{n}")));
     }
     Value::Object(item)
+}
+
+/// The type [`item`] gives a device for `select`.
+fn item_option(group: &FieldSpec, select: &str) -> &'static str {
+    group
+        .items
+        .iter()
+        .filter(|field| field.kind == FieldKind::Secret && field.required)
+        .find_map(|field| field.only_when.filter(|(on, _)| *on == select).map(|(_, option)| option))
+        .or_else(|| {
+            group
+                .items
+                .iter()
+                .find(|field| field.key == select)
+                .and_then(|field| field.options.first())
+                .map(|(value, _)| *value)
+        })
+        .unwrap_or_default()
 }
 
 /// What a person would type into `field` for device `n`; `None` leaves it to its default.
@@ -163,14 +203,7 @@ fn sample(field: &FieldSpec, n: u8, name: &str) -> Option<Value> {
     }
     match field.kind {
         FieldKind::Host => Some(json!(format!("10.255.255.{n}"))),
-        // A list whose devices come in types takes the type whose sign-in is a user name and a
-        // password, so the fields below belong to the type chosen.
-        FieldKind::Select => field
-            .options
-            .iter()
-            .find(|(value, _)| *value == "reolink")
-            .or_else(|| field.options.first())
-            .map(|(value, _)| json!(value)),
+        FieldKind::Select => field.options.first().map(|(value, _)| json!(value)),
         FieldKind::Secret if field.required => Some(json!(match field.key {
             "local_key" => format!("{n:0>16}"),
             _ => format!("secret-{n}"),
@@ -302,33 +335,69 @@ async fn no_integration_leaves_a_removed_or_turned_off_device_listed() {
     }
 }
 
-/// What a vault holds at `key`'s place for integration `id`, read with the hub stopped.
-fn sealed(dir: &FsPath, id: &str, key: &str) -> Option<Vec<u8>> {
+/// What the vault holds at `key`'s place for integration `id`, and the addresses it may be
+/// used at, read with the hub stopped.
+fn sealed_at(dir: &FsPath, id: &str, key: &str) -> Option<(Vec<u8>, Vec<String>)> {
     let target = catalog::secret_target(id, key).expect("a vault place");
     let vault = totem_adapter_vault::VaultStore::encrypted_file(dir.join("vault.bin"), VAULT_PASSPHRASE.as_bytes())
         .expect("vault opens");
     vault
         .get(&PrincipalId::new(&target.owner).expect("owner"), &target.name)
         .expect("vault reads")
-        .map(|entry| entry.value.as_bytes().to_vec())
+        .map(|entry| (entry.value.as_bytes().to_vec(), entry.metadata.allowed_hosts.clone()))
 }
 
-/// Renames one device of `spec` on its own hub and checks every secret saved for it moved
-/// with it, unchanged. Returns what went wrong.
-async fn rename_keeps_secrets(spec: Spec, group: &'static FieldSpec) -> Vec<String> {
+/// Another valid value for `field`, as a person would change it to, or `None` when the
+/// field cannot change on its own: a user name sealed with its password is changed with it,
+/// and a type a saved secret does not belong to would drop that secret by design.
+fn changed_value(group: &FieldSpec, field: &FieldSpec, now: &Value, secrets: &[&FieldSpec]) -> Option<Value> {
+    if field.feeds_secret || field.kind == FieldKind::Secret {
+        return None;
+    }
+    match field.kind {
+        FieldKind::Text if field.key == "name" => Some(json!("Porch unit")),
+        FieldKind::Host => Some(json!("10.255.255.77")),
+        FieldKind::Number => Some(json!(field.range.map_or(8080.0, |(min, max)| if min <= 8080.0 && 8080.0 <= max { 8080.0 } else { max }))),
+        FieldKind::Toggle => Some(json!(!now.as_bool().unwrap_or(false))),
+        FieldKind::Select => field
+            .options
+            .iter()
+            .map(|(value, _)| *value)
+            .find(|option| {
+                Some(*option) != now.as_str()
+                    && secrets.iter().all(|secret| secret.only_when.is_none_or(|(on, only)| on != field.key || only == *option))
+            })
+            .map(|option| json!(option)),
+        FieldKind::Text => {
+            let text = now.as_str().unwrap_or("unit");
+            Some(json!(match field.key {
+                "speaker_id" => "RINCON_000000000077".to_string(),
+                _ => format!("{text}7"),
+            }))
+        }
+        _ => {
+            let _ = group;
+            None
+        }
+    }
+}
+
+/// Adds one device of `spec` with every secret its form takes on its own hub, then changes
+/// each of its other settings in turn, the way the app and the command line do (the list as
+/// the settings give it, with one value changed, and no secret). Every secret must stay saved
+/// and unchanged, and usable at the device's address after the change. Returns what went wrong.
+async fn changes_keep_secrets(spec: Spec, group: &'static FieldSpec) -> Vec<String> {
     let id = spec.id;
     let dir = TempDir::new();
     let mut problems = Vec::new();
-    // Frigate's access token belongs to its other device type, which takes no password.
+    let mut first = item(group, 1, "Alpha unit");
+    let option = |select: &str| first.get(select).and_then(Value::as_str).map(str::to_string);
     let secrets: Vec<&FieldSpec> = group
         .items
         .iter()
-        .filter(|field| field.kind == FieldKind::Secret && !(id == "frigate" && field.key == "token"))
+        .filter(|field| field.kind == FieldKind::Secret)
+        .filter(|field| field.only_when.is_none_or(|(select, only)| option(select).as_deref() == Some(only)))
         .collect();
-
-    // Add one device with every secret its form takes (and the user name a secret is sealed
-    // with), plus a second device that is left alone.
-    let mut first = item(group, 1, "Alpha unit");
     for field in &secrets {
         let value = match field.key {
             "local_key" => "0123456789abcdef".to_string(),
@@ -340,7 +409,7 @@ async fn rename_keeps_secrets(spec: Spec, group: &'static FieldSpec) -> Vec<Stri
         }
     }
     // A camera signs in with a user name and its password.
-    if group.items.iter().any(|field| field.key == "username" && field.kind == FieldKind::Text) {
+    if group.items.iter().any(|field| field.key == "username" && !field.feeds_secret && field.kind == FieldKind::Text) {
         first["username"] = json!("alpha-user");
     }
     let mut values = top_level_values(&spec);
@@ -351,56 +420,71 @@ async fn rename_keeps_secrets(spec: Spec, group: &'static FieldSpec) -> Vec<Stri
         .call(reqwest::Method::POST, &format!("/v1/integrations/{id}"), Some(json!({ "values": values })))
         .await;
     assert_eq!(status, StatusCode::CREATED, "{id} could not be added: {body}");
-    daemon.shutdown().await.expect("clean shutdown");
-    let key = |device: &str, field: &str| format!("{}.{device}.{field}", group.key);
-    let before: Vec<Option<Vec<u8>>> = secrets.iter().map(|field| sealed(&dir.0, id, &key("alpha-unit", field.key))).collect();
-    assert!(before.iter().all(Option::is_some), "{id}: the secrets were not saved");
-
-    // Rename it in place, the way the app and the command line do, sending no secret.
-    let daemon = start(&dir.0).await;
-    let api = Api::new(&daemon);
     let (_, settings) = api.call(reqwest::Method::GET, &format!("/v1/integrations/{id}/settings"), None).await;
-    let mut list = settings["values"][group.key].clone();
-    list[0]["name"] = json!("Porch unit");
-    let (status, body) = api
-        .call(
-            reqwest::Method::PATCH,
-            &format!("/v1/integrations/{id}"),
-            Some(json!({ "values": { group.key: list } })),
-        )
-        .await;
-    if status != StatusCode::OK {
-        problems.push(format!("{id}: the rename was refused: {body}"));
-    }
-    let (_, settings) = api.call(reqwest::Method::GET, &format!("/v1/integrations/{id}/settings"), None).await;
-    for field in &secrets {
-        let shown = &settings["secrets"][key("porch-unit", field.key)]["saved"];
-        if shown != &json!(true) {
-            problems.push(format!("{id}: {} shows as not saved after the rename: {settings}", field.key));
+    let device = settings["values"][group.key][0]["id"].as_str().unwrap_or_else(|| panic!("{id}: no id in {settings}")).to_string();
+    let key = |field: &str| format!("{}.{device}.{field}", group.key);
+    let mut changed = Vec::new();
+    for field in group.items {
+        let (_, settings) = api.call(reqwest::Method::GET, &format!("/v1/integrations/{id}/settings"), None).await;
+        let mut list = settings["values"][group.key].clone();
+        let now = list[0].get(field.key).cloned().unwrap_or(Value::Null);
+        let Some(value) = changed_value(group, field, &now, &secrets) else {
+            continue;
+        };
+        list[0][field.key] = value;
+        let (status, body) = api
+            .call(reqwest::Method::PATCH, &format!("/v1/integrations/{id}"), Some(json!({ "values": { group.key: list } })))
+            .await;
+        if status != StatusCode::OK {
+            problems.push(format!("{id}: changing {} was refused: {body}", field.key));
+            continue;
+        }
+        changed.push(field.key);
+        let (_, settings) = api.call(reqwest::Method::GET, &format!("/v1/integrations/{id}/settings"), None).await;
+        for secret in &secrets {
+            if settings["secrets"][key(secret.key)]["saved"] != json!(true) {
+                problems.push(format!("{id}: {} shows as not saved after changing {}: {settings}", secret.key, field.key));
+            }
         }
     }
+    let (_, settings) = api.call(reqwest::Method::GET, &format!("/v1/integrations/{id}/settings"), None).await;
+    let host = settings["values"][group.key][0]["host"].as_str().map(str::to_string);
     daemon.shutdown().await.expect("clean shutdown");
-
-    for (field, before) in secrets.iter().zip(before) {
-        if sealed(&dir.0, id, &key("porch-unit", field.key)) != before {
-            problems.push(format!("{id}: {} did not move with the device", field.key));
-        }
-        if sealed(&dir.0, id, &key("alpha-unit", field.key)).is_some() {
-            problems.push(format!("{id}: the old copy of {} was kept", field.key));
+    if !changed.contains(&"name") || !changed.contains(&"host") {
+        problems.push(format!("{id}: only {changed:?} were changed"));
+    }
+    for secret in &secrets {
+        let wanted = match secret.key {
+            "local_key" => "0123456789abcdef".to_string(),
+            other => format!("{other}-of-alpha"),
+        };
+        match sealed_at(&dir.0, id, &key(secret.key)) {
+            None => problems.push(format!("{id}: {} is gone from the vault", secret.key)),
+            Some((value, hosts)) => {
+                let value = String::from_utf8_lossy(&value).to_string();
+                if !value.contains(&wanted) && !matches!(secret.seal, catalog::Seal::Md5Hex) {
+                    problems.push(format!("{id}: {} changed in the vault", secret.key));
+                }
+                if let Some(host) = &host {
+                    if !hosts.iter().any(|allowed| allowed == host) {
+                        problems.push(format!("{id}: {} may only be used at {hosts:?}, not at the device's address {host}", secret.key));
+                    }
+                }
+            }
         }
     }
     problems
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn renaming_a_device_keeps_every_secret_saved_for_it() {
+async fn a_saved_secret_follows_its_device_through_every_change() {
     let walks: Vec<_> = list_integrations()
         .into_iter()
         .filter(|(_, group)| {
             group.items.iter().any(|field| field.key == "name")
                 && group.items.iter().any(|field| field.kind == FieldKind::Secret)
         })
-        .map(|(spec, group)| (spec.id, tokio::spawn(rename_keeps_secrets(spec, group))))
+        .map(|(spec, group)| (spec.id, tokio::spawn(changes_keep_secrets(spec, group))))
         .collect();
     let mut problems = Vec::new();
     let mut walked = Vec::new();
@@ -409,7 +493,7 @@ async fn renaming_a_device_keeps_every_secret_saved_for_it() {
         walked.push(id);
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
-    for id in ["shelly", "camera", "tuya", "irrigation", "tplink", "frigate"] {
+    for id in ["shelly", "camera", "tuya", "irrigation", "tplink", "frigate", "tv", "solar"] {
         assert!(walked.contains(&id), "{id} was not walked: {walked:?}");
     }
 }
