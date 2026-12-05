@@ -1155,9 +1155,16 @@ async fn handle_list_integrations(
             snapshot_delivery(),
         )
         .map_err(ApiError::from_core)?;
-    Ok(Json(IntegrationsResponse {
-        integrations: integrations_from_events(&drain_retained(sub)),
-    }))
+    let integrations = integrations_from_events(&drain_retained(sub));
+    // An empty list for a token that may not read them must not read as "none set up".
+    let hidden = integrations.is_empty() && {
+        let hub = state.ctx.subscribe_observer(
+            retained_filter(integrations::INTEGRATIONS_GLOB, integration_status_pattern()),
+            snapshot_delivery(),
+        );
+        !integrations_from_events(&drain_retained(hub)).is_empty()
+    };
+    Ok(Json(IntegrationsResponse { integrations, hidden }))
 }
 
 /// Devices visible to `session`, derived from its visible Things and retained state.

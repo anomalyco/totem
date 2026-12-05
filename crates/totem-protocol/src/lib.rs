@@ -109,6 +109,10 @@ pub struct IntegrationStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct IntegrationsResponse {
     pub integrations: Vec<IntegrationStatus>,
+    /// `true` when the hub has integrations this access token may not see, so the list is
+    /// empty because of the token, not because none are set up.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
 }
 
 /// One change waiting for a person's approval, returned by `GET /v1/approvals`.

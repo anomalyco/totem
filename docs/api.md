@@ -33,7 +33,7 @@ Errors always come back the same way, with a plain sentence:
 | `GET /v1/health` | `ok` or `degraded`, and how many integrations are working. No token needed. |
 | `GET /v1/devices` | Every device with its name, room, kind, state in words and full name (`path`). |
 | `GET /v1/rooms` | Every room, empty ones included, and how many devices each has. |
-| `GET /v1/integrations` | Each integration's state and, when something is wrong, why. |
+| `GET /v1/integrations` | Each integration's state and, when something is wrong, why. For a token that may not see them the list is empty and `hidden` is `true`. |
 | `GET /v1/approvals` | Requests waiting for your approval. |
 
 Live changes stream from the hub as server-sent events; the OpenAPI file describes the addresses

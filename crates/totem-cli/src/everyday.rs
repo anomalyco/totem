@@ -142,12 +142,12 @@ fn pick_device<'a>(devices: &'a [Device], words: &[String], verb: &str) -> Resul
 
 pub async fn status<W: Write>(hub: &Hub, out: &mut W) -> Done {
     let info = hub.client.hub().await.map_err(|e| hub.problem(&e))?;
-    let integrations = hub
+    let answer = hub
         .client
         .list_integrations()
         .await
-        .map_err(|e| hub.problem(&e))?
-        .integrations;
+        .map_err(|e| hub.problem(&e))?;
+    let (integrations, integrations_hidden) = (answer.integrations, answer.hidden);
     let devices = hub.devices().await?;
     let approvals = hub
         .client
@@ -182,7 +182,7 @@ pub async fn status<W: Write>(hub: &Hub, out: &mut W) -> Done {
                     "address": hub.conn.url,
                 },
                 "status": if degraded { "degraded" } else { "ok" },
-                "integrations": { "total": total, "running": running, "failed": failed },
+                "integrations": { "total": total, "running": running, "failed": failed, "hidden": integrations_hidden },
                 "devices": devices.len(),
                 "rooms": rooms.len(),
                 "approvals": approvals.len(),
@@ -208,7 +208,14 @@ pub async fn status<W: Write>(hub: &Hub, out: &mut W) -> Done {
                 "Running".to_owned()
             },
         ),
-        ("Integrations", text::integration_counts(running, failed, total)),
+        (
+            "Integrations",
+            if integrations_hidden {
+                text::INTEGRATIONS_HIDDEN.to_owned()
+            } else {
+                text::integration_counts(running, failed, total)
+            },
+        ),
         (
             "Devices",
             format!(
@@ -312,14 +319,21 @@ pub async fn rooms<W: Write>(hub: &Hub, out: &mut W) -> Done {
 }
 
 pub async fn integrations<W: Write>(hub: &Hub, out: &mut W) -> Done {
-    let list = hub
+    let answer = hub
         .client
         .list_integrations()
         .await
-        .map_err(|e| hub.problem(&e))?
-        .integrations;
+        .map_err(|e| hub.problem(&e))?;
+    let (list, hidden) = (answer.integrations, answer.hidden);
     if hub.json {
         return json_out(out, &json!({ "integrations": list }));
+    }
+    if list.is_empty() && hidden {
+        return Err(Problem::new(
+            Exit::NotAllowed,
+            "not_allowed",
+            "This access token is not allowed to see the hub's integrations. Ask the hub's owner for access.",
+        ));
     }
     if list.is_empty() {
         return print(

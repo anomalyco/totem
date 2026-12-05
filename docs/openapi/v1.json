@@ -1671,6 +1671,10 @@
       "IntegrationsResponse": {
         "description": "Response returned by `GET /v1/integrations`.",
         "properties": {
+          "hidden": {
+            "description": "`true` when the hub has integrations this access token may not see, so the list is\nempty because of the token, not because none are set up.",
+            "type": "boolean"
+          },
           "integrations": {
             "items": {
               "$ref": "#/components/schemas/IntegrationStatus"
