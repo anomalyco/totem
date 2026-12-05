@@ -916,7 +916,12 @@ enum Step {
 async fn run_poll_loop(rt: AdapterRuntime<WledShared>) -> SdkResult<()> {
     let shared = rt.state();
     let mut shutdown = rt.shutdown();
-    let mut ticker = tokio::time::interval(shared.config.poll_interval);
+    // The adapter read the device as it started, so the first poll here waits one interval: an
+    // immediate one could race the first commands, and answer with what one of them left.
+    let mut ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + shared.config.poll_interval,
+        shared.config.poll_interval,
+    );
 
     loop {
         tokio::select! {
