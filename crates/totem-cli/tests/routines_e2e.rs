@@ -535,3 +535,40 @@ async fn routines_rename_keeps_the_routine_its_id_and_its_settings() {
         json!({ "ok": true, "routine": { "id": "flow-evening-lamp-1", "name": "Late lamp", "previous_name": "Night lamp" } })
     );
 }
+
+#[tokio::test]
+async fn routines_say_how_their_last_run_went() {
+    let hub = start_hub_with(vec![attic_fan()]).await;
+    // 4:44 comes and the attic fan is not in the hub: the run is kept, with why.
+    let clock = hub.bus.paths().resolve(&p("/home/clock")).unwrap();
+    hub.bus
+        .emit(Event::fact(
+            clock,
+            p("/home/clock"),
+            schema("clock.tick@1"),
+            json!({ "schedule": "minute", "interval_ms": 60_000, "sequence": 1, "emitted_at": "2026-12-05T04:44:09Z" }),
+            PrincipalId::new(OWNER).unwrap(),
+            Origin::Adapter,
+        ))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let listed = loop {
+        let listed = hub.totem(&["--json", "routines"]).await;
+        let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+        let fan = listed["routines"].as_array().unwrap().iter().find(|r| r["id"] == json!("flow-attic-fan-1")).cloned().unwrap();
+        if fan.get("last_run").is_some() {
+            break fan;
+        }
+        assert!(std::time::Instant::now() < deadline, "the run was never kept: {listed}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(listed["last_run"]["outcome"], json!("failed"));
+    let human = hub.totem(&["routines"]).await;
+    let table = text(&human.stdout);
+    assert!(table.lines().next().unwrap().contains("Last run"), "{table}");
+    let fan = table.lines().find(|line| line.starts_with("Attic fan")).unwrap_or_else(|| panic!("{table}"));
+    assert!(
+        fan.contains("a device it changes is not in the hub (/home/attic/fan), so that step was not done."),
+        "{table}"
+    );
+}

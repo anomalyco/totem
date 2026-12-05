@@ -186,6 +186,7 @@ pub async fn status<W: Write>(hub: &Hub, out: &mut W) -> Done {
         .rooms;
     let problems: Vec<&IntegrationStatus> = integrations.iter().filter(|i| text::is_problem(i)).collect();
     let degraded = !problems.is_empty();
+    let zone = crate::home_time::fetch(&hub.client).await;
 
     if hub.json {
         return json_out(
@@ -204,6 +205,7 @@ pub async fn status<W: Write>(hub: &Hub, out: &mut W) -> Done {
                 "rooms_with_devices": devices.iter().filter_map(|d| d.room.as_deref()).collect::<std::collections::BTreeSet<_>>().len(),
                 "devices_in_no_room": devices.iter().filter(|d| d.room.is_none()).count(),
                 "approvals": approvals.len(),
+                "time_zone": zone.as_ref().map(|zone| json!({ "name": zone.name, "offset_minutes": zone.offset_minutes })),
                 "problems": problems.iter().map(|p| json!({
                     "integration": p.id,
                     "name": p.name,
@@ -235,6 +237,10 @@ pub async fn status<W: Write>(hub: &Hub, out: &mut W) -> Done {
             },
         ),
         ("Devices", devices_line(&devices)),
+        (
+            "Time zone",
+            zone.as_ref().map_or_else(|| "Not reported by this hub".to_owned(), crate::home_time::HomeTime::words),
+        ),
         (
             "Approvals",
             if approvals.is_empty() {
@@ -933,14 +939,21 @@ pub async fn routines<W: Write>(hub: &Hub, command: Option<&RoutinesCommand>, ou
     {
         return run_routine(hub, &flows, &routine.join(" "), *check_conditions, out).await;
     }
+    let runs = payload.get("runs").cloned().unwrap_or(Value::Null);
     let list: Vec<Value> = flows
         .iter()
         .map(|f| {
-            json!({
+            let id = f.get("id").and_then(Value::as_str).unwrap_or_default();
+            let mut item = json!({
                 "id": f.get("id").cloned().unwrap_or(Value::Null),
                 "name": display_name(f),
                 "enabled": f.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-            })
+            });
+            // How it went the last time it was due: ran, ran late, missed, didn't finish.
+            if let Some(run) = runs.get(id).filter(|run| run.is_object()) {
+                item["last_run"] = run.clone();
+            }
+            item
         })
         .collect();
     if hub.json {
@@ -949,17 +962,23 @@ pub async fn routines<W: Write>(hub: &Hub, command: Option<&RoutinesCommand>, ou
     if list.is_empty() {
         return print(out, "No routines yet. Make one with: totem routines add \"At sunset, turn on the porch light\"\n");
     }
+    let any_run = list.iter().any(|r| r.get("last_run").is_some());
     let rows: Vec<Vec<String>> = list
         .iter()
         .map(|r| {
             let on = r["enabled"].as_bool().unwrap_or(true);
-            vec![
+            let mut row = vec![
                 r["name"].as_str().unwrap_or_default().to_owned(),
                 if on { "On" } else { "Off" }.to_owned(),
-            ]
+            ];
+            if any_run {
+                row.push(r["last_run"]["summary"].as_str().unwrap_or_default().to_owned());
+            }
+            row
         })
         .collect();
-    print(out, &text::table(&["Routine", "State"], &rows))
+    let headers: &[&str] = if any_run { &["Routine", "State", "Last run"] } else { &["Routine", "State"] };
+    print(out, &text::table(headers, &rows))
 }
 
 async fn run_routine<W: Write>(
@@ -1395,8 +1414,12 @@ pub async fn approvals<W: Write>(hub: &Hub, command: Option<&ApprovalsCommand>, 
 // Live activity
 // ---------------------------------------------------------------------------------------
 
-fn clock(at: DateTime<Utc>) -> String {
-    at.with_timezone(&Local).format("%H:%M:%S").to_string()
+/// `at` as the home's wall clock reads it (this computer's when the hub does not say).
+fn clock(at: DateTime<Utc>, home: Option<&crate::home_time::HomeTime>) -> String {
+    match home {
+        Some(home) => home.local(at).format("%H:%M:%S").to_string(),
+        None => at.with_timezone(&Local).format("%H:%M:%S").to_string(),
+    }
 }
 
 /// The room `totem watch --room` follows: a room by name, or "No room" for the devices in no
@@ -1445,6 +1468,7 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
         capacity: None,
         include_retained: Some(false),
     };
+    let home = crate::home_time::fetch(&hub.client).await;
     let mut stream = hub.client.watch_events(&query).await.map_err(|e| hub.problem(&e))?;
     let mut lines = 0usize;
     while let Some(message) = stream.next_message().await {
@@ -1481,9 +1505,18 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
                 let short: String = ask.approval_id.to_string().chars().take(8).collect();
                 (
                     json!({ "type": "approval", "time": time, "approval_id": ask.approval_id, "device": device }),
-                    format!("{}  Needs approval  A change to {device} is waiting: totem approvals allow {short}", clock(time)),
+                    format!("{}  Needs approval  A change to {device} is waiting: totem approvals allow {short}", clock(time, home.as_ref())),
                 )
             })
+        } else if schema == "routine.run@1" {
+            // A routine that did not run as planned: missed, late, or a step not done.
+            let payload = &event.payload;
+            let name = payload.get("routine_name").and_then(Value::as_str).unwrap_or("A routine").to_owned();
+            let summary = payload.get("summary").and_then(Value::as_str).unwrap_or_default().to_owned();
+            Some((
+                json!({ "type": "routine", "time": time, "routine": { "id": payload.get("routine_id"), "name": name }, "outcome": payload.get("outcome"), "summary": summary }),
+                format!("{}  Routine  {name}: {summary}", clock(time, home.as_ref())),
+            ))
         } else if schema == "integration.status@1" {
             serde_json::from_value::<IntegrationStatus>(event.payload.clone()).ok().map(|status| {
                 let detail = text::integration_detail(&status, now_ms());
@@ -1491,7 +1524,7 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
                 let words = if detail.is_empty() { state.to_owned() } else { format!("{state}, {detail}") };
                 (
                     json!({ "type": "integration", "time": time, "integration": status }),
-                    format!("{}  Integration  {}: {words}", clock(time), status.name),
+                    format!("{}  Integration  {}: {words}", clock(time, home.as_ref()), status.name),
                 )
             })
         } else if matches!(event.kind, EventKind::Fact)
@@ -1522,7 +1555,7 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
                         "summary": device.summary,
                         "state": device.state,
                     }),
-                    format!("{}  {}  {}  {summary}", clock(time), crate::rooms::room_label(&device), device.name),
+                    format!("{}  {}  {}  {summary}", clock(time, home.as_ref()), crate::rooms::room_label(&device), device.name),
                 )
             })
         } else {

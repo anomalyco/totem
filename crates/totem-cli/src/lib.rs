@@ -12,6 +12,7 @@ pub mod dev;
 pub mod everyday;
 pub mod format;
 pub mod home;
+pub mod home_time;
 pub mod problem;
 pub mod rooms;
 pub mod routines;
