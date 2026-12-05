@@ -475,3 +475,40 @@ async fn a_read_only_weather_thing_never_parses_a_malformed_command() {
         "no request may reach the provider"
     );
 }
+
+/// The hub's own weather (a bounded ten-minute interval, no clock) fetches the forecast as soon
+/// as it starts, so a hub that just started never shows "No data" until the first interval.
+#[tokio::test]
+async fn the_hubs_weather_fetches_the_forecast_as_soon_as_it_starts() {
+    let (base_url, provider) = spawn_provider(metno_body(3.1)).await;
+    let harness = TestHarness::new();
+    let config = totem_adapter_weather::WeatherConfig::new(WeatherProvider::MetNo {
+        latitude: 12.3456,
+        longitude: -45.6789,
+    })
+    .expect("valid configuration")
+    .with_endpoint(
+        base_url,
+        EgressRule::LocalOnly {
+            cidrs: vec!["127.0.0.1/32".to_string()],
+        },
+    )
+    .expect("a local endpoint");
+    let broker = Arc::new(EgressBroker::new(Arc::new(VaultStore::in_memory())));
+    let adapter = Arc::new(
+        totem_adapter_weather::build_weather_adapter(config, broker).expect("adapter builds"),
+    );
+    harness
+        .mount_adapter(Arc::clone(&adapter) as Arc<dyn Adapter>)
+        .await
+        .expect("mount");
+
+    // No clock tick and no interval has passed: the forecast comes from the fetch at start.
+    let first = harness
+        .next_fact_matching("/weather/forecast", weather_name(), Duration::from_secs(5))
+        .await
+        .expect("a forecast right after start");
+    assert_eq!(first.payload["condition"], "partly_cloudy");
+    assert_eq!(provider.hits(), 1);
+    harness.shutdown();
+}
